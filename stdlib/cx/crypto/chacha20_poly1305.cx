@@ -20,7 +20,7 @@ const MAX_PAYLOAD_BYTES: u64 = 274_877_906_880_u64;
 // -------------------------------------- INTERNALS --------------------------------------
 /| Rotates 32-bit unsigned `word` left by `bits`.
 fn rotl32(word: u32, bits: u32, /): u32 {
-    (word << (bits & 31_u32)) | (word >> ((32_u32 -% bits) & 31_u32))
+    return (word << (bits & 31_u32)) | (word >> ((32_u32 -% bits) & 31_u32));
 }
 
 /| Executes a single ChaCha20 Quarter-Round on `state[idx_a, idx_b, idx_c, idx_d]`.
@@ -99,7 +99,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], /): [u8; 64] {
         }
         w_i +%= 1;
     }
-    out
+    return out;
 }
 
 /| XORs `buf` in place with ChaCha20 keystream starting at `counter = 1`.
@@ -322,11 +322,11 @@ fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[
     let f2: u64 = w2 +% pad2 +% (f1 >> 32_u64);
     let f3: u64 = w3 +% pad3 +% (f2 >> 32_u64);
 
-    let b0: [u8; 4] = @to_le_bytes(f0 as u32);
-    let b1: [u8; 4] = @to_le_bytes(f1 as u32);
-    let b2: [u8; 4] = @to_le_bytes(f2 as u32);
-    let b3: [u8; 4] = @to_le_bytes(f3 as u32);
-    [
+    let b0: [u8; 4] = @to_le_bytes(f0 as% u32);
+    let b1: [u8; 4] = @to_le_bytes(f1 as% u32);
+    let b2: [u8; 4] = @to_le_bytes(f2 as% u32);
+    let b3: [u8; 4] = @to_le_bytes(f3 as% u32);
+    return [
         b0[0],
         b0[1],
         b0[2],
@@ -343,7 +343,7 @@ fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[
         b3[1],
         b3[2],
         b3[3],
-    ]
+    ];
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -355,7 +355,7 @@ pub fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8
         "chacha20_poly1305.seal_in_place payload exceeds RFC 8439 counter limit",
     );
     xor_keystream(key, nonce, buf);
-    compute_aead_tag(key, nonce, aad, buf)
+    return compute_aead_tag(key, nonce, aad, buf);
 }
 
 /| Verifies `tag` in constant time BEFORE decrypting `buf` in place (never mutates `buf` on error).
@@ -376,5 +376,5 @@ pub fn open_in_place(
         return .Err(.AuthenticationFailed);
     }
     xor_keystream(key, nonce, buf);
-    .Ok(())
+    return .Ok(());
 }

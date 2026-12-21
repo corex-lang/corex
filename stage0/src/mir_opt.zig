@@ -615,8 +615,12 @@ fn classifyOpSemantics(
     }
     const node = pool.getNode(ty);
     return switch (node.tag) {
-        .ref_ty, .mut_ref_ty => if (pool.isSliceRefType(ty)) .aggregate_bytes else .pointer_or_ref,
-        .raw_ptr_ty, .fn_ty => .pointer_or_ref,
+        .ref_ty, .mut_ref_ty => if (pool.isSliceRefType(ty) or pool.isDynTraitPointee(ty))
+            .aggregate_bytes
+        else
+            .pointer_or_ref,
+        .raw_ptr_ty => if (pool.isDynTraitPointee(ty)) .aggregate_bytes else .pointer_or_ref,
+        .fn_ty => .pointer_or_ref,
         else => .aggregate_bytes,
     };
 }
@@ -828,8 +832,14 @@ fn populatePtrWordMaskMemo(
     const node = pool.getNode(ty);
     switch (node.tag) {
         .ref_ty, .mut_ref_ty, .raw_ptr_ty, .fn_ty, .slice_ty, .soa_slice_ty => {
-            if (byte_base % ptr_size == 0 and (byte_base / ptr_size) < 32) {
-                mask.* |= (@as(u32, 1) << @intCast(byte_base / ptr_size));
+            if (byte_base % ptr_size == 0) {
+                const base_word = byte_base / ptr_size;
+                if (base_word < 32) {
+                    mask.* |= (@as(u32, 1) << @intCast(base_word));
+                }
+                if (pool.isDynTraitPointee(ty) and base_word + 1 < 32) {
+                    mask.* |= (@as(u32, 1) << @intCast(base_word + 1));
+                }
             }
         },
         .closure_ty => {
@@ -2510,6 +2520,66 @@ fn foldConstUnaryOp(
             const int_u: u128 = @intFromFloat(trunc_v);
             return .{ .folded = makeTypedIntMirConst(pool, dst_ty, int_u, target_layout) };
         },
+        .float_to_int_sat_signed => {
+            const float_num = switch (src_mc) {
+                .float_val => |fl| fl,
+                else => return .not_foldable,
+            };
+            const dst_info = resolveOptIntInfo(pool, dst_ty, target_layout) orelse return .not_foldable;
+            if (std.math.isNan(float_num)) {
+                return .{ .folded = makeTypedIntMirConst(pool, dst_ty, 0, target_layout) };
+            }
+            const min_int: i128 = if (dst_info.bits >= 128)
+                std.math.minInt(i128)
+            else
+                -(@as(i128, 1) << @intCast(dst_info.bits - 1));
+            const max_int: i128 = if (dst_info.bits >= 128)
+                std.math.maxInt(i128)
+            else
+                (@as(i128, 1) << @intCast(dst_info.bits - 1)) - 1;
+            const min_float: f64 = if (dst_info.bits >= 128)
+                @floatFromInt(std.math.minInt(i128))
+            else
+                -@as(f64, @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits - 1)));
+            const max_excl_float: f64 = if (dst_info.bits >= 128)
+                170141183460469231731687303715884105728.0
+            else
+                @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits - 1));
+            const trunc_val = @trunc(float_num);
+            const clamped_signed: i128 = if (trunc_val <= min_float)
+                min_int
+            else if (trunc_val >= max_excl_float)
+                max_int
+            else
+                @intFromFloat(trunc_val);
+            return .{ .folded = makeTypedIntMirConst(pool, dst_ty, @bitCast(clamped_signed), target_layout) };
+        },
+        .float_to_int_sat_unsigned => {
+            const float_num = switch (src_mc) {
+                .float_val => |fl| fl,
+                else => return .not_foldable,
+            };
+            const dst_info = resolveOptIntInfo(pool, dst_ty, target_layout) orelse return .not_foldable;
+            if (std.math.isNan(float_num) or float_num <= 0.0) {
+                return .{ .folded = makeTypedIntMirConst(pool, dst_ty, 0, target_layout) };
+            }
+            const max_uint: u128 = if (dst_info.bits >= 128)
+                std.math.maxInt(u128)
+            else
+                (@as(u128, 1) << @intCast(dst_info.bits)) - 1;
+            const max_excl_float: f64 = if (dst_info.bits >= 128)
+                340282366920938463463374607431768211456.0
+            else
+                @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits));
+            const trunc_val = @trunc(float_num);
+            const clamped_unsigned: u128 = if (trunc_val <= 0.0)
+                0
+            else if (trunc_val >= max_excl_float)
+                max_uint
+            else
+                @intFromFloat(trunc_val);
+            return .{ .folded = makeTypedIntMirConst(pool, dst_ty, clamped_unsigned, target_layout) };
+        },
         .float_promote => {
             const fv = switch (src_mc) {
                 .float_val => |fl| fl,
@@ -2768,6 +2838,39 @@ fn runPassD2ReachableConstFold(
                                     .operands = .{ .lhs = c_idx, .rhs = 0 },
                                 });
                                 known_consts[raw] = mc;
+                                has_changed = true;
+                            }
+                        }
+                    },
+                    .intrinsic_op => {
+                        if (known_consts[raw] != null) continue;
+                        const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                        if (ikind == .ptr_eq and inst.operands.rhs == 2 and
+                            inst.operands.lhs + 2 <= body.extra_args.items.len)
+                        {
+                            const lhs_raw = body.extra_args.items[inst.operands.lhs];
+                            const rhs_raw = body.extra_args.items[inst.operands.lhs + 1];
+                            var folded_eq: ?bool = if (lhs_raw == rhs_raw) true else null;
+                            if (folded_eq == null and lhs_raw < known_consts.len and rhs_raw < known_consts.len) {
+                                if (known_consts[lhs_raw]) |lhs_mc| {
+                                    if (known_consts[rhs_raw]) |rhs_mc| {
+                                        if (constToI128(lhs_mc)) |lhs_addr| {
+                                            if (constToI128(rhs_mc)) |rhs_addr| {
+                                                folded_eq = (lhs_addr == rhs_addr);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (folded_eq) |eq_bool| {
+                                const const_idx = try body.appendConst(.{ .bool_val = eq_bool });
+                                body.insts.set(raw, .{
+                                    .op = .const_scalar,
+                                    .flags = .{},
+                                    .type_id = .bool_ty,
+                                    .operands = .{ .lhs = const_idx, .rhs = 0 },
+                                });
+                                known_consts[raw] = .{ .bool_val = eq_bool };
                                 has_changed = true;
                             }
                         }
@@ -3610,6 +3713,8 @@ fn specializeMonomorphizedUnaryInst(
         .int_to_float_unsigned,
         .float_to_int_signed,
         .float_to_int_unsigned,
+        .float_to_int_sat_signed,
+        .float_to_int_sat_unsigned,
         .float_promote,
         .float_demote,
         => {
@@ -3651,8 +3756,12 @@ fn specializeMonomorphizedUnaryInst(
             }
             if (is_src_float) {
                 if (resolveOptIntInfo(pool, unwrapped_dst, target_layout)) |dst_info| {
+                    const is_saturating = ukind == .float_to_int_sat_signed or ukind == .float_to_int_sat_unsigned;
                     updated.aux_u16 = @backingInt(
-                        if (dst_info.is_signed) UnaryOpKind.float_to_int_signed else UnaryOpKind.float_to_int_unsigned,
+                        if (is_saturating)
+                            (if (dst_info.is_signed) UnaryOpKind.float_to_int_sat_signed else UnaryOpKind.float_to_int_sat_unsigned)
+                        else
+                            (if (dst_info.is_signed) UnaryOpKind.float_to_int_signed else UnaryOpKind.float_to_int_unsigned),
                     );
                     return updated;
                 }
@@ -4629,6 +4738,28 @@ fn enqueueBodyGenericWorkItems(
                         );
                     }
                 }
+            } else if (ikind == .dyn_coerce) {
+                if (inst.operands.rhs >= 4 and inst.operands.lhs + 3 < body.extra_args.items.len) {
+                    const drop_ty_inst = body.getInst(MirValueId.fromInt(body.extra_args.items[inst.operands.lhs + 3]));
+                    if (drop_ty_inst.op == .const_scalar and drop_ty_inst.operands.lhs < body.consts.items.len) {
+                        if (constToI128(body.consts.items[drop_ty_inst.operands.lhs])) |raw_iv| {
+                            if (raw_iv > 0 and raw_iv <= std.math.maxInt(u32)) {
+                                try enqueueDropGlueGenericWorkItems(
+                                    allocator,
+                                    TypeId.fromInt(@intCast(raw_iv)),
+                                    caller_idx,
+                                    depth,
+                                    0,
+                                    pool,
+                                    sym_table,
+                                    tmpl_map,
+                                    seen_drop_types,
+                                    worklist,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         if (bb_rec.terminator.kind == .call and bb_rec.terminator.cond_or_val < body.calls.items.len) {
@@ -5185,11 +5316,12 @@ fn promoteContextlessTarjanScc(
                     }
                     for (ctx.b_slice[m_idx].block_insts.items) |inst_val| {
                         const inst = ctx.b_slice[m_idx].getInst(inst_val);
-                        if (inst.op == .intrinsic_op and
-                            @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)).isContextIntrinsic())
-                        {
-                            is_promotable = false;
-                            break;
+                        if (inst.op == .intrinsic_op) {
+                            const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                            if (ikind.isContextIntrinsic() or ikind == .dyn_call) {
+                                is_promotable = false;
+                                break;
+                            }
                         }
                     }
                     if (!is_promotable) break;
@@ -7230,8 +7362,11 @@ fn isSroaRegisterType(pool: *const InternPool, raw_ty: TypeId) bool {
     }
     const tag = pool.getNode(ty).tag;
     if (tag == .enum_ty and pool.getEnumBackingIntType(ty) != null) return true;
-    if (tag == .ref_ty or tag == .mut_ref_ty) return !pool.isSliceRefType(ty);
-    return tag == .raw_ptr_ty or tag == .fn_ty or tag == .bit_field_ty;
+    if (tag == .ref_ty or tag == .mut_ref_ty) {
+        return !pool.isSliceRefType(ty) and !pool.isDynTraitPointee(ty);
+    }
+    if (tag == .raw_ptr_ty) return !pool.isDynTraitPointee(ty);
+    return tag == .fn_ty or tag == .bit_field_ty;
 }
 
 /// Extracts scalar field `TypeId`s if `raw_ty` is a small struct/tuple (`<= MAX_SROA_COMPOSITE_FIELDS`).
@@ -7785,6 +7920,21 @@ fn runPassR3ValueRangeProp(
                             if (ctx.cur_ranges[inst.operands.lhs]) |sr| {
                                 try ctx.setScopedRange(raw, sr);
                             }
+                        }
+                    },
+                    .bitfield_extract => {
+                        const bit_spec = hir.BitSpec.fromU32(inst.operands.rhs);
+                        if (bit_spec.bit_width == 0) {
+                            try ctx.setScopedRange(raw, .{ .min_val = 0, .max_val = 0 });
+                        } else if (!bit_spec.is_signed and bit_spec.bit_width < 128) {
+                            const max_unsigned: i128 = @as(
+                                i128,
+                                @intCast((@as(u128, 1) << @intCast(bit_spec.bit_width)) - 1),
+                            );
+                            try ctx.setScopedRange(raw, .{ .min_val = 0, .max_val = max_unsigned });
+                        } else if (bit_spec.is_signed and bit_spec.bit_width >= 1 and bit_spec.bit_width < 128) {
+                            const half_range: i128 = @as(i128, 1) << @intCast(bit_spec.bit_width - 1);
+                            try ctx.setScopedRange(raw, .{ .min_val = -half_range, .max_val = half_range - 1 });
                         }
                     },
                     .bin_op => {

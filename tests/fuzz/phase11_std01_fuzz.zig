@@ -98,7 +98,7 @@ test "test_phase11_std01_fuzz_containers_sorting_and_slotmap_equivalence" {
         "            vec_ref.clear();\n" ++
         "            small_sut.clear();\n" ++
         "        } else if not vec_ref.is_empty() {\n" ++
-        "            let idx = (word as usize) % vec_ref.len();\n" ++
+        "            let idx = (word as% usize) % vec_ref.len();\n" ++
         "            if vec_ref.as_slice()[idx] != small_sut.as_slice()[idx] { return 2; }\n" ++
         "        }\n" ++
         "        if vec_ref.len() != small_sut.len() { return 3; }\n" ++
@@ -143,7 +143,7 @@ test "test_phase11_std01_fuzz_containers_sorting_and_slotmap_equivalence" {
         "    step = 0_usize;\n" ++
         "    while step < 300_usize {\n" ++
         "        let word = next_rng(&mut rng);\n" ++
-        "        let key: usize = (word as usize) & 63_usize;\n" ++
+        "        let key: usize = (word as% usize) & 63_usize;\n" ++
         "        let key_u64: u64 = key as u64;\n" ++
         "        if (word & 0x100_u64) != 0_u64 {\n" ++
         "            let prev_opt = map_sut.insert(key_u64, word);\n" ++
@@ -183,12 +183,12 @@ test "test_phase11_std01_fuzz_containers_sorting_and_slotmap_equivalence" {
         "    // [5] `ipnsort` (`sort_unstable`) vs `Powersort` (`sort`) across 40 randomized slices:\n" ++
         "    var trial: usize = 0_usize;\n" ++
         "    while trial < 40_usize {\n" ++
-        "        let len: usize = ((next_rng(&mut rng) as usize) % 64_usize) + 1_usize;\n" ++
+        "        let len: usize = ((next_rng(&mut rng) as% usize) % 64_usize) + 1_usize;\n" ++
         "        var buf_a = Vec[i64].with_capacity(len);\n" ++
         "        var buf_b = Vec[i64].with_capacity(len);\n" ++
         "        var elem_i: usize = 0_usize;\n" ++
         "        while elem_i < len {\n" ++
-        "            let val: i64 = ((next_rng(&mut rng) % 37_u64) as i64) - 18_i64;\n" ++
+        "            let val: i64 = ((next_rng(&mut rng) % 37_u64) as% i64) - 18_i64;\n" ++
         "            buf_a.push(val);\n" ++
         "            buf_b.push(val);\n" ++
         "            elem_i += 1_usize;\n" ++
@@ -289,12 +289,12 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "    var raw_buf: [u8; 96] = [0_u8; 96];\n" ++
         "    var case_i: usize = 0_usize;\n" ++
         "    while case_i < 300_usize {\n" ++
-        "        let len: usize = (next_rng(&mut rng) as usize) % 96_usize;\n" ++
+        "        let len: usize = (next_rng(&mut rng) as% usize) % 96_usize;\n" ++
         "        var pos: usize = 0_usize;\n" ++
         "        while pos < len {\n" ++
         "            let pick = next_rng(&mut rng) % 8_u64;\n" ++
         "            if pick < 5_u64 {\n" ++
-        "                raw_buf[pos] = 0x20_u8 + ((next_rng(&mut rng) % 90_u64) as u8);\n" ++
+        "                raw_buf[pos] = 0x20_u8 + ((next_rng(&mut rng) % 90_u64) as% u8);\n" ++
         "                pos += 1_usize;\n" ++
         "            } else if pick == 5_u64 and pos + 2_usize <= len {\n" ++
         "                raw_buf[pos] = 0xC3_u8;\n" ++
@@ -312,13 +312,13 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "                raw_buf[pos + 3_usize] = 0x80_u8;\n" ++
         "                pos += 4_usize;\n" ++
         "            } else {\n" ++
-        "                raw_buf[pos] = (next_rng(&mut rng) & 0xFF_u64) as u8;\n" ++
+        "                raw_buf[pos] = (next_rng(&mut rng) & 0xFF_u64) as% u8;\n" ++
         "                pos += 1_usize;\n" ++
         "            }\n" ++
         "        }\n" ++
         "        if (case_i & 1_usize) == 1_usize and len > 0_usize {\n" ++
-        "            let mut_idx: usize = (next_rng(&mut rng) as usize) % len;\n" ++
-        "            raw_buf[mut_idx] ^= (next_rng(&mut rng) & 0xFF_u64) as u8;\n" ++
+        "            let mut_idx: usize = (next_rng(&mut rng) as% usize) % len;\n" ++
+        "            raw_buf[mut_idx] ^= (next_rng(&mut rng) & 0xFF_u64) as% u8;\n" ++
         "        }\n" ++
         "        let slice_view: &[u8] = raw_buf[0..len];\n" ++
         "        let sut_valid: bool = str.is_valid_utf8(slice_view);\n" ++
@@ -350,8 +350,7 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "    var int_i: usize = 0_usize;\n" ++
         "    while int_i < 200_usize {\n" ++
         "        let raw_u64: u64 = next_rng(&mut rng);\n" ++
-        "        let raw_rad: u8 = (2_u64 + (next_rng(&mut rng) % 35_u64)) as u8;\n" ++
-        "        let rad: u8 is 2..=36 = raw_rad.narrow[u8 is 2..=36]();\n" ++
+        "        let rad: u8 = 2_u8 + ((next_rng(&mut rng) % 35_u64) as% u8);\n" ++
         "        let u_txt = str.format_int(&mut ibuf, raw_u64, radix: rad, upper: (int_i & 1_usize) == 0_usize)\n" ++
         "            catch { return 4; };\n" ++
         "        let u_back = str.parse_int[u64](u_txt, radix: rad) catch { return 5; };\n" ++
@@ -375,7 +374,7 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "            let back64 = str.parse_float[f64](txt64) catch { return 11; };\n" ++
         "            if @bit_cast[u64](back64) != bits64 { return 12; }\n" ++
         "        }\n" ++
-        "        let bits32: u32 = (next_rng(&mut rng) >> 19_u64) as u32;\n" ++
+        "        let bits32: u32 = (next_rng(&mut rng) >> 19_u64) as% u32;\n" ++
         "        if ((bits32 >> 23_u32) & 0xFF_u32) != 0xFF_u32 {\n" ++
         "            let val32: f32 = @bit_cast[f32](bits32);\n" ++
         "            let txt32 = str.format_float(&mut fbuf, val32) catch { return 13; };\n" ++

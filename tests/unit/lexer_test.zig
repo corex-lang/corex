@@ -1083,3 +1083,29 @@ test "test_lexer_dr24_multiline_space_only_blank_lines_and_w0119_trailing_backsl
     defer std.testing.allocator.free(fh_patched.patched_source);
     try std.testing.expectEqualStrings("let quoted = \"hello\\n\\\"world\\\"\";", fh_patched.patched_source);
 }
+
+test "test_lexer_phase11_4b_sw035_fmt_hole_typed_walrus_vs_fill_align_spec" {
+    // [1] `: Type :=` inside `f"…"` and `f#"…"#` holes must NOT prematurely enter `is_in_fmt_spec` before `:=`:
+    const sw035_fmt_src =
+        "let first = f\"{msg: str := \"a}b\"}\";\n" ++
+        "let second = f\"{var tag: str := \"x:y\":>6}\";\n" ++
+        "let third = f#\"{label: str := \"raw } : str\":<14}\"#;\n" ++
+        "let fourth = f\"{val:\"<8} {num:=>6}\";\n";
+    var tok_buf = TokenBuffer.init(std.testing.allocator);
+    defer tok_buf.deinit();
+    var sink = DiagnosticSink.init(std.testing.allocator);
+    defer sink.deinit();
+
+    try corex.tokenize(sw035_fmt_src, FileId.fromInt(0), &tok_buf, &sink, null);
+    try std.testing.expectEqual(@as(u32, 0), sink.error_count);
+    try std.testing.expectEqual(@as(u32, 0), sink.warning_count);
+    try expectLosslessRoundTrip(sw035_fmt_src, &tok_buf);
+
+    var fmt_lit_count: usize = 0;
+    for (0..tok_buf.countTokens()) |idx| {
+        if (tok_buf.getToken(TokenIndex.fromInt(@intCast(idx))).kind == .fmt_string_lit) {
+            fmt_lit_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), fmt_lit_count);
+}

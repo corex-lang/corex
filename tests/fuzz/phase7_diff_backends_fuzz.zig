@@ -71,12 +71,12 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
     var builder: std.ArrayList(u8) = .empty;
     errdefer builder.deinit(allocator);
 
-    var header_buf: [2560]u8 = undefined;
+    var header_buf: [4096]u8 = undefined;
     try builder.appendSlice(
         allocator,
         try std.fmt.bufPrint(
             &header_buf,
-            "/# Generated Structure-Aware Phase 7–11.4a Differential Fuzz Program\n\n" ++
+            "/# Generated Structure-Aware Phase 7–11.4b Differential Fuzz Program\n\n" ++
                 "pub trait Drop {{\n" ++
                 "    fn drop(&mut self);\n" ++
                 "}}\n\n" ++
@@ -88,13 +88,50 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
                 "        @drop_trace(self.code);\n" ++
                 "    }}\n" ++
                 "}}\n\n" ++
-                "pub fn take_guard_code(item: own GuardBox, /): i32 => item.code as i32;\n\n" ++
+                "pub fn take_guard_code(item: own GuardBox, /): i32 => item.code as% i32;\n\n" ++
                 "pub fn maybe_guard_box(is_present: bool, code_val: i64): GuardBox? {{\n" ++
                 "    if is_present {{\n" ++
                 "        return .Some(GuardBox {{ code: code_val }});\n" ++
                 "    }}\n" ++
                 "    return .None;\n" ++
                 "}}\n\n" ++
+                "@repr(transparent)\n" ++
+                "pub struct WatchTag(pub i32);\n\n" ++
+                "pub enum SubOp: u8[2] {{\n" ++
+                "    Idle = 0,\n" ++
+                "    Step = 1,\n" ++
+                "    Flip = 2,\n" ++
+                "    Halt = 3,\n" ++
+                "}}\n\n" ++
+                "pub bit_field FrameHdr: u8 {{\n" ++
+                "    pub fin: bool,\n" ++
+                "    _: 3 = 0b101,\n" ++
+                "    pub op: SubOp,\n" ++
+                "    pub hi: u8[2],\n" ++
+                "}}\n\n" ++
+                "pub enum ReflItem {{\n" ++
+                "    Empty,\n" ++
+                "    Num(i32),\n" ++
+                "}}\n\n" ++
+                "pub trait AlphaV {{\n" ++
+                "    fn alpha_v(&self): i32;\n" ++
+                "}}\n\n" ++
+                "pub trait BetaV {{\n" ++
+                "    fn beta_v(&mut self, delta: i32): i32;\n" ++
+                "}}\n\n" ++
+                "pub struct DynCell {{\n" ++
+                "    pub cur: i32,\n" ++
+                "}}\n\n" ++
+                "impl AlphaV for DynCell {{\n" ++
+                "    pub fn alpha_v(&self): i32 => self.cur;\n" ++
+                "}}\n\n" ++
+                "impl BetaV for DynCell {{\n" ++
+                "    pub fn beta_v(&mut self, delta: i32): i32 {{\n" ++
+                "        self.cur +%= delta;\n" ++
+                "        return self.cur;\n" ++
+                "    }}\n" ++
+                "}}\n\n" ++
+                "pub fn eq_bounded[T: Copy & Equatable](lhs: T, rhs: T, /): bool => lhs == rhs;\n\n" ++
                 "@derive(Copy, Equatable)\n" ++
                 "pub enum FsmStep: u8 {{\n" ++
                 "    Start = 0,\n" ++
@@ -111,8 +148,8 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
                 "}}\n\n" ++
                 "impl CellGrid {{\n" ++
                 "    pub subscript(row: usize, col: usize, /): i32 {{\n" ++
-                "        let {{ yield self.cells[(row & 1) * 2 + (col & 1)]; }}\n" ++
-                "        inout {{ yield &mut self.cells[(row & 1) * 2 + (col & 1)]; }}\n" ++
+                "        & => self.cells[(row & 1) * 2 + (col & 1)],\n" ++
+                "        &mut => &mut self.cells[(row & 1) * 2 + (col & 1)],\n" ++
                 "    }}\n" ++
                 "}}\n\n" ++
                 "pub fn bump_acc(acc_slot: &mut i32, step_val: i32, /) {{\n" ++
@@ -150,11 +187,11 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    let pkt = PairPacket {{ tag_u8: {d}, payload_i32: {d} }};\n" ++
             "    let pkt_spread = PairPacket {{ payload_i32: pkt.payload_i32 +% 3_i32, ..pkt }};\n" ++
             "    var running_acc: i32 = pkt_spread.payload_i32 +% (pkt_spread.tag_u8 as i32) +%\n" ++
-            "        (guard_inst.code as i32) +% take_guard_code(own moved_guard);\n" ++
+            "        (guard_inst.code as% i32) +% take_guard_code(own moved_guard);\n" ++
             "    var out_slot: i32;\n" ++
             "    init_out_val(&out out_slot, pkt.payload_i32);\n" ++
             "    var swap_left: i32 = out_slot;\n" ++
-            "    var swap_right: i32 = (b\"cx-v1\".len() as i32) +% ~1_i32;\n" ++
+            "    var swap_right: i32 = (b\"cx-v1\".len() as% i32) +% ~1_i32;\n" ++
             "    (swap_left, swap_right) = (swap_right, swap_left);\n" ++
             "    let raw_pkt_ptr: *i32 = &raw pkt_spread.payload_i32;\n" ++
             "    let raw_loaded: i32 = unsafe {{ raw_pkt_ptr.* }};\n" ++
@@ -174,7 +211,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    }}\n" ++
             "    var iter_idx: usize = 0;\n" ++
             "    while iter_idx < {d} {{\n" ++
-            "        bump_acc(&mut running_acc, (iter_idx as i32) +% 1);\n" ++
+            "        bump_acc(&mut running_acc, (iter_idx as% i32) +% 1);\n" ++
             "        iter_idx += 1;\n" ++
             "    }}\n" ++
             "    let maybe_bonus: i32? = {s};\n" ++
@@ -190,7 +227,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    }}\n" ++
             "    if maybe_guard_box({s}, {d}) is .Some(cond_guard) and cond_guard.code > {d} {{\n" ++
             "        @drop_trace(300);\n" ++
-            "        bump_acc(&mut running_acc, cond_guard.code as i32);\n" ++
+            "        bump_acc(&mut running_acc, cond_guard.code as% i32);\n" ++
             "    }} else {{\n" ++
             "        @drop_trace(400);\n" ++
             "    }}\n" ++
@@ -199,11 +236,11 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    let lane_arr: [i32; 4] = [2, 4, 6, {d}];\n" ++
             "    let dollar_tail: i32 = lane_arr[..][$ - 1];\n" ++
             "    for lane_item, lane_idx in lane_arr {{\n" ++
-            "        bump_acc(&mut running_acc, lane_item +% (lane_idx as i32));\n" ++
+            "        bump_acc(&mut running_acc, lane_item +% (lane_idx as% i32));\n" ++
             "    }}\n" ++
             "    let search_term: i32 = ^search_lane for lane_item, lane_idx in lane_arr {{\n" ++
             "        if lane_item > {d} {{\n" ++
-            "            break ^search_lane lane_item +% (lane_idx as i32);\n" ++
+            "            break ^search_lane lane_item +% (lane_idx as% i32);\n" ++
             "        }}\n" ++
             "    }} orelse -5;\n" ++
             "    let active_flag: u64 = {d};\n" ++
@@ -211,21 +248,63 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    let ctx_term: i32 = with context.cancel_token = active_tok {{\n" ++
             "        let snap = context;\n" ++
             "        let fp = context.cancel_token.flag_ptr;\n" ++
-            "        let tv: i32 = if fp.is_null() => 0 else unsafe {{ fp.* as i32 }};\n" ++
-            "        tv +% (snap.rng_seed as i32)\n" ++
+            "        let tv: i32 = if fp.is_null() => 0 else unsafe {{ fp.* as% i32 }};\n" ++
+            "        tv +% (snap.rng_seed as% i32)\n" ++
             "    }};\n" ++
             "    let res_term: i32 = match eval_gate_wrapper({s}, {d}) {{\n" ++
             "        .Ok(ok_v) => ok_v,\n" ++
             "        .Err(err_v) => err_v -% 5,\n" ++
             "    }};\n" ++
             "    let vec_lanes: [i32; 4] = @simd_add(@simd_splat[[i32; 4]]({d}), [1, 2, 3, 4]);\n" ++
-            "    let simd_term: i32 = @simd_reduce_add(vec_lanes);\n" ++
+            "    var simd_out: [i32; 4] = [0, 0, 0, 0];\n" ++
+            "    unsafe {{ @simd_store_unaligned(&raw mut simd_out[0], vec_lanes); }}\n" ++
+            "    let simd_term: i32 = @simd_reduce_add(simd_out);\n" ++
+            "    type LocalI32 = @Type(@type_info[i32]().id);\n" ++
+            "    let watch_v: LocalI32 = WatchTag(7).0;\n" ++
+            "    var r_item = @variant_init[ReflItem, 1](watch_v);\n" ++
+            "    let r_tag = @variant_tag(&r_item) as% i32;\n" ++
+            "    if @variant_field[1, 0](&mut r_item) is .Some(num_p) {{ num_p.* +%= r_tag; }}\n" ++
+            "    let refl_term: i32 = match @variant_extract[1](own r_item) {{ .Ok(val) => val, .Err(_) => 0 }};\n" ++
+            "    var dcell = DynCell {{ cur: ((FrameHdr {{ fin: true, op: .Flip, hi: 1 }} as u8) as i32) +% refl_term }};\n" ++
+            "    var dyn_step: i32 = 0;\n" ++
+            "    {{\n" ++
+            "        let dyn_rw: &mut dyn (AlphaV & BetaV) = &mut dcell;\n" ++
+            "        dyn_step = dyn_rw.beta_v(3) +% dyn_rw.alpha_v();\n" ++
+            "    }}\n" ++
+            "    let dyn_ro: &dyn AlphaV = &dcell;\n" ++
+            "    let dyn_term: i32 = dyn_step +% dyn_ro.alpha_v();\n" ++
+            "    let modal_term: i32 = (300.75_f64 as| u8 as i32) +%\n" ++
+            "        (if (1_i32 as? FsmStep) is .Some(st) => (st as u8 as i32) else 0);\n" ++
+            "    var opt_slot: i32? = .Some(4);\n" ++
+            "    let slot_term: i32 = (opt_slot.replace(9) orelse 0) +% (opt_slot.take() orelse 0);\n" ++
+            "    var wire_b: [u8; 4] = [b'o', b'k', 0, 0];\n" ++
+            "    let head_ok: bool = wire_b[0..2] == b\"ok\";\n" ++
+            "    let wire_mut: &mut [u8] = (&mut wire_b)[0..4];\n" ++
+            "    _ = wire_mut.write_le_u16(2, 0x0203_u16);\n" ++
+            "    let null_p: *u8 = .null;\n" ++
+            "    let slice_term: i32 = ((wire_mut.read_le_u16(2) orelse 0_u16) as i32) +%\n" ++
+            "        (if head_ok and eq_bounded(watch_v, 7) and (&watch_v == &7_i32) and null_p.is_null() => 5 else 0);\n" ++
+            "    let ct_s: str = comptime f\"{{kn := 2_i32}} {{kn}}\";\n" ++
+            "    _ = ct_s;\n" ++
+            "    let sw_and: bool = (g1 := GuardBox {{ code: 511 }}).code > 0 and\n" ++
+            "        (g2 := GuardBox {{ code: 512 }}).code > 0 and g2.code > g1.code;\n" ++
+            "    let sw_lists = (\n" ++
+            "        PairPacket {{ tag_u8: (tu := 2_u8), payload_i32: (tu as i32) + 3 }},\n" ++
+            "        ((tv := 4_i32), [tv, 5]),\n" ++
+            "    );\n" ++
+            "    let sw_mat: i32 = match (gm := GuardBox {{ code: 513 }}).code {{\n" ++
+            "        matched_v where matched_v == gm.code =>\n" ++
+            "            affine_calc((ca := 3), ca +% 1) +% sw_lists.0.payload_i32 +% sw_lists.1.0,\n" ++
+            "        _ => 0,\n" ++
+            "    }};\n" ++
+            "    let p114b_term: i32 = dyn_term +% modal_term +% slot_term +% slice_term +% sw_mat +% (if sw_and => 1 else 0);\n" ++
             "    let banner_str: str = \"\n" ++
             "        fuzz-ok\n" ++
             "        \";\n" ++
-            "    _ = @sys_write(1, f\"{{banner_str}}\\n\");\n" ++
+            "    _ = @sys_write(1, banner_str);\n" ++
+            "    _ = @sys_write(1, \"\\n\");\n" ++
             "    return running_acc +% opt_term +% orelse_term +% call_term +% dollar_tail +%\n" ++
-            "        search_term +% ctx_term +% res_term +% simd_term;\n" ++
+            "        search_term +% ctx_term +% res_term +% simd_term +% p114b_term;\n" ++
             "}}\n",
         .{
             trace_first,

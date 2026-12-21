@@ -8,20 +8,18 @@
 /# `@std_cap_boundary(clears: [unsafe_op])` boundaries so callers need neither `var` nor `unsafe`.
 
 // ---------------------------------------- TYPES ----------------------------------------
-/| Hardware and compiler atomic memory ordering lattice (`DR-08`, `DR-22` §4.1).
+/| Hardware and compiler atomic memory ordering lattice (`DR-08`, `ADR-26F`).
 pub enum MemoryOrder: u8 {
     /| Monotonic atomicity with no cross-thread happens-before synchronization (`0`).
     Relaxed = 0,
-    /| Data-dependent acquire synchronization (`1`, promoted to `Acquire` on C11 and LLVM).
-    Consume = 1,
-    /| Acquire load/fence synchronization preventing subsequent memory reordering (`2`).
-    Acquire = 2,
-    /| Release store/fence synchronization publishing prior writes (`3`).
-    Release = 3,
-    /| Acquire-release read-modify-write synchronization (`4`).
-    AcqRel = 4,
-    /| Sequentially consistent total-order synchronization (`5`).
-    SeqCst = 5,
+    /| Acquire load/fence synchronization preventing subsequent memory reordering (`1`).
+    Acquire = 1,
+    /| Release store/fence synchronization publishing prior writes (`2`).
+    Release = 2,
+    /| Acquire-release read-modify-write synchronization (`3`).
+    AcqRel = 3,
+    /| Sequentially consistent total-order synchronization (`4`).
+    SeqCst = 4,
 }
 
 /| Ergonomic alias for `MemoryOrder` (`cx.atomic.Ordering`).
@@ -55,36 +53,129 @@ pub struct AtomicUsize {
     inner: usize,
 }
 
+// -------------------------------------- INTERNALS --------------------------------------
+/| Dispatches a runtime `Ordering` to the corresponding constant-ordering `@atomic_load` intrinsic (`C11` clamping).
+unsafe fn atomic_load_cell[T: Copy](ptr: *T, order: Ordering, /): T {
+    return match order {
+        .Relaxed | .Release => @atomic_load(ptr, .Relaxed),
+        .Acquire | .AcqRel => @atomic_load(ptr, .Acquire),
+        .SeqCst => @atomic_load(ptr, .SeqCst),
+    };
+}
+
+/| Dispatches a runtime `Ordering` to the corresponding constant-ordering `@atomic_store` intrinsic (`C11` clamping).
+unsafe fn atomic_store_cell[T: Copy](ptr: *mut T, next_val: T, order: Ordering, /) {
+    match order {
+        .Relaxed | .Acquire => @atomic_store(ptr, next_val, .Relaxed),
+        .Release | .AcqRel => @atomic_store(ptr, next_val, .Release),
+        .SeqCst => @atomic_store(ptr, next_val, .SeqCst),
+    }
+}
+
+/| Dispatches a runtime `Ordering` to the corresponding constant-ordering `@atomic_rmw_xchg` intrinsic.
+unsafe fn atomic_xchg_cell[T: Copy](ptr: *mut T, next_val: T, order: Ordering, /): T {
+    return match order {
+        .Relaxed => @atomic_rmw_xchg(ptr, next_val, .Relaxed),
+        .Acquire => @atomic_rmw_xchg(ptr, next_val, .Acquire),
+        .Release => @atomic_rmw_xchg(ptr, next_val, .Release),
+        .AcqRel => @atomic_rmw_xchg(ptr, next_val, .AcqRel),
+        .SeqCst => @atomic_rmw_xchg(ptr, next_val, .SeqCst),
+    };
+}
+
+/| Dispatches a runtime `Ordering` to the corresponding constant-ordering `@atomic_rmw_add` intrinsic.
+unsafe fn atomic_add_cell[T: Copy](ptr: *mut T, delta: T, order: Ordering, /): T {
+    return match order {
+        .Relaxed => @atomic_rmw_add(ptr, delta, .Relaxed),
+        .Acquire => @atomic_rmw_add(ptr, delta, .Acquire),
+        .Release => @atomic_rmw_add(ptr, delta, .Release),
+        .AcqRel => @atomic_rmw_add(ptr, delta, .AcqRel),
+        .SeqCst => @atomic_rmw_add(ptr, delta, .SeqCst),
+    };
+}
+
+/| Dispatches a runtime `Ordering` to the corresponding constant-ordering `@atomic_rmw_sub` intrinsic.
+unsafe fn atomic_sub_cell[T: Copy](ptr: *mut T, delta: T, order: Ordering, /): T {
+    return match order {
+        .Relaxed => @atomic_rmw_sub(ptr, delta, .Relaxed),
+        .Acquire => @atomic_rmw_sub(ptr, delta, .Acquire),
+        .Release => @atomic_rmw_sub(ptr, delta, .Release),
+        .AcqRel => @atomic_rmw_sub(ptr, delta, .AcqRel),
+        .SeqCst => @atomic_rmw_sub(ptr, delta, .SeqCst),
+    };
+}
+
+/| Dispatches runtime `(success, failure)` orderings to the 9 canonical LLVM/C11 `@atomic_cmpxchg` pairs.
+unsafe fn atomic_cmpxchg_cell[T: Copy](
+    ptr: *mut T,
+    current_val: T,
+    desired_val: T,
+    success: Ordering,
+    failure: Ordering,
+    is_weak: bool,
+    /,
+): (T, bool) {
+    return match failure {
+        .SeqCst => @atomic_cmpxchg(ptr, current_val, desired_val, .SeqCst, .SeqCst, is_weak),
+        .Acquire | .AcqRel => match success {
+            .Relaxed | .Acquire => @atomic_cmpxchg(
+                ptr,
+                current_val,
+                desired_val,
+                .Acquire,
+                .Acquire,
+                is_weak,
+            ),
+            .Release | .AcqRel => @atomic_cmpxchg(
+                ptr,
+                current_val,
+                desired_val,
+                .AcqRel,
+                .Acquire,
+                is_weak,
+            ),
+            .SeqCst => @atomic_cmpxchg(ptr, current_val, desired_val, .SeqCst, .Acquire, is_weak),
+        },
+        .Relaxed | .Release => match success {
+            .Relaxed => @atomic_cmpxchg(ptr, current_val, desired_val, .Relaxed, .Relaxed, is_weak),
+            .Acquire => @atomic_cmpxchg(ptr, current_val, desired_val, .Acquire, .Relaxed, is_weak),
+            .Release => @atomic_cmpxchg(ptr, current_val, desired_val, .Release, .Relaxed, is_weak),
+            .AcqRel => @atomic_cmpxchg(ptr, current_val, desired_val, .AcqRel, .Relaxed, is_weak),
+            .SeqCst => @atomic_cmpxchg(ptr, current_val, desired_val, .SeqCst, .Relaxed, is_weak),
+        },
+    };
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 impl AtomicBool {
     /| Constructs an `AtomicBool` initialized to `is_initial_set`.
     @inline @no_alloc @no_panic
     pub fn new(is_initial_set: bool, /): Self {
-        Self { inner: is_initial_set as u8 }
+        return Self { inner: is_initial_set as u8 };
     }
 
     /| Atomically loads the boolean flag with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): bool {
-        unsafe {
-            @atomic_load(&raw self.inner, order as u8) != 0
-        }
+        return unsafe {
+            atomic_load_cell(&raw self.inner, order) != 0
+        };
     }
 
     /| Atomically stores `is_next_set` into `self` with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, is_next_set: bool, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store((&raw self.inner) as *mut u8, is_next_set as u8, order as u8);
+            atomic_store_cell((&raw self.inner).cast_mut(), is_next_set as u8, order);
         }
     }
 
     /| Atomically swaps `is_next_set` into `self` and returns the previous boolean value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, is_next_set: bool, /, *, order: Ordering = .SeqCst): bool {
-        unsafe {
-            @atomic_rmw_xchg((&raw self.inner) as *mut u8, is_next_set as u8, order as u8) != 0
-        }
+        return unsafe {
+            atomic_xchg_cell((&raw self.inner).cast_mut(), is_next_set as u8, order) != 0
+        };
     }
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior flag.
@@ -100,20 +191,20 @@ impl AtomicBool {
         is_weak: bool = false,
     ): bool!bool {
         let (prev_raw, is_swapped) = unsafe {
-            @atomic_cmpxchg(
-                (&raw self.inner) as *mut u8,
+            atomic_cmpxchg_cell(
+                (&raw self.inner).cast_mut(),
                 current_val as u8,
                 desired_val as u8,
-                success as u8,
-                failure as u8,
-                is_weak as u8,
+                success,
+                failure,
+                is_weak,
             )
         };
         let prev_flag: bool = prev_raw != 0;
         if is_swapped {
             return .Ok(prev_flag);
         }
-        .Err(prev_flag)
+        return .Err(prev_flag);
     }
 }
 
@@ -121,47 +212,47 @@ impl AtomicU32 {
     /| Constructs an `AtomicU32` initialized to `initial_val`.
     @inline @no_alloc @no_panic
     pub fn new(initial_val: u32, /): Self {
-        Self { inner: initial_val }
+        return Self { inner: initial_val };
     }
 
     /| Atomically loads the `u32` value with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u32 {
-        unsafe {
-            @atomic_load(&raw self.inner, order as u8)
-        }
+        return unsafe {
+            atomic_load_cell(&raw self.inner, order)
+        };
     }
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u32, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store((&raw self.inner) as *mut u32, next_val, order as u8);
+            atomic_store_cell((&raw self.inner).cast_mut(), next_val, order);
         }
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `u32` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: u32, /, *, order: Ordering = .SeqCst): u32 {
-        unsafe {
-            @atomic_rmw_xchg((&raw self.inner) as *mut u32, next_val, order as u8)
-        }
+        return unsafe {
+            atomic_xchg_cell((&raw self.inner).cast_mut(), next_val, order)
+        };
     }
 
     /| Atomically adds `delta` to `self` and returns the previous `u32` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: u32, /, *, order: Ordering = .SeqCst): u32 {
-        unsafe {
-            @atomic_rmw_add((&raw self.inner) as *mut u32, delta, order as u8)
-        }
+        return unsafe {
+            atomic_add_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically subtracts `delta` from `self` and returns the previous `u32` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: u32, /, *, order: Ordering = .SeqCst): u32 {
-        unsafe {
-            @atomic_rmw_sub((&raw self.inner) as *mut u32, delta, order as u8)
-        }
+        return unsafe {
+            atomic_sub_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
@@ -177,19 +268,19 @@ impl AtomicU32 {
         is_weak: bool = false,
     ): u32!u32 {
         let (prev_val, is_swapped) = unsafe {
-            @atomic_cmpxchg(
-                (&raw self.inner) as *mut u32,
+            atomic_cmpxchg_cell(
+                (&raw self.inner).cast_mut(),
                 current_val,
                 desired_val,
-                success as u8,
-                failure as u8,
-                is_weak as u8,
+                success,
+                failure,
+                is_weak,
             )
         };
         if is_swapped {
             return .Ok(prev_val);
         }
-        .Err(prev_val)
+        return .Err(prev_val);
     }
 }
 
@@ -197,47 +288,47 @@ impl AtomicU64 {
     /| Constructs an `AtomicU64` initialized to `initial_val`.
     @inline @no_alloc @no_panic
     pub fn new(initial_val: u64, /): Self {
-        Self { inner: initial_val }
+        return Self { inner: initial_val };
     }
 
     /| Atomically loads the `u64` value with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u64 {
-        unsafe {
-            @atomic_load(&raw self.inner, order as u8)
-        }
+        return unsafe {
+            atomic_load_cell(&raw self.inner, order)
+        };
     }
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u64, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store((&raw self.inner) as *mut u64, next_val, order as u8);
+            atomic_store_cell((&raw self.inner).cast_mut(), next_val, order);
         }
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `u64` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: u64, /, *, order: Ordering = .SeqCst): u64 {
-        unsafe {
-            @atomic_rmw_xchg((&raw self.inner) as *mut u64, next_val, order as u8)
-        }
+        return unsafe {
+            atomic_xchg_cell((&raw self.inner).cast_mut(), next_val, order)
+        };
     }
 
     /| Atomically adds `delta` to `self` and returns the previous `u64` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: u64, /, *, order: Ordering = .SeqCst): u64 {
-        unsafe {
-            @atomic_rmw_add((&raw self.inner) as *mut u64, delta, order as u8)
-        }
+        return unsafe {
+            atomic_add_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically subtracts `delta` from `self` and returns the previous `u64` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: u64, /, *, order: Ordering = .SeqCst): u64 {
-        unsafe {
-            @atomic_rmw_sub((&raw self.inner) as *mut u64, delta, order as u8)
-        }
+        return unsafe {
+            atomic_sub_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
@@ -253,19 +344,19 @@ impl AtomicU64 {
         is_weak: bool = false,
     ): u64!u64 {
         let (prev_val, is_swapped) = unsafe {
-            @atomic_cmpxchg(
-                (&raw self.inner) as *mut u64,
+            atomic_cmpxchg_cell(
+                (&raw self.inner).cast_mut(),
                 current_val,
                 desired_val,
-                success as u8,
-                failure as u8,
-                is_weak as u8,
+                success,
+                failure,
+                is_weak,
             )
         };
         if is_swapped {
             return .Ok(prev_val);
         }
-        .Err(prev_val)
+        return .Err(prev_val);
     }
 }
 
@@ -273,47 +364,47 @@ impl AtomicUsize {
     /| Constructs an `AtomicUsize` initialized to `initial_val`.
     @inline @no_alloc @no_panic
     pub fn new(initial_val: usize, /): Self {
-        Self { inner: initial_val }
+        return Self { inner: initial_val };
     }
 
     /| Atomically loads the `usize` value with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): usize {
-        unsafe {
-            @atomic_load(&raw self.inner, order as u8)
-        }
+        return unsafe {
+            atomic_load_cell(&raw self.inner, order)
+        };
     }
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: usize, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store((&raw self.inner) as *mut usize, next_val, order as u8);
+            atomic_store_cell((&raw self.inner).cast_mut(), next_val, order);
         }
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `usize` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: usize, /, *, order: Ordering = .SeqCst): usize {
-        unsafe {
-            @atomic_rmw_xchg((&raw self.inner) as *mut usize, next_val, order as u8)
-        }
+        return unsafe {
+            atomic_xchg_cell((&raw self.inner).cast_mut(), next_val, order)
+        };
     }
 
     /| Atomically adds `delta` to `self` and returns the previous `usize` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: usize, /, *, order: Ordering = .SeqCst): usize {
-        unsafe {
-            @atomic_rmw_add((&raw self.inner) as *mut usize, delta, order as u8)
-        }
+        return unsafe {
+            atomic_add_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically subtracts `delta` from `self` and returns the previous `usize` value.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: usize, /, *, order: Ordering = .SeqCst): usize {
-        unsafe {
-            @atomic_rmw_sub((&raw self.inner) as *mut usize, delta, order as u8)
-        }
+        return unsafe {
+            atomic_sub_cell((&raw self.inner).cast_mut(), delta, order)
+        };
     }
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
@@ -329,27 +420,39 @@ impl AtomicUsize {
         is_weak: bool = false,
     ): usize!usize {
         let (prev_val, is_swapped) = unsafe {
-            @atomic_cmpxchg(
-                (&raw self.inner) as *mut usize,
+            atomic_cmpxchg_cell(
+                (&raw self.inner).cast_mut(),
                 current_val,
                 desired_val,
-                success as u8,
-                failure as u8,
-                is_weak as u8,
+                success,
+                failure,
+                is_weak,
             )
         };
         if is_swapped {
             return .Ok(prev_val);
         }
-        .Err(prev_val)
+        return .Err(prev_val);
     }
 }
 
-/| Emits a hardware and compiler atomic memory fence (`default: .SeqCst`).
+/| Emits a hardware and compiler atomic memory fence (`default: .SeqCst`; `.Relaxed` is a no-op).
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
 pub fn fence(*, order: Ordering = .SeqCst) {
-    unsafe {
-        @atomic_fence(order as u8);
+    match order {
+        .Relaxed => {},
+        .Acquire => unsafe {
+            @atomic_fence(.Acquire);
+        },
+        .Release => unsafe {
+            @atomic_fence(.Release);
+        },
+        .AcqRel => unsafe {
+            @atomic_fence(.AcqRel);
+        },
+        .SeqCst => unsafe {
+            @atomic_fence(.SeqCst);
+        },
     }
 }
 

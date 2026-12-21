@@ -249,6 +249,16 @@ pub const FnRegionSummary = extern struct {
     pub const INFERRED_ASYNC_NON_SEND_BIT: u16 = 1 << 13;
     /// High-bit flag in `inferred_effects_bits` / `direct_effects_bits` tracking unrouted raw host FFI calls (`W0332`).
     pub const INFERRED_RAW_SIM_BYPASS_BIT: u16 = 1 << 14;
+    /// High-bit flag in `inferred_effects_bits` proving all non-`fs` `comptime`-forbidden bits came solely
+    /// from passive `.reify_fn_addr` / `.reify_vtable` pointers (`ADR-26D`).
+    pub const INFERRED_REIFY_ONLY_NON_FS_CAP_BIT: u16 = 1 << 15;
+    /// High-bit flag in `direct_effects_bits` proving any `fs` bit in `inferred_effects_bits` came solely
+    /// from passive `.reify_fn_addr` / `.reify_vtable` pointers (`ADR-26D`).
+    pub const DIRECT_REIFY_ONLY_FS_CAP_BIT: u16 = 1 << 15;
+    /// Non-`fs` host capabilities unconditionally forbidden from executing during `comptime` (`E0325`).
+    pub const NON_FS_COMPTIME_FORBIDDEN_BITS: u16 =
+        (EffectCapabilityMask.LOCKFILE_CAP_BITS & ~symbol_resolver.CapabilityBits.FS) |
+        EffectCapabilityMask.INDIRECT_OPAQUE_BIT;
 
     comptime {
         std.debug.assert(@sizeOf(FnRegionSummary) == 40);
@@ -258,6 +268,18 @@ pub const FnRegionSummary = extern struct {
     /// Decodes the transitive `EffectCapabilityMask`.
     pub inline fn inferredEffects(self: FnRegionSummary) EffectCapabilityMask {
         return EffectCapabilityMask.fromBits(self.inferred_effects_bits);
+    }
+
+    /// Decodes the transitive executed `EffectCapabilityMask` (stripping passive `.data.rel.ro` reify-only host pointer bits).
+    pub inline fn executedEffects(self: FnRegionSummary) EffectCapabilityMask {
+        var eff = self.inferredEffects();
+        if ((self.inferred_effects_bits & INFERRED_REIFY_ONLY_NON_FS_CAP_BIT) != 0) {
+            eff = eff.withoutBits(NON_FS_COMPTIME_FORBIDDEN_BITS);
+        }
+        if ((self.direct_effects_bits & DIRECT_REIFY_ONLY_FS_CAP_BIT) != 0) {
+            eff.fs = false;
+        }
+        return eff;
     }
 
     /// Updates the transitive `EffectCapabilityMask` while preserving high-bit concurrency flags.
@@ -330,11 +352,23 @@ pub const WitnessEdgeMeta = packed struct(u32) {
     forwarded_arg_ordinal: u4 = 0,
     /// Direct or site-instantiated `EffectCapabilityMask` bits introduced at this edge (`bits 8..23`).
     edge_effects_bits: u16 = 0,
-    /// Reserved zero bits keeping `WitnessEdgeMeta` at `32` bits (`bits 24..31`).
-    _reserved: u8 = 0,
+    /// `true` when non-`fs` `comptime`-forbidden bits in `edge_effects_bits` came strictly from passive reification (`bit 24`).
+    is_reify_only_non_fs: bool = false,
+    /// `true` when `fs` in `edge_effects_bits` came strictly from passive reification (`bit 25`).
+    is_reify_only_fs: bool = false,
+    /// Reserved zero bits keeping `WitnessEdgeMeta` at `32` bits (`bits 26..31`).
+    _reserved: u6 = 0,
 
     comptime {
         std.debug.assert(@sizeOf(WitnessEdgeMeta) == 4);
+    }
+
+    /// Returns `edge_effects_bits` with passive reify-only host capability bits masked out (`E0325`).
+    pub inline fn executedEffectsBits(self: WitnessEdgeMeta) u16 {
+        var bits = self.edge_effects_bits;
+        if (self.is_reify_only_non_fs) bits &= ~FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS;
+        if (self.is_reify_only_fs) bits &= ~symbol_resolver.CapabilityBits.FS;
+        return bits;
     }
 
     /// Encodes `self` as a `u32`.
@@ -439,12 +473,79 @@ pub const FnSummaryStore = struct {
         return self.summaries[slot];
     }
 
+    /// Computes transitive executed effect bits reachable from `root_slot`, excluding non-invoked
+    /// `.reify_fn_addr` / `.reify_vtable` data pointers (`ADR-26D`).
+    pub fn computeExecutedEffectsBits(
+        self: *const FnSummaryStore,
+        allocator: std.mem.Allocator,
+        root_slot: u32,
+    ) !u16 {
+        const fn_count = self.summaries.len;
+        if (root_slot >= fn_count) return 0;
+
+        const is_visited = try allocator.alloc(bool, fn_count);
+        defer allocator.free(is_visited);
+        @memset(is_visited, false);
+
+        const queue = try allocator.alloc(u32, fn_count);
+        defer allocator.free(queue);
+        var q_head: usize = 0;
+        var q_tail: usize = 0;
+
+        is_visited[root_slot] = true;
+        queue[q_tail] = root_slot;
+        q_tail += 1;
+
+        var executed_bits: u16 = 0;
+        while (q_head < q_tail) : (q_head += 1) {
+            const cur_slot = queue[q_head];
+            executed_bits |= self.summaries[cur_slot].direct_effects_bits;
+            for (self.getEdges(cur_slot)) |edge| {
+                const edge_meta = edge.meta();
+                if (edge_meta.edge_kind == .reify_fn_addr or edge_meta.edge_kind == .reify_vtable) {
+                    continue;
+                }
+                if (self.node_key_to_slot.get(edge.callee_def)) |next_slot| {
+                    if (!is_visited[next_slot]) {
+                        is_visited[next_slot] = true;
+                        queue[q_tail] = next_slot;
+                        q_tail += 1;
+                    }
+                } else {
+                    executed_bits |= edge_meta.executedEffectsBits();
+                }
+            }
+        }
+        return executed_bits;
+    }
+
     /// Reconstructs a deterministic minimum-hop witness path from `root_slot` to a `forbidden_mask` source.
     pub fn reconstructShortestWitness(
         self: *const FnSummaryStore,
         allocator: std.mem.Allocator,
         root_slot: u32,
         forbidden_mask: u16,
+    ) ![]WitnessStep {
+        return self.reconstructShortestWitnessMode(allocator, root_slot, forbidden_mask, true);
+    }
+
+    /// Reconstructs a deterministic minimum-hop executed witness path excluding passive `.reify_fn_addr` / `.reify_vtable` edges (`E0325`).
+    pub fn reconstructShortestExecutedWitness(
+        self: *const FnSummaryStore,
+        allocator: std.mem.Allocator,
+        root_slot: u32,
+        forbidden_mask: u16,
+    ) ![]WitnessStep {
+        return self.reconstructShortestWitnessMode(allocator, root_slot, forbidden_mask, false);
+    }
+
+    /// Reconstructs a deterministic minimum-hop witness path from `root_slot`, optionally including `.reify_fn_addr` / `.reify_vtable` edges.
+    fn reconstructShortestWitnessMode(
+        self: *const FnSummaryStore,
+        allocator: std.mem.Allocator,
+        root_slot: u32,
+        forbidden_mask: u16,
+        include_reify: bool,
     ) ![]WitnessStep {
         const fn_count = self.summaries.len;
         if (root_slot >= fn_count or forbidden_mask == 0) {
@@ -482,14 +583,20 @@ pub const FnSummaryStore = struct {
 
             for (self.getEdges(cur_slot)) |edge| {
                 const edge_meta = edge.meta();
-                const eff_forbidden: u16 = if (edge_meta.edge_kind == .reify_fn_addr or
-                    edge_meta.edge_kind == .reify_vtable)
+                const is_reify = edge_meta.edge_kind == .reify_fn_addr or
+                    edge_meta.edge_kind == .reify_vtable;
+                if (is_reify and !include_reify) continue;
+                const eff_forbidden: u16 = if (is_reify)
                     (forbidden_mask & EffectCapabilityMask.LOCKFILE_CAP_BITS)
                 else
                     forbidden_mask;
                 if (eff_forbidden == 0) continue;
 
-                if ((edge_meta.edge_effects_bits & eff_forbidden) != 0) {
+                const edge_check_bits: u16 = if (include_reify)
+                    edge_meta.edge_effects_bits
+                else
+                    edge_meta.executedEffectsBits();
+                if ((edge_check_bits & eff_forbidden) != 0) {
                     const maybe_callee = self.node_key_to_slot.get(edge.callee_def) orelse mir.NONE_U32;
                     if (maybe_callee == mir.NONE_U32 or
                         (self.summaries[maybe_callee].direct_effects_bits & eff_forbidden) != 0 or
@@ -504,7 +611,7 @@ pub const FnSummaryStore = struct {
 
                 const next_slot = self.node_key_to_slot.get(edge.callee_def) orelse continue;
                 const next_sum = self.summaries[next_slot];
-                if ((next_sum.inferred_effects_bits & eff_forbidden) == 0) continue;
+                if (include_reify and (next_sum.inferred_effects_bits & eff_forbidden) == 0) continue;
                 if (is_root_self_culprit) continue;
 
                 if ((next_sum.direct_effects_bits & eff_forbidden) != 0 or
@@ -2415,7 +2522,9 @@ fn isCallSliceTypeAstTag(tag: syntax_arenas.AstTag) bool {
         .ptr_type,
         .optional_type,
         .result_type,
-        .refined_type,
+        .assoc_type_arg,
+        .reified_type,
+        .bit_field_subwidth_type,
         .fn_type,
         .closure_type,
         .mode_type,
@@ -4111,18 +4220,43 @@ fn findDirectSimPtrToIntInBody(
     const inst_count = body.insts.len;
     for (0..inst_count) |inst_i| {
         const inst = body.getInst(MirValueId.fromInt(@intCast(inst_i)));
-        if (inst.op != .unary_op or inst.flags.is_synthetic) continue;
-        const uop: UnaryOpKind = @fromBackingInt(@intCast(inst.aux_u16));
-        if (uop != .ptr_cast) continue;
-        const dst_ty = pool.unwrapUnderlyingType(inst.type_id);
-        if (dst_ty.isError() or !dst_ty.isIntegerPrimitive()) continue;
+        var raw_src_id: ?u32 = null;
+        if (inst.op == .unary_op and !inst.flags.is_synthetic) {
+            const uop: UnaryOpKind = @fromBackingInt(@intCast(inst.aux_u16));
+            if (uop == .ptr_cast) {
+                const dst_ty = pool.unwrapUnderlyingType(inst.type_id);
+                if (!dst_ty.isError() and dst_ty.isIntegerPrimitive()) {
+                    raw_src_id = inst.operands.lhs;
+                }
+            }
+        } else if (inst.op == .intrinsic_op) {
+            const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+            if (ikind == .ptr_addr and inst.operands.rhs >= 1 and
+                inst.operands.lhs < body.extra_args.items.len)
+            {
+                raw_src_id = body.extra_args.items[inst.operands.lhs];
+            }
+        }
+        const unwrapped_src_id = raw_src_id orelse continue;
 
-        const src_id = peelCopyValId(body, inst.operands.lhs);
+        const src_id = peelCopyValId(body, unwrapped_src_id);
         if (src_id >= inst_count) continue;
         const src_inst = body.getInst(MirValueId.fromInt(src_id));
         if (src_inst.op == .const_scalar) continue;
         if (src_inst.op == .unary_op and @as(UnaryOpKind, @fromBackingInt(@intCast(src_inst.aux_u16))) == .ptr_cast) {
             const inner_id = peelCopyValId(body, src_inst.operands.lhs);
+            if (inner_id < inst_count) {
+                const inner_inst = body.getInst(MirValueId.fromInt(inner_id));
+                const inner_ty = pool.unwrapUnderlyingType(inner_inst.type_id);
+                if (inner_inst.op == .const_scalar or (!inner_ty.isError() and inner_ty.isIntegerPrimitive())) {
+                    continue;
+                }
+            }
+        } else if (src_inst.op == .intrinsic_op and
+            @as(MirIntrinsicKind, @fromBackingInt(src_inst.aux_u16)) == .ptr_from_addr and
+            src_inst.operands.rhs >= 1 and src_inst.operands.lhs < body.extra_args.items.len)
+        {
+            const inner_id = peelCopyValId(body, body.extra_args.items[src_inst.operands.lhs]);
             if (inner_id < inst_count) {
                 const inner_inst = body.getInst(MirValueId.fromInt(inner_id));
                 const inner_ty = pool.unwrapUnderlyingType(inner_inst.type_id);
@@ -4911,7 +5045,71 @@ const SccSchedule = struct {
     }
 };
 
-/// Extracts the `trait_sym` `SymbolIndex` when `raw_ty` is `dyn Trait`, `&dyn Trait`, `&mut dyn Trait`, or `*dyn Trait`.
+/// Collects up to `out_buf.len` trait `SymbolIndex`es from `dyn Trait` or `dyn (TraitA & TraitB)` (peeling refs, raw ptrs, and `OwnPtr`).
+fn collectDynTraitSymbols(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    raw_ty: TypeId,
+    out_buf: []SymbolIndex,
+) usize {
+    if (raw_ty.isError() or out_buf.len == 0) return 0;
+    var cur_ty = pool.unwrapUnderlyingType(raw_ty);
+    if (cur_ty.isError()) return 0;
+    var cur_node = pool.getNode(cur_ty);
+    if (cur_node.tag == .ref_ty or cur_node.tag == .mut_ref_ty or cur_node.tag == .raw_ptr_ty) {
+        cur_ty = pool.unwrapUnderlyingType(TypeId.fromInt(cur_node.lhs));
+        if (cur_ty.isError()) return 0;
+        cur_node = pool.getNode(cur_ty);
+    } else if (cur_node.tag == .struct_ty) {
+        const owner_idx = SymbolIndex.fromInt(cur_node.rhs);
+        if (!owner_idx.isNone() and owner_idx.asInt() < sym_table.symbols.items.len and
+            type_system.isStdCoreOrBuiltinSymbol(sym_table, sym_table.getSymbol(owner_idx).*) and
+            std.mem.eql(u8, sym_table.getSymbol(owner_idx).name_text, "OwnPtr"))
+        {
+            const gen_args = pool.getGenericTypeArgs(cur_ty);
+            if (gen_args.len == 1) {
+                cur_ty = pool.unwrapUnderlyingType(TypeId.fromInt(gen_args[0]));
+                if (cur_ty.isError()) return 0;
+                cur_node = pool.getNode(cur_ty);
+            }
+        }
+    }
+    if (cur_node.tag != .dyn_trait_ty) return 0;
+    const inner_ty = pool.unwrapUnderlyingType(TypeId.fromInt(cur_node.lhs));
+    if (inner_ty.isError()) return 0;
+    const inner_node = pool.getNode(inner_ty);
+    if (inner_node.tag == .trait_ty) {
+        const trait_sym = SymbolIndex.fromInt(inner_node.rhs);
+        if (trait_sym.isNone()) return 0;
+        out_buf[0] = trait_sym;
+        return 1;
+    }
+    if (inner_node.tag == .user_group) {
+        if (pool.getUserGroupView(inner_ty)) |group_view| {
+            var count: usize = 0;
+            const member_lists = [2][]const u32{ group_view.exact_members, group_view.tilde_members };
+            for (member_lists) |member_list| {
+                for (member_list) |raw_member| {
+                    if (count >= out_buf.len) break;
+                    const mem_ty = pool.unwrapUnderlyingType(TypeId.fromInt(raw_member));
+                    if (mem_ty.isError()) continue;
+                    const mem_node = pool.getNode(mem_ty);
+                    if (mem_node.tag == .trait_ty) {
+                        const trait_sym = SymbolIndex.fromInt(mem_node.rhs);
+                        if (!trait_sym.isNone()) {
+                            out_buf[count] = trait_sym;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return count;
+        }
+    }
+    return 0;
+}
+
+/// Extracts the primary `trait_sym` `SymbolIndex` when `raw_ty` is `dyn …`, `&[mut] dyn …`, `*[mut] dyn …`, or `OwnPtr[dyn …]`.
 fn extractDynTraitSymbol(pool: *const InternPool, raw_ty: TypeId) ?SymbolIndex {
     if (raw_ty.isError()) return null;
     var cur_ty = pool.unwrapUnderlyingType(raw_ty);
@@ -4926,9 +5124,27 @@ fn extractDynTraitSymbol(pool: *const InternPool, raw_ty: TypeId) ?SymbolIndex {
     const trait_ty = pool.unwrapUnderlyingType(TypeId.fromInt(cur_node.lhs));
     if (trait_ty.isError()) return null;
     const trait_node = pool.getNode(trait_ty);
-    if (trait_node.tag != .trait_ty) return null;
-    const trait_sym = SymbolIndex.fromInt(trait_node.rhs);
-    return if (trait_sym.isNone()) null else trait_sym;
+    if (trait_node.tag == .trait_ty) {
+        const trait_sym = SymbolIndex.fromInt(trait_node.rhs);
+        return if (trait_sym.isNone()) null else trait_sym;
+    }
+    if (trait_node.tag == .user_group) {
+        if (pool.getUserGroupView(trait_ty)) |group_view| {
+            const member_lists = [2][]const u32{ group_view.exact_members, group_view.tilde_members };
+            for (member_lists) |member_list| {
+                for (member_list) |raw_member| {
+                    const mem_ty = pool.unwrapUnderlyingType(TypeId.fromInt(raw_member));
+                    if (mem_ty.isError()) continue;
+                    const mem_node = pool.getNode(mem_ty);
+                    if (mem_node.tag == .trait_ty) {
+                        const trait_sym = SymbolIndex.fromInt(mem_node.rhs);
+                        if (!trait_sym.isNone()) return trait_sym;
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Extracts the concrete nominal `SymbolIndex` (`struct`, `enum`, `union`) behind `raw_ty` or a reference/pointer to it.
@@ -7164,21 +7380,27 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             const uop: UnaryOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
                             const src_p = val_prov[inst.operands.lhs];
                             if (uop == .ptr_cast or uop == .bitcast_op or uop == .ssa_variant_payload) {
-                                next_p = try ValueProvenance.merge(next_p, src_p, arena_alloc);
-                                const dst_unwrapped = pool.unwrapUnderlyingType(inst.type_id);
-                                if (!dst_unwrapped.isError() and pool.getNode(dst_unwrapped).tag == .raw_ptr_ty) {
-                                    next_p.loan_mask = DenseBitSet.EMPTY;
-                                    if (next_p.raw_ptr_state == .unknown_or_non_ptr) {
-                                        const src_ty = pool.unwrapUnderlyingType(
-                                            body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id,
-                                        );
-                                        if (!src_ty.isError() and
-                                            (pool.getNode(src_ty).tag == .ref_ty or pool.getNode(src_ty).tag == .mut_ref_ty))
-                                        {
-                                            next_p.raw_ptr_state = .valid_live;
-                                            next_p.raw_ptr_local = src_p.origin_local;
-                                        } else {
-                                            next_p.raw_ptr_state = .maybe_null;
+                                const should_inherit_prov = if (uop == .ssa_variant_payload)
+                                    shouldPropagateCarrierOrScopedAllocProv(body, pool, sym_table, inst.type_id, src_p)
+                                else
+                                    true;
+                                if (should_inherit_prov) {
+                                    next_p = try ValueProvenance.merge(next_p, src_p, arena_alloc);
+                                    const dst_unwrapped = pool.unwrapUnderlyingType(inst.type_id);
+                                    if (!dst_unwrapped.isError() and pool.getNode(dst_unwrapped).tag == .raw_ptr_ty) {
+                                        next_p.loan_mask = DenseBitSet.EMPTY;
+                                        if (next_p.raw_ptr_state == .unknown_or_non_ptr) {
+                                            const src_ty = pool.unwrapUnderlyingType(
+                                                body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id,
+                                            );
+                                            if (!src_ty.isError() and
+                                                (pool.getNode(src_ty).tag == .ref_ty or pool.getNode(src_ty).tag == .mut_ref_ty))
+                                            {
+                                                next_p.raw_ptr_state = .valid_live;
+                                                next_p.raw_ptr_local = src_p.origin_local;
+                                            } else {
+                                                next_p.raw_ptr_state = .maybe_null;
+                                            }
                                         }
                                     }
                                 }
@@ -7300,10 +7522,13 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         if (inst.operands.lhs < body.places.items.len) {
                             const place_rec = body.places.items[inst.operands.lhs];
                             if (place_rec.base < local_count and
-                                (hasProvenanceCarrier(pool, sym_table, inst.type_id) or
-                                    ((local_prov[place_rec.base].max_depth >= DEPTH_FN_FRAME or
-                                        local_prov[place_rec.base].scratch_mask != 0) and
-                                        isContextAllocCarrier(pool, sym_table, inst.type_id))))
+                                shouldPropagateCarrierOrScopedAllocProv(
+                                    body,
+                                    pool,
+                                    sym_table,
+                                    inst.type_id,
+                                    local_prov[place_rec.base],
+                                ))
                             {
                                 next_p = try ValueProvenance.merge(
                                     next_p,
@@ -7352,7 +7577,16 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                 const elem_len = inst.operands.rhs & 0xFFFF;
                                 for (body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + elem_len]) |v_raw| {
                                     if (v_raw < inst_count) {
-                                        next_p = try ValueProvenance.merge(next_p, val_prov[v_raw], arena_alloc);
+                                        const pay_ty = body.getInst(MirValueId.fromInt(v_raw)).type_id;
+                                        if (shouldPropagateCarrierOrScopedAllocProv(
+                                            body,
+                                            pool,
+                                            sym_table,
+                                            pay_ty,
+                                            val_prov[v_raw],
+                                        )) {
+                                            next_p = try ValueProvenance.merge(next_p, val_prov[v_raw], arena_alloc);
+                                        }
                                     }
                                 }
                             },
@@ -7378,10 +7612,13 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     },
                     .aggregate_extract => {
                         if (inst.operands.lhs < inst_count and
-                            (hasProvenanceCarrier(pool, sym_table, inst.type_id) or
-                                ((val_prov[inst.operands.lhs].max_depth >= DEPTH_FN_FRAME or
-                                    val_prov[inst.operands.lhs].scratch_mask != 0) and
-                                    isContextAllocCarrier(pool, sym_table, inst.type_id))))
+                            shouldPropagateCarrierOrScopedAllocProv(
+                                body,
+                                pool,
+                                sym_table,
+                                inst.type_id,
+                                val_prov[inst.operands.lhs],
+                            ))
                         {
                             next_p = try ValueProvenance.merge(next_p, val_prov[inst.operands.lhs], arena_alloc);
                         }
@@ -7403,7 +7640,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             ikind == .from_bytes or ikind == .subslice_make or
                             ikind == .slice_split_at or ikind == .soa_vec_as_slice or
                             ikind == .soa_vec_col_slice or ikind == .slice_from_raw_parts or
-                            ikind == .str_from_utf8_unchecked)
+                            ikind == .str_from_utf8_unchecked or ikind == .slice_unchecked_ptr_at or
+                            ikind == .ptr_with_addr or ikind == .ptr_from_addr or
+                            ikind == .ptr_addr or ikind == .dyn_coerce)
                         {
                             if (inst.operands.rhs > 0 and inst.operands.lhs < body.extra_args.items.len) {
                                 const src_v = body.extra_args.items[inst.operands.lhs];
@@ -7411,9 +7650,49 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     next_p = try ValueProvenance.merge(next_p, val_prov[src_v], arena_alloc);
                                 }
                             }
+                            if (ikind == .ptr_from_addr or ikind == .ptr_with_addr) {
+                                next_p.loan_mask = DenseBitSet.EMPTY;
+                                if (next_p.raw_ptr_state == .unknown_or_non_ptr) {
+                                    next_p.raw_ptr_state = .maybe_null;
+                                }
+                            }
                             const minted = inst_minted_loan[val_idx];
                             if (minted != mir.NONE_U32) {
                                 try setLoanBitAlloc(&next_p.loan_mask, minted, loan_count, arena_alloc);
+                            }
+                        } else if (ikind == .place_replace) {
+                            if (inst.operands.lhs < body.places.items.len) {
+                                const place_rec = body.places.items[inst.operands.lhs];
+                                if (place_rec.base < local_count) {
+                                    if (shouldPropagateCarrierOrScopedAllocProv(
+                                        body,
+                                        pool,
+                                        sym_table,
+                                        inst.type_id,
+                                        local_prov[place_rec.base],
+                                    )) {
+                                        next_p = try ValueProvenance.merge(
+                                            next_p,
+                                            local_prov[place_rec.base],
+                                            arena_alloc,
+                                        );
+                                    }
+                                    if (inst.operands.rhs < inst_count) {
+                                        const projs = body.getPlaceProjections(PlaceId.fromInt(inst.operands.lhs));
+                                        const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
+                                        if (!has_leading_deref) {
+                                            const merged_loc = try ValueProvenance.merge(
+                                                local_prov[place_rec.base],
+                                                val_prov[inst.operands.rhs],
+                                                arena_alloc,
+                                            );
+                                            if (!ValueProvenance.eql(merged_loc, local_prov[place_rec.base])) {
+                                                local_prov[place_rec.base] = merged_loc;
+                                                has_prov_changed = true;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else if (ikind == .soa_vec_new) {
                             if (inst.operands.rhs > 0 and inst.operands.lhs < body.extra_args.items.len) {
@@ -7519,7 +7798,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         config,
                     );
                     const is_raw_ptr_only_ret = isBareOrWrappedRawPtrType(pool, sym_table, call_site.ret_ty, 0);
-            const has_ret_prov = !is_raw_ptr_only_ret and hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
+                    const has_ret_prov = !is_raw_ptr_only_ret and hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
                     var ret_mask: u64 = if (callee_sum_opt) |csum|
                         csum.ret_provenance_mask
                     else if (has_ret_prov)
@@ -8874,6 +9153,29 @@ fn isContextAllocCarrier(pool: *const InternPool, sym_table: *const SymbolTable,
         &alloc_memo,
         &prov_memo,
     );
+}
+
+/// Returns `true` when `val_ty` carries pointer/reference provenance or `src_prov` ties to a scoped `Arena`/`Allocator`/`Context` (`ADR-26E`).
+fn shouldPropagateCarrierOrScopedAllocProv(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    val_ty: TypeId,
+    src_prov: ValueProvenance,
+) bool {
+    if (hasProvenanceCarrier(pool, sym_table, val_ty)) return true;
+    if ((src_prov.max_depth < DEPTH_FN_FRAME and src_prov.scratch_mask == 0) or
+        !isContextAllocCarrier(pool, sym_table, val_ty))
+    {
+        return false;
+    }
+    if (src_prov.scratch_mask != 0 or src_prov.origin_local.isNone()) return true;
+    const orig_idx = src_prov.origin_local.asInt();
+    if (orig_idx >= body.locals.items.len) return true;
+    const orig_ty = body.locals.items[orig_idx].type_id;
+    return isArenaType(pool, sym_table, orig_ty) or
+        isAllocatorType(pool, sym_table, orig_ty) or
+        type_system.isContextType(pool, sym_table, orig_ty);
 }
 
 /// Bounded recursive check returning the 3-bit handle mask (`Logger`/`DiagSink`/`CancelToken`) carried by `raw_val_ty`.
@@ -10321,19 +10623,40 @@ fn detectRawPtrNullGuard(
     const extractLoadedPtrLocal = struct {
         //! Local helper extracting the unprojected raw-pointer `LocalId` index loaded by `val_raw`.
 
-        /// Returns `pl_rec.base` when `val_raw` loads directly from a `.raw_ptr_ty` local slot.
+        /// Returns `pl_rec.base` when `val_raw` loads directly (or through `.cast`/`.addr`) from a `.raw_ptr_ty` local slot.
         fn check(body_ref: *const MirBody, pool_ref: *const InternPool, val_raw: u32) ?u32 {
-            if (val_raw >= body_ref.insts.len) return null;
-            var cur = body_ref.getInst(MirValueId.fromInt(val_raw));
-            if (cur.op == .copy_val and cur.operands.lhs < body_ref.insts.len) {
-                cur = body_ref.getInst(MirValueId.fromInt(cur.operands.lhs));
+            var cur_raw = val_raw;
+            var peel_hops: u8 = 0;
+            while (cur_raw < body_ref.insts.len and peel_hops < 8) : (peel_hops += 1) {
+                const cur = body_ref.getInst(MirValueId.fromInt(cur_raw));
+                if (cur.op == .copy_val) {
+                    cur_raw = cur.operands.lhs;
+                    continue;
+                }
+                if (cur.op == .unary_op) {
+                    const uop: UnaryOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(cur.aux_u16))));
+                    if (uop == .ptr_cast or uop == .int_zext or
+                        uop == .int_sext or uop == .int_trunc)
+                    {
+                        cur_raw = cur.operands.lhs;
+                        continue;
+                    }
+                }
+                if (cur.op == .intrinsic_op and cur.aux_u16 == @backingInt(MirIntrinsicKind.ptr_addr)) {
+                    cur_raw = if (cur.operands.rhs >= 1 and cur.operands.lhs < body_ref.extra_args.items.len)
+                        body_ref.extra_args.items[cur.operands.lhs]
+                    else
+                        cur.operands.lhs;
+                    continue;
+                }
+                if (cur.op != .place_load or cur.operands.lhs >= body_ref.places.items.len) return null;
+                const pl_rec = body_ref.places.items[cur.operands.lhs];
+                if (pl_rec.proj_len != 0 or pl_rec.base >= body_ref.locals.items.len) return null;
+                const unwrapped = pool_ref.unwrapUnderlyingType(body_ref.locals.items[pl_rec.base].type_id);
+                if (unwrapped.isError() or pool_ref.getNode(unwrapped).tag != .raw_ptr_ty) return null;
+                return pl_rec.base;
             }
-            if (cur.op != .place_load or cur.operands.lhs >= body_ref.places.items.len) return null;
-            const pl_rec = body_ref.places.items[cur.operands.lhs];
-            if (pl_rec.proj_len != 0 or pl_rec.base >= body_ref.locals.items.len) return null;
-            const unwrapped = pool_ref.unwrapUnderlyingType(body_ref.locals.items[pl_rec.base].type_id);
-            if (unwrapped.isError() or pool_ref.getNode(unwrapped).tag != .raw_ptr_ty) return null;
-            return pl_rec.base;
+            return null;
         }
     }.check;
 
@@ -10344,6 +10667,23 @@ fn detectRawPtrNullGuard(
             inst.operands.lhs;
         if (extractLoadedPtrLocal(body, pool, ptr_arg)) |lid_idx| {
             return .{ .local_idx = lid_idx, .is_nonnull_on_then = invert };
+        }
+        return null;
+    }
+    if (inst.op == .intrinsic_op and inst.aux_u16 == @backingInt(MirIntrinsicKind.ptr_eq) and
+        inst.operands.rhs == 2 and inst.operands.lhs + 1 < body.extra_args.items.len)
+    {
+        const eq_lhs = body.extra_args.items[inst.operands.lhs];
+        const eq_rhs = body.extra_args.items[inst.operands.lhs + 1];
+        if (isZeroPtrConst(body, eq_rhs)) {
+            if (extractLoadedPtrLocal(body, pool, eq_lhs)) |lid_idx| {
+                return .{ .local_idx = lid_idx, .is_nonnull_on_then = invert };
+            }
+        }
+        if (isZeroPtrConst(body, eq_lhs)) {
+            if (extractLoadedPtrLocal(body, pool, eq_rhs)) |lid_idx| {
+                return .{ .local_idx = lid_idx, .is_nonnull_on_then = invert };
+            }
         }
         return null;
     }
@@ -10385,11 +10725,21 @@ fn resolveValueFfiSlot(
         if (inst.op == .unary_op) {
             const uop: UnaryOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
             if (uop == .ptr_cast or uop == .bitcast_op or uop == .ssa_variant_payload or
-                (is_allowing_int_cast and (uop == .int_zext or uop == .int_sext or uop == .int_trunc)))
+                (is_allowing_int_cast and
+                    (uop == .int_zext or uop == .int_sext or uop == .int_trunc)))
             {
                 cur_val = inst.operands.lhs;
                 continue;
             }
+        }
+        if (is_allowing_int_cast and inst.op == .intrinsic_op and
+            inst.aux_u16 == @backingInt(MirIntrinsicKind.ptr_addr))
+        {
+            cur_val = if (inst.operands.rhs >= 1 and inst.operands.lhs < body.extra_args.items.len)
+                body.extra_args.items[inst.operands.lhs]
+            else
+                inst.operands.lhs;
+            continue;
         }
         if (inst.op == .aggregate_extract and (!inst.type_id.isPrimitive() or is_allowing_int_cast)) {
             cur_val = inst.operands.lhs;
@@ -10573,6 +10923,22 @@ fn detectFfiNullBranchGuard(
                     return .{ .slot_idx = slot_idx, .is_nonnull_edge = !is_true_branch };
                 }
             }
+            if (inst.op == .intrinsic_op and inst.aux_u16 == @backingInt(MirIntrinsicKind.ptr_eq) and
+                inst.operands.rhs == 2 and inst.operands.lhs + 1 < body.extra_args.items.len)
+            {
+                const eq_lhs = body.extra_args.items[inst.operands.lhs];
+                const eq_rhs = body.extra_args.items[inst.operands.lhs + 1];
+                if (isZeroScalarOrPtrConstVal(body, eq_rhs)) {
+                    if (resolveValueFfiSlot(body, val_to_ssa_ffi_slot, eq_lhs, true)) |slot_idx| {
+                        return .{ .slot_idx = slot_idx, .is_nonnull_edge = !is_true_branch };
+                    }
+                }
+                if (isZeroScalarOrPtrConstVal(body, eq_lhs)) {
+                    if (resolveValueFfiSlot(body, val_to_ssa_ffi_slot, eq_rhs, true)) |slot_idx| {
+                        return .{ .slot_idx = slot_idx, .is_nonnull_edge = !is_true_branch };
+                    }
+                }
+            }
             if (inst.op == .bin_op) {
                 const bop: BinOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
                 if (bop == .eq or bop == .ne) {
@@ -10622,6 +10988,40 @@ fn detectFfiNullBranchGuard(
         }
     }
     return null;
+}
+
+/// Resolves the flow-sensitive `RawPtrState` of `rhs_val`, preserving `.valid_live`/`.freed_or_dangling` across `.cast`.
+fn resolveFlowSensitiveRhsRawPtrState(
+    body: *const MirBody,
+    horizon: *const BodyProvenanceHorizon,
+    local_raw_ptr: []const RawPtrState,
+    rhs_val: u32,
+) RawPtrState {
+    var cur_val = rhs_val;
+    var hops: u8 = 0;
+    while (cur_val < body.insts.len and hops < 8) : (hops += 1) {
+        const cur = body.getInst(MirValueId.fromInt(cur_val));
+        if (cur.op == .copy_val) {
+            cur_val = cur.operands.lhs;
+            continue;
+        }
+        if (cur.op == .unary_op) {
+            const uop: UnaryOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(cur.aux_u16))));
+            if (uop == .ptr_cast) {
+                cur_val = cur.operands.lhs;
+                continue;
+            }
+        }
+        if (cur.op == .place_load and cur.operands.lhs < body.places.items.len) {
+            const src_pl = body.places.items[cur.operands.lhs];
+            if (src_pl.proj_len == 0 and src_pl.base < local_raw_ptr.len) {
+                const live_st = local_raw_ptr[src_pl.base];
+                if (live_st != .unknown_or_non_ptr) return live_st;
+            }
+        }
+        break;
+    }
+    return if (rhs_val < horizon.val_prov.len) horizon.val_prov[rhs_val].raw_ptr_state else .unknown_or_non_ptr;
 }
 
 /// Applies `FfiPtrSlotState` move/copy transfer on a `place_store` into `place_id` (`pl_rec`).
@@ -10797,6 +11197,109 @@ fn isTrustedExternStaticTempSlot(
         }
     }
     return has_found_trusted;
+}
+
+/// Metadata for a synthetic pointer temp rooted at a mutable `extern var` foreign global (`ADR-31D`).
+const MutableExternStaticAccess = struct {
+    /// Canonical `SymbolIndex` of the mutable `.extern_static_sym`.
+    sym_idx: SymbolIndex,
+    /// `true` when the originating `.fn_addr` was lowered inside an `unsafe` context.
+    is_fn_addr_unsafe: bool,
+};
+
+/// Resolves `MutableExternStaticAccess` when `temp_base` holds the address of a mutable `extern var`.
+fn resolveMutableExternStaticAccess(
+    body: *const MirBody,
+    sym_table: *const SymbolTable,
+    temp_base: u32,
+) ?MutableExternStaticAccess {
+    if (temp_base >= body.locals.items.len or !body.locals.items[temp_base].flags().is_synthetic_temp) {
+        return null;
+    }
+    for (body.blocks.items, 0..) |_, bb_ord| {
+        for (body.getBlockInsts(MirBlockId.fromInt(@intCast(bb_ord)))) |inst_vid| {
+            const inst = body.getInst(inst_vid);
+            if (inst.op != .place_store or inst.operands.lhs >= body.places.items.len) continue;
+            const pl_rec = body.places.items[inst.operands.lhs];
+            if (pl_rec.base != temp_base or pl_rec.proj_len != 0 or inst.operands.rhs >= body.insts.len) continue;
+            const rhs_inst = body.getInst(MirValueId.fromInt(peelCopyValId(body, inst.operands.rhs)));
+            if (rhs_inst.op != .fn_addr) continue;
+            const ext_sym = unwrapCanonicalSymbolIndex(sym_table, SymbolIndex.fromInt(rhs_inst.operands.rhs));
+            if (ext_sym.isNone() or ext_sym.asInt() >= sym_table.symbols.items.len) continue;
+            const sym_rec = sym_table.getSymbol(ext_sym).*;
+            if (sym_rec.kind == .extern_static_sym and sym_rec.flags.is_mut) {
+                return .{
+                    .sym_idx = ext_sym,
+                    .is_fn_addr_unsafe = rhs_inst.flags.is_unsafe,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Builds a split-edge `errdefer` secondary `LabeledSpan` when `E0302` or `E0313` fires inside an `errdefer` cleanup pad (`ADR-26E`).
+fn buildErrdeferUnwindSecondaryLabel(
+    body: *const MirBody,
+    trie: *const MovePathTrie,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    bb_idx: u32,
+    move_idx: usize,
+    eff_config: SastConfig,
+    fallback_span: Span,
+) ?LabeledSpan {
+    if (bb_idx >= body.blocks.items.len or !body.blocks.items[bb_idx].isCleanupPad() or
+        isCoroCancelCleanupBlock(body, bb_idx))
+    {
+        return null;
+    }
+    const target_base: u32 = if (move_idx < trie.nodes.len) trie.nodes[move_idx].base_local else mir.NONE_U32;
+    if (target_base < body.locals.items.len) {
+        for (body.blocks.items, 0..) |cand_bb, cand_idx| {
+            if (cand_bb.isCleanupPad()) continue;
+            for (body.getBlockInsts(MirBlockId.fromInt(@intCast(cand_idx)))) |cand_vid| {
+                const cand_inst = body.getInst(cand_vid);
+                if (cand_inst.op == .ghost_storage_move and cand_inst.operands.lhs < body.places.items.len and
+                    body.places.items[cand_inst.operands.lhs].base == target_base)
+                {
+                    const move_tok = body.origin_tokens.items[cand_vid.asInt()];
+                    if (!move_tok.isNone()) {
+                        return .{
+                            .span = resolveTokenSpan(body.file_id, move_tok, eff_config, fallback_span),
+                            .label = "consumed earlier on normal path; `errdefer` still runs if a subsequent `?` unwinds",
+                            .style = .secondary,
+                        };
+                    }
+                }
+            }
+            if (cand_bb.terminator.kind == .call and cand_bb.terminator.cond_or_val < body.calls.items.len) {
+                const cand_cs = body.calls.items[cand_bb.terminator.cond_or_val];
+                if (extractExplicitFreeCallTarget(body, trie, pool, sym_table, cand_cs)) |free_lookup| {
+                    if (trie.nodes[free_lookup.id.asInt()].base_local == target_base and !cand_cs.origin_token.isNone()) {
+                        return .{
+                            .span = resolveTokenSpan(body.file_id, cand_cs.origin_token, eff_config, fallback_span),
+                            .label = "closed/freed earlier on normal path; `errdefer` still runs if a subsequent `?` unwinds",
+                            .style = .secondary,
+                        };
+                    }
+                }
+            }
+        }
+        const decl_tok = body.locals.items[target_base].origin_token;
+        if (!decl_tok.isNone()) {
+            return .{
+                .span = resolveTokenSpan(body.file_id, decl_tok, eff_config, fallback_span),
+                .label = "`errdefer` runs on subsequent `?` or error unwind after normal-path consumption",
+                .style = .secondary,
+            };
+        }
+    }
+    return .{
+        .span = fallback_span,
+        .label = "`errdefer` still runs if a subsequent `?` or error return unwinds after normal-path consumption",
+        .style = .secondary,
+    };
 }
 
 /// Returns `true` when `raw_ty` unwraps to `core.ffi.CStr` or a `@trusted @repr(C)` `CStr` wrapper.
@@ -11412,7 +11915,12 @@ fn stepTypestateBlockSilent(
                     if (pl_rec.proj_len == 0 and pl_rec.base < state.local_raw_ptr.len and
                         inst.operands.rhs < horizon.val_prov.len)
                     {
-                        const rhs_ptr = horizon.val_prov[inst.operands.rhs].raw_ptr_state;
+                        const rhs_ptr = resolveFlowSensitiveRhsRawPtrState(
+                            body,
+                            horizon,
+                            state.local_raw_ptr,
+                            inst.operands.rhs,
+                        );
                         if (rhs_ptr != .unknown_or_non_ptr) {
                             state.local_raw_ptr[pl_rec.base] = rhs_ptr;
                         }
@@ -13560,7 +14068,7 @@ fn runPass2TypestateNllAndDrops(
                                 "nullable FFI pointer dereferenced here without prior null check",
                                 null,
                                 null,
-                                "guard the pointer with `if ptr == (0 as *T) { … }` before dereferencing `ptr.*`",
+                                "guard the pointer with `if ptr.is_null() { … }` before dereferencing `ptr.*`",
                             );
                         } else if (ptr_st == .maybe_null and !has_reported_path_diag[pl_rec.base]) {
                             has_reported_path_diag[pl_rec.base] = true;
@@ -13574,7 +14082,7 @@ fn runPass2TypestateNllAndDrops(
                                 "raw pointer may be null here",
                                 null,
                                 null,
-                                "guard the dereference with `if ptr != (0 as *T) { … }` before accessing `ptr.*`",
+                                "guard the dereference with `if not ptr.is_null() { … }` before accessing `ptr.*`",
                             );
                         }
                     }
@@ -13804,6 +14312,41 @@ fn runPass2TypestateNllAndDrops(
                             scratch_touch |= detectContextScratchAccess(body, pool, sym_table, pl_id);
                         }
 
+                        // Layer-2 `extern var` safe-reference & unsafe-boundary check (`E0455`, `ADR-31D`):
+                        if (has_leading_deref and !has_reported_path_diag[m_idx]) {
+                            if (resolveMutableExternStaticAccess(body, sym_table, base_loc)) |ext_acc| {
+                                if (inst.op == .place_addr and !is_raw_addr_of) {
+                                    has_reported_path_diag[m_idx] = true;
+                                    outcome.emitted_error_count += 1;
+                                    try emitSastDiag(
+                                        eff_config.diagnostic_sink,
+                                        .e0455_invalid_extern_global_access,
+                                        .err,
+                                        inst_span,
+                                        "cannot form safe MVS `&` or `&mut` reference to mutable foreign `extern var` (`ADR-31D`)",
+                                        "safe reference to mutable foreign global created here",
+                                        null,
+                                        null,
+                                        "use `&raw` / `&raw mut` raw pointers or copy a `Copy` value inside `unsafe`",
+                                    );
+                                } else if (!is_raw_addr_of and !ext_acc.is_fn_addr_unsafe and !inst.flags.is_unsafe) {
+                                    has_reported_path_diag[m_idx] = true;
+                                    outcome.emitted_error_count += 1;
+                                    try emitSastDiag(
+                                        eff_config.diagnostic_sink,
+                                        .e0455_invalid_extern_global_access,
+                                        .err,
+                                        inst_span,
+                                        "accessing mutable foreign `extern var` requires an `unsafe` block or `unsafe fn` (`ADR-31D`)",
+                                        "mutable foreign global accessed outside `unsafe` context",
+                                        null,
+                                        null,
+                                        "wrap the foreign global read/write in `unsafe { … }`",
+                                    );
+                                }
+                            }
+                        }
+
                         // Typestate read validity (`E0301` / `E0302` / `E0303`; defer to `E0313` on free/`@linear` sink):
                         const is_deferring_to_e0313 = isBlockFeedingFreeOrLinearSink(
                             body,
@@ -13836,6 +14379,16 @@ fn runPass2TypestateNllAndDrops(
                             {
                                 has_reported_path_diag[m_idx] = true;
                                 outcome.emitted_error_count += 1;
+                                const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                    body,
+                                    trie,
+                                    pool,
+                                    sym_table,
+                                    bb_idx,
+                                    m_idx,
+                                    eff_config,
+                                    inst_span,
+                                );
                                 try emitSastDiag(
                                     eff_config.diagnostic_sink,
                                     .e0302_use_after_move,
@@ -13843,7 +14396,7 @@ fn runPass2TypestateNllAndDrops(
                                     inst_span,
                                     "use of moved value",
                                     "value used here after ownership was moved",
-                                    null,
+                                    errdefer_sec,
                                     null,
                                     "re-initialize the binding before reading it, or borrow with `&` instead of moving",
                                 );
@@ -13977,6 +14530,16 @@ fn runPass2TypestateNllAndDrops(
                         {
                             has_reported_path_diag[m_idx] = true;
                             outcome.emitted_error_count += 1;
+                            const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                body,
+                                trie,
+                                pool,
+                                sym_table,
+                                bb_idx,
+                                m_idx,
+                                eff_config,
+                                inst_span,
+                            );
                             try emitSastDiag(
                                 eff_config.diagnostic_sink,
                                 .e0313_double_free_or_close,
@@ -13984,7 +14547,7 @@ fn runPass2TypestateNllAndDrops(
                                 inst_span,
                                 "double free or duplicate `@linear` resource consumption",
                                 "`@linear` resource consumed a second time here",
-                                null,
+                                errdefer_sec,
                                 null,
                                 "remove the duplicate consumption (check active `defer` / `errdefer` cleanups)",
                             );
@@ -14123,6 +14686,36 @@ fn runPass2TypestateNllAndDrops(
 
                         scratch_touch |= detectContextScratchAccess(body, pool, sym_table, pl_id);
 
+                        // Layer-2 `extern var` MVS borrow ban (`E0455`, `ADR-31D`):
+                        if (has_leading_deref and !has_reported_path_diag[m_idx]) {
+                            if (resolveMutableExternStaticAccess(body, sym_table, base_loc)) |ext_acc| {
+                                const is_direct_unsafe_val_load = inst.op == .ghost_access_let and
+                                    bkind == .scoped_projection and
+                                    ext_acc.is_fn_addr_unsafe and
+                                    pos + 1 < inst_slice.len and
+                                    (body.getInst(inst_slice[pos + 1]).op == .place_load or
+                                        body.getInst(inst_slice[pos + 1]).op == .place_discriminant);
+                                const is_direct_unsafe_val_store = inst.op == .ghost_access_set and
+                                    bkind == .scoped_projection and
+                                    ext_acc.is_fn_addr_unsafe;
+                                if (!is_direct_unsafe_val_load and !is_direct_unsafe_val_store) {
+                                    has_reported_path_diag[m_idx] = true;
+                                    outcome.emitted_error_count += 1;
+                                    try emitSastDiag(
+                                        eff_config.diagnostic_sink,
+                                        .e0455_invalid_extern_global_access,
+                                        .err,
+                                        inst_span,
+                                        "cannot form safe MVS `&` or `&mut` borrow of mutable foreign `extern var` (`ADR-31D`)",
+                                        "safe MVS borrow of mutable foreign global opened here",
+                                        null,
+                                        null,
+                                        "use `&raw` / `&raw mut` raw pointers or copy a `Copy` value inside `unsafe`",
+                                    );
+                                }
+                            }
+                        }
+
                         // Check read/inout on freed/moved/uninit (`set` opens uninitialized out-params validly!):
                         const is_deferring_open_to_e0313 = isBlockFeedingFreeOrLinearSink(
                             body,
@@ -14155,6 +14748,16 @@ fn runPass2TypestateNllAndDrops(
                             {
                                 has_reported_path_diag[m_idx] = true;
                                 outcome.emitted_error_count += 1;
+                                const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                    body,
+                                    trie,
+                                    pool,
+                                    sym_table,
+                                    bb_idx,
+                                    m_idx,
+                                    eff_config,
+                                    inst_span,
+                                );
                                 try emitSastDiag(
                                     eff_config.diagnostic_sink,
                                     .e0302_use_after_move,
@@ -14162,7 +14765,7 @@ fn runPass2TypestateNllAndDrops(
                                     inst_span,
                                     "cannot borrow value after it was moved",
                                     "borrow of moved value occurs here",
-                                    null,
+                                    errdefer_sec,
                                     null,
                                     "re-initialize the binding before borrowing it again",
                                 );
@@ -14482,7 +15085,12 @@ fn runPass2TypestateNllAndDrops(
                         if (pl_rec.proj_len == 0 and pl_rec.base < work_state.local_raw_ptr.len and
                             inst.operands.rhs < horizon.val_prov.len)
                         {
-                            const rhs_ptr = horizon.val_prov[inst.operands.rhs].raw_ptr_state;
+                            const rhs_ptr = resolveFlowSensitiveRhsRawPtrState(
+                                body,
+                                horizon,
+                                work_state.local_raw_ptr,
+                                inst.operands.rhs,
+                            );
                             if (rhs_ptr != .unknown_or_non_ptr) {
                                 work_state.local_raw_ptr[pl_rec.base] = rhs_ptr;
                             }
@@ -14505,6 +15113,16 @@ fn runPass2TypestateNllAndDrops(
                         if (work_state.ever_freed.isSet(m_idx) and !has_reported_path_diag[m_idx]) {
                             has_reported_path_diag[m_idx] = true;
                             outcome.emitted_error_count += 1;
+                            const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                body,
+                                trie,
+                                pool,
+                                sym_table,
+                                bb_idx,
+                                m_idx,
+                                eff_config,
+                                inst_span,
+                            );
                             try emitSastDiag(
                                 eff_config.diagnostic_sink,
                                 .e0313_double_free_or_close,
@@ -14512,7 +15130,7 @@ fn runPass2TypestateNllAndDrops(
                                 inst_span,
                                 "double free or duplicate deallocation of storage",
                                 "value freed a second time here",
-                                null,
+                                errdefer_sec,
                                 null,
                                 "remove the redundant deallocation or guard cleanup with ownership transfer",
                             );
@@ -14521,6 +15139,191 @@ fn runPass2TypestateNllAndDrops(
                         const base = body.places.items[inst.operands.lhs].base;
                         if (base < work_state.local_raw_ptr.len) {
                             work_state.local_raw_ptr[base] = .freed_or_dangling;
+                        }
+                    } else if (ikind == .place_replace and inst.operands.lhs < trie.place_map.len) {
+                        const pl_id = PlaceId.fromInt(inst.operands.lhs);
+                        const lookup = trie.place_map[inst.operands.lhs];
+                        const m_idx = lookup.id.asInt();
+                        const pl_rec = body.places.items[inst.operands.lhs];
+                        const projs = body.getPlaceProjections(pl_id);
+                        const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
+                        const is_safe_mut_deref = has_leading_deref and pl_rec.base < local_count and
+                            isSafeMutRefBase(pool, body.locals.items[pl_rec.base].type_id);
+
+                        scratch_touch |= detectContextScratchAccess(body, pool, sym_table, pl_id);
+
+                        // [a] Verify `dst_place` is initialized (neither freed, moved, nor uninitialized):
+                        if ((!has_leading_deref or is_safe_mut_deref) and !has_reported_path_diag[m_idx]) {
+                            if (work_state.ever_freed.isSet(m_idx)) {
+                                has_reported_path_diag[m_idx] = true;
+                                outcome.emitted_error_count += 1;
+                                try emitSastDiag(
+                                    eff_config.diagnostic_sink,
+                                    .e0301_use_after_free,
+                                    .err,
+                                    inst_span,
+                                    "cannot replace value inside freed or closed resource",
+                                    "freed value accessed here",
+                                    null,
+                                    null,
+                                    "do not mutate a handle or allocation after freeing/closing it",
+                                );
+                            } else if (work_state.ever_moved.isSet(m_idx) or
+                                hasMovedUninitDescendant(trie, &work_state, m_idx))
+                            {
+                                has_reported_path_diag[m_idx] = true;
+                                outcome.emitted_error_count += 1;
+                                const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                    body,
+                                    trie,
+                                    pool,
+                                    sym_table,
+                                    bb_idx,
+                                    m_idx,
+                                    eff_config,
+                                    inst_span,
+                                );
+                                try emitSastDiag(
+                                    eff_config.diagnostic_sink,
+                                    .e0302_use_after_move,
+                                    .err,
+                                    inst_span,
+                                    "cannot replace value inside moved-from binding",
+                                    "moved value accessed here",
+                                    errdefer_sec,
+                                    null,
+                                    "re-initialize the binding directly with `=` before calling `.take()` / `.replace()`",
+                                );
+                            } else if (!has_leading_deref and work_state.maybe_uninit.isSet(m_idx) and
+                                !body.locals.items[pl_rec.base].flags().is_synthetic_temp)
+                            {
+                                has_reported_path_diag[m_idx] = true;
+                                outcome.emitted_error_count += 1;
+                                try emitSastDiag(
+                                    eff_config.diagnostic_sink,
+                                    .e0303_uninitialized_memory_read,
+                                    .err,
+                                    inst_span,
+                                    "cannot replace value inside possibly uninitialized binding",
+                                    "binding is not definitely initialized on all paths reaching this point",
+                                    null,
+                                    null,
+                                    "initialize the binding on every control-flow branch before calling `.take()` / `.replace()`",
+                                );
+                            }
+                        }
+
+                        // [b] Exclusivity check (`E0305`, ignoring own `ghost_access_inout` bracket):
+                        const is_slice_rep_deref = has_leading_deref and !trie.nodes[m_idx].flags().is_deref_raw_ptr and
+                            pl_rec.base < local_count and
+                            isSafeMutSliceRefBase(pool, body.locals.items[pl_rec.base].type_id);
+                        const can_check_rep_deref = has_leading_deref and is_safe_mut_deref and
+                            !horizon.nursery_loan_mask.isEmpty();
+                        const rep_carrier_loans: DenseBitSet = if (has_leading_deref and pl_rec.base < horizon.local_prov.len)
+                            horizon.local_prov[pl_rec.base].loan_mask
+                        else
+                            DenseBitSet.EMPTY;
+                        if ((!has_leading_deref or is_slice_rep_deref or can_check_rep_deref) and pl_rec.base != 0 and
+                            !has_reported_path_diag[m_idx])
+                        {
+                            const has_prior_self_inout = work_state.inout_loan.isSet(m_idx);
+                            if (has_prior_self_inout) work_state.inout_loan.unset(m_idx);
+                            defer if (has_prior_self_inout) work_state.inout_loan.set(m_idx);
+                            if (findExclusivityConflict(
+                                trie,
+                                horizon,
+                                &work_state,
+                                loans_before[pos],
+                                rep_carrier_loans,
+                                lookup.id,
+                                true,
+                                false,
+                                false,
+                                has_leading_deref and !is_slice_rep_deref,
+                                DenseBitSet.EMPTY,
+                            )) |conf| {
+                                has_reported_path_diag[m_idx] = true;
+                                outcome.emitted_error_count += 1;
+                                const open_sp = if (!conf.open_tok.isNone())
+                                    resolveTokenSpan(body.file_id, conf.open_tok, eff_config, inst_span)
+                                else
+                                    inst_span;
+                                try emitSastDiag(
+                                    eff_config.diagnostic_sink,
+                                    if (conf.is_nursery_conflict)
+                                        .e0309_concurrent_exclusivity_or_escape
+                                    else
+                                        .e0305_exclusivity_violation,
+                                    .err,
+                                    inst_span,
+                                    "cannot mutate binding via `.take()` / `.replace()` while it is borrowed",
+                                    "exclusive replacement occurs here",
+                                    .{
+                                        .span = open_sp,
+                                        .label = "borrow opened here",
+                                        .style = .secondary,
+                                    },
+                                    null,
+                                    "complete all uses of the borrow before replacing the underlying value",
+                                );
+                            }
+                        }
+
+                        // [c] Region escape check (`E0306`) on `new_val` written into `dst_place`:
+                        if (inst.operands.rhs < horizon.val_prov.len and pl_rec.base < local_count) {
+                            const rhs_prov = horizon.val_prov[inst.operands.rhs];
+                            const rhs_ty = body.getInst(MirValueId.fromInt(inst.operands.rhs)).type_id;
+                            if (shouldPropagateCarrierOrScopedAllocProv(body, pool, sym_table, rhs_ty, rhs_prov)) {
+                                const is_outer_ref_write = has_leading_deref or
+                                    (pl_rec.base >= 1 and pl_rec.base <= body.param_count and
+                                        (body.locals.items[pl_rec.base].mode() == .inout_mode or
+                                            body.locals.items[pl_rec.base].mode() == .set_mode));
+                                const is_unloaned_local_escape = !has_leading_deref and pl_rec.base != 0 and
+                                    rhs_prov.max_depth > horizon.local_decl_depth[pl_rec.base];
+                                if (is_outer_ref_write or is_unloaned_local_escape) {
+                                    const dst_depth = if (has_leading_deref)
+                                        @min(horizon.local_decl_depth[pl_rec.base], horizon.local_prov[pl_rec.base].min_target_depth)
+                                    else
+                                        horizon.local_decl_depth[pl_rec.base];
+                                    if (rhs_prov.max_depth > dst_depth and !has_reported_path_diag[pl_rec.base]) {
+                                        has_reported_path_diag[pl_rec.base] = true;
+                                        outcome.emitted_error_count += 1;
+                                        try emitSastDiag(
+                                            eff_config.diagnostic_sink,
+                                            .e0306_region_escape_violation,
+                                            .err,
+                                            inst_span,
+                                            "inner-region reference, view, or scoped `with context` allocation cannot escape",
+                                            "value with shorter lifetime replaced into longer-lived target here",
+                                            null,
+                                            null,
+                                            "allocate in the destination's arena or avoid storing scoped values into outer slots",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // [d] Leave `dst_place` initialized with `new_val` without dropping the moved-out old value:
+                        applyPathWriteToState(trie, lookup, &work_state);
+
+                        // [e] Guard against unused raw-MIR `@linear` SSA return value (`E0304`):
+                        if (!inst.type_id.isError() and
+                            type_system.classifyOwnershipTier(pool, sym_table, inst.type_id) == .linear_tier and
+                            isUnusedSsaValue(body, val_idx))
+                        {
+                            outcome.emitted_error_count += 1;
+                            try emitSastDiag(
+                                eff_config.diagnostic_sink,
+                                .e0304_resource_or_memory_leak,
+                                .err,
+                                inst_span,
+                                "replaced `@linear` value is discarded without being consumed",
+                                "unconsumed `@linear` return value leaked here",
+                                null,
+                                null,
+                                "bind and consume the `@linear` value returned by `.take()` / `.replace()`",
+                            );
                         }
                     } else if (ikind == .async_future_make or ikind == .async_with_timeout) {
                         if (isAsyncFutureMakeCapturingLinear(body, pool, sym_table, inst) and
@@ -15341,6 +16144,16 @@ fn runPass2TypestateNllAndDrops(
                                 reported_ffi_slot_mask[slot_i] |= 0x01;
                                 outcome.emitted_error_count += 1;
                                 if (param_c.is_consumes) {
+                                    const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                                        body,
+                                        trie,
+                                        pool,
+                                        sym_table,
+                                        bb_idx,
+                                        slot_i,
+                                        eff_config,
+                                        call_span,
+                                    );
                                     try emitSastDiag(
                                         eff_config.diagnostic_sink,
                                         .e0313_double_free_or_close,
@@ -15348,7 +16161,7 @@ fn runPass2TypestateNllAndDrops(
                                         call_span,
                                         "double free of FFI pointer via `@consumes` deallocator",
                                         "FFI pointer consumed/freed a second time here",
-                                        null,
+                                        errdefer_sec,
                                         null,
                                         "remove the duplicate deallocator call (check active `defer` / `errdefer` blocks)",
                                     );
@@ -15382,7 +16195,7 @@ fn runPass2TypestateNllAndDrops(
                                         "potentially null FFI pointer passed here",
                                         null,
                                         null,
-                                        "guard the pointer with `if ptr == (0 as *T) { … }` before passing to C",
+                                        "guard the pointer with `if ptr.is_null() { … }` before passing to C",
                                     );
                                 }
                                 if (param_c.is_consumes and !arg_ffi.expected_dealloc.isNone() and
@@ -15493,6 +16306,7 @@ fn runPass2TypestateNllAndDrops(
                 trie,
                 pool,
                 sym_table,
+                bb_idx,
                 call_site,
                 call_span,
                 eff_config,
@@ -16436,6 +17250,7 @@ fn checkAndApplyCallFreeDiagnostics(
     trie: *const MovePathTrie,
     pool: *const InternPool,
     sym_table: *const SymbolTable,
+    bb_idx: u32,
     call_site: mir.MirCallSite,
     call_span: Span,
     config: SastConfig,
@@ -16490,6 +17305,16 @@ fn checkAndApplyCallFreeDiagnostics(
         if (work_state.ever_freed.isSet(m_idx)) {
             outcome.emitted_error_count += 1;
             has_reported_path_diag[m_idx] = true;
+            const errdefer_sec = buildErrdeferUnwindSecondaryLabel(
+                body,
+                trie,
+                pool,
+                sym_table,
+                bb_idx,
+                m_idx,
+                config,
+                call_span,
+            );
             try emitSastDiag(
                 config.diagnostic_sink,
                 .e0313_double_free_or_close,
@@ -16497,7 +17322,7 @@ fn checkAndApplyCallFreeDiagnostics(
                 call_span,
                 "double free or duplicate `@linear` resource consumption",
                 "resource closed or freed a second time here",
-                null,
+                errdefer_sec,
                 null,
                 "remove the duplicate `.close()` / `.free()` call (check active `defer` / `errdefer` cleanups)",
             );
@@ -18943,6 +19768,25 @@ fn runPass4IntervalsAndPentagonBce(
                         const src_dom = if (inst.operands.lhs < inst_count) val_domains[inst.operands.lhs] else null;
                         new_iv = evalUnaryOpIntv(uk, src_iv, src_dom, dst_dom_opt);
                     },
+                    .bitfield_extract => {
+                        if (dst_dom_opt) |dst_dom| {
+                            const bit_spec = hir.BitSpec.fromU32(inst.operands.rhs);
+                            if (bit_spec.bit_width == 0) {
+                                new_iv = dst_dom.top_intv.meet(encodeClippedI128ToIntv(0, 0, dst_dom));
+                            } else if (!bit_spec.is_signed and bit_spec.bit_width < 128) {
+                                const max_unsigned: i128 = @as(
+                                    i128,
+                                    @intCast((@as(u128, 1) << @intCast(bit_spec.bit_width)) - 1),
+                                );
+                                new_iv = dst_dom.top_intv.meet(encodeClippedI128ToIntv(0, max_unsigned, dst_dom));
+                            } else if (bit_spec.is_signed and bit_spec.bit_width >= 1 and bit_spec.bit_width < 128) {
+                                const half_range: i128 = @as(i128, 1) << @intCast(bit_spec.bit_width - 1);
+                                new_iv = dst_dom.top_intv.meet(
+                                    encodeClippedI128ToIntv(-half_range, half_range - 1, dst_dom),
+                                );
+                            }
+                        }
+                    },
                     .bin_op => {
                         const bk: BinOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
                         const lhs_iv = readDomRefinedIntv(
@@ -18975,24 +19819,40 @@ fn runPass4IntervalsAndPentagonBce(
                             ikind == .atomic_rmw_add or
                             ikind == .atomic_rmw_sub or
                             ikind == .atomic_rmw_xchg or
-                            ikind == .atomic_cmpxchg)
+                            ikind == .atomic_cmpxchg or
+                            ikind == .simd_store_unaligned)
                         {
                             clearMutAddrTakenLocalOverrides(
                                 has_mut_addr_taken,
                                 local_overrides,
                                 slice_len_overrides,
                             );
-                        } else if (ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live) {
+                        } else if (ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live or
+                            ikind == .place_replace)
+                        {
                             clearMutAddrTakenLocalOverrides(
                                 has_mut_addr_taken,
                                 local_overrides,
                                 slice_len_overrides,
                             );
                             if (inst.operands.lhs < body.places.items.len) {
-                                const base = body.places.items[inst.operands.lhs].base;
-                                if (base < local_count) {
-                                    local_overrides[base] = null;
-                                    slice_len_overrides[base] = null;
+                                const pl_rec = body.places.items[inst.operands.lhs];
+                                if (pl_rec.base < local_count) {
+                                    local_overrides[pl_rec.base] = null;
+                                    slice_len_overrides[pl_rec.base] = null;
+                                    if (ikind == .place_replace and pl_rec.proj_len == 0 and inst.operands.rhs < inst_count) {
+                                        dom_dirty.recordLocal(pl_rec.base, true);
+                                        local_overrides[pl_rec.base] = readDomRefinedIntv(
+                                            body,
+                                            inst.operands.rhs,
+                                            val_intv,
+                                            val_overrides,
+                                            local_overrides,
+                                            slice_len_overrides,
+                                            local_store_counts,
+                                            slice_len_store_counts,
+                                        );
+                                    }
                                 }
                             }
                         } else if (ikind == .narrow_check and inst.operands.rhs >= 3 and
@@ -21401,8 +22261,19 @@ fn inferCallableTypeIndirectEffects(
     };
     if (val_raw < body.insts.len) {
         const raw_ty = body.getInst(MirValueId.fromInt(val_raw)).type_id;
-        if (extractDynTraitSymbol(pool, raw_ty)) |trait_sym_idx| {
-            if (trait_sym_idx.asInt() < sym_table.symbols.items.len) {
+        var dyn_trait_syms: [16]SymbolIndex = undefined;
+        const dyn_trait_count = collectDynTraitSymbols(pool, sym_table, raw_ty, &dyn_trait_syms);
+        if (dyn_trait_count > 0) {
+            var all_no_alloc = true;
+            var all_no_panic = true;
+            var all_no_block = true;
+            for (dyn_trait_syms[0..dyn_trait_count]) |trait_sym_idx| {
+                if (trait_sym_idx.asInt() >= sym_table.symbols.items.len) {
+                    all_no_alloc = false;
+                    all_no_panic = false;
+                    all_no_block = false;
+                    break;
+                }
                 const trait_sym = sym_table.getSymbol(trait_sym_idx).*;
                 var has_no_alloc = trait_sym.contract_flags.is_no_alloc;
                 var has_no_panic = trait_sym.contract_flags.is_no_panic;
@@ -21426,11 +22297,14 @@ fn inferCallableTypeIndirectEffects(
                         has_no_block = has_no_block or is_all_no_block;
                     }
                 }
-                ind_eff.alloc = !has_no_alloc;
-                ind_eff.may_panic = !has_no_panic;
-                ind_eff.blocking_sync = !has_no_block;
-                ind_eff.indirect_opaque = !(has_no_alloc or has_no_panic or has_no_block);
+                if (!has_no_alloc) all_no_alloc = false;
+                if (!has_no_panic) all_no_panic = false;
+                if (!has_no_block) all_no_block = false;
             }
+            ind_eff.alloc = !all_no_alloc;
+            ind_eff.may_panic = !all_no_panic;
+            ind_eff.blocking_sync = !all_no_block;
+            ind_eff.indirect_opaque = !(all_no_alloc or all_no_panic or all_no_block);
         } else {
             var c_ty = pool.unwrapUnderlyingType(raw_ty);
             if (!c_ty.isError() and (pool.getNode(c_ty).tag == .ref_ty or pool.getNode(c_ty).tag == .mut_ref_ty)) {
@@ -22527,7 +23401,9 @@ fn verifyNoThreadLocalBorrowsAcrossAwait(
 
         for (0..val_count) |val_i| {
             const inst = body.getInst(MirValueId.fromInt(@intCast(val_i)));
-            if (inst.op != .place_store or inst.operands.lhs >= body.places.items.len or inst.operands.rhs >= val_count) {
+            const is_place_write = inst.op == .place_store or
+                (inst.op == .intrinsic_op and @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) == .place_replace);
+            if (!is_place_write or inst.operands.lhs >= body.places.items.len or inst.operands.rhs >= val_count) {
                 continue;
             }
             if (!is_val_tls.isSet(inst.operands.rhs)) continue;
@@ -23369,6 +24245,21 @@ fn runPass3SummaryContractsAndSandbox(
                             }
                         },
                         .poll_reload => {},
+                        .dyn_call => {
+                            if (inst.operands.rhs >= 1 and inst.operands.lhs < body.extra_args.items.len) {
+                                const fat_ptr_raw = body.extra_args.items[inst.operands.lhs];
+                                const ind_eff = inferCallableTypeIndirectEffects(body, pool, sym_table, fat_ptr_raw);
+                                direct_eff = direct_eff.unionWith(ind_eff);
+                                try per_body_edges[slot_usize].append(allocator, WitnessCallEdge.init(
+                                    mir.NONE_U32,
+                                    tok,
+                                    .{
+                                        .edge_kind = .indirect_vtable,
+                                        .edge_effects_bits = ind_eff.asBits(),
+                                    },
+                                ));
+                            }
+                        },
                         else => {},
                     }
                 },
@@ -23397,6 +24288,7 @@ fn runPass3SummaryContractsAndSandbox(
             } else if (!cs.direct_def_id.isNone() or !cs.direct_symbol.isNone()) {
                 // Cross-`DefId` external resolver or prototype-only/built-in symbol:
                 var ext_eff = EffectCapabilityMask.EMPTY;
+                var ext_exec_eff = EffectCapabilityMask.EMPTY;
                 var callee_key = if (!cs.direct_def_id.isNone()) cs.direct_def_id.asInt() else mir.NONE_U32;
                 if (try lookupCalleeSummary(
                     cs.direct_def_id,
@@ -23407,6 +24299,7 @@ fn runPass3SummaryContractsAndSandbox(
                     config,
                 )) |ext_sum| {
                     ext_eff = ext_sum.inferredEffects();
+                    ext_exec_eff = ext_sum.executedEffects();
                     direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
                         (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT));
                     for (0..cs.args_len) |arg_i| {
@@ -23424,13 +24317,14 @@ fn runPass3SummaryContractsAndSandbox(
                                         config,
                                     )) |cb_s| {
                                         ext_eff = ext_eff.unionWith(cb_s.inferredEffects());
+                                        ext_exec_eff = ext_exec_eff.unionWith(cb_s.executedEffects());
                                     }
                                 } else if (extractFormalCallbackParamOrd(body, pool, MirValueId.fromInt(word))) |caller_cb_ord| {
                                     cb_mask |= (@as(u16, 1) << caller_cb_ord);
                                 } else {
-                                    ext_eff = ext_eff.unionWith(
-                                        inferCallableTypeIndirectEffects(body, pool, sym_table, word),
-                                    );
+                                    const ind_cb_eff = inferCallableTypeIndirectEffects(body, pool, sym_table, word);
+                                    ext_eff = ext_eff.unionWith(ind_cb_eff);
+                                    ext_exec_eff = ext_exec_eff.unionWith(ind_cb_eff);
                                 }
                             }
                         }
@@ -23454,16 +24348,21 @@ fn runPass3SummaryContractsAndSandbox(
                             ext_eff = inferExternalPrototypeEffectsForSym(sym_table, canon_callee);
                             if (is_recv_arena) ext_eff.alloc = false;
                         }
+                        ext_exec_eff = ext_eff;
                         if (!c_sym.def_id.isNone()) callee_key = c_sym.def_id.asInt();
                     }
                 }
-                direct_eff = direct_eff.unionWith(ext_eff);
+                direct_eff = direct_eff.unionWith(ext_exec_eff);
                 try per_body_edges[slot_usize].append(allocator, WitnessCallEdge.init(
                     callee_key,
                     cs.origin_token,
                     .{
                         .edge_kind = .direct_call,
                         .edge_effects_bits = ext_eff.asBits(),
+                        .is_reify_only_non_fs = ((ext_eff.asBits() & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0) and
+                            ((ext_exec_eff.asBits() & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) == 0),
+                        .is_reify_only_fs = ((ext_eff.asBits() & symbol_resolver.CapabilityBits.FS) != 0) and
+                            ((ext_exec_eff.asBits() & symbol_resolver.CapabilityBits.FS) == 0),
                     },
                 ));
             } else {
@@ -23602,6 +24501,7 @@ fn runPass3SummaryContractsAndSandbox(
                     else
                         DefId.NONE;
                     var ext_eff = EffectCapabilityMask.EMPTY;
+                    var ext_exec_eff = EffectCapabilityMask.EMPTY;
                     if (try lookupCalleeSummary(
                         ext_def,
                         canon_ext,
@@ -23611,12 +24511,13 @@ fn runPass3SummaryContractsAndSandbox(
                         config,
                     )) |ext_sum| {
                         ext_eff = ext_sum.inferredEffects();
+                        ext_exec_eff = ext_sum.executedEffects();
                         direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
                             (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT |
                                 FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT |
                                 FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT));
                     }
-                    direct_eff = direct_eff.unionWith(ext_eff);
+                    direct_eff = direct_eff.unionWith(ext_exec_eff);
                     if (!ext_def.isNone()) {
                         try per_body_edges[slot_usize].append(allocator, WitnessCallEdge.init(
                             ext_def.asInt(),
@@ -23624,6 +24525,10 @@ fn runPass3SummaryContractsAndSandbox(
                             .{
                                 .edge_kind = .await_suspend,
                                 .edge_effects_bits = ext_eff.asBits(),
+                                .is_reify_only_non_fs = ((ext_eff.asBits() & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0) and
+                                    ((ext_exec_eff.asBits() & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) == 0),
+                                .is_reify_only_fs = ((ext_eff.asBits() & symbol_resolver.CapabilityBits.FS) != 0) and
+                                    ((ext_exec_eff.asBits() & symbol_resolver.CapabilityBits.FS) == 0),
                             },
                         ));
                     }
@@ -23706,6 +24611,7 @@ fn runPass3SummaryContractsAndSandbox(
                             sym_to_slot,
                             config,
                         )) |ext_cb_sum| {
+                            const ext_cb_exec = ext_cb_sum.executedEffects().asBits();
                             try per_body_edges[slot_u32].append(allocator, WitnessCallEdge.init(
                                 cb_target.def_id.asInt(),
                                 cs.origin_token,
@@ -23713,6 +24619,11 @@ fn runPass3SummaryContractsAndSandbox(
                                     .edge_kind = .forwarded_cb_arg,
                                     .forwarded_arg_ordinal = @intCast(arg_i),
                                     .edge_effects_bits = ext_cb_sum.inferred_effects_bits,
+                                    .is_reify_only_non_fs =
+                                        ((ext_cb_sum.inferred_effects_bits & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0) and
+                                        ((ext_cb_exec & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) == 0),
+                                    .is_reify_only_fs = ((ext_cb_sum.inferred_effects_bits & symbol_resolver.CapabilityBits.FS) != 0) and
+                                        ((ext_cb_exec & symbol_resolver.CapabilityBits.FS) == 0),
                                 },
                             ));
                         } else if (!cb_target.sym_idx.isNone() and
@@ -24533,7 +25444,25 @@ fn runPass3SummaryContractsAndSandbox(
             decl_span,
         );
 
-        // `Fix-17` Gate F: Hermetic `comptime` capability check (`E0325`):
+        // Stamp positive reify-only proof flags on `store.summaries[s_usize]` for cross-`DefId` `CompilerDb` callers (`ADR-26D`):
+        const any_ct_cap_bits = inferred.asBits() &
+            (FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS | symbol_resolver.CapabilityBits.FS);
+        const slot_executed_bits: u16 = if (any_ct_cap_bits != 0)
+            try store.computeExecutedEffectsBits(allocator, slot_idx)
+        else
+            0;
+        if ((inferred.asBits() & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0 and
+            (slot_executed_bits & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) == 0)
+        {
+            store.summaries[s_usize].inferred_effects_bits |= FnRegionSummary.INFERRED_REIFY_ONLY_NON_FS_CAP_BIT;
+        }
+        if ((inferred.asBits() & symbol_resolver.CapabilityBits.FS) != 0 and
+            (slot_executed_bits & symbol_resolver.CapabilityBits.FS) == 0)
+        {
+            store.summaries[s_usize].direct_effects_bits |= FnRegionSummary.DIRECT_REIFY_ONLY_FS_CAP_BIT;
+        }
+
+        // `Fix-17` Gate F: Hermetic `comptime` capability check (`E0325`, excluding passive `.data.rel.ro` reified function pointers per `ADR-26D`):
         if (cs_mask.has_pure_contract) {
             const is_comptime_fs_allowed = config.has_comptime_io_cap or
                 (if (config.package_policy) |pol| pol.has_comptime_io_cap else false);
@@ -24541,10 +25470,10 @@ fn runPass3SummaryContractsAndSandbox(
                 symbol_resolver.CapabilityBits.FS
             else
                 0;
-            const forbidden_ct = (inferred.asBits() & ~allowed_ct_bits) &
+            const forbidden_ct = (slot_executed_bits & ~allowed_ct_bits) &
                 (EffectCapabilityMask.LOCKFILE_CAP_BITS | EffectCapabilityMask.INDIRECT_OPAQUE_BIT);
             if (forbidden_ct != 0) {
-                const steps = try store.reconstructShortestWitness(allocator, slot_idx, forbidden_ct);
+                const steps = try store.reconstructShortestExecutedWitness(allocator, slot_idx, forbidden_ct);
                 defer allocator.free(steps);
                 const note_opt = try formatWitnessChainNote(
                     allocator,
@@ -25674,6 +26603,26 @@ pub fn analyzeAndElaborateMirModule(
                 total_elim_bce += pass4_outcomes[slot_u32].eliminated_bounds_checks;
                 total_elim_narrow += pass4_outcomes[slot_u32].eliminated_narrow_checks;
                 max_pentagon_bytes = @max(max_pentagon_bytes, pass4_outcomes[slot_u32].peak_pentagon_bytes);
+                if (pass2_outcomes[slot_u32].emitted_error_count == 0 and body_cfg.diagnostic_sink != null and
+                    body.unreachable_errdefer_tokens.items.len > 0)
+                {
+                    const fallback_sp = Span.init(body.file_id, 0, 0);
+                    for (body.unreachable_errdefer_tokens.items) |err_tok| {
+                        const err_sp = resolveTokenSpan(body.file_id, err_tok, body_cfg, fallback_sp);
+                        try emitSastDiag(
+                            body_cfg.diagnostic_sink,
+                            .w0336_unreachable_errdefer,
+                            .warning,
+                            err_sp,
+                            "unreachable `errdefer`: enclosing scope has no error-unwinding exit path (`W0336`)",
+                            "no fallible `?` or explicit error return can unwind through this `errdefer`",
+                            null,
+                            null,
+                            "use `defer` if cleanup should always run, or propagate intermediate errors with `?`",
+                        );
+                    }
+                    body.unreachable_errdefer_tokens.clearRetainingCapacity();
+                }
             }
         }
     }
@@ -26348,6 +27297,25 @@ fn solveBodySignBiasedIntervals(
                         const src_dom = if (inst.operands.lhs < inst_count) val_domains[inst.operands.lhs] else null;
                         new_iv = evalUnaryOpIntv(uk, src_iv, src_dom, dst_dom_opt);
                     },
+                    .bitfield_extract => {
+                        if (dst_dom_opt) |dst_dom| {
+                            const bit_spec = hir.BitSpec.fromU32(inst.operands.rhs);
+                            if (bit_spec.bit_width == 0) {
+                                new_iv = dst_dom.top_intv.meet(encodeClippedI128ToIntv(0, 0, dst_dom));
+                            } else if (!bit_spec.is_signed and bit_spec.bit_width < 128) {
+                                const max_unsigned: i128 = @as(
+                                    i128,
+                                    @intCast((@as(u128, 1) << @intCast(bit_spec.bit_width)) - 1),
+                                );
+                                new_iv = dst_dom.top_intv.meet(encodeClippedI128ToIntv(0, max_unsigned, dst_dom));
+                            } else if (bit_spec.is_signed and bit_spec.bit_width >= 1 and bit_spec.bit_width < 128) {
+                                const half_range: i128 = @as(i128, 1) << @intCast(bit_spec.bit_width - 1);
+                                new_iv = dst_dom.top_intv.meet(
+                                    encodeClippedI128ToIntv(-half_range, half_range - 1, dst_dom),
+                                );
+                            }
+                        }
+                    },
                     .bin_op => {
                         const bk: BinOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
                         const lhs_iv = readDomRefinedIntv(
@@ -26380,24 +27348,40 @@ fn solveBodySignBiasedIntervals(
                             ikind == .atomic_rmw_add or
                             ikind == .atomic_rmw_sub or
                             ikind == .atomic_rmw_xchg or
-                            ikind == .atomic_cmpxchg)
+                            ikind == .atomic_cmpxchg or
+                            ikind == .simd_store_unaligned)
                         {
                             clearMutAddrTakenLocalOverrides(
                                 has_mut_addr_taken,
                                 local_overrides,
                                 slice_len_overrides,
                             );
-                        } else if (ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live) {
+                        } else if (ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live or
+                            ikind == .place_replace)
+                        {
                             clearMutAddrTakenLocalOverrides(
                                 has_mut_addr_taken,
                                 local_overrides,
                                 slice_len_overrides,
                             );
                             if (inst.operands.lhs < body.places.items.len) {
-                                const base = body.places.items[inst.operands.lhs].base;
-                                if (base < local_count) {
-                                    local_overrides[base] = null;
-                                    slice_len_overrides[base] = null;
+                                const pl_rec = body.places.items[inst.operands.lhs];
+                                if (pl_rec.base < local_count) {
+                                    local_overrides[pl_rec.base] = null;
+                                    slice_len_overrides[pl_rec.base] = null;
+                                    if (ikind == .place_replace and pl_rec.proj_len == 0 and inst.operands.rhs < inst_count) {
+                                        dom_dirty.recordLocal(pl_rec.base, true);
+                                        local_overrides[pl_rec.base] = readDomRefinedIntv(
+                                            body,
+                                            inst.operands.rhs,
+                                            val_intv,
+                                            val_overrides,
+                                            local_overrides,
+                                            slice_len_overrides,
+                                            local_store_counts,
+                                            slice_len_store_counts,
+                                        );
+                                    }
                                 }
                             }
                         } else if (ikind == .narrow_check and inst.operands.rhs >= 3 and

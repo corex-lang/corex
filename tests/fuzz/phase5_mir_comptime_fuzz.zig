@@ -63,7 +63,7 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
     "pub struct IoFault { pub code: i32 }\n",
     "@derive(From)\npub enum PipelineErr { Io(IoFault), BadInput, }\n",
     "@derive(Equatable, Clone)\npub struct RowPoint { pub x: i32, pub y: i32 }\n",
-    "pub bit_field RegControl: u16 { pub is_active: bool | 1, pub mode_bits: u16 | 15 }\n",
+    "pub bit_field RegControl: u16 { pub is_active: bool, pub mode_bits: u16[15] }\n",
     "pub fn scale_pipe(val: i32, factor: i32): i32 => val * factor + 1;\n",
     "pub fn generic_mix(lhs: Number, rhs: Number): Number => lhs + rhs;\n",
     "pub fn fetch_checked(is_ok: bool): i32!IoFault {\n" ++
@@ -105,8 +105,8 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
     "pub struct LanePair {\n    pub lanes: [i32; 2],\n}\n" ++
         "impl LanePair {\n" ++
         "    pub subscript(idx: usize, /): i32 {\n" ++
-        "        let { yield self.lanes[idx]; }\n" ++
-        "        inout { yield &mut self.lanes[idx]; }\n" ++
+        "        & { yield self.lanes[idx]; },\n" ++
+        "        &mut { yield &mut self.lanes[idx]; }\n" ++
         "    }\n" ++
         "}\n",
     "pub fn dr21_flow_and_search(opt_in: i32?, seed_in: i32): i32 {\n" ++
@@ -121,11 +121,11 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    let head_sub: &[i32] = nums[..$ - 1];\n" ++
         "    var idx_acc: i32 = nums[$ - 1] + head_sub[$ - 1];\n" ++
         "    for item_val, item_idx in nums {\n" ++
-        "        idx_acc += item_val + (item_idx as i32);\n" ++
+        "        idx_acc += item_val + (item_idx as% i32);\n" ++
         "    }\n" ++
         "    let found_val: i32 = ^search for item_val, item_idx in nums {\n" ++
         "        if item_val > 8 {\n" ++
-        "            break ^search item_val + (item_idx as i32);\n" ++
+        "            break ^search item_val + (item_idx as% i32);\n" ++
         "        }\n" ++
         "    } orelse 2;\n" ++
         "    return idx_acc + found_val;\n" ++
@@ -135,8 +135,8 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
-        "        tv + (context.rng_seed as i64)\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as% i64 };\n" ++
+        "        tv + (context.rng_seed as% i64)\n" ++
         "    };\n" ++
         "}\n",
     "pub fn consume_fault_into(fault_in: own IoFault, out_code: &out i32, /) {\n" ++
@@ -150,7 +150,7 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    let pt_base = RowPoint { x: 2, y: 8 };\n" ++
         "    let pt_next = RowPoint { x: out_v, ..pt_base };\n" ++
         "    var swap_a: i32 = pt_next.x;\n" ++
-        "    var swap_b: i32 = pt_next.y + (flag as i32) + (b\"ok\".len() as i32);\n" ++
+        "    var swap_b: i32 = pt_next.y + (flag as i32) + (b\"ok\".len() as% i32);\n" ++
         "    (swap_a, swap_b) = (swap_b, swap_a);\n" ++
         "    let raw_p: *i32 = &raw swap_a;\n" ++
         "    let fsm_bonus: i32 = ^fsm match FsmStep.Start {\n" ++
@@ -160,6 +160,51 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    };\n" ++
         "    return unsafe { raw_p.* } + swap_b + fsm_bonus;\n" ++
         "}\n",
+    "@repr(transparent)\npub struct WatchNum(pub u32);\n" ++
+        "pub enum TwoBitTag: u8[2] { Zero = 0, One = 1, Two = 2, Three = 3 }\n" ++
+        "pub bit_field WireByte: u8 { pub fin: bool, _: 3 = 0b101, pub op: TwoBitTag, pub hi: u8[2] }\n" ++
+        "extern \"C\" { @trusted pub let EXT_SEED_WORD: u32; pub var ext_mut_slot: i32; }\n" ++
+        "pub struct DirectPair { pub cells: [i32; 2] }\n" ++
+        "impl DirectPair {\n" ++
+        "    pub subscript(idx: usize, /): i32 {\n" ++
+        "        & => self.cells[idx & 1_usize],\n" ++
+        "        &mut => &mut self.cells[idx & 1_usize],\n" ++
+        "    }\n" ++
+        "}\n" ++
+        "pub trait AlphaRead { fn alpha_read(&self): i32; }\n" ++
+        "pub trait BetaStep { fn beta_step(&mut self, delta: i32): i32; }\n" ++
+        "pub struct CounterNode { pub cur: i32 }\n" ++
+        "impl AlphaRead for CounterNode { pub fn alpha_read(&self): i32 => self.cur; }\n" ++
+        "impl BetaStep for CounterNode {\n" ++
+        "    pub fn beta_step(&mut self, delta: i32): i32 { self.cur += delta; return self.cur; }\n" ++
+        "}\n" ++
+        "pub enum ReflSlot { Empty, Num(u32) }\n" ++
+        "pub fn phase114b_hir_mir_probe[T: Copy & Equatable](seed_val: i32, eq_a: T, eq_b: T): i32 {\n" ++
+        "    type ReifiedU32 = @Type(@type_info[u32]().id);\n" ++
+        "    let watch_v = WatchNum(9_u32);\n" ++
+        "    let init_u32: ReifiedU32 = watch_v.0;\n" ++
+        "    var rslot = @variant_init[ReflSlot, 1](init_u32);\n" ++
+        "    let rslot_tag = @variant_tag(&rslot);\n" ++
+        "    if @variant_field[1, 0](&mut rslot) is .Some(num_p) { num_p.* += rslot_tag; }\n" ++
+        "    let unpacked: u32 = match @variant_extract[1](own rslot) { .Ok(val) => val, .Err(_) => 0_u32 };\n" ++
+        "    let frame_u8: u8 = (WireByte { fin: true, op: .Two, hi: 1 }) as u8;\n" ++
+        "    var node = CounterNode { cur: (frame_u8 as i32) + (seed_val as| i16 as i32) };\n" ++
+        "    let dyn_rw: &mut dyn (AlphaRead & BetaStep) = &mut node;\n" ++
+        "    let stepped = dyn_rw.beta_step(3) + dyn_rw.alpha_read();\n" ++
+        "    var direct = DirectPair { cells: [1, 2] };\n" ++
+        "    direct[1] = direct[0] + (unpacked as% i32);\n" ++
+        "    let ct_s: str = comptime f\"{kn := 2_i32} {kn}\";\n" ++
+        "    let sw_and = (an := direct[1]) > -1000 and (bn := an + 1) > -999 and bn > an;\n" ++
+        "    let sw_tup = ((tn := 4_i32), [tn, (en := 5_i32), en + 1_i32]);\n" ++
+        "    let sw_row = RowPoint { x: (rx := 2_i32), y: rx + 3_i32 };\n" ++
+        "    let sw_mat: i32 = match (mn := scale_pipe((cn := 2_i32), cn + 1_i32)) {\n" ++
+        "        matched_v where matched_v == mn => mn + sw_tup.0 + sw_row.y,\n" ++
+        "        _ => 0,\n" ++
+        "    };\n" ++
+        "    let null_p: *u8 = .null;\n" ++
+        "    _ = (ct_s, null_p, &raw mut ext_mut_slot, eq_a == eq_b);\n" ++
+        "    return stepped + sw_mat + (if sw_and => 1 else 0) + (((seed_val as? u8) orelse 1_u8) as i32);\n" ++
+        "}\n",
 };
 
 /// Deliberately malformed, poison-typed, or error-triggering snippets for fault-tolerance fuzzing.
@@ -168,7 +213,7 @@ const PHASE5_MUTATION_SNIPPETS = [_][]const u8{
     "pub fn mismatched_pipe(seed: i32): bool { return scale_pipe(seed, 3); }\n",
     "pub fn non_exhaustive_bool(flag: bool): i32 { return match flag { true => 10 }; }\n",
     "pub fn invalid_try_context(is_ok: bool): i32 { return fetch_checked(is_ok)?; }\n",
-    "pub bit_field BrokenBits: u16 { pub flag: bool | 1, pub tiny: u8 | 4 }\n",
+    "pub bit_field BrokenBits: u16 { pub flag: bool, pub tiny: u8[4] }\n",
     "pub fn conflicting_number_args(left: i32, right: i64): i32 { return generic_mix(left, right); }\n",
     "pub fn unresolved_ident_use(val: i32): i32 { return missing_callee(val) + unknown_var; }\n",
     "pub fn bad_outer_dollar(): usize => $;\n",
@@ -195,10 +240,10 @@ const INCREMENTAL_WORKER_VARIANTS = [_][]const u8{
         "    let head_view: &[i64] = lanes[..$ - 1];\n" ++
         "    var total: i64 = lanes[$ - 1] + head_view[$ - 1];\n" ++
         "    for item_val, item_idx in lanes {\n" ++
-        "        total += item_val + (item_idx as i64);\n" ++
+        "        total += item_val + (item_idx as% i64);\n" ++
         "    }\n" ++
         "    let hit_val: i64 = ^search for item_val, item_idx in lanes {\n" ++
-        "        if item_val > 10 { break ^search item_val + (item_idx as i64); }\n" ++
+        "        if item_val > 10 { break ^search item_val + (item_idx as% i64); }\n" ++
         "    } orelse 3;\n" ++
         "    return mix_generic(total, hit_val);\n",
     "    let opt_num: i64? = if input_val > 0 => .Some(input_val) else .None;\n" ++
@@ -211,10 +256,19 @@ const INCREMENTAL_WORKER_VARIANTS = [_][]const u8{
         "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    let ctx_bonus: i64 = with context.cancel_token = local_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
-        "        tv + (context.rng_seed as i64)\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as% i64 };\n" ++
+        "        tv + (context.rng_seed as% i64)\n" ++
         "    };\n" ++
         "    return add_offset(input_val, SCALE_FACTOR) + ctx_bonus;\n",
+    "    type ReifiedI64 = @Type(@type_info[i64]().id);\n" ++
+        "    let clamped_v: ReifiedI64 = (input_val as| i32) as i64;\n" ++
+        "    let sw_ok = (ax := clamped_v + 1) > -999999 and (bx := ax + 2) > -999998 and bx > ax;\n" ++
+        "    let sw_tup = ((tx := 3_i64), [tx, (ey := 4_i64), ey + 1_i64]);\n" ++
+        "    let sw_mat: i64 = match (mx := add_offset((ca := 2_i64), ca + SCALE_FACTOR)) {\n" ++
+        "        matched_v where matched_v == mx => mx + sw_tup.0 + (if sw_ok => 1_i64 else 0_i64),\n" ++
+        "        _ => 0_i64,\n" ++
+        "    };\n" ++
+        "    return sw_mat + (((input_val as? u8) orelse 3_u8) as i64);\n",
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -257,6 +311,22 @@ fn generateWellTypedDifferentialProgram(
     try src_buf.appendSlice(
         allocator,
         "pub struct AccPair {\n    pub left: i64,\n    pub right: i64,\n}\n" ++
+            "@repr(transparent)\npub struct WatchSlot(pub i64);\n" ++
+            "pub bit_field MiniByte: u8 {\n    pub fin: bool,\n    _: 3 = 0b101,\n    pub hi: u8[4],\n}\n" ++
+            "pub struct DirectCells {\n    pub cells: [i64; 2],\n}\n" ++
+            "impl DirectCells {\n" ++
+            "    pub subscript(idx: usize, /): i64 {\n" ++
+            "        & => self.cells[idx & 1_usize],\n" ++
+            "        &mut => &mut self.cells[idx & 1_usize],\n" ++
+            "    }\n" ++
+            "}\n" ++
+            "pub trait ReadMetric { fn read_metric(&self): i64; }\n" ++
+            "pub trait StepMetric { fn step_metric(&mut self, delta: i64): i64; }\n" ++
+            "pub struct MetricBox { pub val: i64 }\n" ++
+            "impl ReadMetric for MetricBox { pub fn read_metric(&self): i64 => self.val; }\n" ++
+            "impl StepMetric for MetricBox {\n" ++
+            "    pub fn step_metric(&mut self, delta: i64): i64 { self.val += delta; return self.val; }\n" ++
+            "}\n" ++
             "pub enum StepMode {\n    Idle,\n    Shift(i64),\n    Scale(i64),\n}\n" ++
             "@derive(Copy, Equatable)\npub enum FsmPhase: u8 {\n    Init = 0,\n    Next = 1,\n    Done = 2,\n}\n" ++
             "pub fn bump_defer_log(slot: &mut i64, delta: i64) {\n    slot.* += delta;\n}\n" ++
@@ -317,7 +387,7 @@ fn generateWellTypedDifferentialProgram(
     else
         "    return pair.left + pair.right + tup.0 - tup.1 + matched + mode_val + audit_acc + (small_sum as i64) + dr21_total;\n}\n";
 
-    var main_buf: [6144]u8 = undefined;
+    var main_buf: [8192]u8 = undefined;
     try src_buf.appendSlice(
         allocator,
         try std.fmt.bufPrint(
@@ -360,7 +430,7 @@ fn generateWellTypedDifferentialProgram(
                 "    var audit_acc: i64 = 0;\n" ++
                 "    let chosen_mode: StepMode = if (safe_seed & 2) == 0 => .Shift(safe_seed) else .Scale(safe_seed);\n" ++
                 "    let mode_val = run_mode_worker(chosen_mode, &mut audit_acc);\n" ++
-                "    let small_lhs: i32 = (safe_seed as i32) & 15;\n" ++
+                "    let small_lhs: i32 = (safe_seed as% i32) & 15;\n" ++
                 "    let small_rhs: i32 = 6;\n" ++
                 "    let small_sum: i32 = generic_combine(small_lhs, small_rhs);\n" ++
                 "    let first_opt: i64? = opt_probe(safe_seed, {d});\n" ++
@@ -378,11 +448,11 @@ fn generateWellTypedDifferentialProgram(
                 "    let trimmed_lanes: &[i64] = lane_arr[..$ - 1];\n" ++
                 "    var indexed_sum: i64 = lane_arr[$ - 1] + trimmed_lanes[$ - 1];\n" ++
                 "    for lane_item, lane_idx in lane_arr {{\n" ++
-                "        indexed_sum += lane_item + (lane_idx as i64);\n" ++
+                "        indexed_sum += lane_item + (lane_idx as% i64);\n" ++
                 "    }}\n" ++
                 "    let search_val: i64 = ^search for lane_item, lane_idx in lane_arr {{\n" ++
                 "        if lane_item > {d} {{\n" ++
-                "            break ^search lane_item + (lane_idx as i64);\n" ++
+                "            break ^search lane_item + (lane_idx as% i64);\n" ++
                 "        }}\n" ++
                 "    }} orelse 7;\n" ++
                 "    let named_val: i64 = affine_window(safe_seed) + affine_window(scale_val: 3, lhs_val: safe_seed, mid_val: 4);\n" ++
@@ -390,11 +460,40 @@ fn generateWellTypedDifferentialProgram(
                 "    let tok_override = CancelToken {{ flag_ptr: &raw tok_flag }};\n" ++
                 "    let ctx_val: i64 = with context.cancel_token = tok_override {{\n" ++
                 "        let fp = context.cancel_token.flag_ptr;\n" ++
-                "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe {{ fp.* as i64 }};\n" ++
-                "        tv + (context.rng_seed as i64)\n" ++
+                "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe {{ fp.* as% i64 }};\n" ++
+                "        tv + (context.rng_seed as% i64)\n" ++
                 "    }};\n" ++
+                "    type LocalI64 = @Type(@type_info[i64]().id);\n" ++
+                "    let watch_num: LocalI64 = WatchSlot(safe_seed).0;\n" ++
+                "    var refl_mode = @variant_init[StepMode, 1](watch_num);\n" ++
+                "    let refl_tag = @variant_tag(&refl_mode) as i64;\n" ++
+                "    if @variant_field[1, 0](&mut refl_mode) is .Some(slot_p) {{ slot_p.* += refl_tag; }}\n" ++
+                "    let refl_val: i64 = match @variant_extract[1](own refl_mode) {{ .Ok(val) => val, .Err(_) => 0_i64 }};\n" ++
+                "    var dcells = DirectCells {{ cells: [refl_val, 2] }};\n" ++
+                "    dcells[1] = dcells[0] + ((MiniByte {{ fin: true, hi: 3 }} as u8) as i64);\n" ++
+                "    var mbox = MetricBox {{ val: dcells[1] & 31 }};\n" ++
+                "    let dyn_m: &mut dyn (ReadMetric & StepMetric) = &mut mbox;\n" ++
+                "    let dyn_v: i64 = dyn_m.step_metric(2) + dyn_m.read_metric();\n" ++
+                "    let modal_v: i64 = ((safe_seed as| i16) as i64) +\n" ++
+                "        (if (safe_seed as? FsmPhase) is .Some(ph) => (ph as u8 as i64) else 1_i64);\n" ++
+                "    var opt_take: i64? = .Some(4_i64);\n" ++
+                "    let take_v: i64 = (opt_take.replace(7_i64) orelse 0_i64) + (opt_take.take() orelse 0_i64);\n" ++
+                "    var endian_b: [u8; 4] = [0, 0, 0, 0];\n" ++
+                "    let endian_sl: &mut [u8] = (&mut endian_b)[0..4];\n" ++
+                "    _ = endian_sl.write_le_u16(0, 0x0105_u16);\n" ++
+                "    let endian_v: i64 = (endian_sl.read_le_u16(0) orelse 0_u16) as i64;\n" ++
+                "    let sw_ok: bool = (sw_a := safe_seed + 1) > 0 and (sw_b := sw_a + 2) > 0 and sw_b > sw_a;\n" ++
+                "    let sw_lists = (\n" ++
+                "        AccPair {{ left: (px := 2_i64), right: px + 1_i64 }},\n" ++
+                "        ((tx := 3_i64), [tx, (ax := 4_i64), ax]),\n" ++
+                "    );\n" ++
+                "    let sw_mat: i64 = match (mx := inline_step((ca := 2_i64), ca + 1_i64)) {{\n" ++
+                "        matched_v where matched_v == mx => mx + sw_lists.0.right + sw_lists.1.0 + (if sw_ok => 1_i64 else 0_i64),\n" ++
+                "        _ => 0_i64,\n" ++
+                "    }};\n" ++
+                "    let p114b_bonus: i64 = dyn_v + modal_v + take_v + (endian_v & 15) + sw_mat;\n" ++
                 "    let dr21_total: i64 = is_val + walrus_val + orelse_val + indexed_sum + search_val + named_val + ctx_val +\n" ++
-                "        out_slot_val + raw_read_val + fsm_term + (b\"ok\".len() as i64);\n" ++
+                "        out_slot_val + raw_read_val + fsm_term + p114b_bonus + (b\"ok\".len() as% i64);\n" ++
                 "{s}",
             .{
                 const_bias,
@@ -501,7 +600,7 @@ test "test_fuzz_phase5_malformed_and_mutated_hir_mir_fault_tolerance" {
     var prng = std.Random.DefaultPrng.init(0xF005_C0DE_2026_0501);
     const random = prng.random();
 
-    var source_buf: [8192]u8 = undefined;
+    var source_buf: [16384]u8 = undefined;
     var verified_clean_modules: usize = 0;
 
     var iter_idx: usize = 0;

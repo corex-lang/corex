@@ -222,9 +222,9 @@ test "test_codegen_c_determinism_layouts_dev_got_and_7_targets" {
         \\    pub mass: u8,
         \\}
         \\pub bit_field RegCtrl : u16 {
-        \\    pub enable: bool | 1,
-        \\    pub mode: u8 | 3,
-        \\    pub rest: u16 | 12,
+        \\    pub enable: bool,
+        \\    pub mode: u8[3],
+        \\    pub rest: u16[12],
         \\}
         \\pub fn compute_blob_and_soa(particles: @soa [Particle; 4]): i32 {
         \\    let raw_magic = @embed_bytes("assets/header.bin");
@@ -233,7 +233,7 @@ test "test_codegen_c_determinism_layouts_dev_got_and_7_targets" {
         \\    let cnt = HotCounter { hits: 5 };
         \\    var ctrl = RegCtrl { enable: true, mode: 5, rest: 0 };
         \\    ctrl.mode = 6;
-        \\    return (hdr.tag as i32) + (pkt.seq as i32) + (cnt.hits as i32) +
+        \\    return (hdr.tag as i32) + (pkt.seq as% i32) + (cnt.hits as% i32) +
         \\        (particles[0].mass as i32) + (ctrl.mode as i32);
         \\}
     ;
@@ -447,14 +447,14 @@ test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
         \\    let simd_v = @simd_mul(@simd_splat[[i32; 4]](2), [1, 2, 3, 4]);
         \\    let simd_sum = @simd_reduce_add(simd_v);
         \\    let big_a: i128 = 1000000000000;
-        \\    let big_q: i32 = ((big_a * 3) / 1000000000000) as i32;
+        \\    let big_q: i32 = ((big_a * 3) / 1000000000000) as% i32;
         \\    {
         \\        let guard = DropProbe { tag: 42 };
         \\        _ = guard.tag;
         \\    }
         \\    let wrote_n = @sys_write(1, "C99_OK");
         \\    let fib_v = cyclic_fib(5);
-        \\    return res_acc + prev_atom + atom_v + simd_sum + big_q + fib_v + (wrote_n as i32) - 80;
+        \\    return res_acc + prev_atom + atom_v + simd_sum + big_q + fib_v + (wrote_n as% i32) - 80;
         \\}
     ;
 
@@ -599,10 +599,10 @@ test "test_regression_codegen_c_extern_write_exit_dedup_and_trigraph_escape" {
         \\    if val == -999 {
         \\        unsafe { posix_exit_now(1); }
         \\    }
-        \\    let wr_a: isize = unsafe { posix_write_a(1, 0 as *u8, 0) };
-        \\    let wr_b: isize = unsafe { posix_write_b(1, 0 as *u8, 0) };
+        \\    let wr_a: isize = unsafe { posix_write_a(1, (*u8).from_addr(0), 0) };
+        \\    let wr_b: isize = unsafe { posix_write_b(1, (*u8).from_addr(0), 0) };
         \\    let dbg_s: str = (DbgTag { val: val }).debug();
-        \\    return val + (wr_a as i32) + (wr_b as i32) + (dbg_s.len() as i32);
+        \\    return val + (wr_a as% i32) + (wr_b as% i32) + (dbg_s.len() as% i32);
         \\}
     ;
 
@@ -680,10 +680,10 @@ test "test_phase76_codegen_c_opaque_ptr_variadic_caller_loc_and_fmt_spec" {
         \\}
         \\pub fn invoke_variadic_and_fmt(ctx: *mut opaque, ro: *opaque): i32 {
         \\    let bytes_ref: &[u8; 3] = b"XY\x00";
-        \\    let hex_txt: str = f"{0x2a_u32:04x}";
-        \\    let loc_line = probe_loc_line() as i32;
+        \\    let hex_txt: str = comptime f"{0x2a_u32:04x}";
+        \\    let loc_line = probe_loc_line() as% i32;
         \\    let ext_rc = unsafe { cx_ext_variadic(ctx, ro, (&raw bytes_ref[0]), 7_i32) };
-        \\    return ext_rc + loc_line + (hex_txt.len() as i32);
+        \\    return ext_rc + loc_line + (hex_txt.len() as% i32);
         \\}
     ;
 
@@ -729,15 +729,15 @@ test "test_dr24_codegen_c_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    let hdr = WireHdr16 { tag: 7, seq: 0x1122_3344, flags: 9 };
         \\    let raw_bytes: &[u8] = hdr.as_bytes();
         \\    let lit_braces: str = "{plain}";
-        \\    let fmt_s: str = f"t={hdr.tag}";
-        \\    let fmt_q: str = f#"k="{seed}""#;
+        \\    let fmt_s: str = comptime f"t={7_u8}";
+        \\    let fmt_q: str = comptime f#"k="{9_i32}""#;
         \\    let block_s: str = "
         \\        alpha
         \\        beta
         \\        ";
         \\    let picked = if (scaled := fast_scale(seed)) > 6 and opt_bonus is .Some(bonus_v) => scaled + bonus_v else 0;
-        \\    return picked + (wrapped.inner as i32) + (raw_bytes[1] as i32) +
-        \\        (lit_braces.len() as i32) + (fmt_s.len() as i32) + (fmt_q.len() as i32) + (block_s.len() as i32);
+        \\    return picked + (wrapped.inner as| i32) + (raw_bytes[1] as i32) +
+        \\        (lit_braces.len() as% i32) + (fmt_s.len() as% i32) + (fmt_q.len() as% i32) + (block_s.len() as% i32);
         \\}
     ;
 
@@ -851,4 +851,223 @@ test "test_dr24_codegen_c_win64_transparent_c_abi_unwrapping_with_phantom_zst" {
         null,
     );
     defer win_obj_art.deinit(std.testing.allocator);
+}
+
+test "test_phase114b_codegen_c_modal_casts_dyn_vtables_relocated_rodata_and_extern_globals" {
+    const phase114b_c_src =
+        \\extern "C" {
+        \\    @trusted
+        \\    pub let c_ro_magic: u32;
+        \\    pub var c_rw_counter: u32;
+        \\}
+        \\
+        \\@export
+        \\pub extern "C" fn local_c_hook(val: i32): i32 => val + 7;
+        \\
+        \\@derive(Copy, Clone, Equatable)
+        \\@repr(transparent)
+        \\pub struct WatchId(pub u32);
+        \\
+        \\pub trait Alpha {
+        \\    fn alpha_val(&self): i32;
+        \\}
+        \\pub trait Beta {
+        \\    fn beta_step(&mut self, delta: i32): i32;
+        \\}
+        \\pub struct CounterNode {
+        \\    pub count: i32,
+        \\}
+        \\impl Alpha for CounterNode {
+        \\    pub fn alpha_val(&self): i32 => self.count;
+        \\}
+        \\impl Beta for CounterNode {
+        \\    pub fn beta_step(&mut self, delta: i32): i32 {
+        \\        self.count += delta;
+        \\        return self.count;
+        \\    }
+        \\}
+        \\
+        \\pub struct RelocTable {
+        \\    pub window: &[u64],
+        \\    pub some_hook: (extern "C" fn(i32): i32)?,
+        \\    pub none_hook: (extern "C" fn(i32): i32)?,
+        \\}
+        \\pub const BACKING_WORDS: [u64; 4] = [10, 20, 30, 40];
+        \\pub comptime fn make_reloc_table(): RelocTable {
+        \\    return RelocTable {
+        \\        window: BACKING_WORDS[1..3],
+        \\        some_hook: .Some(local_c_hook),
+        \\        none_hook: .None,
+        \\    };
+        \\}
+        \\pub const RELOC_TABLE: RelocTable = make_reloc_table();
+        \\
+        \\@export
+        \\pub extern "C" fn bounce_watch_id(wid: WatchId): WatchId {
+        \\    return WatchId(wid.0 +% c_ro_magic);
+        \\}
+        \\
+        \\@export
+        \\pub fn probe_phase114b_c(big_u128: u128, flt_in: f64, f32_in: f32): i32 {
+        \\    let ovf_f32 = big_u128 as% f32;
+        \\    let sat_i64 = flt_in as| i64;
+        \\    let sat_u128 = f32_in as| u128;
+        \\    let sat_i128 = flt_in as| i128;
+        \\    var node = CounterNode { count: 5 };
+        \\    let dyn_obj: &mut (dyn (Alpha & Beta)) = &mut node;
+        \\    let b_step = dyn_obj.beta_step(4);
+        \\    let stepped = b_step + dyn_obj.alpha_val();
+        \\    let ext_v = unsafe {
+        \\        c_rw_counter = c_rw_counter +% c_ro_magic;
+        \\        c_rw_counter
+        \\    };
+        \\    let hook_v = if RELOC_TABLE.some_hook is .Some(cb) => unsafe { cb(2) } else 0;
+        \\    let none_ok = if RELOC_TABLE.none_hook is .None => 1 else 0;
+        \\    return stepped + hook_v + none_ok + (RELOC_TABLE.window[0] as% i32) +
+        \\        (ext_v as% i32) + (ovf_f32 as| i32) + (sat_i64 as% i32) +
+        \\        (sat_u128 as% i32) + (sat_i128 as% i32);
+        \\}
+    ;
+
+    const targets = [_]TargetSpec{
+        TargetSpec.X86_64_LINUX,
+        TargetSpec.AARCH64_MACOS,
+        TargetSpec.X86_64_WINDOWS_MSVC,
+        TargetSpec.WASM32_WASI,
+    };
+
+    for (targets) |spec| {
+        var db = try corex.CompilerDb.init(std.testing.allocator);
+        defer db.deinit();
+        db.setTargetSpec(spec);
+        const fid = FileId.fromInt(0);
+        _ = try db.setInput(fid, phase114b_c_src, .low);
+
+        var sink = DiagnosticSink.init(std.testing.allocator);
+        defer sink.deinit();
+
+        const backend = CodegenBackend{
+            .tier_a_c99 = .{
+                .target = spec,
+                .is_release_mode = true,
+                .has_line_directives = false,
+            },
+        };
+        var src_art = db.compileModuleArtifact(fid, backend, .{
+            .module_name = "phase114b_c_test",
+            .artifact_kind = .source_text,
+            .io = std.testing.io,
+            .diagnostic_sink = &sink,
+        }) catch |err| {
+            if (db.projectFileDiagnostics(fid)) |proj| {
+                dumpDiagnosticsOnFailure("phase114b_c_proj", proj);
+            } else |_| {}
+            dumpDiagnosticsOnFailure("phase114b_c_src", &sink);
+            return err;
+        };
+        defer src_art.deinit(std.testing.allocator);
+        try std.testing.expect(!sink.hasErrors());
+
+        try assertZeroUnscopedVoidPtr(src_art.emitted_text);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "extern const uint32_t _cx_ext_glob_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "extern uint32_t _cx_ext_glob_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "uint32_t bounce_watch_id(uint32_t ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "_cx_u128_to_f32(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "_cx_f64_to_i64_sat(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "_cx_f64_to_u128_sat(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "_cx_dyn_vt_0[") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "struct __attribute__((packed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "(uintptr_t)(&local_c_hook)") != null);
+
+        if (spec.os == .linux) {
+            try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "section(\".data.rel.ro\")") != null);
+        } else if (spec.os == .macos) {
+            try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "section(\"__DATA_CONST,__const\")") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, ".data.rel.ro") == null);
+            try std.testing.expect(std.mem.indexOf(u8, src_art.emitted_text, "__DATA_CONST") == null);
+        }
+
+        const obj_path = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".zig-cache/test_phase114b_c_{s}{s}",
+            .{ spec.canonicalName(), spec.objectExtension() },
+        );
+        defer std.testing.allocator.free(obj_path);
+        defer std.Io.Dir.cwd().deleteFile(std.testing.io, obj_path) catch {};
+
+        var obj_art = db.compileModuleArtifact(fid, backend, .{
+            .module_name = "phase114b_c_test",
+            .artifact_kind = .object_file,
+            .output_path = obj_path,
+            .io = std.testing.io,
+            .diagnostic_sink = &sink,
+        }) catch |err| {
+            dumpDiagnosticsOnFailure("phase114b_c_obj", &sink);
+            return err;
+        };
+        defer obj_art.deinit(std.testing.allocator);
+        try std.testing.expect(!sink.hasErrors());
+    }
+}
+
+test "test_codegen_c_tagged_variant_coerced_empty_slice_and_single_payload_4tier" {
+    const src =
+        \\pub enum ParseErr {
+        \\    BadInput,
+        \\}
+        \\
+        \\pub enum SliceMsg {
+        \\    View(&[u8]),
+        \\    Pair(&[u8], i32),
+        \\    Empty,
+        \\}
+        \\
+        \\fn ok_empty_bytes(): &[u8]!ParseErr {
+        \\    return .Ok(&[]);
+        \\}
+        \\
+        \\fn msg_empty_view(is_pair: bool): SliceMsg {
+        \\    if is_pair {
+        \\        return .Pair(&[], 37);
+        \\    }
+        \\    return .View(&[]);
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    let bytes = ok_empty_bytes() catch return 91;
+        \\    let m1 = msg_empty_view(false);
+        \\    let m2 = msg_empty_view(true);
+        \\    let n1: i32 = match m1 {
+        \\        .View(view) => (view.len() as% i32) + 5,
+        \\        _ => 92,
+        \\    };
+        \\    let n2: i32 = match m2 {
+        \\        .Pair(view, tag_val) => (view.len() as% i32) + tag_val,
+        \\        _ => 93,
+        \\    };
+        \\    return (bytes.len() as% i32) + n1 + n2;
+        \\}
+    ;
+
+    var db = try corex.CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+    const fid = FileId.fromInt(0);
+    _ = try db.setInput(fid, src, .low);
+
+    var sink = DiagnosticSink.init(std.testing.allocator);
+    defer sink.deinit();
+    var rep = corex.runFourTierDiffOracleOnDb(
+        std.testing.allocator,
+        &db,
+        fid,
+        .{ .io = std.testing.io, .diagnostic_sink = &sink },
+    ) catch |err| {
+        dumpDiagnosticsOnFailure("tagged_variant_coerced_slice", &sink);
+        return err;
+    };
+    defer rep.deinit(std.testing.allocator);
+    try std.testing.expect(rep.is_all_matching);
+    try std.testing.expectEqual(@as(i64, 42), rep.outcomes[0].return_scalar_i64);
 }

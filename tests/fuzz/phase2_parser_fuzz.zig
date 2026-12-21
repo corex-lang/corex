@@ -33,7 +33,7 @@ const MUTATED_PROGRAM_ITERATIONS: usize = 2_500;
 /// Number of random incremental edit iterations verified in `test_fuzz_parser_incremental_reparse_matches_full_scratch_parse`.
 const INCREMENTAL_FUZZ_ITERATIONS: usize = 1_000;
 
-/// Syntactic seed fragments covering `DR-24` items, types, patterns, expressions, view blocks, and recovery edges.
+/// Syntactic seed fragments covering `DR-24`–`DR-32` (`Phase 11.4b`) items, types, patterns, expressions, and recovery edges.
 const SYNTACTIC_SEED_FRAGMENTS = [_][]const u8{
     "/# Module banner docstring.\n\n",
     "/| Outer item docstring.\n///| Commented-out item doc.\n///# Commented-out mod doc.\n",
@@ -41,26 +41,45 @@ const SYNTACTIC_SEED_FRAGMENTS = [_][]const u8{
     "pub(pkg) use ./inner as inner.{LIMIT};\n",
     "use cx/io as io.{File, BufReader as Br};\n",
     "const MAX_SIZE: usize = 0x1000_usize;\n",
-    "pub type Port = u16 is 1..=65535;\n",
-    "pub bit_field Flags: u32 { pub ready: bool | 1, mode: u8 | 3, _pad: u32 | 28 }\n",
-    "@derive(Clone) pub struct Point[T: Copy = i32, const N: usize = 4] where T: Sized { pub x: T = 0, pub y: T }\n",
+    "@repr(transparent) pub struct Port(pub u16);\n",
+    "pub enum WireOp: u8[2] { Idle = 0, Ping = 1 }\n",
+    "pub bit_field Flags: u32 { pub ready: bool, pub op: WireOp, mode: u8[3], _: 4 = 0b1010, _: 22 = 0 }\n",
+    "@derive(Clone) pub struct Point[T: Copy & Sized = i32, const N: usize = 4] { pub x: T = 0, pub y: T }\n",
     "@repr(C, packed: true, align: .CacheLine, zero_pad: true) pub struct DmaSlot { /| Address.\n pub addr: u64 }\n",
     "@repr(C, packed: 4, align: 64) @derive(Copy, Equatable) pub struct XregsHdr { pub mask: u64 }\n",
     "@link(name: \"cx_rt_hook\", section: \".text.hot\") extern \"C\" fn rt_hook(code: i32): i32;\n",
+    "extern \"C\" { @trusted pub let c_page_bytes: usize; pub var c_errno_slot: i32; }\n",
     "@route(method: \"POST\", path: \"/v1\") pub enum Resp[T] { Ok(T), Err { code: u32, msg: str }, Empty }\n",
-    "pub enum Order: u8 { Relaxed = 0, SeqCst = 5 }\n",
+    "pub enum Order: u8 { Relaxed = 0, SeqCst = 4 }\n",
     "pub union Word { u_val: u64, f_val: f64 }\n",
-    "pub trait Hasher { type Out; const SEED: u64 = 1; fn write(&mut self, buf: &[u8]): Self.Out; }\n",
+    "pub trait Hasher { type Out; const SEED: u64 = 1; fn write[Self: Clone](&mut self, buf: &[u8]): Self.Out; }\n",
     "impl[T: Copy] Point[T] { pub fn origin(&self): i32 => 0; }\n",
-    "impl Grid { pub subscript(row_i: usize, col_i: usize, /): i32 { let { yield 0; } inout { yield &mut self.cell; } } }\n",
+    "impl Vec4 { pub subscript(lane: usize, /): i32 { & => self.lanes[lane], &mut => &mut self.lanes[lane] } }\n",
+    "impl Grid { pub subscript(row_i: usize, col_i: usize, /): i32 { & { yield 0; }, &mut { yield &mut self.cell; } } }\n",
     "extern \"C\" fn c_printf(fmt: *u8, ...): i32;\n",
     "@cfg(target.os == .Linux and target.ptr_width == 64)\n",
-    "pub fn strip[Data: str | &[u8]](data: Data, /, *, trim: bool = true): Data => data;\n",
+    "pub fn strip[Data: str | &[u8], Iter: Iterator[Item = Data]](\n" ++
+        "    data: Data, src: &dyn Read, out: &mut dyn (Write & Flush), /,\n" ++
+        "): Data => data;\n",
     "pub async unsafe fn compute(\n" ++
         "    arr_in: &mut [i32; 8], out_v: &out i32, box_v: own Box[i32], soa_b: (&@soa [u8])?,\n" ++
         "): i32!IoError {\n",
+    "    type LocalU32 = @Type(@type_info[u32]().id);\n",
+    "    var pkt_v = @variant_init[Resp[u32], 0](7_u32);\n",
+    "    if @variant_field[0, 0](&mut pkt_v) is .Some(slot_p) { slot_p.* += (@variant_tag(&pkt_v) as u32); }\n",
+    "    _ = @variant_extract[0](own pkt_v);\n",
+    "    let port_raw: u32 = Port(80_u16).0 as u32;\n",
+    "    let clamped_b: u8 = (port_raw as| u8) +% ((port_raw as? u8) orelse 0_u8);\n",
+    "    let raw_null: *mut u8 = .null; _ = (clamped_b, raw_null, (*u8).null);\n",
+    "    let sw_fmt = f\"{head_n := 1} {head_n} {var tag_s: str := \"ok\":>4} {( pair_n := 2 ) + pair_n}\";\n",
+    "    let sw_and = (first_n := port_raw + 1_u32) > 0_u32 and (next_n := first_n * 2_u32) > 0_u32 and next_n > first_n;\n",
+    "    let sw_match = match (scrut_n := port_raw) { item where item == scrut_n => scrut_n, _ => 0_u32 };\n",
+    "    let sw_lists = (\n" ++
+        "        combine((arg_n := 3), arg_n + 1), Point { x: (px := 4), y: px + 2 }, ((tx := 5), tx), [(ax := 6), ax],\n" ++
+        "    );\n",
+    "    _ = (sw_fmt, sw_and, sw_match, sw_lists);\n",
     "    let val = parse_in(arr_in) catch return .Err(io_err);\n",
-    "    out_v.* = ~0xFF_i32 + (raw_ptr.* as i32) + (&raw val as usize as i32);\n",
+    "    out_v.* = ~0xFF_i32 + (raw_ptr.* as% i32) + ((&raw val).addr() as% i32);\n",
     "    _ = consume_box(own box_v);\n",
     "    let upd = Point { x: 10, ..base };\n",
     "    let moved_upd = Point { x: 20, ..own base };\n",
@@ -98,6 +117,8 @@ const SYNTACTIC_SEED_FRAGMENTS = [_][]const u8{
     "{ { { { let x = 1; } } } }\n",
     "/# mid_file_mod_doc_e0229\n/| dangling_doc_e0230\n\n",
     "@packed @align(8) @cache_aligned @zero_pad @[inline] @(cold) pub struct RetiredAttrs { pub x: u32 }\n",
+    "bit_field OldBf: u8 { f: bool | 1, m: u8 | 7 } type OldId = distinct u32; extern \"C\" { static OLD_G: i32; }\n",
+    "fn bad_modal[T: Copy + Clone](x_in: i32) where T: Sized { _ = x_in as % u8; }\n",
     "/* comment */ /// retired //! retired // line\r\n",
     "badCamel Bad_Type BAD__CONST ` $ := @ #bad && || !x *const\n",
 };
@@ -107,8 +128,9 @@ const INCREMENTAL_EDIT_SNIPPETS = [_][]const u8{
     "return val + 1_u32;",
     "return (val * 3_u32) +% 42_000_u32;",
     "let step = normalize(val) catch 0;\n    return step;",
-    "let coal = opt_val orelse val;\n    return coal + (b'A' as u32);",
-    "let msg = f\"\n        item={val=}\n        \";\n    _ = msg;\n    return val;",
+    "let coal = (val as? u16) orelse (val as| u16);\n    return (coal as u32) + (b'A' as u32);",
+    "let sw_pair = ((seed_n := val + 1_u32), seed_n * 2_u32);\n    return match (cur_n := sw_pair.1) { _ => cur_n };",
+    "let msg = f\"\n        item={val=} {step_n := 1_u32} {step_n}\n        \";\n    _ = msg;\n    return val;",
     "let tag = f#\"{\"v\": {if val > 0 => val else 1_u32}}\"#;\n    _ = tag;\n    return if val > 5 => val - 1_u32 else val + 1_u32;",
     "var acc: u32 = val;\n    for i in 0..4 { acc += i; }\n    return acc;",
     "return ^fsm match val { 0 => continue ^fsm 1, 1..=9 => 20, _ => ~val };",

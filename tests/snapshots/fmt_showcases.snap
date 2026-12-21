@@ -38,7 +38,7 @@ pub fn render_dashboard[T](opt_val: T?, raw_score: i32): View {
         0 => "idle",
         _ => "active",
     };
-    Card(padding: if score > 0 => 16 else 8) {
+    return Card(padding: if score > 0 => 16 else 8) {
         Text(value: label, detail: summary);
-    }
+    };
 }

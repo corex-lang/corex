@@ -96,7 +96,7 @@ const ROUND_K512: [u64; 80] = [
 // -------------------------------------- INTERNALS --------------------------------------
 /| Rotates 64-bit unsigned `word` right by `bits`.
 fn rotr64(word: u64, bits: u64, /): u64 {
-    (word >> (bits & 63_u64)) | (word << ((64_u64 -% bits) & 63_u64))
+    return (word >> (bits & 63_u64)) | (word << ((64_u64 -% bits) & 63_u64));
 }
 
 /| Compresses one 128-byte big-endian block across 80 SHA-512 rounds.
@@ -223,7 +223,7 @@ fn finalize_words(hasher: &Hasher, /): [u64; 8] {
         b_i +%= 1;
     }
     compress_block(&mut cur_state, &pad_blk);
-    cur_state
+    return cur_state;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -231,14 +231,14 @@ impl Hasher {
     /| Constructs a fresh SHA-512 `Hasher`.
     @no_alloc @no_panic @no_block
     pub fn new(): Self {
-        Self {
+        return Self {
             state: H512_INIT,
             buf: [0; 128],
             total_lo: 0,
             total_hi: 0,
             buf_len: 0,
             _pad: [0; 7],
-        }
+        };
     }
 
     /| Resets `self` to the initial FIPS 180-4 SHA-512 state.
@@ -276,7 +276,7 @@ impl Hasher {
                     }
                     i +%= 1;
                 }
-                self.buf_len = (cur_len +% data.len()) as u8;
+                self.buf_len = (cur_len +% data.len()) as% u8;
                 return;
             }
             var j: usize = 0;
@@ -315,7 +315,7 @@ impl Hasher {
             }
             t_i +%= 1;
         }
-        self.buf_len = rem as u8;
+        self.buf_len = rem as% u8;
     }
 
     /| Finalizes and returns the 64-byte big-endian SHA-512 digest without mutating `self`.
@@ -337,7 +337,7 @@ impl Hasher {
             }
             w_i +%= 1;
         }
-        out
+        return out;
     }
 }
 
@@ -345,7 +345,7 @@ impl Hasher384 {
     /| Constructs a fresh SHA-384 `Hasher384`.
     @no_alloc @no_panic @no_block
     pub fn new(): Self {
-        Self {
+        return Self {
             inner: Hasher {
                 state: H384_INIT,
                 buf: [0; 128],
@@ -354,7 +354,7 @@ impl Hasher384 {
                 buf_len: 0,
                 _pad: [0; 7],
             },
-        }
+        };
     }
 
     /| Resets `self` to the initial FIPS 180-4 SHA-384 state.
@@ -391,7 +391,7 @@ impl Hasher384 {
             }
             w_i +%= 1;
         }
-        out
+        return out;
     }
 }
 
@@ -400,7 +400,7 @@ impl Hasher384 {
 pub fn hash(data: &[u8], /): [u8; 64] {
     var hasher = Hasher.new();
     hasher.update(data);
-    hasher.finalize()
+    return hasher.finalize();
 }
 
 /| Computes the one-shot 48-byte SHA-384 digest of `data`.
@@ -408,7 +408,7 @@ pub fn hash(data: &[u8], /): [u8; 64] {
 pub fn hash_384(data: &[u8], /): [u8; 48] {
     var hasher = Hasher384.new();
     hasher.update(data);
-    hasher.finalize()
+    return hasher.finalize();
 }
 
 /| Computes RFC 2104 `HMAC-SHA512(key, data)` (`128 B` block size) and zeroizes pads.
@@ -451,7 +451,7 @@ pub fn hmac(key: &[u8], data: &[u8], /): [u8; 64] {
     zeroize(&mut ipad);
     zeroize(&mut opad);
     zeroize(&mut inner_digest);
-    mac
+    return mac;
 }
 
 /| Computes RFC 2104 `HMAC-SHA384(key, data)` (`128 B` block size) and zeroizes pads.
@@ -494,7 +494,7 @@ pub fn hmac_384(key: &[u8], data: &[u8], /): [u8; 48] {
     zeroize(&mut ipad);
     zeroize(&mut opad);
     zeroize(&mut inner_digest);
-    mac
+    return mac;
 }
 
 /| Executes RFC 5869 `HKDF-Extract` using HMAC-SHA512.
@@ -504,7 +504,7 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8], /): [u8; 64] {
         let zero_salt: [u8; 64] = [0; 64];
         return hmac(&zero_salt, ikm);
     }
-    hmac(salt, ikm)
+    return hmac(salt, ikm);
 }
 
 /| Executes RFC 5869 `HKDF-Expand` using HMAC-SHA512 (`out.len() <= 255 * 64`).
@@ -561,7 +561,7 @@ pub fn hkdf_expand(prk: &[u8; 64], info: &[u8], out: &mut [u8], /): unit!CryptoE
     zeroize(&mut ipad);
     zeroize(&mut opad);
     zeroize(&mut prev_t);
-    .Ok(())
+    return .Ok(());
 }
 
 /| Executes RFC 5869 `HKDF-Extract` using HMAC-SHA384.
@@ -571,7 +571,7 @@ pub fn hkdf_extract_384(salt: &[u8], ikm: &[u8], /): [u8; 48] {
         let zero_salt: [u8; 48] = [0; 48];
         return hmac_384(&zero_salt, ikm);
     }
-    hmac_384(salt, ikm)
+    return hmac_384(salt, ikm);
 }
 
 /| Executes RFC 5869 `HKDF-Expand` using HMAC-SHA384 (`out.len() <= 255 * 48`).
@@ -628,5 +628,5 @@ pub fn hkdf_expand_384(prk: &[u8; 48], info: &[u8], out: &mut [u8], /): unit!Cry
     zeroize(&mut ipad);
     zeroize(&mut opad);
     zeroize(&mut prev_t);
-    .Ok(())
+    return .Ok(());
 }

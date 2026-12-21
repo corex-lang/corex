@@ -50,7 +50,7 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\pub fn make_point(x: i32, flag: bool): Point {
     \\    ;
     \\    var y = if flag => 10 else 20;
-    \\    Point { x: x, y }
+    \\    return Point { x: x, y };
     \\}
     ++ "\n",
     \\/| Computes discounted total.
@@ -66,7 +66,7 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\        .None => 1,
     \\    };
     \\    let out_sum = acc + base;
-    \\    out_sum
+    \\    return out_sum;
     \\}
     ++ "\n",
     \\@derive(Copy, Clone)
@@ -76,13 +76,46 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\
     \\fn tag_value(item: &Tag4): u32 {
     \\    let cloned = item.clone();
-    \\    cloned.id
+    \\    return cloned.id;
     \\}
     \\
     \\pub fn run_tag(item: Tag4, c: u32): u32 {
     \\    let _msg = f"static_label";
     \\    let _raw = r#"plain_raw"#;
-    \\    tag_value(&item) + c
+    \\    return tag_value(&item) + c;
+    \\}
+    ++ "\n",
+    \\@attribute_schema(targets: .Field)
+    \\pub struct wire_meta {
+    \\    pub label: str? = .None,
+    \\}
+    \\
+    \\@repr(transparent)
+    \\pub struct WatchId(pub u32);
+    \\
+    \\pub bit_field WireBits: u16 {
+    \\    pub ready: bool,
+    \\    _: 7 = 0,
+    \\    pub full_byte: u8[8],
+    \\}
+    \\
+    \\pub struct MetaRow {
+    \\    @wire_meta(label: .Some("id"))
+    \\    pub slot: u32,
+    \\}
+    \\
+    \\pub fn touch_row(row: &mut MetaRow) => row.slot = 1_u32;
+    \\
+    \\pub fn eval_phase114b_lints(narrow_in: u8): u32!u32 {
+    \\    errdefer {}
+    \\    let wid = WatchId(narrow_in as| u32);
+    \\    let same_id: u32 = wid.0 as u32;
+    \\    let sw_ok = (first_n := same_id + 1_u32) > 0_u32 and first_n >= 1_u32;
+    \\    let mat_v: u32 = match (scrut_n := same_id) {
+    \\        item where item == scrut_n => scrut_n + (if sw_ok => 1_u32 else 0_u32),
+    \\        _ => 0_u32,
+    \\    };
+    \\    return .Ok(mat_v);
     \\}
     ++ "\n",
 };
@@ -91,8 +124,8 @@ const SEED_CX_PROGRAMS = [_][]const u8{
 const PREAMBLE_INJECTIONS = [_][]const u8{
     "",
     "// corex check: file-expect(W0123, W0122) -- fuzz preamble\n",
-    "// corex check: file-allow(single-char-ident, unused-binding) -- fuzz file allow\n",
-    "// corex check: file-expect(non-idiomatic-syntax)\n",
+    "// corex check: file-allow(single-char-ident, unused-binding, redundant-modal-cast) -- fuzz file allow\n",
+    "// corex check: file-expect(unit-expression-body, redundant-attr-some, redundant-bit-field-subwidth)\n",
     "// corex check: file-allow(*) -- invalid wildcard\n",
     "// corex check: file-expect(style) -- invalid category\n",
     "// corex check: file-allow(E0401) -- non-suppressible error\n",
@@ -305,7 +338,7 @@ test "test_fuzz_dr25_suppression_glob_and_fixer_no_panic" {
         const had_baseline_errors = pre_sink.hasErrors();
         for (pre_sink.asSlice()) |diag_item| {
             if (diag_item.code.asLintRuleId() != null) {
-                // Every built-in lint rule (`RuleId.COUNT == 49`) MUST emit `Severity.warning`, never `.err`:
+                // Every built-in lint rule (`RuleId.COUNT == 54`) MUST emit `Severity.warning`, never `.err`:
                 try std.testing.expectEqual(Severity.warning, diag_item.severity);
             }
         }

@@ -13,6 +13,7 @@ use core/async.{
     IoSubmission,
     Reactor,
     ReactorCtx,
+    ReactorVTable,
     SIM_OP_ACCEPT,
     SIM_OP_CLOSE,
     SIM_OP_CONNECT,
@@ -53,25 +54,12 @@ use ./crypto/wyhash;
 use ./crypto/x25519;
 use ./env;
 use ./fs;
-use ./io.{ErrDomain, IoError, IoErrorBits, IoErrorKind, IoOp};
+use ./io.{ErrDomain, IoError, IoErrorBits, IoErrorKind, IoOp, pack_io_error_bits};
 use ./path.Path;
 use ./time.{Duration, Instant, SystemTime};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // -------------------- Address & DNS Types ---------------------
-/| Typed C-ABI callback overlay matching the first four words of `ReactorVTable`.
-@repr(C)
-struct NetReactorSlots {
-    /| Optional monotonic nanosecond clock callback (`word 0`: `monotonic_ns`).
-    monotonic_ns: usize,
-    /| Optional signed Unix-epoch nanosecond wall-clock callback (`word 1`: `wall_epoch_ns`).
-    wall_epoch_ns: usize,
-    /| Unused PRNG byte-fill slot (`word 2`: `fill_rng`).
-    fill_rng: usize,
-    /| Optional simulated I/O and network submission callback (`word 3`: `submit_io`).
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
-}
-
 /| Failure taxonomy for zero-allocation IPv4, IPv6, and socket address parsing (`STD-03` §2.4).
 @derive(Copy, Equatable, Debug)
 pub enum AddrParseError: u8 {
@@ -707,7 +695,7 @@ fn byte_at(slice: &[u8], idx: usize, /): u8 {
             slice.as_ptr().add(idx).read()
         };
     }
-    0_u8
+    return 0_u8;
 }
 
 /| Bounds-checked byte write into `slice[idx]` when `idx < slice.len()`.
@@ -728,7 +716,7 @@ fn u16_at(slice: &[u16], idx: usize, /): u16 {
             slice.as_ptr().add(idx).read()
         };
     }
-    0_u16
+    return 0_u16;
 }
 
 /| Bounds-checked `u16` write into `slice[idx]` when `idx < slice.len()`.
@@ -751,7 +739,7 @@ fn cert_range_at(slice: &[CertSliceRange], idx: usize, /): CertSliceRange? {
             },
         );
     }
-    .None
+    return .None;
 }
 
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` (`@no_alloc @no_panic`).
@@ -764,9 +752,9 @@ fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
     let sub_slice: &[u8] = unsafe {
         @slice_from_raw_parts(bytes.as_ptr().add(start), sub_len)
     };
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(sub_slice)
-    }
+    };
 }
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
@@ -774,12 +762,12 @@ fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
 fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
-            @slice_from_raw_parts(1_usize as *u8, 0_usize)
+            @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
         };
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(bytes.as_ptr().add(start), end -% start)
-    }
+    };
 }
 
 /| Safe mutable byte-slice projection `bytes[start..end]` returning an empty `&mut [u8]` when out of bounds.
@@ -787,25 +775,25 @@ fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] {
 fn subslice_bytes_mut(bytes: &mut [u8], start: usize, end: usize, /): &mut [u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
-            @slice_from_raw_parts_mut(1_usize as *mut u8, 0_usize)
+            @slice_from_raw_parts_mut((*mut u8).from_addr(1_usize), 0_usize)
         };
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts_mut(bytes.as_mut_ptr().add(start), end -% start)
-    }
+    };
 }
 
 /| Swaps the two bytes of `val` between host and big-endian network order.
 fn bswap16(val: u16, /): u16 {
-    (val >> 8_u16) | (val << 8_u16)
+    return (val >> 8_u16) | (val << 8_u16);
 }
 
 /| Swaps the four bytes of `val` between host and big-endian network order.
 fn bswap32(val: u32, /): u32 {
-    ((val >> 24_u32) & 0x0000_00FF_u32)
+    return ((val >> 24_u32) & 0x0000_00FF_u32)
         | ((val >> 8_u32) & 0x0000_FF00_u32)
         | ((val << 8_u32) & 0x00FF_0000_u32)
-        | ((val << 24_u32) & 0xFF00_0000_u32)
+        | ((val << 24_u32) & 0xFF00_0000_u32);
 }
 
 /| Compares two byte slices for exact byte-wise equality (`&[u8; N]`-coercion friendly).
@@ -820,7 +808,7 @@ fn is_bytes_eq(lhs: &[u8], rhs: &[u8], /): bool {
         }
         i += 1;
     }
-    true
+    return true;
 }
 
 /| Resizes `vec` to `target_len`, zero-filling newly appended bytes or popping excess tail bytes.
@@ -848,7 +836,7 @@ fn zeroize_key16(key16: &mut Key128, /) {
 
 /| Converts an uppercase ASCII letter `b'A'..=b'Z'` to lowercase; returns all other bytes unchanged.
 fn ascii_to_lower(byte_val: u8, /): u8 {
-    if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val
+    return if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val;
 }
 
 /| Compares two byte slices for ASCII case-insensitive equality in $O(n)$ without allocations.
@@ -863,17 +851,17 @@ fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
         }
         i += 1;
     }
-    true
+    return true;
 }
 
 /| Decodes a single hexadecimal digit byte into `0..=15`, or returns `.None`.
 fn decode_hex_nibble(byte_val: u8, /): u16? {
-    match byte_val {
+    return match byte_val {
         b'0'..=b'9' => .Some((byte_val -% b'0') as u16),
         b'a'..=b'f' => .Some(((byte_val -% b'a') +% 10_u8) as u16),
         b'A'..=b'F' => .Some(((byte_val -% b'A') +% 10_u8) as u16),
         _ => .None,
-    }
+    };
 }
 
 /| Parses an unsigned 16-bit decimal port from non-empty `port_bytes`.
@@ -889,12 +877,12 @@ fn parse_port_bytes(port_bytes: &[u8], /): u16!AddrParseError {
             return .Err(.MissingPort);
         }
         acc = (acc *% 10_u32) +% ((ch -% b'0') as u32);
-        if acc > 65_535_u32 {
+        if (acc as? u16) is .None {
             return .Err(.PortOverflow);
         }
         i +%= 1_usize;
     }
-    .Ok(acc as u16)
+    return .Ok((acc as? u16) orelse return .Err(.PortOverflow));
 }
 
 /| Writes decimal `val` (`0..=65_535`) into `out[pos..]`, returning the updated write cursor.
@@ -910,7 +898,7 @@ fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
     var rem = val as u32;
     var count: usize = 0;
     while rem > 0_u32 and count < 5_usize {
-        write_byte_at(&mut tmp, count, b'0' +% ((rem % 10_u32) as u8));
+        write_byte_at(&mut tmp, count, b'0' +% ((rem % 10_u32) as% u8));
         rem /= 10_u32;
         count += 1;
     }
@@ -921,7 +909,7 @@ fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
             pos += 1;
         }
     }
-    pos
+    return pos;
 }
 
 /| Writes lowercase hex `val` (`0..=0xFFFF`, minimal non-zero digits) into `out[pos..]`.
@@ -941,7 +929,7 @@ fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /): usize {
     var shift_idx: usize = 4;
     while shift_idx > 0_usize {
         shift_idx -= 1;
-        let shift_bits = ((shift_idx *% 4_usize) as u16) & 15_u16;
+        let shift_bits = ((shift_idx *% 4_usize) as% u16) & 15_u16;
         let nib = ((val >> shift_bits) & 0x0F_u16) as usize;
         if nib != 0_usize or started {
             started = true;
@@ -951,7 +939,7 @@ fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /): usize {
             }
         }
     }
-    pos
+    return pos;
 }
 
 /| Formats `Ipv4Addr` into `out[pos..]`, returning the updated write cursor.
@@ -965,7 +953,7 @@ fn format_ipv4_into(out: &mut [u8], var pos: usize, addr: Ipv4Addr, /): usize {
         pos = append_u16_dec(out, pos, addr.octets[i] as u16);
         i += 1;
     }
-    pos
+    return pos;
 }
 
 /| Formats `Ipv6Addr` per RFC 5952 (longest `>= 2` zero-run compressed as `::`) into `out[pos..]`.
@@ -1017,7 +1005,7 @@ fn format_ipv6_into(out: &mut [u8], var pos: usize, addr: &Ipv6Addr, /): usize {
         }
         idx += 1;
     }
-    pos
+    return pos;
 }
 
 /| Constructs a packed inline `IoError` preserving `raw_code`, `domain`, `kind`, and `op`.
@@ -1069,24 +1057,20 @@ fn make_net_io_error(
         diag_slot: 0_u8,
         raw_code,
     };
-    let raw_word: u64 = @bit_cast[u64](bits);
-    let valid_word: u64 = if raw_word < 2_u64 => 2_u64 else raw_word & (~1_u64);
-    IoError {
-        packed_repr: valid_word.narrow[u64 is 2..=u64.MAX](),
-    }
+    return pack_io_error_bits(bits);
 }
 
 // ---------------- Reactor & OS Socket Backends ----------------
-/| Extracts the active `NetReactorSlots` pointer from `context.reactor` (`null` when unset).
-fn active_net_reactor_slots(): *NetReactorSlots {
+/| Extracts the active `ReactorVTable` pointer from `context.reactor` (`null` when unset).
+fn active_net_reactor_vtable(): *ReactorVTable {
     let reactor_handle: Reactor = context.reactor;
-    reactor_handle.vtable as *NetReactorSlots
+    return reactor_handle.vtable;
 }
 
 /| Extracts the active mutable reactor state pointer from `context.reactor_ctx`.
 fn active_net_reactor_ctx(): *mut opaque {
     let reactor_ctx: ReactorCtx = context.reactor_ctx;
-    reactor_ctx.state
+    return reactor_ctx.state;
 }
 
 /| Submits an `IoSubmission` to `context.reactor.submit_io` (`SIM_UNHANDLED_SENTINEL` when unhandled).
@@ -1101,12 +1085,12 @@ fn submit_reactor_net_op(
     slot_index: u32,
     /,
 ): i64 {
-    let slots_ptr: *NetReactorSlots = active_net_reactor_slots();
-    if slots_ptr.is_null() {
+    let vt_ptr: *ReactorVTable = active_net_reactor_vtable();
+    if vt_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
     }
     let maybe_submit = unsafe {
-        slots_ptr.*.submit_io
+        vt_ptr.*.submit_io
     };
     if maybe_submit is .Some(submit_cb) {
         var sub = IoSubmission {
@@ -1123,23 +1107,23 @@ fn submit_reactor_net_op(
             submit_cb(active_net_reactor_ctx(), &raw mut sub)
         };
     }
-    SIM_UNHANDLED_SENTINEL
+    return SIM_UNHANDLED_SENTINEL;
 }
 
 /| Returns `true` when `raw_handle` encodes a virtual `SimReactor` descriptor.
 fn is_sim_handle(raw_handle: i64, /): bool {
-    raw_handle >= 0_i64 and (raw_handle & SIM_HANDLE_TAG) != 0_i64
+    return raw_handle >= 0_i64 and (raw_handle & SIM_HANDLE_TAG) != 0_i64;
 }
 
 /| Extracts the 31-bit virtual `SimReactor` descriptor index from `raw_handle`.
 fn unpack_sim_fd(raw_handle: i64, /): i32 {
-    (raw_handle & SIM_HANDLE_MASK) as i32
+    return (raw_handle & SIM_HANDLE_MASK) as% i32;
 }
 
 /| Maps a negative `SimReactor` status (`-errno`) into an `IoError` in `ErrDomain.SimFault`.
 fn map_sim_rc_error(sim_rc: i64, op: IoOp, /): IoError {
-    let pos_code = (if sim_rc == i64.MIN => 22_i64 else 0_i64 -% sim_rc) as i32;
-    IoError.from_raw_os(pos_code, domain: .SimFault, op: op)
+    let pos_code = (if sim_rc == i64.MIN => 22_i64 else 0_i64 -% sim_rc) as% i32;
+    return IoError.from_raw_os(pos_code, domain: .SimFault, op: op);
 }
 
 /| Computes a short cooperative poll sleep (`1 ms..4 ms` clamped to `deadline`) when `WouldBlock` occurs.
@@ -1154,7 +1138,7 @@ fn next_poll_backoff(spin_step: u32, deadline: Instant?, /): Duration {
             return rem_dur;
         }
     }
-    base_dur
+    return base_dur;
 }
 
 /| Reads thread-local `errno` on Linux (`EINVAL` fallback if null).
@@ -1166,9 +1150,9 @@ fn linux_net_errno(): i32 {
     if ptr.is_null() {
         return sys.linux.EINVAL;
     }
-    unsafe {
+    return unsafe {
         ptr.*
-    }
+    };
 }
 
 /| Maps Linux socket `errno` into an `IoError` preserving exact socket classifications.
@@ -1187,7 +1171,7 @@ fn linux_net_error(err_no: i32, op: IoOp, /): IoError {
         sys.linux.ENOMEM | sys.linux.ENOBUFS => .OutOfMemory,
         _ => IoError.map_posix_errno(err_no),
     };
-    make_net_io_error(@bit_cast[u32](err_no), .PosixErrno, kind, op)
+    return make_net_io_error(@bit_cast[u32](err_no), .PosixErrno, kind, op);
 }
 
 /| Encodes `SocketAddr` into a Linux `PosixSockaddrStorage` buffer and returns its byte length.
@@ -1197,10 +1181,10 @@ fn linux_encode_sockaddr(
     storage_out: &mut sys.linux.PosixSockaddrStorage,
     /,
 ): u32 {
-    match addr.* {
+    return match addr.* {
         .V4(v4) => {
             let sin = sys.linux.PosixSockaddrIn {
-                sin_family: sys.linux.AF_INET as u16,
+                sin_family: sys.linux.AF_INET as% u16,
                 sin_port: bswap16(v4.port),
                 sin_addr: v4.ip.octets,
                 sin_zero: [0; 8],
@@ -1212,11 +1196,11 @@ fn linux_encode_sockaddr(
                     @size_of[sys.linux.PosixSockaddrIn](),
                 );
             }
-            @size_of[sys.linux.PosixSockaddrIn]() as u32
+            @size_of[sys.linux.PosixSockaddrIn]() as% u32
         },
         .V6(v6) => {
             let sin6 = sys.linux.PosixSockaddrIn6 {
-                sin6_family: sys.linux.AF_INET6 as u16,
+                sin6_family: sys.linux.AF_INET6 as% u16,
                 sin6_port: bswap16(v6.port),
                 sin6_flowinfo: bswap32(v6.flowinfo),
                 sin6_addr: v6.ip.to_octets(),
@@ -1229,9 +1213,9 @@ fn linux_encode_sockaddr(
                     @size_of[sys.linux.PosixSockaddrIn6](),
                 );
             }
-            @size_of[sys.linux.PosixSockaddrIn6]() as u32
+            @size_of[sys.linux.PosixSockaddrIn6]() as% u32
         },
-    }
+    };
 }
 
 /| Decodes a Linux `PosixSockaddrStorage` buffer into `SocketAddr`.
@@ -1244,7 +1228,7 @@ fn linux_decode_sockaddr(
     let family = storage.ss_family as i32;
     if family == sys.linux.AF_INET and (addr_len as usize) >= @size_of[sys.linux.PosixSockaddrIn]() {
         let sin: sys.linux.PosixSockaddrIn = unsafe {
-            @ptr_read((&raw storage.*) as *sys.linux.PosixSockaddrIn)
+            @ptr_read((&raw storage.*).cast[sys.linux.PosixSockaddrIn]())
         };
         return .Ok(
             .V4(
@@ -1258,7 +1242,7 @@ fn linux_decode_sockaddr(
     if family == sys.linux.AF_INET6
         and (addr_len as usize) >= @size_of[sys.linux.PosixSockaddrIn6]() {
         let sin6: sys.linux.PosixSockaddrIn6 = unsafe {
-            @ptr_read((&raw storage.*) as *sys.linux.PosixSockaddrIn6)
+            @ptr_read((&raw storage.*).cast[sys.linux.PosixSockaddrIn6]())
         };
         var segs: [u16; 8] = [0; 8];
         var i: usize = 0;
@@ -1278,7 +1262,7 @@ fn linux_decode_sockaddr(
             ),
         );
     }
-    .Err(IoError.from_kind(.InvalidData, op: .Stat))
+    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
 }
 
 /| Reads thread-local `errno` on macOS (`EINVAL` fallback if null).
@@ -1290,9 +1274,9 @@ fn darwin_net_errno(): i32 {
     if ptr.is_null() {
         return sys.macos.EINVAL;
     }
-    unsafe {
+    return unsafe {
         ptr.*
-    }
+    };
 }
 
 /| Maps Darwin socket `errno` into an `IoError`.
@@ -1311,7 +1295,7 @@ fn darwin_net_error(err_no: i32, op: IoOp, /): IoError {
         sys.macos.ENOMEM | sys.macos.ENOBUFS => .OutOfMemory,
         _ => IoError.map_posix_errno(err_no),
     };
-    make_net_io_error(@bit_cast[u32](err_no), .PosixErrno, kind, op)
+    return make_net_io_error(@bit_cast[u32](err_no), .PosixErrno, kind, op);
 }
 
 /| Encodes `SocketAddr` into a Darwin `DarwinSockaddrStorage` buffer and returns its byte length.
@@ -1321,11 +1305,11 @@ fn darwin_encode_sockaddr(
     storage_out: &mut sys.macos.DarwinSockaddrStorage,
     /,
 ): u32 {
-    match addr.* {
+    return match addr.* {
         .V4(v4) => {
             let sin = sys.macos.DarwinSockaddrIn {
                 sin_len: 16_u8,
-                sin_family: sys.macos.AF_INET as u8,
+                sin_family: sys.macos.AF_INET as% u8,
                 sin_port: bswap16(v4.port),
                 sin_addr: v4.ip.octets,
                 sin_zero: [0; 8],
@@ -1337,12 +1321,12 @@ fn darwin_encode_sockaddr(
                     @size_of[sys.macos.DarwinSockaddrIn](),
                 );
             }
-            @size_of[sys.macos.DarwinSockaddrIn]() as u32
+            @size_of[sys.macos.DarwinSockaddrIn]() as% u32
         },
         .V6(v6) => {
             let sin6 = sys.macos.DarwinSockaddrIn6 {
                 sin6_len: 28_u8,
-                sin6_family: sys.macos.AF_INET6 as u8,
+                sin6_family: sys.macos.AF_INET6 as% u8,
                 sin6_port: bswap16(v6.port),
                 sin6_flowinfo: bswap32(v6.flowinfo),
                 sin6_addr: v6.ip.to_octets(),
@@ -1355,9 +1339,9 @@ fn darwin_encode_sockaddr(
                     @size_of[sys.macos.DarwinSockaddrIn6](),
                 );
             }
-            @size_of[sys.macos.DarwinSockaddrIn6]() as u32
+            @size_of[sys.macos.DarwinSockaddrIn6]() as% u32
         },
-    }
+    };
 }
 
 /| Decodes a Darwin `DarwinSockaddrStorage` buffer into `SocketAddr`.
@@ -1370,7 +1354,7 @@ fn darwin_decode_sockaddr(
     let family = storage.ss_family as i32;
     if family == sys.macos.AF_INET and (addr_len as usize) >= @size_of[sys.macos.DarwinSockaddrIn]() {
         let sin: sys.macos.DarwinSockaddrIn = unsafe {
-            @ptr_read((&raw storage.*) as *sys.macos.DarwinSockaddrIn)
+            @ptr_read((&raw storage.*).cast[sys.macos.DarwinSockaddrIn]())
         };
         return .Ok(
             .V4(
@@ -1384,7 +1368,7 @@ fn darwin_decode_sockaddr(
     if family == sys.macos.AF_INET6
         and (addr_len as usize) >= @size_of[sys.macos.DarwinSockaddrIn6]() {
         let sin6: sys.macos.DarwinSockaddrIn6 = unsafe {
-            @ptr_read((&raw storage.*) as *sys.macos.DarwinSockaddrIn6)
+            @ptr_read((&raw storage.*).cast[sys.macos.DarwinSockaddrIn6]())
         };
         var segs: [u16; 8] = [0; 8];
         var i: usize = 0;
@@ -1404,7 +1388,7 @@ fn darwin_decode_sockaddr(
             ),
         );
     }
-    .Err(IoError.from_kind(.InvalidData, op: .Stat))
+    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
 }
 
 /| Maps a Winsock2 `WSA*` error code into `IoError` preserving `ErrDomain.Win32Error`.
@@ -1422,7 +1406,7 @@ fn win32_net_error(wsa_code: i32, op: IoOp, /): IoError {
         sys.windows.WSAENOBUFS => .OutOfMemory,
         _ => IoError.map_win32_error(@bit_cast[u32](wsa_code)),
     };
-    make_net_io_error(@bit_cast[u32](wsa_code), .Win32Error, kind, op)
+    return make_net_io_error(@bit_cast[u32](wsa_code), .Win32Error, kind, op);
 }
 
 /| Opens a Winsock2 non-blocking, non-inheritable socket with zero-global `H-04` lazy `WSAStartup`.
@@ -1434,7 +1418,7 @@ fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, 
             af_family,
             sock_type,
             protocol,
-            @default_init[*opaque](),
+            .null,
             0_u32,
             sock_flags,
         )
@@ -1456,7 +1440,7 @@ fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, 
                     af_family,
                     sock_type,
                     protocol,
-                    @default_init[*opaque](),
+                    .null,
                     0_u32,
                     sock_flags,
                 )
@@ -1496,15 +1480,15 @@ fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, 
                 sys.windows.SIO_UDP_CONNRESET,
                 (&raw disable_connreset) as *opaque,
                 4_u32,
-                @default_init[*mut opaque](),
+                .null,
                 0_u32,
                 &raw mut bytes_ret,
-                @default_init[*mut sys.windows.Win32Overlapped](),
-                @default_init[*mut opaque](),
+                .null,
+                .null,
             );
         }
     }
-    .Ok(sock)
+    return .Ok(sock);
 }
 
 /| Encodes `SocketAddr` into a Windows `Win32SockaddrStorage` buffer and returns its byte length.
@@ -1514,10 +1498,10 @@ fn win32_encode_sockaddr(
     storage_out: &mut sys.windows.Win32SockaddrStorage,
     /,
 ): i32 {
-    match addr.* {
+    return match addr.* {
         .V4(v4) => {
             let sin = sys.windows.Win32SockaddrIn {
-                sin_family: sys.windows.AF_INET as u16,
+                sin_family: sys.windows.AF_INET as% u16,
                 sin_port: bswap16(v4.port),
                 sin_addr: v4.ip.octets,
                 sin_zero: [0; 8],
@@ -1529,11 +1513,11 @@ fn win32_encode_sockaddr(
                     @size_of[sys.windows.Win32SockaddrIn](),
                 );
             }
-            @size_of[sys.windows.Win32SockaddrIn]() as i32
+            @size_of[sys.windows.Win32SockaddrIn]() as% i32
         },
         .V6(v6) => {
             let sin6 = sys.windows.Win32SockaddrIn6 {
-                sin6_family: sys.windows.AF_INET6 as u16,
+                sin6_family: sys.windows.AF_INET6 as% u16,
                 sin6_port: bswap16(v6.port),
                 sin6_flowinfo: bswap32(v6.flowinfo),
                 sin6_addr: v6.ip.to_octets(),
@@ -1546,9 +1530,9 @@ fn win32_encode_sockaddr(
                     @size_of[sys.windows.Win32SockaddrIn6](),
                 );
             }
-            @size_of[sys.windows.Win32SockaddrIn6]() as i32
+            @size_of[sys.windows.Win32SockaddrIn6]() as% i32
         },
-    }
+    };
 }
 
 /| Decodes a Windows `Win32SockaddrStorage` buffer into `SocketAddr`.
@@ -1560,9 +1544,9 @@ fn win32_decode_sockaddr(
 ): SocketAddr!IoError {
     let family = storage.ss_family as i32;
     if family == sys.windows.AF_INET
-        and addr_len >= (@size_of[sys.windows.Win32SockaddrIn]() as i32) {
+        and addr_len >= (@size_of[sys.windows.Win32SockaddrIn]() as% i32) {
         let sin: sys.windows.Win32SockaddrIn = unsafe {
-            @ptr_read((&raw storage.*) as *sys.windows.Win32SockaddrIn)
+            @ptr_read((&raw storage.*).cast[sys.windows.Win32SockaddrIn]())
         };
         return .Ok(
             .V4(
@@ -1574,9 +1558,9 @@ fn win32_decode_sockaddr(
         );
     }
     if family == sys.windows.AF_INET6
-        and addr_len >= (@size_of[sys.windows.Win32SockaddrIn6]() as i32) {
+        and addr_len >= (@size_of[sys.windows.Win32SockaddrIn6]() as% i32) {
         let sin6: sys.windows.Win32SockaddrIn6 = unsafe {
-            @ptr_read((&raw storage.*) as *sys.windows.Win32SockaddrIn6)
+            @ptr_read((&raw storage.*).cast[sys.windows.Win32SockaddrIn6]())
         };
         var segs: [u16; 8] = [0; 8];
         var i: usize = 0;
@@ -1596,14 +1580,14 @@ fn win32_decode_sockaddr(
             ),
         );
     }
-    .Err(IoError.from_kind(.InvalidData, op: .Stat))
+    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
 }
 
 /| Closes a Linux socket file descriptor via `linux_close`.
 @cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
-        _ = sys.linux.linux_close(raw_handle as i32);
+        _ = sys.linux.linux_close(raw_handle as% i32);
     }
 }
 
@@ -1611,7 +1595,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 @cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
-        _ = sys.macos.darwin_close(raw_handle as i32);
+        _ = sys.macos.darwin_close(raw_handle as% i32);
     }
 }
 
@@ -1619,7 +1603,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 @cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
-        _ = sys.windows.win32_closesocket(raw_handle as usize);
+        _ = sys.windows.win32_closesocket(raw_handle as% usize);
     }
 }
 
@@ -1627,7 +1611,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 @cfg(target.os == "wasi") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
-        _ = sys.wasi.wasi_fd_close(raw_handle as i32);
+        _ = sys.wasi.wasi_fd_close(raw_handle as% i32);
     }
 }
 
@@ -1647,7 +1631,7 @@ fn net_close_raw_handle(raw_handle: i64, /) {
             0_u8,
             unpack_sim_fd(raw_handle),
             0_u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -1664,7 +1648,7 @@ fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError
         1_u8,
         -1,
         addr.port() as u64,
-        @default_init[*mut u8](),
+        .null,
         0_u32,
         0_u32,
     );
@@ -1676,9 +1660,9 @@ fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError
         let sim_conn: i64 = submit_reactor_net_op(
             SIM_OP_CONNECT,
             0_u8,
-            sim_sock as i32,
+            sim_sock as% i32,
             addr.port() as u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -1784,7 +1768,7 @@ fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError
             sys.windows.win32_connect(sock, (&raw storage) as *opaque, addr_len)
         };
         if rc == 0 {
-            return .Ok((sock as i64, .Connected));
+            return .Ok((sock as% i64, .Connected));
         }
         let wsa_err: i32 = unsafe {
             sys.windows.win32_wsa_get_last_error()
@@ -1792,10 +1776,10 @@ fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError
         if wsa_err == sys.windows.WSAEWOULDBLOCK
             or wsa_err == sys.windows.WSAEINPROGRESS
             or wsa_err == sys.windows.WSAEALREADY {
-            return .Ok((sock as i64, .InProgress));
+            return .Ok((sock as% i64, .InProgress));
         }
         if wsa_err == sys.windows.WSAEISCONN {
-            return .Ok((sock as i64, .Connected));
+            return .Ok((sock as% i64, .Connected));
         }
         unsafe {
             _ = sys.windows.win32_closesocket(sock);
@@ -1823,7 +1807,7 @@ fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
 
     @cfg(target.os == "linux")
     {
-        let sock_fd = raw_handle as i32;
+        let sock_fd = raw_handle as% i32;
         var pfd = sys.linux.PosixPollFd {
             file_desc: sock_fd,
             events: sys.linux.POLLOUT,
@@ -1864,7 +1848,7 @@ fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
 
     @cfg(target.os == "macos")
     {
-        let sock_fd = raw_handle as i32;
+        let sock_fd = raw_handle as% i32;
         var pfd = sys.macos.PosixPollFd {
             file_desc: sock_fd,
             events: sys.macos.POLLOUT,
@@ -1905,7 +1889,7 @@ fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
 
     @cfg(target.os == "windows")
     {
-        let sock = raw_handle as usize;
+        let sock = raw_handle as% usize;
         var pfd = sys.windows.Win32WsaPollFd {
             sock_handle: sock,
             events: sys.windows.WSAPOLL_OUT,
@@ -1970,7 +1954,7 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
             if enabled => 1_u8 else 0_u8,
             unpack_sim_fd(raw_handle),
             0_u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -1985,7 +1969,7 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
         let flag_val: i32 = if enabled => 1 else 0;
         let rc: i32 = unsafe {
             sys.linux.linux_setsockopt(
-                raw_handle as i32,
+                raw_handle as% i32,
                 sys.linux.IPPROTO_TCP,
                 sys.linux.TCP_NODELAY,
                 (&raw flag_val) as *opaque,
@@ -2003,7 +1987,7 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
         let flag_val: i32 = if enabled => 1 else 0;
         let rc: i32 = unsafe {
             sys.macos.darwin_setsockopt(
-                raw_handle as i32,
+                raw_handle as% i32,
                 sys.macos.IPPROTO_TCP,
                 sys.macos.TCP_NODELAY,
                 (&raw flag_val) as *opaque,
@@ -2021,7 +2005,7 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
         let flag_val: i32 = if enabled => 1 else 0;
         let rc: i32 = unsafe {
             sys.windows.win32_setsockopt(
-                raw_handle as usize,
+                raw_handle as% usize,
                 sys.windows.IPPROTO_TCP,
                 sys.windows.TCP_NODELAY,
                 (&raw flag_val) as *opaque,
@@ -2055,7 +2039,7 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
         return .Ok(0_usize);
     }
     if is_sim_handle(raw_handle) {
-        let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
+        let clamped_len = buf.len() as| u32;
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_READ,
             0_u8,
@@ -2071,21 +2055,21 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Read));
         }
-        return .Ok(sim_rc as usize);
+        return .Ok(sim_rc as% usize);
     }
 
     @cfg(target.os == "linux")
     {
         let rc: isize = unsafe {
             sys.linux.linux_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_mut_ptr(),
                 buf.len(),
                 sys.linux.MSG_DONTWAIT,
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(linux_net_error(linux_net_errno(), .Read));
     }
@@ -2094,26 +2078,26 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
     {
         let rc: isize = unsafe {
             sys.macos.darwin_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_mut_ptr(),
                 buf.len(),
                 sys.macos.MSG_DONTWAIT,
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(darwin_net_error(darwin_net_errno(), .Read));
     }
 
     @cfg(target.os == "windows")
     {
-        let clamped: i32 = if buf.len() > (i32.MAX as usize) => i32.MAX else buf.len() as i32;
+        let clamped = buf.len() as| i32;
         let rc: i32 = unsafe {
-            sys.windows.win32_recv(raw_handle as usize, buf.as_mut_ptr(), clamped, 0)
+            sys.windows.win32_recv(raw_handle as% usize, buf.as_mut_ptr(), clamped, 0)
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok((rc as isize) as% usize);
         }
         let wsa_err: i32 = unsafe {
             sys.windows.win32_wsa_get_last_error()
@@ -2131,7 +2115,7 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
         var ro_flags: u16 = 0;
         let wasi_rc: u16 = unsafe {
             sys.wasi.wasi_sock_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 &raw iov,
                 1_usize,
                 0_u16,
@@ -2158,13 +2142,15 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
         return .Ok(0_usize);
     }
     if is_sim_handle(raw_handle) {
-        let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
+        let clamped_len = buf.len() as| u32;
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_WRITE,
             0_u8,
             unpack_sim_fd(raw_handle),
             0_u64,
-            buf.as_ptr() as *mut u8,
+            unsafe {
+                buf.as_ptr().cast_mut()
+            },
             clamped_len,
             0_u32,
         );
@@ -2174,21 +2160,21 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Write));
         }
-        return .Ok(sim_rc as usize);
+        return .Ok(sim_rc as% usize);
     }
 
     @cfg(target.os == "linux")
     {
         let rc: isize = unsafe {
             sys.linux.linux_send(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_ptr(),
                 buf.len(),
                 sys.linux.MSG_DONTWAIT | sys.linux.MSG_NOSIGNAL,
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(linux_net_error(linux_net_errno(), .Write));
     }
@@ -2197,26 +2183,26 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
     {
         let rc: isize = unsafe {
             sys.macos.darwin_send(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_ptr(),
                 buf.len(),
                 sys.macos.MSG_DONTWAIT,
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(darwin_net_error(darwin_net_errno(), .Write));
     }
 
     @cfg(target.os == "windows")
     {
-        let clamped: i32 = if buf.len() > (i32.MAX as usize) => i32.MAX else buf.len() as i32;
+        let clamped = buf.len() as| i32;
         let rc: i32 = unsafe {
-            sys.windows.win32_send(raw_handle as usize, buf.as_ptr(), clamped, 0)
+            sys.windows.win32_send(raw_handle as% usize, buf.as_ptr(), clamped, 0)
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok((rc as isize) as% usize);
         }
         let wsa_err: i32 = unsafe {
             sys.windows.win32_wsa_get_last_error()
@@ -2233,7 +2219,7 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
         var nwritten: usize = 0;
         let wasi_rc: u16 = unsafe {
             sys.wasi.wasi_sock_send(
-                raw_handle as i32,
+                raw_handle as% i32,
                 &raw ciov,
                 1_usize,
                 0_u16,
@@ -2311,7 +2297,7 @@ async fn net_tcp_read_exact_deadline(
         }
         filled += n;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Cooperatively writes from `raw_handle` with an optional cumulative `deadline`.
@@ -2373,18 +2359,18 @@ async fn net_tcp_write_all_deadline(
         }
         written += n;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Linux helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.linux.PosixSockaddrStorage]();
-    var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as u32;
+    var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as% u32;
     let rc: i32 = if is_peer {
         unsafe {
             sys.linux.linux_getpeername(
-                raw_handle as i32,
+                raw_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2392,7 +2378,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     } else {
         unsafe {
             sys.linux.linux_getsockname(
-                raw_handle as i32,
+                raw_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2401,18 +2387,18 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     if rc < 0 {
         return .Err(linux_net_error(linux_net_errno(), .Stat));
     }
-    linux_decode_sockaddr(&storage, addr_len)
+    return linux_decode_sockaddr(&storage, addr_len);
 }
 
 /| macOS helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.macos.DarwinSockaddrStorage]();
-    var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as u32;
+    var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as% u32;
     let rc: i32 = if is_peer {
         unsafe {
             sys.macos.darwin_getpeername(
-                raw_handle as i32,
+                raw_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2420,7 +2406,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     } else {
         unsafe {
             sys.macos.darwin_getsockname(
-                raw_handle as i32,
+                raw_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2429,18 +2415,18 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     if rc < 0 {
         return .Err(darwin_net_error(darwin_net_errno(), .Stat));
     }
-    darwin_decode_sockaddr(&storage, addr_len)
+    return darwin_decode_sockaddr(&storage, addr_len);
 }
 
 /| Windows helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.windows.Win32SockaddrStorage]();
-    var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as i32;
+    var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as% i32;
     let rc: i32 = if is_peer {
         unsafe {
             sys.windows.win32_getpeername(
-                raw_handle as usize,
+                raw_handle as% usize,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2448,7 +2434,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     } else {
         unsafe {
             sys.windows.win32_getsockname(
-                raw_handle as usize,
+                raw_handle as% usize,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2460,13 +2446,13 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
         };
         return .Err(win32_net_error(wsa_err, .Stat));
     }
-    win32_decode_sockaddr(&storage, addr_len)
+    return win32_decode_sockaddr(&storage, addr_len);
 }
 
 /| Stub `os_query_sockaddr` returning `.Unsupported` on WASI and freestanding targets.
 @cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
 fn os_query_sockaddr(_raw_handle: i64, _is_peer: bool, /): SocketAddr!IoError {
-    .Err(IoError.from_kind(.Unsupported, op: .Stat))
+    return .Err(IoError.from_kind(.Unsupported, op: .Stat));
 }
 
 /| Queries bound local (`is_peer == false`) or connected peer (`is_peer == true`) `SocketAddr`.
@@ -2475,7 +2461,7 @@ fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     if is_sim_handle(raw_handle) {
         return .Ok(.V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16)));
     }
-    os_query_sockaddr(raw_handle, is_peer)
+    return os_query_sockaddr(raw_handle, is_peer);
 }
 
 /| Non-blocking 1-byte `MSG_PEEK` liveness probe (`true` when peer closed or reset the socket).
@@ -2490,7 +2476,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
             0_u8,
             unpack_sim_fd(raw_handle),
             0_u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -2502,7 +2488,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
         var peek_byte: u8 = 0;
         let rc: isize = unsafe {
             sys.linux.linux_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 &raw mut peek_byte,
                 1_usize,
                 sys.linux.MSG_PEEK | sys.linux.MSG_DONTWAIT,
@@ -2523,7 +2509,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
         var peek_byte: u8 = 0;
         let rc: isize = unsafe {
             sys.macos.darwin_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 &raw mut peek_byte,
                 1_usize,
                 sys.macos.MSG_PEEK | sys.macos.MSG_DONTWAIT,
@@ -2544,7 +2530,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
         var peek_byte: u8 = 0;
         let rc: i32 = unsafe {
             sys.windows.win32_recv(
-                raw_handle as usize,
+                raw_handle as% usize,
                 &raw mut peek_byte,
                 1,
                 sys.windows.MSG_PEEK,
@@ -2575,7 +2561,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
         var ro_flags: u16 = 0;
         let wasi_rc: u16 = unsafe {
             sys.wasi.wasi_sock_recv(
-                raw_handle as i32,
+                raw_handle as% i32,
                 &raw iov,
                 1_usize,
                 sys.wasi.WASI_RIFLAGS_RECV_PEEK,
@@ -2609,7 +2595,7 @@ fn net_tcp_bind_listen(
         1_u8,
         -1,
         addr.port() as u64,
-        @default_init[*mut u8](),
+        .null,
         0_u32,
         0_u32,
     );
@@ -2621,9 +2607,9 @@ fn net_tcp_bind_listen(
         let bind_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_BIND,
             0_u8,
-            sim_sock as i32,
+            sim_sock as% i32,
             addr.port() as u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -2634,9 +2620,9 @@ fn net_tcp_bind_listen(
         let listen_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_LISTEN,
             0_u8,
-            sim_sock as i32,
+            sim_sock as% i32,
             backlog as u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -2646,7 +2632,7 @@ fn net_tcp_bind_listen(
         }
         return .Ok(tagged_fd);
     }
-    os_tcp_bind_listen(addr, reuse_addr, dual_stack, backlog)
+    return os_tcp_bind_listen(addr, reuse_addr, dual_stack, backlog);
 }
 
 /| Linux TCP socket creation, option setup, `bind`, and `listen`.
@@ -2707,7 +2693,7 @@ fn os_tcp_bind_listen(
     }
     let clamped_backlog: i32 = if backlog > 4_096_u32 => 4_096
         else if backlog == 0_u32 => 1
-        else backlog as i32;
+        else backlog as% i32;
     let listen_rc: i32 = unsafe {
         sys.linux.linux_listen(sock_fd, clamped_backlog)
     };
@@ -2718,7 +2704,7 @@ fn os_tcp_bind_listen(
         }
         return .Err(linux_net_error(listen_err, .Open));
     }
-    .Ok(sock_fd as i64)
+    return .Ok(sock_fd as i64);
 }
 
 /| macOS TCP socket creation, option setup, `bind`, and `listen`.
@@ -2795,7 +2781,7 @@ fn os_tcp_bind_listen(
     }
     let clamped_backlog: i32 = if backlog > 4_096_u32 => 4_096
         else if backlog == 0_u32 => 1
-        else backlog as i32;
+        else backlog as% i32;
     let listen_rc: i32 = unsafe {
         sys.macos.darwin_listen(sock_fd, clamped_backlog)
     };
@@ -2806,7 +2792,7 @@ fn os_tcp_bind_listen(
         }
         return .Err(darwin_net_error(listen_err, .Open));
     }
-    .Ok(sock_fd as i64)
+    return .Ok(sock_fd as i64);
 }
 
 /| Windows TCP socket creation, option setup, `bind`, and `listen`.
@@ -2864,7 +2850,7 @@ fn os_tcp_bind_listen(
     }
     let clamped_backlog: i32 = if backlog > 4_096_u32 => 4_096
         else if backlog == 0_u32 => 1
-        else backlog as i32;
+        else backlog as% i32;
     let listen_rc: i32 = unsafe {
         sys.windows.win32_listen(sock, clamped_backlog)
     };
@@ -2877,7 +2863,7 @@ fn os_tcp_bind_listen(
         }
         return .Err(win32_net_error(listen_err, .Open));
     }
-    .Ok(sock as i64)
+    return .Ok(sock as% i64);
 }
 
 /| Stub `os_tcp_bind_listen` returning `.Unsupported` on WASI and freestanding targets.
@@ -2889,7 +2875,7 @@ fn os_tcp_bind_listen(
     _backlog: u32,
     /,
 ): i64!IoError {
-    .Err(IoError.from_kind(.Unsupported, op: .Open))
+    return .Err(IoError.from_kind(.Unsupported, op: .Open));
 }
 
 /| Attempts a single non-blocking `accept` on `listen_handle`.
@@ -2901,7 +2887,7 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
             0_u8,
             unpack_sim_fd(listen_handle),
             0_u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -2922,10 +2908,10 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
     @cfg(target.os == "linux")
     {
         var storage = @default_init[sys.linux.PosixSockaddrStorage]();
-        var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as u32;
+        var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as% u32;
         let conn_fd: i32 = unsafe {
             sys.linux.linux_accept4(
-                listen_handle as i32,
+                listen_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
                 sys.linux.SOCK_NONBLOCK | sys.linux.SOCK_CLOEXEC,
@@ -2946,10 +2932,10 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
     @cfg(target.os == "macos")
     {
         var storage = @default_init[sys.macos.DarwinSockaddrStorage]();
-        var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as u32;
+        var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as% u32;
         let conn_fd: i32 = unsafe {
             sys.macos.darwin_accept(
-                listen_handle as i32,
+                listen_handle as% i32,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -2988,10 +2974,10 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
     @cfg(target.os == "windows")
     {
         var storage = @default_init[sys.windows.Win32SockaddrStorage]();
-        var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as i32;
+        var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as% i32;
         let conn_sock: usize = unsafe {
             sys.windows.win32_accept(
-                listen_handle as usize,
+                listen_handle as% usize,
                 (&raw mut storage) as *mut opaque,
                 &raw mut addr_len,
             )
@@ -3021,7 +3007,7 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
             }
             return .Err(decode_err);
         };
-        return .Ok((conn_sock as i64, peer_sa));
+        return .Ok((conn_sock as% i64, peer_sa));
     }
 
     @cfg(target.os == "wasi")
@@ -3029,7 +3015,7 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
         var conn_fd: i32 = -1;
         let wasi_rc: u16 = unsafe {
             sys.wasi.wasi_sock_accept(
-                listen_handle as i32,
+                listen_handle as% i32,
                 sys.wasi.WASI_FDFLAGS_NONBLOCK,
                 &raw mut conn_fd,
             )
@@ -3054,7 +3040,7 @@ fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         2_u8,
         -1,
         addr.port() as u64,
-        @default_init[*mut u8](),
+        .null,
         0_u32,
         0_u32,
     );
@@ -3066,9 +3052,9 @@ fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         let bind_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_BIND,
             0_u8,
-            sim_sock as i32,
+            sim_sock as% i32,
             addr.port() as u64,
-            @default_init[*mut u8](),
+            .null,
             0_u32,
             0_u32,
         );
@@ -3078,7 +3064,7 @@ fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         }
         return .Ok(tagged_fd);
     }
-    os_udp_bind(addr, dual_stack)
+    return os_udp_bind(addr, dual_stack);
 }
 
 /| Linux UDP datagram socket creation and `bind`.
@@ -3119,7 +3105,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         }
         return .Err(linux_net_error(bind_err, .Open));
     }
-    .Ok(sock_fd as i64)
+    return .Ok(sock_fd as i64);
 }
 
 /| macOS UDP datagram socket creation and `bind`.
@@ -3179,7 +3165,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         }
         return .Err(darwin_net_error(bind_err, .Open));
     }
-    .Ok(sock_fd as i64)
+    return .Ok(sock_fd as i64);
 }
 
 /| Windows UDP datagram socket creation and `bind`.
@@ -3217,26 +3203,28 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
         }
         return .Err(win32_net_error(bind_err, .Open));
     }
-    .Ok(sock as i64)
+    return .Ok(sock as% i64);
 }
 
 /| Stub `os_udp_bind` returning `.Unsupported` on WASI and freestanding targets.
 @cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
 fn os_udp_bind(_addr: &SocketAddr, _dual_stack: bool, /): i64!IoError {
-    .Err(IoError.from_kind(.Unsupported, op: .Open))
+    return .Err(IoError.from_kind(.Unsupported, op: .Open));
 }
 
 /| Attempts a single non-blocking UDP `sendto`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
 fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usize!IoError {
     if is_sim_handle(raw_handle) {
-        let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
+        let clamped_len = buf.len() as| u32;
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_SENDTO,
             0_u8,
             unpack_sim_fd(raw_handle),
             target.port() as u64,
-            buf.as_ptr() as *mut u8,
+            unsafe {
+                buf.as_ptr().cast_mut()
+            },
             clamped_len,
             0_u32,
         );
@@ -3246,7 +3234,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Write));
         }
-        return .Ok(sim_rc as usize);
+        return .Ok(sim_rc as% usize);
     }
 
     @cfg(target.os == "linux")
@@ -3255,7 +3243,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
         let addr_len: u32 = linux_encode_sockaddr(target, &mut storage);
         let rc: isize = unsafe {
             sys.linux.linux_sendto(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_ptr(),
                 buf.len(),
                 sys.linux.MSG_DONTWAIT | sys.linux.MSG_NOSIGNAL,
@@ -3264,7 +3252,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(linux_net_error(linux_net_errno(), .Write));
     }
@@ -3275,7 +3263,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
         let addr_len: u32 = darwin_encode_sockaddr(target, &mut storage);
         let rc: isize = unsafe {
             sys.macos.darwin_sendto(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_ptr(),
                 buf.len(),
                 sys.macos.MSG_DONTWAIT,
@@ -3284,7 +3272,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok(rc as% usize);
         }
         return .Err(darwin_net_error(darwin_net_errno(), .Write));
     }
@@ -3293,10 +3281,10 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
     {
         var storage = @default_init[sys.windows.Win32SockaddrStorage]();
         let addr_len: i32 = win32_encode_sockaddr(target, &mut storage);
-        let clamped: i32 = if buf.len() > (i32.MAX as usize) => i32.MAX else buf.len() as i32;
+        let clamped = buf.len() as| i32;
         let rc: i32 = unsafe {
             sys.windows.win32_sendto(
-                raw_handle as usize,
+                raw_handle as% usize,
                 buf.as_ptr(),
                 clamped,
                 0,
@@ -3305,7 +3293,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
             )
         };
         if rc >= 0 {
-            return .Ok(rc as usize);
+            return .Ok((rc as isize) as% usize);
         }
         let wsa_err: i32 = unsafe {
             sys.windows.win32_wsa_get_last_error()
@@ -3328,7 +3316,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
 fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr)!IoError {
     if is_sim_handle(raw_handle) {
-        let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
+        let clamped_len = buf.len() as| u32;
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_RECVFROM,
             0_u8,
@@ -3344,16 +3332,16 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Read));
         }
-        return .Ok((sim_rc as usize, .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 53_u16))));
+        return .Ok((sim_rc as% usize, .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 53_u16))));
     }
 
     @cfg(target.os == "linux")
     {
         var storage = @default_init[sys.linux.PosixSockaddrStorage]();
-        var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as u32;
+        var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as% u32;
         let rc: isize = unsafe {
             sys.linux.linux_recvfrom(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_mut_ptr(),
                 buf.len(),
                 sys.linux.MSG_DONTWAIT,
@@ -3365,16 +3353,16 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
             return .Err(linux_net_error(linux_net_errno(), .Read));
         }
         let src_addr: SocketAddr = linux_decode_sockaddr(&storage, addr_len)?;
-        return .Ok((rc as usize, src_addr));
+        return .Ok((rc as% usize, src_addr));
     }
 
     @cfg(target.os == "macos")
     {
         var storage = @default_init[sys.macos.DarwinSockaddrStorage]();
-        var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as u32;
+        var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as% u32;
         let rc: isize = unsafe {
             sys.macos.darwin_recvfrom(
-                raw_handle as i32,
+                raw_handle as% i32,
                 buf.as_mut_ptr(),
                 buf.len(),
                 sys.macos.MSG_DONTWAIT,
@@ -3386,17 +3374,17 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
             return .Err(darwin_net_error(darwin_net_errno(), .Read));
         }
         let src_addr: SocketAddr = darwin_decode_sockaddr(&storage, addr_len)?;
-        return .Ok((rc as usize, src_addr));
+        return .Ok((rc as% usize, src_addr));
     }
 
     @cfg(target.os == "windows")
     {
         var storage = @default_init[sys.windows.Win32SockaddrStorage]();
-        var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as i32;
-        let clamped: i32 = if buf.len() > (i32.MAX as usize) => i32.MAX else buf.len() as i32;
+        var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as% i32;
+        let clamped = buf.len() as| i32;
         let rc: i32 = unsafe {
             sys.windows.win32_recvfrom(
-                raw_handle as usize,
+                raw_handle as% usize,
                 buf.as_mut_ptr(),
                 clamped,
                 0,
@@ -3411,7 +3399,7 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
             return .Err(win32_net_error(wsa_err, .Read));
         }
         let src_addr: SocketAddr = win32_decode_sockaddr(&storage, addr_len)?;
-        return .Ok((rc as usize, src_addr));
+        return .Ok(((rc as isize) as% usize, src_addr));
     }
 
     @cfg(target.os == "wasi")
@@ -3440,7 +3428,7 @@ fn push_unique_resolved(resolved: &mut ResolvedAddrs, candidate: SocketAddr, /) 
         i += 1;
     }
     resolved.addrs[cur_cnt] = candidate;
-    resolved.count = (cur_cnt +% 1_usize) as u8;
+    resolved.count = (cur_cnt +% 1_usize) as% u8;
 }
 
 /| Strips optional `[` … `]` brackets and a single trailing DNS root dot `.` from `host`.
@@ -3454,7 +3442,7 @@ fn normalize_lookup_host(host: str, /): str {
     if raw.len() > 1_usize and byte_at(raw, raw.len() -% 1_usize) == b'.' {
         return ascii_subslice_as_str(raw, 0_usize, raw.len() -% 1_usize);
     }
-    host
+    return host;
 }
 
 /| Reads a bounded configuration `Path` (`<= 64 KiB`, e.g., `/etc/hosts` or `/etc/resolv.conf`) under `net` cap.
@@ -3463,12 +3451,12 @@ fn read_net_config_path(file_path: Path, /): Vec[u8]? {
     if fs.read_to_bytes(file_path, max_bytes: 65_536_usize) is .Ok(content) {
         return .Some(own content);
     }
-    .None
+    return .None;
 }
 
 /| Reads a bounded configuration file (`<= 64 KiB`) by UTF-8 `file_path` under `net` cap.
 fn read_net_config_bytes(file_path: str, /): Vec[u8]? {
-    read_net_config_path(Path.new(file_path))
+    return read_net_config_path(Path.new(file_path));
 }
 
 /| Queries `SystemRoot` on Windows (`C:\Windows` fallback) and reads `…\System32\drivers\etc\hosts`.
@@ -3480,13 +3468,13 @@ fn load_platform_hosts_bytes(): Vec[u8]? {
             return .Some(own found_bytes);
         }
     }
-    read_net_config_bytes("C:\\Windows\\System32\\drivers\\etc\\hosts")
+    return read_net_config_bytes("C:\\Windows\\System32\\drivers\\etc\\hosts");
 }
 
 /| Reads `/etc/hosts` on POSIX and WASI targets when present.
 @cfg(target.os != "windows")
 fn load_platform_hosts_bytes(): Vec[u8]? {
-    read_net_config_bytes("/etc/hosts")
+    return read_net_config_bytes("/etc/hosts");
 }
 
 /| Scans `/etc/hosts`-formatted `hosts_bytes` for `target_host`, populating `out_addrs`.
@@ -3565,7 +3553,7 @@ fn extract_hosts_file_matches(
 fn load_nameservers(out_servers: &mut [SocketAddr; 4], /): usize {
     out_servers[0] = FALLBACK_DNS_PRIMARY;
     out_servers[1] = FALLBACK_DNS_SECONDARY;
-    2_usize
+    return 2_usize;
 }
 
 /| Parses up to 4 nameserver endpoints from `/etc/resolv.conf`, appending `1.1.1.1:53` and `8.8.8.8:53` fallbacks.
@@ -3641,7 +3629,7 @@ fn load_nameservers(out_servers: &mut [SocketAddr; 4], /): usize {
         out_servers[1] = FALLBACK_DNS_SECONDARY;
         return 2_usize;
     }
-    count
+    return count;
 }
 
 /| Encodes a standard RFC 1035 recursive DNS query packet (`RD = 1`) into `out_pkt[0..512]`.
@@ -3656,8 +3644,8 @@ fn encode_dns_query(
         return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
     }
     var pkt_local: [u8; 512] = [0; 512];
-    pkt_local[0] = (tx_id >> 8_u16) as u8;
-    pkt_local[1] = (tx_id & 0xFF_u16) as u8;
+    pkt_local[0] = (tx_id >> 8_u16) as% u8;
+    pkt_local[1] = (tx_id & 0xFF_u16) as% u8;
     pkt_local[2] = 0x01_u8;  // `RD = 1` recursion desired.
     pkt_local[5] = 0x01_u8;  // `QDCOUNT = 1`.
 
@@ -3674,7 +3662,7 @@ fn encode_dns_query(
             if pos +% 1_usize +% label_len +% 5_usize > 512_usize {
                 return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
             }
-            write_byte_at(&mut pkt_local, pos, label_len as u8);
+            write_byte_at(&mut pkt_local, pos, label_len as% u8);
             pos += 1;
             var k: usize = 0;
             while k < label_len {
@@ -3692,12 +3680,12 @@ fn encode_dns_query(
     }
     write_byte_at(&mut pkt_local, pos, 0_u8);  // Root label terminator.
     pos += 1;
-    write_byte_at(&mut pkt_local, pos, (qtype >> 8_u16) as u8);
-    write_byte_at(&mut pkt_local, pos +% 1_usize, (qtype & 0xFF_u16) as u8);
-    write_byte_at(&mut pkt_local, pos +% 2_usize, (DNS_QCLASS_IN >> 8_u16) as u8);
-    write_byte_at(&mut pkt_local, pos +% 3_usize, (DNS_QCLASS_IN & 0xFF_u16) as u8);
+    write_byte_at(&mut pkt_local, pos, (qtype >> 8_u16) as% u8);
+    write_byte_at(&mut pkt_local, pos +% 1_usize, (qtype & 0xFF_u16) as% u8);
+    write_byte_at(&mut pkt_local, pos +% 2_usize, (DNS_QCLASS_IN >> 8_u16) as% u8);
+    write_byte_at(&mut pkt_local, pos +% 3_usize, (DNS_QCLASS_IN & 0xFF_u16) as% u8);
     out_pkt.* = pkt_local;
-    .Ok(pos +% 4_usize)
+    return .Ok(pos +% 4_usize);
 }
 
 /| Encodes a DNS wire query into `out_vec` (`>= 512 B` capacity) without pinning `512 B` in async frames.
@@ -3716,7 +3704,7 @@ fn build_dns_wire_query(
         dst_slice[idx] = pkt_tmp[idx];
         idx += 1;
     }
-    .Ok(q_len)
+    return .Ok(q_len);
 }
 
 /| Decodes a DNS wire domain name starting at `start_offset` with strict `H-06` pointer ceiling enforcement.
@@ -3920,7 +3908,7 @@ fn parse_dns_response_packet(
         pos = rdata_off +% rd_len;
         a_idx += 1;
     }
-    .Ok(false)
+    return .Ok(false);
 }
 
 /| Executes a single DNS `qtype` query over non-blocking TCP (RFC 1035 §4.2.2 2-byte length prefix).
@@ -3945,8 +3933,8 @@ async fn query_dns_over_tcp(
     ).await?;
     defer net_close_raw_handle(tcp_fd);
 
-    let q_len = query_slice.len() as u16;
-    let len_hdr: [u8; 2] = [(q_len >> 8_u16) as u8, (q_len & 0xFF_u16) as u8];
+    let q_len = query_slice.len() as% u16;
+    let len_hdr: [u8; 2] = [(q_len >> 8_u16) as% u8, (q_len & 0xFF_u16) as% u8];
     net_tcp_write_all_deadline(tcp_fd, &len_hdr, .Some(deadline)).await?;
     net_tcp_write_all_deadline(tcp_fd, query_slice, .Some(deadline)).await?;
 
@@ -3960,7 +3948,7 @@ async fn query_dns_over_tcp(
     vec_resize_u8(&mut resp_buf, resp_len);
     net_tcp_read_exact_deadline(tcp_fd, resp_buf.as_mut_slice(), .Some(deadline)).await?;
     _ = parse_dns_response_packet(resp_buf.as_slice(), expected_tx_id, queried_host, port, out_addrs)?;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Executes a single DNS `qtype` query over non-blocking UDP with automatic `TC = 1` TCP fallback.
@@ -4090,7 +4078,7 @@ fn interleave_happy_eyeballs(
             break;
         }
     }
-    out_cnt
+    return out_cnt;
 }
 
 // -------------- ASN.1 DER, X.509v3 & Root Stores --------------
@@ -4099,12 +4087,12 @@ fn read_be_u32_checked(bytes: &[u8], off: usize, /): u32? {
     if off +% 4_usize > bytes.len() {
         return .None;
     }
-    .Some(
+    return .Some(
         ((byte_at(bytes, off) as u32) << 24_u32)
             | ((byte_at(bytes, off +% 1_usize) as u32) << 16_u32)
             | ((byte_at(bytes, off +% 2_usize) as u32) << 8_u32)
             | (byte_at(bytes, off +% 3_usize) as u32),
-    )
+    );
 }
 
 /| Parses a single ASN.1 DER TLV at `buf[pos..]`, rejecting indefinite and non-minimal lengths.
@@ -4147,7 +4135,7 @@ fn parse_der_tlv(buf: &[u8], pos: usize, /): (DerTlv, usize)!TlsError {
         return .Err(.CertSignatureInvalid);
     }
     let next_pos: usize = val_off +% val_len;
-    .Ok(
+    return .Ok(
         (
             DerTlv {
                 tag,
@@ -4158,7 +4146,7 @@ fn parse_der_tlv(buf: &[u8], pos: usize, /): (DerTlv, usize)!TlsError {
             },
             next_pos,
         ),
-    )
+    );
 }
 
 /| Parses `count` ASCII decimal digits at `bytes[off..off + count]`.
@@ -4176,12 +4164,12 @@ fn parse_ascii_digits(bytes: &[u8], off: usize, count: usize, /): i64!TlsError {
         acc = (acc *% 10_i64) +% ((ch -% b'0') as i64);
         i += 1;
     }
-    .Ok(acc)
+    return .Ok(acc);
 }
 
 /| Returns `true` when Gregorian `year` is a leap year.
 fn is_leap_year(year: i64, /): bool {
-    (year % 4_i64 == 0_i64 and year % 100_i64 != 0_i64) or (year % 400_i64 == 0_i64)
+    return (year % 4_i64 == 0_i64 and year % 100_i64 != 0_i64) or (year % 400_i64 == 0_i64);
 }
 
 /| Converts Gregorian `(year, month, day, hour, minute, second)` UTC into signed Unix-epoch seconds.
@@ -4216,7 +4204,7 @@ fn civil_utc_to_epoch_secs(
     let doy: i64 = (((153_i64 *% m_shift) +% 2_i64) / 5_i64) +% day -% 1_i64;
     let doe: i64 = (yoe *% 365_i64) +% (yoe / 4_i64) -% (yoe / 100_i64) +% doy;
     let days: i64 = (era *% 146_097_i64) +% doe -% 719_468_i64;
-    .Ok((days *% 86_400_i64) +% (hour *% 3_600_i64) +% (minute *% 60_i64) +% clamped_sec)
+    return .Ok((days *% 86_400_i64) +% (hour *% 3_600_i64) +% (minute *% 60_i64) +% clamped_sec);
 }
 
 /| Parses RFC 5280 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into signed Unix-epoch seconds.
@@ -4247,7 +4235,7 @@ fn parse_x509_time_tlv(cert_der: &[u8], time_tlv: DerTlv, /): i64!TlsError {
         let second: i64 = parse_ascii_digits(raw, 12_usize, 2_usize)?;
         return civil_utc_to_epoch_secs(year, month, day, hour, minute, second);
     }
-    .Err(.CertSignatureInvalid)
+    return .Err(.CertSignatureInvalid);
 }
 
 /| Parses a DER `HashAlgorithm` `SEQUENCE` (`SHA-256` → `false`, `SHA-384` → `true`; absent/`NULL` params).
@@ -4279,7 +4267,7 @@ fn parse_pss_hash_alg_seq(wrapper_bytes: &[u8], /): bool!TlsError {
     } else if is_bytes_eq(hash_oid, &OID_SHA384) {
         return .Ok(true);
     }
-    .Err(.CertSignatureInvalid)
+    return .Err(.CertSignatureInvalid);
 }
 
 /| Parses strict RFC 4055 §3.1 `RSASSA-PSS-params` (`[0]` hash, `[1]` MGF1, `[2]` sLen, optional `[3]` `1`).
@@ -4350,7 +4338,7 @@ fn parse_rsa_pss_params(pss_body: &[u8], /): X509SigAlg!TlsError {
             return .Err(.CertSignatureInvalid);
         }
     }
-    .Ok(if is_sha384 => .RsaPssSha384 else .RsaPssSha256)
+    return .Ok(if is_sha384 => .RsaPssSha384 else .RsaPssSha256);
 }
 
 /| Parses an X.509 `AlgorithmIdentifier` `SEQUENCE` content into `X509SigAlg`.
@@ -4402,7 +4390,7 @@ fn parse_x509_sig_alg(alg_content: &[u8], /): X509SigAlg!TlsError {
             subslice_bytes(alg_content, pss_seq.val_off, pss_seq.val_off +% pss_seq.val_len),
         );
     }
-    .Err(.CertSignatureInvalid)
+    return .Err(.CertSignatureInvalid);
 }
 
 /| Validates and strips a positive ASN.1 DER `INTEGER`, returning `(val_off, val_len)` inside `cert_der`.
@@ -4421,7 +4409,7 @@ fn parse_der_positive_int(cert_der: &[u8], pos: usize, /): (usize, usize, usize)
         }
         return .Ok((int_tlv.val_off +% 1_usize, int_tlv.val_len -% 1_usize, next_pos));
     }
-    .Ok((int_tlv.val_off, int_tlv.val_len, next_pos))
+    return .Ok((int_tlv.val_off, int_tlv.val_len, next_pos));
 }
 
 /| Parses `SubjectPublicKeyInfo` (`SEQUENCE` at `spki_tlv`) into `(SpkiKind, key_a, key_b)` offsets.
@@ -4520,7 +4508,7 @@ fn parse_x509_spki(
         }
         return .Ok((.Rsa, n_off, n_len, e_off, e_len));
     }
-    .Err(.CertSignatureInvalid)
+    return .Err(.CertSignatureInvalid);
 }
 
 /| Parses X.509v3 `[3] EXPLICIT Extensions` into `out_cert` fields, rejecting duplicates and unknown critical OIDs.
@@ -4585,7 +4573,7 @@ fn parse_x509_extensions(
             oid_tlv.val_off +% oid_tlv.val_len,
         );
         // RFC 5280 §4.2; a certificate MUST NOT include more than one instance of any extension OID:
-        var bucket: usize = (wyhash.hash(oid_bytes) as usize) & 127_usize;
+        var bucket: usize = (wyhash.hash(oid_bytes) as% usize) & 127_usize;
         while seen_buckets[bucket] != 0xFF_u8 {
             let prev_idx = (seen_buckets[bucket] & 63_u8) as usize;
             let prev_oid: &[u8] = subslice_bytes(
@@ -4600,7 +4588,7 @@ fn parse_x509_extensions(
         }
         seen_oid_offs[seen_count] = oid_tlv.val_off;
         seen_oid_lens[seen_count] = oid_tlv.val_len;
-        seen_buckets[bucket] = seen_count as u8;
+        seen_buckets[bucket] = seen_count as% u8;
         seen_count += 1_usize;
 
         if is_bytes_eq(oid_bytes, &OID_EXT_SAN) {
@@ -4699,8 +4687,8 @@ fn parse_x509_extensions(
                 or ski_oct.val_off > (u32.MAX as usize) {
                 return .Err(.CertSignatureInvalid);
             }
-            out_cert.ski_off = ski_oct.val_off as u32;
-            out_cert.ski_len = ski_oct.val_len as u16;
+            out_cert.ski_off = ski_oct.val_off as% u32;
+            out_cert.ski_len = ski_oct.val_len as% u16;
         } else if is_bytes_eq(oid_bytes, &OID_EXT_AKI) {
             if is_critical {
                 return .Err(.CertUntrustedRoot);
@@ -4723,8 +4711,8 @@ fn parse_x509_extensions(
                         or aki_item.val_off > (u32.MAX as usize) {
                         return .Err(.CertSignatureInvalid);
                     }
-                    out_cert.aki_off = aki_item.val_off as u32;
-                    out_cert.aki_len = aki_item.val_len as u16;
+                    out_cert.aki_off = aki_item.val_off as% u32;
+                    out_cert.aki_len = aki_item.val_len as% u16;
                 }
                 aki_pos = next_aki;
             }
@@ -4740,7 +4728,7 @@ fn parse_x509_extensions(
         }
         pos = next_ext;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Parses a full DER-encoded X.509 certificate into `ParsedCert` (`0` heap allocations).
@@ -4908,7 +4896,7 @@ fn parse_x509_cert(cert_der: &[u8], /): ParsedCert!TlsError {
         tail_pos = next_tail;
     }
 
-    .Ok(parsed)
+    return .Ok(parsed);
 }
 
 /| Verifies `msg_bytes` + `sig_bytes` under `issuer` SPKI using `alg` (`allow_ca_pkcs1` gates PKCS#1 v1.5).
@@ -4932,7 +4920,7 @@ fn verify_spki_signature(
         issuer.key_b_off +% issuer.key_b_len,
     );
 
-    match alg {
+    return match alg {
         .Ed25519 => {
             if issuer.spki_kind != .Ed25519
                 or key_a.len() != 32_usize
@@ -5008,7 +4996,7 @@ fn verify_spki_signature(
                 catch return .Err(.CertSignatureInvalid);
             .Ok(())
         },
-    }
+    };
 }
 
 /| Matches DNS `host` against SAN `dns_pattern` under strict RFC 6125 single-leftmost-label rules.
@@ -5065,7 +5053,7 @@ fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /): bool {
         return false;
     }
     let host_rest: &[u8] = subslice_bytes(host, first_dot +% 1_usize, host.len());
-    is_ascii_eq_ignore_case(host_rest, suffix)
+    return is_ascii_eq_ignore_case(host_rest, suffix);
 }
 
 /| Verifies leaf certificate `SubjectAltName` (`iPAddress` vs `dNSName`) against `server_name`.
@@ -5120,7 +5108,7 @@ fn verify_leaf_san(cert_der: &[u8], leaf: &ParsedCert, server_name: str, /): uni
         }
         pos = next_pos;
     }
-    .Err(.CertHostnameMismatch)
+    return .Err(.CertHostnameMismatch);
 }
 
 /| Counts non-self-issued intermediate certificates in `parsed[1..=upper_idx]`.
@@ -5149,7 +5137,7 @@ fn count_non_self_issued_intermediates(
         }
         idx += 1;
     }
-    count
+    return count;
 }
 
 /| Returns `true` unless both `child.aki_len > 0` and `issuer.ski_len > 0` with differing key identifiers.
@@ -5165,13 +5153,13 @@ fn is_aki_ski_compatible(
     }
     let child_aki_off = child.aki_off as usize;
     let issuer_ski_off = issuer.ski_off as usize;
-    subslice_bytes(child_der, child_aki_off, child_aki_off +% (child.aki_len as usize))
-        == subslice_bytes(issuer_der, issuer_ski_off, issuer_ski_off +% (issuer.ski_len as usize))
+    return subslice_bytes(child_der, child_aki_off, child_aki_off +% (child.aki_len as usize))
+        == subslice_bytes(issuer_der, issuer_ski_off, issuer_ski_off +% (issuer.ski_len as usize));
 }
 
 /| Decodes a single Base64 character into `0..=63`, `64` for `'='`, `65` for whitespace, or `255` invalid.
 fn decode_base64_char(ch: u8, /): u8 {
-    match ch {
+    return match ch {
         b'A'..=b'Z' => ch -% b'A',
         b'a'..=b'z' => (ch -% b'a') +% 26_u8,
         b'0'..=b'9' => (ch -% b'0') +% 52_u8,
@@ -5180,7 +5168,7 @@ fn decode_base64_char(ch: u8, /): u8 {
         b'=' => 64_u8,
         b' ' | b'\t' | b'\r' | b'\n' => 65_u8,
         _ => 255_u8,
-    }
+    };
 }
 
 /| Decodes PEM Base64 `b64_slice` into `out_der`.
@@ -5230,7 +5218,7 @@ fn decode_base64_block(b64_slice: &[u8], out_der: &mut Vec[u8], /): unit!TlsErro
     if q_len != 0_usize {
         return .Err(.CertSignatureInvalid);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Finds the first byte index of `needle` inside `haystack[start..]`, or returns `.None`.
@@ -5246,7 +5234,7 @@ fn find_subslice(haystack: &[u8], start: usize, needle: &[u8], /): usize? {
         }
         pos += 1;
     }
-    .None
+    return .None;
 }
 
 /| Parses Apple `kych` Keychain `0x8000_8000` X.509 certificate records into `bundle` (`STD-03` §1.3).
@@ -5259,7 +5247,8 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
     if schema_off +% 8_usize > kych_bytes.len() {
         return 0_u32;
     }
-    let table_cnt_raw = (read_be_u32_checked(kych_bytes, schema_off +% 4_usize) orelse return 0_u32) as usize;
+    let table_cnt_raw = (read_be_u32_checked(kych_bytes, schema_off +% 4_usize) orelse return 0_u32)
+        as usize;
     let table_cnt: usize = if table_cnt_raw > 256_usize => 256_usize else table_cnt_raw;
     var added: u32 = 0;
     var t_idx: usize = 0;
@@ -5278,7 +5267,8 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
         }
         let tbl_id: u32 = read_be_u32_checked(kych_bytes, tbl_base +% 4_usize) orelse 0_u32;
         if tbl_id == APPLE_KEYCHAIN_X509_TABLE_ID {
-            let rec_nums_cnt = (read_be_u32_checked(kych_bytes, tbl_base +% 24_usize) orelse 0_u32) as usize;
+            let rec_nums_cnt = (read_be_u32_checked(kych_bytes, tbl_base +% 24_usize) orelse 0_u32)
+                as usize;
             let bounded_recs: usize = if rec_nums_cnt > 4_096_usize => 4_096_usize else rec_nums_cnt;
             var r_idx: usize = 0;
             while r_idx < bounded_recs {
@@ -5289,7 +5279,8 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
                     and rec_rel <= kych_bytes.len() -% tbl_base {
                     let rec_base: usize = tbl_base +% rec_rel;
                     if rec_base +% 24_usize <= kych_bytes.len() {
-                        let rec_size = (read_be_u32_checked(kych_bytes, rec_base) orelse 0_u32) as usize;
+                        let rec_size = (read_be_u32_checked(kych_bytes, rec_base) orelse 0_u32)
+                            as usize;
                         let data_size = (
                             read_be_u32_checked(kych_bytes, rec_base +% 16_usize) orelse 0_u32
                         ) as usize;
@@ -5332,7 +5323,7 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
         }
         t_idx += 1;
     }
-    added
+    return added;
 }
 
 /| Loads PEM certificates from `pem_path` (`Path`) into `bundle` when present (`0` on missing file).
@@ -5340,12 +5331,12 @@ fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /): u32 {
     if fs.read_to_bytes(pem_path, max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
         return bundle.add_pem_bytes(raw_pem.as_slice()) catch 0_u32;
     }
-    0_u32
+    return 0_u32;
 }
 
 /| Loads PEM certificates from `pem_path` (`str`) into `bundle` when the file exists (`0` on missing file).
 fn try_load_pem_file_into(pem_path: str, bundle: &mut CertBundle, /): u32 {
-    try_load_pem_path_into(Path.new(pem_path), bundle)
+    return try_load_pem_path_into(Path.new(pem_path), bundle);
 }
 
 // -------------- TLS 1.3 Key Schedule & Handshake --------------
@@ -5358,7 +5349,7 @@ fn tls13_derive_secret(
 ): Digest256!TlsError {
     var out: Digest256 = [0; 32];
     tls13_hkdf_expand_label(secret, label, transcript_hash, &mut out)?;
-    .Ok(out)
+    return .Ok(out);
 }
 
 /| Builds the 96-bit per-record AEAD nonce `base_iv XOR (0^32 || seq_be64)` (`RFC 8446` §5.3).
@@ -5370,7 +5361,7 @@ fn build_tls13_record_nonce(base_iv: &[u8; 12], seq: u64, /): Nonce96 {
         nonce[4_usize +% i] ^= seq_be[i];
         i += 1;
     }
-    nonce
+    return nonce;
 }
 
 /| Decrypts a TLS 1.3 `TLSCiphertext` body in place, returning `(inner_content_type, plaintext_len)`.
@@ -5440,7 +5431,7 @@ fn aead_open_tls13_record(
     if pt_len > TLS_MAX_PLAINTEXT_LEN {
         return .Err(.RecordOverflow);
     }
-    .Ok((inner_type, pt_len))
+    return .Ok((inner_type, pt_len));
 }
 
 /| Encrypts `plaintext` + `inner_type` into `record_buf[0 .. 5 + plaintext.len() + 17]`.
@@ -5466,8 +5457,8 @@ fn aead_seal_tls13_record(
         TLS_REC_APPLICATION_DATA,
         0x03_u8,
         0x03_u8,
-        ((body_len >> 8_usize) & 0xFF_usize) as u8,
-        (body_len & 0xFF_usize) as u8,
+        ((body_len >> 8_usize) & 0xFF_usize) as% u8,
+        (body_len & 0xFF_usize) as% u8,
     ];
     var h_i: usize = 0;
     while h_i < 5_usize {
@@ -5515,13 +5506,13 @@ fn aead_seal_tls13_record(
         write_byte_at(record_buf, 5_usize +% inner_len +% t_i, tag[t_i]);
         t_i += 1;
     }
-    .Ok(total_len)
+    return .Ok(total_len);
 }
 
 /| Appends a big-endian `u16` to `buf`.
 fn push_be_u16(buf: &mut Vec[u8], val: u16, /) {
-    buf.push((val >> 8_u16) as u8);
-    buf.push((val & 0xFF_u16) as u8);
+    buf.push((val >> 8_u16) as% u8);
+    buf.push((val & 0xFF_u16) as% u8);
 }
 
 /| Appends all bytes of `slice` to `buf`.
@@ -5554,12 +5545,12 @@ fn encode_tls13_client_hello(
         if host_raw.len() > 253_usize {
             return .Err(.CertHostnameMismatch);
         }
-        let sni_list_len = (host_raw.len() +% 3_usize) as u16;
+        let sni_list_len = (host_raw.len() +% 3_usize) as% u16;
         push_be_u16(&mut exts, 0x0000_u16);  // `server_name`.
         push_be_u16(&mut exts, sni_list_len +% 2_u16);
         push_be_u16(&mut exts, sni_list_len);
         exts.push(0x00_u8);  // `host_name (0)`.
-        push_be_u16(&mut exts, host_raw.len() as u16);
+        push_be_u16(&mut exts, host_raw.len() as% u16);
         push_byte_slice(&mut exts, host_raw);
     }
 
@@ -5600,18 +5591,18 @@ fn encode_tls13_client_hello(
 
     if not cookie.is_empty() {
         push_be_u16(&mut exts, 0x002C_u16);  // `cookie` echoed on HRR.
-        push_be_u16(&mut exts, (cookie.len() +% 2_usize) as u16);
-        push_be_u16(&mut exts, cookie.len() as u16);
+        push_be_u16(&mut exts, (cookie.len() +% 2_usize) as% u16);
+        push_be_u16(&mut exts, cookie.len() as% u16);
         push_byte_slice(&mut exts, cookie);
     }
 
     // `key_share (0x0033)`:
-    let ks_entry_len = (4_usize +% key_share_pub.len()) as u16;
+    let ks_entry_len = (4_usize +% key_share_pub.len()) as% u16;
     push_be_u16(&mut exts, 0x0033_u16);
     push_be_u16(&mut exts, ks_entry_len +% 2_u16);
     push_be_u16(&mut exts, ks_entry_len);
     push_be_u16(&mut exts, group_id);
-    push_be_u16(&mut exts, key_share_pub.len() as u16);
+    push_be_u16(&mut exts, key_share_pub.len() as% u16);
     push_byte_slice(&mut exts, key_share_pub);
 
     if alpn_http11 {
@@ -5637,12 +5628,12 @@ fn encode_tls13_client_hello(
 
     out.push(TLS_REC_HANDSHAKE);
     push_be_u16(out, 0x0301_u16);  // `legacy_record_version` (`TLS 1.0` per RFC 8446 §5.1).
-    push_be_u16(out, hs_len as u16);
+    push_be_u16(out, hs_len as% u16);
 
     out.push(1_u8);  // `ClientHello (1)`.
-    out.push(((body_len >> 16_usize) & 0xFF_usize) as u8);
-    out.push(((body_len >> 8_usize) & 0xFF_usize) as u8);
-    out.push((body_len & 0xFF_usize) as u8);
+    out.push(((body_len >> 16_usize) & 0xFF_usize) as% u8);
+    out.push(((body_len >> 8_usize) & 0xFF_usize) as% u8);
+    out.push((body_len & 0xFF_usize) as% u8);
 
     push_be_u16(out, 0x0303_u16);  // `legacy_version = TLS 1.2`.
     push_byte_slice(out, cli_random);
@@ -5653,9 +5644,9 @@ fn encode_tls13_client_hello(
     push_be_u16(out, TLS_CIPHER_AES_128_GCM_SHA256);
     out.push(1_u8);
     out.push(0_u8);  // `null` compression.
-    push_be_u16(out, exts.len() as u16);
+    push_be_u16(out, exts.len() as% u16);
     push_byte_slice(out, exts.as_slice());
-    .Ok(())
+    return .Ok(());
 }
 
 /| Reads one complete plaintext `ServerHello` / `HelloRetryRequest` handshake message into `hs_out`.
@@ -5733,7 +5724,7 @@ fn insert_unique_tls_ext(
     }
     seen_table[slot_idx] = tagged_ext;
     seen_count.* += 1_usize;
-    true
+    return true;
 }
 
 /| Validates TLS 1.3 `EncryptedExtensions` framing, uniqueness, forbidden `SH` extensions, and ALPN.
@@ -5790,7 +5781,7 @@ fn validate_tls13_encrypted_extensions(ee_body: &[u8], alpn_http11: bool, /): un
             }
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Parses a reassembled `ServerHello` / `HelloRetryRequest` handshake message (`[2, len24, body…]`).
@@ -5936,7 +5927,7 @@ fn parse_tls13_server_hello(
     if not is_hrr and not saw_key_share {
         return .Err(.InvalidServerKeyShare);
     }
-    .Ok(
+    return .Ok(
         ParsedServerHello {
             is_hrr,
             cipher_id,
@@ -5945,7 +5936,7 @@ fn parse_tls13_server_hello(
             peer_key_len,
             cookie: own cookie,
         },
-    )
+    );
 }
 
 /| Parses TLS 1.3 `Certificate` body (`context<0..255>` + `CertificateEntry` list) and verifies chain.
@@ -6013,7 +6004,7 @@ fn validate_tls13_certificate_msg(
     verify_x509_chain(cert_slices[0..cert_count], server_name, roots, now_epoch_secs)?;
     out_leaf_der.clear();
     push_byte_slice(out_leaf_der, cert_slices[0]);
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies TLS 1.3 `CertificateVerify` (`RFC 8446` §4.4.3), strictly rejecting PKCS#1 v1.5 schemes.
@@ -6052,14 +6043,14 @@ fn verify_tls13_certificate_verify_msg(
         signed_content[98_usize +% j] = cert_verify_hash[j];
         j += 1;
     }
-    verify_spki_signature(
+    return verify_spki_signature(
         mapped_alg,
         &signed_content,
         subslice_bytes(cv_body, 4_usize, cv_body.len()),
         leaf_der,
         &leaf_parsed,
         false,
-    )
+    );
 }
 
 /| Generates a validated ephemeral NIST P-256 (`secp256r1`) keypair for `HelloRetryRequest` (`H-07`).
@@ -6074,7 +6065,7 @@ fn generate_ephemeral_p256(): (P256Secret, [u8; 65])!TlsError {
         }
         tries += 1_u32;
     }
-    .Err(.IoError)
+    return .Err(.IoError);
 }
 
 impl AutoDrop for TlsHandshakeScratch {
@@ -6148,7 +6139,7 @@ fn tls_hs_derive_handshake_keys(
         subslice_bytes_mut(&mut hs.c_hs_key, 0_usize, key_len),
     ) catch {};
     tls13_hkdf_expand_label(&hs.c_hs_traffic, "iv", &[], &mut hs.c_hs_iv) catch {};
-    .Ok(())
+    return .Ok(());
 }
 
 /| Allocates a heap-boxed `TlsHandshakeScratch` and encodes `ClientHello1` into `ch_wire`.
@@ -6218,7 +6209,7 @@ fn tls_hs_init_client_hello1(
             saw_srv_fin: false,
         },
     );
-    .Ok(own hs_box)
+    return .Ok(own hs_box);
 }
 
 /| Processes initial `ServerHello` (`true` if HRR encoded `ClientHello2`, `false` if 1-RTT keys ready).
@@ -6282,7 +6273,7 @@ fn tls_hs_process_server_hello1(
         catch return .Err(.InvalidServerKeyShare);
     hs.cipher_id = hs.sh_parsed.cipher_id;
     tls_hs_derive_handshake_keys(hs, &mut shared_secret)?;
-    .Ok(false)
+    return .Ok(false);
 }
 
 /| Processes post-HRR `ServerHello2` and derives handshake traffic keys.
@@ -6323,7 +6314,7 @@ fn tls_hs_process_server_hello2(hs_slice: &mut [TlsHandshakeScratch], /): unit!T
             catch return .Err(.InvalidServerKeyShare);
     }
     hs.cipher_id = hs.sh_parsed.cipher_id;
-    tls_hs_derive_handshake_keys(hs, &mut shared_secret)
+    return tls_hs_derive_handshake_keys(hs, &mut shared_secret);
 }
 
 /| Decrypts one encrypted handshake record into `hs_assemble` and advances handshake verification.
@@ -6444,7 +6435,7 @@ fn tls_hs_consume_encrypted_record(
         }
         vec_resize_u8(&mut hs.hs_assemble, rem_hs);
     }
-    .Ok(hs.saw_srv_fin)
+    return .Ok(hs.saw_srv_fin);
 }
 
 /| Derives 1-RTT application traffic keys and seals Client `Finished` into `record_buf`.
@@ -6526,7 +6517,7 @@ fn tls_hs_finalize_app_keys_and_finished(
         &cli_fin_msg,
         record_buf,
     )?;
-    .Ok(
+    return .Ok(
         (
             own client_app_key,
             own server_app_key,
@@ -6535,7 +6526,7 @@ fn tls_hs_finalize_app_keys_and_finished(
             hs.cipher_id,
             fin_rec_len,
         ),
-    )
+    );
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -6556,7 +6547,7 @@ impl Display for AddrParseError {
             .PortOverflow => b"socket port exceeds 65535",
             .UnclosedBracket => b"IPv6 socket address is missing '[' or ']'",
         };
-        out.write_padded(msg, spec)
+        return out.write_padded(msg, spec);
     }
 }
 
@@ -6572,7 +6563,7 @@ impl Ipv4Addr {
     /| Constructs an `Ipv4Addr` from four big-endian octets (`oct0.oct1.oct2.oct3`).
     @inline @no_alloc @no_panic @no_block
     pub fn new(oct0: u8, oct1: u8, oct2: u8, oct3: u8, /): Self {
-        Self { octets: [oct0, oct1, oct2, oct3] }
+        return Self { octets: [oct0, oct1, oct2, oct3] };
     }
 
     /| Parses strict dotted-decimal IPv4 text, rejecting leading zeros (`"010.0.0.1"` → `.LeadingZeroOctet`).
@@ -6614,7 +6605,7 @@ impl Ipv4Addr {
             if val > 255_u32 {
                 return .Err(.InvalidIpv4Octet);
             }
-            write_byte_at(&mut octs, oct_idx, val as u8);
+            write_byte_at(&mut octs, oct_idx, val as% u8);
             oct_idx +%= 1_usize;
 
             if oct_idx < 4_usize {
@@ -6626,28 +6617,28 @@ impl Ipv4Addr {
                 return .Err(.InvalidIpv4Octet);
             }
         }
-        .Ok(Self { octets: octs })
+        return .Ok(Self { octets: octs });
     }
 
     /| Packs `self.octets` into a big-endian 32-bit unsigned integer (`0x7F00_0001` for `127.0.0.1`).
     @inline @no_alloc @no_panic @no_block
     pub fn to_be_u32(self): u32 {
-        ((self.octets[0] as u32) << 24_u32)
+        return ((self.octets[0] as u32) << 24_u32)
             | ((self.octets[1] as u32) << 16_u32)
             | ((self.octets[2] as u32) << 8_u32)
-            | (self.octets[3] as u32)
+            | (self.octets[3] as u32);
     }
 
     /| Returns `true` when `self` lies inside `127.0.0.0/8` (`RFC 1122`).
     @inline @no_alloc @no_panic @no_block
     pub fn is_loopback(self): bool {
-        self.octets[0] == 127_u8
+        return self.octets[0] == 127_u8;
     }
 
     /| Returns `true` when `self` equals `0.0.0.0`.
     @inline @no_alloc @no_panic @no_block
     pub fn is_unspecified(self): bool {
-        self.to_be_u32() == 0_u32
+        return self.to_be_u32() == 0_u32;
     }
 }
 
@@ -6657,7 +6648,7 @@ impl Display for Ipv4Addr {
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 16] = [0; 16];
         let written: usize = format_ipv4_into(&mut raw_buf, 0_usize, self.*);
-        out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec)
+        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec);
     }
 }
 
@@ -6786,7 +6777,7 @@ impl Ipv6Addr {
             return .Err(.InvalidIpv6Group);
         }
 
-        .Ok(Self { segments: segs })
+        return .Ok(Self { segments: segs });
     }
 
     /| Converts `self.segments` into 16 big-endian network octets.
@@ -6796,24 +6787,24 @@ impl Ipv6Addr {
         var i: usize = 0;
         while i < 8_usize {
             let seg_val: u16 = u16_at(&self.segments, i);
-            write_byte_at(&mut out, i *% 2_usize, (seg_val >> 8_u16) as u8);
-            write_byte_at(&mut out, (i *% 2_usize) +% 1_usize, (seg_val & 0xFF_u16) as u8);
+            write_byte_at(&mut out, i *% 2_usize, (seg_val >> 8_u16) as% u8);
+            write_byte_at(&mut out, (i *% 2_usize) +% 1_usize, (seg_val & 0xFF_u16) as% u8);
             i +%= 1_usize;
         }
-        out
+        return out;
     }
 
     /| Returns `true` when `self` equals `::1`.
     @no_alloc @no_panic @no_block
     pub fn is_loopback(&self): bool {
-        self.segments[0] == 0_u16
+        return self.segments[0] == 0_u16
             and self.segments[1] == 0_u16
             and self.segments[2] == 0_u16
             and self.segments[3] == 0_u16
             and self.segments[4] == 0_u16
             and self.segments[5] == 0_u16
             and self.segments[6] == 0_u16
-            and self.segments[7] == 1_u16
+            and self.segments[7] == 1_u16;
     }
 
     /| Returns `true` when `self` equals `::` (`[0; 8]`).
@@ -6825,7 +6816,7 @@ impl Ipv6Addr {
             acc |= u16_at(&self.segments, i);
             i +%= 1_usize;
         }
-        acc == 0_u16
+        return acc == 0_u16;
     }
 }
 
@@ -6835,7 +6826,7 @@ impl Display for Ipv6Addr {
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 40] = [0; 40];
         let written: usize = format_ipv6_into(&mut raw_buf, 0_usize, self);
-        out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec)
+        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec);
     }
 }
 
@@ -6856,28 +6847,28 @@ impl IpAddr {
             }
             i +%= 1_usize;
         }
-        .Ok(.V4(Ipv4Addr.parse(text)?))
+        return .Ok(.V4(Ipv4Addr.parse(text)?));
     }
 
     /| Returns `true` when `self` is `.V4(_)`.
     @inline @no_alloc @no_panic @no_block
     pub fn is_ipv4(&self): bool {
-        self.* is .V4(_)
+        return self.* is .V4(_);
     }
 
     /| Returns `true` when `self` is `.V6(_)`.
     @inline @no_alloc @no_panic @no_block
     pub fn is_ipv6(&self): bool {
-        self.* is .V6(_)
+        return self.* is .V6(_);
     }
 
     /| Returns `true` when `self` is a loopback address (`127.0.0.0/8` or `::1`).
     @no_alloc @no_panic @no_block
     pub fn is_loopback(&self): bool {
-        match self.* {
+        return match self.* {
             .V4(v4) => v4.is_loopback(),
             .V6(v6) => v6.is_loopback(),
-        }
+        };
     }
 }
 
@@ -6885,10 +6876,10 @@ impl Display for IpAddr {
     /| Formats `self` as IPv4 or RFC 5952 IPv6 text.
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
-        match self.* {
+        return match self.* {
             .V4(v4) => v4.fmt(out, spec),
             .V6(v6) => v6.fmt(out, spec),
-        }
+        };
     }
 }
 
@@ -6898,7 +6889,7 @@ impl SocketAddrV4 {
     /| Constructs an IPv4 socket endpoint from `ip` and `port`.
     @inline @no_alloc @no_panic @no_block
     pub fn new(ip: Ipv4Addr, port: u16, /): Self {
-        Self { ip, port }
+        return Self { ip, port };
     }
 
     /| Parses `"a.b.c.d:port"` into `SocketAddrV4`.
@@ -6922,7 +6913,7 @@ impl SocketAddrV4 {
         let split_at: usize = colon_idx orelse return .Err(.MissingPort);
         let parsed_port: u16 = parse_port_bytes(subslice_bytes(raw, split_at +% 1_usize, raw.len()))?;
         let parsed_ip: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_as_str(raw, 0_usize, split_at))?;
-        .Ok(Self { ip: parsed_ip, port: parsed_port })
+        return .Ok(Self { ip: parsed_ip, port: parsed_port });
     }
 }
 
@@ -6934,7 +6925,7 @@ impl Display for SocketAddrV4 {
         var pos: usize = format_ipv4_into(&mut raw_buf, 0_usize, self.*.ip);
         write_byte_at(&mut raw_buf, pos, b':');
         pos = append_u16_dec(&mut raw_buf, pos +% 1_usize, self.*.port);
-        out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec)
+        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec);
     }
 }
 
@@ -6944,12 +6935,12 @@ impl SocketAddrV6 {
     /| Constructs an IPv6 socket endpoint from `ip` and `port` (`flowinfo = 0`, `scope_id = 0`).
     @inline @no_alloc @no_panic @no_block
     pub fn new(ip: Ipv6Addr, port: u16, /): Self {
-        Self {
+        return Self {
             ip,
             port,
             flowinfo: 0_u32,
             scope_id: 0_u32,
-        }
+        };
     }
 
     /| Parses bracketed `"[ipv6]:port"` (with optional `%scope_id`) into `SocketAddrV6`.
@@ -7000,7 +6991,7 @@ impl SocketAddrV6 {
                     }
                     s_i +%= 1_usize;
                 }
-                scope_val = s_acc as u32;
+                scope_val = s_acc as% u32;
                 break;
             }
             pct_scan +%= 1_usize;
@@ -7009,14 +7000,14 @@ impl SocketAddrV6 {
             return .Err(.InvalidIpv6Group);
         }
         let parsed_ip: Ipv6Addr = Ipv6Addr.parse(ascii_subslice_as_str(raw, 1_usize, ip_end))?;
-        .Ok(
+        return .Ok(
             Self {
                 ip: parsed_ip,
                 port: parsed_port,
                 flowinfo: 0_u32,
                 scope_id: scope_val,
             },
-        )
+        );
     }
 }
 
@@ -7030,7 +7021,7 @@ impl Display for SocketAddrV6 {
         write_byte_at(&mut raw_buf, pos, b']');
         write_byte_at(&mut raw_buf, pos +% 1_usize, b':');
         pos = append_u16_dec(&mut raw_buf, pos +% 2_usize, self.port);
-        out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec)
+        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec);
     }
 }
 
@@ -7062,25 +7053,25 @@ impl SocketAddr {
         if colons > 1_usize {
             return .Err(.MissingPort);
         }
-        .Ok(.V4(SocketAddrV4.parse(text)?))
+        return .Ok(.V4(SocketAddrV4.parse(text)?));
     }
 
     /| Returns the `IpAddr` component of `self`.
     @inline @no_alloc @no_panic @no_block
     pub fn ip(&self): IpAddr {
-        match self.* {
+        return match self.* {
             .V4(v4) => .V4(v4.ip),
             .V6(v6) => .V6(v6.ip),
-        }
+        };
     }
 
     /| Returns the 16-bit TCP/UDP port number of `self`.
     @inline @no_alloc @no_panic @no_block
     pub fn port(&self): u16 {
-        match self.* {
+        return match self.* {
             .V4(v4) => v4.port,
             .V6(v6) => v6.port,
-        }
+        };
     }
 
     /| Updates the 16-bit TCP/UDP port number of `self` in place.
@@ -7108,10 +7099,10 @@ impl Display for SocketAddr {
     /| Formats `self` as `a.b.c.d:port` or `[ipv6]:port`.
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
-        match self.* {
+        return match self.* {
             .V4(v4) => v4.fmt(out, spec),
             .V6(v6) => v6.fmt(out, spec),
-        }
+        };
     }
 }
 
@@ -7123,9 +7114,9 @@ impl ResolvedAddrs {
     @no_alloc @no_panic @no_block
     pub fn as_slice(&self): &[SocketAddr] {
         let limit: usize = if (self.count as usize) <= 16_usize => self.count as usize else 16_usize;
-        unsafe {
+        return unsafe {
             @slice_from_raw_parts(&raw self.addrs[0], limit)
-        }
+        };
     }
 }
 
@@ -7153,14 +7144,15 @@ pub async fn resolve_host(
 
     // [1] Consult `context.reactor` (`SIM_OP_NET_RESOLVE`) first for deterministic `--sim` replay:
     let host_raw: &[u8] = clean_host.as_bytes();
-    let clamped_hlen: u32 = if host_raw.len() > (u32.MAX as usize) => u32.MAX
-        else host_raw.len() as u32;
+    let clamped_hlen = host_raw.len() as| u32;
     let sim_rc: i64 = submit_reactor_net_op(
         SIM_OP_NET_RESOLVE,
         0_u8,
         -1,
         port as u64,
-        host_raw.as_ptr() as *mut u8,
+        unsafe {
+            host_raw.as_ptr().cast_mut()
+        },
         clamped_hlen,
         0_u32,
     );
@@ -7179,16 +7171,16 @@ pub async fn resolve_host(
             return .Ok(out);
         }
         if sim_rc > 0_i64 and sim_rc <= (u32.MAX as i64) {
-            let packed_ip = sim_rc as u32;
+            let packed_ip = sim_rc as% u32;
             push_unique_resolved(
                 &mut out,
                 .V4(
                     SocketAddrV4.new(
                         Ipv4Addr.new(
-                            ((packed_ip >> 24_u32) & 0xFF_u32) as u8,
-                            ((packed_ip >> 16_u32) & 0xFF_u32) as u8,
-                            ((packed_ip >> 8_u32) & 0xFF_u32) as u8,
-                            (packed_ip & 0xFF_u32) as u8,
+                            ((packed_ip >> 24_u32) & 0xFF_u32) as% u8,
+                            ((packed_ip >> 16_u32) & 0xFF_u32) as% u8,
+                            ((packed_ip >> 8_u32) & 0xFF_u32) as% u8,
+                            (packed_ip & 0xFF_u32) as% u8,
                         ),
                         port,
                     ),
@@ -7253,7 +7245,7 @@ pub async fn resolve_host(
         }
         s_idx += 1;
     }
-    .Err(last_err)
+    return .Err(last_err);
 }
 
 impl TcpStream {
@@ -7300,7 +7292,7 @@ impl TcpStream {
             net_set_tcp_nodelay(raw_fd, true) catch {};
         }
         guard_fd = INVALID_RAW_HANDLE;
-        .Ok(Self { raw_handle: raw_fd })
+        return .Ok(Self { raw_handle: raw_fd });
     }
 
     /| Resolves `host` and races IPv6/IPv4 candidates with a `250 ms` RFC 8305 Happy Eyeballs stagger.
@@ -7420,42 +7412,42 @@ impl TcpStream {
 
     /| Reads available bytes into `buf` (`0` on clean peer EOF).
     pub async fn read(&mut self, buf: &mut [u8], /): usize!IoError {
-        net_tcp_read_deadline(self.raw_handle, buf, .None).await
+        return net_tcp_read_deadline(self.raw_handle, buf, .None).await;
     }
 
     /| Reads exact `buf.len()` bytes into `buf`, returning `.Err(.UnexpectedEof)` on early EOF.
     pub async fn read_exact(&mut self, buf: &mut [u8], /): unit!IoError {
-        net_tcp_read_exact_deadline(self.raw_handle, buf, .None).await
+        return net_tcp_read_exact_deadline(self.raw_handle, buf, .None).await;
     }
 
     /| Writes a non-empty prefix of `buf` into the stream and returns bytes accepted.
     pub async fn write(&mut self, buf: &[u8], /): usize!IoError {
-        net_tcp_write_deadline(self.raw_handle, buf, .None).await
+        return net_tcp_write_deadline(self.raw_handle, buf, .None).await;
     }
 
     /| Writes all bytes of `buf` into the stream.
     pub async fn write_all(&mut self, buf: &[u8], /): unit!IoError {
-        net_tcp_write_all_deadline(self.raw_handle, buf, .None).await
+        return net_tcp_write_all_deadline(self.raw_handle, buf, .None).await;
     }
 
     /| Enables or disables `TCP_NODELAY` (Nagle's algorithm) on this stream.
     pub fn set_nodelay(&mut self, enabled: bool, /): unit!IoError {
-        net_set_tcp_nodelay(self.raw_handle, enabled)
+        return net_set_tcp_nodelay(self.raw_handle, enabled);
     }
 
     /| Queries the bound local `SocketAddr` of this stream.
     pub fn local_addr(&self): SocketAddr!IoError {
-        net_query_sockaddr(self.raw_handle, false)
+        return net_query_sockaddr(self.raw_handle, false);
     }
 
     /| Queries the connected remote peer `SocketAddr` of this stream.
     pub fn peer_addr(&self): SocketAddr!IoError {
-        net_query_sockaddr(self.raw_handle, true)
+        return net_query_sockaddr(self.raw_handle, true);
     }
 
     /| Non-blocking `MSG_PEEK` liveness check (`true` when half-closed or reset; used by `cx.http` pool).
     pub fn is_peer_closed(&self): bool {
-        is_raw_tcp_peer_closed(self.raw_handle)
+        return is_raw_tcp_peer_closed(self.raw_handle);
     }
 
     /| Consumes `self` and closes the underlying socket descriptor.
@@ -7476,7 +7468,7 @@ impl TcpListener {
         backlog: u32 = 128,
     ): Self!IoError {
         let raw_fd: i64 = net_tcp_bind_listen(&addr, reuse_addr, dual_stack, backlog)?;
-        .Ok(Self { raw_handle: raw_fd })
+        return .Ok(Self { raw_handle: raw_fd });
     }
 
     /| Cooperatively accepts the next incoming `(TcpStream, SocketAddr)` connection.
@@ -7512,7 +7504,7 @@ impl TcpListener {
 
     /| Queries the bound local `SocketAddr` (including OS-assigned port when bound to `:0`).
     pub fn local_addr(&self): SocketAddr!IoError {
-        net_query_sockaddr(self.raw_handle, false)
+        return net_query_sockaddr(self.raw_handle, false);
     }
 
     /| Consumes `self` and closes the listening socket descriptor.
@@ -7526,7 +7518,7 @@ impl UdpSocket {
     /| Binds a non-blocking UDP datagram socket to `addr`.
     pub fn bind(addr: SocketAddr, /, *, dual_stack: bool = false): Self!IoError {
         let raw_fd: i64 = net_udp_bind(&addr, dual_stack)?;
-        .Ok(Self { raw_handle: raw_fd })
+        return .Ok(Self { raw_handle: raw_fd });
     }
 
     /| Transmits datagram `buf` to `target` cooperatively without blocking worker threads.
@@ -7587,7 +7579,7 @@ impl UdpSocket {
 
     /| Queries the bound local `SocketAddr` of this UDP socket.
     pub fn local_addr(&self): SocketAddr!IoError {
-        net_query_sockaddr(self.raw_handle, false)
+        return net_query_sockaddr(self.raw_handle, false);
     }
 
     /| Consumes `self` and closes the UDP socket descriptor.
@@ -7622,7 +7614,7 @@ impl Display for TlsError {
             .FinishedVerifyMismatch => b"TLS server Finished verify_data mismatch",
             .PeerAlertReceived => b"TLS peer alert received",
         };
-        out.write_padded(msg, spec)
+        return out.write_padded(msg, spec);
     }
 }
 
@@ -7637,11 +7629,11 @@ impl Default for TlsClientConfig {
 impl CertBundle {
     /| Constructs an empty `CertBundle` with zero pre-allocated trust anchors.
     pub fn new(): Self {
-        Self {
+        return Self {
             der_bytes: Vec[u8].new(),
             cert_ranges: Vec[CertSliceRange].new(),
             subject_index: Map[u64, u32].new(),
-        }
+        };
     }
 
     /| Loads native OS root CA certificates (`PEM` on Linux, `kych`+`PEM` on macOS, `ROOT` on Windows).
@@ -7707,7 +7699,7 @@ impl CertBundle {
                     IoError.from_raw_os(@bit_cast[i32](err_dw), domain: .Win32Error, op: .Open),
                 );
             }
-            var cur_ctx: *sys.windows.Win32CertContext = @default_init[*sys.windows.Win32CertContext]();
+            var cur_ctx: *sys.windows.Win32CertContext = .null;
             loop {
                 let prev_ctx: *sys.windows.Win32CertContext = cur_ctx;
                 cur_ctx = unsafe {
@@ -7786,20 +7778,20 @@ impl CertBundle {
             }
         }
 
-        let start_off = self.der_bytes.len() as u32;
+        let start_off = self.der_bytes.len() as% u32;
         push_byte_slice(&mut self.der_bytes, cert_der);
-        let new_idx = self.cert_ranges.len() as u32;
+        let new_idx = self.cert_ranges.len() as% u32;
         self.cert_ranges.push(
             CertSliceRange {
                 cert_off: start_off,
-                cert_len: cert_der.len() as u32,
-                subj_off: start_off +% (parsed.subject_off as u32),
-                subj_len: parsed.subject_len as u32,
+                cert_len: cert_der.len() as% u32,
+                subj_off: start_off +% (parsed.subject_off as% u32),
+                subj_len: parsed.subject_len as% u32,
                 next_in_bucket: prev_head,
             },
         );
         _ = self.subject_index.insert(subj_hash, new_idx);
-        .Ok(())
+        return .Ok(());
     }
 
     /| Decodes all `-----BEGIN CERTIFICATE-----` PEM blocks in `pem`, returning the count added.
@@ -7819,19 +7811,19 @@ impl CertBundle {
             added_cnt +|= 1_u32;
             cursor = e_pos +% end_marker.len();
         }
-        .Ok(added_cnt)
+        return .Ok(added_cnt);
     }
 
     /| Returns the number of unique root certificates stored in `self`.
     @no_alloc @no_panic @no_block
     pub fn len(&self): usize {
-        self.cert_ranges.len()
+        return self.cert_ranges.len();
     }
 
     /| Returns `true` when `self` contains zero root certificates.
     @no_alloc @no_panic @no_block
     pub fn is_empty(&self): bool {
-        self.cert_ranges.is_empty()
+        return self.cert_ranges.is_empty();
     }
 }
 
@@ -7858,10 +7850,10 @@ pub fn tls13_hkdf_expand_label(
     }
 
     var info_buf: [u8; 520] = [0; 520];
-    let out_u16 = out.len() as u16;
-    info_buf[0] = (out_u16 >> 8_u16) as u8;
-    info_buf[1] = (out_u16 & 0xFF_u16) as u8;
-    info_buf[2] = full_label_len as u8;
+    let out_u16 = out.len() as% u16;
+    info_buf[0] = (out_u16 >> 8_u16) as% u8;
+    info_buf[1] = (out_u16 & 0xFF_u16) as% u8;
+    info_buf[2] = full_label_len as% u8;
     let prefix: [u8; 6] = [b't', b'l', b's', b'1', b'3', b' '];
     var p_i: usize = 0;
     while p_i < 6_usize {
@@ -7874,7 +7866,7 @@ pub fn tls13_hkdf_expand_label(
         l_i +%= 1_usize;
     }
     let ctx_off: usize = 9_usize +% label_bytes.len();
-    write_byte_at(&mut info_buf, ctx_off, context_hash.len() as u8);
+    write_byte_at(&mut info_buf, ctx_off, context_hash.len() as% u8);
     var c_i: usize = 0;
     while c_i < context_hash.len() {
         write_byte_at(&mut info_buf, ctx_off +% 1_usize +% c_i, byte_at(context_hash, c_i));
@@ -7883,7 +7875,7 @@ pub fn tls13_hkdf_expand_label(
 
     sha256.hkdf_expand(secret, subslice_bytes(&info_buf, 0_usize, total_info), out)
         catch return .Err(.HandshakeTooLarge);
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies a DER X.509v3 certificate chain (`1..=8` certs) against `server_name`, `roots`, and `now_epoch_secs`.
@@ -8122,7 +8114,7 @@ pub fn verify_x509_chain(
         }
         return .Err(.CertUntrustedRoot);
     }
-    .Err(.CertUntrustedRoot)
+    return .Err(.CertUntrustedRoot);
 }
 
 impl TlsClientStream {
@@ -8235,7 +8227,7 @@ impl TlsClientStream {
 
         let connected_fd: i64 = active_fd;
         active_fd = INVALID_RAW_HANDLE;
-        .Ok(
+        return .Ok(
             TlsClientStream {
                 tcp: TcpStream { raw_handle: connected_fd },
                 record_buf: own record_buf,
@@ -8254,7 +8246,7 @@ impl TlsClientStream {
                 client_seq: 0,
                 server_seq: 0,
             },
-        )
+        );
     }
 
     /| Reads decrypted application bytes into `out` (`0` on clean `close_notify` EOF).
@@ -8280,7 +8272,7 @@ impl TlsClientStream {
                     self.cleartext_pos = 0_u16;
                     self.cleartext_len = 0_u16;
                 } else {
-                    self.cleartext_pos = next_pos as u16;
+                    self.cleartext_pos = next_pos as% u16;
                 }
                 return .Ok(copy_n);
             }
@@ -8329,7 +8321,7 @@ impl TlsClientStream {
                     continue;
                 }
                 self.cleartext_pos = 0_u16;
-                self.cleartext_len = pt_len as u16;
+                self.cleartext_len = pt_len as% u16;
                 continue;
             }
             if inner_ty == TLS_REC_HANDSHAKE {
@@ -8345,7 +8337,7 @@ impl TlsClientStream {
                         let rem_body = self.pending_nst_rem as usize;
                         let step_len: usize = if avail < rem_body => avail else rem_body;
                         cursor += step_len;
-                        self.pending_nst_rem -= step_len as u32;
+                        self.pending_nst_rem -= step_len as% u32;
                     } else if self.pending_nst_hdr_len == 0_u8 and pt_len -% cursor >= 4_usize {
                         if byte_at(rec_s, cursor) != TLS_HS_NEW_SESSION_TICKET {
                             return .Err(.UnexpectedMessage);
@@ -8362,7 +8354,7 @@ impl TlsClientStream {
                             return .Err(.UnexpectedMessage);
                         }
                         self.new_ticket_count += 1_u8;
-                        self.pending_nst_rem = msg_len as u32;
+                        self.pending_nst_rem = msg_len as% u32;
                         cursor += 4_usize;
                     } else {
                         let hdr_byte: u8 = byte_at(rec_s, cursor);
@@ -8393,7 +8385,7 @@ impl TlsClientStream {
                                 return .Err(.UnexpectedMessage);
                             }
                             self.new_ticket_count += 1_u8;
-                            self.pending_nst_rem = msg_len as u32;
+                            self.pending_nst_rem = msg_len as% u32;
                         }
                     }
                 }
@@ -8463,7 +8455,7 @@ impl TlsClientStream {
             }
             offset += chunk_n;
         }
-        .Ok(())
+        return .Ok(());
     }
 
     /| Returns `true` when `close_notify` has been received or the underlying TCP peer has closed.
@@ -8474,7 +8466,7 @@ impl TlsClientStream {
         if self.cleartext_pos < self.cleartext_len {
             return false;
         }
-        self.tcp.is_peer_closed()
+        return self.tcp.is_peer_closed();
     }
 
     /| Transmits an encrypted TLS 1.3 `close_notify` alert (`[1, 0]`) and closes the TCP stream.
@@ -8503,7 +8495,7 @@ impl TlsClientStream {
             subslice_bytes(record_buf.as_slice(), 0_usize, sealed_len),
             .Some(close_deadline),
         ).await catch return .Err(.IoError);
-        .Ok(())
+        return .Ok(());
     }
 
     /| Immediately zeroizes `record_buf`, closes the TCP socket, and drops auto-zeroizing `@secret` keys.

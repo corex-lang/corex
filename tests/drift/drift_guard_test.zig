@@ -1,7 +1,7 @@
 //! Repository-Wide Drift Guards (`tests/drift/drift_guard_test.zig`)
 //!
 //! Enforces zero colored emojis across the entire repository, 100% parity between `router.zig`
-//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4a IR/VM/
+//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4b IR/VM/
 //! SAST/ABI/Async/Pkg struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-32` seams, enum contiguity, and
 //! diagnostic coverage, plus `< 150` column line length and 90-char dividers in `.zig`/`.cx` files.
 //!
@@ -478,20 +478,22 @@ test "test_drift_guard_phase1_token_kind_contiguity_and_keyword_table" {
 
 test "test_drift_guard_phase2_cst_node_kind_ast_tag_and_parser_diagnostics" {
     @setEvalBranchQuota(20_000);
-    // [1] Verify `CstNodeKind` enum contiguity (`0..N-1`):
+    // [1] Verify `CstNodeKind` enum contiguity (`0..157`, `158` variants):
     const cst_enum_info = @typeInfo(CstNodeKind).@"enum";
     const cst_values = std.enums.values(CstNodeKind);
-    try std.testing.expectEqual(cst_enum_info.field_names.len, cst_values.len);
+    try std.testing.expectEqual(@as(usize, 158), cst_enum_info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 158), cst_values.len);
     inline for (cst_values, 0..) |cst_val, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), @backingInt(cst_val));
         try std.testing.expectEqual(cst_val, @as(CstNodeKind, @fromBackingInt(@intCast(@as(u8, @intCast(i))))));
         try std.testing.expectEqualStrings(cst_enum_info.field_names[i], @tagName(cst_val));
     }
 
-    // [2] Verify `AstTag` enum contiguity (`0..M-1`):
+    // [2] Verify `AstTag` enum contiguity (`0..99`, `100` variants):
     const ast_enum_info = @typeInfo(AstTag).@"enum";
     const ast_values = std.enums.values(AstTag);
-    try std.testing.expectEqual(ast_enum_info.field_names.len, ast_values.len);
+    try std.testing.expectEqual(@as(usize, 100), ast_enum_info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 100), ast_values.len);
     inline for (ast_values, 0..) |ast_val, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), @backingInt(ast_val));
         try std.testing.expectEqual(ast_val, @as(AstTag, @fromBackingInt(@intCast(@as(u8, @intCast(i))))));
@@ -981,10 +983,14 @@ test "test_drift_guard_phase6_sast_layouts_seams_cli_and_diagnostics" {
         try std.testing.expect(has_ref);
     }
 
-    // [5] Verify canonical intrinsic, built-in attribute, and 12-bit `DR-17` capability lookup tables:
+    // [5] Verify canonical intrinsic (`84`), built-in attribute, and 12-bit `DR-17` capability lookup tables:
     try expectContiguousEnum(corex.type_system.IntrinsicKind);
     try std.testing.expectEqual(
+        @as(usize, 84),
         @typeInfo(corex.type_system.IntrinsicKind).@"enum".field_names.len,
+    );
+    try std.testing.expectEqual(
+        @as(usize, 84),
         corex.type_system.INTRINSIC_NAME_MAP.keys().len,
     );
     inline for (std.enums.values(corex.type_system.IntrinsicKind)) |intrinsic_val| {
@@ -1210,8 +1216,8 @@ test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
         try std.testing.expectEqual(@as(u8, @intCast(i)), resolved.?.slot_ordinal);
     }
 
-    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`214` total catalog entries) and test coverage:
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`235` total catalog entries) and test coverage:
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr21_specs = [_]struct {
         /// Canonical Phase 7.5 `DR-21` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -1511,14 +1517,14 @@ test "test_drift_guard_phase8_cross_compile_ffi_async_seams_and_diagnostics" {
     );
     defer std.testing.allocator.free(core_async_bytes);
     for ([_][]const u8{
-        "pub monotonic_ns: usize,",
-        "pub wall_epoch_ns: usize,",
-        "pub fill_rng: usize,",
-        "pub submit_io: usize,",
-        "pub cancel_io: usize,",
-        "pub poll_or_park: usize,",
-        "pub yield_task: usize,",
-        "pub buggify_gate: usize,",
+        "pub monotonic_ns: (extern \"C\" fn(",
+        "pub wall_epoch_ns: (extern \"C\" fn(",
+        "pub fill_rng: (extern \"C\" fn(",
+        "pub submit_io: (extern \"C\" fn(",
+        "pub cancel_io: (extern \"C\" fn(",
+        "pub poll_or_park: (extern \"C\" fn(",
+        "pub yield_task: (extern \"C\" fn(",
+        "pub buggify_gate: (extern \"C\" fn(",
     }) |vtable_field_decl| {
         try std.testing.expect(std.mem.indexOf(u8, core_async_bytes, vtable_field_decl) != null);
     }
@@ -1684,7 +1690,7 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 
     // [5] Verify all 7 new Phase 9 `DiagnosticCode` tags (`E0010`–`E0016`) + reused `DR-17` codes (`E0324`–`E0327`,
     //     `E0435`, `W0330`) in `DIAGNOSTIC_CATALOG`, `stage0/src/`, and `tests/unit/`:
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(
         DiagnosticCode.e0435_invalid_cfg_predicate,
         DiagnosticCode.e0435_unknown_cfg_feature,
@@ -1756,10 +1762,10 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 }
 
 test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
-    // [1] Verify `DIAGNOSTIC_CATALOG` (`214` contiguous entries) and `W0202` / `W0403` coverage:
+    // [1] Verify `DIAGNOSTIC_CATALOG` (`235` contiguous entries) and `W0202` / `W0403` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 214), std.enums.values(DiagnosticCode).len);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 235), std.enums.values(DiagnosticCode).len);
 
     const phase10_diag_specs = [_]struct {
         /// Canonical Phase 10 `DiagnosticCode` tag exercised by `check` and `upgrade`.
@@ -1922,9 +1928,9 @@ test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(TokenKind, "kw_elsif"));
     try std.testing.expect(!@hasField(TokenKind, "kw_elseif"));
 
-    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`214` total catalog entries) and `.err` severity:
+    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`235` total catalog entries) and `.err` severity:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr23_diag_specs = [_]struct {
         /// Canonical Phase 10.6 `DR-23` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2056,9 +2062,9 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(corex.syntax_arenas.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(AstTag, "fmt_string_lit"));
 
-    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`214` total catalog entries) and `stage0/src` + `tests/unit` coverage:
+    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`235` total catalog entries) and `stage0/src` + `tests/unit` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr24_diag_specs = [_]struct {
         /// Canonical Phase 11.1b `DR-24` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2145,11 +2151,12 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
 }
 
 test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar" {
-    // [1] Verify 50-rule sparse `DIAGNOSTIC_LINT_CATALOG` bijection, category/applicability counts, and bitmask parity:
+    // [1] Verify 54-rule sparse `DIAGNOSTIC_LINT_CATALOG` bijection, category/applicability counts, and bitmask parity:
     const RuleId = diagnostic.RuleId;
     const rule_values = std.enums.values(RuleId);
-    try std.testing.expectEqual(@as(usize, 50), rule_values.len);
-    try std.testing.expectEqual(@as(usize, 50), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 54), RuleId.COUNT);
+    try std.testing.expectEqual(@as(usize, 54), rule_values.len);
+    try std.testing.expectEqual(@as(usize, 54), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 1), @sizeOf(RuleId));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.RuleMask64));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.EffectiveFileRules));
@@ -2201,17 +2208,19 @@ test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar
             .unspecified, .has_placeholders => fix_diag_only += 1,
         }
     }
-    try std.testing.expectEqual(@as(u64, 50), @popCount(diagnostic.ALL_RULES_MASK));
+    try std.testing.expectEqual(@as(u64, 0xFE00_7FFF_FFFF_FFFF), diagnostic.ALL_RULES_MASK);
+    try std.testing.expectEqual(@as(u64, 0x01FF_8000_0000_0000), RuleId.RESERVED_MASK);
+    try std.testing.expectEqual(@as(u64, 54), @popCount(diagnostic.ALL_RULES_MASK));
     try std.testing.expectEqual(union_rules_mask, diagnostic.ALL_RULES_MASK);
     try std.testing.expectEqual(@as(u64, 0), diagnostic.ALL_RULES_MASK & RuleId.RESERVED_MASK);
     try std.testing.expectEqual(@as(usize, 4), cat_correctness);
-    try std.testing.expectEqual(@as(usize, 12), cat_suspicious);
+    try std.testing.expectEqual(@as(usize, 13), cat_suspicious);
     try std.testing.expectEqual(@as(usize, 14), cat_clarity);
-    try std.testing.expectEqual(@as(usize, 15), cat_style);
+    try std.testing.expectEqual(@as(usize, 18), cat_style);
     try std.testing.expectEqual(@as(usize, 5), cat_perf);
-    try std.testing.expectEqual(@as(usize, 31), fix_machine);
+    try std.testing.expectEqual(@as(usize, 34), fix_machine);
     try std.testing.expectEqual(@as(usize, 7), fix_unsafe);
-    try std.testing.expectEqual(@as(usize, 12), fix_diag_only);
+    try std.testing.expectEqual(@as(usize, 13), fix_diag_only);
 
     // [2] Verify `FORBIDDEN_STRAY_TOOL_DOTFILES` (`10` sorted CoreX dotfiles; never `.rustfmt.toml`, Ruling 2.3):
     const stray_list = corex.pkg_manifest.FORBIDDEN_STRAY_TOOL_DOTFILES;
@@ -2309,7 +2318,7 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
             if (proj_sink.diagnostics.items.len > 0) {
                 for (proj_sink.diagnostics.items) |diag_item| {
                     std.debug.print(
-                        "Phase 11.4a zero-warning drift in `{s}` [{s}]: {s}\n",
+                        "Phase 11.4b zero-warning drift in `{s}` [{s}]: {s}\n",
                         .{ path_label, diag_item.code.asCodeStr(), diag_item.message },
                     );
                 }
@@ -2447,7 +2456,7 @@ test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_l
 
     // [2] Verify all 31 new `Phase 11.4a` `DiagnosticCode` entries and references in `stage0/src` & `tests/`:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
     const phase114a_diag_specs = [_]struct {
         /// Canonical `Phase 11.4a` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2574,4 +2583,88 @@ test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_l
     // [4] Walk `core/` and `stdlib/cx/` asserting zero retired `mod.cx`, `index.cx`, or `root.cx` hub files exist:
     try walkDirectoryZeroRetiredHubFiles(allocator, io, "core");
     try walkDirectoryZeroRetiredHubFiles(allocator, io, "stdlib/cx");
+}
+
+test "test_drift_guard_phase114b_dr31_dr26_modal_casts_bounds_layout_and_reflection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Assert `Phase 11.4b` AST/CST lock (`refined_type` retired; `reified_type`, `bit_field_subwidth_type`, & `tuple_struct_field` active):
+    try std.testing.expect(!@hasField(AstTag, "refined_type"));
+    try std.testing.expect(@hasField(AstTag, "reified_type"));
+    try std.testing.expect(@hasField(AstTag, "bit_field_subwidth_type"));
+    try std.testing.expect(@hasField(AstTag, "assoc_type_arg"));
+    try std.testing.expect(@hasField(CstNodeKind, "tuple_struct_field"));
+    try std.testing.expect(@hasField(CstNodeKind, "reified_type"));
+    try std.testing.expect(@hasField(CstNodeKind, "bit_field_subwidth_type"));
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
+
+    // [2] Verify all 21 new `Phase 11.4b` `DiagnosticCode` entries (`235` total) and references in `stage0/src/` & `tests/`:
+    try expectContiguousEnum(DiagnosticCode);
+    try std.testing.expectEqual(@as(usize, 235), diagnostic.DIAGNOSTIC_CATALOG.len);
+    const phase114b_diag_specs = [_]struct {
+        /// Canonical `Phase 11.4b` `DiagnosticCode` tag.
+        code: DiagnosticCode,
+        /// Expected 5-character CLI diagnostic code string.
+        expected_str: []const u8,
+        /// Expected default diagnostic severity.
+        expected_sev: corex.Severity,
+    }{
+        .{ .code = .e0255_invalid_modal_cast_syntax, .expected_str = "E0255", .expected_sev = .err },
+        .{ .code = .e0256_retired_bound_or_where_syntax, .expected_str = "E0256", .expected_sev = .err },
+        .{ .code = .e0258_retired_distinct_or_tilde_syntax, .expected_str = "E0258", .expected_sev = .err },
+        .{ .code = .e0259_retired_subscript_or_extern_static, .expected_str = "E0259", .expected_sev = .err },
+        .{ .code = .e0444_reified_type_in_item_signature, .expected_str = "E0444", .expected_sev = .err },
+        .{ .code = .e0445_runtime_fmt_string_to_str, .expected_str = "E0445", .expected_sev = .err },
+        .{ .code = .e0446_invalid_match_ref_enum_binding, .expected_str = "E0446", .expected_sev = .err },
+        .{ .code = .e0447_errdefer_in_infallible_fn, .expected_str = "E0447", .expected_sev = .err },
+        .{ .code = .e0448_invalid_memory_order, .expected_str = "E0448", .expected_sev = .err },
+        .{ .code = .e0449_invalid_contextual_null, .expected_str = "E0449", .expected_sev = .err },
+        .{ .code = .e0450_invalid_simd_unaligned_store, .expected_str = "E0450", .expected_sev = .err },
+        .{ .code = .e0451_invalid_modal_cast, .expected_str = "E0451", .expected_sev = .err },
+        .{ .code = .e0452_invalid_ptr_or_bit_cast, .expected_str = "E0452", .expected_sev = .err },
+        .{ .code = .e0453_invalid_bit_field_spec, .expected_str = "E0453", .expected_sev = .err },
+        .{ .code = .e0454_invalid_dyn_existential, .expected_str = "E0454", .expected_sev = .err },
+        .{ .code = .e0455_invalid_extern_global_access, .expected_str = "E0455", .expected_sev = .err },
+        .{ .code = .e0523_invalid_comptime_reflection, .expected_str = "E0523", .expected_sev = .err },
+        .{ .code = .w0212_redundant_attr_some, .expected_str = "W0212", .expected_sev = .warning },
+        .{ .code = .w0218_redundant_modal_cast, .expected_str = "W0218", .expected_sev = .warning },
+        .{ .code = .w0336_unreachable_errdefer, .expected_str = "W0336", .expected_sev = .warning },
+        .{ .code = .w0422_redundant_bit_field_subwidth, .expected_str = "W0422", .expected_sev = .warning },
+    };
+    try std.testing.expectEqual(@as(usize, 21), phase114b_diag_specs.len);
+
+    var diag_tag_names: [phase114b_diag_specs.len][]const u8 = undefined;
+    var has_src_ref: [phase114b_diag_specs.len]bool = @splat(false);
+    var has_test_ref: [phase114b_diag_specs.len]bool = @splat(false);
+    for (phase114b_diag_specs, 0..) |spec, i| {
+        const cat_entry = diagnostic.DIAGNOSTIC_CATALOG[@backingInt(spec.code)];
+        try std.testing.expectEqual(spec.code, cat_entry.code);
+        try std.testing.expectEqualStrings(spec.expected_str, spec.code.asCodeStr());
+        try std.testing.expectEqualStrings(spec.expected_str, cat_entry.code_str);
+        try std.testing.expectEqual(spec.expected_sev, cat_entry.default_severity);
+        try std.testing.expect(cat_entry.title.len > 0);
+        try std.testing.expect(cat_entry.explanation.len > 0);
+        diag_tag_names[i] = @tagName(spec.code);
+    }
+
+    try markReferencedIdentifiersInDir(allocator, io, "stage0/src", &diag_tag_names, &has_src_ref);
+    try markReferencedIdentifiersInDir(allocator, io, "tests/unit", &diag_tag_names, &has_test_ref);
+    try markReferencedIdentifiersInDir(allocator, io, "tests/compile_fail", &diag_tag_names, &has_test_ref);
+    for (0..phase114b_diag_specs.len) |i| {
+        if (!has_src_ref[i]) {
+            std.debug.print(
+                "Phase 11.4b diagnostic `{s}` is not referenced in `stage0/src/`\n",
+                .{diag_tag_names[i]},
+            );
+        }
+        try std.testing.expect(has_src_ref[i]);
+        if (!has_test_ref[i]) {
+            std.debug.print(
+                "Phase 11.4b diagnostic `{s}` is not referenced in `tests/unit/` or `tests/compile_fail/`\n",
+                .{diag_tag_names[i]},
+            );
+        }
+        try std.testing.expect(has_test_ref[i]);
+    }
 }

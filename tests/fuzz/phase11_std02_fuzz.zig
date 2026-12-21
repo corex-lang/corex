@@ -197,7 +197,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn verify_flavor_invariants(raw: &[u8], flavor: PathFlavor, /): bool {\n" ++
         "    let path_view = Path.from_bytes(raw);\n" ++
@@ -224,7 +224,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    }\n" ++
         "    let norm1: PathBuf = normalize_lexical_with_flavor(path_view, flavor);\n" ++
         "    let norm2: PathBuf = normalize_lexical_with_flavor(norm1.as_path(), flavor);\n" ++
-        "    norm1.as_bytes() == norm2.as_bytes()\n" ++
+        "    return norm1.as_bytes() == norm2.as_bytes();\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0001_u64;\n" ++
@@ -257,12 +257,12 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    while case_i < 320_usize {\n" ++
         "        buf.clear();\n" ++
         "        let p_word: u64 = next_rng(&mut rng);\n" ++
-        "        buf.extend_from_slice(prefixes[(p_word as usize) % 8_usize].as_bytes());\n" ++
-        "        let seg_count: usize = ((p_word >> 8_u64) as usize) % 7_usize;\n" ++
+        "        buf.extend_from_slice(prefixes[(p_word as% usize) % 8_usize].as_bytes());\n" ++
+        "        let seg_count: usize = ((p_word >> 8_u64) as% usize) % 7_usize;\n" ++
         "        var seg_i = 0_usize;\n" ++
         "        while seg_i < seg_count {\n" ++
         "            let s_word: u64 = next_rng(&mut rng);\n" ++
-        "            buf.extend_from_slice(segments[(s_word as usize) % 12_usize].as_bytes());\n" ++
+        "            buf.extend_from_slice(segments[(s_word as% usize) % 12_usize].as_bytes());\n" ++
         "            let sep_mode: u64 = (s_word >> 12_u64) & 3_u64;\n" ++
         "            if sep_mode == 0_u64 {\n" ++
         "                buf.push(b'/');\n" ++
@@ -274,14 +274,14 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "            seg_i += 1_usize;\n" ++
         "        }\n" ++
         "        if not verify_flavor_invariants(buf.as_slice(), .Posix) {\n" ++
-        "            return 1000 + (case_i as i32);\n" ++
+        "            return 1000 + (case_i as% i32);\n" ++
         "        }\n" ++
         "        if not verify_flavor_invariants(buf.as_slice(), .Windows) {\n" ++
-        "            return 2000 + (case_i as i32);\n" ++
+        "            return 2000 + (case_i as% i32);\n" ++
         "        }\n" ++
         "        case_i += 1_usize;\n" ++
         "    }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -310,7 +310,7 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0002_u64;\n" ++
@@ -320,26 +320,26 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "    // [1] 350 randomized `[u16]` sequences (ASCII, BMP, valid pairs, lone high/low, swapped, & NUL):\n" ++
         "    var round_i = 0_usize;\n" ++
         "    while round_i < 350_usize {\n" ++
-        "        let len_u16: usize = (next_rng(&mut rng) as usize) % 21_usize;\n" ++
+        "        let len_u16: usize = (next_rng(&mut rng) as% usize) % 21_usize;\n" ++
         "        var has_nul = false;\n" ++
         "        var pos = 0_usize;\n" ++
         "        while pos < len_u16 {\n" ++
         "            let word: u64 = next_rng(&mut rng);\n" ++
         "            let kind: u64 = word % 7_u64;\n" ++
         "            let code_unit: u16 = if kind == 0_u64 {\n" ++
-        "                1_u16 + (((word >> 8_u64) as u16) % 126_u16)\n" ++
+        "                1_u16 + (((word >> 8_u64) as% u16) % 126_u16)\n" ++
         "            } else if kind == 1_u64 {\n" ++
-        "                0x0080_u16 + (((word >> 8_u64) as u16) % 0x0700_u16)\n" ++
+        "                0x0080_u16 + (((word >> 8_u64) as% u16) % 0x0700_u16)\n" ++
         "            } else if kind == 2_u64 {\n" ++
-        "                0x0800_u16 + (((word >> 8_u64) as u16) % 0x4F00_u16)\n" ++
+        "                0x0800_u16 + (((word >> 8_u64) as% u16) % 0x4F00_u16)\n" ++
         "            } else if kind == 3_u64 {\n" ++
-        "                0xD800_u16 + (((word >> 8_u64) as u16) & 0x03FF_u16)\n" ++
+        "                0xD800_u16 + (((word >> 8_u64) as% u16) & 0x03FF_u16)\n" ++
         "            } else if kind == 4_u64 {\n" ++
-        "                0xDC00_u16 + (((word >> 8_u64) as u16) & 0x03FF_u16)\n" ++
+        "                0xDC00_u16 + (((word >> 8_u64) as% u16) & 0x03FF_u16)\n" ++
         "            } else if kind == 5_u64 and pos + 1_usize < len_u16 {\n" ++
-        "                u16_in[pos] = 0xD800_u16 + (((word >> 8_u64) as u16) & 0x03FF_u16);\n" ++
+        "                u16_in[pos] = 0xD800_u16 + (((word >> 8_u64) as% u16) & 0x03FF_u16);\n" ++
         "                pos += 1_usize;\n" ++
-        "                0xDC00_u16 + (((word >> 20_u64) as u16) & 0x03FF_u16)\n" ++
+        "                0xDC00_u16 + (((word >> 20_u64) as% u16) & 0x03FF_u16)\n" ++
         "            } else {\n" ++
         "                has_nul = true;\n" ++
         "                0_u16\n" ++
@@ -354,18 +354,18 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "        let pb: PathBuf = decode_wtf16_to_path_buf(src_slice);\n" ++
         "        let wtf8_view: &[u8] = &wtf8_buf;\n" ++
         "        if exp_bytes != dec_bytes or pb.as_bytes() != wtf8_view[0..dec_bytes] {\n" ++
-        "            return 1000 + (round_i as i32);\n" ++
+        "            return 1000 + (round_i as% i32);\n" ++
         "        }\n" ++
         "        let enc_res: usize!Wtf8Error = encode_wtf8_to_wtf16(wtf8_view[0..dec_bytes], &mut u16_out);\n" ++
         "        if has_nul {\n" ++
         "            if enc_res != .Err(.InteriorNulByte) {\n" ++
-        "                return 2000 + (round_i as i32);\n" ++
+        "                return 2000 + (round_i as% i32);\n" ++
         "            }\n" ++
         "        } else {\n" ++
-        "            let got_u16: usize = enc_res catch return 3000 + (round_i as i32);\n" ++
+        "            let got_u16: usize = enc_res catch return 3000 + (round_i as% i32);\n" ++
         "            let out_view: &[u16] = &u16_out;\n" ++
         "            if got_u16 != len_u16 or out_view[0..got_u16] != src_slice {\n" ++
-        "                return 4000 + (round_i as i32);\n" ++
+        "                return 4000 + (round_i as% i32);\n" ++
         "            }\n" ++
         "        }\n" ++
         "        round_i += 1_usize;\n" ++
@@ -374,10 +374,10 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "    var adv_i = 0_usize;\n" ++
         "    while adv_i < 250_usize {\n" ++
         "        let word: u64 = next_rng(&mut rng);\n" ++
-        "        let high_b1: u8 = 0xA0_u8 + (((word >> 0_u64) as u8) % 0x10_u8);\n" ++
-        "        let high_b2: u8 = 0x80_u8 + (((word >> 8_u64) as u8) & 0x3F_u8);\n" ++
-        "        let low_b1: u8 = 0xB0_u8 + (((word >> 16_u64) as u8) % 0x10_u8);\n" ++
-        "        let low_b2: u8 = 0x80_u8 + (((word >> 24_u64) as u8) & 0x3F_u8);\n" ++
+        "        let high_b1: u8 = 0xA0_u8 + (((word >> 0_u64) as% u8) % 0x10_u8);\n" ++
+        "        let high_b2: u8 = 0x80_u8 + (((word >> 8_u64) as% u8) & 0x3F_u8);\n" ++
+        "        let low_b1: u8 = 0xB0_u8 + (((word >> 16_u64) as% u8) % 0x10_u8);\n" ++
+        "        let low_b2: u8 = 0x80_u8 + (((word >> 24_u64) as% u8) & 0x3F_u8);\n" ++
         "        let cesu8 = [\n" ++
         "            b'x',\n" ++
         "            0xED_u8,\n" ++
@@ -389,15 +389,15 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "            b'y',\n" ++
         "        ];\n" ++
         "        if encode_wtf8_to_wtf16(&cesu8, &mut u16_out) != .Err(.InvalidWtf8) {\n" ++
-        "            return 5000 + (adv_i as i32);\n" ++
+        "            return 5000 + (adv_i as% i32);\n" ++
         "        }\n" ++
-        "        let overlong2 = [0xC0_u8 | (((word >> 32_u64) as u8) & 1_u8), 0x80_u8 | (high_b2 & 0x3F_u8)];\n" ++
+        "        let overlong2 = [0xC0_u8 | (((word >> 32_u64) as% u8) & 1_u8), 0x80_u8 | (high_b2 & 0x3F_u8)];\n" ++
         "        if encode_wtf8_to_wtf16(&overlong2, &mut u16_out) != .Err(.InvalidWtf8) {\n" ++
-        "            return 6000 + (adv_i as i32);\n" ++
+        "            return 6000 + (adv_i as% i32);\n" ++
         "        }\n" ++
         "        adv_i += 1_usize;\n" ++
         "    }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -430,7 +430,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "struct ChaosReadState {\n" ++
         "    data_ptr: *u8,\n" ++
@@ -439,7 +439,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    rng: u64,\n" ++
         "}\n\n" ++
         "fn chaos_read_out(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {\n" ++
-        "    let st_ptr = ctx as *mut ChaosReadState;\n" ++
+        "    let st_ptr = ctx.cast[ChaosReadState]();\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
         "    }\n" ++
@@ -451,7 +451,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    if (word & 3_u64) == 0_u64 {\n" ++
         "        return .Err(IoError.from_kind(.Interrupted, op: .Read));\n" ++
         "    }\n" ++
-        "    let max_step: usize = 1_usize + (((word >> 4_u64) as usize) % 5_usize);\n" ++
+        "    let max_step: usize = 1_usize + (((word >> 4_u64) as% usize) % 5_usize);\n" ++
         "    let avail: usize = st.data_len - st.pos;\n" ++
         "    let step: usize = if avail < max_step => avail else max_step;\n" ++
         "    let base_ptr: *u8 = st.data_ptr;\n" ++
@@ -461,14 +461,14 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    let slice: &[u8] = unsafe { @slice_from_raw_parts(base_ptr.add(st.pos), step) };\n" ++
         "    let wrote: usize = out.append(slice);\n" ++
         "    st.pos += wrote;\n" ++
-        "    .Ok(wrote)\n" ++
+        "    return .Ok(wrote);\n" ++
         "}\n\n" ++
         "struct ChaosWriteState {\n" ++
         "    out_vec: Vec[u8],\n" ++
         "    rng: u64,\n" ++
         "}\n\n" ++
         "fn chaos_write(ctx: *mut opaque, data: &[u8]): usize!IoError {\n" ++
-        "    let st_ptr = ctx as *mut ChaosWriteState;\n" ++
+        "    let st_ptr = ctx.cast[ChaosWriteState]();\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
         "    }\n" ++
@@ -480,10 +480,10 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    if (word & 3_u64) == 0_u64 {\n" ++
         "        return .Err(IoError.from_kind(.Interrupted, op: .Write));\n" ++
         "    }\n" ++
-        "    let max_step: usize = 1_usize + (((word >> 4_u64) as usize) % 6_usize);\n" ++
+        "    let max_step: usize = 1_usize + (((word >> 4_u64) as% usize) % 6_usize);\n" ++
         "    let step: usize = if data.len() < max_step => data.len() else max_step;\n" ++
         "    st.out_vec.extend_from_slice(data[0..step]);\n" ++
-        "    .Ok(step)\n" ++
+        "    return .Ok(step);\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0003_u64;\n" ++
@@ -502,11 +502,11 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    var line_idx = 0_usize;\n" ++
         "    while line_idx < 120_usize {\n" ++
         "        let word: u64 = next_rng(&mut rng);\n" ++
-        "        let line_len: usize = (word as usize) % 13_usize;\n" ++
+        "        let line_len: usize = (word as% usize) % 13_usize;\n" ++
         "        var ch_i = 0_usize;\n" ++
         "        while ch_i < line_len {\n" ++
         "            let shift_amt = ((ch_i % 6_usize) * 4_usize) as u64;\n" ++
-        "            let ch_b: u8 = b'a' + ((((word >> shift_amt) as usize) % 26_usize) as u8);\n" ++
+        "            let ch_b: u8 = b'a' + ((((word >> shift_amt) as% usize) % 26_usize) as% u8);\n" ++
         "            raw_stream.push(ch_b);\n" ++
         "            exp_concat.push(ch_b);\n" ++
         "            ch_i += 1_usize;\n" ++
@@ -575,17 +575,17 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "        let word: u64 = next_rng(&mut rng);\n" ++
         "        let mode: u64 = word % 3_u64;\n" ++
         "        if mode == 0_u64 {\n" ++
-        "            let b_val = (word & 0xFF_u64) as u8;\n" ++
+        "            let b_val = (word & 0xFF_u64) as% u8;\n" ++
         "            buf_wr.write_byte(b_val) catch { buf_wr.discard(); return 20; };\n" ++
         "            ref_out.push(b_val);\n" ++
         "        } else if mode == 1_u64 {\n" ++
-        "            let chunk_len: usize = ((word >> 8_u64) as usize) % 19_usize;\n" ++
+        "            let chunk_len: usize = ((word >> 8_u64) as% usize) % 19_usize;\n" ++
         "            let sample: &[u8] = raw_stream.as_slice()[0..chunk_len];\n" ++
         "            buf_wr.write_all(sample) catch { buf_wr.discard(); return 21; };\n" ++
         "            ref_out.extend_from_slice(sample);\n" ++
         "        } else {\n" ++
-        "            let len_a: usize = ((word >> 8_u64) as usize) % 9_usize;\n" ++
-        "            let len_b: usize = ((word >> 16_u64) as usize) % 15_usize;\n" ++
+        "            let len_a: usize = ((word >> 8_u64) as% usize) % 9_usize;\n" ++
+        "            let len_b: usize = ((word >> 16_u64) as% usize) % 15_usize;\n" ++
         "            let sl_a: &[u8] = raw_stream.as_slice()[0..len_a];\n" ++
         "            let sl_b: &[u8] = raw_stream.as_slice()[len_a..(len_a + len_b)];\n" ++
         "            let iovs = [IoSlice.new(sl_a), IoSlice.new(\"\".as_bytes()), IoSlice.new(sl_b)];\n" ++
@@ -599,7 +599,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    if wr_state.out_vec.as_slice() != ref_out.as_slice() {\n" ++
         "        return 24;\n" ++
         "    }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -624,7 +624,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn append_msvcrt_quoted_arg(arg_u16: &[u16], dst_cmd: &mut Vec[u16], /) {\n" ++
         "    var needs_quotes: bool = arg_u16.is_empty();\n" ++
@@ -695,7 +695,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "            cmd_u16.extend_from_slice(&exe_u16);\n" ++
         "        }\n" ++
         "        expected_pbs.push(decode_wtf16_to_path_buf(&exe_u16));\n\n" ++
-        "        let extra_argc: usize = (next_rng(&mut rng) as usize) % 7_usize;\n" ++
+        "        let extra_argc: usize = (next_rng(&mut rng) as% usize) % 7_usize;\n" ++
         "        var arg_idx = 0_usize;\n" ++
         "        while arg_idx < extra_argc {\n" ++
         "            let sep_w: u64 = next_rng(&mut rng);\n" ++
@@ -703,7 +703,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "            if (sep_w & 2_u64) != 0_u64 {\n" ++
         "                cmd_u16.push(0x0020_u16);\n" ++
         "            }\n" ++
-        "            let arg_len: usize = ((sep_w >> 8_u64) as usize) % 15_usize;\n" ++
+        "            let arg_len: usize = ((sep_w >> 8_u64) as% usize) % 15_usize;\n" ++
         "            var char_i = 0_usize;\n" ++
         "            while char_i < arg_len {\n" ++
         "                let c_word: u64 = next_rng(&mut rng);\n" ++
@@ -717,11 +717,11 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "                } else if kind == 3_u64 {\n" ++
         "                    0x0009_u16\n" ++
         "                } else if kind == 4_u64 {\n" ++
-        "                    0xD800_u16 + (((c_word >> 8_u64) as u16) & 0x03FF_u16)\n" ++
+        "                    0xD800_u16 + (((c_word >> 8_u64) as% u16) & 0x03FF_u16)\n" ++
         "                } else if kind == 5_u64 {\n" ++
-        "                    0xDC00_u16 + (((c_word >> 8_u64) as u16) & 0x03FF_u16)\n" ++
+        "                    0xDC00_u16 + (((c_word >> 8_u64) as% u16) & 0x03FF_u16)\n" ++
         "                } else {\n" ++
-        "                    0x0061_u16 + (((c_word >> 8_u64) as u16) % 26_u16)\n" ++
+        "                    0x0061_u16 + (((c_word >> 8_u64) as% u16) % 26_u16)\n" ++
         "                };\n" ++
         "                single_arg[char_i] = picked_u16;\n" ++
         "                char_i += 1_usize;\n" ++
@@ -735,12 +735,12 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "        {\n" ++
         "            let parsed: &[Path] = parse_win32_cmdline_in(&mut arena, cmd_u16.as_slice());\n" ++
         "            if parsed.len() != expected_pbs.len() {\n" ++
-        "                failure_code = 1000 + (iter_i as i32);\n" ++
+        "                failure_code = 1000 + (iter_i as% i32);\n" ++
         "            } else {\n" ++
         "                var chk_i = 0_usize;\n" ++
         "                while chk_i < parsed.len() {\n" ++
         "                    if parsed[chk_i].as_bytes() != expected_pbs.as_slice()[chk_i].as_bytes() {\n" ++
-        "                        failure_code = 2000 + (iter_i as i32);\n" ++
+        "                        failure_code = 2000 + (iter_i as% i32);\n" ++
         "                        break;\n" ++
         "                    }\n" ++
         "                    chk_i += 1_usize;\n" ++
@@ -753,7 +753,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "        iter_i += 1_usize;\n" ++
         "    }\n" ++
         "    arena.release();\n" ++
-        "    failure_code\n" ++
+        "    return failure_code;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(

@@ -92,6 +92,8 @@ pub const phase11_std04_gates_test = @import("unit/phase11_std04_gates_test.zig"
 pub const phase11_std04_lsp_test = @import("unit/phase11_std04_lsp_test.zig");
 /// Comprehensive Phase 11.4a (`DR-26`, `DR-29`–`DR-32`) grammar, `1 File == 1 Module` VFS, & 20-rule `corex upgrade` suite.
 pub const phase114a_grammar_vfs_upgrade_test = @import("unit/phase114a_grammar_vfs_upgrade_test.zig");
+/// Exhaustive Phase 11.4b (`DR-26`, `DR-31`) negative `compile_fail` (`E0255`–`E0259`, `E0444`–`E0455`, `E0523`) suite.
+pub const phase114b_compile_fail_test = @import("compile_fail/phase114b_compile_fail_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -145,6 +147,7 @@ test "test_runner_references_all_fast_verification_suites" {
     _ = phase11_std04_gates_test;
     _ = phase11_std04_lsp_test;
     _ = phase114a_grammar_vfs_upgrade_test;
+    _ = phase114b_compile_fail_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

@@ -39,7 +39,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
         /| - dst: Destination buffer receiving copied elements.
         /| - src: Source slice read from index `0`.
         /| - count: Maximum number of elements to transfer.
-        pub fn copy_bounded[T: Copy](dst: &mut [T], src: &[T], count: usize) -> usize { … }
+        pub fn copy_bounded[T: Copy](dst: &mut [T], src: &[T], count: usize): usize { … }
         ```
 
 -   **Compiler & Tooling Impact:**
@@ -67,7 +67,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
         /| ! Empty: `input` has length `0`.
         /| ! InvalidDigit: Encountered a byte outside `0..radix`.
         /| ! Overflow: Value exceeds `T.MIN..=T.MAX`.
-        pub fn parse_int_radix[T: Signed](input: str, radix: u32) -> T!ParseIntError { … }
+        pub fn parse_int_radix[T: Signed](input: str, radix: u32): T!ParseIntError { … }
         ```
 
 -   **Compiler & Tooling Impact:**
@@ -90,34 +90,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `stdlib/cx/serde.cx:8891-9016` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
 
-### `SW-007` – Safe Borrow-Propagating `match` Ergonomics on `&Enum` & `@repr(C)` Tagged Unions
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   Matching on a shared or mutable reference to a non-`Copy` enum (`self: &CowStr` where `CowStr` holds `Owned(String)`) currently lacks safe `&payload` / `&mut payload` variant projection across `@repr(C)` tagged enums, forcing manual `unsafe` pointer-offset calculations (`payload_off` in `stdlib/cx/str.cx:3082-3091, 3754-3762`) to borrow the inner `String` without moving it.
--   **Candidate CoreX Design(s):**
-    -   Support explicit `&binding` / `&mut binding` pattern bindings (or Rust-RFC-2005-style borrow propagation when matching `&Enum` / `&mut Enum`), projecting a lifetime-checked `&T` / `&mut T` directly to the variant payload across both native and `@repr(C)` tagged enums:
-
-        ```cx
-        // Before (requires unsafe payload_off pointer math in stdlib/cx/str.cx:3082-3091 & 3754-3762):
-        match self.* {
-            .Borrowed(slice) => .Borrowed(slice),
-            .Owned(_) => .Owned(unsafe { ((&raw self.* as *u8).add(payload_off) as *String).*.clone() }),
-        }
-
-        // After (100% safe MVS borrow projection):
-        match self {
-            .Borrowed(slice) => .Borrowed(slice.*),
-            .Owned(&owned_str) => .Owned(owned_str.clone()),
-        }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (uses existing `&` / `&mut` in `Pattern` + `MIR` variant-field `.place_addr` projection).
-    -   **`MIR` SAST:** Propagates the scrutinee's loan provenance directly onto `&owned_str` (`Pass 2` NLL + `Pass 3` region escape).
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/str.cx:3082-3091, 3754-3762` (`CowStr`), plus recursive/owned ADTs across `cx.io`, `cx.serde.JsonValue`, `cx.serde.TomlValue`, and `compiler/*.cx` AST/HIR enums.
-
 ### `SW-008` – First-Class AI-Agent Toolchain, Structured Diagnostics & Zero-Hallucination Context (`Dedicated DR Recommended`)
 
 -   **Category:** `Docstring & IDE UX` / `CLI & Agent Ergonomics` (User-Requested Priority – **Dedicated `Deep research` Recommended**)
@@ -138,323 +110,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **Why a Dedicated `DR` First Pays Off:** A focused `Deep research` report benchmarking how modern coding agents (Claude Code, Antigravity, Codex, Cursor) consume `rustc --message-format=json`, `go doc`, `zig zen`, `oxlint`, MCP/CLI introspection, and `llms.txt` schemas will let us design the highest-signal, lowest-token JSON schema and `--llm-guide` density from first principles before self-hosting the CLI in `Phase 12.7` / `Stage L0`.
 -   **Real Call-Site Evidence:**
     -   Applies to `100%` of agent-assisted CoreX workflows across `stage0/src/diag/{diagnostic,renderer}.zig`, `stage0/src/cli/router.zig` (`Phase 12.7` `compiler/main.cx`), `Stage L0` (`corex init` & `corex doc`), and `Stage L2` (`corex-lang/website`).
-
-### `SW-009` – Safe `@no_panic` Inherent Slice Indexing (`get_copy` / `get_range`) & `&[]` Empty Slice Coercion
-
--   **Category:** `Stdlib Ergonomics` / `Syntax Refinement`
--   **Problem & Friction:**
-    -   Direct `slice[idx]` and `slice[start..end]` carry the `may_panic` capability unless discharged locally by Pentagon BCE, which forces `@no_panic` parsers and transcoders to avoid `slice[idx]` whenever index bounds cross helper boundaries. Furthermore, constructing a zero-length non-`u8` slice `&[T]` currently requires `unsafe { @slice_from_raw_parts(@align_of[T]() as *T, 0_usize) }`.
-    -   Consequently, `5` of the `6` `STD-02` modules had to define identical private `@std_cap_boundary(clears: [unsafe_op, may_panic])` helpers (`byte_at`, `u16_at`, `subslice_u8`, `subslice_u16`, `empty_str_slice`, `empty_path_slice`).
--   **Candidate CoreX Design(s):**
-    -   Provide built-in `@no_alloc @no_panic` inherent `[T]` slice methods (`get`, `get_mut`, `get_copy` for `T: Copy`, `get_range`) alongside zero-cost `&[]` empty slice coercion to `&[T]`:
-
-        ```cx
-        // Before (repeated across path.cx, fs.cx, env.cx, process.cx):
-        @std_cap_boundary(clears: [unsafe_op])
-        fn empty_path_slice() -> &[Path] {
-            unsafe { @slice_from_raw_parts(@align_of[Path]() as *Path, 0_usize) }
-        }
-
-        // After (100% safe, `@no_alloc @no_panic`, zero unsafe wrappers):
-        let sub = raw.get_range(8_usize, srv_end) orelse &[];
-        let empty_paths: &[Path] = &[];
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (inherent `[T]` methods + bidirectional empty-array-ref coercion `&[] -> &[T]`).
--   **Real Call-Site Evidence:**
-    -   `34` duplicate helper definitions, `750+` call sites, and `167` `@slice_from_raw_parts` sites across `STD-02`–`STD-04` (`+67` `@slice_from_raw_parts`, `+56` `@std_cap_boundary` slice helpers, and `+30` `subslice_str` calls in `STD-04`: `serde.cx` `42/1`, `cli.cx` `7/35`, `test.cx` `13/13`, `bench.cx` `5/7`).
-
-### `SW-010` – Canonical Null Raw-Pointer Constructor (`.null` / `(*T).null()`) vs. `@default_init[*T]()`
-
--   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   Safe references (`&T`, `&mut T`) are strictly non-null, whereas raw pointers (`*T`, `*mut T`, `*opaque`, `*mut opaque`) represent nullable OS syscall and C-ABI pointers and already expose `.is_null()`. Constructing a typed null raw pointer currently requires `@default_init[*mut opaque]()` or `(0_usize as *mut u8)`, obscuring intent at FFI boundaries.
--   **Candidate CoreX Design(s):**
-    -   Support inherent `.null()` (or contextual `.null`) strictly on raw pointer types `*T` / `*mut T` (never on `&T` / `&mut T`):
-
-        ```cx
-        // Before:
-        win32_read_file(handle, dst_ptr, chunk_u32, &raw mut read_bytes, @default_init[*mut opaque]())
-
-        // After:
-        win32_read_file(handle, dst_ptr, chunk_u32, &raw mut read_bytes, .null)
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TokenKind.kw_null` / contextual inherent member on `.raw_ptr_ty` only).
--   **Real Call-Site Evidence:**
-    -   `212` raw null-pointer sites across `STD-02`–`STD-04` (`181` in `STD-02`+`STD-03` plus `+31` in `STD-04`: `25` `@default_init[*T]()` and `6` `0_usize as *T` across `cli.cx`, `serde.cx`, `test.cx`, and `bench.cx`).
-
-### `SW-012` – `@linear` Obligation Discharge Along `errdefer` + `?` Early-Return Paths
-
--   **Category:** `Syntax Refinement` / `SAST Ergonomics`
--   **Problem & Friction:**
-    -   When performing multiple fallible writes on a `@linear` resource such as `BufWriter` or `StagedAtomicFile` before final `buf_writer.close()?` / `staged.publish()`, each intermediate `?` exits on `.Err` before reaching `.close()`. Authors currently repeat 4-line `catch |err| { buf_writer.discard(); return .Err(err); }` blocks at every step unless `errdefer` can consume the `@linear` binding exclusively along error-unwind edges.
--   **Candidate CoreX Design(s):**
-    -   Allow `errdefer own_cleanup(own linear_val);` (or method `errdefer buf_writer.discard();`) in `MIR` SAST Pass 2 to satisfy `@linear` consumption strictly along `.Err` return edges while leaving `linear_val` live on the normal path for `buf_writer.close()?`:
-
-        ```cx
-        // Before (repeated on every fallible write before `.close()?`):
-        var bw = BufWriter.new(file.as_writer());
-        bw.write_all(header) catch |err| {
-            bw.discard();
-            return .Err(err);
-        };
-        bw.close()
-
-        // After (1-line error-edge cleanup + normal-edge `.close()`):
-        var bw = BufWriter.new(file.as_writer());
-        errdefer bw.discard();
-        bw.write_all(header)?;
-        bw.close()
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`MIR` `errdefer` cleanup CFG edge + `mir_sast.zig` `@linear` Completeness Law).
--   **Real Call-Site Evidence:**
-    -   Hit across `stdlib/cx/fs.cx` (`write_atomic` / `StagedAtomicFile` staging flows), `stdlib/cx/http.cx:1294-1297, 2616, 2848, 2936, 3008` (`Response?` + `defer` close slots), `stdlib/cx/net.cx:3898, 6651, 6707, 7501` (raw-socket `defer` close guards), `tests/unit/phase11_std02_gates_test.zig:643-703`, and `tests/unit/phase10_lsp_test.zig:4009-4014` (`24+` sites).
-
-### `SW-013` – Static `.data.rel.ro` Promotion for `&CONST_VTABLE` Globals & Typed Optional `fn` Slots on `ReactorVTable`
-
--   **Category:** `Stdlib Ergonomics` / `Syntax Refinement`
--   **Problem & Friction:**
-    -   Taking `&CONST_STRUCT` on a module-level `const` containing `fn(…)` pointers materialize a stack copy unless promoted to static `.rodata` / `.data.rel.ro`, and `core.async.ReactorVTable` currently types its 8 hook slots as `usize` (`0` = null), requiring private shadow structs and pointer casts across `STD-02` consumers.
--   **Candidate CoreX Design(s):**
-    -   Promote `const VTABLE: T = …;` containing compile-time `fn` items to static `.data.rel.ro` globals so `&VTABLE` has `'static` provenance (`0` stack spills), and type `ReactorVTable` slots directly as `(extern "C" fn(…))?` (preserving exact `8 * sizeof(usize)` null-niche layout).
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`hir.zig` `isRelocationFreeValueType` / `const_rodata_map` relocation support + `core/async.cx` field typing).
--   **Real Call-Site Evidence:**
-    -   `128` `ReactorVTable` / codec vtable sites across `stdlib/cx/{io,time,env,fs,process,sync,async,net,crypto,serde,test}.cx` (`+24` in `STD-04`: `serde.cx` `15` serializer/deserializer vtable builders & stack copies; `test.cx` `1` `SimWorldReactorVTable` + `8` wiring sites).
-
-### `SW-015` – Inherent `Option[T].take(&mut self) -> T?` & `Option[T].replace(&mut self, val: own T) -> T?` for Non-`Copy` / `@linear` Slots
-
--   **Category:** `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   Extracting or replacing a non-`Copy` or `@linear` resource (`PooledConn`, `ActiveConn`, `Response`) stored inside `&mut T?` or a cancellation-safe `var slot: T?` currently requires declaring a temporary `.None` local and performing a parallel tuple swap `(slot, tmp) = (tmp, slot);`.
--   **Candidate CoreX Design(s):**
-    -   Provide built-in MVS inherent methods `take(&mut self) -> T?` and `replace(&mut self, val: own T, /) -> T?` directly on `T?` for all `T` (including `@linear` resources):
-
-        ```cx
-        // Before (stdlib/cx/http.cx:959-963, 1019-1022, 1068-1072, 2721-2726, 2875-2880, 2986-2991, 3093-3098):
-        var done_opt: Response? = .None;
-        (resp_slot, done_opt) = (done_opt, resp_slot);
-        if done_opt is .Some(done_resp) {
-            done_resp.finish_into_pool(&mut self.*).await;
-        }
-
-        // After (100% safe MVS inherent method on `T?`):
-        if resp_slot.take() is .Some(done_resp) {
-            done_resp.finish_into_pool(&mut self.*).await;
-        }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (inherent `Option[T]` methods lowered directly to MIR place swap with `.None` / `.Some(own val)`).
--   **Real Call-Site Evidence:**
-    -   `9+` tuple-swap extraction/replacement sites across `stdlib/cx/http.cx:960, 1021, 1069, 2722, 2876, 2987-2993, 3082-3094` and `tests/unit/phase11_std03_gates_test.zig:2466-2471, 2818-2823` (complementing `SW-012`).
-
-### `SW-016` – Fixed-Size Arrays of Non-`Copy` / `@linear` Optionals (`[T?; N]` `[.None; N]` Init & Element-Wise Consumption)
-
--   **Category:** `Syntax Refinement` / `SAST Ergonomics`
--   **Problem & Friction:**
-    -   Fixed-capacity zero-heap tables of `@linear` optionals (such as `Client`'s 8-slot keep-alive connection pool in `stdlib/cx/http.cx:280-300, 967-1121`) cannot currently write `[.None; 8]` when `T` is non-`Copy` (`PooledConn?`) or consume `own [PooledConn?; 8]` in a loop, forcing manual `slot0..slot7` struct fields and 8-way `match` dispatch.
--   **Candidate CoreX Design(s):**
-    -   Allow `[.None; N]` repeat array initialization whenever the repeated expression is a payloadless `const`-evaluatable enum/option variant (even when `T` is non-`Copy` / `@linear`), and allow `for elem in own fixed_array` to discharge `@linear` element obligations statically:
-
-        ```cx
-        // Before (155 lines across PoolSlots8 { slot0..slot7 } in stdlib/cx/http.cx:280-300, 967-1121):
-        struct PoolSlots8 { slot0: PooledConn?, /* … slot1..slot6 … */ slot7: PooledConn?, next_seq: u64 }
-
-        // After (zero boilerplate):
-        struct PoolSlots8 { slots: [PooledConn?; 8] = [.None; 8], next_seq: u64 = 1 }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TypeChecker` repeat-array check + `MIR` SAST fixed-array `own` loop discharge).
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/http.cx:280-300, 967-1121` (`PoolSlots8`, saving `~125` LOC).
-
-### `SW-017` – Fixed-Size Slice-to-Array Projection & Endian Word Helpers (`slice.chunk_at[N]` / `read_le_u64`)
-
--   **Category:** `Stdlib Ergonomics` / `Syntax Refinement`
--   **Problem & Friction:**
-    -   `@from_le_bytes` and `@from_be_bytes` take fixed-size `[u8; N]` arrays by value, whereas binary protocol and cryptographic parsers operate on `&[u8]` slices at runtime offsets `off`. Authors currently spell out 4- or 8-element array literals `[buf[off], buf[off + 1], …, buf[off + 7]]` or per-module `read_u32_le` / `read_u64_be` helpers.
--   **Candidate CoreX Design(s):**
-    -   Provide `@no_alloc @no_panic` inherent `[u8]` / `cx.mem` endian word readers (`read_le_u16`, `read_le_u32`, `read_le_u64`, `read_be_u16`, `read_be_u32`, `read_be_u64` returning `T?` or Pentagon-checked `T`) alongside `slice.first_chunk[const N: usize]() -> (&[T; N])?`:
-
-        ```cx
-        // Before (stdlib/cx/crypto.cx:4494-4497, 4668-4679, 4935-4982; stdlib/cx/http.cx:3028-3040):
-        let word = @from_le_bytes[u64]([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-
-        // After:
-        let word = b.read_le_u64(0_usize);
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`cx.mem` / inherent `[u8]` helpers lowered to single unaligned load + `bswap` on mismatched endianness).
--   **Real Call-Site Evidence:**
-    -   `49+` sites across `stdlib/cx/crypto.cx:1366-1376, 1709, 4494-4497, 4592-4597, 4668-4679, 4935-4982`, `stdlib/cx/net.cx` (DNS/TLS big-endian framing), `stdlib/cx/http.cx:3028-3040`, `stdlib/cx/serde.cx:13146, 13158`, and `stdlib/cx/test.cx:4537, 7204`.
-
-### `SW-018` – `@simd_store_unaligned(dst_ptr, vec_val)` Intrinsic Symmetric to `@simd_load_unaligned`
-
--   **Category:** `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   `core.simd` exposes `@simd_load_unaligned[T, N](ptr)` (`align 1` vector load), whereas `store_u32x4_le` (`core/simd.cx:198-204`) currently falls back to `@memcpy` across byte pointers because there is no symmetric `@simd_store_unaligned(dst_ptr, vec_val)` intrinsic emitting `store <N x T> %v, ptr %p, align 1`.
--   **Candidate CoreX Design(s):**
-    -   Add `@simd_store_unaligned[T, N](dst: *mut T, vec: [T; N])` in `INTRINSIC_NAME_MAP` lowering directly to `align 1` LLVM vector store, `memcpy` in Tier A C99, and byte-exact write in `MirVm`.
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`1` intrinsic catalog entry).
--   **Real Call-Site Evidence:**
-    -   `core/simd.cx:198-204` (`store_u32x4_le`), `stdlib/cx/crypto.cx` (`BLAKE3` / `SHA-256` / `ChaCha20` block writes), `stdlib/cx/serde.cx:4653-4663` (`4` Stage-1 JSON SIMD block loads/classifications), and `stdlib/cx/test.cx:3819, 3837, 4432` (`3` `SanCov` SIMD counter sweeps).
-
-### `SW-020` – Region-Free Error Provenance on Pointer-Free `Result` Error Types (`E0306` Precision)
-
--   **Category:** `Syntax Refinement` / `SAST Ergonomics`
--   **Problem & Friction:**
-    -   Passing a local borrow (`raw_buf.as_slice()`) into `fn parse(buf: &[u8]) -> BorrowedView!HttpError` conservatively merges `raw_buf`'s region provenance into the entire `Result` value, forcing `stdlib/cx/http.cx:432-450` to define an identity `match` helper (`clone_http_err`) called `7` times so returning `.Err(err)` does not trigger `E0306` even though `HttpError` is `Copy` and contains zero references or pointers.
--   **Candidate CoreX Design(s):**
-    -   In `mir_sast.zig` Pass 3 (`computeProvenance`), strip borrow/region provenance whenever downcasting or extracting a variant payload whose concrete type `E` satisfies `!hasProvenanceCarrier(E)` and `!isContextAllocCarrier(E)`.
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`mir_sast.zig` downcast provenance transfer refinement).
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/http.cx:432-450` + `7` `clone_http_err` call sites (`1312, 2640, 2646, 2678, 2692, 2897, 2912`) and `stdlib/cx/cli.cx:1755-1820` (`parse_into_cli_slot` / `classify_cli_env_error` stack-env provenance scrubbing).
-
-### `SW-021` – Typed `MemoryOrder` / Contextual `.Acquire`..`.SeqCst` Arguments in `@atomic_*` Intrinsics
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   `@atomic_load`, `@atomic_store`, `@atomic_rmw_*`, and `@atomic_fence` currently take raw `order: u8` (`0_u8..5_u8`), forcing `core/` and `stdlib/cx/` synchronization primitives to pass magic integer codes (`2_u8` for `Acquire`, `3_u8` for `Release`, `5_u8` for `SeqCst`).
--   **Candidate CoreX Design(s):**
-    -   Accept `core.atomic.MemoryOrder` (and contextual dot-shorthand `.Relaxed`, `.Consume`, `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`) directly on `@atomic_*` ordering operands:
-
-        ```cx
-        // Before (stdlib/cx/sync.cx:314..689; stdlib/cx/crypto.cx:161, 173, 178):
-        _ = @atomic_rmw_xchg(base.add(i), 0_u8, 3_u8);
-        @atomic_fence(5_u8);
-
-        // After:
-        _ = @atomic_rmw_xchg(base.add(i), 0_u8, .Release);
-        @atomic_fence(.SeqCst);
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`type_system.zig` contextual enum resolution on `@atomic_*` ordering parameters).
--   **Real Call-Site Evidence:**
-    -   `19` raw `u8` ordering sites across `stdlib/cx/sync.cx` (`11`: `314, 327, 331, 377, 403, 416, 445, 454, 499, 509, 689`), `stdlib/cx/crypto.cx` (`3`: `161, 173, 178`), `core/async.cx` (`3`: `319, 341, 349`), and `stdlib/cx/async.cx` (`2`: `532, 1931`).
-
-### `SW-022` – Structural Pointee Equality (`==` / `!=`) on `&T` & `Option[&T]` When `T: Equatable`
-
--   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   Lookup methods returning borrowed optional references (`HashMap.get(&self, &key) -> (&V)?`, `Slice.first(&self) -> (&T)?`) tempt authors to write `map.get(&k) == .Some(&20_u32)`, which currently compares reference addresses rather than pointee values (`&V` vs. temporary stack `&20_u32`), requiring an explicit `if map.get(&k) is .Some(val_ref) and val_ref.* == 20_u32`.
--   **Candidate CoreX Design(s):**
-    -   Implement `Equatable` on `&T` / `&mut T` by delegating to pointee structural equality (`a.* == b.*`) whenever `T: Equatable` (reserving `@ptr_eq(a, b)` or `(a as *T) == (b as *T)` for explicit address identity), so `(&V)? == .Some(&expected)` compares values by default:
-
-        ```cx
-        // Before:
-        if map.get(&"beta") is .Some(val_ref) and val_ref.* == 20_u32 { … }
-
-        // After (structural pointee equality, matching Rust PartialEq for &T):
-        if map.get(&"beta") == .Some(&20_u32) { … }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (HIR/MIR `bin_op` `.eq`/`.ne` deref lowering on `&T` + `Option[&T]` / `Result[&T, E]` structural equality).
--   **Real Call-Site Evidence:**
-    -   Hit directly during `STD-03` `HashMap` Wyhash v4.3 verification (`tests/unit/phase11_std03_gates_test.zig:928-931`, `4` sites) and applicable across all `HashMap.get`, `BTreeMap.get`, and slice accessor call sites.
-
-### `SW-023` – Auto-Borrow Fixed-Array Range Slicing (`arr[a..b]`) & `[u8; N] == b"…"` Byte-Literal Equality
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   Range-slicing a fixed-size stack array `arr: [u8; N]` into a shared `&[u8]` view currently requires parenthesized explicit borrow `(&arr)[a..b]` (avoiding `&mut [u8]` mutation marking on `var arr` or lvalue borrow diagnostics on `let arr`), and comparing a `[u8; N]` stack buffer against a byte-string literal `b"ACK!"` (`&[u8; N]`) requires trailing dereference `buf == b"ACK!".*`.
--   **Candidate CoreX Design(s):**
-    -   Auto-borrow `arr[a..b]` as `&[T]` whenever the consuming context expects `&[T]` (only borrowing `&mut [T]` when mutable slice access is requested), and permit symmetric `[u8; N] == &[u8; N]` / `&[u8] == b"…"` byte-literal equality:
-
-        ```cx
-        // Before:
-        assert((&rx_buf)[0..n] == "PING".as_bytes());
-        assert(ack_buf == b"ACK!".*);
-
-        // After:
-        assert(rx_buf[0..n] == b"PING");
-        assert(ack_buf == b"ACK!");
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional slice-expected propagation on `.range_index` + byte-string `==` coercion).
--   **Real Call-Site Evidence:**
-    -   `20+` sites in `tests/unit/phase11_std03_gates_test.zig:760, 1875, 2472, 2558, 2583, 2595, 2824`, `tests/unit/phase11_std04_gates_test.zig:1530, 1540` (`exp_utf8[0..4]`), and byte-protocol parsers across `stdlib/cx/{net,http,crypto,serde}.cx`.
-
-### `SW-024` – Compile-Time Type Reification (`@Type(meta_id)`) & Safe Enum Variant Reflection (`@variant_init` / `EnumInfo` Layout Fields)
-
--   **Category:** `New Syntax` / `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   `VariantInfo.payload_ty_id` and `FieldInfo.ty_id` yield `MetaTypeId`, which `@type_info_id(id)` inspects as value-level `TypeInfo`, but cannot currently be reified back into a static type `P` to invoke `FromCliStr.from_cli_str`, `Serialize.serialize`, `Deserialize.deserialize`, or `Arbitrary.arbitrary` directly without a `match ty_name` dispatch table or raw `@ptr_read` / `@ptr_write` sum-type tag/payload offset math.
--   **Candidate CoreX Design(s):**
-    -   Add `@Type(const id: MetaTypeId)` type-position reification alongside `EnumInfo.{tag_byte_size, payload_offset}` and safe `@variant_init[E, const V_IDX: usize](payload)` / `@match_variant(val, vinfo)` reflection intrinsics:
-
-        ```cx
-        // Before (~1,150+ LOC of raw pointer tag/payload layout + type-name dispatch across cli.cx, serde.cx, test.cx):
-        const PAY_INFO: TypeInfo = @type_info_id(pay_id);
-        write_enum_tag_raw(base_ptr, layout_tag_bytes, var_i.discriminant);
-
-        // After (100% safe, zero raw pointer math, works for arbitrary nested generic payloads):
-        type Pay = @Type(pay_id);
-        let payload = Pay.deserialize(de)?;
-        return .Ok(@variant_init[T, var_i.index](own payload));
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`2` `@intrinsic` entries + `2` `EnumInfo` mirror fields).
--   **Real Call-Site Evidence:**
-    -   `59` `@type_info_id` calls, `166` `@ptr_read` / `@ptr_write` raw reflection sites, and `~1,150+` LOC across `stdlib/cx/cli.cx:1822-1970, 3910-3995`, `stdlib/cx/serde.cx:625-1780`, and `stdlib/cx/test.cx:1265-1381, 5693-5900` (also removing the `@derive(Arbitrary)` inline multi-field generic-container variant limitation).
-
-### `SW-025` – Implicit `T -> .Some(T)` Value Lifting on Optional `T? = .None` `@attribute_schema` Keys
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   `@attribute_schema` structs (`FlagAttr`, `ArgAttr`, `CliSubcommandAttr`, `SerdeAttr`) model optional keys as `pub short: char? = .None` and `pub rename: str? = .None`. Every consumer attribute site must currently wrap literal arguments in `.Some(…)` (`@flag(short: .Some('v'), long: "verbose")`, `@serde(rename: .Some("pkg-name"))`).
--   **Candidate CoreX Design(s):**
-    -   Inside `@SchemaAttr(key: val)` argument lists (strictly scoped to `@attribute_schema` instantiation), automatically lift a bare `T` argument to `.Some(val)` when the target schema field has type `T?` (while still accepting explicit `.None` or `.Some(val)`):
-
-        ```cx
-        // Before:
-        @flag(short: .Some('o'), long: "output", env: .Some("COREX_OUT"))
-        @serde(rename: .Some("pkg-name"))
-
-        // After:
-        @flag(short: 'o', long: "output", env: "COREX_OUT")
-        @serde(rename: "pkg-name")
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TypeChecker` `@attribute_schema` field-initializer coercion + `corex upgrade` cleanup rule).
--   **Real Call-Site Evidence:**
-    -   `28+` `.Some(…)` attribute sites across `stdlib/cx/cli.cx` (`21`), `stdlib/cx/serde.cx` (`4`), `tests/unit/phase11_std04_gates_test.zig`, and `tests/unit/phase11_std04_lsp_test.zig` (`3`), plus every user CLI/Serde model.
-
-### `SW-027` – `comptime` String Accumulation & `f"…"` `: str` Target-Type Propagation
-
--   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   Assigning `out = f"{out}…";` where `var out: str = "";` inside a `comptime fn` currently requires a two-line temporary binding (`let next_s: str = f"{out}…"; out = next_s;`) because `f"…"` defaults to `FmtArgs` on assignment RHS rather than propagating `out`'s `: str` target type into `.rodata` string materialization.
--   **Candidate CoreX Design(s):**
-    -   Propagate the LHS place's `str` type as `expected_ty` when type-checking `lhs = f"…"` inside `comptime` contexts (and/or provide `ComptimeStrBuilder` in `cx.meta`):
-
-        ```cx
-        // Before (46 two-line sites in stdlib/cx/cli.cx:3181-3530):
-        let next_s: str = f"{out}{line_s}\n";
-        out = next_s;
-
-        // After:
-        out = f"{out}{line_s}\n";
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TypeChecker` assignment RHS expected-type propagation in `pure_comptime_depth > 0`).
--   **Real Call-Site Evidence:**
-    -   `46` sites across `stdlib/cx/cli.cx:3181-3530` (`render_help_text` and `render_completions` for `Bash`, `Zsh`, `Fish`, and `Pwsh`).
 
 ### `SW-028` – `W0404` Unused-Import Tracking Across Inline `test` / `bench` Items When `is_including_tests == false`
 
@@ -576,6 +231,121 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `8` manual division-based overflow guards across `stdlib/cx/mem.cx:148-192`, `stdlib/cx/serde/json.cx:1118-1145`, and `stdlib/cx/serde/toml.cx:885-912`, plus slab/page rounding across `core/mem.cx` and `compiler/*.cx`.
 
+### `SW-036` – Lossless Type-Erased Raw-Pointer Coercion (`*T → *opaque` & `*mut T → *mut opaque`) at FFI Boundaries
+
+-   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Under `ADR-31A`, raw-pointer reinterpretation moved from `as` to explicit `.cast[U]()` methods, which prevents accidental typed pointer aliasing. However, OS syscall wrappers, C ABI callbacks, and allocator interfaces take type-erased `*opaque` / `*mut opaque` (or byte-erased `*u8` / `*mut u8`) arguments, requiring explicit `.cast[opaque]()` / `.cast[u8]()` calls at every FFI boundary even though forgetting pointee type into `opaque` preserves mutability and provenance losslessly.
+-   **Candidate CoreX Design(s):**
+    -   Permit implicit mutability-preserving raw-pointer type erasure `*T → *opaque` and `*mut T → *mut opaque` (plus `*mut T → *opaque`) at typed parameter/initializer coercion boundaries while keeping `*opaque → *T` and `*T → *U` strictly explicit via `.cast[T]()`:
+
+        ```cx
+        // Before (stdlib/cx/cli.cx:836, 860; stdlib/cx/fs.cx:876, 877, 5623):
+        _ = win32_write_console_w(handle, (&raw utf16_buf[0_usize]).cast[opaque](), len_u32, &raw mut written, .null);
+
+        // After (lossless mutability-preserving `*u16 -> *opaque` coercion):
+        _ = win32_write_console_w(handle, &raw utf16_buf[0_usize], len_u32, &raw mut written, .null);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional raw-pointer coercion rule when `target_pointee == .opaque_ty` and `!target_is_mut or src_is_mut`).
+-   **Real Call-Site Evidence:**
+    -   `117` type-erasing `.cast[opaque]()` (`12`) and `.cast[u8]()` (`105`) call sites across `10` modules (`stdlib/cx/fs.cx` `66`: `876, 877, 5623`; `stdlib/cx/mem.cx` `22`; `stdlib/cx/col.cx` `9`; `stdlib/cx/io.cx` `4`; `stdlib/cx/async.cx` `3`; `stdlib/cx/cli.cx` `2`: `836, 860`).
+
+### `SW-037` – First-Class `UnsafeCell[T]` Interior-Mutability Primitive Replacing `(&raw self.inner).cast_mut()`
+
+-   **Category:** `Stdlib Ergonomics` / `SAST Ergonomics`
+-   **Problem & Friction:**
+    -   Atomic wrappers, lock-free queues, and async waker slots mutate backing storage behind shared `&self` receivers. Under `ADR-31A`, `(&raw self.value).cast_mut()` correctly flags `unsafe` const-to-mut casting, but repeating `(&raw self.value).cast_mut()` across `core/atomic.cx` and `stdlib/cx/async.cx` conflates legitimate interior mutability (where LLVM `noalias` / `readonly` must be suppressed on `&self`) with arbitrary const-stripping casts.
+-   **Candidate CoreX Design(s):**
+    -   Introduce `@interior_mutable pub struct UnsafeCell[T](T);` in `core/mem.cx` exposing `@no_alloc @no_panic pub fn as_mut_ptr(&self): *mut T` (telling Tier B LLVM codegen to omit `readonly` on `&T` parameters wrapping `UnsafeCell`):
+
+        ```cx
+        // Before (core/atomic.cx:169, 177, 195, 230; stdlib/cx/async.cx:2280, 2378, 2452, 2555):
+        pub fn store(&self, val: u32, order: MemoryOrder, /) {
+            unsafe { atomic_store_u32((&raw self.value).cast_mut(), val, order); }
+        }
+
+        // After (explicit interior-mutability boundary + sound LLVM alias metadata):
+        pub fn store(&self, val: u32, order: MemoryOrder, /) {
+            unsafe { atomic_store_u32(self.value.as_mut_ptr(), val, order); }
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` `core/mem.cx` wrapper type + `InternPool` `has_interior_mut` flag suppressing LLVM `readonly` attribute emission).
+-   **Real Call-Site Evidence:**
+    -   `28` `(&raw self.<field>).cast_mut()` sites across `3` modules (`core/atomic.cx` `18`: `169, 177, 195, 230`; `stdlib/cx/async.cx` `9`: `2280, 2378, 2452, 2555`; `core/async.cx` `1`: `352`).
+
+### `SW-038` – Optional Target-Type Parameter `[U = T]` on `cast_mut` and `cast_const` Eliminating Double-Cast Chains
+
+-   **Category:** `Stdlib Ergonomics` / `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Under `ADR-31A`, `.cast[U]()` preserves mutability while `.cast_mut()` and `.cast_const()` preserve pointee type `T`. Whenever FFI or intrusive container code simultaneously changes pointee type and mutability, authors must chain two pointer methods (`.cast[U]().cast_mut()` or `.cast_const().cast[u8]()`).
+-   **Candidate CoreX Design(s):**
+    -   Allow an optional type argument `[U = T]` on `(*T).cast_mut[U = T](): *mut U` and `(*mut T).cast_const[U = T](): *U` so `.cast_mut()` keeps its zero-arg form while `.cast_mut[Node]()` performs both steps in one call:
+
+        ```cx
+        // Before (stdlib/cx/async.cx:882, 893, 1958; stdlib/cx/col.cx:682; stdlib/cx/fs.cx:851):
+        let header_ptr = raw_bytes.cast[TaskHeader]().cast_mut();
+
+        // After:
+        let header_ptr = raw_bytes.cast_mut[TaskHeader]();
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` inherent raw-pointer method dispatch accepting `0` or `1` generic type arguments on `cast_mut` / `cast_const`).
+-   **Real Call-Site Evidence:**
+    -   `25` chained `.cast_mut().cast[…]()` / `.cast[…]().cast_mut()` / `.cast_const().cast[…]()` sites across `8` modules (`stdlib/cx/async.cx:882, 893, 1958`, `stdlib/cx/col.cx:682`, `stdlib/cx/fs.cx:851`, `stdlib/cx/mem.cx`, `stdlib/cx/net.cx`, `stdlib/cx/sync.cx`, `stdlib/cx/test.cx`, `core/mem.cx`).
+
+### `SW-039` – Runtime `MemoryOrder` Lowering in `@atomic_*` Intrinsics Eliminating 5-Arm `match order` Dispatch
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `ADR-26F` (`SW-021`) requires `@atomic_*` ordering operands to be compile-time `MemoryOrder` constants (matching LLVM `atomicrmw` / `load atomic` immediate ordering operands), which means wrapper functions in `core/atomic.cx` taking runtime `order: MemoryOrder` parameters must expand a 5-arm `match order { .Relaxed => …, .Acquire => …, .Release => …, .AcqRel => …, .SeqCst => … }` in every helper.
+-   **Candidate CoreX Design(s):**
+    -   Either accept `const order: MemoryOrder` comptime specialization on `Atomic*.load` / `store` / `fetch_*` methods or auto-lower a runtime `MemoryOrder` operand in `HIR → MIR` into the canonical 3–5 arm switch (`Acquire`/`SeqCst` for loads, `Release`/`SeqCst` for stores, 5-way for RMW/fence):
+
+        ```cx
+        // Before (6 five-arm match blocks across core/atomic.cx:59, 68, 77, 88, 99):
+        match order {
+            .Relaxed => @atomic_fence(.Relaxed),
+            .Acquire => @atomic_fence(.Acquire),
+            .Release => @atomic_fence(.Release),
+            .AcqRel => @atomic_fence(.AcqRel),
+            .SeqCst => @atomic_fence(.SeqCst),
+        }
+
+        // After:
+        @atomic_fence(order);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`MIR` lowering desugars non-const `MemoryOrder` SSA values into valid per-op LLVM atomic ordering switches while rejecting invalid store-`Acquire` / load-`Release` combinations).
+-   **Real Call-Site Evidence:**
+    -   `6` multi-arm `match order` dispatch blocks across `core/atomic.cx:59, 68, 77, 88, 99`.
+
+### `SW-040` – Targeted `E0215` Dominance Help Note on Final-Conjunct `:=` Bindings in Standalone `and` Chains
+
+-   **Category:** `Docstring & IDE UX` / `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Under `SW-035`, `(x := expr)` inside a standalone boolean `and` chain (`let ok = (a := f()) > 0 and (b := g(a)) > 0;`) is permitted on non-final conjuncts whose binding dominates subsequent right-hand conjuncts, whereas `:=` in the final conjunct outside an `if` / `while` condition header has zero dominated scope and is rejected with `E0215`. Without a targeted secondary help note explaining that final-conjunct `:=` bindings outside `if`/`while` have no subsequent conjunct to read them, authors must infer why `(a := f())` succeeded while `(b := g(a))` failed.
+-   **Candidate CoreX Design(s):**
+    -   Attach a secondary `help:` note on `E0215` (`stage0/src/parser.zig:15819`) whenever `:=` appears in the final operand of a standalone `and` chain suggesting either consuming the binding in a subsequent `and` conjunct or hoisting to a preceding `let` statement:
+
+        ```cx
+        // Rejected (`b` has zero dominated right-hand scope outside `if`/`while`):
+        let is_valid = (a := compute_a()) > 0 and (b := compute_b(a)) > 0;
+
+        // Accepted (consume `b` in a subsequent conjunct, or hoist `b` / inline `compute_b(a)`):
+        let is_valid = (a := compute_a()) > 0 and compute_b(a) > 0;
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` diagnostic help note branch in `Parser` `E0215` emission).
+-   **Real Call-Site Evidence:**
+    -   Surfaced during `Phase 11.4b` Stage-5 differential `SW-035` test authoring (`stage0/src/parser.zig:15819`).
+
 ---
 
 ## 3. Decided & Rejected Ledger
@@ -585,10 +355,26 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-003` | Multi-target `impl` blocks over closed `\|` type unions (`impl [Trait for] T1 \| T2 \| …`) | Approved & Implemented | `DR-26` `ADR-26B` (`ADR-26B.1`, `Phase 11.4a`: `AstArena.getImplDeclView`, per-target coherence & HIR/MIR expansion, `E0442`–`E0443`, `UR-26-01` `corex upgrade` merge, `corex fmt` & `corex lsp` multi-target navigation/rename). |
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
 | `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery + `UR-26-03` trailing-semicolon cleanup). |
+| `SW-007` | Safe borrow-propagating `match` ergonomics on `&Enum` & `@repr(C)` tagged unions | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: transparent `match &Enum` outer deref with explicit `&x` / `&mut x` payload borrows and `E0446` diagnostics across native and `@repr(C)` tagged enums). |
+| `SW-009` | Safe `@no_panic` inherent slice indexing (`get_copy` / `get_range`) & `&[]` empty slice coercion | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: `@no_alloc @no_panic` `[T].get`, `get_mut`, `get_copy`, `get_range`, `get_range_mut` + bidirectional `&[] → &[T]` empty slice coercion). |
+| `SW-010` | Canonical null raw-pointer constructor (`.null` / `(*T).null`) vs. `@default_init[*T]()` | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: contextual `.null` and `(*[mut] T).null` strictly on nullable raw pointers `*T` / `*mut T`, rejecting safe references via `E0449`). |
 | `SW-011` | `@cfg(key != "value")` inequality predicate support | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `!=` inequality in `@cfg` AST/manifest evaluation + `UR-26-03` `corex upgrade` rewrite). |
+| `SW-012` | `@linear` obligation discharge along `errdefer` + `?` early-return paths | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: split-edge `errdefer` Pass-2 `@linear` CFG verification, `E0447` conflict diagnostic, and `W0336` `unreachable-errdefer` at `RuleId 46`). |
+| `SW-013` | Static `.data.rel.ro` promotion for `&CONST_VTABLE` globals & typed optional `fn` slots on `ReactorVTable` | Approved & Implemented | `DR-26` `ADR-26D` (`Phase 11.4b`: relocation-safe `.data.rel.ro` / `__DATA_CONST,__const` / `.rdata` promotion + typed `(extern "C" fn(…): i32)?` `ReactorVTable` slots). |
 | `SW-014` | Fat-arrow single-expression function bodies (`fn sig: T => expr;`) replacing `= expr;` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `=> expr;` value-returning single-expression bodies, `E0241`–`E0242`, `W0211` `RuleId 44`, `UR-26-00`). |
+| `SW-015` | Inherent `Option[T].take(&mut self): T?` & `Option[T].replace(&mut self, val: own T, /): T?` for non-`Copy` / `@linear` slots | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: MVS inherent `T?.take` and `T?.replace` lowered via `MirIntrinsicKind.place_replace` across all 4 backends). |
+| `SW-016` | Fixed-size arrays of non-`Copy` / `@linear` optionals (`[.None; N]` init & `for elem in own fixed_array`) | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: payloadless `const`-variant `[.None; N]` repeat initialization + element-wise `for x in own fixed_arr` `@linear` obligation discharge). |
+| `SW-017` | Fixed-size slice-to-array projection & endian word helpers (`slice.chunk_at[N]` / `read_le_u64`) | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: `@no_alloc @no_panic` `[T].chunk_at[N]` / `chunk_at_mut[N]` and `[u8].{read,write}_{le,be}_u{16,32,64,128}`). |
+| `SW-018` | `@simd_store_unaligned(dst_ptr, vec_val)` intrinsic symmetric to `@simd_load_unaligned` | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: `@simd_store_unaligned[T, N]` intrinsic across `MirVm`, C99, and `align 1` LLVM vector stores, `E0450`). |
 | `SW-019` | Non-`@linear` rest pattern (`..`) in `@linear` struct destructuring & multi-slot `with` struct-literal lookahead | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `TypeChecker` / `MIR` omitted `AutoDrop` field destruction on `@linear` `..` rest patterns + balanced-brace `with` `StructLit` disambiguation + `UR-26-03`). |
+| `SW-020` | Region-free error provenance on pointer-free `Result` error types (`E0306` precision) | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: Pass-3 downcast provenance stripping in `mir_sast.zig` whenever extracted variant payload `E` carries zero pointers/regions). |
+| `SW-021` | Typed `MemoryOrder` / contextual `.Relaxed`..`.SeqCst` arguments in `@atomic_*` intrinsics | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: 5-variant contextual `core.atomic.MemoryOrder` on `@atomic_*` ordering parameters; `Consume` retired via `E0448`). |
+| `SW-022` | Structural pointee equality (`==` / `!=`) on `&T` & `Option[&T]` when `T: Equatable` | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: structural pointee equality on `&T` / `&mut T` + `@ptr_eq(a, b)` for explicit address identity). |
+| `SW-023` | Auto-borrow fixed-array range slicing (`arr[a..b]`) & `[u8; N] == b"…"` byte-literal equality | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: expected-slice auto-borrowing on `arr[a..b]` + symmetric `[u8; N]` / `&[u8]` `b"…"` equality). |
+| `SW-024` | Compile-time type reification (`@Type(meta_id)`) & safe enum variant reflection (`@variant_*` / `EnumInfo`) | Approved & Implemented | `DR-26` `ADR-26C` (`Phase 11.4b`: body-scoped `@Type(const id: MetaTypeId)` with `E0444` signature firewall, layout-complete `EnumInfo`/`VariantInfo`, and `@variant_{tag,init,field,extract}` `E0523`, deleting `-2,839` net raw-pointer reflection LOC across `cli.cx`, `serde.cx`, and `test.cx`). |
+| `SW-025` | Implicit `T → .Some(T)` value lifting on optional `T? = .None` `@attribute_schema` keys | Approved & Implemented | `DR-26` `ADR-26D` (`Phase 11.4b`: scoped `@attribute_schema` `T → .Some(val)` coercion + `W0212` `redundant-attr-some` at `RuleId 45`). |
 | `SW-026` | Wrapping & saturating compound assignment operators (`+%=`, `-%=`, `*%=`, `+\|=`, `-\|=`, `*\|=`) | Approved & Implemented | `DR-26` `ADR-26B` (`ADR-26B.2`, `Phase 11.4a`: `TokenKind` `115..120`, 14-tier Pratt lowering, `UR-26-02` `corex upgrade` rewrite). |
-| `SW-033` | Require explicit `return expr;` in all braced `{ … }` non-`unit` `fn`/method bodies (banning implicit tail returns) | Approved (Queued `Phase 11.4b`) | 1-liner functions use `fn sig: T => expr;`; braced `{ … }` value functions must write explicit `return expr;` (`MachineApplicable` `return …;` quick-fix, retiring `W0209` Case B while keeping value blocks in `if`/`else`, `match` arms, and `let x = { … };`). |
+| `SW-027` | `comptime` string accumulation & `f"…"` `: str` target-type propagation | Approved & Implemented | `DR-26` `ADR-26D` (`Phase 11.4b`: `comptime` `lhs = f"…"` `: str` expected-type propagation, `E0445`, and `cx.meta.ComptimeStrBuilder`). |
+| `SW-033` | Require explicit `return expr;` in all braced `{ … }` non-`unit` `fn`/method bodies (banning implicit tail returns) | Approved & Implemented | `Phase 11.4b`: 1-liner functions use `fn sig: T => expr;`; braced `{ … }` value functions require explicit `return expr;` (`MachineApplicable` `return …;` quick-fix, retiring `W0209` Case B while keeping value blocks in `if`/`else`, `match` arms, and `let x = { … };`). |
 | `SW-034` | `cx.str.plural(count, singular, /, plural_form = "")` & stdlib default/keyword-parameter consolidations | Approved (Queued `Phase 11.4e`) | Zero-alloc `PluralDisplay` (`y`→`ies`, `s`/`x`/`z`/`ch`/`sh`→`es`, optional override) + consolidating `json.to_string(*, pretty = false)`, `File.open(*, options = …)`, `sim.run(*, config = …)`, and `cx.str` `*, ignore_ascii_case = false`. |
-| `SW-035` | Unified strict left-to-right bounded `:=` scoping across `f"…"`, positive `and` chains, `match` headers, and call/initializer lists | Approved (Queued `Phase 11.4b`) | Bare `{[var] x [: T] := expr[:spec]}` in top-level `f"…"` holes + parenthesized `([var] x [: T] := expr)` across `f"…"`, standalone positive `and` chains, `match (x := expr) { … }`, and call/struct/tuple/array lists; strictly left-to-right in written source order, zero outer-scope leakage, reverse-LIFO `AutoDrop` at construct exit, and `W0402` unused-binding enforcement. |
+| `SW-035` | Unified strict left-to-right bounded `:=` scoping across `f"…"`, positive `and` chains, `match` headers, and call/initializer lists | Approved & Implemented | `Phase 11.4b`: bare `{[var] x [: T] := expr[:spec]}` in top-level `f"…"` holes + parenthesized `([var] x [: T] := expr)` across `f"…"`, standalone positive `and` chains, `match (x := expr) { … }`, and call/struct/tuple/array lists; strictly left-to-right, zero outer-scope leakage, reverse-LIFO `AutoDrop`, and `W0402` + `unusedRanges`. |

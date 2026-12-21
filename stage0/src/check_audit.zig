@@ -1425,7 +1425,9 @@ fn isTypeCstNodeKind(kind: CstNodeKind) bool {
         .fn_type,
         .optional_type,
         .result_type,
-        .refined_type,
+        .assoc_type_arg,
+        .reified_type,
+        .bit_field_subwidth_type,
         .closure_type,
         .intersect_bound_type,
         .union_bound_type,
@@ -1598,7 +1600,7 @@ fn classifyIntrinsicCstTypePrec(checker: *const TypeChecker, type_cst: CstNodeIn
     const node = checker.cst_arena.getNode(type_cst);
     if (node.subtree_size <= 1) return .tier4_primary;
     return switch (node.kind) {
-        .refined_type, .intersect_bound_type, .union_bound_type => .tier0_open,
+        .assoc_type_arg, .intersect_bound_type, .union_bound_type => .tier0_open,
         .result_type => .tier1_result,
         .optional_type => .tier3_postfix,
         .ref_type => if (isSliceRefTypeCst(checker.cst_arena, checker.token_buffer, type_cst))
@@ -1669,7 +1671,6 @@ fn isInnerTypeNeedingOptionParens(checker: *const TypeChecker, inner_cst: CstNod
         .fn_type,
         .closure_type,
         .result_type,
-        .refined_type,
         .intersect_bound_type,
         .union_bound_type,
         => return true,
@@ -1709,17 +1710,12 @@ fn isOuterResultNeedingParens(
     self_cst: CstNodeIndex,
     parent_cst: CstNodeIndex,
 ) !bool {
+    _ = self_cst;
     if (parent_cst.isNone() or parent_cst.asInt() >= checker.cst_arena.countNodes()) return false;
     const parent = checker.cst_arena.getNode(parent_cst);
     return switch (parent.kind) {
         .optional_type, .result_type, .ref_type, .ptr_type => true,
         .mode_type => (try classifyIntrinsicCstTypePrec(checker, parent_cst)) != .tier0_open,
-        .refined_type => blk: {
-            var children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
-            defer children.deinit(checker.allocator);
-            try collectDirectCstChildren(checker.allocator, checker.cst_arena, parent_cst, &children);
-            break :blk children.items.len > 0 and children.items[0] == self_cst;
-        },
         .type_args => blk: {
             // Inside outer `.type_args` (`Option[Result[…]]`), bare `Ok!Err` parses validly without extra `(…)`:
             break :blk false;
@@ -1930,7 +1926,7 @@ fn hasTailExprContinuationHazard(
     };
 }
 
-/// `W0209`: Lints needless trailing `return;` (in `unit` bodies) and `return expr;` -> `expr` at the tail of `fn` / closure blocks.
+/// `W0209`: Lints redundant trailing `return;` at the end of a `unit`-returning block (`SW-033`).
 fn lintNeedlessTrailingReturnBlockW0209(
     checker: *TypeChecker,
     body_id: NodeIndex,
@@ -2021,64 +2017,7 @@ fn lintNeedlessTrailingReturnBlockW0209(
                 .replacement_id = try checker.interner.intern(""),
             }},
         );
-        return;
     }
-
-    // Case B: `return expr;` at tail of value-returning `fn` or closure block:
-    if (ret_ty == .unit_ty or last_stmt.lhs.tag != .node) return;
-    const val_id = NodeIndex.fromInt(last_stmt.lhs.payload);
-    if (val_id.isNone() or val_id.asInt() >= checker.ast_arena.countNodes()) return;
-    const val_ty = getRecordedNodeType(checker, val_id);
-    if (val_ty.isError() or val_ty == .never_ty) return;
-
-    const val_cst = checker.ast_arena.getCstOrigin(val_id);
-    const val_span = getCstSubtreeSpan(
-        checker.file_id,
-        checker.cst_arena,
-        checker.token_buffer,
-        val_cst,
-    ) orelse checker.computeFullAstSubtreeSpan(val_id);
-    if (val_span.start_byte <= ret_span.start_byte or val_span.end_byte > ret_span.end_byte) return;
-    if (hasCommentsInByteRange(checker.source, checker.token_buffer, ret_span.start_byte, val_span.start_byte) or
-        hasCommentsInByteRange(checker.source, checker.token_buffer, val_span.end_byte, ret_span.end_byte))
-    {
-        return;
-    }
-
-    const expr_slice = std.mem.trim(u8, checker.source[val_span.start_byte..val_span.end_byte], " \t\r\n");
-    if (expr_slice.len == 0) return;
-    if (stmts.len >= 2 and hasTailExprContinuationHazard(
-        checker,
-        NodeIndex.fromInt(stmts[stmts.len - 2]),
-        expr_slice,
-    )) {
-        return;
-    }
-
-    const ret_edits = [2]TextEdit{
-        .{
-            .file_id = checker.file_id,
-            .start_byte = ret_span.start_byte,
-            .end_byte = val_span.start_byte,
-            .replacement_id = .empty,
-        },
-        .{
-            .file_id = checker.file_id,
-            .start_byte = val_span.end_byte,
-            .end_byte = ret_span.end_byte,
-            .replacement_id = .empty,
-        },
-    };
-    try emitAuditLintWarning(
-        sink_opt,
-        .w0209_needless_trailing_return,
-        .machine_applicable,
-        ret_span,
-        "needless `return` keyword on final tail expression; use an implicit tail expression (`DR-03`)",
-        "replace `return expr;` with tail expression `expr`",
-        "remove needless `return` and trailing `;`",
-        &ret_edits,
-    );
 }
 
 /// Returns `true` if `expr_id` is a pure $O(1)$ projection expression rooted in `self` (no loops or effectful calls).
@@ -6110,7 +6049,6 @@ fn lintBlockStatementsAst(
     if (block_node.tag != .block) return false;
 
     const stmts = if (block_node.lhs.tag == .extra) checker.getNodeExtraSlice(block_ast_id, false) else &[_]u32{};
-    const is_callable_root = (block_ast_id == body_ctx.callable_root_block);
     var has_seen_drop_or_defer = body_ctx.has_enclosing_drop_or_defer or body_ctx.is_inside_defer;
 
     var idx: usize = 0;
@@ -6245,28 +6183,12 @@ fn lintBlockStatementsAst(
                                             ret_sp.end_byte,
                                         ))
                                     {
-                                        const can_fuse_w0209 = is_callable_root and
-                                            idx + 2 == stmts.len and
-                                            block_node.rhs.isNone() and
-                                            !body_ctx.callable_ret_ty.isError() and
-                                            body_ctx.callable_ret_ty != .unit_ty and
-                                            body_ctx.callable_ret_ty != .never_ty and
-                                            !(idx >= 1 and hasTailExprContinuationHazard(
-                                                checker,
-                                                NodeIndex.fromInt(stmts[idx - 1]),
-                                                let_cand.init_slice,
-                                            ));
                                         const pair_span = Span.init(checker.file_id, let_cand.let_span.start_byte, ret_sp.end_byte);
                                         var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
                                         defer repl_buf.deinit(checker.allocator);
-                                        if (can_fuse_w0209) {
-                                            try repl_buf.appendSlice(checker.allocator, let_cand.init_slice);
-                                            try body_ctx.fused_tail_returns.put(checker.allocator, cons_id.asInt(), {});
-                                        } else {
-                                            try repl_buf.appendSlice(checker.allocator, "return ");
-                                            try repl_buf.appendSlice(checker.allocator, let_cand.init_slice);
-                                            try repl_buf.append(checker.allocator, ';');
-                                        }
+                                        try repl_buf.appendSlice(checker.allocator, "return ");
+                                        try repl_buf.appendSlice(checker.allocator, let_cand.init_slice);
+                                        try repl_buf.append(checker.allocator, ';');
                                         try emitAuditLintWarning(
                                             sink_opt,
                                             .w0411_single_use_temp,
@@ -9200,8 +9122,8 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
     try std.testing.expect(std.mem.indexOf(u8, fixed_src, "pt_opt: Point?") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_src, "while not flag") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_src, "if pt_opt is (.Some(Point { x, y }))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fixed_src, "\n    flag\n}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fixed_src, "if flag == true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixed_src, "\n    return flag;\n}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixed_src, "if flag == true") == null);
 
     const sup_only_after = try db.getSourceText(sup_only_fid);
     try std.testing.expectEqualStrings(sup_only_src, sup_only_after);
@@ -9434,19 +9356,19 @@ test "test_script_frontmatter_check_fix_disk_preservation_and_coalesced_comments
     });
     try std.testing.expect(!report.is_rolled_back);
     try std.testing.expectEqual(@as(u32, 2), report.modified_file_count);
-    try std.testing.expect(report.applied_fix_count >= 4);
+    try std.testing.expect(report.applied_fix_count >= 2);
 
     const mode_c_after = try std.Io.Dir.cwd().readFileAlloc(io, mode_c_path, allocator, .limited(64 * 1024));
     defer allocator.free(mode_c_after);
     try std.testing.expect(std.mem.startsWith(u8, mode_c_after, mode_c_shebang));
     try std.testing.expect(std.mem.indexOf(u8, mode_c_after, "opt: u8?") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mode_c_after, "\n    flag\n}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mode_c_after, "\n    return flag;\n}") != null);
 
     const mode_b_after = try std.Io.Dir.cwd().readFileAlloc(io, mode_b_path, allocator, .limited(64 * 1024));
     defer allocator.free(mode_b_after);
     try std.testing.expect(std.mem.startsWith(u8, mode_b_after, mode_b_prefix));
     try std.testing.expect(std.mem.indexOf(u8, mode_b_after, "opt: i32?") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mode_b_after, "\n    flag\n}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mode_b_after, "\n    return flag;\n}") != null);
 }
 
 test "test_check_audit_w0202_three_tier_conditional_match_hierarchy_non_oscillating" {
@@ -9557,8 +9479,8 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
             try std.fmt.bufPrint(
                 &child_src_buf,
                 "use core.CoreTag;\n\n" ++
-                    "impl str {{\n    pub fn tag_zero(&self): i32 {{\n        return 0_i32;\n    }}\n}}\n\n" ++
-                    "pub fn passthrough_{d}(item: own CoreTag): CoreTag {{\n    return own item;\n}}\n",
+                    "impl str {{\n    pub fn tag_zero(&self): i32 {{\n        let zero = 0_i32;\n        return zero;\n    }}\n}}\n\n" ++
+                    "pub fn passthrough_{d}(item: own CoreTag): CoreTag {{\n    let out = own item;\n    return out;\n}}\n",
                 .{i},
             )
         else
@@ -9566,7 +9488,7 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
                 &child_src_buf,
                 "use core.CoreTag;\nuse ./sub0.passthrough_0;\n\n" ++
                     "pub fn passthrough_{d}(item: own CoreTag): CoreTag {{\n" ++
-                    "    return passthrough_0(own item);\n}}\n",
+                    "    let out = passthrough_0(own item);\n    return out;\n}}\n",
                 .{i},
             );
         const child_fid = try vfs.setOverlay(mod_path, child_src, .std_core);
@@ -9605,7 +9527,7 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
     try std.testing.expectEqual(@as(u32, child_count + 1), report.applied_fix_count);
     try std.testing.expectEqual(@as(u32, child_count), report.modified_file_count);
     try std.testing.expectEqual(PackageId.std_core, vfs.getFileEntry(child_fids[0]).?.package_id);
-    try std.testing.expect(std.mem.indexOf(u8, try db.getSourceText(child_fids[0]), "    own item\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try db.getSourceText(child_fids[0]), "    return own item;\n") != null);
 }
 
 test "test_phase111c_w0408_skips_comptime_if_and_w0201_allows_single_cap_const" {
@@ -9638,7 +9560,7 @@ test "test_phase111c_w0408_skips_comptime_if_and_w0201_allows_single_cap_const" 
         \\            return C0;
         \\        }
         \\    }
-        \\    0_i32
+        \\    return 0_i32;
         \\}
     ++ "\n";
 
@@ -9681,23 +9603,23 @@ test "test_phase111c_w0404_marks_imported_overload_siblings_as_used" {
     const mem_src =
         \\@overload
         \\pub fn with_arena[R](hint: usize, body: fn(usize): R): R {
-        \\    body(hint)
+        \\    return body(hint);
         \\}
         \\
         \\@overload
         \\pub fn with_arena[R](body: fn(usize): R): R {
-        \\    body(64_usize)
+        \\    return body(64_usize);
         \\}
         \\
         \\pub fn unused_helper(): usize {
-        \\    0_usize
+        \\    return 0_usize;
         \\}
     ++ "\n";
     const col_src =
         \\use ./mem.{unused_helper, with_arena};
         \\
         \\pub fn run_merge(): usize {
-        \\    with_arena[usize](|cap: usize| cap)
+        \\    return with_arena[usize](|cap: usize| cap);
         \\}
     ++ "\n";
     const root_src = "pub use ./mem.with_arena;\npub use ./col.run_merge;\n";
@@ -9746,7 +9668,7 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
     const raw_src =
         \\@no_alloc @no_panic
         \\fn zero_seed[T](): u32 {
-        \\    0_u32
+        \\    return 0_u32;
         \\}
         \\
         \\struct RawTable {
@@ -9756,11 +9678,11 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
         \\impl RawTable {
         \\    @no_alloc @no_panic
         \\    fn empty(): Self {
-        \\        Self { items: zero_seed[u32]() }
+        \\        return Self { items: zero_seed[u32]() };
         \\    }
         \\
         \\    fn checked_step(&mut self, divisor: u32): u32 {
-        \\        self.items / divisor
+        \\        return self.items / divisor;
         \\    }
         \\}
         \\
@@ -9771,11 +9693,11 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
         \\impl FastMap {
         \\    @no_alloc @no_panic
         \\    pub fn new(): Self {
-        \\        Self { raw: RawTable.empty() }
+        \\        return Self { raw: RawTable.empty() };
         \\    }
         \\
         \\    pub fn probe(&mut self, divisor: u32): u32 {
-        \\        self.raw.checked_step(divisor)
+        \\        return self.raw.checked_step(divisor);
         \\    }
         \\}
     ++ "\n";
@@ -9819,11 +9741,11 @@ test "test_phase114a_w0211_w0216_w0217_w0220_w0221_and_internal_jail_guard" {
         "pub fn check_patterns(ch: char, code: i32): i32 {\n" ++
         "    let is_alpha = ch is 'a'..'z';\n" ++
         "    _ = is_alpha;\n" ++
-        "    match code {\n" ++
+        "    return match code {\n" ++
         "        1_i32\n" ++
         "        | 2_i32 where secret_op() > 0_i32 => 10_i32,\n" ++
         "        _ => 0_i32,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
 
     const def_fid = try vfs.setOverlay("src/sub/leaf.cx", def_src, .root);

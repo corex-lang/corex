@@ -449,10 +449,10 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "@derive(Copy, Equatable, Clone, Debug, Default)\n" ++
         "pub struct AppCli {\n" ++
         "    /| Target manifest path argument.\n" ++
-        "    @arg(short: .Some('m'), long: \"manifest\", value_name: \"FILE\")\n" ++
+        "    @arg(short: 'm', long: \"manifest\", value_name: \"FILE\")\n" ++
         "    pub manifest_path: str = \"corex.toml\",\n" ++
         "    /| Enables verbose diagnostic tracing.\n" ++
-        "    @flag(short: .Some('v'), long: \"verbose\", negatable: true)\n" ++
+        "    @flag(short: 'v', long: \"verbose\", negatable: true)\n" ++
         "    pub is_verbose: bool = false,\n" ++
         "}\n\n" ++
         "/| Serializable wire payload for JSON and TOML codecs.\n" ++
@@ -460,7 +460,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
         "pub struct AppPayload {\n" ++
         "    /| Retry limit persisted in wire payloads.\n" ++
-        "    @serde(rename: .Some(\"retry_budget\"))\n" ++
+        "    @serde(rename: \"retry_budget\")\n" ++
         "    pub retry_limit: u32 = 2_u32,\n" ++
         "    /| Optional label elided when `.None`.\n" ++
         "    @serde(skip_if_none: true)\n" ++
@@ -469,14 +469,14 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Scales `base_limit` when verbose tracing is active.\n" ++
         "fn scale_retry_limit(base_limit: u32, is_verbose: bool, /): u32 {\n" ++
-        "    if is_verbose => base_limit +| 2_u32 else base_limit\n" ++
+        "    return if is_verbose => base_limit +| 2_u32 else base_limit;\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Parses CLI tokens and guards result via `@black_box` without SanCov instrumentation.\n" ++
         "@no_fuzz_instrument @no_alloc\n" ++
         "pub fn parse_probe_cli(raw_args: &[str], /): AppCli!cli.CliError {\n" ++
         "    let parsed_cli = cx.cli.parse_from_slice[AppCli](raw_args)?;\n" ++
-        "    .Ok(@black_box(parsed_cli))\n" ++
+        "    return .Ok(@black_box(parsed_cli));\n" ++
         "}\n\n" ++
         "/| Decodes JSON, patches TOML CST, and computes MAD benchmark statistics.\n" ++
         "pub fn run_serde_and_bench_probe(\n" ++
@@ -491,11 +491,11 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "    let parsed_cst = cx.serde.toml.parse_cst(&mut arena.*, toml_src)?;\n" ++
         "    var editor = cx.serde.toml.TomlEditor.new(&mut arena.*, &parsed_cst);\n" ++
         "    editor.set_key(&[\"package\"], \"edition\", \"\\\"2026\\\"\");\n" ++
-        "    let patched_len = editor.apply_to_str().len() as u32;\n" ++
+        "    let patched_len = editor.apply_to_str().len() as% u32;\n" ++
         "    let mad_stats = cx.bench.compute_mad_stats(samples_ns);\n" ++
         "    let scaled = scale_retry_limit(decoded_dto.retry_limit, is_verbose);\n" ++
         "    let combined_score = scaled +| patched_len +| mad_stats.sample_count;\n" ++
-        "    .Ok(combined_score +| (if combined_score > 0_u32 => 1_u32 else 0_u32))\n" ++
+        "    return .Ok(combined_score +| (if combined_score > 0_u32 => 1_u32 else 0_u32));\n" ++
         "}\n\n" ++
         "// ---------------------------------------- TESTS ----------------------------------------\n" ++
         "test \"std04 unit and deterministic sim probe\" {\n" ++
@@ -1288,7 +1288,7 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         "    @arg(positional: true)\n" ++
         "    pub input_path: str = \"in.toml\",\n" ++
         "    /| Quiet output flag.\n" ++
-        "    @flag(short: .Some('q'), long: \"quiet\")\n" ++
+        "    @flag(short: 'q', long: \"quiet\")\n" ++
         "    @serde(skip: true)\n" ++
         "    pub is_quiet: bool = false,\n" ++
         "}\n\n" ++

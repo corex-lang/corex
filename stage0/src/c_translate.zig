@@ -1372,15 +1372,24 @@ const CTranslator = struct {
                 try writer.writeAll("_u64;\n");
             }
 
+            const is_lp64 = self.unit.target.os != .windows and self.unit.target.arch != .wasm32;
+            const is_64bit_signed = std.mem.eql(u8, acc.field_cx_type, "i64") or
+                (is_lp64 and std.mem.eql(u8, acc.field_cx_type, "c_long"));
+            const is_64bit_unsigned = std.mem.eql(u8, acc.field_cx_type, "u64") or
+                (is_lp64 and (std.mem.eql(u8, acc.field_cx_type, "c_ulong") or
+                    std.mem.eql(u8, acc.field_cx_type, "usize")));
+
             if (acc.is_bool) {
                 try writer.writeAll("        return raw_bits != 0_u64;\n    }\n\n");
             } else if (acc.is_signed) {
                 if (acc.bit_width >= 64) {
-                    if (std.mem.eql(u8, acc.field_cx_type, "i64")) {
-                        try writer.writeAll("        return raw_bits as i64;\n    }\n\n");
+                    if (is_64bit_signed) {
+                        try writer.writeAll("        return raw_bits as% i64;\n    }\n\n");
+                    } else if (std.mem.eql(u8, acc.field_cx_type, "i128")) {
+                        try writer.writeAll("        return (raw_bits as% i64) as i128;\n    }\n\n");
                     } else {
                         try writer.writeSlices(&.{
-                            "        return (raw_bits as i64) as ",
+                            "        return (raw_bits as% i64) as% ",
                             acc.field_cx_type,
                             ";\n    }\n\n",
                         });
@@ -1391,23 +1400,27 @@ const CTranslator = struct {
                     try writer.writeUnsigned(sign_bit);
                     try writer.writeAll("_u64) -% ");
                     try writer.writeUnsigned(sign_bit);
-                    try writer.writeAll("_u64) as i64;\n");
-                    if (std.mem.eql(u8, acc.field_cx_type, "i64")) {
+                    try writer.writeAll("_u64) as% i64;\n");
+                    if (is_64bit_signed) {
                         try writer.writeAll("        return signed_bits;\n    }\n\n");
+                    } else if (std.mem.eql(u8, acc.field_cx_type, "i128")) {
+                        try writer.writeAll("        return signed_bits as i128;\n    }\n\n");
                     } else {
                         try writer.writeSlices(&.{
-                            "        return signed_bits as ",
+                            "        return signed_bits as% ",
                             acc.field_cx_type,
                             ";\n    }\n\n",
                         });
                     }
                 }
             } else {
-                if (std.mem.eql(u8, acc.field_cx_type, "u64")) {
+                if (is_64bit_unsigned) {
                     try writer.writeAll("        return raw_bits;\n    }\n\n");
+                } else if (std.mem.eql(u8, acc.field_cx_type, "u128")) {
+                    try writer.writeAll("        return raw_bits as u128;\n    }\n\n");
                 } else {
                     try writer.writeSlices(&.{
-                        "        return raw_bits as ",
+                        "        return raw_bits as% ",
                         acc.field_cx_type,
                         ";\n    }\n\n",
                     });
@@ -1431,12 +1444,24 @@ const CTranslator = struct {
                 acc.field_cx_type,
                 ") {\n",
             });
+            const val_to_u64_expr: []const u8 = if (acc.is_signed)
+                (if (is_64bit_signed or std.mem.eql(u8, acc.field_cx_type, "i128"))
+                    "(value as% u64)"
+                else
+                    "((value as i64) as% u64)")
+            else
+                (if (is_64bit_unsigned)
+                    "value"
+                else if (std.mem.eql(u8, acc.field_cx_type, "u128"))
+                    "(value as% u64)"
+                else
+                    "(value as u64)");
             if (acc.is_bool) {
-                try writer.writeAll("        let masked_val: u64 = if value { 1_u64 } else { 0_u64 };\n");
+                try writer.writeAll("        let masked_val: u64 = if value => 1_u64 else 0_u64;\n");
             } else if (acc.bit_width >= 64) {
-                try writer.writeAll("        let masked_val: u64 = value as u64;\n");
+                try writer.writeSlices(&.{ "        let masked_val: u64 = ", val_to_u64_expr, ";\n" });
             } else {
-                try writer.writeAll("        let masked_val: u64 = (value as u64) & ");
+                try writer.writeSlices(&.{ "        let masked_val: u64 = ", val_to_u64_expr, " & " });
                 try writer.writeUnsigned(mask_u64);
                 try writer.writeAll("_u64;\n");
             }
@@ -1460,11 +1485,11 @@ const CTranslator = struct {
                 try writer.writeAll(" = ");
                 if (keep_mask_u8 == 0) {
                     if (from_val_shift == 0) {
-                        try writer.writeAll("(masked_val & 255_u64) as u8;\n");
+                        try writer.writeAll("(masked_val & 255_u64) as% u8;\n");
                     } else {
                         try writer.writeAll("((masked_val >> ");
                         try writer.writeUnsigned(from_val_shift);
-                        try writer.writeAll("_u64) & 255_u64) as u8;\n");
+                        try writer.writeAll("_u64) & 255_u64) as% u8;\n");
                     }
                 } else {
                     try writer.writeByte('(');
@@ -1473,16 +1498,16 @@ const CTranslator = struct {
                     try writer.writeUnsigned(keep_mask_u8);
                     if (from_val_shift == 0) {
                         if (in_byte_shift == 0) {
-                            try writer.writeAll("_u8) | ((masked_val as u8) & ");
+                            try writer.writeAll("_u8) | ((masked_val as% u8) & ");
                         } else {
-                            try writer.writeAll("_u8) | (((masked_val as u8) << ");
+                            try writer.writeAll("_u8) | (((masked_val as% u8) << ");
                             try writer.writeUnsigned(in_byte_shift);
                             try writer.writeAll("_u8) & ");
                         }
                     } else {
                         try writer.writeAll("_u8) | (((masked_val >> ");
                         try writer.writeUnsigned(from_val_shift);
-                        try writer.writeAll("_u64) as u8) & ");
+                        try writer.writeAll("_u64) as% u8) & ");
                     }
                     try writer.writeUnsigned(field_mask_u8);
                     try writer.writeAll("_u8);\n");
@@ -1776,7 +1801,7 @@ const CTranslator = struct {
         try writer.writeByte('\n');
     }
 
-    /// Emits `pub extern "C" static [mut] name: Type;` or promotes `static const` header constants.
+    /// Emits `extern "C" { pub let|var name: Type; }` or promotes `static const` header constants (`ADR-31D`).
     fn emitVarDecl(self: *CTranslator, var_decl_id: CDeclId) !void {
         const vd = self.unit.getDecl(var_decl_id).kind.var_decl;
         if (vd.is_static) {
@@ -1799,17 +1824,18 @@ const CTranslator = struct {
         try self.emitted_top_names.put(self.allocator, sym_info.cx_name, {});
 
         const writer = self.bodyWriter();
+        try writer.writeAll("extern \"C\" {\n");
         if (sym_info.has_link_name_override) {
-            try writer.writeAll("@link(name: ");
+            try writer.writeAll("    @link(name: ");
             try appendEscapedCxStringLiteral(self.allocator, &self.body_buf, vd.name);
             try writer.writeAll(")\n");
         }
         try writer.writeSlices(&.{
-            if (vd.is_const) "pub extern \"C\" static " else "pub extern \"C\" static mut ",
+            if (vd.is_const) "    pub let " else "    pub var ",
             sym_info.cx_name,
             ": ",
             try self.lowerType(vd.type_id, .unspecified, false, 0),
-            ";\n\n",
+            ";\n}\n\n",
         });
     }
 

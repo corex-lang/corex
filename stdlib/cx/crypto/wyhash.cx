@@ -41,29 +41,29 @@ impl Fingerprint128 {
 /| Computes the 64-bit Wyhash v4.3 digest of `bytes` seeded with `seed` (delegating to `cx.col.wyhash_bytes`).
 @inline @no_alloc @no_panic @no_block
 pub fn hash(bytes: &[u8], seed: u64 = 0_u64, /): u64 {
-    wyhash_bytes(bytes, seed)
+    return wyhash_bytes(bytes, seed);
 }
 
 /| Computes the 128-bit dual-lane Wyhash v4.3 `Fingerprint128` (`seed 0` and `SEED_HIGH`).
 @inline @no_alloc @no_panic @no_block
 pub fn hash128(bytes: &[u8], /): Fingerprint128 {
-    Fingerprint128 {
+    return Fingerprint128 {
         low: hash(bytes, 0_u64),
         high: hash(bytes, SEED_HIGH),
-    }
+    };
 }
 
 impl WyRand {
     /| Constructs a `WyRand` PRNG initialized with `seed`.
     @inline @no_alloc @no_panic @no_block
     pub fn new(seed: u64, /): Self {
-        Self { state: seed }
+        return Self { state: seed };
     }
 
     /| Constructs a `WyRand` PRNG seeded deterministically from `context.rng_seed` (`Fix-18A`).
     @inline @no_alloc @no_panic @no_block
     pub fn from_context(): Self {
-        Self { state: @ctx_next_rng_seed() }
+        return Self { state: @ctx_next_rng_seed() };
     }
 
     /| Advances `self` and returns the next 64-bit pseudo-random integer.
@@ -71,13 +71,13 @@ impl WyRand {
     pub fn next_u64(&mut self): u64 {
         self.state +%= WYRAND_P0;
         let (mul_lo, mul_hi) = widening_mul_u64(self.state, self.state ^ WYRAND_P1);
-        mul_lo ^ mul_hi
+        return mul_lo ^ mul_hi;
     }
 
     /| Advances `self` and returns a 32-bit pseudo-random integer from the upper half.
     @inline @no_alloc @no_panic @no_block
     pub fn next_u32(&mut self): u32 {
-        (self.next_u64() >> 32_u64) as u32
+        return (self.next_u64() >> 32_u64) as% u32;
     }
 
     /| Returns an unbiased uniform `u64` in `0..bound` (`0` when `bound <= 1`) via Lemire's method.

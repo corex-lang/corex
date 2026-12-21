@@ -201,18 +201,18 @@ fn buildRandomAsyncCxProgram(allocator: std.mem.Allocator, rng: std.Random) ![]u
         allocator,
         "/# Generated Phase 8 Async Coroutine & Nursery Differential Fuzz Program\n\n" ++
             "fn make_tok(flag_ref: &u64): CancelToken {{\n" ++
-            "    CancelToken {{ flag_ptr: &raw (flag_ref.*) }}\n" ++
+            "    return CancelToken {{ flag_ptr: &raw (flag_ref.*) }};\n" ++
             "}}\n\n" ++
             "fn read_tok_val(tok: CancelToken): i32 {{\n" ++
             "    let fp = tok.flag_ptr;\n" ++
             "    if fp.is_null() {{ return 0; }}\n" ++
-            "    unsafe {{ fp.* as i32 }}\n" ++
+            "    return unsafe {{ fp.* as% i32 }};\n" ++
             "}}\n\n" ++
             "pub async fn pinned_accum(slot: &mut i32, first_add: i32, second_add: i32): i32 {{\n" ++
             "    slot.* +%= first_add;\n" ++
             "    cx.async.yield_now().await;\n" ++
             "    slot.* +%= second_add;\n" ++
-            "    slot.*\n" ++
+            "    return slot.*;\n" ++
             "}}\n\n" ++
             "pub async fn run_async_fuzz_kernel(): i32 {{\n" ++
             "    var local_state: i32 = {d};\n" ++

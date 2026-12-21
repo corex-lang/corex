@@ -318,7 +318,7 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
             "pub fn main(): i32 {\n" ++
             "    var vals = Vec[u32].new();\n" ++
             "    vals.push(9_u32);\n" ++
-            "    return vals[0] as i32;\n" ++
+            "    return vals[0] as% i32;\n" ++
             "}\n";
         const root_fid = FileId.fromInt(0);
         try mountUserSourceIntoDb(io, &db, &vfs_map, root_fid, "src/main.cx", tiny_src);
@@ -346,7 +346,7 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
         try std.testing.expect(active_defs.items.len * 10 < total_std_defs);
     }
 
-    // [3] Negative refinement (`E0406`) and scratch-escape (`E0328`) checks without `--internal-core`:
+    // [3] Negative bound/retired-refinement (`E0402`/`E0256`) and scratch-escape (`E0328`) checks without `--internal-core`:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -357,15 +357,19 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
 
         const bad_ilog2_src =
             "use cx/math;\n" ++
-            "pub fn bad_zero_log(): u32 {\n" ++
-            "    return math.ilog2(0_u32);\n" ++
+            "pub fn bad_signed_log(): u32 {\n" ++
+            "    return math.ilog2(-1_i32);\n" ++
+            "}\n" ++
+            "pub fn bad_retired_refinement(val: u32 is 1..=u32.MAX): u32 {\n" ++
+            "    return val;\n" ++
             "}\n";
         const fid_ilog2 = FileId.fromInt(0);
         try mountUserSourceIntoDb(io, &db, &vfs_map, fid_ilog2, "src/bad_ilog2.cx", bad_ilog2_src);
         var sink_ilog2 = DiagnosticSink.init(allocator);
         defer sink_ilog2.deinit();
         try collectAllDiagnostics(&db, fid_ilog2, &sink_ilog2);
-        try std.testing.expect(sinkHasCode(&sink_ilog2, .e0406_range_refinement_violation));
+        try std.testing.expect(sinkHasCode(&sink_ilog2, .e0402_unsatisfied_trait_bound));
+        try std.testing.expect(sinkHasCode(&sink_ilog2, .e0256_retired_bound_or_where_syntax));
 
         const bad_scratch_src =
             "use cx/mem.{Arena, with_scratch};\n" ++
@@ -471,7 +475,7 @@ test "test_step2_stdlib_cx_four_tier_differential_parity" {
         "    if e0 != 0.0_f64 or not math.approx_eq_ulp(pyth, 5.0_f64, max_ulps: 2_u64) or\n" ++
         "        not math.approx_eq_ulp(trig, 1.0_f64, max_ulps: 4_u64) { return 16; }\n" ++
         "    if math.div_ceil(10_u32, 3_u32) != 4_u32 or math.ilog2(64_u32) != 6_u32 { return 17; }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
@@ -571,7 +575,7 @@ test "test_regression_critical03_soa_vec_as_soa_slice_immutable_and_subslice_str
         "    let nested: &@soa [Particle] = sub[1..3];\n" ++
         "    if nested.len() != 2_usize or nested[0].x != 3 or nested[0].y != 30 or nested[1].y != 40 { return 7; }\n" ++
         "    if nested.* != (full[2..4]).* { return 8; }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
@@ -658,7 +662,7 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "}\n" ++
         "impl AutoDrop for TrackedElem {\n" ++
         "    pub fn drop(&mut self) {\n" ++
-        "        @drop_trace(self.tag as u64);\n" ++
+        "        @drop_trace((self.tag as i64) as% u64);\n" ++
         "    }\n" ++
         "}\n" ++
         "\n" ++
@@ -673,7 +677,7 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "        count = items.len();\n" ++
         "    }\n" ++
         "    own arena.release();\n" ++
-        "    count\n" ++
+        "    return count;\n" ++
         "}\n" ++
         "\n" ++
         "@inline(never)\n" ++
@@ -691,13 +695,13 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "        text.len() + small.len()\n" ++
         "    };\n" ++
         "    own arena.release();\n" ++
-        "    total\n" ++
+        "    return total;\n" ++
         "}\n" ++
         "\n" ++
         "pub fn main(): i32 {\n" ++
         "    if run_arena_nontrivial_vec() != 2_usize { return 1; }\n" ++
         "    if run_with_ctx_inline_containers() != 56_usize { return 2; }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
@@ -743,7 +747,7 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "}\n" ++
         "impl AutoDrop for DropToken {\n" ++
         "    pub fn drop(&mut self) {\n" ++
-        "        @drop_trace(self.code as u64);\n" ++
+        "        @drop_trace((self.code as i64) as% u64);\n" ++
         "    }\n" ++
         "}\n" ++
         "\n" ++
@@ -761,7 +765,7 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "}\n" ++
         "\n" ++
         "pub fn is_signed_type[T: Integer](): bool {\n" ++
-        "    @implements[T, Signed]()\n" ++
+        "    return @implements[T, Signed]();\n" ++
         "}\n" ++
         "\n" ++
         "pub fn main(): i32 {\n" ++
@@ -798,7 +802,7 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "\n" ++
         "    // [3] `@implements[T, Signed]()` monomorphization parity across all 4 tiers:\n" ++
         "    if not is_signed_type[i32]() or is_signed_type[u32]() { return 4; }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);

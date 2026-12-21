@@ -293,7 +293,7 @@ const HEX_UPPER_DIGITS: [u8; 16] = [
 // ------------------- Pointer & Byte Helpers -------------------
 /| Returns non-null sentinel byte pointer `1` for zero-capacity `HeapRepr` instances.
 fn dangling_u8_ptr(): *mut u8 {
-    1_usize as *mut u8
+    return (*mut u8).from_addr(1_usize);
 }
 
 @cfg(target.ptr_width == 64)
@@ -308,12 +308,12 @@ impl PtrWidthOps64 {
         /,
     ): HeapRepr {
         _ = self;
-        HeapRepr64 {
+        return HeapRepr64 {
             ptr,
             alloc,
             len,
             flagged_cap,
-        }
+        };
     }
 }
 
@@ -329,14 +329,14 @@ impl PtrWidthOps32 {
         /,
     ): HeapRepr {
         _ = self;
-        HeapRepr32 {
+        return HeapRepr32 {
             ptr,
             _pad0: 0_u32,
             alloc,
             _pad1: 0_u32,
             len,
             flagged_cap,
-        }
+        };
     }
 }
 
@@ -348,7 +348,7 @@ fn byte_at(slice: &[u8], idx: usize, /): u8 {
             slice.as_ptr().add(idx).read()
         };
     }
-    0_u8
+    return 0_u8;
 }
 
 /| Bounds-checked sub-slice projection returning `slice[start..end_idx]` when valid, or `b""[0..0]`.
@@ -360,17 +360,17 @@ fn subslice_u8(slice: &[u8], start: usize, end_idx: usize, /): &[u8] {
             @slice_from_raw_parts(slice.as_ptr().add(start), end_idx -% start)
         };
     }
-    unsafe {
-        @slice_from_raw_parts(1_usize as *u8, 0_usize)
-    }
+    return unsafe {
+        @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
+    };
 }
 
 /| Canonical zero-length immutable byte slice (`&[u8]`) with static provenance.
 @std_cap_boundary(clears: [unsafe_op])
 fn empty_u8_slice(): &[u8] {
-    unsafe {
-        @slice_from_raw_parts(1_usize as *u8, 0_usize)
-    }
+    return unsafe {
+        @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
+    };
 }
 
 /| Bounds-checked `u16` read returning `slice[idx]` when `idx < slice.len()`, or `0` out of bounds.
@@ -381,7 +381,7 @@ fn u16_at(slice: &[u16], idx: usize, /): u16 {
             slice.as_ptr().add(idx).read()
         };
     }
-    0_u16
+    return 0_u16;
 }
 
 /| Bounds-checked `u16` write storing `val` at `slice[idx]` when `idx < slice.len()`.
@@ -403,41 +403,41 @@ fn subslice_u16(slice: &[u16], start: usize, end_idx: usize, /): &[u16] {
             @slice_from_raw_parts(slice.as_ptr().add(start), end_idx -% start)
         };
     }
-    unsafe {
-        @slice_from_raw_parts(2_usize as *u16, 0_usize)
-    }
+    return unsafe {
+        @slice_from_raw_parts((*u16).from_addr(2_usize), 0_usize)
+    };
 }
 
 /| Returns `true` if `byte_val` is an ASCII letter (`A..=Z` or `a..=z`).
 fn is_ascii_alpha(byte_val: u8, /): bool {
     let lower: u8 = byte_val | 0x20_u8;
-    lower >= b'a' and lower <= b'z'
+    return lower >= b'a' and lower <= b'z';
 }
 
 /| Converts an ASCII letter `byte_val` to uppercase (`a..=z` → `A..=Z`).
 fn ascii_to_upper(byte_val: u8, /): u8 {
-    if byte_val >= b'a' and byte_val <= b'z' => byte_val & ~0x20_u8 else byte_val
+    return if byte_val >= b'a' and byte_val <= b'z' => byte_val & ~0x20_u8 else byte_val;
 }
 
 /| Returns `true` if `byte_val` is either `/` or `\` under non-verbatim Windows rules.
 fn is_win_sep_byte(byte_val: u8, /): bool {
-    byte_val == b'/' or byte_val == b'\\'
+    return byte_val == b'/' or byte_val == b'\\';
 }
 
 /| Returns `true` if `byte_val` separates components under `(flavor, is_verbatim)`.
 fn is_sep_for_flavor(byte_val: u8, flavor: PathFlavor, is_verbatim: bool, /): bool {
-    match flavor {
+    return match flavor {
         .Posix => byte_val == b'/',
         .Windows => if is_verbatim => byte_val == b'\\' else is_win_sep_byte(byte_val),
-    }
+    };
 }
 
 /| Returns the canonical output separator byte for `flavor` (`b'/'` or `b'\\'`).
 fn main_sep_for_flavor(flavor: PathFlavor, /): u8 {
-    match flavor {
+    return match flavor {
         .Posix => b'/',
         .Windows => b'\\',
-    }
+    };
 }
 
 /| Returns `true` if `lhs` and `rhs` contain identical byte sequences.
@@ -461,7 +461,7 @@ fn is_bytes_equal(lhs: &[u8], rhs: &[u8], /): bool {
         }
         i +%= 1;
     }
-    true
+    return true;
 }
 
 /| Orders `lhs` and `rhs` lexicographically by unsigned byte value.
@@ -492,7 +492,7 @@ fn cmp_bytes(lhs: &[u8], rhs: &[u8], /): Ordering {
     } else if lhs_len > rhs_len {
         return .Greater;
     }
-    .Equal
+    return .Equal;
 }
 
 /| Validates optional `opt_bytes` as UTF-8 and borrows it as `str?` (`0` allocations).
@@ -505,7 +505,7 @@ fn bytes_opt_to_str(opt_bytes: &[u8]?, /): str? {
             },
         );
     }
-    .None
+    return .None;
 }
 
 /| Appends `chunk` into `target` `PathBuf`, growing inline SSO to `HeapRepr` when `> 23` bytes.
@@ -531,20 +531,20 @@ fn path_buf_try_push_bytes(target: &mut PathBuf, chunk: &[u8], /): unit!AllocErr
                 );
             }
         }
-        target.raw_bytes[23] = new_len as u8;
+        target.raw_bytes[23] = new_len as% u8;
         return .Ok(());
     }
 
     target.reserve_non_inline(new_len)?;
     var heap_cur: HeapRepr = unsafe {
-        @ptr_read(&raw target.raw_bytes as *HeapRepr)
+        @ptr_read((&raw target.raw_bytes).cast[HeapRepr]())
     };
     unsafe {
         @memcpy(heap_cur.ptr.add(cur_len) as *mut opaque, chunk.as_ptr() as *opaque, add_len);
-        heap_cur.len = new_len as u32;
-        @ptr_write(&raw mut target.raw_bytes as *mut HeapRepr, heap_cur);
+        heap_cur.len = new_len as% u32;
+        @ptr_write((&raw mut target.raw_bytes).cast[HeapRepr](), heap_cur);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Constructs an owned `PathBuf` copying `src_bytes` (`0` heap allocs when `<= 23` bytes).
@@ -553,7 +553,7 @@ fn path_buf_from_slice(src_bytes: &[u8], /): PathBuf {
     path_buf_try_push_bytes(&mut out, src_bytes) catch {
         panic("PathBuf.from out of memory");
     };
-    out
+    return out;
 }
 
 /| Truncates `target` `PathBuf` raw byte length to `new_len` (`<= target.len()`).
@@ -563,14 +563,14 @@ fn path_buf_truncate_raw(target: &mut PathBuf, new_len: usize, /) {
         return;
     }
     if target.is_inline_repr() {
-        target.raw_bytes[23] = new_len as u8;
+        target.raw_bytes[23] = new_len as% u8;
     } else {
         var heap_cur: HeapRepr = unsafe {
-            @ptr_read(&raw target.raw_bytes as *HeapRepr)
+            @ptr_read((&raw target.raw_bytes).cast[HeapRepr]())
         };
-        heap_cur.len = new_len as u32;
+        heap_cur.len = new_len as% u32;
         unsafe {
-            @ptr_write(&raw mut target.raw_bytes as *mut HeapRepr, heap_cur);
+            @ptr_write((&raw mut target.raw_bytes).cast[HeapRepr](), heap_cur);
         }
     }
 }
@@ -578,7 +578,7 @@ fn path_buf_truncate_raw(target: &mut PathBuf, new_len: usize, /) {
 // ----------------- Prefix & Component Parsing -----------------
 /| Returns `true` when `pref` carries an implicit root (`Unc`, `DeviceNs`, and all `Verbatim*` prefixes).
 fn has_implicit_root_prefix(pref: PathPrefix, /): bool {
-    not (pref is .Disk(_))
+    return not (pref is .Disk(_));
 }
 
 /| Parses a leading Windows `PathPrefix` from `raw`, returning `(prefix, prefix_byte_len, is_verbatim)`.
@@ -673,15 +673,15 @@ pub(pkg) fn parse_prefix_win32(raw: &[u8], /): (PathPrefix, usize, bool)? {
     if total >= 2 and is_ascii_alpha(byte_at(raw, 0)) and byte_at(raw, 1) == b':' {
         return .Some((.Disk(ascii_to_upper(byte_at(raw, 0))), 2_usize, false));
     }
-    .None
+    return .None;
 }
 
 /| Parses a leading `PathPrefix` under `flavor` (always `.None` on `.Posix`).
 fn parse_prefix_for_flavor(raw: &[u8], flavor: PathFlavor, /): (PathPrefix, usize, bool)? {
-    match flavor {
+    return match flavor {
         .Posix => .None,
         .Windows => parse_prefix_win32(raw),
-    }
+    };
 }
 
 /| Skips leading separators and elided non-verbatim `.` segments in `raw[idx..end_idx]`.
@@ -714,7 +714,7 @@ fn trim_body_front(
             break;
         }
     }
-    idx
+    return idx;
 }
 
 /| Skips trailing separators and elided non-verbatim `.` segments in `raw[start_idx..end_idx]`.
@@ -753,7 +753,7 @@ fn trim_body_back(
             break;
         }
     }
-    end_idx
+    return end_idx;
 }
 
 /| Classifies a non-empty body segment `seg` as `.ParentDir` (`..`) or `.Normal(seg)`.
@@ -761,7 +761,7 @@ fn classify_body_segment(seg: &[u8], is_verbatim: bool, /): Component {
     if not is_verbatim and seg.len() == 2 and byte_at(seg, 0) == b'.' and byte_at(seg, 1) == b'.' {
         return .ParentDir;
     }
-    .Normal(seg)
+    return .Normal(seg);
 }
 
 /| Computes the `(slice_start, slice_end)` byte offsets of the unconsumed sub-path in `iter`.
@@ -838,7 +838,7 @@ pub(pkg) fn components_with_flavor(path: Path, flavor: PathFlavor, /): Component
     let front_idx: usize = trim_body_front(raw, start_dir_end, total, flavor, is_verbatim);
     let back_idx: usize = trim_body_back(raw, front_idx, total, flavor, is_verbatim);
 
-    ComponentsIter {
+    return ComponentsIter {
         raw,
         prefix,
         prefix_len,
@@ -849,7 +849,7 @@ pub(pkg) fn components_with_flavor(path: Path, flavor: PathFlavor, /): Component
         is_verbatim,
         has_prefix_left: prefix is .Some(_),
         start_dir_left,
-    }
+    };
 }
 
 /| Returns `true` if `path` has a root directory under `flavor`.
@@ -862,19 +862,19 @@ pub(pkg) fn has_root_with_flavor(path: Path, flavor: PathFlavor, /): bool {
         }
         return pref_len < raw.len() and is_sep_for_flavor(byte_at(raw, pref_len), flavor, is_verb);
     }
-    raw.len() > 0 and is_sep_for_flavor(byte_at(raw, 0), flavor, false)
+    return raw.len() > 0 and is_sep_for_flavor(byte_at(raw, 0), flavor, false);
 }
 
 /| Returns `true` if `path` is fully qualified (`has_root` on POSIX; `has_root` + `prefix` on Windows).
 @expect(unused-pkg-visibility, reason: "used by cross-OS tests and cx.fs in Phase 11.2a")
 pub(pkg) fn is_absolute_with_flavor(path: Path, flavor: PathFlavor, /): bool {
-    match flavor {
+    return match flavor {
         .Posix => has_root_with_flavor(path, .Posix),
         .Windows => has_root_with_flavor(path, .Windows)
             and parse_prefix_win32(path.bytes) is .Some(
                 _,
             ),
-    }
+    };
 }
 
 /| Returns the parent directory of `path` under `flavor`, or `.None` at root/prefix/empty boundaries.
@@ -909,7 +909,7 @@ pub(pkg) fn file_name_with_flavor(path: Path, flavor: PathFlavor, /): &[u8]? {
             return .Some(seg);
         }
     }
-    .None
+    return .None;
 }
 
 /| Splits `file_name` around its last non-leading `.` into `(stem, extension?)`.
@@ -951,7 +951,7 @@ fn cmp_path_prefix(lhs: PathPrefix, rhs: PathPrefix, /): Ordering {
     } else if lhs_rank > rhs_rank {
         return .Greater;
     }
-    match lhs {
+    return match lhs {
         .Verbatim(l_lbl) => if rhs is .Verbatim(r_lbl) => cmp_bytes(l_lbl, r_lbl) else .Equal,
         .VerbatimUnc { server: l_srv, share: l_shr } => {
             if (rhs is .VerbatimUnc { server: r_srv, share: r_shr }) {
@@ -982,7 +982,7 @@ fn cmp_path_prefix(lhs: PathPrefix, rhs: PathPrefix, /): Ordering {
         } else {
             .Equal
         },
-    }
+    };
 }
 
 /| Orders two `Component` values canonically (`Prefix < RootDir < CurDir < ParentDir < Normal`).
@@ -1006,16 +1006,16 @@ fn cmp_component(lhs: Component, rhs: Component, /): Ordering {
     } else if lhs_rank > rhs_rank {
         return .Greater;
     }
-    match lhs {
+    return match lhs {
         .Prefix(l_pref) => if rhs is .Prefix(r_pref) => cmp_path_prefix(l_pref, r_pref) else .Equal,
         .Normal(l_seg) => if rhs is .Normal(r_seg) => cmp_bytes(l_seg, r_seg) else .Equal,
         _ => .Equal,
-    }
+    };
 }
 
 /| Returns `true` when `lhs` and `rhs` components compare equal.
 fn are_components_eq(lhs: Component, rhs: Component, /): bool {
-    cmp_component(lhs, rhs) == .Equal
+    return cmp_component(lhs, rhs) == .Equal;
 }
 
 /| Compares `lhs` and `rhs` for normalized component-wise equality under `flavor`.
@@ -1040,7 +1040,7 @@ pub(pkg) fn are_paths_eq_with_flavor(lhs: Path, rhs: Path, flavor: PathFlavor, /
             .None => return rhs_next is .None,
         }
     }
-    false
+    return false;
 }
 
 /| Orders `lhs` and `rhs` lexicographically by component stream under `flavor`.
@@ -1063,7 +1063,7 @@ pub(pkg) fn paths_cmp_with_flavor(lhs: Path, rhs: Path, flavor: PathFlavor, /): 
             .None => return if rhs_next is .Some(_) => .Less else .Equal,
         }
     }
-    .Equal
+    return .Equal;
 }
 
 /| Returns `true` if `base` is a component-wise prefix of `path` under `flavor`.
@@ -1080,7 +1080,7 @@ pub(pkg) fn starts_with_with_flavor(path: Path, base: Path, flavor: PathFlavor, 
             return false;
         }
     }
-    true
+    return true;
 }
 
 /| Returns `true` if `child` is a component-wise suffix of `path` under `flavor`.
@@ -1097,7 +1097,7 @@ pub(pkg) fn ends_with_with_flavor(path: Path, child: Path, flavor: PathFlavor, /
             return false;
         }
     }
-    true
+    return true;
 }
 
 /| Strips component-wise `base` from `path` under `flavor`, returning `.Some(rest)` or `.None`.
@@ -1115,7 +1115,7 @@ pub(pkg) fn strip_prefix_with_flavor(path: Path, base: Path, flavor: PathFlavor,
         }
     }
     let (start_off, end_off) = iter_unconsumed_bounds(self_it);
-    .Some(Path { bytes: subslice_u8(path.bytes, start_off, end_off) })
+    return .Some(Path { bytes: subslice_u8(path.bytes, start_off, end_off) });
 }
 
 // ---------------- Join & Lexical Normalization ----------------
@@ -1251,12 +1251,12 @@ fn plan_join_with_flavor(base: &[u8], child: &[u8], flavor: PathFlavor, /): Join
             .Windows,
             is_base_verbatim,
         );
-    JoinPlan {
+    return JoinPlan {
         head: base,
         sep: b'\\',
         has_sep: need_sep,
         tail: child,
-    }
+    };
 }
 
 /| Appends `child` onto `buf` using explicit `flavor` semantics.
@@ -1295,7 +1295,7 @@ pub(pkg) fn pop_with_flavor(buf: &mut PathBuf, flavor: PathFlavor, /): bool {
         path_buf_truncate_raw(buf, par.len());
         return true;
     }
-    false
+    return false;
 }
 
 /| Joins `base` and `child` into an owned `PathBuf` under explicit `flavor` semantics.
@@ -1318,7 +1318,7 @@ pub(pkg) fn join_with_flavor(base: Path, child: Path, flavor: PathFlavor, /): Pa
     path_buf_try_push_bytes(&mut out, plan.tail) catch {
         panic("Path.join out of memory");
     };
-    out
+    return out;
 }
 
 /| Joins `base` and `child` directly inside `arena` under explicit `flavor` semantics.
@@ -1361,11 +1361,11 @@ pub(pkg) fn join_in_with_flavor(
             );
         }
     }
-    Path {
+    return Path {
         bytes: unsafe {
             @slice_from_raw_parts(dst_ptr as *u8, total_len)
         },
-    }
+    };
 }
 
 /| Writes the canonical serialized bytes of `pref` into `out` `PathBuf`.
@@ -1485,7 +1485,7 @@ pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): Pa
     var overflow_segs = Vec[(usize, usize)].new();
     var seg_count: usize = 0;
 
-    let raw_base_addr = raw.as_ptr() as usize;
+    let raw_base_addr = raw.as_ptr().addr();
     var comps: ComponentsIter = components_with_flavor(path, flavor);
     while comps.next() is .Some(comp) {
         match comp {
@@ -1523,7 +1523,7 @@ pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): Pa
                 }
             },
             .Normal(seg_bytes) => {
-                let seg_off: usize = (seg_bytes.as_ptr() as usize) -% raw_base_addr;
+                let seg_off: usize = (seg_bytes.as_ptr().addr()) -% raw_base_addr;
                 let seg_len: usize = seg_bytes.len();
                 if seg_count < INLINE_NORM_SEG_CAP {
                     write_inline_norm_seg(&mut inline_segs, seg_count, (seg_off, seg_len));
@@ -1577,7 +1577,7 @@ pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): Pa
             panic("Path.normalize_lexical out of memory");
         };
     }
-    out
+    return out;
 }
 
 /| Purely lexical normalization writing its result directly into `arena` (`0` escape ties to `path`).
@@ -1682,7 +1682,7 @@ fn is_dos_reserved_bytes(comp: &[u8], /): bool {
                 == b'T'
             and byte_at(comp, 6) == b'$';
     }
-    false
+    return false;
 }
 
 /| Inspects the leading byte sequence at `bytes[pos..]` and returns `(valid_utf8_len, invalid_skip_len)`.
@@ -1827,9 +1827,9 @@ fn lossy_utf8_in_arena(arena: &mut Arena, bytes: &[u8], slash_backslash: bool, /
             read_pos +%= skip_n;
         }
     }
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(@slice_from_raw_parts(dst_ptr as *u8, out_len))
-    }
+    };
 }
 
 /| Converts `path` lossily to UTF-8 in `arena`, replacing Windows `\` separators with `/` when `flavor == .Windows`.
@@ -1845,7 +1845,7 @@ pub(pkg) fn to_slash_lossy_with_flavor_in(
     } else {
         false
     };
-    lossy_utf8_in_arena(arena, path.bytes, is_win_non_verbatim)
+    return lossy_utf8_in_arena(arena, path.bytes, is_win_non_verbatim);
 }
 
 // ------------------ WTF-8 <-> UTF-16LE Codec ------------------
@@ -1937,8 +1937,8 @@ pub(super) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!W
                 return .Err(.BufferTooSmall);
             }
             let adj: u32 = cp32 -% 0x1_0000_u32;
-            write_u16_at(out_u16, out_idx, (0xD800_u32 | (adj >> 10_u32)) as u16);
-            write_u16_at(out_u16, out_idx +% 1, (0xDC00_u32 | (adj & 0x3FF_u32)) as u16);
+            write_u16_at(out_u16, out_idx, (0xD800_u32 | (adj >> 10_u32)) as% u16);
+            write_u16_at(out_u16, out_idx +% 1, (0xDC00_u32 | (adj & 0x3FF_u32)) as% u16);
             out_idx +%= 2;
             prev_was_high_surrogate = false;
             i +%= 4;
@@ -1946,7 +1946,7 @@ pub(super) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!W
             return .Err(.InvalidWtf8);
         }
     }
-    .Ok(out_idx)
+    return .Ok(out_idx);
 }
 
 /| Computes the exact WTF-8 byte length required to transcode `wtf16` losslessly.
@@ -1973,7 +1973,7 @@ pub(super) fn wtf8_len_for_wtf16(wtf16: &[u16], /): usize {
         }
         i +%= 1;
     }
-    byte_len
+    return byte_len;
 }
 
 /| Transcodes `wtf16` (including unpaired UTF-16 surrogates) into canonical WTF-8 inside `out_wtf8`, returning bytes written.
@@ -1996,12 +1996,14 @@ pub(super) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize
                 let cp32: u32 = 0x1_0000_u32
                     +% ((((unit0 as u32) -% 0xD800_u32) << 10_u32) | ((unit1 as u32) -% 0xDC00_u32));
                 unsafe {
-                    dst_ptr.add(out_idx).write((0xF0_u32 | (cp32 >> 18_u32)) as u8);
+                    dst_ptr.add(out_idx).write((0xF0_u32 | (cp32 >> 18_u32)) as% u8);
                     dst_ptr
                         .add(out_idx +% 1)
-                        .write((0x80_u32 | ((cp32 >> 12_u32) & 0x3F_u32)) as u8);
-                    dst_ptr.add(out_idx +% 2).write((0x80_u32 | ((cp32 >> 6_u32) & 0x3F_u32)) as u8);
-                    dst_ptr.add(out_idx +% 3).write((0x80_u32 | (cp32 & 0x3F_u32)) as u8);
+                        .write((0x80_u32 | ((cp32 >> 12_u32) & 0x3F_u32)) as% u8);
+                    dst_ptr
+                        .add(out_idx +% 2)
+                        .write((0x80_u32 | ((cp32 >> 6_u32) & 0x3F_u32)) as% u8);
+                    dst_ptr.add(out_idx +% 3).write((0x80_u32 | (cp32 & 0x3F_u32)) as% u8);
                 }
                 out_idx +%= 4;
                 i +%= 2;
@@ -2013,7 +2015,7 @@ pub(super) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize
                 break;
             }
             unsafe {
-                dst_ptr.add(out_idx).write(unit0 as u8);
+                dst_ptr.add(out_idx).write(unit0 as% u8);
             }
             out_idx +%= 1;
         } else if unit0 <= 0x7FF_u16 {
@@ -2021,8 +2023,8 @@ pub(super) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize
                 break;
             }
             unsafe {
-                dst_ptr.add(out_idx).write((0xC0_u16 | (unit0 >> 6_u16)) as u8);
-                dst_ptr.add(out_idx +% 1).write((0x80_u16 | (unit0 & 0x3F_u16)) as u8);
+                dst_ptr.add(out_idx).write((0xC0_u16 | (unit0 >> 6_u16)) as% u8);
+                dst_ptr.add(out_idx +% 1).write((0x80_u16 | (unit0 & 0x3F_u16)) as% u8);
             }
             out_idx +%= 2;
         } else {
@@ -2030,15 +2032,15 @@ pub(super) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize
                 break;
             }
             unsafe {
-                dst_ptr.add(out_idx).write((0xE0_u16 | (unit0 >> 12_u16)) as u8);
-                dst_ptr.add(out_idx +% 1).write((0x80_u16 | ((unit0 >> 6_u16) & 0x3F_u16)) as u8);
-                dst_ptr.add(out_idx +% 2).write((0x80_u16 | (unit0 & 0x3F_u16)) as u8);
+                dst_ptr.add(out_idx).write((0xE0_u16 | (unit0 >> 12_u16)) as% u8);
+                dst_ptr.add(out_idx +% 1).write((0x80_u16 | ((unit0 >> 6_u16) & 0x3F_u16)) as% u8);
+                dst_ptr.add(out_idx +% 2).write((0x80_u16 | (unit0 & 0x3F_u16)) as% u8);
             }
             out_idx +%= 3;
         }
         i +%= 1;
     }
-    out_idx
+    return out_idx;
 }
 
 /| Decodes UTF-16/WTF-16 `wtf16` directly into an owned 24-byte SSO `PathBuf` (`0` heap allocs when `<= 23` WTF-8 bytes).
@@ -2054,22 +2056,22 @@ pub(super) fn decode_wtf16_to_path_buf(wtf16: &[u16], /): PathBuf {
             @slice_from_raw_parts_mut(&raw mut inline_out.raw_bytes[0], PATH_INLINE_CAP)
         };
         let written: usize = decode_wtf16_to_wtf8(wtf16, dst_inline);
-        inline_out.raw_bytes[23] = written as u8;
+        inline_out.raw_bytes[23] = written as% u8;
         return inline_out;
     }
     var heap_out = PathBuf.with_capacity(needed);
     var heap_cur: HeapRepr = unsafe {
-        @ptr_read(&raw heap_out.raw_bytes as *HeapRepr)
+        @ptr_read((&raw heap_out.raw_bytes).cast[HeapRepr]())
     };
     let dst_slice: &mut [u8] = unsafe {
         @slice_from_raw_parts_mut(heap_cur.ptr, needed)
     };
     let written: usize = decode_wtf16_to_wtf8(wtf16, dst_slice);
-    heap_cur.len = written as u32;
+    heap_cur.len = written as% u32;
     unsafe {
-        @ptr_write(&raw mut heap_out.raw_bytes as *mut HeapRepr, heap_cur);
+        @ptr_write((&raw mut heap_out.raw_bytes).cast[HeapRepr](), heap_cur);
     }
-    heap_out
+    return heap_out;
 }
 
 /| Decodes UTF-16/WTF-16 `wtf16` directly into `arena`, returning a borrowed `Path`.
@@ -2086,16 +2088,17 @@ pub(super) fn decode_wtf16_in_arena(arena: &mut Arena, wtf16: &[u16], /): Path {
         @slice_from_raw_parts_mut(dst_ptr, needed)
     };
     let written: usize = decode_wtf16_to_wtf8(wtf16, dst_mut);
-    Path {
+    return Path {
         bytes: unsafe {
             @slice_from_raw_parts(dst_ptr as *u8, written)
         },
-    }
+    };
 }
 
 /| Converts UTF-16 ASCII letter `code_unit` to uppercase (`a..=z` → `A..=Z`).
 fn u16_ascii_upper(code_unit: u16, /): u16 {
-    if code_unit >= 0x0061_u16 and code_unit <= 0x007A_u16 => code_unit & ~0x0020_u16 else code_unit
+    return if code_unit >= 0x0061_u16 and code_unit <= 0x007A_u16 => code_unit & ~0x0020_u16
+        else code_unit;
 }
 
 /| Returns `true` if UTF-16 path segment `comp` matches a DOS reserved device stem (including `COM¹..³` and `LPT¹..³`).
@@ -2177,7 +2180,7 @@ pub(pkg) fn is_dos_reserved_wtf16(comp: &[u16], /): bool {
             )
                 == 0x0024_u16;
     }
-    false
+    return false;
 }
 
 /| Returns `true` if Win32 UTF-16 `wpath` requires `\\?\` extended-length promotion (`>= 248` `WCHAR`s, DOS stem, or trailing space/dot).
@@ -2241,7 +2244,7 @@ pub(pkg) fn should_promote_verbatim_win32(wpath: &[u16], /): bool {
         }
         idx +%= 1;
     }
-    false
+    return false;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -2249,14 +2252,14 @@ pub(pkg) fn should_promote_verbatim_win32(wpath: &[u16], /): bool {
 /| Returns `true` if `byte_val` is a valid path component separator on the active target OS.
 @inline @no_alloc @no_panic
 pub fn is_separator(byte_val: u8, /): bool {
-    is_sep_for_flavor(byte_val, ACTIVE_FLAVOR, false)
+    return is_sep_for_flavor(byte_val, ACTIVE_FLAVOR, false);
 }
 
 impl Path {
     /| Wraps `source` (`str`, `&[u8]`, or `Path`) in a zero-allocation `Path` view.
     @no_alloc @no_panic
     pub fn new[S: str | &[u8] | Path](source: S, /): Path {
-        Path { bytes: source.as_bytes() }
+        return Path { bytes: source.as_bytes() };
     }
 
     /| Wraps raw OS / WTF-8 `bytes` in a zero-allocation `Path` view.
@@ -2281,17 +2284,17 @@ impl Path {
                 },
             );
         }
-        .None
+        return .None;
     }
 
     /| Converts `self` into an `arena`-allocated UTF-8 `str`, replacing unpaired WTF-8 / invalid bytes with `U+FFFD`.
     pub fn to_str_lossy_in(self, arena: &mut Arena, /): str {
-        lossy_utf8_in_arena(arena, self.bytes, false)
+        return lossy_utf8_in_arena(arena, self.bytes, false);
     }
 
     /| Converts `self` into an `arena`-allocated UTF-8 `str` with platform separators normalized to `'/'`.
     pub fn to_slash_lossy_in(self, arena: &mut Arena, /): str {
-        to_slash_lossy_with_flavor_in(self, arena, ACTIVE_FLAVOR)
+        return to_slash_lossy_with_flavor_in(self, arena, ACTIVE_FLAVOR);
     }
 
     /| Returns the byte length of `self`.
@@ -2305,7 +2308,7 @@ impl Path {
     /| Returns `true` if `self` is fully qualified without consulting the current working directory or drive.
     @no_alloc @no_panic
     pub fn is_absolute(self): bool {
-        is_absolute_with_flavor(self, ACTIVE_FLAVOR)
+        return is_absolute_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Returns `true` if `self` is not fully qualified (`not self.is_absolute()`).
@@ -2315,7 +2318,7 @@ impl Path {
     /| Returns `true` if `self` has an explicit or implicit root directory.
     @no_alloc @no_panic
     pub fn has_root(self): bool {
-        has_root_with_flavor(self, ACTIVE_FLAVOR)
+        return has_root_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Returns the leading Windows `PathPrefix`, or `.None` on POSIX/WASI or unprefixed Windows paths.
@@ -2324,13 +2327,13 @@ impl Path {
         if parse_prefix_for_flavor(self.bytes, ACTIVE_FLAVOR) is .Some((pref, _, _)) {
             return .Some(pref);
         }
-        .None
+        return .None;
     }
 
     /| Returns `self` without its final component, or `.None` when `self` terminates at a root, prefix, or empty path.
     @no_alloc @no_panic
     pub fn parent(self): Path? {
-        parent_with_flavor(self, ACTIVE_FLAVOR)
+        return parent_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Returns an iterator yielding `self`, `self.parent()`, … up to the root or empty path.
@@ -2340,13 +2343,13 @@ impl Path {
     /| Returns the final normal component of `self` as `&[u8]`, or `.None` if `self` ends in `..`, `.`, or root.
     @no_alloc @no_panic
     pub fn file_name(self): &[u8]? {
-        file_name_with_flavor(self, ACTIVE_FLAVOR)
+        return file_name_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Returns `self.file_name()` as `str` when valid UTF-8, or `.None`.
     @no_alloc @no_panic
     pub fn file_name_str(self): str? {
-        bytes_opt_to_str(self.file_name())
+        return bytes_opt_to_str(self.file_name());
     }
 
     /| Returns `self.file_name()` stripped of its final `.ext` suffix, or `.None` when `file_name()` is `.None`.
@@ -2356,13 +2359,13 @@ impl Path {
             let (stem, _) = split_stem_and_ext(name);
             return .Some(stem);
         }
-        .None
+        return .None;
     }
 
     /| Returns `self.file_stem()` as `str` when valid UTF-8, or `.None`.
     @no_alloc @no_panic
     pub fn file_stem_str(self): str? {
-        bytes_opt_to_str(self.file_stem())
+        return bytes_opt_to_str(self.file_stem());
     }
 
     /| Returns the extension bytes after the final non-leading `.` of `self.file_name()`, or `.None`.
@@ -2372,47 +2375,47 @@ impl Path {
             let (_, ext_opt) = split_stem_and_ext(name);
             return ext_opt;
         }
-        .None
+        return .None;
     }
 
     /| Returns `self.extension()` as `str` when valid UTF-8, or `.None`.
     @no_alloc @no_panic
     pub fn extension_str(self): str? {
-        bytes_opt_to_str(self.extension())
+        return bytes_opt_to_str(self.extension());
     }
 
     /| Returns `true` if `base` matches a component-wise prefix of `self`.
     @no_alloc @no_panic
     pub fn starts_with[P: str | Path](self, base: P, /): bool {
-        starts_with_with_flavor(self, Path { bytes: base.as_bytes() }, ACTIVE_FLAVOR)
+        return starts_with_with_flavor(self, Path { bytes: base.as_bytes() }, ACTIVE_FLAVOR);
     }
 
     /| Returns `true` if `child` matches a component-wise suffix of `self`.
     @no_alloc @no_panic
     pub fn ends_with[P: str | Path](self, child: P, /): bool {
-        ends_with_with_flavor(self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR)
+        return ends_with_with_flavor(self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR);
     }
 
     /| Strips component-wise prefix `base` from `self`, returning `.Some(remaining)` or `.None`.
     @no_alloc @no_panic
     pub fn strip_prefix[P: str | Path](self, base: P, /): Path? {
-        strip_prefix_with_flavor(self, Path { bytes: base.as_bytes() }, ACTIVE_FLAVOR)
+        return strip_prefix_with_flavor(self, Path { bytes: base.as_bytes() }, ACTIVE_FLAVOR);
     }
 
     /| Returns a double-ended zero-allocation iterator over `self`'s lexical `Component`s.
     @no_alloc @no_panic
     pub fn components(self): ComponentsIter {
-        components_with_flavor(self, ACTIVE_FLAVOR)
+        return components_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Joins `self` with `child` into an owned 24-byte SSO `PathBuf` (`0` heap allocs when result `<= 23` bytes).
     pub fn join[P: str | Path](self, child: P, /): PathBuf {
-        join_with_flavor(self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR)
+        return join_with_flavor(self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR);
     }
 
     /| Joins `self` with `child` directly inside `arena`, returning an `arena`-backed `Path`.
     pub fn join_in[P: str | Path](self, arena: &mut Arena, child: P, /): Path {
-        join_in_with_flavor(arena, self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR)
+        return join_in_with_flavor(arena, self, Path { bytes: child.as_bytes() }, ACTIVE_FLAVOR);
     }
 
     /| Returns a new `PathBuf` with `self.file_name()` replaced by `name`.
@@ -2422,24 +2425,24 @@ impl Path {
             _ = out.pop();
         }
         push_with_flavor(&mut out, Path { bytes: name.as_bytes() }, ACTIVE_FLAVOR);
-        out
+        return out;
     }
 
     /| Returns a new `PathBuf` with `self.extension()` replaced by `ext` (or stripped when `ext` is `""`).
     pub fn with_extension(self, ext: str, /): PathBuf {
         var out: PathBuf = self.to_path_buf();
         _ = out.set_extension(ext);
-        out
+        return out;
     }
 
     /| Purely lexical `.` / `..` and separator normalization (`EffectCapabilityMask == PURE` aside from `PathBuf` growth).
     pub fn normalize_lexical(self): PathBuf {
-        normalize_lexical_with_flavor(self, ACTIVE_FLAVOR)
+        return normalize_lexical_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Purely lexical `.` / `..` and separator normalization allocated inside `arena`.
     pub fn normalize_lexical_in(self, arena: &mut Arena, /): Path {
-        normalize_lexical_in_with_flavor(arena, self, ACTIVE_FLAVOR)
+        return normalize_lexical_in_with_flavor(arena, self, ACTIVE_FLAVOR);
     }
 
     /| Returns `true` if any non-verbatim normal component of `self` carries a Windows DOS reserved stem (`CON`, `NUL`, `COM1..³`, etc.).
@@ -2454,7 +2457,7 @@ impl Path {
                 return true;
             }
         }
-        false
+        return false;
     }
 
     /| Copies `self` into an owned 24-byte SSO `PathBuf` (`0` heap allocs when `self.len() <= 23`).
@@ -2480,16 +2483,16 @@ impl Path {
         var out = PathBuf { raw_bytes: [0_u8; 24] };
         unsafe {
             @ptr_write(
-                &raw mut out.raw_bytes as *mut HeapRepr,
+                (&raw mut out.raw_bytes).cast[HeapRepr](),
                 (ActivePtrOps {}).pack_heap(
                     raw_buf,
                     handle,
-                    init_len as u32,
-                    PATH_HEAP_FLAG_U32 | (init_cap as u32),
+                    init_len as% u32,
+                    PATH_HEAP_FLAG_U32 | (init_cap as% u32),
                 ),
             );
         }
-        out
+        return out;
     }
 }
 
@@ -2501,7 +2504,7 @@ impl PathBuf {
     /| Constructs an empty inline `PathBuf` (`[0_u8; 24]`; `0` allocations).
     @inline @no_alloc @no_panic
     pub fn new(): PathBuf {
-        PathBuf { raw_bytes: [0_u8; 24] }
+        return PathBuf { raw_bytes: [0_u8; 24] };
     }
 
     /| Constructs an owned `PathBuf` copying `source` (`0` heap allocs when `<= 23` bytes).
@@ -2520,11 +2523,11 @@ impl PathBuf {
             var static_out = PathBuf { raw_bytes: [0_u8; 24] };
             unsafe {
                 @ptr_write(
-                    &raw mut static_out.raw_bytes as *mut HeapRepr,
+                    (&raw mut static_out.raw_bytes).cast[HeapRepr](),
                     (ActivePtrOps {}).pack_heap(
-                        static_bytes.as_ptr() as *mut u8,
+                        static_bytes.as_ptr().cast_mut(),
                         AllocatorHandle { raw_tagged_ptr: 2_usize },
-                        static_bytes.len() as u32,
+                        static_bytes.len() as% u32,
                         PATH_HEAP_FLAG_U32,
                     ),
                 );
@@ -2539,7 +2542,7 @@ impl PathBuf {
             var arena_empty = PathBuf { raw_bytes: [0_u8; 24] };
             unsafe {
                 @ptr_write(
-                    &raw mut arena_empty.raw_bytes as *mut HeapRepr,
+                    (&raw mut arena_empty.raw_bytes).cast[HeapRepr](),
                     (ActivePtrOps {}).pack_heap(
                         dangling_u8_ptr(),
                         alloc,
@@ -2564,16 +2567,16 @@ impl PathBuf {
         var out = PathBuf { raw_bytes: [0_u8; 24] };
         unsafe {
             @ptr_write(
-                &raw mut out.raw_bytes as *mut HeapRepr,
+                (&raw mut out.raw_bytes).cast[HeapRepr](),
                 (ActivePtrOps {}).pack_heap(
                     ptr,
                     alloc,
-                    len as u32,
-                    PATH_HEAP_FLAG_U32 | (cap as u32),
+                    len as% u32,
+                    PATH_HEAP_FLAG_U32 | (cap as% u32),
                 ),
             );
         }
-        out
+        return out;
     }
 
     /| Constructs a `PathBuf` immediately in `HeapRepr` mode backed by `arena` (`cap = 64` bytes by default).
@@ -2593,16 +2596,16 @@ impl PathBuf {
         var out = PathBuf { raw_bytes: [0_u8; 24] };
         unsafe {
             @ptr_write(
-                &raw mut out.raw_bytes as *mut HeapRepr,
+                (&raw mut out.raw_bytes).cast[HeapRepr](),
                 (ActivePtrOps {}).pack_heap(
                     init_ptr,
                     handle,
                     0_u32,
-                    PATH_HEAP_FLAG_U32 | (cap as u32),
+                    PATH_HEAP_FLAG_U32 | (cap as% u32),
                 ),
             );
         }
-        out
+        return out;
     }
 
     /| Pre-allocates at least `cap` path bytes (staying inline when `cap <= 23`), panicking on `AllocError`.
@@ -2621,21 +2624,21 @@ impl PathBuf {
         var out = PathBuf { raw_bytes: [0_u8; 24] };
         unsafe {
             @ptr_write(
-                &raw mut out.raw_bytes as *mut HeapRepr,
+                (&raw mut out.raw_bytes).cast[HeapRepr](),
                 (ActivePtrOps {}).pack_heap(
                     ptr,
                     target_alloc,
                     0_u32,
-                    PATH_HEAP_FLAG_U32 | (cap as u32),
+                    PATH_HEAP_FLAG_U32 | (cap as% u32),
                 ),
             );
         }
-        out
+        return out;
     }
 
     /| Returns `true` when `self` currently stores its path bytes inline (`raw_bytes[23] < 0x80`).
     fn is_inline_repr(&self): bool {
-        (self.raw_bytes[23] & PATH_HEAP_FLAG_U8) == 0_u8
+        return (self.raw_bytes[23] & PATH_HEAP_FLAG_U8) == 0_u8;
     }
 
     /| Ensures non-inline `HeapRepr` with mutable capacity `>= required_len`, preserving `arena` handles.
@@ -2659,12 +2662,12 @@ impl PathBuf {
             }
             unsafe {
                 @ptr_write(
-                    &raw mut self.raw_bytes as *mut HeapRepr,
+                    (&raw mut self.raw_bytes).cast[HeapRepr](),
                     (ActivePtrOps {}).pack_heap(
                         new_ptr,
                         target_alloc,
-                        cur_len as u32,
-                        PATH_HEAP_FLAG_U32 | (next_cap as u32),
+                        cur_len as% u32,
+                        PATH_HEAP_FLAG_U32 | (next_cap as% u32),
                     ),
                 );
             }
@@ -2672,7 +2675,7 @@ impl PathBuf {
         }
 
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
         let old_cap = (heap.flagged_cap & PATH_CAP_MASK_U32) as usize;
         let is_rodata: bool = heap.alloc.raw_tagged_ptr == 2_usize;
@@ -2686,8 +2689,8 @@ impl PathBuf {
             old_cap +% (old_cap >> 1_usize)
         };
         let unclamped: usize = if grown < required_len => required_len else grown;
-        let next_cap: usize = if unclamped > (PATH_CAP_MASK_U32 as usize) => PATH_CAP_MASK_U32 as usize
-            else unclamped;
+        let max_cap = PATH_CAP_MASK_U32 as usize;
+        let next_cap: usize = if unclamped > max_cap => max_cap else unclamped;
 
         let target_alloc: AllocatorHandle = if is_rodata => context.allocator else heap.alloc;
         let new_ptr: *mut u8 = if is_rodata or old_cap == 0 {
@@ -2704,28 +2707,28 @@ impl PathBuf {
 
         unsafe {
             @ptr_write(
-                &raw mut self.raw_bytes as *mut HeapRepr,
+                (&raw mut self.raw_bytes).cast[HeapRepr](),
                 (ActivePtrOps {}).pack_heap(
                     new_ptr,
                     target_alloc,
                     heap.len,
-                    PATH_HEAP_FLAG_U32 | (next_cap as u32),
+                    PATH_HEAP_FLAG_U32 | (next_cap as% u32),
                 ),
             );
         }
-        .Ok(())
+        return .Ok(());
     }
 
     /| Borrows `self` as a zero-allocation `Path` view.
     @inline @no_alloc @no_panic
     pub fn as_path(&self): Path {
-        Path { bytes: self.as_bytes() }
+        return Path { bytes: self.as_bytes() };
     }
 
     /| Borrows `self` as raw OS / WTF-8 bytes `&[u8]`.
     @inline @no_alloc @no_panic
     pub fn as_os_bytes(&self): &[u8] {
-        self.as_bytes()
+        return self.as_bytes();
     }
 
     /| Borrows `self` as a contiguous byte slice `&[u8]`.
@@ -2738,17 +2741,17 @@ impl PathBuf {
             };
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
-        unsafe {
+        return unsafe {
             @slice_from_raw_parts(heap.ptr as *u8, heap.len as usize)
-        }
+        };
     }
 
     /| Borrows `self` as `str` when valid UTF-8 (`0` allocations), or returns `.None`.
     @inline @no_alloc @no_panic
     pub fn to_str(&self): str? {
-        self.as_path().to_str()
+        return self.as_path().to_str();
     }
 
     /| Returns the initialized path byte length of `self`.
@@ -2759,9 +2762,9 @@ impl PathBuf {
             return tag_byte as usize;
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
-        heap.len as usize
+        return heap.len as usize;
     }
 
     /| Returns the byte capacity of `self` (`23` when inline, `0` for `.rodata`, or heap/arena capacity).
@@ -2771,15 +2774,15 @@ impl PathBuf {
             return PATH_INLINE_CAP;
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
-        (heap.flagged_cap & PATH_CAP_MASK_U32) as usize
+        return (heap.flagged_cap & PATH_CAP_MASK_U32) as usize;
     }
 
     /| Returns `true` if `self` has byte length `0`.
     @inline @no_alloc @no_panic
     pub fn is_empty(&self): bool {
-        self.len() == 0
+        return self.len() == 0;
     }
 
     /| Reserves capacity for at least `additional` more path bytes, panicking on `AllocError`.
@@ -2808,7 +2811,7 @@ impl PathBuf {
     /| Truncates `self` to `self.as_path().parent()`, returning `true` if truncated or `false` at root/empty.
     @no_alloc @no_panic
     pub fn pop(&mut self): bool {
-        pop_with_flavor(self, ACTIVE_FLAVOR)
+        return pop_with_flavor(self, ACTIVE_FLAVOR);
     }
 
     /| Replaces `self.as_path().file_name()` with `name` (or appends `name` when `file_name()` is `.None`).
@@ -2856,7 +2859,7 @@ impl PathBuf {
                 panic("PathBuf.set_extension out of memory");
             };
         }
-        true
+        return true;
     }
 
     /| Resets `self` to empty (`""`) while retaining any allocated heap/arena capacity.
@@ -2866,11 +2869,11 @@ impl PathBuf {
             self.raw_bytes[23] = 0_u8;
         } else {
             var heap_cur: HeapRepr = unsafe {
-                @ptr_read(&raw self.raw_bytes as *HeapRepr)
+                @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
             };
             heap_cur.len = 0_u32;
             unsafe {
-                @ptr_write(&raw mut self.raw_bytes as *mut HeapRepr, heap_cur);
+                @ptr_write((&raw mut self.raw_bytes).cast[HeapRepr](), heap_cur);
             }
         }
     }
@@ -2892,7 +2895,7 @@ impl PathBuf {
             return copied;
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
         if heap.alloc.raw_tagged_ptr == 2_usize {
             let view: &[u8] = unsafe {
@@ -2903,9 +2906,9 @@ impl PathBuf {
         }
         let cap = (heap.flagged_cap & PATH_CAP_MASK_U32) as usize;
         @forget(own self);
-        unsafe {
+        return unsafe {
             ByteVec.from_raw_parts(heap.ptr, heap.len as usize, cap, heap.alloc)
-        }
+        };
     }
 
     /| Validates `self` as UTF-8 and transfers ownership into `String` in `O(1)`, or returns `.Err(own self)` intact.
@@ -2924,7 +2927,7 @@ impl PathBuf {
             return .Ok(own inline_str);
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
         if heap.alloc.raw_tagged_ptr == 2_usize {
             let ro_str: str = unsafe {
@@ -2937,10 +2940,10 @@ impl PathBuf {
             return .Ok(own out_ro);
         }
         let raw_vec: Vec[u8] = (own self).into_bytes();
-        match String.from_utf8(own raw_vec) {
+        return match String.from_utf8(own raw_vec) {
             .Ok(valid_out) => .Ok(own valid_out),
             .Err(_) => .Ok(String.new()),
-        }
+        };
     }
 }
 
@@ -2980,7 +2983,7 @@ impl ComponentsIter {
             );
             return .Some(classify_body_segment(seg, self.is_verbatim));
         }
-        .None
+        return .None;
     }
 
     /| Advances from the back and returns the final remaining `Component`, or `.None` when exhausted.
@@ -3017,14 +3020,14 @@ impl ComponentsIter {
                 return .Some(.Prefix(pref));
             }
         }
-        .None
+        return .None;
     }
 
     /| Returns the unconsumed sub-slice of the underlying path as a zero-allocation `Path`.
     @no_alloc @no_panic
     pub fn as_path(&self): Path {
         let (start_off, end_off) = iter_unconsumed_bounds(self.*);
-        Path { bytes: subslice_u8(self.*.raw, start_off, end_off) }
+        return Path { bytes: subslice_u8(self.*.raw, start_off, end_off) };
     }
 }
 
@@ -3036,7 +3039,7 @@ impl AncestorsIter {
             self.next_path = cur.parent();
             return .Some(cur);
         }
-        .None
+        return .None;
     }
 }
 
@@ -3045,7 +3048,7 @@ impl Display for StripPrefixError {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = self;
-        out.write_padded(b"prefix not found", spec)
+        return out.write_padded(b"prefix not found", spec);
     }
 }
 
@@ -3053,7 +3056,7 @@ impl Equatable for PathPrefix {
     /| Compares two `PathPrefix` values for structural equality.
     @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
-        cmp_path_prefix(self.*, other.*) == .Equal
+        return cmp_path_prefix(self.*, other.*) == .Equal;
     }
 }
 
@@ -3061,7 +3064,7 @@ impl Equatable for Component {
     /| Compares two `Component` values for structural equality.
     @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
-        are_components_eq(self.*, other.*)
+        return are_components_eq(self.*, other.*);
     }
 }
 
@@ -3071,7 +3074,7 @@ impl Equatable for Path {
     /| Compares two `Path` views component-by-component under active platform rules.
     @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
-        are_paths_eq_with_flavor(self.*, other.*, ACTIVE_FLAVOR)
+        return are_paths_eq_with_flavor(self.*, other.*, ACTIVE_FLAVOR);
     }
 }
 
@@ -3079,7 +3082,7 @@ impl Comparable for Path {
     /| Orders two `Path` views lexicographically by normalized component sequence.
     @no_alloc @no_panic
     pub fn cmp(&self, other: &Self, /): Ordering {
-        paths_cmp_with_flavor(self.*, other.*, ACTIVE_FLAVOR)
+        return paths_cmp_with_flavor(self.*, other.*, ACTIVE_FLAVOR);
     }
 }
 
@@ -3156,7 +3159,7 @@ impl Display for Path {
                 pos +%= skip_n;
             }
         }
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -3207,7 +3210,7 @@ impl Debug for Path {
                 }
             }
         }
-        out.write_bytes(b"\"")
+        return out.write_bytes(b"\"");
     }
 }
 
@@ -3217,7 +3220,7 @@ impl AutoDrop for PathBuf {
     pub fn drop(&mut self) {
         if (self.raw_bytes[23] & PATH_HEAP_FLAG_U8) != 0_u8 {
             let heap: HeapRepr = unsafe {
-                @ptr_read(&raw self.raw_bytes as *HeapRepr)
+                @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
             };
             let cap = (heap.flagged_cap & PATH_CAP_MASK_U32) as usize;
             if cap != 0 and not heap.alloc.is_arena_or_static() {
@@ -3232,7 +3235,7 @@ impl Default for PathBuf {
     /| Returns an empty inline `PathBuf`.
     @inline @no_alloc @no_panic
     pub fn default(): PathBuf {
-        PathBuf.new()
+        return PathBuf.new();
     }
 }
 
@@ -3244,12 +3247,12 @@ impl Clone for PathBuf {
             return PathBuf { raw_bytes: self.raw_bytes };
         }
         let heap: HeapRepr = unsafe {
-            @ptr_read(&raw self.raw_bytes as *HeapRepr)
+            @ptr_read((&raw self.raw_bytes).cast[HeapRepr]())
         };
         if heap.alloc.raw_tagged_ptr == 2_usize {
             return PathBuf { raw_bytes: self.raw_bytes };
         }
-        path_buf_from_slice(self.as_bytes())
+        return path_buf_from_slice(self.as_bytes());
     }
 }
 
@@ -3257,7 +3260,7 @@ impl Equatable for PathBuf {
     /| Compares two `PathBuf` values component-by-component via `as_path()`.
     @inline @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
-        self.as_path() == other.as_path()
+        return self.as_path() == other.as_path();
     }
 }
 
@@ -3265,7 +3268,7 @@ impl Comparable for PathBuf {
     /| Orders two `PathBuf` values component-by-component via `as_path()`.
     @inline @no_alloc @no_panic
     pub fn cmp(&self, other: &Self, /): Ordering {
-        self.as_path().cmp(&other.as_path())
+        return self.as_path().cmp(&other.as_path());
     }
 }
 
@@ -3281,7 +3284,7 @@ impl Display for PathBuf {
     /| Streams `self.as_path()` into `out` honoring `spec`.
     @inline @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
-        self.as_path().fmt(out, spec)
+        return self.as_path().fmt(out, spec);
     }
 }
 
@@ -3289,6 +3292,6 @@ impl Debug for PathBuf {
     /| Formats `self.as_path()` as an escaped debug path literal.
     @inline @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
-        self.as_path().fmt_debug(out, spec)
+        return self.as_path().fmt_debug(out, spec);
     }
 }

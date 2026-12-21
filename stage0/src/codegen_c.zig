@@ -27,6 +27,7 @@ const type_system = @import("type_system.zig");
 const query_db = @import("query_db.zig");
 const hir = @import("hir.zig");
 const mir = @import("mir.zig");
+const mir_vm = @import("mir_vm.zig");
 const codegen_abi = @import("codegen_abi.zig");
 const codegen_link = @import("codegen_link.zig");
 const codegen_dev_seam = @import("codegen_dev_seam.zig");
@@ -118,6 +119,20 @@ const ChunkThunkSpec = struct {
     elem_ty: TypeId,
     /// Return `TypeId` (`unit` or `unit!E`).
     ret_ty: TypeId,
+};
+
+/// Deduplicated read-only existential `dyn` vtable global descriptor (`_cx_dyn_vt_<vt_idx>`).
+const DynVtableSpec = struct {
+    /// Zero-based index into `CModuleEmitter.dyn_vtables` (`_cx_dyn_vt_<vt_idx>`).
+    vt_idx: u32,
+    /// Concrete pointee byte size (`word 0`).
+    size_bytes: u64,
+    /// Concrete pointee byte alignment (`word 1`).
+    align_bytes: u64,
+    /// Optional concrete pointee `TypeId` requiring `_cx_dyn_drop_<id>` glue (`word 2`).
+    drop_ty: ?TypeId = null,
+    /// Vtable method callable slots (`word 3 + k` = `method_k` `MirBody` index).
+    slots: []?u32,
 };
 
 /// Evaluated C expression or addressable lvalue produced by `MirPlace` projection lowering.
@@ -229,6 +244,12 @@ const CModuleEmitter = struct {
     c_abi_reify_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Ordered list of C-ABI `MirBody` indices requiring `_cx_cabi_reify_<idx>` bridge thunks.
     c_abi_reify_bodies: std.ArrayListUnmanaged(u32) = .empty,
+    /// Ordered list of deduplicated existential `dyn` vtables (`_cx_dyn_vt_<k>`).
+    dyn_vtables: std.ArrayListUnmanaged(DynVtableSpec) = .empty,
+    /// Set of `MirBody` indices requiring `_cx_dyn_shim_<idx>` type-erased `uint8_t *` receiver adapters.
+    dyn_shim_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Ordered list of `MirBody` indices requiring `_cx_dyn_shim_<idx>` adapters.
+    dyn_shim_bodies: std.ArrayListUnmanaged(u32) = .empty,
     /// Index of CoreX `main` in `input.bodies` if present (`null` for libraries).
     entry_main_body_idx: ?u32 = null,
     /// Whether any `MirBody` executes `ctx_get` or `ctx_set` (`SE-08`).
@@ -340,6 +361,14 @@ const CModuleEmitter = struct {
         self.closure_thunks.deinit(self.allocator);
         self.c_abi_reify_set.deinit(self.allocator);
         self.c_abi_reify_bodies.deinit(self.allocator);
+        for (self.dyn_vtables.items) |vt_spec| {
+            if (vt_spec.slots.len > 0) {
+                self.allocator.free(vt_spec.slots);
+            }
+        }
+        self.dyn_vtables.deinit(self.allocator);
+        self.dyn_shim_set.deinit(self.allocator);
+        self.dyn_shim_bodies.deinit(self.allocator);
     }
 
     /// Appends raw `text` to `self.out`.
@@ -400,6 +429,7 @@ const C99_RUNTIME_PREAMBLE: []const u8 =
     \\
     \\typedef void (*_cx_fn_slot_t)(void);
     \\typedef struct cx_str_s { uint8_t *ptr; uintptr_t len; } cx_str_t;
+    \\typedef struct cx_dyn_s { uint8_t *data_ptr; const uintptr_t *vtable_ptr; } cx_dyn_t;
     \\typedef struct cx_source_loc_data_s {
     \\    cx_str_t file;
     \\    cx_str_t fn_name;
@@ -1041,6 +1071,34 @@ const C99_ARITH_HELPERS: []const u8 =
     \\    }
     \\    return _cx_as_i128(_cx_f64_to_u128(tr_v));
     \\}
+    \\static inline int64_t _cx_f64_to_i64_sat(
+    \\    double val,
+    \\    double min_pow2,
+    \\    int64_t min_i,
+    \\    double max_excl_pow2,
+    \\    int64_t max_i
+    \\) {
+    \\    if (isnan(val)) return 0ll;
+    \\    if (val <= min_pow2) return min_i;
+    \\    if (val >= max_excl_pow2) return max_i;
+    \\    return (int64_t)trunc(val);
+    \\}
+    \\static inline uint64_t _cx_f64_to_u64_sat(double val, double max_excl_pow2, uint64_t max_u) {
+    \\    if (isnan(val) || val <= 0.0) return 0ull;
+    \\    if (val >= max_excl_pow2) return max_u;
+    \\    return (uint64_t)trunc(val);
+    \\}
+    \\static inline cx_u128 _cx_f64_to_u128_sat(double val) {
+    \\    if (isnan(val) || val <= 0.0) return _cx_u128_make(0ull, 0ull);
+    \\    if (val >= 0x1.0p128) return _cx_u128_make(0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull);
+    \\    return _cx_f64_to_u128(val);
+    \\}
+    \\static inline cx_i128 _cx_f64_to_i128_sat(double val) {
+    \\    if (isnan(val)) return _cx_i128_make(0ull, 0ull);
+    \\    if (val <= -0x1.0p127) return _cx_i128_make(0ull, 0x8000000000000000ull);
+    \\    if (val >= 0x1.0p127) return _cx_i128_make(0xFFFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull);
+    \\    return _cx_f64_to_i128(val);
+    \\}
     \\
 ;
 
@@ -1161,6 +1219,7 @@ const C99_FREESTANDING_PREAMBLE: []const u8 =
     \\
     \\typedef void (*_cx_fn_slot_t)(void);
     \\typedef struct cx_str_s { uint8_t *ptr; uintptr_t len; } cx_str_t;
+    \\typedef struct cx_dyn_s { uint8_t *data_ptr; const uintptr_t *vtable_ptr; } cx_dyn_t;
     \\typedef struct cx_source_loc_data_s {
     \\    cx_str_t file;
     \\    cx_str_t fn_name;
@@ -1969,6 +2028,10 @@ fn formatCType(emitter: *CModuleEmitter, raw_ty: TypeId) ![]u8 {
             unwrapped = slice_inner;
             break;
         }
+        if (emitter.input.pool.getDynTraitInner(unwrapped)) |dyn_inner| {
+            unwrapped = dyn_inner;
+            break;
+        }
         is_innermost_ptr_mut = cur_node.tag == .mut_ref_ty or
             (cur_node.tag == .raw_ptr_ty and cur_node.rhs != 0);
         const pointee_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(cur_node.lhs));
@@ -2034,6 +2097,7 @@ fn formatCType(emitter: *CModuleEmitter, raw_ty: TypeId) ![]u8 {
             else => {},
         }
         const inner_node = emitter.input.pool.getNode(unwrapped);
+        if (inner_node.tag == .dyn_trait_ty) break :blk "cx_dyn_t";
         if (inner_node.tag == .enum_ty) {
             if (emitter.input.pool.getEnumBackingIntType(unwrapped)) |backing_ty| {
                 const backing_info = (try resolveIntegerInfo(emitter, backing_ty)) orelse break :blk "uint8_t";
@@ -2489,7 +2553,9 @@ fn registerFmtTypeRecursive(emitter: *CModuleEmitter, raw_ty: TypeId, depth: u32
         const node = emitter.input.pool.getNode(ty);
         switch (node.tag) {
             .ref_ty, .mut_ref_ty, .bit_field_ty, .array_ty, .slice_ty, .optional_ty => {
-                try registerFmtTypeRecursive(emitter, TypeId.fromInt(node.lhs), depth + 1);
+                if (!emitter.input.pool.isDynTraitPointee(ty)) {
+                    try registerFmtTypeRecursive(emitter, TypeId.fromInt(node.lhs), depth + 1);
+                }
             },
             .soa_array_ty, .soa_slice_ty, .soa_vec_ty => {
                 const elem_struct = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
@@ -2841,7 +2907,8 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
                                     const hole_ty = if ((hole_node.tag == .ref_ty or
                                         hole_node.tag == .mut_ref_ty or
                                         hole_node.tag == .raw_ptr_ty) and
-                                        !emitter.input.pool.isSliceRefType(hole_ref_ty))
+                                        !emitter.input.pool.isSliceRefType(hole_ref_ty) and
+                                        !emitter.input.pool.isDynTraitPointee(hole_ref_ty))
                                         emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(hole_node.lhs))
                                     else
                                         hole_ref_ty;
@@ -2866,7 +2933,7 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
                         const ptr_ty = emitter.input.pool.unwrapUnderlyingType(
                             body_ptr.getInst(MirValueId.fromInt(drop_args[0])).type_id,
                         );
-                        if (!ptr_ty.isPrimitiveOrSentinel()) {
+                        if (!ptr_ty.isPrimitiveOrSentinel() and !emitter.input.pool.isDynTraitPointee(ptr_ty)) {
                             try registerDropTypeRecursive(
                                 emitter,
                                 TypeId.fromInt(emitter.input.pool.getNode(ptr_ty).lhs),
@@ -2874,6 +2941,9 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
                             );
                         }
                     }
+                } else if (ikind == .dyn_coerce) {
+                    const dyn_args = body_ptr.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+                    _ = try internDynVtableSpecC(emitter, body_ptr, dyn_args);
                 } else if (ikind == .soa_vec_clear) {
                     emitter.has_soa_vec = true;
                     const clr_args = body_ptr.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
@@ -2991,6 +3061,30 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
             try discoverTypeRecursive(emitter, call_site.ret_ty, 0);
             if (!call_site.direct_def_id.isNone() or !call_site.direct_symbol.isNone()) {
                 try maybeRegisterExternSymbol(emitter, call_site.direct_def_id, call_site.direct_symbol);
+            }
+        }
+    }
+
+    if (emitter.input.rodata_pool) |rpool| {
+        for (rpool.blobs.items) |rblob| {
+            for (rblob.relocs) |reloc| {
+                if (reloc.target_alloc.isNullOrNone()) continue;
+                switch (reloc.target_alloc.domain()) {
+                    .string_lit => {
+                        const str_raw = reloc.target_alloc.payloadIndex();
+                        if (!(try emitter.string_const_set.getOrPut(emitter.allocator, str_raw)).found_existing) {
+                            try emitter.string_const_ids.append(emitter.allocator, str_raw);
+                        }
+                    },
+                    .fn_or_none => {
+                        const fn_idx = reloc.target_alloc.payloadIndex();
+                        if (fn_idx < rpool.fn_targets.items.len) {
+                            const fn_target = rpool.fn_targets.items[fn_idx];
+                            try maybeRegisterExternSymbol(emitter, fn_target.def_id, fn_target.sym_idx);
+                        }
+                    },
+                    else => {},
+                }
             }
         }
     }
@@ -3125,6 +3219,79 @@ fn registerClosureThunk(
         .is_three_word = is_three_word,
     });
     try emitter.closure_thunk_map.put(emitter.allocator, key, thunk_idx);
+}
+
+/// Interns a deduplicated `DynVtableSpec` for a `.dyn_coerce` site and registers its `_cx_dyn_shim_*` bodies.
+fn internDynVtableSpecC(
+    emitter: *CModuleEmitter,
+    body: *const MirBody,
+    dyn_args: []const u32,
+) !?u32 {
+    if (dyn_args.len < 4) return null;
+    const size_bytes: u64 = extractConstUsizeFromBody(body, dyn_args[1]) orelse 0;
+    const align_bytes: u64 = extractConstUsizeFromBody(body, dyn_args[2]) orelse 1;
+    const raw_drop_ty: u64 = extractConstUsizeFromBody(body, dyn_args[3]) orelse 0;
+    var drop_ty: ?TypeId = null;
+    if (raw_drop_ty != 0 and raw_drop_ty <= std.math.maxInt(u32)) {
+        const resolved_drop_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(@intCast(raw_drop_ty)));
+        if (!(try isZeroSizedType(emitter, resolved_drop_ty))) {
+            try discoverTypeRecursive(emitter, resolved_drop_ty, 0);
+            try registerDropTypeRecursive(emitter, resolved_drop_ty, 0);
+            drop_ty = resolved_drop_ty;
+        }
+    }
+    const slot_count = dyn_args.len - 4;
+
+    var tmp_slots = try emitter.allocator.alloc(?u32, slot_count);
+    errdefer emitter.allocator.free(tmp_slots);
+    for (0..slot_count) |slot_i| {
+        const slot_val_raw = dyn_args[4 + slot_i];
+        var resolved_b: ?u32 = null;
+        if (slot_val_raw < body.insts.len) {
+            const slot_inst = body.insts.get(slot_val_raw);
+            if (slot_inst.op == .fn_addr) {
+                resolved_b = resolveBodyIndex(
+                    emitter,
+                    DefId.fromInt(slot_inst.operands.lhs),
+                    SymbolIndex.fromInt(slot_inst.operands.rhs),
+                );
+                if (resolved_b) |target_b| {
+                    if (!(try emitter.dyn_shim_set.getOrPut(emitter.allocator, target_b)).found_existing) {
+                        try emitter.dyn_shim_bodies.append(emitter.allocator, target_b);
+                    }
+                }
+            }
+        }
+        tmp_slots[slot_i] = resolved_b;
+    }
+
+    for (emitter.dyn_vtables.items) |existing| {
+        if (existing.size_bytes != size_bytes or
+            existing.align_bytes != align_bytes or
+            existing.drop_ty != drop_ty or
+            existing.slots.len != tmp_slots.len) continue;
+        var all_same = true;
+        for (existing.slots, tmp_slots) |ex_slot, cur_slot| {
+            if (ex_slot != cur_slot) {
+                all_same = false;
+                break;
+            }
+        }
+        if (all_same) {
+            emitter.allocator.free(tmp_slots);
+            return existing.vt_idx;
+        }
+    }
+
+    const vt_idx: u32 = @intCast(emitter.dyn_vtables.items.len);
+    try emitter.dyn_vtables.append(emitter.allocator, .{
+        .vt_idx = vt_idx,
+        .size_bytes = size_bytes,
+        .align_bytes = align_bytes,
+        .drop_ty = drop_ty,
+        .slots = tmp_slots,
+    });
+    return vt_idx;
 }
 
 // ------------- Composite Typedef & Data Emission --------------
@@ -3536,25 +3703,6 @@ fn emitRodataAndDevSeam(emitter: *CModuleEmitter, dev_seam_out: *?[]u8) !void {
                     "static const _cx_ty_{d} _cx_blob_slice_{d} = {{ (uint8_t *)_cx_empty_rodata, 0u }};\n",
                     .{ sl_ty.toU32(), rb_const.blob_id },
                 );
-            }
-        }
-    }
-
-    if (emitter.input.rodata_pool) |rpool| {
-        for (rpool.blobs.items, 0..) |rblob, r_idx| {
-            try emitter.print(
-                "static const uint8_t __attribute__((aligned({d}))) _cx_rodata_{d}[{d}u] = {{",
-                .{ @as(u32, 1) << @intCast(rblob.align_log2), r_idx, @max(rblob.bytes.len, 1) },
-            );
-            if (rblob.bytes.len == 0) {
-                try emitter.writeAll(" 0x00u };\n");
-            } else {
-                for (rblob.bytes, 0..) |byte_val, idx| {
-                    if (idx > 0) try emitter.writeAll(",");
-                    if (idx % RAW_BLOB_BYTES_PER_LINE == 0) try emitter.writeAll("\n   ");
-                    try emitter.print(" 0x{x:0>2}u", .{byte_val});
-                }
-                try emitter.writeAll("\n};\n");
             }
         }
     }
@@ -5623,6 +5771,9 @@ fn emitCallablePrototypesAndDrops(emitter: *CModuleEmitter) !void {
         if (ffi_meta.is_thread_local) {
             try emitter.writeAll("CX_THREAD_LOCAL ");
         }
+        if (glob_rec.kind == .const_sym or !ffi_meta.is_mut) {
+            try emitter.writeAll("const ");
+        }
         try emitter.print("{s} _cx_ext_glob_{d} __asm__(\"", .{ glob_c, glob_sym_idx.asInt() });
         if (emitter.cfg.target.os == .macos and ext_name.len > 0 and ext_name[0] != 0x01) {
             try emitter.writeAll("_");
@@ -5729,12 +5880,16 @@ fn emitCallablePrototypesAndDrops(emitter: *CModuleEmitter) !void {
         try emitter.writeAll("};\n");
     }
 
+    try emitRelocatedRodataPoolC(emitter);
+
     for (emitter.ordered_drop_types.items) |drop_ty| {
         if (try isZeroSizedType(emitter, drop_ty)) continue;
         const drop_c = try formatCType(emitter, drop_ty);
         defer emitter.allocator.free(drop_c);
         try emitter.print("static void _cx_drop_ty_{d}({s} *_self_ptr);\n", .{ drop_ty.toU32(), drop_c });
     }
+
+    try emitDynShimsAndVtablesC(emitter);
 
     for (emitter.ordered_eq_types.items) |eq_ty| {
         if (try isZeroSizedType(emitter, eq_ty)) continue;
@@ -5790,6 +5945,441 @@ fn emitCallablePrototypesAndDrops(emitter: *CModuleEmitter) !void {
     try emitter.writeAll("\n");
 }
 
+/// Returns the target C99 `section("…")` attribute for pointer-relocated read-only tables (`""` on COFF/Wasm).
+fn resolveRelRoSectionAttrC(target: TargetSpec) []const u8 {
+    return switch (target.os) {
+        .linux => "__attribute__((section(\".data.rel.ro\"))) ",
+        .macos => "__attribute__((section(\"__DATA_CONST,__const\"))) ",
+        else => "",
+    };
+}
+
+/// Formats the file-scope C99 `uintptr_t` address-constant initializer for a single `RodataReloc` entry.
+fn formatRodataRelocExprC(
+    emitter: *CModuleEmitter,
+    rpool: *const mir_vm.RodataPool,
+    reloc: mir_vm.RodataReloc,
+) ![]u8 {
+    if (reloc.target_alloc.isNullOrNone()) {
+        return emitter.allocator.dupe(u8, "0u");
+    }
+    return switch (reloc.target_alloc.domain()) {
+        .rodata_blob => blk_rb: {
+            const target_idx = reloc.target_alloc.payloadIndex();
+            if (reloc.target_byte_offset == 0) {
+                break :blk_rb std.fmt.allocPrint(
+                    emitter.allocator,
+                    "(uintptr_t)(&_cx_rodata_{d})",
+                    .{target_idx},
+                );
+            }
+            break :blk_rb std.fmt.allocPrint(
+                emitter.allocator,
+                "(uintptr_t)(((const uint8_t *)&_cx_rodata_{d}) + {d}u)",
+                .{ target_idx, reloc.target_byte_offset },
+            );
+        },
+        .string_lit => blk_str: {
+            const sym_id = SymbolId.fromInt(reloc.target_alloc.payloadIndex());
+            const str_bytes = emitter.input.interner.get(sym_id);
+            if (str_bytes.len == 0) {
+                break :blk_str emitter.allocator.dupe(u8, "(uintptr_t)_cx_empty_rodata");
+            }
+            if (reloc.target_byte_offset == 0) {
+                break :blk_str std.fmt.allocPrint(
+                    emitter.allocator,
+                    "(uintptr_t)_cx_str_bytes_{d}",
+                    .{sym_id.asInt()},
+                );
+            }
+            break :blk_str std.fmt.allocPrint(
+                emitter.allocator,
+                "(uintptr_t)(_cx_str_bytes_{d} + {d}u)",
+                .{ sym_id.asInt(), reloc.target_byte_offset },
+            );
+        },
+        .fn_or_none => blk_fn: {
+            const fn_idx = reloc.target_alloc.payloadIndex();
+            if (fn_idx >= rpool.fn_targets.items.len) {
+                break :blk_fn emitter.allocator.dupe(u8, "0u");
+            }
+            const fn_target = rpool.fn_targets.items[fn_idx];
+            if (resolveBodyIndex(emitter, fn_target.def_id, fn_target.sym_idx)) |target_b| {
+                break :blk_fn std.fmt.allocPrint(
+                    emitter.allocator,
+                    "(uintptr_t)(&{s})",
+                    .{emitter.body_c_names.items[target_b]},
+                );
+            }
+            if (!fn_target.sym_idx.isNone() and
+                fn_target.sym_idx.asInt() < emitter.input.sym_table.symbols.items.len)
+            {
+                const canon_sym = unwrapCanonicalSymC(emitter.input.sym_table, fn_target.sym_idx);
+                if (emitter.extern_global_sym_set.contains(canon_sym.asInt())) {
+                    break :blk_fn std.fmt.allocPrint(
+                        emitter.allocator,
+                        "(uintptr_t)(&_cx_ext_glob_{d})",
+                        .{canon_sym.asInt()},
+                    );
+                }
+                if (emitter.extern_sym_set.contains(canon_sym.asInt())) {
+                    break :blk_fn std.fmt.allocPrint(
+                        emitter.allocator,
+                        "(uintptr_t)(&_cx_ext_{d})",
+                        .{canon_sym.asInt()},
+                    );
+                }
+            }
+            break :blk_fn emitter.allocator.dupe(u8, "0u");
+        },
+        .vm_alloc => emitter.allocator.dupe(u8, "0u"),
+    };
+}
+
+/// Emits byte-array and pointer-relocated packed-struct `RodataPool` globals after callable prototypes (`ADR-26D`).
+fn emitRelocatedRodataPoolC(emitter: *CModuleEmitter) !void {
+    const rpool = emitter.input.rodata_pool orelse return;
+    if (rpool.blobs.items.len == 0) return;
+
+    const ptr_bytes: usize = emitter.cfg.target.ptrBytes();
+
+    // [1] Emit struct layouts and forward tentative declarations so mutual/forward `.rodata` pointers resolve:
+    for (rpool.blobs.items, 0..) |rblob, r_idx| {
+        const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
+        if (rblob.relocs.len == 0) {
+            try emitter.print(
+                "static const uint8_t __attribute__((aligned({d}))) _cx_rodata_{d}[{d}u];\n",
+                .{ align_bytes, r_idx, @max(rblob.bytes.len, 1) },
+            );
+            continue;
+        }
+        const sorted_relocs = try emitter.allocator.dupe(mir_vm.RodataReloc, rblob.relocs);
+        defer emitter.allocator.free(sorted_relocs);
+        std.mem.sort(mir_vm.RodataReloc, sorted_relocs, {}, struct {
+            /// Orders `RodataReloc` entries ascending by `byte_offset`.
+            fn lessThan(_: void, lhs_r: mir_vm.RodataReloc, rhs_r: mir_vm.RodataReloc) bool {
+                return lhs_r.byte_offset < rhs_r.byte_offset;
+            }
+        }.lessThan);
+
+        var has_sym_reloc = false;
+        for (sorted_relocs) |reloc| {
+            if (!reloc.target_alloc.isNullOrNone()) {
+                has_sym_reloc = true;
+                break;
+            }
+        }
+        try emitter.writeAll("#pragma pack(push, 1)\n");
+        if (align_bytes > 1) {
+            try emitter.print(
+                "struct __attribute__((packed, aligned({d}))) _cx_rodata_s_{d} {{\n",
+                .{ align_bytes, r_idx },
+            );
+        } else {
+            try emitter.print("struct __attribute__((packed)) _cx_rodata_s_{d} {{\n", .{r_idx});
+        }
+        var cursor: usize = 0;
+        var gap_idx: u32 = 0;
+        var rel_ord: u32 = 0;
+        for (sorted_relocs) |reloc| {
+            const rel_off: usize = reloc.byte_offset;
+            if (rel_off < cursor or rel_off + ptr_bytes > rblob.bytes.len) continue;
+            if (rel_off > cursor) {
+                try emitter.print("    uint8_t _g{d}[{d}u];\n", .{ gap_idx, rel_off - cursor });
+                gap_idx += 1;
+            }
+            try emitter.print("    uintptr_t _r{d};\n", .{rel_ord});
+            rel_ord += 1;
+            cursor = rel_off + ptr_bytes;
+        }
+        if (cursor < rblob.bytes.len) {
+            try emitter.print("    uint8_t _g{d}[{d}u];\n", .{ gap_idx, rblob.bytes.len - cursor });
+        } else if (rel_ord == 0 and gap_idx == 0) {
+            try emitter.writeAll("    uint8_t _g0[1u];\n");
+        }
+        try emitter.writeAll("};\n#pragma pack(pop)\n");
+        const sec_attr = if (has_sym_reloc) resolveRelRoSectionAttrC(emitter.cfg.target) else "";
+        try emitter.print(
+            "static const {s}struct _cx_rodata_s_{d} _cx_rodata_{d};\n",
+            .{ sec_attr, r_idx, r_idx },
+        );
+    }
+
+    // [2] Emit full constant definitions with relocated function and `.rodata` symbol addresses:
+    for (rpool.blobs.items, 0..) |rblob, r_idx| {
+        const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
+        if (rblob.relocs.len == 0) {
+            try emitter.print(
+                "static const uint8_t __attribute__((aligned({d}))) _cx_rodata_{d}[{d}u] = {{",
+                .{ align_bytes, r_idx, @max(rblob.bytes.len, 1) },
+            );
+            if (rblob.bytes.len == 0) {
+                try emitter.writeAll(" 0x00u };\n");
+            } else {
+                for (rblob.bytes, 0..) |byte_val, idx| {
+                    if (idx > 0) try emitter.writeAll(",");
+                    if (idx % RAW_BLOB_BYTES_PER_LINE == 0) try emitter.writeAll("\n   ");
+                    try emitter.print(" 0x{x:0>2}u", .{byte_val});
+                }
+                try emitter.writeAll("\n};\n");
+            }
+            continue;
+        }
+
+        const sorted_relocs = try emitter.allocator.dupe(mir_vm.RodataReloc, rblob.relocs);
+        defer emitter.allocator.free(sorted_relocs);
+        std.mem.sort(mir_vm.RodataReloc, sorted_relocs, {}, struct {
+            /// Orders `RodataReloc` entries ascending by `byte_offset`.
+            fn lessThan(_: void, lhs_r: mir_vm.RodataReloc, rhs_r: mir_vm.RodataReloc) bool {
+                return lhs_r.byte_offset < rhs_r.byte_offset;
+            }
+        }.lessThan);
+
+        var has_sym_reloc = false;
+        for (sorted_relocs) |reloc| {
+            if (!reloc.target_alloc.isNullOrNone()) {
+                has_sym_reloc = true;
+                break;
+            }
+        }
+        const sec_attr = if (has_sym_reloc) resolveRelRoSectionAttrC(emitter.cfg.target) else "";
+        try emitter.print(
+            "static const {s}struct _cx_rodata_s_{d} _cx_rodata_{d} = {{\n",
+            .{ sec_attr, r_idx, r_idx },
+        );
+        var cursor: usize = 0;
+        var emitted_fields: u32 = 0;
+        for (sorted_relocs) |reloc| {
+            const rel_off: usize = reloc.byte_offset;
+            if (rel_off < cursor or rel_off + ptr_bytes > rblob.bytes.len) continue;
+            if (rel_off > cursor) {
+                if (emitted_fields > 0) try emitter.writeAll(",\n");
+                try emitter.writeAll("    {");
+                for (rblob.bytes[cursor..rel_off], 0..) |byte_val, b_i| {
+                    if (b_i > 0) try emitter.writeAll(",");
+                    try emitter.print(" 0x{x:0>2}u", .{byte_val});
+                }
+                try emitter.writeAll(" }");
+                emitted_fields += 1;
+            }
+            if (emitted_fields > 0) try emitter.writeAll(",\n");
+            const rel_expr = try formatRodataRelocExprC(emitter, rpool, reloc);
+            defer emitter.allocator.free(rel_expr);
+            try emitter.print("    {s}", .{rel_expr});
+            emitted_fields += 1;
+            cursor = rel_off + ptr_bytes;
+        }
+        if (cursor < rblob.bytes.len) {
+            if (emitted_fields > 0) try emitter.writeAll(",\n");
+            try emitter.writeAll("    {");
+            for (rblob.bytes[cursor..], 0..) |byte_val, b_i| {
+                if (b_i > 0) try emitter.writeAll(",");
+                try emitter.print(" 0x{x:0>2}u", .{byte_val});
+            }
+            try emitter.writeAll(" }");
+            emitted_fields += 1;
+        } else if (emitted_fields == 0) {
+            try emitter.writeAll("    { 0x00u }");
+        }
+        try emitter.writeAll("\n};\n");
+    }
+}
+
+/// Emits type-erased `_cx_dyn_shim_<b_idx>` wrappers and deduplicated read-only `_cx_dyn_vt_<k>` globals (`ADR-31B`).
+fn emitDynShimsAndVtablesC(emitter: *CModuleEmitter) !void {
+    for (emitter.dyn_shim_bodies.items) |shim_b_idx| {
+        const target_body = &emitter.input.bodies[shim_b_idx];
+        const is_c_abi = isBodyCAbiBoundary(emitter, target_body);
+        const is_void_ret = try isZeroSizedType(emitter, target_body.ret_ty);
+        const ret_c = if (is_void_ret)
+            try emitter.allocator.dupe(u8, "void")
+        else
+            try formatCType(emitter, target_body.ret_ty);
+        defer emitter.allocator.free(ret_c);
+
+        try emitter.print("static {s} _cx_dyn_shim_{d}(uint8_t *_self_p", .{ ret_c, shim_b_idx });
+        var arg_i: u32 = 1;
+        while (arg_i < target_body.param_count and 1 + arg_i < target_body.locals.items.len) : (arg_i += 1) {
+            const loc_idx = 1 + arg_i;
+            const loc_decl = target_body.locals.items[loc_idx];
+            const p_mode = loc_decl.mode();
+            if (p_mode == .inout_mode or p_mode == .set_mode) {
+                if (try isZeroSizedType(emitter, loc_decl.type_id)) {
+                    try emitter.print(", uint8_t *_arg_{d}", .{loc_idx});
+                } else {
+                    const param_c = try formatCType(emitter, loc_decl.type_id);
+                    defer emitter.allocator.free(param_c);
+                    try emitter.print(", {s} *_arg_{d}", .{ param_c, loc_idx });
+                }
+            } else if (!(try isZeroSizedType(emitter, loc_decl.type_id))) {
+                const param_c = try formatCType(emitter, loc_decl.type_id);
+                defer emitter.allocator.free(param_c);
+                try emitter.print(", {s} _arg_{d}", .{ param_c, loc_idx });
+            }
+        }
+        try emitter.writeAll(") {\n    (void)_self_p;\n");
+
+        var has_self_c_arg = false;
+        if (target_body.param_count >= 1 and target_body.locals.items.len >= 2) {
+            const self_decl = target_body.locals.items[1];
+            const self_mode = self_decl.mode();
+            const self_ty = emitter.input.pool.unwrapUnderlyingType(self_decl.type_id);
+            if (self_mode == .inout_mode or self_mode == .set_mode) {
+                has_self_c_arg = true;
+                if (try isZeroSizedType(emitter, self_ty)) {
+                    try emitter.writeAll("    uint8_t *_s0 = _self_p;\n");
+                } else {
+                    const self_c = try formatCType(emitter, self_ty);
+                    defer emitter.allocator.free(self_c);
+                    try emitter.print("    {s} *_s0 = ({s} *)_self_p;\n", .{ self_c, self_c });
+                }
+            } else if (!(try isZeroSizedType(emitter, self_ty))) {
+                has_self_c_arg = true;
+                const abi_self_ty = if (is_c_abi) try unwrapTransparentCType(emitter, self_ty) else self_ty;
+                const abi_self_c = try formatCType(emitter, abi_self_ty);
+                defer emitter.allocator.free(abi_self_c);
+                const self_node = if (!self_ty.isPrimitiveOrSentinel())
+                    emitter.input.pool.getNode(self_ty)
+                else
+                    null;
+                const is_ptr_or_own_ptr = if (self_node) |sn| blk_own: {
+                    if ((sn.tag == .ref_ty or sn.tag == .mut_ref_ty or sn.tag == .raw_ptr_ty) and
+                        !emitter.input.pool.isSliceRefType(self_ty) and
+                        !emitter.input.pool.isDynTraitPointee(self_ty))
+                    {
+                        break :blk_own true;
+                    }
+                    const sym_idx = SymbolIndex.fromInt(sn.rhs);
+                    if (sn.tag == .struct_ty and !sym_idx.isNone() and
+                        sym_idx.asInt() < emitter.input.sym_table.symbols.items.len)
+                    {
+                        const self_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
+                        break :blk_own type_system.isStdCoreOrBuiltinSymbol(emitter.input.sym_table, self_sym) and
+                            std.mem.eql(u8, self_sym.name_text, "OwnPtr");
+                    }
+                    break :blk_own false;
+                } else false;
+                if (is_ptr_or_own_ptr) {
+                    try emitter.print(
+                        "    {s} _s0; memset(&_s0, 0, sizeof(_s0)); memcpy(&_s0, &_self_p, sizeof(_self_p));\n",
+                        .{abi_self_c},
+                    );
+                } else {
+                    try emitter.print(
+                        "    {s} _s0; memset(&_s0, 0, sizeof(_s0)); memcpy(&_s0, _self_p, sizeof(_s0));\n",
+                        .{abi_self_c},
+                    );
+                }
+            }
+        }
+
+        try emitter.writeAll("    ");
+        if (!is_void_ret) {
+            const abi_ret_ty = if (is_c_abi)
+                try unwrapTransparentCType(emitter, target_body.ret_ty)
+            else
+                target_body.ret_ty;
+            const abi_ret_c = try formatCType(emitter, abi_ret_ty);
+            defer emitter.allocator.free(abi_ret_c);
+            try emitter.print("{s} _dr = ", .{abi_ret_c});
+        }
+        if (emitter.input.is_dev_got_enabled) {
+            try emitter.print("((_cx_body_fn_t_{d})_cx_dev_got[{d}u])(", .{ shim_b_idx, shim_b_idx });
+        } else {
+            try emitter.print("{s}(", .{emitter.body_c_names.items[shim_b_idx]});
+        }
+        var emitted_args: u32 = 0;
+        if (has_self_c_arg) {
+            try emitter.writeAll("_s0");
+            emitted_args += 1;
+        }
+        arg_i = 1;
+        while (arg_i < target_body.param_count and 1 + arg_i < target_body.locals.items.len) : (arg_i += 1) {
+            const loc_idx = 1 + arg_i;
+            const loc_decl = target_body.locals.items[loc_idx];
+            const p_mode = loc_decl.mode();
+            if (p_mode == .inout_mode or p_mode == .set_mode) {
+                if (emitted_args > 0) try emitter.writeAll(", ");
+                try emitter.print("_arg_{d}", .{loc_idx});
+                emitted_args += 1;
+            } else if (!(try isZeroSizedType(emitter, loc_decl.type_id))) {
+                if (emitted_args > 0) try emitter.writeAll(", ");
+                if (is_c_abi) {
+                    const raw_arg_s = try std.fmt.allocPrint(emitter.allocator, "_arg_{d}", .{loc_idx});
+                    defer emitter.allocator.free(raw_arg_s);
+                    const unw_arg_s = try formatUnwrapTransparentExprC(emitter, loc_decl.type_id, raw_arg_s, 0);
+                    defer emitter.allocator.free(unw_arg_s);
+                    try emitter.writeAll(unw_arg_s);
+                } else {
+                    try emitter.print("_arg_{d}", .{loc_idx});
+                }
+                emitted_args += 1;
+            }
+        }
+        try emitter.writeAll(");\n");
+        if (!is_void_ret) {
+            if (is_c_abi) {
+                const wrapped_ret_s = try formatWrapTransparentExprC(emitter, target_body.ret_ty, "_dr", 0);
+                defer emitter.allocator.free(wrapped_ret_s);
+                try emitter.print("    return {s};\n", .{wrapped_ret_s});
+            } else {
+                try emitter.writeAll("    return _dr;\n");
+            }
+        }
+        try emitter.writeAll("}\n");
+    }
+
+    var emitted_dyn_drops: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer emitted_dyn_drops.deinit(emitter.allocator);
+    for (emitter.dyn_vtables.items) |vt_spec| {
+        if (vt_spec.drop_ty) |drop_ty| {
+            if (!emitter.drop_type_set.contains(drop_ty.toU32()) or (try isZeroSizedType(emitter, drop_ty))) continue;
+            if ((try emitted_dyn_drops.getOrPut(emitter.allocator, drop_ty.toU32())).found_existing) continue;
+            const drop_c = try formatCType(emitter, drop_ty);
+            defer emitter.allocator.free(drop_c);
+            try emitter.print(
+                "static void _cx_dyn_drop_{d}(uint8_t *_self_p) {{ _cx_drop_ty_{d}(({s} *)_self_p); }}\n",
+                .{ drop_ty.toU32(), drop_ty.toU32(), drop_c },
+            );
+        }
+    }
+
+    for (emitter.dyn_vtables.items) |vt_spec| {
+        const has_drop_fn = if (vt_spec.drop_ty) |drop_ty|
+            emitter.drop_type_set.contains(drop_ty.toU32()) and !(try isZeroSizedType(emitter, drop_ty))
+        else
+            false;
+        var has_fn_slot = has_drop_fn;
+        if (!has_fn_slot) {
+            for (vt_spec.slots) |slot_opt| {
+                if (slot_opt != null) {
+                    has_fn_slot = true;
+                    break;
+                }
+            }
+        }
+        const sec_attr = if (has_fn_slot) resolveRelRoSectionAttrC(emitter.cfg.target) else "";
+        const total_words = 3 + vt_spec.slots.len;
+        try emitter.print(
+            "static const {s}uintptr_t _cx_dyn_vt_{d}[{d}u] = {{ (uintptr_t){d}ull, (uintptr_t){d}ull",
+            .{ sec_attr, vt_spec.vt_idx, total_words, vt_spec.size_bytes, vt_spec.align_bytes },
+        );
+        if (has_drop_fn) {
+            try emitter.print(", (uintptr_t)(&_cx_dyn_drop_{d})", .{vt_spec.drop_ty.?.toU32()});
+        } else {
+            try emitter.writeAll(", 0u");
+        }
+        for (vt_spec.slots) |slot_opt| {
+            if (slot_opt) |target_b| {
+                try emitter.print(", (uintptr_t)(&_cx_dyn_shim_{d})", .{target_b});
+            } else {
+                try emitter.writeAll(", 0u");
+            }
+        }
+        try emitter.writeAll(" };\n");
+    }
+}
+
 /// Computes total coroutine frame size and alignment including C99 `_fmt_*` / `_stmp_*` / `_ctx_snap_*` scratch slots.
 fn computeCoroFrameTotalAndAlignC(
     emitter: *CModuleEmitter,
@@ -5834,7 +6424,8 @@ fn computeCoroFrameTotalAndAlignC(
                                     const is_ptr_arg = (hole_node.tag == .ref_ty or
                                         hole_node.tag == .mut_ref_ty or
                                         hole_node.tag == .raw_ptr_ty) and
-                                        !emitter.input.pool.isSliceRefType(hole_ref_ty);
+                                        !emitter.input.pool.isSliceRefType(hole_ref_ty) and
+                                        !emitter.input.pool.isDynTraitPointee(hole_ref_ty);
                                     if (!is_ptr_arg and !(try isZeroSizedType(emitter, hole_ref_ty))) {
                                         const h_lay = try emitter.resolver.resolveType(hole_ref_ty);
                                         const h_al = @max(h_lay.alignBytes(), 8);
@@ -6723,7 +7314,12 @@ fn emitFmtHelperDefinition(emitter: *CModuleEmitter, fmt_ty: TypeId) !void {
     switch (node.tag) {
         .ref_ty, .mut_ref_ty => {
             const pointee_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
-            if (emitter.input.pool.isSliceRefType(fmt_ty)) {
+            if (emitter.input.pool.isDynTraitPointee(fmt_ty)) {
+                try emitter.writeAll(
+                    "    uintptr_t _pv = 0u; memcpy(&_pv, _val_p, sizeof(_pv));\n" ++
+                        "    _cx_rt_fmt_ptr_spec(_out_b, _pv, _spec_lo, _spec_hi);\n}\n",
+                );
+            } else if (emitter.input.pool.isSliceRefType(fmt_ty)) {
                 try emitter.print(
                     "    if (((_spec_lo >> 27) & 0xFu) == 9u) {{\n" ++
                         "        uintptr_t _pv = 0u; memcpy(&_pv, _val_p, sizeof(_pv));\n" ++
@@ -7234,7 +7830,9 @@ fn lowerPlaceC(emitter: *CModuleEmitter, body: *const MirBody, place_id: PlaceId
         switch (proj.kind) {
             .deref => {
                 active_downcast = null;
-                if (!emitter.input.pool.isSliceRefType(cur_ty)) {
+                if (!emitter.input.pool.isSliceRefType(cur_ty) and
+                    !emitter.input.pool.isDynTraitPointee(cur_ty))
+                {
                     const next_expr = try std.fmt.allocPrint(emitter.allocator, "(*({s}))", .{cur_expr});
                     emitter.allocator.free(cur_expr);
                     cur_expr = next_expr;
@@ -8011,7 +8609,8 @@ fn emitMirBody(emitter: *CModuleEmitter, body_idx: u32, body: *const MirBody) !v
                                     const is_ptr_arg = (hole_node.tag == .ref_ty or
                                         hole_node.tag == .mut_ref_ty or
                                         hole_node.tag == .raw_ptr_ty) and
-                                        !emitter.input.pool.isSliceRefType(hole_ref_ty);
+                                        !emitter.input.pool.isSliceRefType(hole_ref_ty) and
+                                        !emitter.input.pool.isDynTraitPointee(hole_ref_ty);
                                     if (!is_ptr_arg and !(try isZeroSizedType(emitter, hole_ref_ty))) {
                                         const hole_c = try formatCType(emitter, hole_ref_ty);
                                         defer emitter.allocator.free(hole_c);
@@ -8228,7 +8827,8 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
                                     const is_ptr_arg = (hole_node.tag == .ref_ty or
                                         hole_node.tag == .mut_ref_ty or
                                         hole_node.tag == .raw_ptr_ty) and
-                                        !emitter.input.pool.isSliceRefType(hole_ref_ty);
+                                        !emitter.input.pool.isSliceRefType(hole_ref_ty) and
+                                        !emitter.input.pool.isDynTraitPointee(hole_ref_ty);
                                     if (!is_ptr_arg and !(try isZeroSizedType(emitter, hole_ref_ty))) {
                                         const hole_lay = try emitter.resolver.resolveType(hole_ref_ty);
                                         extra_cursor = std.mem.alignForward(
@@ -8503,7 +9103,25 @@ fn emitMirInstC(
                 .int_val => |ival| {
                     if (try isZeroSizedType(emitter, inst.type_id)) return;
                     const u_bits: u128 = @bitCast(ival);
-                    const info = (try resolveIntegerInfo(emitter, inst.type_id)) orelse return;
+                    if (emitter.input.pool.isDynTraitPointee(inst.type_id)) {
+                        const raw_addr: u64 = @truncate(u_bits);
+                        try emitter.print(
+                            "    _v_{d} = (cx_dyn_t){{ (uint8_t *)((uintptr_t){d}ull), NULL }};\n",
+                            .{ dst_raw, raw_addr },
+                        );
+                        return;
+                    }
+                    const info = (try resolveIntegerInfo(emitter, inst.type_id)) orelse {
+                        const val_c = try formatCType(emitter, inst.type_id);
+                        defer emitter.allocator.free(val_c);
+                        if (std.mem.endsWith(u8, val_c, "*")) {
+                            try emitter.print(
+                                "    _v_{d} = ({s})((uintptr_t){d}ull);\n",
+                                .{ dst_raw, val_c, @as(u64, @truncate(u_bits)) },
+                            );
+                        }
+                        return;
+                    };
                     if (info.bits == 128) {
                         const lo_w: u64 = @truncate(u_bits);
                         const hi_w: u64 = @truncate(u_bits >> 64);
@@ -9059,17 +9677,19 @@ fn emitMirInstC(
                             const sym_ty = emitter.input.pool.unwrapUnderlyingType(sym_rec.type_id);
                             const inst_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
                             const inst_node = emitter.input.pool.getNode(inst_ty);
-                            const is_addr_of_sym = (inst_node.tag == .ref_ty or inst_node.tag == .mut_ref_ty) and
+                            const is_addr_of_sym = (inst_node.tag == .ref_ty or
+                                inst_node.tag == .mut_ref_ty or
+                                inst_node.tag == .raw_ptr_ty) and
                                 emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(inst_node.lhs)) == sym_ty;
                             if (!is_addr_of_sym) {
                                 if (!(try isZeroSizedType(emitter, inst.type_id))) {
                                     try emitter.print(
-                                        "    memcpy(&_v_{d}, _cx_rodata_{d}, sizeof(_v_{d}));\n",
+                                        "    memcpy(&_v_{d}, &_cx_rodata_{d}, sizeof(_v_{d}));\n",
                                         .{ dst_raw, r_idx, dst_raw },
                                     );
                                 }
                             } else {
-                                try emitter.print("    _v_{d} = ({s})_cx_rodata_{d};\n", .{ dst_raw, fn_c, r_idx });
+                                try emitter.print("    _v_{d} = ({s})(&_cx_rodata_{d});\n", .{ dst_raw, fn_c, r_idx });
                             }
                             return;
                         }
@@ -9080,7 +9700,9 @@ fn emitMirInstC(
                     const sym_ty = emitter.input.pool.unwrapUnderlyingType(glob_rec.type_id);
                     const inst_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
                     const inst_node = emitter.input.pool.getNode(inst_ty);
-                    const is_addr_of_sym = (inst_node.tag == .ref_ty or inst_node.tag == .mut_ref_ty) and
+                    const is_addr_of_sym = (inst_node.tag == .ref_ty or
+                        inst_node.tag == .mut_ref_ty or
+                        inst_node.tag == .raw_ptr_ty) and
                         emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(inst_node.lhs)) == sym_ty;
                     if (!is_addr_of_sym) {
                         if (!(try isZeroSizedType(emitter, inst.type_id))) {
@@ -9192,6 +9814,8 @@ fn emitMirInstC(
                         (dst_node.tag == .slice_ty or dst_node.tag == .soa_slice_ty or
                             emitter.input.pool.isSliceRefType(dst_unwrapped)))
                     {
+                        try emitter.print("    _v_{d} = {s};\n", .{ dst_raw, lv.expr_str });
+                    } else if (p_node.tag == .dyn_trait_ty and emitter.input.pool.isDynTraitPointee(dst_unwrapped)) {
                         try emitter.print("    _v_{d} = {s};\n", .{ dst_raw, lv.expr_str });
                     } else if ((p_node.tag == .array_ty or p_node.tag == .soa_array_ty) and
                         resolveSliceRefPointee(emitter, dst_unwrapped) != null)
@@ -9430,6 +10054,13 @@ fn formatAlignedVarEqExprC(
         }
         return emitter.allocator.dupe(u8, "0u");
     }
+    if (emitter.input.pool.isDynTraitPointee(ty)) {
+        return std.fmt.allocPrint(
+            emitter.allocator,
+            "(((({s}).data_ptr == ({s}).data_ptr && ({s}).vtable_ptr == ({s}).vtable_ptr)) ? 1u : 0u)",
+            .{ lhs_var, rhs_var, lhs_var, rhs_var },
+        );
+    }
     return switch (node.tag) {
         .ref_ty, .mut_ref_ty, .raw_ptr_ty, .fn_ty => std.fmt.allocPrint(
             emitter.allocator,
@@ -9503,7 +10134,10 @@ fn emitBinOpC(
         return;
     }
 
-    if (!op_ty.isPrimitiveOrSentinel() and !emitter.input.pool.isSliceRefType(op_ty)) {
+    if (!op_ty.isPrimitiveOrSentinel() and
+        !emitter.input.pool.isSliceRefType(op_ty) and
+        !emitter.input.pool.isDynTraitPointee(op_ty))
+    {
         const op_tag = emitter.input.pool.getNode(op_ty).tag;
         if (op_tag == .ref_ty or op_tag == .mut_ref_ty or op_tag == .raw_ptr_ty or op_tag == .fn_ty) {
             const cmp_op = switch (kind) {
@@ -10013,6 +10647,48 @@ fn emitUnaryOpC(
                 );
             }
         },
+        .float_to_int_sat_signed => {
+            const dst_info = (try resolveIntegerInfo(emitter, dst_ty)) orelse return;
+            if (dst_info.bits <= 64) {
+                const shift_exp: u16 = dst_info.bits - 1;
+                const min_u: u64 = @as(u64, 1) << @intCast(shift_exp);
+                const min_i: i64 = if (dst_info.bits == 64)
+                    std.math.minInt(i64)
+                else
+                    -@as(i64, @intCast(min_u));
+                const max_i: i64 = if (dst_info.bits == 64)
+                    std.math.maxInt(i64)
+                else
+                    @as(i64, @intCast(min_u - 1));
+                try emitter.print(
+                    "    _v_{d} = ({s})_cx_f64_to_i64_sat((double)_v_{d}, -0x1.0p{d}, ({d}ll - 1ll), 0x1.0p{d}, {d}ll);\n",
+                    .{ dst_raw, dst_c, s_raw, shift_exp, min_i + 1, shift_exp, max_i },
+                );
+            } else {
+                try emitter.print(
+                    "    _v_{d} = _cx_f64_to_i128_sat((double)_v_{d});\n",
+                    .{ dst_raw, s_raw },
+                );
+            }
+        },
+        .float_to_int_sat_unsigned => {
+            const dst_info = (try resolveIntegerInfo(emitter, dst_ty)) orelse return;
+            if (dst_info.bits <= 64) {
+                const max_u: u64 = if (dst_info.bits == 64)
+                    std.math.maxInt(u64)
+                else
+                    (@as(u64, 1) << @intCast(dst_info.bits)) - 1;
+                try emitter.print(
+                    "    _v_{d} = ({s})_cx_f64_to_u64_sat((double)_v_{d}, 0x1.0p{d}, {d}ull);\n",
+                    .{ dst_raw, dst_c, s_raw, dst_info.bits, max_u },
+                );
+            } else {
+                try emitter.print(
+                    "    _v_{d} = _cx_f64_to_u128_sat((double)_v_{d});\n",
+                    .{ dst_raw, s_raw },
+                );
+            }
+        },
         .float_promote, .float_demote => {
             try emitter.print("    _v_{d} = ({s})_v_{d};\n", .{ dst_raw, dst_c, s_raw });
         },
@@ -10023,10 +10699,27 @@ fn emitUnaryOpC(
                 emitter.input.pool.isSliceRefType(src_ty);
             const dst_is_fat = unwrapped_dst == .str_ty or dst_node.tag == .slice_ty or dst_node.tag == .soa_slice_ty or
                 emitter.input.pool.isSliceRefType(unwrapped_dst);
+            const src_is_dyn_fat = emitter.input.pool.isDynTraitPointee(src_ty);
+            const dst_is_dyn_fat = emitter.input.pool.isDynTraitPointee(unwrapped_dst);
             const src_is_thin_ptr = (src_node.tag == .ref_ty or src_node.tag == .mut_ref_ty or src_node.tag == .raw_ptr_ty) and
-                !emitter.input.pool.isSliceRefType(src_ty);
+                !emitter.input.pool.isSliceRefType(src_ty) and
+                !src_is_dyn_fat;
             const dst_is_thin_ptr = (dst_node.tag == .ref_ty or dst_node.tag == .mut_ref_ty or dst_node.tag == .raw_ptr_ty) and
-                !emitter.input.pool.isSliceRefType(unwrapped_dst);
+                !emitter.input.pool.isSliceRefType(unwrapped_dst) and
+                !dst_is_dyn_fat;
+
+            if (src_is_dyn_fat and dst_is_dyn_fat) {
+                try emitter.print("    _v_{d} = _v_{d};\n", .{ dst_raw, s_raw });
+                return;
+            }
+            if (src_is_dyn_fat and (dst_is_thin_ptr or dst_node.tag == .fn_ty)) {
+                try emitter.print("    _v_{d} = ({s})_v_{d}.data_ptr;\n", .{ dst_raw, dst_c, s_raw });
+                return;
+            }
+            if (src_is_dyn_fat and !dst_is_fat and (try resolveIntegerInfo(emitter, unwrapped_dst)) != null) {
+                try emitter.print("    _v_{d} = ({s})((uintptr_t)_v_{d}.data_ptr);\n", .{ dst_raw, dst_c, s_raw });
+                return;
+            }
 
             if (src_is_thin_ptr and dst_is_fat) {
                 const p_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(src_node.lhs));
@@ -10225,7 +10918,10 @@ fn emitAggregateMakeC(
         },
         .array_elems => {
             const elems = body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
-            const arr_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            var arr_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            if (!arr_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(arr_ty).tag == .bit_field_ty) {
+                arr_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(emitter.input.pool.getNode(arr_ty).lhs));
+            }
             const arr_node = emitter.input.pool.getNode(arr_ty);
             if (arr_node.tag == .soa_array_ty) {
                 const elem_struct = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(arr_node.lhs));
@@ -10304,21 +11000,31 @@ fn emitAggregateMakeC(
                         try std.fmt.allocPrint(emitter.allocator, "_v_{d}._pay", .{dst_raw});
                     defer emitter.allocator.free(pay_access);
                     const raw_arg0_ty = body.getInst(MirValueId.fromInt(args[0])).type_id;
-                    const arg0_ty = emitter.input.pool.unwrapUnderlyingType(raw_arg0_ty);
-                    const pay_tag = emitter.input.pool.getTag(var_pay_ty);
-                    const act_tag = emitter.input.pool.getTag(arg0_ty);
-                    const is_single_pay = arg_len == 1 and
-                        (arg0_ty == var_pay_ty or
-                            (pay_tag == .future_ty and act_tag == .future_ty) or
-                            (pay_tag == .closure_ty and act_tag == .closure_ty));
-                    if (is_single_pay) {
+                    if (arg_len == 1) {
                         const arg0_str = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{args[0]});
                         defer emitter.allocator.free(arg0_str);
                         try emitTypedValueAssignC(emitter, "    ", pay_access, var_pay_ty, arg0_str, raw_arg0_ty);
                     } else {
+                        const tup_elems = if (emitter.input.pool.getTag(var_pay_ty) == .tuple_ty)
+                            emitter.input.pool.getTupleElements(var_pay_ty)
+                        else
+                            &[_]u32{};
                         for (args, 0..) |sub_raw, sub_i| {
-                            if (!(try isZeroSizedType(emitter, body.getInst(MirValueId.fromInt(sub_raw)).type_id))) {
-                                try emitter.print("    {s}._f{d} = _v_{d};\n", .{ pay_access, sub_i, sub_raw });
+                            const sub_src_ty = body.getInst(MirValueId.fromInt(sub_raw)).type_id;
+                            const sub_dst_ty = if (sub_i < tup_elems.len)
+                                emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(tup_elems[sub_i]))
+                            else
+                                emitter.input.pool.unwrapUnderlyingType(sub_src_ty);
+                            if (!(try isZeroSizedType(emitter, sub_dst_ty))) {
+                                const lhs_fld = try std.fmt.allocPrint(
+                                    emitter.allocator,
+                                    "{s}._f{d}",
+                                    .{ pay_access, sub_i },
+                                );
+                                defer emitter.allocator.free(lhs_fld);
+                                const rhs_val = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{sub_raw});
+                                defer emitter.allocator.free(rhs_val);
+                                try emitTypedValueAssignC(emitter, "    ", lhs_fld, sub_dst_ty, rhs_val, sub_src_ty);
                             }
                         }
                     }
@@ -10573,43 +11279,43 @@ fn emitAggregateMakeC(
     }
 }
 
-/// Classification of C11/GNU `__atomic_*` memory-order clamping rules.
+/// Classification of C11/GNU `__atomic_*` memory-order clamping rules (`ADR-26F` 5-variant `0..4`).
 const AtomicOrderSlotKind = enum {
-    /// `@atomic_fence` and `@atomic_rmw_*`: all 5 C11 memory models valid (`Consume -> Acquire`).
+    /// `@atomic_fence` and `@atomic_rmw_*`: all 5 C11 memory models valid (`0..4`).
     fence_or_rmw,
-    /// `@atomic_load`: `Release` -> `Relaxed` and `AcqRel` -> `Acquire` per C11 `atomic_load_explicit`.
+    /// `@atomic_load`: `Release` (`2`) -> `Relaxed` and `AcqRel` (`3`) -> `Acquire` per C11 `atomic_load_explicit`.
     load_op,
-    /// `@atomic_store`: `Consume`/`Acquire` -> `Relaxed` and `AcqRel` -> `Release` per C11 `atomic_store_explicit`.
+    /// `@atomic_store`: `Acquire` (`1`) -> `Relaxed` and `AcqRel` (`3`) -> `Release` per C11 `atomic_store_explicit`.
     store_op,
 };
 
-/// Resolves the compile-time `__ATOMIC_*` macro name for CoreX `MemoryOrder` code `0..5` (`null` if `> 5`).
+/// Resolves the compile-time `__ATOMIC_*` macro name for CoreX `MemoryOrder` code `0..4` (`null` if `> 4`).
 fn resolveAtomicOrderMacroC(order_code: u64, slot_kind: AtomicOrderSlotKind) ?[]const u8 {
     return switch (slot_kind) {
         .fence_or_rmw => switch (order_code) {
             0 => "__ATOMIC_RELAXED",
-            1, 2 => "__ATOMIC_ACQUIRE",
-            3 => "__ATOMIC_RELEASE",
-            4 => "__ATOMIC_ACQ_REL",
-            5 => "__ATOMIC_SEQ_CST",
+            1 => "__ATOMIC_ACQUIRE",
+            2 => "__ATOMIC_RELEASE",
+            3 => "__ATOMIC_ACQ_REL",
+            4 => "__ATOMIC_SEQ_CST",
             else => null,
         },
         .load_op => switch (order_code) {
-            0, 3 => "__ATOMIC_RELAXED",
-            1, 2, 4 => "__ATOMIC_ACQUIRE",
-            5 => "__ATOMIC_SEQ_CST",
+            0, 2 => "__ATOMIC_RELAXED",
+            1, 3 => "__ATOMIC_ACQUIRE",
+            4 => "__ATOMIC_SEQ_CST",
             else => null,
         },
         .store_op => switch (order_code) {
-            0, 1, 2 => "__ATOMIC_RELAXED",
-            3, 4 => "__ATOMIC_RELEASE",
-            5 => "__ATOMIC_SEQ_CST",
+            0, 1 => "__ATOMIC_RELAXED",
+            2, 3 => "__ATOMIC_RELEASE",
+            4 => "__ATOMIC_SEQ_CST",
             else => null,
         },
     };
 }
 
-/// Emits a single-order `__atomic_*` statement with constant fast-path and `0..5` runtime switch fallback.
+/// Emits a single-order `__atomic_*` statement with constant fast-path and `0..4` runtime switch fallback.
 fn emitSingleOrderAtomicStmtC(
     emitter: *CModuleEmitter,
     body: *const MirBody,
@@ -10631,7 +11337,7 @@ fn emitSingleOrderAtomicStmtC(
     }
     try emitter.print("    switch ((uint32_t)_v_{d}) {{\n", .{order_vid});
     var ord_code: u64 = 0;
-    while (ord_code <= 5) : (ord_code += 1) {
+    while (ord_code <= 4) : (ord_code += 1) {
         try emitter.print(
             "    case {d}u: {s}{s}); break;\n",
             .{ ord_code, stmt_prefix, resolveAtomicOrderMacroC(ord_code, slot_kind).? },
@@ -10645,14 +11351,14 @@ fn resolveCmpxchgOrderMacrosC(
     succ_code: u64,
     fail_code: u64,
 ) ?struct { succ_macro: []const u8, fail_macro: []const u8 } {
-    if (succ_code > 5 or fail_code > 5) return null;
-    if (fail_code == 5) {
+    if (succ_code > 4 or fail_code > 4) return null;
+    if (fail_code == 4) {
         return .{ .succ_macro = "__ATOMIC_SEQ_CST", .fail_macro = "__ATOMIC_SEQ_CST" };
     }
-    if (fail_code == 1 or fail_code == 2 or fail_code == 4) {
+    if (fail_code == 1 or fail_code == 3) {
         const succ_m = switch (succ_code) {
-            0, 1, 2 => "__ATOMIC_ACQUIRE",
-            3, 4 => "__ATOMIC_ACQ_REL",
+            0, 1 => "__ATOMIC_ACQUIRE",
+            2, 3 => "__ATOMIC_ACQ_REL",
             else => "__ATOMIC_SEQ_CST",
         };
         return .{ .succ_macro = succ_m, .fail_macro = "__ATOMIC_ACQUIRE" };
@@ -10749,7 +11455,9 @@ fn emitIntrinsicOpC(
             const ref_node = emitter.input.pool.getNode(ref_ty);
             const is_thin_ptr = (ref_node.tag == .ref_ty or
                 ref_node.tag == .mut_ref_ty or
-                ref_node.tag == .raw_ptr_ty) and !emitter.input.pool.isSliceRefType(ref_ty);
+                ref_node.tag == .raw_ptr_ty) and
+                !emitter.input.pool.isSliceRefType(ref_ty) and
+                !emitter.input.pool.isDynTraitPointee(ref_ty);
             const val_ty = if (is_thin_ptr)
                 emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(ref_node.lhs))
             else
@@ -11177,7 +11885,7 @@ fn emitIntrinsicOpC(
             const val_c = try formatCType(emitter, val_ty);
             defer emitter.allocator.free(val_c);
             const tmp_id = emitter.nextTempId();
-            const const_succ: ?u64 = if (args.len >= 4) extractConstUsizeFromBody(body, args[3]) else 5;
+            const const_succ: ?u64 = if (args.len >= 4) extractConstUsizeFromBody(body, args[3]) else 4;
             const const_fail: ?u64 = if (args.len >= 5) extractConstUsizeFromBody(body, args[4]) else (const_succ orelse null);
             const weak_expr: []u8 = if (args.len >= 6) blk_wk: {
                 if (extractConstWeakFromBody(body, args[5])) |is_wk| {
@@ -11205,7 +11913,7 @@ fn emitIntrinsicOpC(
                 const succ_expr = if (args.len >= 4)
                     try std.fmt.allocPrint(emitter.allocator, "((uint32_t)_v_{d})", .{args[3]})
                 else
-                    try emitter.allocator.dupe(u8, "5u");
+                    try emitter.allocator.dupe(u8, "4u");
                 defer emitter.allocator.free(succ_expr);
                 const fail_expr = if (args.len >= 5)
                     try std.fmt.allocPrint(emitter.allocator, "((uint32_t)_v_{d})", .{args[4]})
@@ -11214,7 +11922,7 @@ fn emitIntrinsicOpC(
                 defer emitter.allocator.free(fail_expr);
                 try emitter.print(
                     "    {{ uint32_t _cso_{d} = {s}; uint32_t _cfo_{d} = {s}; bool _cwk_{d} = {s}; " ++
-                        "if (_cso_{d} > 5u || _cfo_{d} > 5u) _cx_rt_trap(3u); " ++
+                        "if (_cso_{d} > 4u || _cfo_{d} > 4u) _cx_rt_trap(3u); " ++
                         "{s} _cexp_{d} = _v_{d}; bool _cok_{d} = false;\n",
                     .{
                         tmp_id, succ_expr, tmp_id, fail_expr, tmp_id,  weak_expr,
@@ -11222,26 +11930,26 @@ fn emitIntrinsicOpC(
                     },
                 );
                 try emitter.print(
-                    "      if (_cfo_{d} == 5u) {{ _cok_{d} = __atomic_compare_exchange_n(" ++
+                    "      if (_cfo_{d} == 4u) {{ _cok_{d} = __atomic_compare_exchange_n(" ++
                         "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }} " ++
-                        "else if (_cfo_{d} == 1u || _cfo_{d} == 2u || _cfo_{d} == 4u) {{\n" ++
-                        "        if (_cso_{d} == 5u) _cok_{d} = __atomic_compare_exchange_n(" ++
+                        "else if (_cfo_{d} == 1u || _cfo_{d} == 3u) {{\n" ++
+                        "        if (_cso_{d} == 4u) _cok_{d} = __atomic_compare_exchange_n(" ++
                         "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);\n" ++
-                        "        else if (_cso_{d} >= 3u) _cok_{d} = __atomic_compare_exchange_n(" ++
+                        "        else if (_cso_{d} >= 2u) _cok_{d} = __atomic_compare_exchange_n(" ++
                         "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n" ++
                         "        else _cok_{d} = __atomic_compare_exchange_n(" ++
                         "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);\n" ++
                         "      }} else {{\n",
                     .{
-                        tmp_id,  tmp_id,  args[0], tmp_id, args[2], tmp_id,
-                        tmp_id,  tmp_id,  tmp_id,  tmp_id, tmp_id,  args[0],
-                        tmp_id,  args[2], tmp_id,  tmp_id, tmp_id,  args[0],
-                        tmp_id,  args[2], tmp_id,  tmp_id, args[0], tmp_id,
-                        args[2], tmp_id,
+                        tmp_id,  tmp_id, args[0], tmp_id,  args[2], tmp_id,
+                        tmp_id,  tmp_id, tmp_id,  tmp_id,  args[0], tmp_id,
+                        args[2], tmp_id, tmp_id,  tmp_id,  args[0], tmp_id,
+                        args[2], tmp_id, tmp_id,  args[0], tmp_id,  args[2],
+                        tmp_id,
                     },
                 );
                 var succ_ord: u64 = 0;
-                while (succ_ord <= 5) : (succ_ord += 1) {
+                while (succ_ord <= 4) : (succ_ord += 1) {
                     const kw = if (succ_ord == 0) "        if" else "        else if";
                     try emitter.print(
                         "{s} (_cso_{d} == {d}u) _cok_{d} = __atomic_compare_exchange_n(" ++
@@ -11829,6 +12537,16 @@ fn emitIntrinsicOpC(
         .refl_as_enum,
         .refl_field_info,
         .refl_variant_info,
+        .place_replace,
+        .ptr_addr,
+        .ptr_from_addr,
+        .ptr_with_addr,
+        .ptr_eq,
+        .simd_store_unaligned,
+        .slice_unchecked_ptr_at,
+        .dyn_coerce,
+        .dyn_call,
+        .comptime_str_builder_op,
         => try emitStd01IntrinsicOpC(emitter, body, dst_raw, ikind, inst, args),
     }
 }
@@ -11852,7 +12570,10 @@ fn formatAllocRawExprC(emitter: *CModuleEmitter, body: *const MirBody, arg_raw: 
     }
     if (!arg_ty.isPrimitiveOrSentinel()) {
         const node = emitter.input.pool.getNode(arg_ty);
-        if (node.tag == .ref_ty or node.tag == .mut_ref_ty or node.tag == .raw_ptr_ty) {
+        if ((node.tag == .ref_ty or node.tag == .mut_ref_ty or node.tag == .raw_ptr_ty) and
+            !emitter.input.pool.isSliceRefType(arg_ty) and
+            !emitter.input.pool.isDynTraitPointee(arg_ty))
+        {
             const pointee_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
             if (pointee_ty == .u8_ty) {
                 return std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d})", .{arg_raw});
@@ -12114,12 +12835,14 @@ fn emitFmtWriteOpC(
                 const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
                 const is_ptr_self = db_body.locals.items[1].mode() == .inout_mode or
                     ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
-                        !emitter.input.pool.isSliceRefType(p1_ty));
+                        !emitter.input.pool.isSliceRefType(p1_ty) and
+                        !emitter.input.pool.isDynTraitPointee(p1_ty));
                 const p2_ty = emitter.input.pool.unwrapUnderlyingType(db_body.locals.items[2].type_id);
                 const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
                 const out_arg_pfx: []const u8 = if (db_body.locals.items[2].mode() == .inout_mode and
                     (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
-                    !emitter.input.pool.isSliceRefType(p2_ty))
+                    !emitter.input.pool.isSliceRefType(p2_ty) and
+                    !emitter.input.pool.isDynTraitPointee(p2_ty))
                     "&"
                 else
                     "";
@@ -12151,12 +12874,14 @@ fn emitFmtWriteOpC(
                 const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
                 const is_ptr_self = gb_body.locals.items[1].mode() == .inout_mode or
                     ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
-                        !emitter.input.pool.isSliceRefType(p1_ty));
+                        !emitter.input.pool.isSliceRefType(p1_ty) and
+                        !emitter.input.pool.isDynTraitPointee(p1_ty));
                 const p2_ty = emitter.input.pool.unwrapUnderlyingType(gb_body.locals.items[2].type_id);
                 const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
                 const out_arg_pfx: []const u8 = if (gb_body.locals.items[2].mode() == .inout_mode and
                     (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
-                    !emitter.input.pool.isSliceRefType(p2_ty))
+                    !emitter.input.pool.isSliceRefType(p2_ty) and
+                    !emitter.input.pool.isDynTraitPointee(p2_ty))
                     "&"
                 else
                     "";
@@ -12381,7 +13106,12 @@ fn emitStd01IntrinsicOpC(
         },
         .ptr_is_null => {
             if (args.len < 1) return;
-            try emitter.print("    _v_{d} = (_v_{d} == NULL) ? 1u : 0u;\n", .{ dst_raw, args[0] });
+            const arg_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            if (emitter.input.pool.isDynTraitPointee(arg_ty)) {
+                try emitter.print("    _v_{d} = (_v_{d}.data_ptr == NULL) ? 1u : 0u;\n", .{ dst_raw, args[0] });
+            } else {
+                try emitter.print("    _v_{d} = (_v_{d} == NULL) ? 1u : 0u;\n", .{ dst_raw, args[0] });
+            }
         },
         .ptr_offset => {
             if (args.len < 3) return;
@@ -12836,6 +13566,14 @@ fn emitStd01IntrinsicOpC(
         .ptr_drop_in_place => {
             if (args.len < 1) return;
             const ptr_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            if (emitter.input.pool.isDynTraitPointee(ptr_ty)) {
+                try emitter.print(
+                    "    if (_v_{d}.data_ptr != NULL && _v_{d}.vtable_ptr != NULL && _v_{d}.vtable_ptr[2u] != 0u) " ++
+                        "((void (*)(uint8_t *))_v_{d}.vtable_ptr[2u])(_v_{d}.data_ptr);\n",
+                    .{ args[0], args[0], args[0], args[0], args[0] },
+                );
+                return;
+            }
             const elem_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(emitter.input.pool.getNode(ptr_ty).lhs));
             if (emitter.drop_type_set.contains(elem_ty.toU32()) and !(try isZeroSizedType(emitter, elem_ty))) {
                 const elem_c = try formatCType(emitter, elem_ty);
@@ -13219,6 +13957,8 @@ fn emitStd01IntrinsicOpC(
                 );
             } else {
                 const is_reg_scalar = lay.size_bytes <= emitter.cfg.target.ptrBytes() and
+                    !emitter.input.pool.isSliceRefType(unwrapped) and
+                    !emitter.input.pool.isDynTraitPointee(unwrapped) and
                     !(try needsCompositeTypedef(emitter, unwrapped)) and
                     unwrapped != .fmt_spec_ty and
                     unwrapped != .fmt_args_ty and
@@ -13269,6 +14009,289 @@ fn emitStd01IntrinsicOpC(
                     );
                 }
             }
+        },
+        .place_replace => {
+            const new_val = MirValueId.fromInt(inst.operands.rhs);
+            const new_ty = body.getInst(new_val).type_id;
+            if (try isZeroSizedType(emitter, inst.type_id)) return;
+            switch (try lowerPlaceC(emitter, body, PlaceId.fromInt(inst.operands.lhs))) {
+                .const_len => {},
+                .lvalue_expr => |lv| {
+                    defer emitter.allocator.free(lv.expr_str);
+                    const place_c = try formatCType(emitter, lv.pointee_ty);
+                    defer emitter.allocator.free(place_c);
+                    const tmp_id = emitter.nextTempId();
+                    try emitter.print("    {{ {s} *_pr_{d} = &({s});\n", .{ place_c, tmp_id, lv.expr_str });
+                    const dst_s = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{dst_raw});
+                    defer emitter.allocator.free(dst_s);
+                    const deref_s = try std.fmt.allocPrint(emitter.allocator, "(*_pr_{d})", .{tmp_id});
+                    defer emitter.allocator.free(deref_s);
+                    const new_s = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{new_val.asInt()});
+                    defer emitter.allocator.free(new_s);
+                    try emitTypedValueAssignC(emitter, "      ", dst_s, inst.type_id, deref_s, lv.pointee_ty);
+                    try emitTypedValueAssignC(emitter, "      ", deref_s, lv.pointee_ty, new_s, new_ty);
+                    try emitter.writeAll("    }\n");
+                },
+            }
+        },
+        .ptr_addr => {
+            if (args.len < 1) return;
+            const dst_c = try formatCType(emitter, inst.type_id);
+            defer emitter.allocator.free(dst_c);
+            const arg_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            if (emitter.input.pool.isDynTraitPointee(arg_ty)) {
+                try emitter.print("    _v_{d} = ({s})((uintptr_t)_v_{d}.data_ptr);\n", .{ dst_raw, dst_c, args[0] });
+            } else {
+                try emitter.print("    _v_{d} = ({s})((uintptr_t)_v_{d});\n", .{ dst_raw, dst_c, args[0] });
+            }
+        },
+        .ptr_from_addr => {
+            if (args.len < 1) return;
+            const unwrapped_dst = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            if (emitter.input.pool.isDynTraitPointee(unwrapped_dst)) {
+                try emitter.print(
+                    "    _v_{d} = (cx_dyn_t){{ (uint8_t *)((uintptr_t)_v_{d}), NULL }};\n",
+                    .{ dst_raw, args[0] },
+                );
+            } else {
+                const dst_c = try formatCType(emitter, inst.type_id);
+                defer emitter.allocator.free(dst_c);
+                try emitter.print("    _v_{d} = ({s})((uintptr_t)_v_{d});\n", .{ dst_raw, dst_c, args[0] });
+            }
+        },
+        .ptr_with_addr => {
+            if (args.len < 2) return;
+            const src_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            const dst_unw = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const tmp_id = emitter.nextTempId();
+            if (emitter.input.pool.isDynTraitPointee(src_ty) or emitter.input.pool.isDynTraitPointee(dst_unw)) {
+                try emitter.print(
+                    "    {{ uint8_t *_pwa_s_{d} = _v_{d}.data_ptr; uintptr_t _pwa_a_{d} = (uintptr_t)_v_{d};\n" ++
+                        "      _v_{d}.data_ptr = (_pwa_s_{d} == NULL) ? (uint8_t *)_pwa_a_{d} : " ++
+                        "(_pwa_s_{d} + (uintptr_t)(_pwa_a_{d} - (uintptr_t)_pwa_s_{d}));\n" ++
+                        "      _v_{d}.vtable_ptr = _v_{d}.vtable_ptr; }}\n",
+                    .{
+                        tmp_id,  args[0], tmp_id,  args[1],
+                        dst_raw, tmp_id,  tmp_id,  tmp_id,
+                        tmp_id,  tmp_id,  dst_raw, args[0],
+                    },
+                );
+            } else {
+                const dst_c = try formatCType(emitter, inst.type_id);
+                defer emitter.allocator.free(dst_c);
+                try emitter.print(
+                    "    {{ uint8_t *_pwa_s_{d} = (uint8_t *)(uintptr_t)_v_{d}; uintptr_t _pwa_a_{d} = (uintptr_t)_v_{d};\n" ++
+                        "      _v_{d} = (_pwa_s_{d} == NULL) ? ({s})_pwa_a_{d} : " ++
+                        "({s})(_pwa_s_{d} + (uintptr_t)(_pwa_a_{d} - (uintptr_t)_pwa_s_{d})); }}\n",
+                    .{
+                        tmp_id,  args[0], tmp_id, args[1],
+                        dst_raw, tmp_id,  dst_c,  tmp_id,
+                        dst_c,   tmp_id,  tmp_id, tmp_id,
+                    },
+                );
+            }
+        },
+        .ptr_eq => {
+            if (args.len < 2) return;
+            const lhs_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            const rhs_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[1])).type_id);
+            const lhs_is_slice = lhs_ty == .str_ty or
+                (!lhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(lhs_ty).tag == .slice_ty) or
+                emitter.input.pool.isSliceRefType(lhs_ty);
+            const rhs_is_slice = rhs_ty == .str_ty or
+                (!rhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(rhs_ty).tag == .slice_ty) or
+                emitter.input.pool.isSliceRefType(rhs_ty);
+            if (lhs_is_slice and rhs_is_slice) {
+                try emitter.print(
+                    "    _v_{d} = ((_v_{d}.len == _v_{d}.len) && " ++
+                        "(_v_{d}.len == 0u || (const uint8_t *)_v_{d}.ptr == (const uint8_t *)_v_{d}.ptr)) ? 1u : 0u;\n",
+                    .{ dst_raw, args[0], args[1], args[0], args[0], args[1] },
+                );
+            } else if (emitter.input.pool.isDynTraitPointee(lhs_ty) and emitter.input.pool.isDynTraitPointee(rhs_ty)) {
+                try emitter.print(
+                    "    _v_{d} = (_v_{d}.data_ptr == _v_{d}.data_ptr && " ++
+                        "_v_{d}.vtable_ptr == _v_{d}.vtable_ptr) ? 1u : 0u;\n",
+                    .{ dst_raw, args[0], args[1], args[0], args[1] },
+                );
+            } else {
+                const lhs_e = if (emitter.input.pool.isDynTraitPointee(lhs_ty))
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.data_ptr)", .{args[0]})
+                else
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d})", .{args[0]});
+                defer emitter.allocator.free(lhs_e);
+                const rhs_e = if (emitter.input.pool.isDynTraitPointee(rhs_ty))
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.data_ptr)", .{args[1]})
+                else
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d})", .{args[1]});
+                defer emitter.allocator.free(rhs_e);
+                try emitter.print("    _v_{d} = ({s} == {s}) ? 1u : 0u;\n", .{ dst_raw, lhs_e, rhs_e });
+            }
+        },
+        .simd_store_unaligned => {
+            if (args.len < 2) return;
+            const vec_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+            if (try isZeroSizedType(emitter, vec_ty)) return;
+            try emitter.print(
+                "    memcpy((uint8_t *)(uintptr_t)_v_{d}, (const uint8_t *)&_v_{d}, sizeof(_v_{d}));\n",
+                .{ args[0], args[1], args[1] },
+            );
+        },
+        .slice_unchecked_ptr_at => {
+            if (args.len < 2) return;
+            const base_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            var elem_ty: TypeId = .u8_ty;
+            var base_ptr_expr: []u8 = undefined;
+            if (base_ty == .str_ty) {
+                elem_ty = .u8_ty;
+                base_ptr_expr = try std.fmt.allocPrint(emitter.allocator, "((uint8_t *)_v_{d}.ptr)", .{args[0]});
+            } else if (resolveSliceRefPointee(emitter, base_ty)) |sl_pointee| {
+                elem_ty = if (sl_pointee == .str_ty)
+                    .u8_ty
+                else
+                    emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(emitter.input.pool.getNode(sl_pointee).lhs));
+                base_ptr_expr = try std.fmt.allocPrint(emitter.allocator, "((uint8_t *)(_v_{d}->ptr))", .{args[0]});
+            } else if (emitter.input.pool.getSliceRefInner(base_ty)) |sl_inner| {
+                elem_ty = if (sl_inner == .str_ty)
+                    .u8_ty
+                else
+                    emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(emitter.input.pool.getNode(sl_inner).lhs));
+                base_ptr_expr = try std.fmt.allocPrint(emitter.allocator, "((uint8_t *)_v_{d}.ptr)", .{args[0]});
+            } else if (!base_ty.isPrimitiveOrSentinel()) {
+                const base_node = emitter.input.pool.getNode(base_ty);
+                if (base_node.tag == .slice_ty) {
+                    elem_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(base_node.lhs));
+                    base_ptr_expr = try std.fmt.allocPrint(emitter.allocator, "((uint8_t *)_v_{d}.ptr)", .{args[0]});
+                } else if (base_node.tag == .ref_ty or base_node.tag == .mut_ref_ty or base_node.tag == .raw_ptr_ty) {
+                    const pointee_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(base_node.lhs));
+                    const p_node = emitter.input.pool.getNode(pointee_ty);
+                    if (p_node.tag == .array_ty) {
+                        elem_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(p_node.lhs));
+                        if (try isZeroSizedType(emitter, pointee_ty)) {
+                            base_ptr_expr = try std.fmt.allocPrint(
+                                emitter.allocator,
+                                "((uint8_t *)(uintptr_t)_v_{d})",
+                                .{args[0]},
+                            );
+                        } else {
+                            base_ptr_expr = try std.fmt.allocPrint(
+                                emitter.allocator,
+                                "((uint8_t *)(&_v_{d}->_elems[0]))",
+                                .{args[0]},
+                            );
+                        }
+                    } else {
+                        base_ptr_expr = try std.fmt.allocPrint(
+                            emitter.allocator,
+                            "((uint8_t *)(uintptr_t)_v_{d})",
+                            .{args[0]},
+                        );
+                    }
+                } else {
+                    base_ptr_expr = try emitter.allocator.dupe(u8, "((uint8_t *)0)");
+                }
+            } else {
+                base_ptr_expr = try emitter.allocator.dupe(u8, "((uint8_t *)0)");
+            }
+            defer emitter.allocator.free(base_ptr_expr);
+
+            const elem_lay = try emitter.resolver.resolveType(elem_ty);
+            const adv_expr = if (elem_lay.size_bytes == 0)
+                try emitter.allocator.dupe(u8, base_ptr_expr)
+            else
+                try std.fmt.allocPrint(
+                    emitter.allocator,
+                    "({s} + ((uintptr_t)_v_{d}) * {d}u)",
+                    .{ base_ptr_expr, args[1], elem_lay.size_bytes },
+                );
+            defer emitter.allocator.free(adv_expr);
+
+            if (args.len >= 3) {
+                const elem_c = if (try isZeroSizedType(emitter, elem_ty))
+                    try emitter.allocator.dupe(u8, "uint8_t")
+                else
+                    try formatCType(emitter, elem_ty);
+                defer emitter.allocator.free(elem_c);
+                if (resolveSliceRefPointee(emitter, inst.type_id) != null) {
+                    try emitter.print(
+                        "    _stmp_{d}.ptr = ({s} *){s}; _stmp_{d}.len = (uintptr_t)_v_{d}; _v_{d} = &_stmp_{d};\n",
+                        .{ dst_raw, elem_c, adv_expr, dst_raw, args[2], dst_raw, dst_raw },
+                    );
+                } else {
+                    try emitter.print(
+                        "    _v_{d}.ptr = ({s} *){s}; _v_{d}.len = (uintptr_t)_v_{d};\n",
+                        .{ dst_raw, elem_c, adv_expr, dst_raw, args[2] },
+                    );
+                }
+            } else {
+                if (try isZeroSizedType(emitter, inst.type_id)) return;
+                const dst_c = try formatCType(emitter, inst.type_id);
+                defer emitter.allocator.free(dst_c);
+                try emitter.print("    _v_{d} = ({s}){s};\n", .{ dst_raw, dst_c, adv_expr });
+            }
+        },
+        .dyn_coerce => {
+            const vt_idx = (try internDynVtableSpecC(emitter, body, args)) orelse return;
+            const src_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+            const is_src_struct = !src_ty.isPrimitiveOrSentinel() and
+                emitter.input.pool.getNode(src_ty).tag == .struct_ty;
+            const tmp_id = emitter.nextTempId();
+            try emitter.print("    {{ uintptr_t _dc_p_{d} = 0u;\n", .{tmp_id});
+            if (is_src_struct) {
+                try emitter.print("      memcpy(&_dc_p_{d}, &_v_{d}, sizeof(_dc_p_{d}));\n", .{ tmp_id, args[0], tmp_id });
+            } else {
+                try emitter.print("      _dc_p_{d} = (uintptr_t)_v_{d};\n", .{ tmp_id, args[0] });
+            }
+            const dst_unw = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            if (emitter.input.pool.isDynTraitPointee(dst_unw)) {
+                try emitter.print(
+                    "      _v_{d} = (cx_dyn_t){{ (uint8_t *)_dc_p_{d}, _cx_dyn_vt_{d} }}; }}\n",
+                    .{ dst_raw, tmp_id, vt_idx },
+                );
+            } else {
+                try emitter.print(
+                    "      cx_dyn_t _dc_f_{d} = {{ (uint8_t *)_dc_p_{d}, _cx_dyn_vt_{d} }};\n" ++
+                        "      memcpy(&_v_{d}, &_dc_f_{d}, sizeof(_v_{d})); }}\n",
+                    .{ tmp_id, tmp_id, vt_idx, dst_raw, tmp_id, dst_raw },
+                );
+            }
+        },
+        .dyn_call => {
+            if (args.len < 2) return;
+            const is_void_ret = try isZeroSizedType(emitter, inst.type_id);
+            const ret_c = if (is_void_ret)
+                try emitter.allocator.dupe(u8, "void")
+            else
+                try formatCType(emitter, inst.type_id);
+            defer emitter.allocator.free(ret_c);
+            const tmp_id = emitter.nextTempId();
+            try emitter.print(
+                "    {{ cx_dyn_t _df_{d}; memcpy(&_df_{d}, &_v_{d}, sizeof(_df_{d}));\n" ++
+                    "      uintptr_t _dslot_{d} = _df_{d}.vtable_ptr[(size_t)_v_{d}];\n" ++
+                    "      if (_dslot_{d} == 0u) {s};\n" ++
+                    "      ",
+                .{ tmp_id, tmp_id, args[0], tmp_id, tmp_id, tmp_id, args[1], tmp_id, trap_stmt },
+            );
+            if (!is_void_ret) {
+                try emitter.print("_v_{d} = ", .{dst_raw});
+            }
+            try emitter.print("(({s} (*)(uint8_t *", .{ret_c});
+            for (args[2..]) |call_arg_raw| {
+                const call_arg_ty = body.getInst(MirValueId.fromInt(call_arg_raw)).type_id;
+                if (try isZeroSizedType(emitter, call_arg_ty)) continue;
+                const call_arg_c = try formatCType(emitter, call_arg_ty);
+                defer emitter.allocator.free(call_arg_c);
+                try emitter.print(", {s}", .{call_arg_c});
+            }
+            try emitter.print("))_dslot_{d})(_df_{d}.data_ptr", .{ tmp_id, tmp_id });
+            for (args[2..]) |call_arg_raw| {
+                const call_arg_ty = body.getInst(MirValueId.fromInt(call_arg_raw)).type_id;
+                if (try isZeroSizedType(emitter, call_arg_ty)) continue;
+                try emitter.print(", _v_{d}", .{call_arg_raw});
+            }
+            try emitter.writeAll("); }\n");
+        },
+        .comptime_str_builder_op => {
+            try emitter.writeAll("    _cx_rt_trap(3u);\n");
         },
         else => {},
     }
@@ -14225,7 +15248,8 @@ fn compileCSourceWithZigDriver(
     defer allocator.free(zig_exe);
 
     const seq_id = next_driver_scratch_seq.fetchAdd(1, .monotonic);
-    const proc_salt = @intFromPtr(&next_driver_scratch_seq) ^ (@intFromPtr(&seq_id) >> 4);
+    const proc_salt = @intFromPtr(&next_driver_scratch_seq) ^ (@intFromPtr(&seq_id) >> 4) ^
+        @as(usize, codegen_abi.currentProcessNonceTag());
     const scratch_dir = std.fmt.allocPrint(
         allocator,
         ".zig-cache/cx_c_drv_{x}_{d}",
@@ -15088,29 +16112,28 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
     try std.testing.expect(std.mem.indexOf(u8, var_art.emitted_text, "c_var_log") != null);
 
     // [2] End-to-end executable verification: `SourceLoc` (both `.field` & `aggregate_extract`), `fmt_value`,
-    // static 0-hole `FmtArgs`, `Atomic*` interior mutability (`MemoryOrder` `0..5`), `b"…"`, & `~vec`:
+    // static 0-hole `FmtArgs`, `Atomic*` interior mutability (`MemoryOrder` `0..4`), `b"…"`, & `~vec`:
     const exec_src =
         \\pub enum MemoryOrder: u8 {
         \\    Relaxed = 0,
-        \\    Consume = 1,
-        \\    Acquire = 2,
-        \\    Release = 3,
-        \\    AcqRel = 4,
-        \\    SeqCst = 5,
+        \\    Acquire = 1,
+        \\    Release = 2,
+        \\    AcqRel = 3,
+        \\    SeqCst = 4,
         \\}
         \\pub struct AtomicBox {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
-        \\        return unsafe { @atomic_rmw_add((&raw self.val) as *mut u32, delta, order as u8) };
+        \\    pub fn fetch_add(&self, delta: u32, order: core.atomic.MemoryOrder): u32 {
+        \\        return unsafe { @atomic_rmw_add((&raw self.val).cast_mut(), delta, order) };
         \\    }
-        \\    pub fn load(&self, order: MemoryOrder): u32 {
-        \\        return unsafe { @atomic_load(&raw self.val, order as u8) };
+        \\    pub fn load(&self, order: core.atomic.MemoryOrder): u32 {
+        \\        return unsafe { @atomic_load(&raw self.val, order) };
         \\    }
         \\}
         \\pub fn read_loc(loc: SourceLoc = @caller_location()): u32 {
-        \\    let fn_len: u32 = loc.fn_name.len() as u32;
+        \\    let fn_len = loc.fn_name.len() as% u32;
         \\    return loc.line * 10 + (@caller_location().col) + fn_len;
         \\}
         \\pub enum SignedKind: i16 {
@@ -15121,30 +16144,36 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    let msg: FmtArgs = "ok";
         \\    return msg;
         \\}
+        \\pub comptime fn render_exec_banner(): str {
+        \\    let label: str = "hi";
+        \\    let num: u32 = 0x2a;
+        \\    let neg: i32 = -1;
+        \\    let sk: SignedKind = .Low;
+        \\    return f"{num:08x}|{label:>6}|{num=}|{neg:x}|k={num:02x},{sk:?}";
+        \\}
         \\pub fn main(): i32 {
         \\    let counter = AtomicBox { val: 10 };
         \\    let p0: u32 = counter.fetch_add(5, .Relaxed);
-        \\    let p1: u32 = counter.fetch_add(7, .Consume);
+        \\    let p1: u32 = counter.fetch_add(7, .Acquire);
         \\    let p2: u32 = counter.fetch_add(3, .SeqCst);
         \\    let cur: u32 = counter.load(.Acquire);
         \\    var scratch: u32 = 1;
-        \\    let opaque_mut: *mut opaque = (&raw mut scratch) as *mut opaque;
-        \\    unsafe { (opaque_mut as *mut u32).* = 9; }
+        \\    let opaque_mut: *mut opaque = (&raw mut scratch).cast[opaque]();
+        \\    unsafe { (opaque_mut.cast[u32]()).* = 9; }
         \\    let b_lit: &[u8; 3] = b"ABC";
         \\    let vec: [u8; 4] = [0xF0, 0x0F, 0xAA, 0x55];
         \\    let inv: [u8; 4] = ~vec;
         \\    let _keep: FmtArgs = static_fmt_msg();
         \\    let loc_score: u32 = read_loc();
-        \\    let label: str = "hi";
         \\    let num: u32 = 0x2a;
-        \\    let neg: i32 = -1;
         \\    let sk: SignedKind = .Low;
         \\    let sk_tag: u32 = match sk {
         \\        .Low => 1,
         \\        .High => 2,
         \\    };
         \\    let dyn_fa: FmtArgs = f"k={num:02x},{sk:?}";
-        \\    let formatted: str = f"{num:08x}|{label:>6}|{num=}|{neg:x}|{dyn_fa}";
+        \\    _ = dyn_fa;
+        \\    let formatted: str = render_exec_banner();
         \\    let _written: isize = @sys_write(1, formatted);
         \\    let total: u32 = p0 + p1 + p2 + cur + scratch + (b_lit[0] as u32) + (inv[0] as u32) + sk_tag;
         \\    if total == 162 and loc_score > 200 {
@@ -15226,14 +16255,14 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\pub fn probe_cmpxchg_six_arg(weak_flag: u8): u32 {
         \\    var cell: u32 = 10;
         \\    let (prev_val, is_ok) = unsafe {
-        \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, 5_u8, 5_u8, weak_flag != 0)
+        \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, .SeqCst, .SeqCst, weak_flag != 0)
         \\    };
         \\    if is_ok {
         \\        return prev_val + cell;
         \\    }
         \\    return cell;
         \\}
-        \\pub fn render_float_parity(seed_five: f64): str {
+        \\pub comptime fn render_float_parity(seed_five: f64): str {
         \\    let f_tiny: f64 = 1.0e-13;
         \\    let f_small: f64 = 1.0e-5;
         \\    let f_big: f64 = 1.0e16;

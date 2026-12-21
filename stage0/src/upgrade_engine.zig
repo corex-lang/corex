@@ -5691,7 +5691,9 @@ fn isTypeCstKind(kind: CstNodeKind) bool {
         .fn_type,
         .optional_type,
         .result_type,
-        .refined_type,
+        .assoc_type_arg,
+        .reified_type,
+        .bit_field_subwidth_type,
         .closure_type,
         .intersect_bound_type,
         .union_bound_type,
@@ -5908,7 +5910,7 @@ fn renderUpgradedTypeCstRecursive(
         );
 
     const intrinsic_prec: TypeRewritePrec = switch (rec.kind) {
-        .union_bound_type, .intersect_bound_type, .refined_type => .tier0_open,
+        .union_bound_type, .intersect_bound_type, .assoc_type_arg => .tier0_open,
         .result_type => .tier1_result,
         .ref_type => if (is_slice_ref) .tier4_primary else .tier2_prefix,
         .mode_type => if (is_soa_mode) .tier4_primary else .tier2_prefix,

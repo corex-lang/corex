@@ -563,7 +563,7 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
         \\        _ = guard.tag;
         \\    }
         \\    let wr_len = @sys_write(1, "LLVM_OK");
-        \\    return total + old_atom + atom_cell + vec_res + swap_loop(4) + (wr_len as i32) - 90;
+        \\    return total + old_atom + atom_cell + vec_res + swap_loop(4) + (wr_len as% i32) - 90;
         \\}
     ;
 
@@ -758,9 +758,9 @@ test "test_regression_codegen_llvm_wasi_import_module_extern_dedup_and_quoted_id
         \\        unsafe { wasi_proc_exit_a(1); }
         \\    }
         \\    let dbg_s: str = (DbgTag { val: x_in }).debug();
-        \\    let err_a: u16 = unsafe { wasi_fd_write_a(1, 0 as *u8, 0, 0 as *usize) };
-        \\    let err_b: u16 = unsafe { wasi_fd_write_b(1, 0 as *u8, 0, 0 as *usize) };
-        \\    return (dbg_s.len() as i32) + (err_a as i32) + (err_b as i32) + unsafe { ext_dollar_hyphen(x_in) };
+        \\    let err_a: u16 = unsafe { wasi_fd_write_a(1, (*u8).from_addr(0), 0, (*usize).from_addr(0)) };
+        \\    let err_b: u16 = unsafe { wasi_fd_write_b(1, (*u8).from_addr(0), 0, (*usize).from_addr(0)) };
+        \\    return (dbg_s.len() as% i32) + (err_a as i32) + (err_b as i32) + unsafe { ext_dollar_hyphen(x_in) };
         \\}
     ;
 
@@ -920,15 +920,15 @@ test "test_dr24_codegen_llvm_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    let hdr = PackedCap16 { head: 4, word: 0x0102_0304, tail: 8 };
         \\    let pad_bytes: &[u8] = hdr.as_bytes();
         \\    let lit_s: str = "{literal}";
-        \\    let fmt_s: str = f"h={hdr.head}";
-        \\    let fmt_q: str = f#"v="{seed}""#;
+        \\    let fmt_s: str = comptime f"h={4_u8}";
+        \\    let fmt_q: str = comptime f#"v="{7_i32}""#;
         \\    let multi_s: str = "
         \\        l1
         \\        l2
         \\        ";
         \\    let chosen = if (doubled := seed * 2) > 4 and opt_bonus is .Some(bonus_v) => doubled + bonus_v else 0;
-        \\    return chosen + (force_word(&hdr) as i32) + (pad_bytes[1] as i32) +
-        \\        (lit_s.len() as i32) + (fmt_s.len() as i32) + (fmt_q.len() as i32) + (multi_s.len() as i32);
+        \\    return chosen + (force_word(&hdr) as% i32) + (pad_bytes[1] as i32) +
+        \\        (lit_s.len() as% i32) + (fmt_s.len() as% i32) + (fmt_q.len() as% i32) + (multi_s.len() as% i32);
         \\}
     ;
 
@@ -971,4 +971,179 @@ test "test_dr24_codegen_llvm_transparent_packed_cap_inline_fmt_and_inline_if" {
         null,
     );
     defer obj_art.deinit(std.testing.allocator);
+}
+
+test "test_phase114b_codegen_llvm_u128_f32_poison_free_dyn_vtables_relocated_rodata_and_extern_globals" {
+    const phase114b_llvm_src =
+        \\extern "C" {
+        \\    @trusted
+        \\    pub let c_ro_magic: u32;
+        \\    pub var c_rw_counter: u32;
+        \\}
+        \\
+        \\@export
+        \\pub extern "C" fn local_c_hook(val: i32): i32 => val + 7;
+        \\
+        \\@derive(Copy, Clone, Equatable)
+        \\@repr(transparent)
+        \\pub struct WatchId(pub u32);
+        \\
+        \\pub trait Alpha {
+        \\    fn alpha_val(&self): i32;
+        \\}
+        \\pub trait Beta {
+        \\    fn beta_step(&mut self, delta: i32): i32;
+        \\}
+        \\pub struct CounterNode {
+        \\    pub count: i32,
+        \\}
+        \\impl Alpha for CounterNode {
+        \\    pub fn alpha_val(&self): i32 => self.count;
+        \\}
+        \\impl Beta for CounterNode {
+        \\    pub fn beta_step(&mut self, delta: i32): i32 {
+        \\        self.count += delta;
+        \\        return self.count;
+        \\    }
+        \\}
+        \\
+        \\pub struct RelocTable {
+        \\    pub window: &[u64],
+        \\    pub some_hook: (extern "C" fn(i32): i32)?,
+        \\    pub none_hook: (extern "C" fn(i32): i32)?,
+        \\}
+        \\pub const BACKING_WORDS: [u64; 4] = [10, 20, 30, 40];
+        \\pub comptime fn make_reloc_table(): RelocTable {
+        \\    return RelocTable {
+        \\        window: BACKING_WORDS[1..3],
+        \\        some_hook: .Some(local_c_hook),
+        \\        none_hook: .None,
+        \\    };
+        \\}
+        \\pub const RELOC_TABLE: RelocTable = make_reloc_table();
+        \\
+        \\@export
+        \\pub extern "C" fn bounce_watch_id(wid: WatchId): WatchId {
+        \\    return WatchId(wid.0 +% c_ro_magic);
+        \\}
+        \\
+        \\@export
+        \\pub fn probe_phase114b_llvm(big_u128: u128, flt_in: f64, f32_in: f32): i32 {
+        \\    let ovf_f32 = big_u128 as% f32;
+        \\    let sat_i64 = flt_in as| i64;
+        \\    let sat_u128 = f32_in as| u128;
+        \\    let sat_i128 = flt_in as| i128;
+        \\    var node = CounterNode { count: 5 };
+        \\    let dyn_obj: &mut (dyn (Alpha & Beta)) = &mut node;
+        \\    let b_step = dyn_obj.beta_step(4);
+        \\    let stepped = b_step + dyn_obj.alpha_val();
+        \\    let raw_node: *mut CounterNode = &raw mut node;
+        \\    let raw_addr = unsafe { raw_node.addr() };
+        \\    let rebuilt_ptr = unsafe { raw_node.with_addr(raw_addr) };
+        \\    let ptr_same = if @ptr_eq(raw_node, rebuilt_ptr) => 1 else 0;
+        \\    var opt_slot: i32? = .Some(12);
+        \\    let old_slot = opt_slot.replace(19) orelse 0;
+        \\    let cur_slot = opt_slot orelse 0;
+        \\    let ext_v = unsafe {
+        \\        c_rw_counter = c_rw_counter +% c_ro_magic;
+        \\        c_rw_counter
+        \\    };
+        \\    let hook_v = if RELOC_TABLE.some_hook is .Some(cb) => unsafe { cb(2) } else 0;
+        \\    let none_ok = if RELOC_TABLE.none_hook is .None => 1 else 0;
+        \\    return stepped + ptr_same + old_slot + cur_slot + hook_v + none_ok +
+        \\        (RELOC_TABLE.window[0] as% i32) + (ext_v as% i32) + (ovf_f32 as| i32) +
+        \\        (sat_i64 as% i32) + (sat_u128 as% i32) + (sat_i128 as% i32);
+        \\}
+    ;
+
+    const targets = [_]TargetSpec{
+        TargetSpec.X86_64_LINUX,
+        TargetSpec.AARCH64_MACOS,
+        TargetSpec.X86_64_WINDOWS_MSVC,
+        TargetSpec.WASM32_WASI,
+    };
+
+    for (targets) |spec| {
+        var db = try corex.CompilerDb.init(std.testing.allocator);
+        defer db.deinit();
+        db.setTargetSpec(spec);
+        const fid = FileId.fromInt(0);
+        _ = try db.setInput(fid, phase114b_llvm_src, .low);
+
+        var sink = DiagnosticSink.init(std.testing.allocator);
+        defer sink.deinit();
+
+        const backend = CodegenBackend{
+            .tier_b_llvm = .{
+                .target = spec,
+                .opt_level = .release_fast_o2,
+                .is_release_mode = true,
+                .is_fuzz_instrumented = false,
+            },
+        };
+        var ir_art = db.compileModuleArtifact(fid, backend, .{
+            .module_name = "phase114b_llvm_test",
+            .artifact_kind = .source_text,
+            .io = std.testing.io,
+            .diagnostic_sink = &sink,
+        }) catch |err| {
+            if (db.projectFileDiagnostics(fid)) |proj| {
+                dumpDiagnosticsOnFailure("phase114b_llvm_proj", proj);
+            } else |_| {}
+            dumpDiagnosticsOnFailure("phase114b_llvm_ir", &sink);
+            return err;
+        };
+        defer ir_art.deinit(std.testing.allocator);
+        try std.testing.expect(!sink.hasErrors());
+
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@c_ro_magic = external constant i32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@c_rw_counter = external global i32") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, ir_art.emitted_text, "define noundef i32 @bounce_watch_id(i32") != null or
+                std.mem.indexOf(u8, ir_art.emitted_text, "define i32 @bounce_watch_id(i32") != null,
+        );
+        try std.testing.expect(
+            std.mem.indexOf(u8, ir_art.emitted_text, "340282356779733661637539395458142568448") != null,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "float 0x7FF0000000000000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@llvm.fptosi.sat.i64.f64(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@llvm.fptoui.sat.i128.f32(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@llvm.fptosi.sat.i128.f64(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@_cx_dyn_vt_0 = private unnamed_addr constant") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "@_cx_dyn_shim_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "constant <{") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "ptr @local_c_hook") != null);
+
+        if (spec.os == .linux) {
+            try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, ", section \".data.rel.ro\"") != null);
+        } else if (spec.os == .macos) {
+            try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, ", section \"__DATA_CONST,__const\"") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, ".data.rel.ro") == null);
+            try std.testing.expect(std.mem.indexOf(u8, ir_art.emitted_text, "__DATA_CONST") == null);
+        }
+
+        if (spec.os != .windows) {
+            const obj_path = try std.fmt.allocPrint(
+                std.testing.allocator,
+                ".zig-cache/test_phase114b_llvm_{s}{s}",
+                .{ spec.canonicalName(), spec.objectExtension() },
+            );
+            defer std.testing.allocator.free(obj_path);
+            defer std.Io.Dir.cwd().deleteFile(std.testing.io, obj_path) catch {};
+
+            var obj_art = db.compileModuleArtifact(fid, backend, .{
+                .module_name = "phase114b_llvm_test",
+                .artifact_kind = .object_file,
+                .output_path = obj_path,
+                .io = std.testing.io,
+                .diagnostic_sink = &sink,
+            }) catch |err| {
+                dumpDiagnosticsOnFailure("phase114b_llvm_obj", &sink);
+                return err;
+            };
+            defer obj_art.deinit(std.testing.allocator);
+            try std.testing.expect(!sink.hasErrors());
+        }
+    }
 }

@@ -598,7 +598,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "        total += 0.25;\n" ++
         "        step += 1_usize;\n" ++
         "    }\n" ++
-        "    total\n" ++
+        "    return total;\n" ++
         "}\n" ++
         "\n" ++
         "const GLOBAL_MAGIC_SCALE: f64 = compute_scalar_const();\n" ++
@@ -607,7 +607,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "impl Display for BadRawUtf8 {\n" ++
         "    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {\n" ++
         "        _ = spec;\n" ++
-        "        out.write_bytes(&[0xFF_u8])\n" ++
+        "        return out.write_bytes(&[0xFF_u8]);\n" ++
         "    }\n" ++
         "}\n" ++
         "\n" ++
@@ -616,7 +616,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {\n" ++
         "        _ = spec;\n" ++
         "        out.write_bytes(&[0xF0_u8, 0x9F_u8])?;\n" ++
-        "        out.write_bytes(&[0x98_u8, 0x80_u8])\n" ++
+        "        return out.write_bytes(&[0x98_u8, 0x80_u8]);\n" ++
         "    }\n" ++
         "}\n" ++
         "\n" ++
@@ -698,15 +698,15 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "\n" ++
         "    let lay64k = Layout { size: 256_usize, alignment: 65_536_usize };\n" ++
         "    let ptr64k = System.handle().alloc(lay64k) catch { return 22; };\n" ++
-        "    if ((ptr64k as usize) & 65_535_usize) != 0_usize { return 23; }\n" ++
+        "    if (ptr64k.addr() & 65_535_usize) != 0_usize { return 23; }\n" ++
         "    System.handle().dealloc(ptr64k, lay64k);\n" ++
         "\n" ++
         "    let lay128k = Layout { size: 256_usize, alignment: 131_072_usize };\n" ++
         "    let ptr128k = System.handle().alloc(lay128k) catch { return 24; };\n" ++
-        "    if ((ptr128k as usize) & 131_071_usize) != 0_usize { return 25; }\n" ++
+        "    if (ptr128k.addr() & 131_071_usize) != 0_usize { return 25; }\n" ++
         "    System.handle().dealloc(ptr128k, lay128k);\n" ++
         "\n" ++
-        "    let tls_ptr = @tls_alloc_state() as *u8;\n" ++
+        "    let tls_ptr: *u8 = @tls_alloc_state().cast[u8]().cast_const();\n" ++
         "    var tls_before: [u8; 256] = [0_u8; 256];\n" ++
         "    var byte_i = 0_usize;\n" ++
         "    while byte_i < 256_usize {\n" ++
@@ -725,7 +725,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "        if tls_before[byte_i] != unsafe { tls_ptr.add(byte_i).read() } { return 27; }\n" ++
         "        byte_i += 1_usize;\n" ++
         "    }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
@@ -749,12 +749,12 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "\n" ++
         "pub fn main(): i32 {\n" ++
         "    let sample: [str; 1] = [\"abcd\"];\n" ++
-        "    let huge_count: usize = ((isize.MAX as usize) / 4_usize) + 8_usize;\n" ++
+        "    let huge_count: usize = ((isize.MAX as% usize) / 4_usize) + 8_usize;\n" ++
         "    let fake_parts: &[str] = unsafe {\n" ++
         "        @slice_from_raw_parts(&raw sample[0], huge_count)\n" ++
         "    };\n" ++
         "    let joined = str.join(fake_parts, \"abcd\");\n" ++
-        "    return joined.len() as i32;\n" ++
+        "    return joined.len() as% i32;\n" ++
         "}\n";
     const ovf_fid = FileId.fromInt(1);
     try mountUserSourceIntoDb(io, &db, &vfs_map, ovf_fid, "src/join_ovf.cx", join_ovf_src);
@@ -802,7 +802,7 @@ test "test_phase11_std01_gate1_zero_pre_main_static_initializers" {
         "    let rendered = str.format_float(&mut fbuf, math.sin(0.5) + math.exp(1.0)) catch { return 0_u64; };\n" ++
         "    var gcount: usize = 0_usize;\n" ++
         "    for _ in rendered.graphemes() { gcount += 1_usize; }\n" ++
-        "    let width_val: usize = (str.char_width('A') as usize) + gcount;\n" ++
+        "    let width_val: usize = (str.char_width('A') as| usize) + gcount;\n" ++
         "    let _sys = System.handle();\n" ++
         "    return looked_up + (text_len as u64) + (width_val as u64);\n" ++
         "}\n";
@@ -833,14 +833,14 @@ test "test_phase11_std01_gate1_zero_pre_main_static_initializers" {
         "    let rendered = str.format_float(&mut fbuf, math.sin(0.5) + math.exp(1.0)) catch { return 0_u64; };\n" ++
         "    var gcount: usize = 0_usize;\n" ++
         "    for _ in rendered.graphemes() { gcount += 1_usize; }\n" ++
-        "    let width_val: usize = (str.char_width('A') as usize) + gcount + scratch_len;\n" ++
+        "    let width_val: usize = (str.char_width('A') as| usize) + gcount + scratch_len;\n" ++
         "    let _sys = System.handle();\n" ++
         "    let looked_up: u64 = if table.get(&7_u64) is .Some(found_ptr) { found_ptr.* } else { 0_u64 };\n" ++
         "    return looked_up + (text.len() as u64) + (width_val as u64);\n" ++
         "}\n";
     const gate1_wasi_src = gate1_src ++
         "\npub fn main(): i32 {\n" ++
-        "    return (cx_gate1_entry() & 0x7F_u64) as i32;\n" ++
+        "    return (cx_gate1_entry() & 0x7F_u64) as% i32;\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
@@ -1213,13 +1213,13 @@ test "test_phase11_std01_gate3_scratch_exclusivity_e0328_and_sim_determinism" {
             "use cx/mem.{Arena, with_scratch};\n" ++
             "\n" ++
             "pub fn ok_nested_complement_slot(): usize {\n" ++
-            "    with_scratch(|outer: &mut Arena|: usize {\n" ++
+            "    return with_scratch(|outer: &mut Arena|: usize {\n" ++
             "        let outer_view = outer.dupe_str(\"outer_live\");\n" ++
             "        let inner_len = with_scratch(outer.as_handle(), |inner: &mut Arena|: usize {\n" ++
             "            inner.dupe_str(\"complement_slot_1\").len()\n" ++
             "        });\n" ++
             "        outer_view.len() + inner_len\n" ++
-            "    })\n" ++
+            "    });\n" ++
             "}\n";
         const fid_ok = FileId.fromInt(2);
         try mountUserSourceIntoDb(io, &db, &vfs_map, fid_ok, "src/ok_ping_pong.cx", ok_ping_pong_src);
@@ -1241,7 +1241,7 @@ test "test_phase11_std01_gate3_scratch_exclusivity_e0328_and_sim_determinism" {
         "}\n" ++
         "impl AutoDrop for TrackedBox {\n" ++
         "    pub fn drop(&mut self) {\n" ++
-        "        @drop_trace(self.id as u64);\n" ++
+        "        @drop_trace((self.id as i64) as% u64);\n" ++
         "    }\n" ++
         "}\n" ++
         "\n" ++
@@ -1286,7 +1286,7 @@ test "test_phase11_std01_gate3_scratch_exclusivity_e0328_and_sim_determinism" {
         "            var step: i32 = 1;\n" ++
         "            while step <= 6 {\n" ++
         "                vec_items.try_push(TrackedBox { id: step }) catch {};\n" ++
-        "                _ = map_items.try_insert(step as u64, TrackedBox { id: step + 100 }) catch { .None };\n" ++
+        "                _ = map_items.try_insert((step as i64) as% u64, TrackedBox { id: step + 100 }) catch { .None };\n" ++
         "                step += 1;\n" ++
         "            }\n" ++
         "        }\n" ++
@@ -1410,7 +1410,7 @@ test "test_phase11_std01_gate4_pentagon_zero_trap_and_ram_budget" {
         "    var gcount: usize = 0_usize;\n" ++
         "    for _ in itxt.graphemes() { gcount += 1_usize; }\n" ++
         "    if not valid or parsed < 3.0 or width != 1_i8 { return 4; }\n" ++
-        "    return (split_idx + gcount + arena_no_drop_probe()) as i32;\n" ++
+        "    return (split_idx + gcount + arena_no_drop_probe()) as% i32;\n" ++
         "}\n";
 
     const probe_fid = FileId.fromInt(0);
@@ -1658,7 +1658,7 @@ test "test_phase11_std01_gate5_four_tier_ucd16_float_math_and_wasm_profiles" {
             "        z = (z ^ (z >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
             "        z = z ^ (z >> 31_u64);\n" ++
             "        if not verify_f64_roundtrip(z) { return 8; }\n" ++
-            "        if not verify_f32_roundtrip((z >> 16_u64) as u32) { return 9; }\n" ++
+            "        if not verify_f32_roundtrip((z >> 16_u64) as% u32) { return 9; }\n" ++
             "        sample_i += 1_usize;\n" ++
             "    }\n" ++
             "\n" ++
@@ -1677,7 +1677,7 @@ test "test_phase11_std01_gate5_four_tier_ucd16_float_math_and_wasm_profiles" {
             "        math_digest = (math_digest *% 131_u64) ^ @bit_cast[u64](t_val + e_val + l_val + h_val + cb_val + at_val);\n" ++
             "    }\n" ++
             "    if math_digest == 0_u64 { return 10; }\n" ++
-            "    return verified_vectors as i32;\n" ++
+            "    return verified_vectors as% i32;\n" ++
             "}\n";
 
         const diff_fid = FileId.fromInt(0);
@@ -1751,7 +1751,7 @@ test "test_phase11_std01_gate5_four_tier_ucd16_float_math_and_wasm_profiles" {
         "pub fn run_profile_c(ptr: *u8, len: usize): usize {\n" ++
         "    let raw_slice: &[u8] = unsafe { @slice_from_raw_parts(ptr, len) };\n" ++
         "    let valid = str.from_utf8(raw_slice) catch { return 0_usize; };\n" ++
-        "    let cjk_w: usize = str.char_width('中') as usize;\n" ++
+        "    let cjk_w: usize = str.char_width('中') as| usize;\n" ++
         "    return valid.display_width() +% cjk_w;\n" ++
         "}\n";
 

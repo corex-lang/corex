@@ -452,9 +452,9 @@ test "test_snapshot_parser_cst_and_ast_tree" {
         "        0 => \"idle\",\n" ++
         "        _ => f\"active:{score}\",\n" ++
         "    };\n" ++
-        "    Card(padding: if score > 0 => 16 else 8) {\n" ++
+        "    return Card(padding: if score > 0 => 16 else 8) {\n" ++
         "        Text(value: label);\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
 
     var token_buf = TokenBuffer.init(std.testing.allocator);
@@ -606,9 +606,9 @@ test "test_snapshot_fmt_showcases" {
         "        0 => \"idle\",\n" ++
         "        _ => \"active\",\n" ++
         "    };\n" ++
-        "    Card(padding: if (score > 0) => 16 else 8) {\n" ++
+        "    return Card(padding: if (score > 0) => 16 else 8) {\n" ++
         "        Text(value: label, detail: summary);\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
 
     var fmt_res = try fmt_engine.formatSource(std.testing.allocator, sample_source, FileId.fromInt(0));
@@ -856,14 +856,9 @@ test "test_snapshot_query_db_early_cutoff" {
 }
 
 test "test_snapshot_diag_phase4_type_errors" {
-    var interner = try StringInterner.init(std.testing.allocator);
-    defer interner.deinit();
-    var source_map = VfsSourceMap.init(std.testing.allocator, &interner);
-    defer source_map.deinit(std.testing.io);
-
     const phase4_err_src =
-        "pub type UserId = distinct u64;\n" ++
-        "pub type SystemPort = u16 is 1..=1024;\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct UserId(pub u64);\n" ++
         "pub fn add_same(lhs: Number, rhs: Number): Number {\n" ++
         "    return lhs + rhs;\n" ++
         "}\n" ++
@@ -873,29 +868,37 @@ test "test_snapshot_diag_phase4_type_errors" {
         "    user_id: UserId,\n" ++
         "    raw_id: u64,\n" ++
         "    opt_byte: u8?,\n" ++
-        "): SystemPort {\n" ++
+        "): u16 {\n" ++
         "    let _typo = packet_lenght + 1;\n" ++
         "    let _conflict = add_same(packet_length, other_val);\n" ++
         "    let _mixed = user_id + raw_id;\n" ++
         "    let _missing = match opt_byte {\n" ++
         "        .Some(val) => val,\n" ++
         "    };\n" ++
-        "    return 8080;\n" ++
+        "    return raw_id as u16;\n" ++
         "}\n";
 
+    var tc_res = try corex.typecheckSource(
+        std.testing.allocator,
+        FileId.fromInt(0),
+        phase4_err_src,
+    );
+    defer tc_res.deinit();
+
+    var source_map = VfsSourceMap.init(std.testing.allocator, &tc_res.interner);
+    defer source_map.deinit(std.testing.io);
     const file_id = try source_map.setOverlay(
         "src\\typecheck\\phase4_errors.cx",
         phase4_err_src,
         .root,
     );
-    var tc_res = try corex.typecheckSource(std.testing.allocator, file_id, phase4_err_src);
-    defer tc_res.deinit();
+    try std.testing.expectEqual(FileId.fromInt(0), file_id);
 
     var out_buf: [16384]u8 = undefined;
     var out_writer = std.Io.Writer.fixed(&out_buf);
     try DiagnosticRenderer.init(
         &source_map,
-        &interner,
+        &tc_res.interner,
         StyleConfig.MONOCHROME,
     ).renderAll(&out_writer, &tc_res.diagnostics);
 
@@ -922,8 +925,8 @@ test "test_snapshot_phase5_hir_desugaring" {
         "    pub tag: u32,\n" ++
         "}\n" ++
         "pub bit_field PacketFlags: u16 {\n" ++
-        "    pub is_live: bool | 1,\n" ++
-        "    pub tag: u16 | 15,\n" ++
+        "    pub is_live: bool,\n" ++
+        "    pub tag: u16[15],\n" ++
         "}\n" ++
         "pub fn scale_step(num: i32, factor: i32): i32 {\n" ++
         "    return num * factor;\n" ++
@@ -1568,7 +1571,7 @@ test "test_snapshot_phase6_sast_ownership_region_and_bounds_diagnostics" {
     try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0305_exclusivity_violation));
     try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0306_region_escape_violation));
     try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0307_static_buffer_overflow));
-    try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0315_wire_layout_contract_violation));
+    try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0452_invalid_ptr_or_bit_cast));
     try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .e0328_scratch_arena_ping_pong_conflict));
     try std.testing.expect(hasDiagnosticCodeInSink(&diag_sink, .w0314_unproven_bounds_access));
 
@@ -1940,7 +1943,7 @@ test "test_snapshot_phase7_codegen_c_and_llvm_showcase" {
         "    if hdr.kind_tag == 0 {\n" ++
         "        return .Err(0);\n" ++
         "    }\n" ++
-        "    return .Ok((hdr.kind_tag as i32) + (hdr.payload_len as i32));\n" ++
+        "    return .Ok((hdr.kind_tag as i32) + (hdr.payload_len as% i32));\n" ++
         "}\n\n" ++
         "pub fn compute_showcase(hdr: PacketHeader, bonus_opt: i32?): i32!i32 {\n" ++
         "    let base_val: i32 = decode_header(hdr)?;\n" ++

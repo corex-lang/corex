@@ -1,8 +1,8 @@
-//! Phase 11.4a (`DR-25` §2.2 & §4.4) Exhaustive 49-Rule Matrix, Auto-Fix Convergence & Cross-Platform Suite
+//! Phase 11.4b (`DR-25` §2.2 & §4.4, `DR-26`, `DR-31`) Exhaustive 54-Rule Matrix, Auto-Fix Convergence & Cross-Platform Suite
 //!
-//! Exercises every active built-in lint rule (`49` rules in `RuleMask64`, `ALL_RULES_MASK = 0x6600_1FFF_FFFF_FFFF`)
+//! Exercises every active built-in lint rule (`54` rules in `RuleMask64`, `ALL_RULES_MASK = 0xFE00_7FFF_FFFF_FFFF`)
 //! across negative triggers (`Severity.warning` only, `[W0xxx/slug]` rendered headers), adjacent false-positive
-//! guards (`0` warnings), and `<= 2`-pass `applyCheckFixesOnDb` convergence (`31` `Auto` + `7` `Unsafe` rules).
+//! guards (`0` warnings), and `<= 2`-pass `applyCheckFixesOnDb` convergence (`34` `Auto` + `7` `Unsafe` rules).
 //!
 //! Also verifies cascading `W0002` stale-`@expect` cleanup, `CRLF` (`\r\n`) four-scope suppression and
 //! docstring hoisting, cross-platform `CompiledGlob64` (`\` vs. `/`), and multi-target `W0413` word-width gates.
@@ -68,10 +68,10 @@ const RuleVerificationCase = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-// -------------------- 49-Rule Matrix Specs --------------------
+// -------------------- 54-Rule Matrix Specs --------------------
 
-/// Exhaustive 49-entry table covering every active `RuleId` in `DIAGNOSTIC_LINT_CATALOG` order.
-const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
+/// Exhaustive 54-entry table covering every active `RuleId` in `DIAGNOSTIC_LINT_CATALOG` order.
+const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
     // [0] W0002 / unused-suppression (Auto):
     .{
         .rule_id = .unused_suppression,
@@ -81,13 +81,13 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@expect(W0123, reason: "stale hex expectation")
         \\pub fn mask_val(): u32 {
-        \\    0xDEAD_BEEF_u32
+        \\    return 0xDEAD_BEEF_u32;
         \\}
         ++ "\n",
         .positive_src =
         \\@expect(W0123, reason: "legacy wire constant")
         \\pub fn mask_val(): u32 {
-        \\    0xdead_beef_u32
+        \\    return 0xdead_beef_u32;
         \\}
         ++ "\n",
     },
@@ -100,13 +100,13 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@expect(W0123)
         \\pub fn mask_val(): u32 {
-        \\    0xdead_beef_u32
+        \\    return 0xdead_beef_u32;
         \\}
         ++ "\n",
         .positive_src =
         \\@expect(W0123, reason: "documented hex fixture")
         \\pub fn mask_val(): u32 {
-        \\    0xdead_beef_u32
+        \\    return 0xdead_beef_u32;
         \\}
         ++ "\n",
     },
@@ -119,7 +119,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@allow(W0203, reason: "short math parameter")
         \\pub fn step_coord(c: i32): i32 {
-        \\    c + 1
+        \\    return c + 1;
         \\}
         ++ "\n",
         .positive_src =
@@ -128,7 +128,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\@cfg(target.ptr_width == 64)
         \\@allow(W0123, reason: "target-gated mask")
         \\pub fn step_coord(c: u32): u32 {
-        \\    c ^ 0xdead_beef_u32
+        \\    return c ^ 0xdead_beef_u32;
         \\}
         ++ "\n",
     },
@@ -140,12 +140,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn delimiter_text(): str {
-        \\    "key\:val"
+        \\    return "key\:val";
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn delimiter_text(): str {
-        \\    "line1\nline2\t\"quoted\"\\\x20\u{0041}"
+        \\    return "line1\nline2\t\"quoted\"\\\x20\u{0041}";
         \\}
         ++ "\n",
     },
@@ -155,8 +155,8 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_code = .w0102_unicode_trojan_control,
         .expected_slug = "unicode-trojan-control",
         .expected_applicability = .machine_applicable,
-        .negative_src = "pub fn bidi_sample(): str {\n    \"ab\u{202E}cd\"\n}\n",
-        .positive_src = "\xEF\xBB\xBFpub fn clean_bom(): str {\n    \"plain_ascii\"\n}\n",
+        .negative_src = "pub fn bidi_sample(): str {\n    return \"ab\u{202E}cd\";\n}\n",
+        .positive_src = "\xEF\xBB\xBFpub fn clean_bom(): str {\n    return \"plain_ascii\";\n}\n",
     },
     // [5] W0103 / confusable-ident (Diag):
     .{
@@ -164,8 +164,8 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_code = .w0103_confusable_ident,
         .expected_slug = "confusable-ident",
         .expected_applicability = .unspecified,
-        .negative_src = "pub fn verify_ident(): i32 {\n    let p\u{0430}ypal = 7;\n    p\u{0430}ypal + 1\n}\n",
-        .positive_src = "pub fn step_physics(Δt: f64, μs: f64): f64 {\n    Δt + μs\n}\n",
+        .negative_src = "pub fn verify_ident(): i32 {\n    let p\u{0430}ypal = 7;\n    return p\u{0430}ypal + 1;\n}\n",
+        .positive_src = "pub fn step_physics(Δt: f64, μs: f64): f64 {\n    return Δt + μs;\n}\n",
     },
     // [6] W0104 / ambiguous-unicode-text (Unsafe):
     .{
@@ -173,9 +173,9 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_code = .w0104_ambiguous_unicode_text,
         .expected_slug = "ambiguous-unicode-text",
         .expected_applicability = .maybe_incorrect,
-        .negative_src = "// Header \u{2014} summary\npub fn cache_tag(): str {\n    \"\u{0421}ache\"\n}\n",
+        .negative_src = "// Header \u{2014} summary\npub fn cache_tag(): str {\n    return \"\u{0421}ache\";\n}\n",
         .positive_src = "// Привет мир – чистый комментарий…\n" ++
-            "pub fn banner_text(): str {\n    \"Привет – ok…\"\n}\n",
+            "pub fn banner_text(): str {\n    return \"Привет – ok…\";\n}\n",
     },
     // [7] W0119 / useless-format-string (Auto):
     .{
@@ -184,14 +184,14 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_slug = "useless-format-string",
         .expected_applicability = .machine_applicable,
         .negative_src =
-        \\pub fn static_banner(): str {
-        \\    f"no_interpolation_holes"
+        \\pub comptime fn static_banner(): str {
+        \\    return f"no_interpolation_holes";
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn dynamic_banner(port: u16): str {
         \\    _ = f"port={port}";
-        \\    "ok"
+        \\    return "ok";
         \\}
         ++ "\n",
     },
@@ -208,17 +208,17 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn report_count(count: i32): i32 {
         \\    sink_fmt("count={count}");
-        \\    count + 1
+        \\    return count + 1;
         \\}
         ++ "\n",
         .positive_src =
         \\fn keep_raw(text: str): str {
-        \\    text
+        \\    return text;
         \\}
         \\
         \\pub fn literal_template(count: i32): str {
         \\    _ = count;
-        \\    keep_raw("count={count}")
+        \\    return keep_raw("count={count}");
         \\}
         ++ "\n",
     },
@@ -230,12 +230,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn plain_raw(): str {
-        \\    r#"alpha_beta"#
+        \\    return r#"alpha_beta"#;
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn regex_raw(): str {
-        \\    r"a\b"
+        \\    return r"a\b";
         \\}
         ++ "\n",
     },
@@ -247,7 +247,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn million_val(): u32 {
-        \\    1000000_u32
+        \\    return 1000000_u32;
         \\}
         ++ "\n",
         .positive_src =
@@ -256,7 +256,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn port_sum(): u32 {
         \\    _ = PI_VAL;
-        \\    HTTP_PORT + 0xFFFF_u32
+        \\    return HTTP_PORT + 0xFFFF_u32;
         \\}
         ++ "\n",
     },
@@ -268,12 +268,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn magic_word(): u32 {
-        \\    0xdead_beef_u32
+        \\    return 0xdead_beef_u32;
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn magic_word(): u32 {
-        \\    0xDEAD_BEEF_u32
+        \\    return 0xDEAD_BEEF_u32;
         \\}
         ++ "\n",
     },
@@ -285,7 +285,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn computeTotal(userId: i32): i32 {
-        \\    userId + 1
+        \\    return userId + 1;
         \\}
         ++ "\n",
         .positive_src =
@@ -293,7 +293,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn compute_total(user_id: i32, handle: *mut opaque): i32 {
         \\    unsafe { ForeignInit(handle); }
-        \\    user_id + 1
+        \\    return user_id + 1;
         \\}
         ++ "\n",
     },
@@ -311,7 +311,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn build_point(x: i32, y: i32): Point {
         \\    ;
-        \\    Point { x: x, y }
+        \\    return Point { x: x, y };
         \\}
         ++ "\n",
         .positive_src =
@@ -323,7 +323,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\pub fn build_point(x: i32, y: i32): Point {
-        \\    Point { x, y }
+        \\    return Point { x, y };
         \\}
         ++ "\n",
     },
@@ -336,7 +336,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\pub fn bad_local(seed: i32): i32 {
         \\    let c = seed + 1;
-        \\    c * 2
+        \\    return c * 2;
         \\}
         ++ "\n",
         .positive_src =
@@ -346,7 +346,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn closure_and_coords(entry: Entry, x: i32, n: i32): i32 {
         \\    let proj = |v: Entry| v.id;
-        \\    proj(entry) + x + n
+        \\    return proj(entry) + x + n;
         \\}
         ++ "\n",
     },
@@ -363,7 +363,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\        let total = 20;
         \\        _ = total;
         \\    }
-        \\    total
+        \\    return total;
         \\}
         ++ "\n",
         .positive_src =
@@ -373,12 +373,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\fn parse(raw_x: str): i32!ParseErr {
-        \\    if raw_x.len() > 0 => .Ok(1) else .Err(.Invalid)
+        \\    return if raw_x.len() > 0 => .Ok(1) else .Err(.Invalid);
         \\}
         \\
         \\pub fn rebind_dead(x: str): i32!ParseErr {
         \\    let x = parse(x)?;
-        \\    .Ok(x + 1)
+        \\    return .Ok(x + 1);
         \\}
         ++ "\n",
     },
@@ -390,7 +390,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .unspecified,
         .negative_src =
         \\pub fn validate_header(len_val: usize): bool {
-        \\    len_val > 0
+        \\    return len_val > 0;
         \\}
         ++ "\n",
         .positive_src =
@@ -399,7 +399,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\pub fn is_valid_header(cfg: Config): bool {
-        \\    cfg.readonly
+        \\    return cfg.readonly;
         \\}
         ++ "\n",
     },
@@ -416,7 +416,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl Header {
         \\    pub fn get_length(&self): u32 {
-        \\        self.length_val
+        \\        return self.length_val;
         \\    }
         \\}
         ++ "\n",
@@ -427,11 +427,11 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl Header {
         \\    pub fn length(&self): u32 {
-        \\        self.length_val
+        \\        return self.length_val;
         \\    }
         \\
         \\    pub fn get(&self, idx: usize): u32? {
-        \\        if idx == 0 => .Some(self.length_val) else .None
+        \\        return if idx == 0 => .Some(self.length_val) else .None;
         \\    }
         \\}
         ++ "\n",
@@ -450,7 +450,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl SliceMeta {
         \\    pub fn to_meta_ref(&self): &SliceMeta {
-        \\        self
+        \\        return self;
         \\    }
         \\}
         ++ "\n",
@@ -462,11 +462,11 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl FloatScalar {
         \\    pub fn to_bits(self): u32 {
-        \\        if self.raw > 0.0_f32 => 1_u32 else 0_u32
+        \\        return if self.raw > 0.0_f32 => 1_u32 else 0_u32;
         \\    }
         \\
         \\    pub fn as_raw(&self): &f32 {
-        \\        &self.raw
+        \\        return &self.raw;
         \\    }
         \\}
         ++ "\n",
@@ -480,7 +480,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\pub fn add_explicit(seed: u32): u32 {
         \\    let offset: u32 = 27_u32;
-        \\    seed + offset
+        \\    return seed + offset;
         \\}
         ++ "\n",
         .positive_src =
@@ -488,27 +488,35 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\pub fn keep_unsuffixed(): u32 {
         \\    let x: u32 = 27;
-        \\    x + BASE_LIMIT
+        \\    return x + BASE_LIMIT;
         \\}
         ++ "\n",
     },
-    // [20] W0209 / needless-trailing-return (Auto):
+    // [20] W0209 / needless-trailing-return (Auto, Case A on `unit`-returning block per `SW-033`):
     .{
         .rule_id = .needless_trailing_return,
         .expected_code = .w0209_needless_trailing_return,
         .expected_slug = "needless-trailing-return",
         .expected_applicability = .machine_applicable,
         .negative_src =
-        \\pub fn inc_val(val: i32): i32 {
-        \\    return val + 1;
+        \\pub fn log_tick(val: i32) {
+        \\    _ = val;
+        \\    return;
         \\}
         ++ "\n",
         .positive_src =
+        \\pub fn guard_tick(val: i32, out: &mut i32) {
+        \\    if val < 0 {
+        \\        return;
+        \\    }
+        \\    out.* += val;
+        \\}
+        \\
         \\pub fn clamp_non_neg(val: i32): i32 {
         \\    if val < 0 {
         \\        return 0;
         \\    }
-        \\    val
+        \\    return val;
         \\}
         ++ "\n",
     },
@@ -526,7 +534,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    lhs = rhs;
         \\    rhs = tmp;
         \\    lhs = lhs + delta;
-        \\    lhs + rhs
+        \\    return lhs + rhs;
         \\}
         ++ "\n",
         .positive_src =
@@ -574,7 +582,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\impl BumpArena {
         \\    pub fn alloc_bytes(&mut self, count: usize): usize {
         \\        self.cursor +%= count;
-        \\        self.cursor
+        \\        return self.cursor;
         \\    }
         \\
         \\    pub fn deinit(own self) {
@@ -586,7 +594,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    var region = BumpArena { cursor: 0 };
         \\    let out_bytes = region.alloc_bytes(64);
         \\    region.deinit();
-        \\    out_bytes
+        \\    return out_bytes;
         \\}
         ++ "\n",
     },
@@ -611,9 +619,8 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl SlotPair {
         \\    pub subscript(idx: usize): NonCopySlot {
-        \\        inout {
-        \\            yield &mut self.items[idx];
-        \\        }
+        \\        & => self.items[idx],
+        \\        &mut => &mut self.items[idx],
         \\    }
         \\}
         \\
@@ -626,7 +633,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    };
         \\    let table: [usize; 2] = [10, 20];
         \\    slots[0] = NonCopySlot { buf: Vec { len_val: table[lookup_idx] } };
-        \\    slots.items[0].buf.len_val
+        \\    return slots.items[0].buf.len_val;
         \\}
         ++ "\n",
         .positive_src =
@@ -644,9 +651,8 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl SlotPair {
         \\    pub subscript(idx: usize): NonCopySlot {
-        \\        inout {
-        \\            yield &mut self.items[idx];
-        \\        }
+        \\        & => self.items[idx],
+        \\        &mut => &mut self.items[idx],
         \\    }
         \\}
         \\
@@ -658,7 +664,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\        ],
         \\    };
         \\    slots[0] = NonCopySlot { buf: Vec { len_val: 99 } };
-        \\    slots.items[0].buf.len_val
+        \\    return slots.items[0].buf.len_val;
         \\}
         ++ "\n",
     },
@@ -673,16 +679,16 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\extern "C" fn raw_backdoor_ffi(code: i32): i32;
         \\
         \\pub fn pure_sum(lhs: i32, rhs: i32): i32 {
-        \\    lhs + rhs
+        \\    return lhs + rhs;
         \\}
         \\
         \\fn unreachable_ffi_helper(code: i32): i32 {
-        \\    unsafe { raw_backdoor_ffi(code) }
+        \\    return unsafe { raw_backdoor_ffi(code) };
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn pure_sum(lhs: i32, rhs: i32): i32 {
-        \\    lhs + rhs
+        \\    return lhs + rhs;
         \\}
         ++ "\n",
     },
@@ -697,17 +703,17 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\extern "C" fn clock_gettime(clk_id: i32, tp: *mut u8): i32;
         \\
         \\pub fn read_host_clock(tp: *mut u8): i32 {
-        \\    unsafe { clock_gettime(0, tp) }
+        \\    return unsafe { clock_gettime(0, tp) };
         \\}
         \\
         \\test "sim_clock_bypass" {
-        \\    let null_tp = 0 as *mut u8;
+        \\    let null_tp: *mut u8 = .null;
         \\    _ = read_host_clock(null_tp);
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn step_virtual_rng(seed: u64): u64 {
-        \\    seed ^ 0x9E37_79B9_7F4A_7C15_u64
+        \\    return seed ^ 0x9E37_79B9_7F4A_7C15_u64;
         \\}
         \\
         \\test "sim_deterministic_rng" {
@@ -724,17 +730,17 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@no_alloc
         \\fn helper_step(val: i32): i32 {
-        \\    val + 1
+        \\    return val + 1;
         \\}
         \\
         \\pub fn run_step(val: i32): i32 {
-        \\    helper_step(val)
+        \\    return helper_step(val);
         \\}
         ++ "\n",
         .positive_src =
         \\@no_alloc
         \\pub fn exported_step(val: i32): i32 {
-        \\    val + 1
+        \\    return val + 1;
         \\}
         ++ "\n",
     },
@@ -757,17 +763,17 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl OwnedPacket {
         \\    pub fn clone(&self): OwnedPacket {
-        \\        OwnedPacket { tag: self.tag }
+        \\        return OwnedPacket { tag: self.tag };
         \\    }
         \\}
         \\
         \\fn consume_packet(pkt: own OwnedPacket): i32 {
-        \\    pkt.tag
+        \\    return pkt.tag;
         \\}
         \\
         \\pub fn send_once(): i32 {
         \\    let pkt = OwnedPacket { tag: 9 };
-        \\    consume_packet(pkt.clone())
+        \\    return consume_packet(pkt.clone());
         \\}
         ++ "\n",
         .positive_src =
@@ -783,16 +789,16 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl OwnedPacket {
         \\    pub fn clone(&self): OwnedPacket {
-        \\        OwnedPacket { tag: self.tag }
+        \\        return OwnedPacket { tag: self.tag };
         \\    }
         \\}
         \\
         \\fn consume_packet(pkt: own OwnedPacket): i32 {
-        \\    pkt.tag
+        \\    return pkt.tag;
         \\}
         \\
         \\pub fn clone_from_borrow(borrowed: &OwnedPacket): i32 {
-        \\    consume_packet(borrowed.clone())
+        \\    return consume_packet(borrowed.clone());
         \\}
         ++ "\n",
     },
@@ -809,7 +815,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl String {
         \\    pub fn new(): String {
-        \\        String { len_val: 0 }
+        \\        return String { len_val: 0 };
         \\    }
         \\
         \\    pub fn push_str(&mut self, chunk: str) {
@@ -822,7 +828,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    for piece in chunks {
         \\        out.push_str(piece);
         \\    }
-        \\    out.len_val
+        \\    return out.len_val;
         \\}
         ++ "\n",
         .positive_src =
@@ -832,7 +838,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl String {
         \\    pub fn with_capacity(cap: usize): String {
-        \\        String { len_val: cap }
+        \\        return String { len_val: cap };
         \\    }
         \\
         \\    pub fn push_str(&mut self, chunk: str) {
@@ -845,7 +851,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    for piece in chunks {
         \\        out.push_str(piece);
         \\    }
-        \\    out.len_val
+        \\    return out.len_val;
         \\}
         ++ "\n",
     },
@@ -863,12 +869,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\pub fn score_level(lvl: Level): i32 {
-        \\    match lvl {
+        \\    return match lvl {
         \\        .Low => 1,
         \\        .Low => 2,
         \\        .Mid => 3,
         \\        .High => 4,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
         .positive_src =
@@ -879,11 +885,11 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\pub fn score_level(lvl: Level): i32 {
-        \\    match lvl {
+        \\    return match lvl {
         \\        .Low => 1,
         \\        .Mid => 3,
         \\        .High => 4,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
     },
@@ -895,12 +901,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .maybe_incorrect,
         .negative_src =
         \\pub fn pick_first(first_val: i32, extra_val: i32): i32 {
-        \\    first_val + 1
+        \\    return first_val + 1;
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn pick_first(first_val: i32, _extra_val: i32): i32 {
-        \\    first_val + 1
+        \\    return first_val + 1;
         \\}
         ++ "\n",
     },
@@ -913,29 +919,29 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@deprecated(reason: "use modern_calc", upgrade: "modern_calc($0)")
         \\pub fn legacy_calc(val: i32): i32 {
-        \\    modern_calc(val)
+        \\    return modern_calc(val);
         \\}
         \\
         \\pub fn modern_calc(val: i32): i32 {
-        \\    val + 2
+        \\    return val + 2;
         \\}
         \\
         \\pub fn execute_calc(val: i32): i32 {
-        \\    legacy_calc(val)
+        \\    return legacy_calc(val);
         \\}
         ++ "\n",
         .positive_src =
         \\@deprecated(reason: "use modern_calc", upgrade: "modern_calc($0)")
         \\pub fn legacy_calc(val: i32): i32 {
-        \\    modern_calc(val)
+        \\    return modern_calc(val);
         \\}
         \\
         \\pub fn modern_calc(val: i32): i32 {
-        \\    val + 2
+        \\    return val + 2;
         \\}
         \\
         \\pub fn execute_calc(val: i32): i32 {
-        \\    modern_calc(val)
+        \\    return modern_calc(val);
         \\}
         ++ "\n",
     },
@@ -951,14 +957,14 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\use pkg/sub/leaf.{double_val, triple_val};
         \\
         \\pub fn compute_val(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
         .positive_src =
         \\use pkg/sub/leaf.double_val;
         \\
         \\pub fn compute_val(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
     },
@@ -971,14 +977,14 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\pub fn sum_immutable(seed: i32): i32 {
         \\    var factor = seed + 3;
-        \\    factor * 2
+        \\    return factor * 2;
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn sum_mutated(seed: i32): i32 {
         \\    var factor = seed;
         \\    factor += 3;
-        \\    factor
+        \\    return factor;
         \\}
         ++ "\n",
     },
@@ -990,20 +996,20 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub(pkg) fn local_helper(val: i32): i32 {
-        \\    val + 4
+        \\    return val + 4;
         \\}
         \\
         \\pub fn public_entry(val: i32): i32 {
-        \\    local_helper(val)
+        \\    return local_helper(val);
         \\}
         ++ "\n",
         .positive_src =
         \\fn local_helper(val: i32): i32 {
-        \\    val + 4
+        \\    return val + 4;
         \\}
         \\
         \\pub fn public_entry(val: i32): i32 {
-        \\    local_helper(val)
+        \\    return local_helper(val);
         \\}
         ++ "\n",
     },
@@ -1015,12 +1021,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn is_nonzero(val: i32): bool {
-        \\    if val != 0 => true else false
+        \\    return if val != 0 => true else false;
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn is_unordered_float(lhs: f64, rhs: f64): bool {
-        \\    not (lhs == rhs)
+        \\    return not (lhs == rhs);
         \\}
         ++ "\n",
     },
@@ -1100,18 +1106,18 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn unwrap_default(maybe_val: i32?): i32 {
-        \\    match maybe_val {
+        \\    return match maybe_val {
         \\        .Some(inner) => inner,
         \\        .None => 0,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn map_increment(maybe_val: i32?): i32 {
-        \\    match maybe_val {
+        \\    return match maybe_val {
         \\        .Some(inner) => inner + 1,
         \\        .None => 0,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
     },
@@ -1123,12 +1129,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\fn scale_val(val: i32): i32 {
-        \\    val * 4 + 1
+        \\    return val * 4 + 1;
         \\}
         \\
         \\pub fn compute_scaled(val: i32): i32 {
         \\    let scaled_out = scale_val(val);
-        \\    scaled_out
+        \\    return scaled_out;
         \\}
         ++ "\n",
         .positive_src =
@@ -1139,7 +1145,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\pub fn snapshot_before_defer(slot: &mut i32): i32 {
         \\    let saved = slot.*;
         \\    defer bump_after_read(slot);
-        \\    saved
+        \\    return saved;
         \\}
         ++ "\n",
     },
@@ -1159,7 +1165,7 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\pub fn sum_tags(owned_tag: TokenTag, ref_tag: &TokenTag): u64 {
         \\    let first_tag = owned_tag.clone();
         \\    let second_tag = ref_tag.clone();
-        \\    first_tag.lo + second_tag.hi
+        \\    return first_tag.lo + second_tag.hi;
         \\}
         ++ "\n",
         .positive_src =
@@ -1175,12 +1181,12 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\
         \\impl HeavyBuf {
         \\    pub fn clone(&self): HeavyBuf {
-        \\        HeavyBuf { tag: self.tag }
+        \\        return HeavyBuf { tag: self.tag };
         \\    }
         \\}
         \\
         \\pub fn duplicate_borrowed(borrowed: &HeavyBuf): HeavyBuf {
-        \\    borrowed.clone()
+        \\    return borrowed.clone();
         \\}
         ++ "\n",
     },
@@ -1198,20 +1204,20 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         \\
         \\fn pair_sum(pair: &Pair8): u32 {
-        \\    pair.lo + pair.hi
+        \\    return pair.lo + pair.hi;
         \\}
         \\
         \\pub fn eval_pair(pair: Pair8): u32 {
-        \\    pair_sum(&pair)
+        \\    return pair_sum(&pair);
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn slice_len(bytes: &[u8]): usize {
-        \\    bytes.len()
+        \\    return bytes.len();
         \\}
         \\
         \\pub fn first_byte_ref(block: &[u8; 4]): &u8 {
-        \\    &block[0]
+        \\    return &block[0];
         \\}
         ++ "\n",
     },
@@ -1223,17 +1229,17 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .maybe_incorrect,
         .negative_src =
         \\pub fn is_redundant_both(flag: bool): bool {
-        \\    flag and flag
+        \\    return flag and flag;
         \\}
         ++ "\n",
         .positive_src =
         \\fn next_step(counter: &mut i32): i32 {
         \\    counter.* += 1;
-        \\    counter.*
+        \\    return counter.*;
         \\}
         \\
         \\pub fn is_equal_ticks(counter: &mut i32): bool {
-        \\    next_step(counter) == next_step(counter)
+        \\    return next_step(counter) == next_step(counter);
         \\}
         ++ "\n",
     },
@@ -1246,13 +1252,13 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .negative_src =
         \\@inline(always)
         \\pub fn recursive_sum(n: i32): i32 {
-        \\    if n <= 0 => 0 else recursive_sum(n - 1) + 1
+        \\    return if n <= 0 => 0 else recursive_sum(n - 1) + 1;
         \\}
         ++ "\n",
         .positive_src =
         \\@inline(always)
         \\pub fn leaf_inc(n: i32): i32 {
-        \\    n + 1
+        \\    return n + 1;
         \\}
         ++ "\n",
     },
@@ -1281,7 +1287,69 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\pub fn pure_inc(val: i32): i32 => val + 1;
         ++ "\n",
     },
-    // [45] W0216 / noncanonical-import-locality (Auto, RuleId = 57):
+    // [45] W0212 / redundant-attr-some (Auto, RuleId = 45):
+    .{
+        .rule_id = .redundant_attr_some,
+        .expected_code = .w0212_redundant_attr_some,
+        .expected_slug = "redundant-attr-some",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\@attribute_schema
+        \\pub struct TagAttr {
+        \\    pub rename: str? = .None,
+        \\}
+        \\
+        \\@TagAttr(rename: .Some("user-id"))
+        \\pub struct Payload {
+        \\    pub id: u64,
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\@attribute_schema
+        \\pub struct TagAttr {
+        \\    pub rename: str? = .None,
+        \\}
+        \\
+        \\@TagAttr(rename: "user-id")
+        \\pub struct Payload {
+        \\    pub id: u64,
+        \\}
+        ++ "\n",
+    },
+    // [46] W0336 / unreachable-errdefer (Diag, RuleId = 46):
+    .{
+        .rule_id = .unreachable_errdefer,
+        .expected_code = .w0336_unreachable_errdefer,
+        .expected_slug = "unreachable-errdefer",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        \\pub fn infallible_cleanup(seed: i32): i32!i32 {
+        \\    var audit = seed;
+        \\    errdefer {
+        \\        audit = 0;
+        \\    }
+        \\    return .Ok(audit + 1);
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\fn parse_positive(seed: i32): i32!i32 {
+        \\    if seed < 0 {
+        \\        return .Err(-1);
+        \\    }
+        \\    return .Ok(seed);
+        \\}
+        \\
+        \\pub fn fallible_cleanup(seed: i32): i32!i32 {
+        \\    var audit = seed;
+        \\    errdefer {
+        \\        audit = 0;
+        \\    }
+        \\    let clean = parse_positive(audit)?;
+        \\    return .Ok(clean + 1);
+        \\}
+        ++ "\n",
+    },
+    // [47] W0216 / noncanonical-import-locality (Auto, RuleId = 57):
     .{
         .rule_id = .noncanonical_import_locality,
         .expected_code = .w0216_noncanonical_import_locality,
@@ -1293,18 +1361,18 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\use pkg/sub/leaf.double_val;
         \\
         \\pub fn compute_sibling(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
         .positive_src =
         \\use ./leaf.double_val;
         \\
         \\pub fn compute_sibling(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
     },
-    // [46] W0217 / intra-package-barrel-import (Auto, RuleId = 58):
+    // [48] W0217 / intra-package-barrel-import (Auto, RuleId = 58):
     .{
         .rule_id = .intra_package_barrel_import,
         .expected_code = .w0217_intra_package_barrel_import,
@@ -1316,18 +1384,54 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\use pkg/sub/facade.double_val;
         \\
         \\pub fn compute_via_barrel(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
         .positive_src =
         \\use pkg/sub/leaf.double_val;
         \\
         \\pub fn compute_via_barrel(val: i32): i32 {
-        \\    double_val(val)
+        \\    return double_val(val);
         \\}
         ++ "\n",
     },
-    // [47] W0220 / exclusive-char-range-pattern (Auto, RuleId = 61):
+    // [49] W0218 / redundant-modal-cast (Auto, RuleId = 59):
+    .{
+        .rule_id = .redundant_modal_cast,
+        .expected_code = .w0218_redundant_modal_cast,
+        .expected_slug = "redundant-modal-cast",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\pub fn widen_byte(raw_byte: u8): u64 {
+        \\    return raw_byte as% u64;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\pub fn widen_byte(raw_byte: u8): u64 {
+        \\    return raw_byte as u64;
+        \\}
+        ++ "\n",
+    },
+    // [50] W0422 / redundant-bit-field-subwidth (Auto, RuleId = 60):
+    .{
+        .rule_id = .redundant_bit_field_subwidth,
+        .expected_code = .w0422_redundant_bit_field_subwidth,
+        .expected_slug = "redundant-bit-field-subwidth",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\pub bit_field PacketFlags: u16 {
+        \\    pub low_byte: u8[8],
+        \\    pub high_byte: u8,
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\pub bit_field PacketFlags: u16 {
+        \\    pub low_byte: u8,
+        \\    pub high_byte: u8,
+        \\}
+        ++ "\n",
+    },
+    // [51] W0220 / exclusive-char-range-pattern (Auto, RuleId = 61):
     .{
         .rule_id = .exclusive_char_range_pattern,
         .expected_code = .w0220_exclusive_char_range_pattern,
@@ -1335,16 +1439,16 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn is_lower_ascii(ch: char): bool {
-        \\    ch is 'a'..'z'
+        \\    return ch is 'a'..'z';
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn is_lower_ascii(ch: char): bool {
-        \\    ch is 'a'..='z'
+        \\    return ch is 'a'..='z';
         \\}
         ++ "\n",
     },
-    // [48] W0221 / multiline-or-pattern-guard (Auto, RuleId = 62):
+    // [52] W0221 / multiline-or-pattern-guard (Auto, RuleId = 62):
     .{
         .rule_id = .multiline_or_pattern_guard,
         .expected_code = .w0221_multiline_or_pattern_guard,
@@ -1352,36 +1456,34 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_applicability = .machine_applicable,
         .negative_src =
         \\pub fn classify_code(code: i32, limit: i32): i32 {
-        \\    match code {
+        \\    return match code {
         \\        1_i32
         \\        | 2_i32 where code < limit => 10_i32,
         \\        _ => 0_i32,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
         .positive_src =
         \\pub fn classify_code(code: i32, limit: i32): i32 {
-        \\    match code {
+        \\    return match code {
         \\        (1_i32
         \\        | 2_i32) where code < limit => 10_i32,
         \\        _ => 0_i32,
-        \\    }
+        \\    };
         \\}
         ++ "\n",
     },
-    // [49] W0124 / line-too-long (Diag, RuleId = 63):
+    // [53] W0124 / line-too-long (Diag, RuleId = 63):
     .{
         .rule_id = .line_too_long,
         .expected_code = .w0124_line_too_long,
         .expected_slug = "line-too-long",
         .expected_applicability = .unspecified,
-        .negative_src =
-        "// " ++ &@as([152]u8, @splat('a')) ++ ".\n" ++
-        "pub fn short_line(): i32 => 1_i32;\n",
-        .positive_src =
-        "// Short prose comment under column 150:\n" ++
-        "// Reference spec URL: https://www.unicode.org/reports/tr55/" ++ &@as([120]u8, @splat('a')) ++ "\n" ++
-        "pub fn short_line(): i32 => 1_i32;\n",
+        .negative_src = "// " ++ &@as([152]u8, @splat('a')) ++ ".\n" ++
+            "pub fn short_line(): i32 => 1_i32;\n",
+        .positive_src = "// Short prose comment under column 150:\n" ++
+            "// Reference spec URL: https://www.unicode.org/reports/tr55/" ++ &@as([120]u8, @splat('a')) ++ "\n" ++
+            "pub fn short_line(): i32 => 1_i32;\n",
     },
 };
 
@@ -1516,7 +1618,7 @@ fn runWorkspaceDepCapsCheck(
         \\use dep.pure_sum;
         \\
         \\pub fn main_entry(): i32 {
-        \\    pure_sum(3, 4)
+        \\    return pure_sum(3, 4);
         \\}
     ++ "\n";
 
@@ -1579,7 +1681,7 @@ test "test_dr25_exhaustive_all_44_rules_negative_positive_and_2pass_fix_converge
     var verified_unsafe_count: usize = 0;
     var verified_diag_count: usize = 0;
 
-    for (ALL_49_RULE_CASES, 0..) |spec, cat_idx| {
+    for (ALL_54_RULE_CASES, 0..) |spec, cat_idx| {
         try std.testing.expectEqual(diagnostic.DIAGNOSTIC_LINT_CATALOG[cat_idx].rule_id, spec.rule_id);
         const meta = spec.rule_id.asMeta();
         try std.testing.expectEqual(spec.expected_code, meta.diag_code);
@@ -1847,9 +1949,9 @@ test "test_dr25_exhaustive_all_44_rules_negative_positive_and_2pass_fix_converge
         verified_rules_mask |= spec.rule_id.bit();
     }
 
-    try std.testing.expectEqual(@as(usize, 31), verified_auto_count);
+    try std.testing.expectEqual(@as(usize, 34), verified_auto_count);
     try std.testing.expectEqual(@as(usize, 7), verified_unsafe_count);
-    try std.testing.expectEqual(@as(usize, 12), verified_diag_count);
+    try std.testing.expectEqual(@as(usize, 13), verified_diag_count);
     try std.testing.expectEqual(corex.ALL_RULES_MASK, verified_rules_mask);
 }
 
@@ -1871,7 +1973,7 @@ test "test_dr25_cascading_stale_expect_cleanup_after_pass1_warning_fix" {
         \\        .Ok(num) => num,
         \\        .Err(e) => return .Err(e),
         \\    };
-        \\    .Ok(unwrapped + 1)
+        \\    return .Ok(unwrapped + 1);
         \\}
     ++ "\n";
 
@@ -1938,7 +2040,7 @@ test "test_dr25_crlf_four_scope_suppression_deletion_and_docstring_hoisting" {
             "pub fn mask_header(seed: u32): u32 {\r\n" ++
             "    let base = 0xdead_beef_u32;\r\n" ++
             "    let clean = seed ^ base; // corex check: expect(W0208) -- crlf stale trailing\r\n" ++
-            "    clean ^ 1_u32\r\n" ++
+            "    return clean ^ 1_u32;\r\n" ++
             "}\r\n";
         try std.testing.expect(std.mem.indexOf(u8, crlf_scopes_src, "\r\n") != null);
 
@@ -1994,7 +2096,7 @@ test "test_dr25_crlf_four_scope_suppression_deletion_and_docstring_hoisting" {
             "/| Evaluates single-step offset.\r\n" ++
             "/| Preserves docstring ordering under CRLF.\r\n" ++
             "pub fn eval_offset(c: i32): i32 {\r\n" ++
-            "    c + 1\r\n" ++
+            "    return c + 1;\r\n" ++
             "}\r\n";
 
         var interner: StringInterner = undefined;
@@ -2131,16 +2233,16 @@ test "test_dr25_cross_platform_compiled_glob64_paths_and_multi_target_w0413" {
         \\}
         \\
         \\fn read_small(item: &Small4): u32 {
-        \\    item.raw
+        \\    return item.raw;
         \\}
         \\
         \\fn read_medium(item: &Medium8): u32 {
-        \\    item.lo + item.hi
+        \\    return item.lo + item.hi;
         \\}
         \\
         \\pub fn probe_all(s_val: Small4, m_val: Medium8, l_ref: &Large16, bytes: &[u8]): u64 {
         \\    let sum32 = read_small(&s_val) + read_medium(&m_val);
-        \\    (sum32 as u64) + l_ref.first_word + l_ref.second_word + (bytes.len() as u64)
+        \\    return (sum32 as u64) + l_ref.first_word + l_ref.second_word + (bytes.len() as u64);
         \\}
     ++ "\n";
 

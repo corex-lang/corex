@@ -96,13 +96,13 @@ const PRATT_EXPR_CHUNK_16 =
     "    var e01 = (x +% y *% 3) << 2 ^ (x -| y *| 5) & 0xFF;\n" ++
     "    let e02 = finalize[i64](transform(x, y)) catch 0;\n" ++
     "    let e03 = not (x < y) and (y >= 0 or x != -1);\n" ++
-    "    let e04 = -x + ~y - (ptr.* as i64) + (&x).abs();\n" ++
-    "    let e05 = alloc[u64](16)[0, 1] as i64 +% (x / 2 % 7);\n" ++
+    "    let e04 = -x + !y - (ptr.* as| i64) + (&x).abs();\n" ++
+    "    let e05 = (alloc[u64](16)[0, 1] as% i64) +% (x / 2 % 7);\n" ++
     "    let e06 = decode(try_fetch(x)?) catch |err| { 0 };\n" ++
     "    let e07 = Card(padding: 8) { Text(val: x); };\n" ++
     "    let e08 = clamp((x + 1) * (y - 2), 0, 100) orelse 42;\n" ++
     "    let e09 = (x | y) & (x ^ 0xDEAD_BEEF_i64) >> 4;\n" ++
-    "    let e10 = state.metrics[0].count.max[i64](y) + (&raw x as usize as i64);\n" ++
+    "    let e10 = state.metrics[0].count.max[i64](y) + ((&raw x).addr() as% i64);\n" ++
     "    let e11 = if x > 0 => x +% 10 else y -% 10;\n" ++
     "    let e12 = future_val.await?.normalize() catch -1;\n" ++
     "    e01 +%= (x +| y) * (x -| 1) + (y *% 9);\n" ++

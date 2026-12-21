@@ -260,9 +260,24 @@ test "test_phase114a_parser_retired_and_malformed_syntax_diagnostics_e0241_to_e0
             .expected_code = .e0254_retired_dot_or_super_module_path,
         },
         .{
+            .label = "E0256 retired declaration where clause",
+            .source = "pub fn old_where[T](val: T): T where T: Copy => val;\n",
+            .expected_code = .e0256_retired_bound_or_where_syntax,
+        },
+        .{
             .label = "E0257 retired #soa / misordered @soa",
             .source = "pub fn bad_soa(rows: @soa &mut [i32]) { _ = rows; }\n",
             .expected_code = .e0257_retired_soa_syntax,
+        },
+        .{
+            .label = "E0258 retired distinct type declaration",
+            .source = "pub type OldId = distinct u32;\n",
+            .expected_code = .e0258_retired_distinct_or_tilde_syntax,
+        },
+        .{
+            .label = "E0259 retired extern static global",
+            .source = "extern \"C\" { static LEGACY_SYM: i32; }\n",
+            .expected_code = .e0259_retired_subscript_or_extern_static,
         },
         .{
             .label = "E0260 retired colon control label",
@@ -337,7 +352,7 @@ test "test_phase114a_parser_retired_and_malformed_syntax_diagnostics_e0241_to_e0
         \\        }
         \\    }
         \\    if bytes is [head_b, ..&mid_slice, tail_b] {
-        \\        acc +%= ((head_b +% tail_b) as i32) +% (mid_slice.len() as i32);
+        \\        acc +%= ((head_b +% tail_b) as i32) +% (mid_slice.len() as% i32);
         \\    }
         \\    return acc;
         \\}
@@ -835,7 +850,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\    for item in own box_val {
             \\        sum += item;
             \\    }
-            \\    sum
+            \\    return sum;
             \\}
         ;
         var res_1a = try corex.typecheckSource(allocator, FileId.fromInt(5301), bad_own_slice_box_src);
@@ -853,7 +868,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\impl MustClose {
             \\    pub fn close(own self): i32 {
             \\        let MustClose { fd } = own self;
-            \\        fd
+            \\        return fd;
             \\    }
             \\}
             \\pub fn close_all(fds: own [MustClose; 2]): i32 {
@@ -861,7 +876,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\    for handle in own fds {
             \\        acc += handle.close();
             \\    }
-            \\    acc
+            \\    return acc;
             \\}
         ;
         var ok_db = try CompilerDb.init(allocator);
@@ -884,7 +899,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\impl MustClose {
             \\    pub fn close(own self): i32 {
             \\        let MustClose { fd } = own self;
-            \\        fd
+            \\        return fd;
             \\    }
             \\}
             \\pub fn leak_on_break(fds: own [MustClose; 2]): i32 {
@@ -892,7 +907,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\        _ = handle.close();
             \\        break;
             \\    }
-            \\    0
+            \\    return 0;
             \\}
         ;
         var brk_db = try CompilerDb.init(allocator);
@@ -928,7 +943,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\            @trap();
             \\        }
             \\    }
-            \\    .Err(own msg)
+            \\    return .Err(own msg);
             \\}
             \\
             \\pub fn main(): i32 {
@@ -955,7 +970,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\    if i16_acc != 32767_i16 {
             \\        return 14;
             \\    }
-            \\    0
+            \\    return 0;
             \\}
             ,
         );
@@ -1161,10 +1176,10 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\
             \\pub fn eval_variants(flag: bool): i32 {
             \\    let cur: Status = if flag => Active(7) else Dormant;
-            \\    match cur {
+            \\    return match cur {
             \\        Active(val) => val,
             \\        Dormant => 0,
-            \\    }
+            \\    };
             \\}
         ;
         const inactive_os_src =
@@ -1172,7 +1187,7 @@ test "test_phase114a_redteam_all_10_soundness_regressions" {
             \\type OnlyUsedInSkippedBody = i32;
             \\pub fn skipped_fn(): i32 {
             \\    let local_v: OnlyUsedInSkippedBody = 9;
-            \\    local_v
+            \\    return local_v;
             \\}
         ;
         const fid_geom = try enum_vfs.setOverlay("D:/enum_ws/src/geom.cx", geom_src, .root);
@@ -1374,11 +1389,11 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    }
         \\
         \\    let trait_sum = (-3_i8).clamp_tag() + 4_i16.clamp_tag() + 9_u16.clamp_tag() + (-1_i32).clamp_tag();
-        \\    let inherent_sum = (2_u8.step_double() + 3_u16.step_double() + 4_u32.step_double()) as i32;
+        \\    let inherent_sum = (2_u8.step_double() + 3_u16.step_double() + 4_u32.step_double()) as% i32;
         \\    if trait_sum != 6_i32 or inherent_sum != 21_i32 {
         \\        return -114;
         \\    }
-        \\    6_i32
+        \\    return 6_i32;
         \\}
     ++ "\n";
 
@@ -1422,10 +1437,10 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\
         \\impl RingPair {
         \\    pub subscript(idx: usize, /): i32 {
-        \\        let {
+        \\        & {
         \\            yield self.cells[idx & 1_usize];
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.cells[idx & 1_usize];
         \\        }
         \\    }
@@ -1459,7 +1474,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\        seed,
         \\        own |num: i32|: i32 {
         \\            let moved_guard = own owned_guard;
-        \\            num + (moved_guard.id as i32) - 90_i32
+        \\            num + (moved_guard.id as% i32) - 90_i32
         \\        },
         \\    );
         \\    var left_slot = fn_a(seed);
@@ -1472,12 +1487,13 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    while spin_idx < 1_i32 {
         \\        spin_idx += 1_i32;
         \\    }
-        \\    (typed_clos)(left_slot) + apply_borrowed_clos(terse_clos(right_slot), |num| num * 2_i32) - owned_val - 12_i32
+        \\    return (typed_clos)(left_slot) +
+        \\        apply_borrowed_clos(terse_clos(right_slot), |num| num * 2_i32) - owned_val - 12_i32;
         \\}
         \\
         \\pub fn unpack_linear_rest(bundle: own LinearBundle): i32 {
         \\    let LinearBundle { ticket, .. } = own bundle;
-        \\    ticket
+        \\    return ticket;
         \\}
         \\
         \\pub fn step_soa_slice(rows: &mut @soa [SoaNode], ro_view: &@soa [SoaNode]): i32 {
@@ -1485,17 +1501,17 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\        rows[1].px += ro_view[0].py;
         \\        return ro_view[0].px + rows[1].px;
         \\    }
-        \\    0_i32
+        \\    return 0_i32;
         \\}
         \\
         \\pub fn eval_imported_variants(flag: bool): i32 {
         \\    let initial_mode: StepMode = if flag => Ready(4_i32) else DoneMode;
-        \\    ^fsm match initial_mode {
+        \\    return ^fsm match initial_mode {
         \\        Ready(num) => continue ^fsm Retry(num + 3_i32),
         \\        Retry(total) where total > 5_i32 => total,
         \\        Retry(_) => continue ^fsm DoneMode,
         \\        DoneMode => 0_i32,
-        \\    }
+        \\    };
         \\}
     ++ "\n";
 
@@ -1513,7 +1529,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    if is_some {
         \\        return .Some(TrackedDrop { id: code_id });
         \\    }
-        \\    .None
+        \\    return .None;
         \\}
         \\
         \\fn fallible_scalar(should_fail: bool): i32!i32 {
@@ -1522,7 +1538,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    if should_fail {
         \\        return .Err(4_i32);
         \\    }
-        \\    .Ok(9_i32)
+        \\    return .Ok(9_i32);
         \\}
         \\
         \\fn fallible_tracked(should_fail: bool): i32!TrackedDrop {
@@ -1536,7 +1552,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    if should_fail {
         \\        return .Err(own payload);
         \\    }
-        \\    .Ok(5_i32)
+        \\    return .Ok(5_i32);
         \\}
         \\
         \\pub fn run_worker(): i32 {
@@ -1609,11 +1625,11 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    let scrutinee_box: TrackedDrop? = .Some(TrackedDrop { id: 401_i64 });
         \\    let guard_pts = match scrutinee_box {
         \\        .Some(peek_box) where maybe_guard_drop(true, 402_i64) is .Some(miss_tmp) and
-        \\            (miss_sum := miss_tmp.id + peek_box.id) > 9_000_i64 => miss_sum as i32,
+        \\            (miss_sum := miss_tmp.id + peek_box.id) > 9_000_i64 => miss_sum as% i32,
         \\        .Some(survived_box) where maybe_guard_drop(true, 403_i64) is .Some(hit_tmp) and
         \\            (hit_delta := hit_tmp.id - survived_box.id) == 2_i64 => {
         \\            @drop_trace(490_i64);
-        \\            (hit_delta as i32) + 1_i32
+        \\            (hit_delta as% i32) + 1_i32
         \\        },
         \\        .Some(_) => -403_i32,
         \\        .None => -403_i32,
@@ -1621,7 +1637,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\
         \\    let ro_bytes = [10_i32, 20_i32, 30_i32, 40_i32];
         \\    let slice_ro_pts = if ro_bytes[..] is [head_ro, ..&mid_ro, tail_ro] =>
-        \\        (head_ro + tail_ro) / 25_i32 + (mid_ro.len() as i32) - 2_i32
+        \\        (head_ro + tail_ro) / 25_i32 + (mid_ro.len() as% i32) - 2_i32
         \\    else
         \\        -404_i32;
         \\    var rw_bytes = [1_i32, 2_i32, 3_i32, 4_i32, 5_i32];
@@ -1637,7 +1653,7 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\        err_num -= 2_i32;
         \\        err_num
         \\    };
-        \\    let caught_ref = fallible_tracked(true) catch |&err_box| (err_box.id as i32) - 499_i32;
+        \\    let caught_ref = fallible_tracked(true) catch |&err_box| (err_box.id as% i32) - 499_i32;
         \\
         \\    var full_own_cnt = 0_i32;
         \\    let full_arr = [TrackedDrop { id: 601_i64 }, TrackedDrop { id: 602_i64 }];
@@ -1669,9 +1685,9 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
         \\    ring[0_usize] += 1_i32;
         \\    let fsm_pts = eval_imported_variants(true);
         \\
-        \\    math_pts + callable_pts + linear_pts + loop_pts + var_sub_pts + ref_sub_pts + rw_pair.1 +
+        \\    return math_pts + callable_pts + linear_pts + loop_pts + var_sub_pts + ref_sub_pts + rw_pair.1 +
         \\        guard_pts + slice_ro_pts + caught_var + caught_ref + full_own_cnt + soa_pts +
-        \\        ring[0_usize] + fsm_pts - 8_i32
+        \\        ring[0_usize] + fsm_pts - 8_i32;
         \\}
     ++ "\n";
 
@@ -1937,7 +1953,7 @@ test "test_phase114a_multifile_stdlib_for_own_vec_arr_soa_and_six_mode_parity" {
         \\    if should_fail {
         \\        return .Err(own err_msg);
         \\    }
-        \\    .Ok(7_i32)
+        \\    return .Ok(7_i32);
         \\}
         \\
         \\fn sum_soa_view(view: &@soa [Particle]): i32 {
@@ -1945,7 +1961,7 @@ test "test_phase114a_multifile_stdlib_for_own_vec_arr_soa_and_six_mode_parity" {
         \\    for idx in 0_usize..view.len() {
         \\        total += view[idx].px + view[idx].py;
         \\    }
-        \\    total
+        \\    return total;
         \\}
         \\
         \\fn run_owned_loops_and_catches(): i32 {
@@ -1997,10 +2013,10 @@ test "test_phase114a_multifile_stdlib_for_own_vec_arr_soa_and_six_mode_parity" {
         \\        return 10_i32;
         \\    }
         \\
-        \\    let caught_by_ref = fail_with_heap_string(true) catch |&err_ref| err_ref.as_str().len() as i32;
+        \\    let caught_by_ref = fail_with_heap_string(true) catch |&err_ref| err_ref.as_str().len() as% i32;
         \\    let caught_by_var = fail_with_heap_string(true) catch |var err_owned| {
         \\        err_owned.push_str("-ok");
-        \\        err_owned.as_str().len() as i32
+        \\        err_owned.as_str().len() as% i32
         \\    };
         \\
         \\    let soa_total = {
@@ -2018,7 +2034,7 @@ test "test_phase114a_multifile_stdlib_for_own_vec_arr_soa_and_six_mode_parity" {
         \\    if soa_total != 14_i32 or multi_impl_total != 11_i32 {
         \\        return 14_i32;
         \\    }
-        \\    0_i32
+        \\    return 0_i32;
         \\}
         \\
         \\pub fn verify_heap_drains_and_soa(): i32 {
@@ -2035,7 +2051,7 @@ test "test_phase114a_multifile_stdlib_for_own_vec_arr_soa_and_six_mode_parity" {
         \\    if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or stats.live_bytes != 0_u64 {
         \\        return 12_i32;
         \\    }
-        \\    0_i32
+        \\    return 0_i32;
         \\}
         ++ "\n",
     );
@@ -2171,7 +2187,7 @@ test "test_phase114a_cross_target_object_emission_incremental_reparse_and_struct
             \\    };
             \\    var pts: @soa [SoaPt; 2] = @default_init[@soa [SoaPt; 2]]();
             \\    pts[0].px = (acc as i32) + (signed_clamped as i32);
-            \\    pts[0].px + guarded + 5_u16.tag_score() + (-2_i16).tag_score() + platform_bias()
+            \\    return pts[0].px + guarded + 5_u16.tag_score() + (-2_i16).tag_score() + platform_bias();
             \\}
         ++ "\n";
 
@@ -2716,7 +2732,7 @@ test "test_phase114a_post_audit_ir_bug01_slice_subcaptures_and_subslices_nll_exc
         \\        step_one_mut(cursor);
         \\    }
         \\    return match ro_items {
-        \\        [&first_ro, ..&mid_ro, &last_ro] => first_ro.* + last_ro.* + (mid_ro.len() as i32),
+        \\        [&first_ro, ..&mid_ro, &last_ro] => first_ro.* + last_ro.* + (mid_ro.len() as% i32),
         \\        _ => 0_i32,
         \\    };
         \\}
@@ -2839,7 +2855,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\
         \\pub fn consume_token(tok: own LinToken): i32 {
         \\    let LinToken { val } = own tok;
-        \\    val
+        \\    return val;
         \\}
         \\
         \\pub struct NestedMeta {
@@ -2897,7 +2913,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\pub fn eval_builder(body: @builder |&mut BuildSum|): i32 {
         \\    var acc = BuildSum { total: 0_i32 };
         \\    body(&mut acc);
-        \\    acc.total
+        \\    return acc.total;
         \\}
         \\
         \\pub fn generic_echo[T: Copy](item: T): T => item;
@@ -2925,7 +2941,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\            push_amt(shifted.dy);
         \\        };
         \\        let rendered = f"score={built}";
-        \\        built + (rendered.as_str().len() as i32)
+        \\        return built + (rendered.as_str().len() as% i32);
         \\    }
         \\}
         \\
@@ -2933,7 +2949,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\    pub fn compute_rich_score(self, bonus: i32): i32 {
         \\        let echoed = generic_echo(bonus);
         \\        let combined = Vec2i { dx: self.base, dy: echoed }.add(Vec2i { dx: 1_i32, dy: 2_i32 });
-        \\        combined.dx + combined.dy
+        \\        return combined.dx + combined.dy;
         \\    }
         \\}
         \\
@@ -3025,7 +3041,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\        text: String.from_str("heap-soa-arr-full-planar-string-0002"),
         \\    };
         \\    for row_item in own soa_arr_full {
-        \\        total += row_item.code + (row_item.text.as_str().len() as i32) - 36_i32;
+        \\        total += row_item.code + (row_item.text.as_str().len() as% i32) - 36_i32;
         \\    }
         \\
         \\    var soa_arr_break: @soa [SoaOwnedRow; 3] = @default_init[@soa [SoaOwnedRow; 3]]();
@@ -3058,7 +3074,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\        text: String.from_str("heap-soa-vec-full-planar-string-0002"),
         \\    });
         \\    for row_item in own soa_vec_full {
-        \\        total += row_item.code + (row_item.text.as_str().len() as i32) - 36_i32;
+        \\        total += row_item.code + (row_item.text.as_str().len() as% i32) - 36_i32;
         \\    }
         \\
         \\    var soa_vec_break: @soa Vec[SoaOwnedRow] = @soa Vec[SoaOwnedRow].with_capacity(3_usize);
@@ -3124,7 +3140,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\    if outer_iters != 2_i32 {
         \\        return -91_i32;
         \\    }
-        \\    total
+        \\    return total;
         \\}
         \\
         \\pub fn main(): i32 {
@@ -3138,7 +3154,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
         \\    if computed != 131_i32 {
         \\        return 72_i32;
         \\    }
-        \\    0_i32
+        \\    return 0_i32;
         \\}
         ++ "\n",
     );
@@ -3238,20 +3254,45 @@ test "test_phase114a_post_audit_fe_bug02_to_09_frontend_vfs_pkg_and_cfg_regressi
         try std.testing.expectEqual(@as(u32, 0), good_sink.error_count);
     }
 
-    // [2] `[FE-BUG-3]` & `[FE-BUG-9]`: `TypeRefinementMode` threading through `fn(): T where` / `|A|: T where`,
-    // parenthesized `(T where self > 0)`, and multiline `return\n ^label for …` in `parseDivergingJumpExpr`:
+    // [2] `[FE-BUG-3]` & `[FE-BUG-9]`: `TypeRefinementMode` threading through `fn(): T` / `|A|: T` (`E0256` on
+    // retired `where` clauses, zero-error inline `[T: Copy]` & `match` guards), and multiline `return\n ^label for …`:
     {
+        try expectParseEmitsCode(
+            allocator,
+            .{
+                .label = "FE-BUG-3 retired fn(): T where T: Copy -> E0256",
+                .source = "pub fn accept_fn_where[T](maker: fn(): T): T where T: Copy => maker();\n",
+                .expected_code = .e0256_retired_bound_or_where_syntax,
+            },
+            6144,
+        );
+        try expectParseEmitsCode(
+            allocator,
+            .{
+                .label = "FE-BUG-3 retired |i32|: T where T: Copy -> E0256",
+                .source = "pub fn accept_clos_where[T](mapper: |i32|: T, seed: i32): T where T: Copy => mapper(seed);\n",
+                .expected_code = .e0256_retired_bound_or_where_syntax,
+            },
+            6146,
+        );
+
         var fn_db = try CompilerDb.init(allocator);
         defer fn_db.deinit();
         const fid_fn = FileId.fromInt(6145);
         try fn_db.setFilePackageId(fid_fn, .root);
         try fn_db.setFilePath(fid_fn, "d:/p114a_fe3_9/src/lib.cx");
         const fe3_9_src =
-            \\pub type RefinedFnRet = fn(): (i32 where self > 0_i32);
+            \\pub type CallableRetAlias = fn(): i32;
             \\
-            \\pub fn accept_fn_where[T](maker: fn(): T): T where T: Copy => maker();
+            \\pub fn accept_fn_inline[T: Copy](maker: fn(): T): T => maker();
             \\
-            \\pub fn accept_clos_where[T](mapper: |i32|: T, seed: i32): T where T: Copy => mapper(seed);
+            \\pub fn accept_clos_inline[T: Copy](mapper: |i32|: T, seed: i32): T => mapper(seed);
+            \\
+            \\pub fn match_callable_guard(opt_fn: (fn(): i32)?): i32 => match opt_fn {
+            \\    .Some(maker) where maker() > 0_i32 => maker(),
+            \\    .Some(_) => 0_i32,
+            \\    .None => 0_i32,
+            \\};
             \\
             \\pub fn multiline_diverging_return_label(opt_in: i32?): i32 {
             \\    let unwrapped = opt_in orelse return

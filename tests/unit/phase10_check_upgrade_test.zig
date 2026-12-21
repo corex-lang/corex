@@ -267,7 +267,7 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
         "@expect(W0202, reason: \"intentional idiom fixture\")\n" ++
         "pub fn is_untouched_suppressed(kept_opt: Option[i32]): bool {\n" ++
         "    let _keep = kept_opt;\n" ++
-        "    true\n" ++
+        "    return true;\n" ++
         "}\n";
     const sup_only_path = try writeScratchFile(allocator, io, scratch_dir, "suppressed_only.cx", sup_only_src);
     defer allocator.free(sup_only_path);
@@ -906,7 +906,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
 
     const prec_after = try readDiskFileAlloc(allocator, io, w0202_prec_path);
     defer allocator.free(prec_after);
-    try std.testing.expect(std.mem.indexOf(u8, prec_after, "(flag_a or flag_b) and flag_c\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prec_after, "return (flag_a or flag_b) and flag_c;\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "flag_a or flag_b and flag_c") == null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "is_tapped_bool(flag_a and flag_b)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "(flag_a == flag_b) == flag_c") != null);
@@ -932,12 +932,12 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         "pub fn inspect_ptrs(ro_ptr: *u8, rw_ptr: *mut u8) -> usize {\n" ++
         "    _ = ro_ptr;\n" ++
         "    _ = rw_ptr;\n" ++
-        "    16\n" ++
+        "    return 16;\n" ++
         "}\n\n" ++
         "pub fn pass_array_ptrs() -> usize {\n" ++
         "    let first_buf: [u8; 4] = [0, 0, 0, 0];\n" ++
         "    var second_buf: [u8; 4] = [1, 1, 1, 1];\n" ++
-        "    inspect_ptrs(first_buf.ptr, second_buf.ptr)\n" ++
+        "    return inspect_ptrs(first_buf.ptr, second_buf.ptr);\n" ++
         "}\n";
     const ur2204_path = try writeScratchFile(allocator, io, scratch_dir, "ur2204_array.cx", ur2204_src);
     defer allocator.free(ur2204_path);
@@ -986,11 +986,11 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         multi_ws_dir,
         "src/legacy.cx",
         "pub fn modern(val: i32): i32 {\n" ++
-            "    val +% 5\n" ++
+            "    return val +% 5;\n" ++
             "}\n\n" ++
             "@deprecated(since: \"0.2.0\", reason: \"use modern\", upgrade: \"modern($0)\")\n" ++
             "pub fn old_api(val: i32): i32 {\n" ++
-            "    modern(val)\n" ++
+            "    return modern(val);\n" ++
             "}\n",
     );
     const multi_main_path = try writeScratchFile(
@@ -1000,7 +1000,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         "src/main.cx",
         "use ./legacy;\n\n" ++
             "pub fn main(): i32 {\n" ++
-            "    legacy.old_api(10)\n" ++
+            "    return legacy.old_api(10);\n" ++
             "}\n",
     );
     defer allocator.free(multi_main_path);
@@ -1158,7 +1158,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         "    pub fn pick(first_s: str, second_b: &[u8]) -> i32 {\n" ++
         "        _ = first_s;\n" ++
         "        _ = second_b;\n" ++
-        "        7\n" ++
+        "        return 7;\n" ++
         "    }\n" ++
         "}\n\n" ++
         "pub fn trigger_msg() -> never {\n" ++
@@ -1292,10 +1292,10 @@ test "test_phase106_dr23_upgrade_rules_ur2300_through_ur2306_end_to_end" {
         "    if not flag {\n" ++
         "        return .Err(1_u32);\n" ++
         "    }\n" ++
-        "    .Ok(())\n" ++
+        "    return .Ok(());\n" ++
         "}\n\n" ++
         "pub fn fallible_val(seed U32) -> U32!U32 {\n" ++
-        "    .Ok(seed + 1_u32)\n" ++
+        "    return .Ok(seed + 1_u32);\n" ++
         "}\n\n" ++
         "pub impl SlotBox {\n" ++
         "    pub fn run_all(x U32) -> U32 {\n" ++
@@ -1306,7 +1306,7 @@ test "test_phase106_dr23_upgrade_rules_ur2300_through_ur2306_end_to_end" {
         "        let _ = fallible_unit(true);\n" ++
         "        let _ = fallible_val(x);\n" ++
         "        let _ = slot.classify();\n" ++
-        "        sub_mod.base_seed() + (bonus as u32)\n" ++
+        "        return sub_mod.base_seed() + (bonus as% u32);\n" ++
         "    }\n" ++
         "}\n";
 
@@ -1433,13 +1433,13 @@ test "test_phase111b_dr24_upgrade_rules_ur2400_through_ur2406_and_w0202_hierarch
         "@link_name(\"__cx_ring_entry\")\n" ++
         "@link_section(\".text.hot\")\n" ++
         "pub fn ring_entry() -> u32 {\n" ++
-        "    7_u32\n" ++
+        "    return 7_u32;\n" ++
         "}\n\n" ++
         "@inline\n" ++
         "@no_alloc\n" ++
         "@no_panic\n" ++
         "fn private_bump(cur: u16) -> u16 {\n" ++
-        "    cur +% 1_u16\n" ++
+        "    return cur +% 1_u16;\n" ++
         "}\n\n" ++
         "pub fn inspect_dr24(port: u16, delta: i32) -> usize {\n" ++
         "    let bumped = /* inline block comment */ private_bump(port);\n" ++
@@ -1462,7 +1462,7 @@ test "test_phase111b_dr24_upgrade_rules_ur2400_through_ur2406_and_w0202_hierarch
         "    _ = raw_single;\n" ++
         "    let sign_v = if delta < 0 { -1_i32 } else if delta > 0 { 1_i32 } else { 0_i32 };\n" ++
         "    _ = sign_v;\n" ++
-        "    if port > 0_u16 { \"live\" } else { \"idle\" }.len()\n" ++
+        "    return if port > 0_u16 { \"live\" } else { \"idle\" }.len();\n" ++
         "}\n";
 
     const dr24_path = try writeScratchFile(allocator, io, scratch_dir, "dr24_showcase.cx", pre_dr24_src);
@@ -1646,11 +1646,11 @@ test "test_upgrade_impl_method_attr_strip_preserves_struct_field_side_tables" {
         "    fn bump_cursor(&mut self, bytes: &[u8]) -> usize {\n" ++
         "        let slice_len = bytes.len;\n" ++
         "        self.len = self.len +% slice_len;\n" ++
-        "        self.ptr +% self.len\n" ++
+        "        return self.ptr +% self.len;\n" ++
         "    }\n\n" ++
         "    /// Public caller exercising `bump_cursor`.\n" ++
         "    pub fn push_chunk(&mut self, bytes: &[u8]) -> usize {\n" ++
-        "        self.bump_cursor(bytes)\n" ++
+        "        return self.bump_cursor(bytes);\n" ++
         "    }\n" ++
         "}\n";
 
@@ -1709,7 +1709,7 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    gamma_factor: i32,\n" ++
         "    delta_weight_0: i32,\n" ++
         "): i32 {\n" ++
-        "    alpha_factor +% beta_factor +% gamma_factor +% delta_weight_0\n" ++
+        "    return alpha_factor +% beta_factor +% gamma_factor +% delta_weight_0;\n" ++
         "}\n\n" ++
         "/| Keeps braced value `if` when inline `if flag => …` would exceed 100 columns.\n" ++
         "pub fn oscillate(\n" ++
@@ -1719,11 +1719,11 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    gamma_factor: i32,\n" ++
         "    delta_weight_0: i32,\n" ++
         "): i32 {\n" ++
-        "    if flag {\n" ++
+        "    return if flag {\n" ++
         "        compute_weighted_metric_value(alpha_factor, beta_factor, gamma_factor, delta_weight_0)\n" ++
         "    } else {\n" ++
         "        0\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
 
     const osc_path = try writeScratchFile(allocator, io, scratch_dir, "oscillate.cx", oscillate_src);
@@ -1812,7 +1812,7 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    } else {\n" ++
         "        0_i32\n" ++
         "    };\n" ++
-        "    matched +% bonus\n" ++
+        "    return matched +% bonus;\n" ++
         "}\n";
 
     const hdr_upg_path = try writeScratchFile(allocator, io, scratch_dir, "hdr_upg.cx", header_struct_src);
@@ -1962,7 +1962,7 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         ws_dir,
         "stale_expect.cx",
-        "@expect(unused-binding, reason: \"was unused before cleanup\")\npub fn clean_fn(seed: i32): i32 {\n    seed + 1\n}\n",
+        "@expect(unused-binding, reason: \"was unused before cleanup\")\npub fn clean_fn(seed: i32): i32 {\n    return seed + 1;\n}\n",
     );
     defer allocator.free(stale_path);
 
@@ -2110,7 +2110,7 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
         "pub struct LinearPermit {\n" ++
         "    pub raw: u32,\n" ++
         "}\n\n" ++
-        "pub fn consume_permit(own permit: LinearPermit) {\n" ++
+        "pub fn consume_permit(permit: own LinearPermit) {\n" ++
         "    let LinearPermit { raw } = own permit;\n" ++
         "    _ = raw;\n" ++
         "}\n\n" ++
@@ -2127,9 +2127,9 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
         "    pub backup: T,\n" ++
         "}\n\n" ++
         "pub fn extract_host(quad: CopyQuad): u32 {\n" ++
-        "    match quad {\n" ++
+        "    return match quad {\n" ++
         "        CopyQuad { host, port: _, retries: _, flags: _ } => host,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
     const check_path = try writeScratchFile(allocator, io, ws_dir, "wildcard_audit.cx", linear_and_copy_src);
     defer allocator.free(check_path);
@@ -2175,11 +2175,11 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
         "    pub first_item: Item,\n" ++
         "    pub second_item: Item,\n" ++
         "}\n\n" ++
-        "pub fn probe_direct(own bundle: DirectLinearBundle): u32 {\n" ++
+        "pub fn probe_direct(bundle: own DirectLinearBundle): u32 {\n" ++
         "    let DirectLinearBundle { header, left_tok: _, right_tok: _ } = own bundle;\n" ++
         "    return header;\n" ++
         "}\n\n" ++
-        "pub fn probe_generic(own bundle: GenericLinearBundle[LinearToken]): u32 {\n" ++
+        "pub fn probe_generic(bundle: own GenericLinearBundle[LinearToken]): u32 {\n" ++
         "    let GenericLinearBundle { header, first_item: _, second_item: _ } = own bundle;\n" ++
         "    return header;\n" ++
         "}\n";
@@ -2207,12 +2207,13 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
         "pub struct SecondTag {\n" ++
         "    pub code: u32,\n" ++
         "}\n\n" ++
-        "pub trait CloneSelf {\n" ++
-        "    fn duplicate_tag(&self): Self;\n" ++
+        "pub trait TouchSelf {\n" ++
+        "    fn touch_tag(&self);\n" ++
         "}\n\n" ++
-        "impl CloneSelf for FirstTag | SecondTag {\n" ++
-        "    pub fn duplicate_tag(&self): Self {\n" ++
-        "        return self.*;\n" ++
+        "impl TouchSelf for FirstTag | SecondTag {\n" ++
+        "    pub fn touch_tag(&self) {\n" ++
+        "        _ = self.code;\n" ++
+        "        return;\n" ++
         "    }\n" ++
         "}\n";
     const multi_impl_path = try writeScratchFile(allocator, io, ws_dir, "multi_impl_lint.cx", multi_impl_src);
@@ -2263,8 +2264,9 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
         "src/lib.cx",
         "use ./sub/helper.HELPER_TAG;\n" ++
             "use alpha_engine/sub/helper;\n\n" ++
-            "pub fn read_tag(): u32 {\n" ++
-            "    return (HELPER_TAG + helper.HELPER_TAG);\n" ++
+            "pub fn read_tag() {\n" ++
+            "    _ = HELPER_TAG + helper.HELPER_TAG;\n" ++
+            "    return;\n" ++
             "}\n",
     );
     defer allocator.free(own_lib_path);

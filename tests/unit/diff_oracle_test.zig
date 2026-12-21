@@ -16,11 +16,30 @@ const corex = @import("corex");
 
 const router = corex.router;
 const diff_oracle = corex.diff_oracle;
+const FileId = corex.FileId;
+const CompilerDb = corex.CompilerDb;
+const VfsSourceMap = corex.VfsSourceMap;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
 const OracleTierOutcome = corex.OracleTierOutcome;
 
+// ---------------------------------------- TYPES ----------------------------------------
+
+/// Additional virtual `.cx` module mounted alongside `src/main.cx` in `expectFourTierParityWithStdlib`.
+const ExtraVirtualModule = struct {
+    /// Virtual relative path inside the root package (e.g., `"src/svc.cx"`).
+    path: []const u8,
+    /// UTF-8 `.cx` source buffer.
+    source: []const u8,
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
+
+/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
+
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
 
 /// Showcase `.cx` source exercising structs, `@repr(C, zero_pad: true)`, `bit_field`, niche `Option`, and `Result`.
 const LAYOUT_NICHE_RESULT_SRC =
@@ -38,15 +57,15 @@ const LAYOUT_NICHE_RESULT_SRC =
     "}\n" ++
     "\n" ++
     "pub bit_field PacketFlags: u16 {\n" ++
-    "    pub version: u8 | 4,\n" ++
-    "    pub is_urgent: bool | 1,\n" ++
-    "    pub channel: u8 | 5,\n" ++
-    "    pub reserved_bits: u8 | 6,\n" ++
+    "    pub version: u8[4],\n" ++
+    "    pub is_urgent: bool,\n" ++
+    "    pub channel: u8[5],\n" ++
+    "    pub reserved_bits: u8[6],\n" ++
     "}\n" ++
     "\n" ++
     "pub fn classify_text_opt(maybe_label: str?): i32 {\n" ++
     "    return match maybe_label {\n" ++
-    "        .Some(label_str) => (label_str.len() as i32) + 10,\n" ++
+    "        .Some(label_str) => (label_str.len() as% i32) + 10,\n" ++
     "        .None => -1,\n" ++
     "    };\n" ++
     "}\n" ++
@@ -88,8 +107,8 @@ const LAYOUT_NICHE_RESULT_SRC =
     "        .Err(err_zero) => err_zero + 8,\n" ++
     "    };\n" ++
     "\n" ++
-    "    return (nat.tag_byte as i32) + (nat.wide_val as i32) + nat.mid_val +\n" ++
-    "        (wire.opcode as i32) + (wire.length as i32) + flag_score +\n" ++
+    "    return (nat.tag_byte as i32) + (nat.wide_val as% i32) + nat.mid_val +\n" ++
+    "        (wire.opcode as i32) + (wire.length as% i32) + flag_score +\n" ++
     "        empty_some_score + non_empty_score + none_score + ok_res + zero_err_res;\n" ++
     "}\n";
 
@@ -120,9 +139,9 @@ const DROP_DEFER_ERRDEFER_SRC =
     "    defer { @drop_trace(90); }\n" ++
     "    errdefer { @drop_trace(77); }\n" ++
     "    let second_tok = ScopeToken { id: 20 };\n" ++
-    "    var acc: i32 = first_tok.id as i32;\n" ++
+    "    var acc: i32 = first_tok.id as% i32;\n" ++
     "    if should_move {\n" ++
-    "        acc = acc + (consume_token(own second_tok) as i32);\n" ++
+    "        acc = acc + (consume_token(own second_tok) as% i32);\n" ++
     "    }\n" ++
     "    if should_fail {\n" ++
     "        return .Err(5);\n" ++
@@ -182,7 +201,7 @@ const SOA_VECTORIZE_CLOSURE_SRC =
     "    step_value(&mut total_pos, lanes_a[0] + lanes_a[3]);\n" ++
     "    let bias: i32 = 5;\n" ++
     "    let bias_ref: &i32 = &bias;\n" ++
-    "    @local let read_biased = ||: i32 { bias_ref.* + 8 };\n" ++
+    "    @local let read_biased = ||: i32 => bias_ref.* + 8;\n" ++
     "    let closure_sum: i32 = read_biased() + apply_fn_ptr(6, scale_lane) + bias_ref.*;\n" ++
     "    return total_pos + closure_sum;\n" ++
     "}\n";
@@ -192,13 +211,13 @@ const ATOMICS_SIMD_STREAMS_SRC =
     "/# 4-Tier Atomics, Integer/Float SIMD, and `@sys_write` Streams Oracle Case\n" ++
     "pub fn main(): i32 {\n" ++
     "    var cell: u32 = 12;\n" ++
-    "    @atomic_store(&mut cell, 20, 5);\n" ++
-    "    let prev_add: u32 = @atomic_rmw_add(&mut cell, 7, 5);\n" ++
-    "    let prev_sub: u32 = @atomic_rmw_sub(&mut cell, 2, 5);\n" ++
-    "    let prev_xchg: u32 = @atomic_rmw_xchg(&mut cell, 30, 5);\n" ++
-    "    let (observed_u32, did_swap) = @atomic_cmpxchg(&mut cell, 30, 44, 5, 5);\n" ++
-    "    @atomic_fence(5);\n" ++
-    "    let loaded_u32: u32 = @atomic_load(&cell, 5);\n" ++
+    "    @atomic_store(&mut cell, 20, .SeqCst);\n" ++
+    "    let prev_add: u32 = @atomic_rmw_add(&mut cell, 7, .SeqCst);\n" ++
+    "    let prev_sub: u32 = @atomic_rmw_sub(&mut cell, 2, .SeqCst);\n" ++
+    "    let prev_xchg: u32 = @atomic_rmw_xchg(&mut cell, 30, .SeqCst);\n" ++
+    "    let (observed_u32, did_swap) = @atomic_cmpxchg(&mut cell, 30, 44, .SeqCst, .SeqCst);\n" ++
+    "    @atomic_fence(.SeqCst);\n" ++
+    "    let loaded_u32: u32 = @atomic_load(&cell, .SeqCst);\n" ++
     "\n" ++
     "    let iv_a: [i32; 4] = @simd_splat[[i32; 4]](4);\n" ++
     "    let iv_b: [i32; 4] = [1, 2, 3, 4];\n" ++
@@ -213,12 +232,264 @@ const ATOMICS_SIMD_STREAMS_SRC =
     "    let written_err: isize = @sys_write(2, \"beta-err\\n\");\n" ++
     "    let swap_bonus: i32 = if did_swap { 3 } else { 0 };\n" ++
     "\n" ++
-    "    return (prev_add as i32) + (prev_sub as i32) + (prev_xchg as i32) +\n" ++
-    "        (observed_u32 as i32) + (loaded_u32 as i32) + iv_sum +\n" ++
-    "        (fv_sum as i32) + (written_out as i32) + (written_err as i32) + swap_bonus;\n" ++
+    "    return (prev_add as% i32) + (prev_sub as% i32) + (prev_xchg as% i32) +\n" ++
+    "        (observed_u32 as% i32) + (loaded_u32 as% i32) + iv_sum +\n" ++
+    "        (fv_sum as| i32) + (written_out as% i32) + (written_err as% i32) + swap_bonus;\n" ++
     "}\n";
 
+/// Showcase `.cx` source exercising `Phase 11.4b` (`DR-31` & `DR-26`) modal casts, `dyn` fat pointers,
+/// `.data.rel.ro` vtables, reflection, slices, and `SW-035`.
+const PHASE114B_ORACLE_SRC =
+    \\/# Phase 11.4b (`DR-31` & `DR-26`) Comprehensive 4-Tier Differential Parity Showcase
+    \\use cx/mem.OwnPtr;
+    \\use cx/meta.MetaTypeId;
+    \\
+    \\pub const U32_TYPE_ID: MetaTypeId = @type_info[u32]().id;
+    \\
+    \\pub struct DropMarker {
+    \\    pub id: i64,
+    \\}
+    \\impl DropMarker {
+    \\    pub fn drop(&mut self) {
+    \\        @drop_trace(self.id);
+    \\    }
+    \\}
+    \\
+    \\@derive(Copy, Clone, Equatable)
+    \\@repr(transparent)
+    \\pub struct WatchId(pub u32);
+    \\
+    \\pub enum SignedTag: i8 {
+    \\    NegOne = -1,
+    \\    Five = 5,
+    \\}
+    \\
+    \\pub enum TwoBitOp: u8[2] {
+    \\    Idle = 0,
+    \\    Ping = 1,
+    \\    Pong = 2,
+    \\    Reset = 3,
+    \\}
+    \\
+    \\pub bit_field FrameByte: u8 {
+    \\    pub fin: bool,
+    \\    _: 3 = 0b101,
+    \\    pub op: TwoBitOp,
+    \\    pub hi: u8[2],
+    \\}
+    \\
+    \\pub enum Packet {
+    \\    Empty,
+    \\    Word(u32),
+    \\    Pair(u32, u16),
+    \\}
+    \\
+    \\pub trait TraitA {
+    \\    fn alpha(&self): i32;
+    \\}
+    \\pub trait TraitB {
+    \\    fn beta(&mut self, delta: i32): i32;
+    \\}
+    \\
+    \\pub struct Widget {
+    \\    pub base: i32,
+    \\    pub drop_id: i64,
+    \\}
+    \\impl Widget {
+    \\    pub fn drop(&mut self) {
+    \\        @drop_trace(self.drop_id);
+    \\    }
+    \\}
+    \\impl TraitA for Widget {
+    \\    pub fn alpha(&self): i32 => self.base;
+    \\}
+    \\impl TraitB for Widget {
+    \\    pub fn beta(&mut self, delta: i32): i32 {
+    \\        self.base += delta;
+    \\        return self.base * 2;
+    \\    }
+    \\}
+    \\
+    \\pub extern "C" fn local_c_add7(val: i32): i32 => val + 7;
+    \\pub fn pure_double_i64(input: i64): i64 => input * 2;
+    \\
+    \\pub struct DispatchVtable {
+    \\    pub window: &[u64],
+    \\    pub c_cb: (extern "C" fn(i32): i32)?,
+    \\    pub native_cb: fn(i64): i64,
+    \\}
+    \\pub const BACKING_WORDS: [u64; 4] = [10, 20, 30, 40];
+    \\pub comptime fn make_dispatch(has_c: bool): DispatchVtable {
+    \\    return DispatchVtable {
+    \\        window: BACKING_WORDS[1..3],
+    \\        c_cb: if has_c => .Some(local_c_add7) else .None,
+    \\        native_cb: pure_double_i64,
+    \\    };
+    \\}
+    \\pub const DISPATCH_SOME: DispatchVtable = make_dispatch(true);
+    \\pub const DISPATCH_NONE: DispatchVtable = make_dispatch(false);
+    \\
+    \\@inline(never)
+    \\pub fn hide_u128(val: u128): u128 => val;
+    \\@inline(never)
+    \\pub fn hide_f64(val: f64): f64 => val;
+    \\@inline(never)
+    \\pub fn hide_f32(val: f32): f32 => val;
+    \\
+    \\pub fn main(): i32 {
+    \\    // [1] Modal casts (`as`, `as%`, `as|`, `as?`), including `u128 as% f32` overflow & `Float as| Int` `NaN`/clamp:
+    \\    let max_u128_f32 = hide_u128(u128.MAX) as% f32;
+    \\    let inf_bound_u128 = u128.MAX - ((1_u128 << 103) - 1_u128);
+    \\    let fin_bound_u128 = u128.MAX - ((1_u128 << 104) - 1_u128);
+    \\    let inf_bound_f32 = hide_u128(inf_bound_u128) as% f32;
+    \\    let fin_bound_f32 = hide_u128(fin_bound_u128) as% f32;
+    \\    let u128_f32_ok: i32 = if max_u128_f32.to_bits() == 0x7F80_0000_u32 and
+    \\        inf_bound_f32.to_bits() == 0x7F80_0000_u32 and
+    \\        fin_bound_f32.to_bits() == 0x7F7F_FFFF_u32
+    \\    {
+    \\        11
+    \\    } else {
+    \\        0
+    \\    };
+    \\
+    \\    let nan_f64 = hide_f64(f64.from_bits(0x7FF8_0000_0000_0000_u64));
+    \\    let pos_inf_f32 = hide_f32(f32.from_bits(0x7F80_0000_u32));
+    \\    let neg_inf_f64 = hide_f64(f64.from_bits(0xFFF0_0000_0000_0000_u64));
+    \\    let sat_nan = nan_f64 as| i64;
+    \\    let two_pow_31_f32 = (1_u64 << 31) as% f32;
+    \\    let sat_i32_hi = hide_f32(two_pow_31_f32) as| i32;
+    \\    let sat_u128_hi = pos_inf_f32 as| u128;
+    \\    let sat_i128_lo = neg_inf_f64 as| i128;
+    \\    let sat_ok: i32 = if sat_nan == 0 and sat_i32_hi == i32.MAX and
+    \\        sat_u128_hi == u128.MAX and sat_i128_lo == i128.MIN
+    \\    {
+    \\        13
+    \\    } else {
+    \\        0
+    \\    };
+    \\
+    \\    let two_pow_63_f64 = (1_u64 << 63) as% f64;
+    \\    let max_i64_f64 = ((1_u64 << 63) - 1024_u64) as% f64;
+    \\    let checked_ok: i32 = if (255_u32 as? SignedTag) is .None and
+    \\        ((-1_i32) as? SignedTag) is .Some(stag) and (stag as i32) == -1 and
+    \\        (two_pow_63_f64 as? i64) is .None and
+    \\        (max_i64_f64 as? i64) is .Some(_)
+    \\    {
+    \\        17
+    \\    } else {
+    \\        0
+    \\    };
+    \\
+    \\    // [2] Provenance-preserving `ptr.with_addr` / `cast` / `@ptr_eq` & structural `&a == &b`:
+    \\    var pair_arr: [i64; 2] = [30, 70];
+    \\    let p0: *mut i64 = &raw mut pair_arr[0];
+    \\    let p1_raw: *mut i64 = &raw mut pair_arr[1];
+    \\    let p1_via_with: *mut i64 = unsafe { p0.with_addr(p1_raw.addr()) };
+    \\    let p1_bytes: *u8 = p1_via_with.cast[u8]().cast_const();
+    \\    let ptr_score: i32 = if unsafe { p1_via_with.* } == 70 and
+    \\        @ptr_eq(p1_via_with, p1_raw) and
+    \\        not @ptr_eq(&pair_arr[0], &pair_arr[1]) and
+    \\        (&pair_arr[0] == &30_i64) and
+    \\        not p1_bytes.is_null()
+    \\    {
+    \\        19
+    \\    } else {
+    \\        0
+    \\    };
+    \\
+    \\    // [3] `dyn (TraitA & TraitB)` fat pointers, niche `(&dyn …)?`, & `OwnPtr[dyn …]`:
+    \\    var dyn_score: i32 = 0;
+    \\    {
+    \\        var w1 = Widget { base: 4, drop_id: 501 };
+    \\        let mut_dyn: &mut (dyn (TraitA & TraitB)) = &mut w1;
+    \\        let b_res = mut_dyn.beta(3);
+    \\        let a_res = mut_dyn.alpha();
+    \\        let opt_some: (&(dyn (TraitA & TraitB)))? = .Some(&w1);
+    \\        let opt_none: (&(dyn (TraitA & TraitB)))? = .None;
+    \\        let niche_bonus: i32 = if @size_of[(&(dyn (TraitA & TraitB)))?]() == @size_of[&(dyn (TraitA & TraitB))]() and
+    \\            opt_none is .None and
+    \\            (opt_some is .Some(d_ref) and d_ref.alpha() == 7)
+    \\        {
+    \\            5
+    \\        } else {
+    \\            0
+    \\        };
+    \\
+    \\        let concrete_own = OwnPtr[Widget].new(Widget { base: 10, drop_id: 502 });
+    \\        let dyn_own: OwnPtr[dyn (TraitA & TraitB)] = own concrete_own;
+    \\        let own_alpha = dyn_own.alpha();
+    \\        dyn_own.free();
+    \\        dyn_score = b_res + a_res + niche_bonus + own_alpha;
+    \\    }
+    \\
+    \\    // [4] `bit_field` `Int[W]` + `_: W = Val` reserved template & `@repr(transparent)` tuple struct:
+    \\    let frame_raw = (FrameByte { fin: true, op: .Pong, hi: 1 }) as u8;
+    \\    let watch = WatchId(9_u32);
+    \\    let WatchId(watch_inner) = watch;
+    \\    let bf_tup_score: i32 = ((frame_raw as i32) - 100) + (watch_inner as% i32);
+    \\
+    \\    // [5] `@Type` reification + `@variant_{tag,init,field,extract}`:
+    \\    type LocalU32 = @Type(U32_TYPE_ID);
+    \\    let seed_u32: LocalU32 = 20;
+    \\    var pkt = @variant_init[Packet, 1](seed_u32);
+    \\    let pkt_tag = @variant_tag(&pkt) as% i32;
+    \\    if @variant_field[1, 0](&mut pkt) is .Some(word_ptr) {
+    \\        word_ptr.* += 5_u32;
+    \\    }
+    \\    let pkt_val: i32 = match @variant_extract[1](own pkt) {
+    \\        .Ok(extracted_u32) => extracted_u32 as% i32,
+    \\        .Err(_) => 0,
+    \\    };
+    \\    let refl_score: i32 = pkt_tag + pkt_val;
+    \\
+    \\    // [6] Promoted `.data.rel.ro` `(extern "C" fn(i32): i32)?` & native `fn` vtable structs:
+    \\    let win0 = DISPATCH_SOME.window[0] as% i32;
+    \\    let some_cb_v = if DISPATCH_SOME.c_cb is .Some(cb) => unsafe { cb(3) } else 0;
+    \\    let none_cb_v = if DISPATCH_NONE.c_cb is .None => 2 else 0;
+    \\    let nat_cb_v = (DISPATCH_SOME.native_cb)(4) as% i32;
+    \\    let rodata_score: i32 = win0 + some_cb_v + none_cb_v + nat_cb_v;
+    \\
+    \\    // [7] `T?.take` / `replace`, `[T].get_copy` / `chunk_at`, `[u8].{read,write}_{le,be}_u*`:
+    \\    var opt_num: i32? = .Some(5);
+    \\    let rep_prev = opt_num.replace(9) orelse 0;
+    \\    let take_prev = opt_num.take() orelse 0;
+    \\    var byte_arr: [u8; 4] = [0, 0, 0, 0];
+    \\    let byte_sl: &mut [u8] = (&mut byte_arr)[0..4];
+    \\    _ = byte_sl.write_le_u16(0, 0x0201_u16);
+    \\    _ = byte_sl.write_be_u16(2, 0x0304_u16);
+    \\    let le_part: i32 = ((byte_sl.read_le_u16(0) orelse 0_u16) as i32) - 500;
+    \\    let chunk_part = if byte_sl.chunk_at[2](2) is .Some(ch) => (ch.*[0] as i32) + (ch.*[1] as i32) else 0;
+    \\    let get_bonus = if byte_sl.get_copy(0) is .Some(first_b) => first_b as i32 else 0;
+    \\    let stdlib_score: i32 = rep_prev + take_prev + le_part + chunk_part + get_bonus;
+    \\
+    \\    // [8] `SW-035` bounded `:=` reverse-LIFO `AutoDrop`:
+    \\    let sw035_score: i32 = if (g1 := DropMarker { id: 601 }).id > 0 and
+    \\        (g2 := DropMarker { id: 602 }).id + g1.id < g2.id
+    \\    {
+    \\        999
+    \\    } else {
+    \\        @drop_trace(699);
+    \\        8
+    \\    };
+    \\
+    \\    return u128_f32_ok + sat_ok + checked_ok + ptr_score + dyn_score +
+    \\        bf_tup_score + refl_score + rodata_score + stdlib_score + sw035_score - 200;
+    \\}
+;
+
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Normalizes CRLF line endings in `raw_bytes` to LF so `CompilerDb` inputs stay OS-agnostic.
+fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
+    var out_buf = try std.ArrayList(u8).initCapacity(allocator, raw_bytes.len);
+    errdefer out_buf.deinit(allocator);
+    for (raw_bytes) |byte_val| {
+        if (byte_val != '\r') {
+            out_buf.appendAssumeCapacity(byte_val);
+        }
+    }
+    return out_buf.toOwnedSlice(allocator);
+}
 
 /// Runs `runFourTierDiffOracle` on `source_text` and prints the diff table on unexpected failure.
 fn expectFourTierParity(
@@ -226,7 +497,138 @@ fn expectFourTierParity(
     io: std.Io,
     source_text: []const u8,
 ) !diff_oracle.DiffOracleReport {
-    var report = try corex.runFourTierDiffOracle(allocator, source_text, .{ .io = io });
+    var diag_sink = corex.DiagnosticSink.init(allocator);
+    defer diag_sink.deinit();
+    var report = corex.runFourTierDiffOracle(
+        allocator,
+        source_text,
+        .{ .io = io, .diagnostic_sink = &diag_sink },
+    ) catch |err| {
+        for (diag_sink.diagnostics.items) |diag_item| {
+            std.debug.print(
+                "\n[expectFourTierParity] {s}: {s}\n",
+                .{ diag_item.code.asCodeStr(), diag_item.message },
+            );
+        }
+        return err;
+    };
+    errdefer report.deinit(allocator);
+    if (!report.is_all_matching) {
+        std.debug.print("\n{s}\n", .{report.rendered_diff_table});
+    }
+    try std.testing.expect(report.is_all_matching);
+    return report;
+}
+
+/// Mounts `core/` + `stdlib/cx/` (plus optional `extra_modules`) into `CompilerDb` and verifies 4-tier parity.
+fn expectFourTierParityWithStdlib(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    main_source: []const u8,
+    extra_modules: []const ExtraVirtualModule,
+) !diff_oracle.DiffOracleReport {
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+
+    var std_fids: [STD_CORE_MODULES.len]FileId = undefined;
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
+        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
+            io,
+            mod_path,
+            allocator,
+            .limited(4 * 1024 * 1024),
+        );
+        defer allocator.free(raw_bytes);
+        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
+        defer allocator.free(norm_bytes);
+
+        const std_fid = try vfs_map.setOverlay(mod_path, norm_bytes, .std_core);
+        std_fids[i] = std_fid;
+        try db.setFilePackageId(std_fid, .std_core);
+        if (i < CORE_MODULE_COUNT) {
+            try db.symbol_table.markCoreKernelFile(std_fid);
+        }
+        try db.setFilePath(std_fid, mod_path);
+        _ = try db.setInput(std_fid, norm_bytes, .high);
+    }
+
+    const core_root_fid = std_fids[0];
+    const cx_root_fid = std_fids[CORE_MODULE_COUNT];
+    try db.registerRootModule("core", core_root_fid);
+    try db.registerRootModule("cx", cx_root_fid);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
+    try db.discoverAndMountReachableUseGraph(&std_fids, .{
+        .io = null,
+        .vfs_map = &vfs_map,
+        .default_durability = .high,
+    });
+    for (std_fids) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
+    }
+
+    var all_extra_fids = try std.ArrayList(FileId).initCapacity(
+        allocator,
+        STD_CORE_MODULES.len + extra_modules.len,
+    );
+    defer all_extra_fids.deinit(allocator);
+    all_extra_fids.appendSliceAssumeCapacity(&std_fids);
+
+    var user_seed_fids = try std.ArrayList(FileId).initCapacity(allocator, 1 + extra_modules.len);
+    defer user_seed_fids.deinit(allocator);
+
+    const root_fid = try vfs_map.setOverlay("src/main.cx", main_source, .root);
+    try db.setFilePackageId(root_fid, .root);
+    try db.setFilePath(root_fid, "src/main.cx");
+    _ = try db.setInput(root_fid, main_source, .low);
+    user_seed_fids.appendAssumeCapacity(root_fid);
+
+    for (extra_modules) |extra_mod| {
+        const extra_fid = try vfs_map.setOverlay(extra_mod.path, extra_mod.source, .root);
+        try db.setFilePackageId(extra_fid, .root);
+        try db.setFilePath(extra_fid, extra_mod.path);
+        _ = try db.setInput(extra_fid, extra_mod.source, .low);
+        all_extra_fids.appendAssumeCapacity(extra_fid);
+        user_seed_fids.appendAssumeCapacity(extra_fid);
+    }
+
+    try db.discoverAndMountReachableUseGraph(user_seed_fids.items, .{
+        .io = null,
+        .vfs_map = &vfs_map,
+    });
+
+    var diag_sink = corex.DiagnosticSink.init(allocator);
+    defer diag_sink.deinit();
+    var report = corex.runFourTierDiffOracleOnDb(
+        allocator,
+        &db,
+        root_fid,
+        .{
+            .io = io,
+            .vfs_source_map = &vfs_map,
+            .extra_file_ids = all_extra_fids.items,
+            .comptime_step_limit = 2_000_000_000,
+            .comptime_mem_limit = 512 * 1024 * 1024,
+            .diagnostic_sink = &diag_sink,
+        },
+    ) catch |err| {
+        for (diag_sink.diagnostics.items) |diag_item| {
+            std.debug.print(
+                "\n[expectFourTierParityWithStdlib] fid={d} {d}..{d} {s}: {s}\n",
+                .{
+                    diag_item.primary_span.file_id.asInt(),
+                    diag_item.primary_span.start_byte,
+                    diag_item.primary_span.end_byte,
+                    diag_item.code.asCodeStr(),
+                    diag_item.message,
+                },
+            );
+        }
+        return err;
+    };
     errdefer report.deinit(allocator);
     if (!report.is_all_matching) {
         std.debug.print("\n{s}\n", .{report.rendered_diff_table});
@@ -404,12 +806,13 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     defer std.Io.Dir.cwd().deleteFile(io, cli_fuzz_path) catch {};
 
     var stdout_buf: [8192]u8 = undefined;
-    var stderr_buf: [8192]u8 = undefined;
+    const stderr_buf = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(stderr_buf);
 
     // [1] `corex build <src> -o <exe>`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -418,6 +821,9 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
             &out_w,
             &err_w,
         );
+        if (code != 0) {
+            std.debug.print("cli e2e build stderr:\n{s}\n", .{err_w.buffered()});
+        }
         try std.testing.expectEqual(@as(u8, 0), code);
         try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "✓ build") != null);
     }
@@ -425,7 +831,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     // [2] `corex build --ofmt=c --emit-c <src> -o <c_file>`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -448,7 +854,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     // [3] `corex build --emit-llvm <src> -o <ll_file>`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -471,7 +877,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     // [4] `corex build --fuzz <src> -o <fuzz_exe>` + `COREX_FUZZ_STATS=1`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -498,7 +904,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     // [5] `corex run <src> -- arg_alpha arg_beta`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -514,7 +920,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
     // [6] `corex test --diff-backends <src>`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -545,7 +951,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
             DiagnosticCode.e0008_linker_invocation_failed.asCodeStr(),
         );
         var out_w = std.Io.Writer.fixed(&stdout_buf);
-        var err_w = std.Io.Writer.fixed(&stderr_buf);
+        var err_w = std.Io.Writer.fixed(stderr_buf);
         const code = try router.runCli(
             allocator,
             io,
@@ -561,8 +967,16 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
 
 test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
     const src =
-        \\pub type SmallPos = u32 is 1..=10;
-        \\pub type MidPos = u32 is 5..=10;
+        \\@derive(Copy, Clone, Equatable)
+        \\pub enum SmallPos: u32 {
+        \\    One = 1,
+        \\    Ten = 10,
+        \\}
+        \\@derive(Copy, Clone, Equatable)
+        \\pub enum MidPos: u32 {
+        \\    Five = 5,
+        \\    Ten = 10,
+        \\}
         \\
         \\@repr(C, packed: true)
         \\pub struct UnalignedFrame {
@@ -573,20 +987,14 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\
         \\pub fn classify_small_opt(maybe_small: SmallPos?): i32 {
         \\    return match maybe_small {
-        \\        .Some(val_s) => {
-        \\            let widened: u32 = val_s;
-        \\            widened as i32
-        \\        },
+        \\        .Some(val_s) => (val_s as u32) as% i32,
         \\        .None => -3,
         \\    };
         \\}
         \\
         \\pub fn classify_mid_opt(maybe_mid: MidPos?): i32 {
         \\    return match maybe_mid {
-        \\        .Some(val_m) => {
-        \\            let widened: u32 = val_m;
-        \\            widened as i32
-        \\        },
+        \\        .Some(val_m) => (val_m as u32) as% i32,
         \\        .None => -7,
         \\    };
         \\}
@@ -598,20 +1006,20 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\}
         \\
         \\pub fn bump_packed_slot(frame_ref: &mut UnalignedFrame, delta: u64) {
-        \\    frame_ref.*.payload = frame_ref.*.payload + delta;
+        \\    frame_ref.*.payload += delta;
         \\}
         \\
         \\pub fn main(): i32 {
-        \\    let s_one: SmallPos = 1;
-        \\    let s_ten: SmallPos = 10;
-        \\    let m_five: MidPos = 5;
-        \\    let m_ten: MidPos = 10;
+        \\    let s_one: SmallPos = .One;
+        \\    let s_ten: SmallPos = .Ten;
+        \\    let m_five: MidPos = .Five;
+        \\    let m_ten: MidPos = .Ten;
         \\    let opt_s1: SmallPos? = .Some(s_one);
         \\    let opt_s10: SmallPos? = .Some(s_ten);
         \\    let opt_snone: SmallPos? = .None;
         \\    let opt_m5: MidPos? = .Some(m_five);
         \\    let opt_mnone: MidPos? = .None;
-        \\    let eq_bonus: i32 = if opt_s1 != opt_snone and opt_m5 != opt_mnone { 4 } else { 0 };
+        \\    let eq_bonus = if opt_s1 != opt_snone and opt_m5 != opt_mnone => 4 else 0;
         \\
         \\    var frame = UnalignedFrame { prefix: 3, payload: 100, tail: 9 };
         \\    frame = replace_packed_payload(frame, 200);
@@ -620,7 +1028,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    let niche_sum: i32 = classify_small_opt(opt_s1) + classify_small_opt(opt_s10) +
         \\        classify_small_opt(opt_snone) + classify_mid_opt(opt_m5) +
         \\        classify_mid_opt(.Some(m_ten)) + classify_mid_opt(opt_mnone);
-        \\    return niche_sum + eq_bonus + (frame.prefix as i32) + (frame.payload as i32) + (frame.tail as i32);
+        \\    return niche_sum + eq_bonus + (frame.prefix as i32) + (frame.payload as% i32) + (frame.tail as% i32);
         \\}
     ;
 
@@ -674,11 +1082,11 @@ test "test_regression_slice_array_coercion_const_str_ref_derive_debug_and_compos
         \\pub const BANNER_TEXT: str = "corex-rodata";
         \\
         \\pub fn read_borrowed_slice(bytes_ref: &[u8]): i32 {
-        \\    return (bytes_ref.len() as i32) + (bytes_ref[0] as i32) + (bytes_ref[3] as i32);
+        \\    return (bytes_ref.len() as% i32) + (bytes_ref[0] as i32) + (bytes_ref[3] as i32);
         \\}
         \\
         \\pub fn read_borrowed_str(text_ref: &str): i32 {
-        \\    return text_ref.*.len() as i32;
+        \\    return text_ref.*.len() as% i32;
         \\}
         \\
         \\pub fn inspect_badge_debug_len(val: i32): i32 {
@@ -710,9 +1118,9 @@ test "test_regression_slice_array_coercion_const_str_ref_derive_debug_and_compos
 test "test_regression_128bit_float_casts_bitfields_c_union_and_closure_pass_modes" {
     const src =
         \\pub bit_field WideBits: u128 {
-        \\    pub lo_word: u64 | 64,
-        \\    pub hi_tag: u32 | 32,
-        \\    pub top_rest: u32 | 32,
+        \\    pub lo_word: u64,
+        \\    pub hi_tag: u32,
+        \\    pub top_rest: u32,
         \\}
         \\
         \\@repr(C)
@@ -729,14 +1137,14 @@ test "test_regression_128bit_float_casts_bitfields_c_union_and_closure_pass_mode
         \\
         \\pub fn main(): i32 {
         \\    let wide_neg: i128 = -8_000_000_000;
-        \\    let as_f64: f64 = wide_neg as f64;
-        \\    let back_i128: i128 = as_f64 as i128;
-        \\    let interp_s: str = f"v={wide_neg}";
+        \\    let as_f64: f64 = wide_neg as% f64;
+        \\    let back_i128: i128 = as_f64 as| i128;
+        \\    let interp_s: str = comptime f"v={-8_000_000_000_i128}";
         \\    let cast_ok: i32 = if back_i128 == wide_neg and interp_s == "v=-8000000000" { 13 } else { 0 };
         \\
         \\    var wbf = WideBits { lo_word: 9, hi_tag: 42, top_rest: 3 };
         \\    wbf.hi_tag = 55;
-        \\    let bf_score: i32 = (wbf.lo_word as i32) + (wbf.hi_tag as i32) + (wbf.top_rest as i32);
+        \\    let bf_score: i32 = (wbf.lo_word as% i32) + (wbf.hi_tag as% i32) + (wbf.top_rest as% i32);
         \\
         \\    let u_one = WordBytes { as_f32: 1.0 };
         \\    let raw_ieee: u32 = unsafe { u_one.as_u32 };
@@ -744,10 +1152,9 @@ test "test_regression_128bit_float_casts_bitfields_c_union_and_closure_pass_mode
         \\
         \\    let scale_bias: i64 = 4;
         \\    let bias_ref: &i64 = &scale_bias;
-        \\    @local let sum_big = |triple_in: BigTriple|: i64 {
-        \\        triple_in.first + triple_in.second + triple_in.third + bias_ref.*
-        \\    };
-        \\    let closure_val: i32 = sum_big(BigTriple { first: 5, second: 6, third: 7 }) as i32;
+        \\    @local let sum_big = |triple_in: BigTriple|: i64 =>
+        \\        triple_in.first + triple_in.second + triple_in.third + bias_ref.*;
+        \\    let closure_val: i32 = sum_big(BigTriple { first: 5, second: 6, third: 7 }) as% i32;
         \\    return cast_ok + bf_score + union_ok + closure_val;
         \\}
     ;
@@ -789,14 +1196,14 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\pub fn read_cancel_bonus(): i32 {
         \\    let fp = context.cancel_token.flag_ptr;
         \\    if fp.is_null() { return 0; }
-        \\    return unsafe { fp.* as i32 };
+        \\    return unsafe { fp.* as% i32 };
         \\}
         \\
         \\pub fn match_slice_and_at(items: &[i32], opt_num: i32?): i32 {
         \\    let slice_part: i32 = match items {
         \\        [] => 0,
         \\        [single_v] => single_v,
-        \\        [first_v, ..mid_sub, last_v] => first_v + (mid_sub.len() as i32) * 10 + last_v,
+        \\        [first_v, ..mid_sub, last_v] => first_v + (mid_sub.len() as% i32) * 10 + last_v,
         \\    };
         \\    let at_part: i32 = match opt_num {
         \\        whole_opt := .Some(inner_v) => if whole_opt is .Some(dup_v) { inner_v + dup_v } else { 0 },
@@ -809,7 +1216,7 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    let cond_score: i32 = if maybe_drop_item(true, 11) is .Some(item_a) and
         \\        (item_b := DropItem { marker: 22 }).marker > 50
         \\    {
-        \\        (item_a.marker as i32) + (item_b.marker as i32)
+        \\        (item_a.marker as% i32) + (item_b.marker as% i32)
         \\    } else if (fallback_n := 6) > 4 {
         \\        @drop_trace(99);
         \\        fallback_n
@@ -833,7 +1240,7 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    let nested_view: &[i32] = outer_nums[inner_idx[$ - 1]..$ - 1];
         \\    let incl_view: &[i32] = outer_nums[0..=2];
         \\    let mid_str: str = "corex"[1..$ - 1];
-        \\    let slice_score: i32 = nested_view[$ - 1] + incl_view[$ - 1] + (mid_str.len() as i32);
+        \\    let slice_score: i32 = nested_view[$ - 1] + incl_view[$ - 1] + (mid_str.len() as% i32);
         \\
         \\    let pat_score: i32 = match_slice_and_at(nested_view, .Some(4));
         \\    let pipe_score: i32 = scale_and_offset(5, delta: 4, factor: 3);
@@ -966,7 +1373,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    let pair_val: GuardPair = .Both(DropGuard { tag: 11 }, DropGuard { tag: 22 });
         \\    if pair_val is .Both(first_guard, _) {
         \\        @drop_trace(100);
-        \\        return first_guard.tag as i32;
+        \\        return first_guard.tag as% i32;
         \\    }
         \\    return 0;
         \\}
@@ -1031,7 +1438,7 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\impl CtxDropProbe {
         \\    pub fn drop(&mut self) {
         \\        let fp = context.cancel_token.flag_ptr;
-        \\        let bonus: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };
+        \\        let bonus: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as% i64 };
         \\        @drop_trace(self.marker + bonus);
         \\    }
         \\}
@@ -1063,7 +1470,7 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\pub fn run_closure_and_drop_in_with(): i32 {
         \\    let read_cancel = @local |bonus: i32|: i32 {
         \\        let fp = context.cancel_token.flag_ptr;
-        \\        let cur: i32 = if fp.is_null() => 0 else unsafe { fp.* as i32 };
+        \\        let cur: i32 = if fp.is_null() => 0 else unsafe { fp.* as% i32 };
         \\        return cur + bonus;
         \\    };
         \\    let active_flag: u64 = 33;
@@ -1076,7 +1483,7 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\    let outer_probe = CtxDropProbe { marker: 200 };
         \\    _ = outer_probe.marker;
         \\    let snap_ctx = context;
-        \\    return inner_res + read_cancel(0) + (snap_ctx.rng_seed as i32);
+        \\    return inner_res + read_cancel(0) + (snap_ctx.rng_seed as% i32);
         \\}
         \\
         \\pub fn main(): i32 {
@@ -1104,7 +1511,9 @@ test "test_regression_four_tier_primitive_float_ne_and_alias_endian_helpers" {
 
     const endian_src =
         \\pub type Word = u32;
-        \\pub type NetPort = distinct u16;
+        \\@derive(Copy, Clone, Equatable)
+        \\@repr(transparent)
+        \\pub struct NetPort(pub u16);
         \\
         \\pub fn main(): i32 {
         \\    let ne_word: u32 = 0x1234_5678;
@@ -1116,23 +1525,23 @@ test "test_regression_four_tier_primitive_float_ne_and_alias_endian_helpers" {
         \\    let f32_ne: f32 = f32.from_ne_bytes(f32_five.to_ne_bytes());
         \\    let f32_be_hi: u8 = f32_three.to_be_bytes()[0];
         \\    let f32_le_hi: u8 = f32_five.to_le_bytes()[3];
-        \\    let f32_score: i32 = (f32_ne as i32) + (f32_three as i32) +
+        \\    let f32_score: i32 = (f32_ne as| i32) + (f32_three as| i32) +
         \\        (if f32_be_hi == 0x40 and f32_le_hi == 0x40 { 7 } else { 0 });
         \\
         \\    let f64_nine: f64 = f64.from_le_bytes([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x40]);
         \\    let f64_seven: f64 = f64.from_be_bytes([0x40, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         \\    let f64_ne: f64 = f64.from_ne_bytes(f64_nine.to_ne_bytes());
         \\    let f64_be_sec: u8 = f64_seven.to_be_bytes()[1];
-        \\    let f64_score: i32 = (f64_ne as i32) + (f64_seven as i32) +
+        \\    let f64_score: i32 = (f64_ne as| i32) + (f64_seven as| i32) +
         \\        (if f64_be_sec == 0x1C { 13 } else { 0 });
         \\
         \\    let alias_max_ok: i32 = if Word.MAX == 0xFFFF_FFFF { 5 } else { 0 };
         \\    let alias_word: Word = Word.from_le_bytes([19, 0, 0, 0]);
-        \\    let http_port: NetPort = NetPort.from_be_bytes([0x00, 0x50]);
-        \\    let port_lo: i32 = http_port.to_be_bytes()[1] as i32;
+        \\    let http_port = NetPort(u16.from_be_bytes([0x00, 0x50]));
+        \\    let port_lo: i32 = http_port.0.to_be_bytes()[1] as i32;
         \\    let lit_bytes_ok: i32 = if (258).to_le_bytes()[1] == 1 and (2.0).to_be_bytes()[0] == 0x40 { 3 } else { 0 };
         \\
-        \\    return ne_ok + f32_score + f64_score + alias_max_ok + (alias_word as i32) + port_lo + lit_bytes_ok;
+        \\    return ne_ok + f32_score + f64_score + alias_max_ok + (alias_word as% i32) + port_lo + lit_bytes_ok;
         \\}
     ;
 
@@ -1175,10 +1584,10 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\}
         \\impl Ring4 {
         \\    pub subscript(idx: usize): i32 {
-        \\        let {
-        \\            yield self.slots[idx % 4];
+        \\        & {
+        \\            yield &self.slots[idx % 4];
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.slots[idx % 4];
         \\        }
         \\    }
@@ -1205,7 +1614,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\}
         \\
         \\pub fn caller_probe(loc: SourceLoc = @caller_location()): i32 {
-        \\    return (if loc.line > 50 { 9 } else { 0 }) + (loc.fn_name.len() as i32);
+        \\    return (if loc.line > 50 { 9 } else { 0 }) + (loc.fn_name.len() as% i32);
         \\}
         \\
         \\pub enum LexState {
@@ -1232,9 +1641,8 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\}
         \\
         \\pub fn main(): i32 {
-        \\    let tag_num: i32 = 7;
-        \\    let banner: str = f"
-        \\        hdr={tag_num}
+        \\    let banner: str = comptime f"
+        \\        hdr={7_i32}
         \\        ok
         \\        ";
         \\    _ = @sys_write(1, banner);
@@ -1243,10 +1651,9 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    let byte_nl: u8 = b'\n';
         \\    let bytes_score: i32 = (magic_bytes.*[2] as i32) + (byte_nl as i32);
         \\
-        \\    let hex_val: u32 = 0x2a_u32;
-        \\    let fmt_line: str = f"\n{{{hex_val:08x}|{hex_val=}}}\n";
+        \\    let fmt_line: str = comptime f"\n{{{0x2a_u32:08x}|hex_val={0x2a_u32}}}\n";
         \\    _ = @sys_write(1, fmt_line);
-        \\    let fmt_score: i32 = fmt_line.len() as i32;
+        \\    let fmt_score: i32 = fmt_line.len() as% i32;
         \\
         \\    let base_cfg = ConfigCopy { width: 10, height: 20, scale: 3 };
         \\    let next_cfg = ConfigCopy { width: 15, ..base_cfg };
@@ -1264,7 +1671,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\            guard_replace: DropBox { id: 303 },
         \\            ..own pkt_1
         \\        };
-        \\        pkt_score = pkt_2.code + (pkt_2.guard_keep.id as i32) - 100;
+        \\        pkt_score = pkt_2.code + (pkt_2.guard_keep.id as% i32) - 100;
         \\    }
         \\
         \\    var first_v: i32 = 12;
@@ -1284,7 +1691,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    };
         \\    let fsm_score: i32 = run_fsm(4);
         \\
-        \\    return (banner.len() as i32) + bytes_score + fmt_score + cfg_score + pkt_score +
+        \\    return (banner.len() as% i32) + bytes_score + fmt_score + cfg_score + pkt_score +
         \\        swap_score + sub_score + loc_score + builder_score + fsm_score - 200;
         \\}
     ;
@@ -1304,9 +1711,9 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
     // partial-move + `..base` spread, generic `type` alias defaults, and `/` vs. `*` `@overload` zones:
     const byte_bf_and_spread_src =
         \\pub bit_field MacAddr: [u8; 6] {
-        \\    pub oui: u32 | 24,
-        \\    pub nibble: u8 | 4,
-        \\    pub nic: u32 | 20,
+        \\    pub oui: u32[24],
+        \\    pub nibble: u8[4],
+        \\    pub nic: u32[20],
         \\}
         \\
         \\pub struct CopyTriple {
@@ -1354,7 +1761,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    let raw_inv: [u8; 6] = inv_mac as [u8; 6];
         \\    let bf_score: i32 = (mac.oui == 0x010203_u32) as i32 +
         \\        (mac.nibble as i32) +
-        \\        ((mac.nic & 0x0f_u32) as i32) +
+        \\        ((mac.nic & 0x0f_u32) as% i32) +
         \\        ((raw_inv[0] == 0xfc_u8) as i32);
         \\
         \\    let arr3: [i32; 3] = [1, -2, 3];
@@ -1452,8 +1859,8 @@ test "test_dr24_four_tier_parity_repr_inline_fmt_strings_and_inline_if" {
         \\    }
         \\
         \\    let plain_json: str = "{\"ok\":true}";
-        \\    let fmt_line: str = f"hdr={hdr.head}:{hdr.flags}\n";
-        \\    let fmt_guarded: str = f#"q="{target_num}"\n"#;
+        \\    let fmt_line: str = comptime f"hdr={5_u8}:{9_u16}\n";
+        \\    let fmt_guarded: str = comptime f#"q="{11_i32}"\n"#;
         \\    let multi_plain: str = "
         \\        alpha {lit}
         \\        beta
@@ -1466,7 +1873,7 @@ test "test_dr24_four_tier_parity_repr_inline_fmt_strings_and_inline_if" {
         \\    _ = @sys_write(1, "\n");
         \\
         \\    let tier_label = if hit_score > 20 => 10 else if hit_score > 10 => 5 else 0;
-        \\    return hit_score + miss_score + tier_label + (hdr.head as i32) + (multi_plain.len() as i32);
+        \\    return hit_score + miss_score + tier_label + (hdr.head as i32) + (multi_plain.len() as% i32);
         \\}
     ;
 
@@ -1480,4 +1887,571 @@ test "test_dr24_four_tier_parity_repr_inline_fmt_strings_and_inline_if" {
     try std.testing.expectEqualSlices(i64, &[_]i64{ 401, 401 }, report.outcomes[0].drop_trace);
     // `hit_score = 23`, `miss_score = -1`, `tier_label = 10`, `hdr.head = 5`, `multi_plain.len() = 16` -> `53`:
     try std.testing.expectEqual(@as(i64, 53), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_diff_oracle_phase114b_four_tier_modal_casts_dyn_rodata_reflection_slices_and_sw035" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var report = try expectFourTierParityWithStdlib(allocator, io, PHASE114B_ORACLE_SRC, &.{});
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // `502` (`OwnPtr[dyn …].free()`), `501` (`w1` scope exit), then `SW-035` reverse-LIFO `602`, `601` before `699`:
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 502, 501, 602, 601, 699 },
+        report.outcomes[0].drop_trace,
+    );
+    // `11 + 13 + 17 + 19 + 36 + 16 + 26 + 40 + 35 + 8 - 200 = 21`:
+    try std.testing.expectEqual(@as(i64, 21), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_diff_oracle_phase114b_generic_reified_type_variant_fields_and_attr_monomorphization" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const generic_enum_reflect_src =
+        \\@attribute_schema
+        \\pub struct WireAttr {
+        \\    pub weight: i32 = 1,
+        \\    pub alias: str? = .None,
+        \\}
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub enum Packet[P: Copy] {
+        \\    Idle,
+        \\    Single(P),
+        \\    Pair(i32, i32),
+        \\    Named {
+        \\        @WireAttr(weight: 10, alias: "hdr")
+        \\        pub head: i32,
+        \\        pub tail: P = @default_init[P](),
+        \\    },
+        \\}
+        \\
+        \\trait ScoreLeaf {
+        \\    fn leaf_score(&self): i32;
+        \\    fn synth_leaf(seed: i32): Self;
+        \\}
+        \\
+        \\impl ScoreLeaf for i32 {
+        \\    fn leaf_score(&self): i32 => self.*;
+        \\    fn synth_leaf(seed: i32): i32 => seed + 1;
+        \\}
+        \\
+        \\impl ScoreLeaf for i64 {
+        \\    fn leaf_score(&self): i32 => self.* as% i32;
+        \\    fn synth_leaf(seed: i32): i64 => (seed as i64) * 2;
+        \\}
+        \\
+        \\fn score_any[V: ScoreLeaf](val: &V): i32 {
+        \\    return val.leaf_score();
+        \\}
+        \\
+        \\fn make_any[V: ScoreLeaf](seed: i32): V {
+        \\    return ScoreLeaf.synth_leaf(seed);
+        \\}
+        \\
+        \\fn reflect_score_enum[E](val: &E): i32 {
+        \\    let active_tag: u32 = @variant_tag(val);
+        \\    var total: i32 = 0;
+        \\    comptime for var_info in @type_info[E]().as_enum().variants {
+        \\        if active_tag == var_info.index {
+        \\            comptime if var_info.fields.len() == 0 {
+        \\                total += 5;
+        \\            } else {
+        \\                comptime for field_info in var_info.fields {
+        \\                    type FieldTy = @Type(field_info.ty_id);
+        \\                    const MULT: i32 = comptime match field_info.get_attr[WireAttr]() {
+        \\                        .Some(attr) => attr.weight,
+        \\                        .None => 1,
+        \\                    };
+        \\                    const HAS_DEF_BONUS: i32 = comptime if field_info.has_default => 3 else 0;
+        \\                    if @variant_field[var_info.index, field_info.index](val) is .Some(f_ref) {
+        \\                        total += score_any[FieldTy](f_ref) * MULT + HAS_DEF_BONUS;
+        \\                    }
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\fn reflect_build_enum[E: Copy](target_ord: u32, seed: i32): E? {
+        \\    comptime for var_info in @type_info[E]().as_enum().variants {
+        \\        if target_ord == var_info.index {
+        \\            comptime if var_info.fields.len() == 0 {
+        \\                return .Some(@variant_init[E, var_info.index]());
+        \\            } else if var_info.fields.len() == 1 {
+        \\                let f0 = make_any[@Type(var_info.fields[0].ty_id)](seed);
+        \\                return .Some(@variant_init[E, var_info.index](own f0));
+        \\            } else if var_info.fields.len() == 2 {
+        \\                type F0 = @Type(var_info.fields[0].ty_id);
+        \\                type F1 = @Type(var_info.fields[1].ty_id);
+        \\                let tup: (F0, F1) = (make_any[F0](seed), make_any[F1](seed + 10));
+        \\                return .Some(@variant_init[E, var_info.index](own tup));
+        \\            }
+        \\        }
+        \\    }
+        \\    return .None;
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    let p0 = reflect_build_enum[Packet[i64]](0, 0) orelse return -1;
+        \\    let p1 = reflect_build_enum[Packet[i64]](1, 6) orelse return -2;
+        \\    let p2 = reflect_build_enum[Packet[i64]](2, 3) orelse return -3;
+        \\    let p3 = reflect_build_enum[Packet[i64]](3, 4) orelse return -4;
+        \\    return reflect_score_enum(&p0) +
+        \\        reflect_score_enum(&p1) +
+        \\        reflect_score_enum(&p2) +
+        \\        reflect_score_enum(&p3);
+        \\}
+    ;
+
+    var report = try expectFourTierParity(allocator, io, generic_enum_reflect_src);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // p0 (`Idle`): 5
+    // p1 (`Single(12_i64)`): 12
+    // p2 (`Pair(4, 14)`): 4 + 14 = 18
+    // p3 (`Named { head: 5, tail: 28_i64 }`): (5 * 10 + 0) + (28 * 1 + 3) = 81
+    // Total = 5 + 12 + 18 + 81 = 116:
+    try std.testing.expectEqual(@as(i64, 116), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_cli_phase114b_test_diff_backends_driver" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cli_src = PHASE114B_ORACLE_SRC ++
+        "\ntest \"phase114b_cli_diff_backends_showcase\" {\n" ++
+        "    if main() != 21 {\n" ++
+        "        @trap();\n" ++
+        "    }\n" ++
+        "}\n";
+    const tmp_cx_path = ".zig-cache/phase114b_diff_backends_case.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_cx_path, .data = cli_src });
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_cx_path) catch {};
+
+    var stdout_buf: [8192]u8 = undefined;
+    const stderr_buf = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(stderr_buf);
+    var out_w = std.Io.Writer.fixed(&stdout_buf);
+    var err_w = std.Io.Writer.fixed(stderr_buf);
+    const cli_code = try router.runCli(
+        allocator,
+        io,
+        null,
+        &.{ "--color=never", "test", "--diff-backends", tmp_cx_path },
+        &out_w,
+        &err_w,
+    );
+    if (cli_code != 0) {
+        std.debug.print(
+            "phase114b test --diff-backends stdout:\n{s}\nstderr:\n{s}\n",
+            .{ out_w.buffered(), err_w.buffered() },
+        );
+    }
+    try std.testing.expectEqual(@as(u8, 0), cli_code);
+}
+
+test "test_diff_oracle_phase114b_generic_subscript_while_in_comptime_for_and_default_generics" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const regression_src =
+        \\use cx/meta.EnumInfo;
+        \\
+        \\pub struct DefaultTag { pub id: i32 }
+        \\pub struct Table[K, V, H = DefaultTag] {
+        \\    pub key: K,
+        \\    pub val: V,
+        \\    pub tag_v: i32,
+        \\}
+        \\impl[K, V] Table[K, V, DefaultTag] {
+        \\    pub fn empty(key_in: own K, val_in: own V): Table[K, V] => Table[K, V, DefaultTag] {
+        \\        key: own key_in,
+        \\        val: own val_in,
+        \\        tag_v: 1,
+        \\    };
+        \\}
+        \\impl[K, V, H] Table[K, V, H] {
+        \\    pub fn seeded(key_in: own K, val_in: own V, tag_v: i32): Table[K, V, H] => Table[K, V, H] {
+        \\        key: own key_in,
+        \\        val: own val_in,
+        \\        tag_v,
+        \\    };
+        \\    pub fn view_val(&self): &V => &self.val;
+        \\    pub subscript(idx: usize, /): V {
+        \\        & {
+        \\            let borrowed: &V = self.view_val();
+        \\            if idx > 0_usize {
+        \\                @trap();
+        \\            }
+        \\            yield borrowed.*;
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\pub enum ExtEvent {
+        \\    Idle,
+        \\    Triple(i32, i32, i32),
+        \\}
+        \\
+        \\fn make_ten[X](): X => @default_init[X]();
+        \\
+        \\fn probe_enum_while[E](target_ord: u32): i32 {
+        \\    const EN: EnumInfo = @type_info[E]().as_enum();
+        \\    var total: i32 = 0;
+        \\    comptime for vinfo in EN.variants {
+        \\        const IS_UNIT: bool = vinfo.kind == .Unit;
+        \\        if IS_UNIT {
+        \\            total += 5;
+        \\        } else {
+        \\            comptime for fld in vinfo.fields {
+        \\                var slot_opt: @Type(fld.ty_id)? = .None;
+        \\                var iter_n: usize = 0;
+        \\                while iter_n < 1_usize {
+        \\                    slot_opt = .Some(make_ten[@Type(fld.ty_id)]());
+        \\                    iter_n += 1_usize;
+        \\                }
+        \\                if slot_opt is .Some(_) and vinfo.index == target_ord {
+        \\                    total += 10;
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\fn choose_table[K, V, H](use_seeded: bool, key_in: own K, val_in: own V): Table[K, V, H] {
+        \\    return if use_seeded => Table[K, V, H].seeded(own key_in, own val_in, 7)
+        \\        else Table[K, V, H].seeded(own key_in, own val_in, 3);
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    let tbl_a = Table[i32, i32].empty(10, 42);
+        \\    let tbl_b = choose_table[i32, i32, DefaultTag](true, 10, 50);
+        \\    let chosen = if tbl_b.tag_v == 7 => tbl_a else tbl_b;
+        \\    let ev = ExtEvent.Triple(1, 2, 3);
+        \\    let ev_sum = match ev {
+        \\        .Idle => 0,
+        \\        .Triple(first_v, second_v, third_v) => first_v + second_v + third_v,
+        \\    };
+        \\    return chosen[0] + ev_sum + probe_enum_while[ExtEvent](1);
+        \\}
+    ;
+
+    var report = try expectFourTierParity(allocator, io, regression_src);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // `chosen[0]` (42) + `ev_sum` (6) + `probe_enum_while` (5 + 3 * 10 = 35) == 83:
+    try std.testing.expectEqual(@as(i64, 83), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_diff_oracle_phase114b_red_team_ownptr_dyn_autodrop_cross_mod_bitfields_enum_default_and_fmt_walrus" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const svc_mod_src =
+        \\/# Cross-Module Dynamic Trait with `[Self: Copy]` Method & User `OwnPtr` Struct
+        \\pub struct OwnPtr {
+        \\    pub badge: i32,
+        \\}
+        \\
+        \\impl OwnPtr {
+        \\    pub fn read_badge(&self): i32 => self.badge;
+        \\}
+        \\
+        \\pub trait Service {
+        \\    fn step(&mut self, delta: i32): i32;
+        \\    fn copy_tag[Self: Copy](&self): i32 => 999;
+        \\    fn current(&self): i32;
+        \\}
+    ;
+
+    const red_team_main_src =
+        \\/# Phase 11.4b Red-Team 4-Tier Soundness Regression Suite
+        \\use cx/mem.{OwnPtr, disable_alloc_telemetry, enable_alloc_telemetry, snapshot_alloc_telemetry};
+        \\use cx/str.format_into;
+        \\use ./svc.OwnPtr as UserOwnPtr;
+        \\use ./svc.Service;
+        \\
+        \\pub struct TraceLeaf {
+        \\    pub id: i64,
+        \\}
+        \\impl AutoDrop for TraceLeaf {
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(self.id);
+        \\    }
+        \\}
+        \\
+        \\pub trait Worker {
+        \\    fn compute(&self): i32;
+        \\}
+        \\
+        \\pub struct AutoOnlyWorker {
+        \\    pub label: String,
+        \\    pub bytes: Vec[u8],
+        \\    pub leaf: TraceLeaf,
+        \\}
+        \\impl Worker for AutoOnlyWorker {
+        \\    pub fn compute(&self): i32 {
+        \\        return (self.label.len() as% i32) + (self.bytes.len() as% i32);
+        \\    }
+        \\}
+        \\
+        \\pub struct CustomAndAutoWorker {
+        \\    pub label: String,
+        \\    pub bytes: Vec[u8],
+        \\    pub first_leaf: TraceLeaf,
+        \\    pub second_leaf: TraceLeaf,
+        \\}
+        \\impl AutoDrop for CustomAndAutoWorker {
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(810);
+        \\    }
+        \\}
+        \\impl Worker for CustomAndAutoWorker {
+        \\    pub fn compute(&self): i32 {
+        \\        return (self.label.len() as% i32) + (self.bytes[0] as i32);
+        \\    }
+        \\}
+        \\
+        \\pub struct LiveService {
+        \\    pub total: i32,
+        \\    pub guard: TraceLeaf,
+        \\}
+        \\impl Service for LiveService {
+        \\    pub fn step(&mut self, delta: i32): i32 {
+        \\        self.total += delta;
+        \\        return self.total;
+        \\    }
+        \\    pub fn current(&self): i32 => self.total;
+        \\}
+        \\
+        \\pub bit_field Wide127: u128 {
+        \\    pub payload: u128[127],
+        \\    pub top_flag: bool,
+        \\}
+        \\
+        \\pub bit_field PaddedWire4: [u8; 4] {
+        \\    pub lo: u8,
+        \\    _: 8 = 0xAA,
+        \\    pub hi: u8,
+        \\    _: 8 = 0x55,
+        \\}
+        \\
+        \\pub const CONST_WIRE4: PaddedWire4 = PaddedWire4 { lo: 0x12_u8, hi: 0x34_u8 };
+        \\
+        \\pub enum TupleZeroEnum {
+        \\    First(i32, bool),
+        \\    Second,
+        \\}
+        \\
+        \\pub enum StructZeroEnum {
+        \\    Active {
+        \\        pub count: i32,
+        \\        pub magic: i32 = 19,
+        \\    },
+        \\    Idle,
+        \\}
+        \\
+        \\pub fn make_default_val[T](): T => @default_init[T]();
+        \\
+        \\@inline(never)
+        \\pub fn run_worker_free_suite(): i32 {
+        \\    var vec_a = Vec[u8].with_capacity(8_usize);
+        \\    vec_a.push(3_u8);
+        \\    vec_a.push(5_u8);
+        \\    let auto_own = OwnPtr[AutoOnlyWorker].new(AutoOnlyWorker {
+        \\        label: String.from_str("heap_allocated_auto_worker_0123456789"),
+        \\        bytes: own vec_a,
+        \\        leaf: TraceLeaf { id: 801 },
+        \\    });
+        \\    let dyn_auto: OwnPtr[dyn Worker] = own auto_own;
+        \\    let score_a: i32 = dyn_auto.compute();
+        \\    dyn_auto.free();
+        \\
+        \\    var vec_b = Vec[u8].with_capacity(8_usize);
+        \\    vec_b.push(9_u8);
+        \\    let custom_own = OwnPtr[CustomAndAutoWorker].new(CustomAndAutoWorker {
+        \\        label: String.from_str("heap_allocated_custom_worker_01234567"),
+        \\        bytes: own vec_b,
+        \\        first_leaf: TraceLeaf { id: 811 },
+        \\        second_leaf: TraceLeaf { id: 812 },
+        \\    });
+        \\    let dyn_custom: OwnPtr[dyn Worker] = own custom_own;
+        \\    let score_b: i32 = dyn_custom.compute();
+        \\    dyn_custom.free();
+        \\    return score_a + score_b;
+        \\}
+        \\
+        \\@inline(never)
+        \\pub fn make_heap_string(suffix: str): String {
+        \\    var out = String.from_str("heap_walrus_fmt_payload_");
+        \\    out.push_str(suffix);
+        \\    return out;
+        \\}
+        \\
+        \\@inline(never)
+        \\pub fn render_fmt_len(buf: &mut [u8], args: FmtArgs): i32 {
+        \\    @drop_trace(950);
+        \\    return match format_into(buf, args) {
+        \\        .Ok(written_str) => written_str.len() as% i32,
+        \\        .Err(_) => -1,
+        \\    };
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    enable_alloc_telemetry();
+        \\
+        \\    // [1] `OwnPtr[dyn Worker].free()` with `AutoDrop` fields and custom `fn drop` + `AutoDrop`:
+        \\    let worker_score: i32 = run_worker_free_suite();
+        \\
+        \\    // [2] Cross-module `Service` (`[Self: Copy]` opted-out method) + user-defined `OwnPtr`:
+        \\    let user_ptr = UserOwnPtr { badge: 4 };
+        \\    var svc_score: i32 = user_ptr.read_badge();
+        \\    {
+        \\        var live_svc = LiveService {
+        \\            total: 10,
+        \\            guard: TraceLeaf { id: 820 },
+        \\        };
+        \\        let svc_mut: &mut dyn Service = &mut live_svc;
+        \\        let after_step: i32 = svc_mut.step(6);
+        \\        let svc_ref: &dyn Service = &live_svc;
+        \\        svc_score += after_step + svc_ref.current();
+        \\    }
+        \\
+        \\    // [3] `u128[127]` `bit_field` read/write & `[u8; 4]` `_: 8 = 0xAA` wire template:
+        \\    let target_127: u128 = (1_u128 << 126) | 25_u128;
+        \\    var wide_bf = Wide127 { payload: target_127, top_flag: true };
+        \\    let wide_ok: bool = wide_bf.payload == target_127 and wide_bf.top_flag;
+        \\    wide_bf.payload = (1_u128 << 126) | 9_u128;
+        \\    let wide_score: i32 = if wide_ok and (wide_bf.payload & 0xFF_u128) == 9_u128 => 17 else 0;
+        \\
+        \\    let rt_wire = PaddedWire4 { lo: 0x12_u8, hi: 0x34_u8 };
+        \\    let rt_bytes = rt_wire as [u8; 4];
+        \\    let ct_bytes = CONST_WIRE4 as [u8; 4];
+        \\    let wire_score: i32 = if rt_bytes[0] == 0x12_u8 and
+        \\        rt_bytes[1] == 0xAA_u8 and
+        \\        rt_bytes[2] == 0x34_u8 and
+        \\        rt_bytes[3] == 0x55_u8 and
+        \\        ct_bytes == rt_bytes
+        \\    {
+        \\        23
+        \\    } else {
+        \\        0
+        \\    };
+        \\    let bf_score: i32 = wide_score + wire_score;
+        \\
+        \\    // [4] `@default_init` on `enum` types whose variant `0` carries tuple or struct payloads:
+        \\    let def_tup: TupleZeroEnum = make_default_val[TupleZeroEnum]();
+        \\    let tup_enum_score: i32 = match def_tup {
+        \\        .First(num_val, flag_val) => if num_val == 0 and not flag_val => 11 else 0,
+        \\        .Second => 0,
+        \\    };
+        \\    let def_st: StructZeroEnum = @default_init[StructZeroEnum]();
+        \\    let st_enum_score: i32 = match def_st {
+        \\        .Active { count, magic } => if count == 0 => magic else 0,
+        \\        .Idle => 0,
+        \\    };
+        \\    let enum_default_score: i32 = tup_enum_score + st_enum_score;
+        \\
+        \\    // [5] `SW-035` `FmtArgs` `f"{prefix} {(msg := make_heap_string(…))}"` lifetime & cleanup:
+        \\    let prefix = "hdr";
+        \\    var fmt_score = 0_i32;
+        \\    {
+        \\        let built_str = String.fmt(f"{prefix} {(msg_a := make_heap_string("alpha"))}:{msg_a.len()}");
+        \\        var stack_buf = [0_u8; 128];
+        \\        let custom_len: i32 = render_fmt_len(
+        \\            (&mut stack_buf)[0..128],
+        \\            f"{prefix} {(msg_b := make_heap_string("beta"))}:{msg_b.len()}",
+        \\        );
+        \\        var saved_len = 0_i32;
+        \\        {
+        \\            let saved_args: FmtArgs = f"{prefix} {(msg_c := make_heap_string("gamma"))}:{msg_c.len()}";
+        \\            saved_len = render_fmt_len((&mut stack_buf)[0..128], saved_args);
+        \\        }
+        \\        fmt_score = (built_str.len() as% i32) + custom_len + saved_len;
+        \\    }
+        \\
+        \\    let stats = snapshot_alloc_telemetry();
+        \\    disable_alloc_telemetry();
+        \\    if stats.cumulative_allocs < 10_u64 or
+        \\        stats.live_system_blocks != 0_u64 or
+        \\        stats.live_arena_slabs != 0_u64 or
+        \\        stats.live_bytes != 0_u64
+        \\    {
+        \\        @trap();
+        \\    }
+        \\
+        \\    return worker_score + svc_score + bf_score + enum_default_score + fmt_score - 200;
+        \\}
+    ;
+
+    var report = try expectFourTierParityWithStdlib(
+        allocator,
+        io,
+        red_team_main_src,
+        &[_]ExtraVirtualModule{.{ .path = "src/svc.cx", .source = svc_mod_src }},
+    );
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // `801` (`AutoOnlyWorker.leaf`), `810` (`CustomAndAutoWorker.drop`), `812` + `811` (reverse fields),
+    // `820` (`LiveService.guard`), and `950`, `950` (`render_fmt_len` calls):
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 801, 810, 812, 811, 820, 950, 950 },
+        report.outcomes[0].drop_trace,
+    );
+    // `85 + 36 + 40 + 30 + 107 - 200 = 98`:
+    try std.testing.expectEqual(@as(i64, 98), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_diff_oracle_phase114b_slice_get_range_and_get_range_mut_four_tier_regression" {
+    const allocator = std.testing.allocator;
+    const get_range_src =
+        \\@no_alloc @no_panic
+        \\pub fn main(): i32 {
+        \\    var buf: [u8; 6] = [b'C', b'X', 10, 20, 30, 40];
+        \\    {
+        \\        let mut_view: &mut [u8] = (&mut buf)[0..6];
+        \\        if mut_view.get_range_mut(2, 5) is .Some(sub_mut) {
+        \\            if sub_mut.get_mut(0) is .Some(b0) { b0.* +%= 5_u8; }
+        \\            if sub_mut.get_mut(2) is .Some(b2) { b2.* +%= 7_u8; }
+        \\        }
+        \\    }
+        \\    let ro_view: &[u8] = buf[0..6];
+        \\    let head_ok: bool = if ro_view.get_range(0, 2) is .Some(head) => head == b"CX" else false;
+        \\    let mid_sum: i32 = if ro_view.get_range(2, 5) is .Some(mid) {
+        \\        let m0 = (mid.get_copy(0) orelse 0_u8) as i32;
+        \\        let m1 = (mid.get_copy(1) orelse 0_u8) as i32;
+        \\        let m2 = (mid.get_copy(2) orelse 0_u8) as i32;
+        \\        (mid.len() as% i32) *% 10 +% m0 +% m1 +% m2
+        \\    } else {
+        \\        0
+        \\    };
+        \\    let empty_end_ok: bool = if ro_view.get_range(6, 6) is .Some(empty_tail) =>
+        \\        empty_tail.is_empty()
+        \\    else false;
+        \\    let inverted_none: bool = ro_view.get_range(4, 2) is .None;
+        \\    let oob_none: bool = ro_view.get_range(2, 7) is .None;
+        \\    let max_none: bool = ro_view.get_range(usize.MAX, usize.MAX) is .None;
+        \\    let arr_direct_ok: bool = if buf.get_range(0, 2) is .Some(arr_sub) =>
+        \\        arr_sub == b"CX"
+        \\    else false;
+        \\    if head_ok and empty_end_ok and inverted_none and oob_none and max_none and arr_direct_ok {
+        \\        return mid_sum;
+        \\    }
+        \\    return -1;
+        \\}
+    ;
+
+    var report = try corex.runFourTierDiffOracle(allocator, get_range_src, .{ .io = std.testing.io });
+    defer report.deinit(allocator);
+    try std.testing.expect(report.is_all_matching);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // `mid = [15, 20, 37]` -> `3 * 10 + 15 + 20 + 37 = 102`:
+    try std.testing.expectEqual(@as(i64, 102), report.outcomes[0].return_scalar_i64);
 }

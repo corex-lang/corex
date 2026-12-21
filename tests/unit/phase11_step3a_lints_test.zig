@@ -104,7 +104,7 @@ test "test_dr25_w0101_rollback_guard_w0102_trojan_controls_and_w0104_unicode_imp
     try db.setFilePath(fid_uni, "D:/ws/src/uni_text.cx");
     const clean_uni_src =
         "// Canonical – … § × ≤ ≥ ≠ → ╭─▸ ✓ ✗ ⚠ Привет мир\n" ++
-        "pub fn banner(): str {\n    \"Привет – ok…\"\n}\n";
+        "pub fn banner(): str {\n    return \"Привет – ok…\";\n}\n";
     _ = try db.setInput(fid_uni, clean_uni_src, .low);
     const clean_uni_sink = try db.projectFileDiagnostics(fid_uni);
     try std.testing.expectEqual(@as(usize, 0), clean_uni_sink.countDiagnostics());
@@ -138,7 +138,7 @@ test "test_dr25_w0103_scientific_greek_allowlist_mixed_script_and_skeleton_colli
     const sci_src =
         "pub fn step_sim(Δt: f64, μs: f64): f64 {\n" ++
         "    let λ_max = Δt + μs;\n" ++
-        "    λ_max * 2.0\n" ++
+        "    return λ_max * 2.0;\n" ++
         "}\n";
     _ = try db.setInput(fid_sci, sci_src, .low);
     const sci_sink = try db.projectFileDiagnostics(fid_sci);
@@ -177,7 +177,7 @@ test "test_dr25_w0119_w0121_w0122_and_w0123_single_pass_literal_rewrites_and_gua
         "pub fn format_path(val: i32): str {\n" ++
         "    let rx = r\"a\\b\";\n" ++
         "    _ = f#\"a\\n{val} {rx}\"#;\n" ++
-        "    rx\n" ++
+        "    return rx;\n" ++
         "}\n";
     _ = try db.setInput(fid_clean, clean_src, .low);
     const clean_sink = try db.projectFileDiagnostics(fid_clean);

@@ -3,21 +3,9 @@
 /# Routes entropy fills through `context.reactor` (`ReactorVTable.fill_rng`) for deterministic
 /# `--sim` replay before falling back to OS kernel CSPRNG syscalls (`getrandom`, `CCRandomGenerateBytes`, `BCryptGenRandom`, `random_get`).
 
-use core/async.{Reactor, ReactorCtx};
+use core/async.{Reactor, ReactorCtx, ReactorVTable};
 
 use ../crypto.CryptoError;
-
-// ---------------------------------------- TYPES ----------------------------------------
-/| Typed C-ABI callback overlay reading slot 2 (`fill_rng`) of `ReactorVTable`.
-@repr(C)
-struct RngReactorSlots {
-    /| Unused `monotonic_ns` slot (`word 0`).
-    monotonic_ns: usize,
-    /| Unused `wall_epoch_ns` slot (`word 1`).
-    wall_epoch_ns: usize,
-    /| Optional C-ABI `fill_rng(ctx, out_ptr, out_len): i32` hook (`word 2`).
-    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)?,
-}
 
 // -------------------------------------- INTERNALS --------------------------------------
 /| Extracts the positive Linux `errno` code from a failed `syscall` / `read` return value `sys_rc < 0`.
@@ -38,9 +26,9 @@ fn extract_linux_errno(sys_rc: isize, /): i32 {
         return core.sys.linux.EIO;
     }
     if sys_rc < 0_isize and sys_rc >= -4095_isize {
-        return (-sys_rc) as i32;
+        return (-sys_rc) as% i32;
     }
-    core.sys.linux.EIO
+    return core.sys.linux.EIO;
 }
 
 /| Fills `dst[start_offset..]` from `/dev/urandom` (`O_RDONLY | O_CLOEXEC`) on legacy `ENOSYS` kernels.
@@ -79,14 +67,14 @@ fn fill_from_dev_urandom(dst: &mut [u8], start_offset: usize, /): unit!CryptoErr
             )
         };
         if read_rc > 0_isize {
-            offset += read_rc as usize;
+            offset += read_rc as% usize;
         } else if read_rc < 0_isize and extract_linux_errno(read_rc) == core.sys.linux.EINTR {
             continue;
         } else {
             return .Err(.EntropyUnavailable);
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Fills `out` via `linux_sys_getrandom`, retrying `EINTR` and falling back to `/dev/urandom` on `ENOSYS`.
@@ -103,7 +91,7 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
             )
         };
         if sys_rc > 0_isize {
-            offset += sys_rc as usize;
+            offset += sys_rc as% usize;
         } else if sys_rc < 0_isize {
             let err_code: i32 = extract_linux_errno(sys_rc);
             if err_code == core.sys.linux.EINTR {
@@ -117,7 +105,7 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
             return .Err(.EntropyUnavailable);
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Fills `out` via Darwin `getentropy` in `<= 256 B` chunks.
@@ -136,7 +124,7 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
         }
         offset += chunk_len;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Fills `out` via Windows CNG `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) in `<= 65_536 B` chunks.
@@ -149,9 +137,9 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
         let chunk_len: usize = if rem > 65_536 => 65_536 else rem;
         let status: i32 = unsafe {
             core.sys.windows.win32_bcrypt_gen_random(
-                @default_init[*mut opaque](),
+                .null,
                 base_ptr.add(offset),
-                chunk_len as u32,
+                chunk_len as% u32,
                 core.sys.windows.BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
@@ -160,7 +148,7 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
         }
         offset += chunk_len;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Fills `out` via WASI Preview 1 `random_get` (`WASI_ERRNO_SUCCESS == 0`) in `<= 65_536 B` chunks.
@@ -179,14 +167,14 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
         }
         offset += chunk_len;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Returns `.Err(.EntropyUnavailable)` on freestanding targets without an OS kernel RNG.
 @cfg(target.os == "freestanding")
 fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
     _ = out;
-    .Err(.EntropyUnavailable)
+    return .Err(.EntropyUnavailable);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -202,10 +190,10 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
 @no_alloc @no_panic
 pub fn fill(out: &mut [u8], /): unit!CryptoError {
     let reactor_handle: Reactor = context.reactor;
-    let slots_ptr = reactor_handle.vtable as *RngReactorSlots;
-    if not slots_ptr.is_null() {
-        let maybe_cb: (extern "C" fn(*mut opaque, *mut u8, usize): i32)? = unsafe {
-            slots_ptr.*.fill_rng
+    let vt_ptr: *ReactorVTable = reactor_handle.vtable;
+    if not vt_ptr.is_null() {
+        let maybe_cb = unsafe {
+            vt_ptr.*.fill_rng
         };
         if maybe_cb is .Some(fill_cb) {
             let reactor_ctx: ReactorCtx = context.reactor_ctx;
@@ -223,7 +211,7 @@ pub fn fill(out: &mut [u8], /): unit!CryptoError {
     if out.is_empty() {
         return .Ok(());
     }
-    os_fill_platform(out)
+    return os_fill_platform(out);
 }
 
 /| Generates 32 cryptographically secure random bytes.
@@ -231,7 +219,7 @@ pub fn fill(out: &mut [u8], /): unit!CryptoError {
 pub fn bytes32(): [u8; 32]!CryptoError {
     var out: [u8; 32] = [0; 32];
     fill(&mut out)?;
-    .Ok(out)
+    return .Ok(out);
 }
 
 /| Generates 16 cryptographically secure random bytes.
@@ -239,7 +227,7 @@ pub fn bytes32(): [u8; 32]!CryptoError {
 pub fn bytes16(): [u8; 16]!CryptoError {
     var out: [u8; 16] = [0; 16];
     fill(&mut out)?;
-    .Ok(out)
+    return .Ok(out);
 }
 
 /| Generates a 64-bit cryptographically secure random unsigned integer.
@@ -247,5 +235,5 @@ pub fn bytes16(): [u8; 16]!CryptoError {
 pub fn next_u64(): u64!CryptoError {
     var raw: [u8; 8] = [0; 8];
     fill(&mut raw)?;
-    .Ok(@from_le_bytes[u64](raw))
+    return .Ok(@from_le_bytes[u64](raw));
 }

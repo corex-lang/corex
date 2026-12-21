@@ -584,7 +584,7 @@ test "test_phase6_ownership_tiers_trivial_arena_drop_secret_context_and_wire_e03
     // [3] `D-01` Wire Contract Violations (`E0315`) on unzeroed padding, `bool`, pointer, and `@secret`:
     const wire_violations_src =
         \\@secret
-        \\pub type MasterKey = distinct [u8; 16];
+        \\pub struct MasterKey(pub [u8; 16]);
         \\pub struct SecretEnvelope {
         \\    pub key: MasterKey,
         \\}
@@ -654,7 +654,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
     // [1b] `E0301` use-after-free dereferencing a dangling raw pointer after stack local scope ends:
     const uaf_dangling_ptr_src =
         \\pub fn deref_dangling_stack_ptr(): i64 {
-        \\    var raw_ptr: *i64 = 0 as *i64;
+        \\    var raw_ptr: *i64 = .null;
         \\    {
         \\        let inner_slot: i64 = 99;
         \\        raw_ptr = &raw inner_slot;
@@ -1782,7 +1782,7 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         \\}
         \\impl SlotPair {
         \\    pub subscript(idx: usize): NonCopySlot {
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.items[idx];
         \\        }
         \\    }
@@ -1867,7 +1867,7 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         \\}
         \\impl SlotPair {
         \\    pub subscript(idx: usize): NonCopySlot {
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.items[idx];
         \\        }
         \\    }
@@ -2663,7 +2663,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
         \\    if items.len() >= 3 {
         \\        let sub_mid: &[i64] = items[1..$ - 1];
         \\        let sub_incl: &[i64] = items[0..=1];
-        \\        return items[$ - 1] +% items[$ - 2] +% (sub_mid.len() as i64) +% (sub_incl.len() as i64);
+        \\        return items[$ - 1] +% items[$ - 2] +% (sub_mid.len() as% i64) +% (sub_incl.len() as% i64);
         \\    }
         \\    if 2 + 2 == 5 {
         \\        unreachable;
@@ -3127,7 +3127,7 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\}
         \\pub fn alloc_raw_bytes(): *mut u8 {
         \\    let active_alloc = context.allocator;
-        \\    return unsafe { active_alloc._handle as *mut u8 };
+        \\    return unsafe { (*mut u8).from_addr(active_alloc._handle) };
         \\}
         \\pub fn escape_raw_ptr(): *mut u8 {
         \\    var local_arena = Arena { cap: 64 };
@@ -3243,7 +3243,7 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\}
         \\pub fn capture_logger_ptr(): *Logger {
         \\    let active_log = context.logger;
-        \\    return unsafe { active_log._handle as *Logger };
+        \\    return unsafe { (*Logger).from_addr(active_log._handle) };
         \\}
         \\pub fn escape_logger_ptr(): *Logger {
         \\    let local_log = LocalLog { level: 3 };
@@ -3596,7 +3596,7 @@ test "test_mir_sast_dr24_w0333_redundant_private_contracts_and_inline_if_loans" 
         \\    let aligned_loan: &u64 = &slot.aligned_word;
         \\    let cb: @no_alloc fn(i32): i32 = reified_private_cb;
         \\    let chosen = if opt_ref is .Some(loan) => loan.* else fallback;
-        \\    return (aligned_loan.* as i32) +% chosen +% redundant_private_helper(1) +% suppressed_private_helper(2) +% cb(3);
+        \\    return (aligned_loan.* as% i32) +% chosen +% redundant_private_helper(1) +% suppressed_private_helper(2) +% cb(3);
         \\}
     ;
 
@@ -3661,4 +3661,382 @@ test "test_mir_sast_lower_if_indirect_call_nll_ghost_borrows_and_gpu_kernel_w033
         @as(usize, 0),
         countDiagnosticCode(&clean_bundle.diagnostics, .w0333_redundant_private_contract),
     );
+}
+
+// ---- Phase 11.4b SAST: ADR-26E, E0455, Pentagon & SW-035 -----
+
+test "test_mir_sast_phase114b_pointer_free_err_provenance_stripping_and_pentagon_bitfield_bce" {
+    const allocator = std.testing.allocator;
+
+    // [1] `ADR-26E` / `SW-020`: Propagating `Result[&[u8], ParseErr]` via `?` when `ParseErr` has ZERO
+    // provenance carriers MUST strip the `&[u8]` borrow from the `.Err` unwind return path (`0` false `E0306`!):
+    // [2] Critic Hazard 6B: Pentagon intervals seed `.bitfield_extract` (`u8[2]` -> `[0, 3]`) so indexing
+    // `[i64; 4]` inside `@no_panic` proves `0` bounds-check trap paths (`0` `W0314`, `0` `E0320`), alongside
+    // `@no_panic` `as|`, `as?`, `[T].get_copy`/`first_chunk`, and `[u8].read_le_u32`/`write_be_u16`!
+    const clean_114b_sast_src =
+        \\pub enum ParseErr {
+        \\    ShortInput,
+        \\    BadMagic(u32),
+        \\}
+        \\
+        \\pub bit_field PacketHdr: u8 {
+        \\    pub idx_two_bit: u8[2],
+        \\    _: 2 = 0b01,
+        \\    pub delta_four_bit: i8[4],
+        \\}
+        \\
+        \\pub fn borrow_subslice(buf: &[u8]): &[u8] ! ParseErr {
+        \\    if buf.len() < 4 {
+        \\        return .Err(.ShortInput);
+        \\    }
+        \\    return .Ok(buf[0..4]);
+        \\}
+        \\
+        \\pub fn parse_local_buffer_len(seed: u8): usize ! ParseErr {
+        \\    let local_buf: [u8; 6] = [seed, 1, 2, 3, 4, 5];
+        \\    let sub_view: &[u8] = borrow_subslice(&local_buf)?;
+        \\    return .Ok(sub_view.len());
+        \\}
+        \\
+        \\@no_panic
+        \\pub fn pentagon_bitfield_and_checked_ops(hdr: PacketHdr, raw_f: f64, bytes: &mut [u8]): i64 {
+        \\    let lookup_table: [i64; 4] = [10, 20, 30, 40];
+        \\    let lane_idx: usize = hdr.idx_two_bit as usize;
+        \\    let table_hit: i64 = lookup_table[lane_idx];
+        \\    let clamped_f: i32 = raw_f as| i32;
+        \\    let checked_f: i32 = (raw_f as? i32) orelse 0;
+        \\    _ = bytes.write_be_u16(0, 0x1234_u16);
+        \\    let read_u32: u32 = bytes.read_le_u32(0) orelse 0_u32;
+        \\    let head_byte: u8 = if bytes.first_chunk[2]() is .Some(pair) => pair.*[0] else 0_u8;
+        \\    let second_byte: u8 = bytes.get_copy(1) orelse 0_u8;
+        \\    return table_hit +% (clamped_f as i64) +% (checked_f as i64) +%
+        \\        (read_u32 as i64) +% (head_byte as i64) +% (second_byte as i64);
+        \\}
+    ;
+
+    var clean_bundle = try verifyCleanSast(
+        allocator,
+        580,
+        clean_114b_sast_src,
+        .{ .is_sast_strict = true },
+    );
+    defer clean_bundle.deinit();
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticCode(&clean_bundle.diagnostics, .e0306_region_escape_violation));
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticCode(&clean_bundle.diagnostics, .w0314_unproven_bounds_access));
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticCode(&clean_bundle.diagnostics, .e0321_no_panic_contract_violation));
+
+    // Conversely, if `BorrowErr` DOES carry a borrowed reference `&[u8]`, escaping `&local_buf` via `?` MUST still emit `E0306`:
+    const carrier_err_escape_src =
+        \\pub enum BorrowErr {
+        \\    BadWindow(&[u8]),
+        \\}
+        \\pub fn fail_with_window(buf: &[u8]): usize ! BorrowErr {
+        \\    return .Err(.BadWindow(buf));
+        \\}
+        \\pub fn escape_via_carrier_err(): usize ! BorrowErr {
+        \\    let local_buf: [u8; 4] = [1, 2, 3, 4];
+        \\    let count = fail_with_window(&local_buf)?;
+        \\    return .Ok(count);
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 581, carrier_err_escape_src, .{}, .e0306_region_escape_violation);
+}
+
+test "test_mir_sast_phase114b_linear_take_replace_variant_extract_split_errdefer_and_sw035_lifo" {
+    const allocator = std.testing.allocator;
+
+    // [1] `@linear` safety across `T?.take`/`replace`, `[.None; N]`, `for item in own fixed_arr`,
+    // `@variant_field` lvalue borrow, `@variant_extract` (`Ok` + `Err` preservation), and delegating `return close(own h);`:
+    const linear_clean_src =
+        \\@linear
+        \\pub struct Handle {
+        \\    pub fd: i64,
+        \\}
+        \\
+        \\pub enum StepRes {
+        \\    Idle,
+        \\    Live(Handle),
+        \\}
+        \\
+        \\pub enum CloseErr {
+        \\    BrokenPipe,
+        \\}
+        \\
+        \\pub fn destroy_handle(handle: own Handle): i64 {
+        \\    let Handle { fd } = handle;
+        \\    return fd;
+        \\}
+        \\
+        \\pub fn fallible_finish(handle: own Handle, fail: bool): i64 ! CloseErr {
+        \\    let fd = destroy_handle(own handle);
+        \\    if fail {
+        \\        return .Err(.BrokenPipe);
+        \\    }
+        \\    return .Ok(fd);
+        \\}
+        \\
+        \\pub fn fallible_ping(fail: bool): i64 ! CloseErr {
+        \\    if fail {
+        \\        return .Err(.BrokenPipe);
+        \\    }
+        \\    return .Ok(1);
+        \\}
+        \\
+        \\pub fn clean_delegating_errdefer(fail_ping: bool, fail_close: bool): i64 ! CloseErr {
+        \\    let handle = Handle { fd: 77 };
+        \\    errdefer {
+        \\        _ = destroy_handle(own handle);
+        \\    }
+        \\    let ping = fallible_ping(fail_ping)?;
+        \\    _ = ping;
+        \\    // Delegating tail `return` does NOT route into `errdefer`, so `own handle` is consumed once on EVERY path:
+        \\    return fallible_finish(own handle, fail_close);
+        \\}
+        \\
+        \\@no_panic
+        \\pub fn exercise_linear_option_array_and_variants(): i64 {
+        \\    var slot: Handle? = .Some(Handle { fd: 10 });
+        \\    let old_a: Handle? = slot.replace(Handle { fd: 20 });
+        \\    let old_b: Handle? = slot.take();
+        \\    var total: i64 = 0;
+        \\    if old_a is .Some(ha) {
+        \\        total +%= destroy_handle(own ha);
+        \\    }
+        \\    if old_b is .Some(hb) {
+        \\        total +%= destroy_handle(own hb);
+        \\    }
+        \\    if slot is .Some(hs) {
+        \\        total +%= destroy_handle(own hs);
+        \\    }
+        \\
+        \\    var arr_slots: [Handle?; 2] = [.None; 2];
+        \\    let prev_zero = arr_slots[0].replace(Handle { fd: 30 });
+        \\    if prev_zero is .Some(pz) {
+        \\        total +%= destroy_handle(own pz);
+        \\    }
+        \\    for elem_opt in own arr_slots {
+        \\        if elem_opt is .Some(elem_h) {
+        \\            total +%= destroy_handle(own elem_h);
+        \\        }
+        \\    }
+        \\
+        \\    var wrapped = @variant_init[StepRes, 1](Handle { fd: 40 });
+        \\    if @variant_field[1, 0](&mut wrapped) is .Some(h_mut) {
+        \\        h_mut.*.fd +%= 5;
+        \\    }
+        \\    match @variant_extract[1](own wrapped) {
+        \\        .Ok(extracted_h) => {
+        \\            total +%= destroy_handle(own extracted_h);
+        \\        },
+        \\        .Err(restored_res) => {
+        \\            match restored_res {
+        \\                .Idle => {},
+        \\                .Live(rest_h) => {
+        \\                    total +%= destroy_handle(own rest_h);
+        \\                },
+        \\            }
+        \\        },
+        \\    }
+        \\    return total;
+        \\}
+    ;
+
+    var lin_bundle = try corex.lowerAndVerifySourceMirSast(
+        allocator,
+        FileId.fromInt(582),
+        linear_clean_src,
+        TargetLayout.NATIVE_64,
+        .{ .is_sast_strict = true },
+    );
+    defer lin_bundle.deinit();
+    try std.testing.expect(!lin_bundle.diagnostics.hasErrors());
+    try std.testing.expectEqual(@as(usize, 0), lin_bundle.diagnostics.diagnostics.items.len);
+
+    // [2] Consuming `handle` BEFORE a subsequent `?` while `errdefer` still captures `handle` MUST emit `E0313`
+    // WITH a secondary label explaining that `errdefer` still runs if the later `?` unwinds:
+    const bad_errdefer_after_move_src =
+        \\@linear
+        \\pub struct Handle { pub fd: i64 }
+        \\pub enum IoErr { Fail }
+        \\pub fn close_h(h_in: own Handle) { let Handle { fd } = h_in; _ = fd; }
+        \\pub fn step_io(fail: bool): i64 ! IoErr => if fail => .Err(.Fail) else .Ok(1);
+        \\pub fn bad_consume_before_try(fail: bool): i64 ! IoErr {
+        \\    let handle = Handle { fd: 5 };
+        \\    errdefer close_h(own handle);
+        \\    close_h(own handle);
+        \\    let next_v = step_io(fail)?;
+        \\    return .Ok(next_v);
+        \\}
+    ;
+    var bad_ed_bundle = try corex.lowerAndVerifySourceMirSast(
+        allocator,
+        FileId.fromInt(583),
+        bad_errdefer_after_move_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer bad_ed_bundle.deinit();
+    try std.testing.expect(hasDiagnosticCode(&bad_ed_bundle.diagnostics, .e0313_double_free_or_close));
+    var saw_errdefer_secondary = false;
+    for (bad_ed_bundle.diagnostics.diagnostics.items) |diag_item| {
+        if (diag_item.code != .e0313_double_free_or_close) continue;
+        for (diag_item.labels) |lbl| {
+            if (lbl.style == .secondary and std.mem.indexOf(u8, lbl.label, "errdefer") != null) {
+                saw_errdefer_secondary = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_errdefer_secondary);
+
+    // [3] `SW-035` reverse-LIFO `AutoDrop` destruction across `and` chains, `match (x := …)` scrutinees, and call arg lists:
+    const sw035_lifo_src =
+        \\pub struct TraceGuard {
+        \\    pub id_num: i64,
+        \\}
+        \\impl TraceGuard {
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(self.id_num);
+        \\    }
+        \\}
+        \\pub fn mk_guard(id_num: i64): TraceGuard => TraceGuard { id_num: id_num };
+        \\pub fn sum_three(lhs: i64, mid: i64, rhs: i64): i64 {
+        \\    @drop_trace(90);
+        \\    return lhs + mid + rhs;
+        \\}
+        \\pub fn run_sw035_lifo(): i64 {
+        \\    let and_ok: bool = (first_g := mk_guard(1)).id_num > 0 and (second_g := mk_guard(2)).id_num > 0 and second_g.id_num > first_g.id_num;
+        \\    @drop_trace(80);
+        \\    let match_val: i64 = match (scrut_g := mk_guard(3)).id_num {
+        \\        3 => scrut_g.id_num * 10,
+        \\        _ => 0,
+        \\    };
+        \\    @drop_trace(85);
+        \\    let call_val: i64 = sum_three((arg_a := mk_guard(4)).id_num, (arg_b := mk_guard(5)).id_num, arg_a.id_num + arg_b.id_num);
+        \\    @drop_trace(95);
+        \\    return (if and_ok => 1 else 0) + match_val + call_val;
+        \\}
+    ;
+    var lifo_bundle = try verifyCleanSast(allocator, 584, sw035_lifo_src, .{});
+    defer lifo_bundle.deinit();
+
+    var rodata = RodataPool.init(allocator);
+    defer rodata.deinit();
+    var vm_engine = try MirVm.init(
+        allocator,
+        &lifo_bundle.interner,
+        &lifo_bundle.pool,
+        &lifo_bundle.sym_table,
+        &rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer vm_engine.deinit();
+    for (lifo_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try vm_engine.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const lifo_entry = lifo_bundle.mir_module.findBodyByName(&lifo_bundle.interner, "run_sw035_lifo").?;
+    const lifo_res = try vm_engine.evalBody(lifo_entry, &.{});
+    // `1 + 30 + (4 + 5 + 9) = 49`:
+    try std.testing.expectEqual(@as(i64, 49), lifo_res.slot.scalar_i64);
+    // Reverse-LIFO at construct exit: `and` drops `(2, 1)` before `80`; `match` drops `(3)` before `85`;
+    // `sum_two` runs `90` while `arg_a`/`arg_b` are live, then drops `(5, 4)` in reverse-LIFO before `95`!
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 2, 1, 80, 3, 85, 90, 5, 4, 95 },
+        vm_engine.asDropTraceSlice(),
+    );
+
+    // [4] Critic Hazard 8 (`E0455`): Safe `&` / `&mut` borrow of `extern var` is rejected:
+    const bad_extern_var_borrow_src =
+        \\extern "C" {
+        \\    var EXT_ERRNO: i32;
+        \\}
+        \\pub fn borrow_extern_var(): i32 {
+        \\    let bad_ref: &i32 = unsafe { &EXT_ERRNO };
+        \\    return bad_ref.*;
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 585, bad_extern_var_borrow_src, .{}, .e0455_invalid_extern_global_access);
+}
+
+test "test_sast_adr31d_subscript_self_index_assign_rhs_before_mut_splice" {
+    const allocator = std.testing.allocator;
+
+    const self_index_src =
+        \\struct Quad {
+        \\    cells: [u32; 4],
+        \\}
+        \\impl Quad {
+        \\    pub subscript(idx: usize, /): u32 {
+        \\        & => self.cells[idx],
+        \\        &mut => &mut self.cells[idx],
+        \\    }
+        \\}
+        \\struct PairCell {
+        \\    x: u32,
+        \\    y: u32,
+        \\}
+        \\struct PairGrid {
+        \\    items: [PairCell; 2],
+        \\}
+        \\impl PairGrid {
+        \\    pub subscript(idx: usize, /): PairCell {
+        \\        & => self.items[idx],
+        \\        &mut => &mut self.items[idx],
+        \\    }
+        \\}
+        \\pub fn run_self_index(): u32 {
+        \\    var quad = Quad { cells: [10_u32, 20_u32, 30_u32, 40_u32] };
+        \\    quad[1_usize] = quad[0_usize] + 5_u32;
+        \\    quad[3_usize] = quad[1_usize] + quad[2_usize];
+        \\    var grid = PairGrid {
+        \\        items: [PairCell { x: 7_u32, y: 1_u32 }, PairCell { x: 0_u32, y: 2_u32 }],
+        \\    };
+        \\    grid[1_usize].x = grid[0_usize].x + quad[3_usize];
+        \\    return grid[1_usize].x;
+        \\}
+    ;
+    var bundle = try verifyCleanSast(allocator, 586, self_index_src, .{});
+    defer bundle.deinit();
+
+    var rodata = RodataPool.init(allocator);
+    defer rodata.deinit();
+    var vm_engine = try MirVm.init(
+        allocator,
+        &bundle.interner,
+        &bundle.pool,
+        &bundle.sym_table,
+        &rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer vm_engine.deinit();
+    for (bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try vm_engine.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const entry_id = bundle.mir_module.findBodyByName(&bundle.interner, "run_self_index").?;
+    const eval_res = try vm_engine.evalBody(entry_id, &.{});
+    try std.testing.expectEqual(@as(i64, 52), eval_res.slot.scalar_i64);
+
+    // Active shared borrow `&quad[0_usize]` held across `&mut` subscript assignment `quad[1_usize] = …` must emit `E0305`:
+    const held_ref_conflict_src =
+        \\struct Quad {
+        \\    cells: [u32; 4],
+        \\}
+        \\impl Quad {
+        \\    pub subscript(idx: usize, /): u32 {
+        \\        & => self.cells[idx],
+        \\        &mut => &mut self.cells[idx],
+        \\    }
+        \\}
+        \\pub fn reject_held_borrow_across_subscript_assign(): u32 {
+        \\    var quad = Quad { cells: [1_u32, 2_u32, 3_u32, 4_u32] };
+        \\    let held: &u32 = &quad[0_usize];
+        \\    quad[1_usize] = 99_u32;
+        \\    return held.*;
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 587, held_ref_conflict_src, .{}, .e0305_exclusivity_violation);
 }

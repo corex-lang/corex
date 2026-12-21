@@ -122,7 +122,7 @@ fn u384_from_be(raw: &[u8; 48], /): U384 {
         }
         i += 1;
     }
-    out
+    return out;
 }
 
 /| Encodes 6 little-endian `u64` limbs into 48 big-endian bytes.
@@ -141,26 +141,26 @@ fn u384_to_be(val: &U384, /): [u8; 48] {
         }
         i += 1;
     }
-    out
+    return out;
 }
 
 /| Branchless constant-time select between two `U384` values.
 fn u384_select(choice: u64, when_zero: &U384, when_one: &U384, /): U384 {
     let mask: u64 = 0_u64 -% (choice & 1_u64);
-    [
+    return [
         when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
         when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
         when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
         when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
         when_zero[4] ^ ((when_zero[4] ^ when_one[4]) & mask),
         when_zero[5] ^ ((when_zero[5] ^ when_one[5]) & mask),
-    ]
+    ];
 }
 
 /| Returns `1` in constant time iff `val == 0`, else `0`.
 fn u384_is_zero_ct(val: &U384, /): u64 {
     let folded: u64 = val[0] | val[1] | val[2] | val[3] | val[4] | val[5];
-    ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64
+    return ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64;
 }
 
 /| Returns `1` in constant time iff `lhs == rhs`, else `0`.
@@ -173,7 +173,7 @@ fn u384_eq_ct(lhs: &U384, rhs: &U384, /): u64 {
         lhs[4] ^ rhs[4],
         lhs[5] ^ rhs[5],
     ];
-    u384_is_zero_ct(&diff)
+    return u384_is_zero_ct(&diff);
 }
 
 /| Returns `1` in constant time iff `lhs < rhs`, else `0`.
@@ -185,7 +185,7 @@ fn u384_lt_ct(lhs: &U384, rhs: &U384, /): u64 {
         borrow = next_b;
         i +%= 1;
     }
-    borrow
+    return borrow;
 }
 
 /| Constant-time modular addition `(lhs + rhs) mod mod_m` (`U384`).
@@ -209,7 +209,7 @@ fn u384_add_mod(lhs: &U384, rhs: &U384, mod_m: &U384, /): U384 {
         i +%= 1;
     }
     let need_sub: u64 = carry | (1_u64 -% borrow);
-    u384_select(need_sub, &sum, &diff)
+    return u384_select(need_sub, &sum, &diff);
 }
 
 /| Constant-time modular subtraction `(lhs - rhs) mod mod_m` (`U384`).
@@ -232,7 +232,7 @@ fn u384_sub_mod(lhs: &U384, rhs: &U384, mod_m: &U384, /): U384 {
         carry = next_c;
         i +%= 1;
     }
-    u384_select(borrow, &diff, &corrected)
+    return u384_select(borrow, &diff, &corrected);
 }
 
 /| Constant-time CIOS Montgomery multiplication `lhs * rhs * R^(-1) mod mod_m` (`U384`).
@@ -283,7 +283,7 @@ fn u384_mont_mul(lhs: &U384, rhs: &U384, mod_m: &U384, neg_inv: u64, /): U384 {
         m_i +%= 1;
     }
     let need_sub: u64 = (if acc[6] != 0_u64 => 1_u64 else 0_u64) | (1_u64 -% borrow);
-    u384_select(need_sub, &res_lo, &diff)
+    return u384_select(need_sub, &res_lo, &diff);
 }
 
 /| Computes `R^2 = 2^768 mod mod_m` (`U384`).
@@ -294,7 +294,7 @@ fn u384_compute_r2(mod_m: &U384, /): U384 {
         cur = u384_add_mod(&cur, &cur, mod_m);
         step +%= 1;
     }
-    cur
+    return cur;
 }
 
 /| Constant-time Fermat inversion `val^(mod_m - 2)` in Montgomery domain (`U384`).
@@ -316,21 +316,21 @@ fn u384_mont_inv(val_mont: &U384, mod_m: &U384, neg_inv: u64, r2: &U384, /): U38
         let bit: u64 = if limb_idx < 6 => (exp_m2[limb_idx] >> bit_shift) & 1_u64 else 0_u64;
         acc = u384_select(bit, &acc, &prod);
     }
-    acc
+    return acc;
 }
 
 /| Jacobian point at infinity `(1 : 1 : 0)` on `P-384`.
 fn jac384_infinity(mont_one: &U384, /): JacPoint384 {
-    JacPoint384 { x: mont_one.*, y: mont_one.*, z: U384_ZERO }
+    return JacPoint384 { x: mont_one.*, y: mont_one.*, z: U384_ZERO };
 }
 
 /| Branchless constant-time Jacobian point selector on `P-384`.
 fn jac384_select(choice: u64, when_zero: &JacPoint384, when_one: &JacPoint384, /): JacPoint384 {
-    JacPoint384 {
+    return JacPoint384 {
         x: u384_select(choice, &when_zero.x, &when_one.x),
         y: u384_select(choice, &when_zero.y, &when_one.y),
         z: u384_select(choice, &when_zero.z, &when_one.z),
-    }
+    };
 }
 
 /| Jacobian point doubling (`dbl-2001-b`, `a = -3`) on `P-384`.
@@ -371,7 +371,7 @@ fn jac384_double(pt: &JacPoint384, neg_inv: u64, /): JacPoint384 {
         neg_inv,
     );
     let y3: U384 = u384_sub_mod(&y3_lhs, &eight_g2, &P384_MOD);
-    JacPoint384 { x: x3, y: y3, z: z3 }
+    return JacPoint384 { x: x3, y: y3, z: z3 };
 }
 
 /| Complete constant-time Jacobian point addition on `P-384`.
@@ -443,7 +443,7 @@ fn jac384_add_ct(
     out = jac384_select(u_eq & s_eq, &out, &dbl_p);
     out = jac384_select(q_is_inf, &out, pt_p);
     out = jac384_select(p_is_inf, &out, pt_q);
-    out
+    return out;
 }
 
 /| Constant-time 4-bit fixed-window Jacobian scalar multiplication on `P-384`.
@@ -485,7 +485,7 @@ fn jac384_scalar_mul_ct(
         }
         acc = jac384_add_ct(&acc, &chosen, neg_inv, mont_one);
     }
-    acc
+    return acc;
 }
 
 /| Unpacks a big-endian byte slice (`<= 512` bytes) into up to 64 little-endian `u64` limbs.
@@ -501,7 +501,7 @@ fn rsa_limbs_from_be(raw_be: &[u8], /): [u64; 64] {
         }
         b_i +%= 1;
     }
-    limbs
+    return limbs;
 }
 
 /| Serializes `limbs` into `out_be[0..mod_bytes]` in big-endian byte order.
@@ -512,7 +512,7 @@ fn rsa_limbs_to_be(limbs: &[u64; 64], mod_bytes: usize, out_be: &mut [u8; 512], 
         let limb_i: usize = rev_pos >> 3;
         let shift = (((rev_pos & 7) *% 8) as u64) & 63_u64;
         if limb_i < 64 {
-            out_be[b_i] = ((limbs[limb_i] >> shift) & 0xFF_u64) as u8;
+            out_be[b_i] = ((limbs[limb_i] >> shift) & 0xFF_u64) as% u8;
         }
         b_i +%= 1;
     }
@@ -533,7 +533,7 @@ fn be_slice_lt(sig: &[u8], n_be: &[u8], /): bool {
         }
         i +%= 1;
     }
-    false
+    return false;
 }
 
 /| Modular doubling `(2 * val) mod mod_n` across `limb_cnt` (`<= 64`) 64-bit limbs.
@@ -563,7 +563,7 @@ fn rsa_double_mod(val: &[u64; 64], mod_n: &[u64; 64], limb_cnt: usize, /): [u64;
         out[i] = sum[i] ^ ((sum[i] ^ diff[i]) & sub_mask);
         i +%= 1;
     }
-    out
+    return out;
 }
 
 /| CIOS word-by-word Montgomery multiplication across `limb_cnt` (`<= 64`) 64-bit limbs.
@@ -635,7 +635,7 @@ fn rsa_mont_mul(
         out[m_i] = acc[m_i] ^ ((acc[m_i] ^ diff[m_i]) & sub_mask);
         m_i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Validates RSA public parameters (`256 <= n <= 512`, `n[0] >= 0x80`, odd `n`, odd `e >= 3`, `sig < n`) & computes `s^e mod n`.
@@ -700,7 +700,7 @@ fn rsa_public_op(
         var bit_k: usize = 8;
         while bit_k > 0 {
             bit_k -%= 1;
-            let shift_b: u8 = (bit_k as u8) & 7_u8;
+            let shift_b: u8 = (bit_k as% u8) & 7_u8;
             let bit_set: bool = ((exp_byte >> shift_b) & 1_u8) != 0_u8;
             if not has_started {
                 if bit_set {
@@ -719,7 +719,7 @@ fn rsa_public_op(
 
     let res_limbs: [u64; 64] = rsa_mont_mul(&acc_m, &one_limbs, &mod_limbs, limb_cnt, neg_inv);
     rsa_limbs_to_be(&res_limbs, mod_len, out_em);
-    .Ok(mod_len)
+    return .Ok(mod_len);
 }
 
 /| Generates MGF1-SHA256 mask XORed onto `db_buf[0..db_len]` in place.
@@ -876,7 +876,7 @@ pub(pkg) fn verify_ecdsa_p384_sha384_der(
     if not constant_time_eq(&rx_be, &r_be) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies an RFC 8017 §9.1.2 RSA-PSS-SHA256 (`sLen == 32`) signature (`2048..4096` bit `n_be`).
@@ -935,7 +935,7 @@ pub(pkg) fn verify_rsa_pss_sha256(
     if not constant_time_eq(&h_prime, &h_field) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies an RFC 8017 §9.1.2 RSA-PSS-SHA384 (`sLen == 48`) signature (`2048..4096` bit `n_be`).
@@ -994,7 +994,7 @@ pub(pkg) fn verify_rsa_pss_sha384(
     if not constant_time_eq(&h_prime, &h_field) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies CA-only RSA-PKCS#1 v1.5-SHA256 via full deterministic `EM` `constant_time_eq` (`0` Bleichenbacher parsing).
@@ -1045,7 +1045,7 @@ pub(pkg) fn verify_rsa_pkcs1_v15_sha256_ca_only(
     if not constant_time_eq(actual_em[0..mod_len], expected_em[0..mod_len]) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies CA-only RSA-PKCS#1 v1.5-SHA384 via full deterministic `EM` `constant_time_eq` (`0` Bleichenbacher parsing).
@@ -1096,5 +1096,5 @@ pub(pkg) fn verify_rsa_pkcs1_v15_sha384_ca_only(
     if not constant_time_eq(actual_em[0..mod_len], expected_em[0..mod_len]) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }

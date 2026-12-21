@@ -170,11 +170,11 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
         const repeat_src =
             "fn make_quad(seed_lane: u32): [u32; 4] {\n" ++
             "    let lane_copy: u32 = seed_lane +% 7_u32;\n" ++
-            "    [lane_copy; 4]\n" ++
+            "    return [lane_copy; 4];\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
             "    let lanes = make_quad(10_u32);\n" ++
-            "    (lanes[0] + lanes[3]) as i32\n" ++
+            "    return (lanes[0] + lanes[3]) as% i32;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -217,7 +217,7 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
                 "pub fn check_ev(): u64 {{\n" ++
                 "    @compile_assert(@size_of[LinuxEpollEvent]() == {d});\n" ++
                 "    let ev = LinuxEpollEvent.new(EPOLLIN, 0xCAFE_BABE_1234_5678_u64);\n" ++
-                "    ev.user_data()\n" ++
+                "    return ev.user_data();\n" ++
                 "}}\n",
             .{lt.expected_size},
         );
@@ -271,7 +271,7 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
             "};\n\n" ++
             "fn dyn_shuffle(vec_in: [u32; 4], shift_idx: u32): [u32; 4] {\n" ++
             "    let mask: [u32; 4] = [shift_idx, shift_idx +% 1_u32, shift_idx +% 2_u32, shift_idx +% 3_u32];\n" ++
-            "    @simd_shuffle(vec_in, mask)\n" ++
+            "    return @simd_shuffle(vec_in, mask);\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
             "    let raw_in: [u8; 16] = [\n" ++
@@ -303,7 +303,7 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
             "    let ok_over: i32 = if over_shl == [0_u32; 4] and over_ushr == [0_u32; 4] and\n" ++
             "        over_sshr == exp_sshr { 10 } else { 0 };\n" ++
             "    let ok_v8: i32 = if v8[0] == v8[7] and bit_mix[0] == 8_u32 => 100 else 0;\n" ++
-            "    ok_shuf + ok_over + ok_v8\n" ++
+            "    return ok_shuf + ok_over + ok_v8;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -339,7 +339,7 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
     {
         const bad_binop_src =
             "pub fn bad_vec_add(lhs: [u32; 4], rhs: [u32; 4]): [u32; 4] {\n" ++
-            "    lhs ^ rhs\n" ++
+            "    return lhs ^ rhs;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -371,7 +371,7 @@ test "test_phase11_std03_step1_structured_async_waker_park_timeout_and_for_each_
         "}\n\n" ++
         "async fn compute_fast(val: i32): i32 {\n" ++
         "    yield_now().await;\n" ++
-        "    val + 5\n" ++
+        "    return val + 5;\n" ++
         "}\n\n" ++
         "async fn run_workflow(): i32 {\n" ++
         "    let ready_word = 1_u32;\n" ++
@@ -393,14 +393,14 @@ test "test_phase11_std03_step1_structured_async_waker_park_timeout_and_for_each_
         "        grp.for_each_chunk_mut(items_slice, 2_usize, |chunk_idx: usize, sub: &mut [i32]| {\n" ++
         "            var idx: usize = 0;\n" ++
         "            while idx < sub.len() {\n" ++
-        "                sub[idx] += (chunk_idx as i32) * 10;\n" ++
+        "                sub[idx] += (chunk_idx as% i32) * 10;\n" ++
         "                idx += 1;\n" ++
         "            }\n" ++
         "        });\n" ++
         "        var local_arr: [i32; 4] = [2, 2, 2, 2];\n" ++
         "        grp.for_each_chunk_mut(&mut local_arr, 2_usize, |chunk_idx: usize, sub: &mut [i32]| {\n" ++
         "            if sub.len() > 0 {\n" ++
-        "                sub[0] += chunk_idx as i32;\n" ++
+        "                sub[0] += chunk_idx as% i32;\n" ++
         "            }\n" ++
         "        });\n" ++
         "        let child_a = grp.spawn(own async { 10 });\n" ++
@@ -411,16 +411,16 @@ test "test_phase11_std03_step1_structured_async_waker_park_timeout_and_for_each_
         "    let copy_err2 = copy_err;\n" ++
         "    let is_eq_ok = copy_err == copy_err2 and copy_err != DemoSendErr.Closed(8_i32);\n" ++
         "    let bonus: i32 = if is_eq_ok and TimeoutError.Elapsed != TimeoutError.Canceled => 1 else 0;\n" ++
-        "    base_val + group_sum + items[0] + items[2] + items[4] + bonus\n" ++
+        "    return base_val + group_sum + items[0] + items[2] + items[4] + bonus;\n" ++
         "}\n\n" ++
         "pub fn run_entry(): i32 {\n" ++
-        "    block_on(run_workflow())\n" ++
+        "    return block_on(run_workflow());\n" ++
         "}\n";
 
     const app_src =
         "use core/step1_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    step1_probe.run_entry()\n" ++
+        "    return step1_probe.run_entry();\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -509,7 +509,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    var rand_buf: [u8; 32] = [0_u8; 32];\n" ++
             "    let rng_rc = unsafe {\n" ++
             "        win32_bcrypt_gen_random(\n" ++
-            "            0_usize as *mut opaque,\n" ++
+            "            .null,\n" ++
             "            rand_buf.as_mut_ptr(),\n" ++
             "            32_u32,\n" ++
             "            BCRYPT_USE_SYSTEM_PREFERRED_RNG,\n" ++
@@ -531,8 +531,8 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    var sys_info = Win32SystemInfo {\n" ++
             "        arch_and_reserved: 0,\n" ++
             "        page_size: 0,\n" ++
-            "        min_app_addr: 0_usize as *mut opaque,\n" ++
-            "        max_app_addr: 0_usize as *mut opaque,\n" ++
+            "        min_app_addr: .null,\n" ++
+            "        max_app_addr: .null,\n" ++
             "        active_processor_mask: 0,\n" ++
             "        number_of_processors: 0,\n" ++
             "        processor_type: 0,\n" ++
@@ -546,15 +546,15 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "        high_version: 0,\n" ++
             "        max_sockets: 0,\n" ++
             "        max_udp_dg: 0,\n" ++
-            "        vendor_info: 0_usize as *mut u8,\n" ++
+            "        vendor_info: .null,\n" ++
             "        description: [0_u8; 257],\n" ++
             "        system_status: [0_u8; 129],\n" ++
             "        reserved_pad: [0_u8; 6],\n" ++
             "    };\n" ++
             "    let wsa_rc = unsafe { win32_wsa_startup(WINSOCK_VERSION_2_2, &raw mut wsa_data) };\n" ++
-            "    let sock = unsafe { win32_wsa_socket_w(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0_usize as *opaque, 0_u32, 0_u32) };\n" ++
+            "    let sock = unsafe { win32_wsa_socket_w(AF_INET, SOCK_DGRAM, IPPROTO_UDP, .null, 0_u32, 0_u32) };\n" ++
             "    var bind_addr = Win32SockaddrIn {\n" ++
-            "        sin_family: AF_INET as u16,\n" ++
+            "        sin_family: AF_INET as% u16,\n" ++
             "        sin_port: 0_u16,\n" ++
             "        sin_addr: [127_u8, 0_u8, 0_u8, 1_u8],\n" ++
             "        sin_zero: [0_u8; 8],\n" ++
@@ -565,7 +565,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    _ = unsafe { win32_closesocket(sock) };\n" ++
             "    let root_name: [u16; 5] = [82_u16, 79_u16, 79_u16, 84_u16, 0_u16];\n" ++
             "    let store = unsafe { win32_cert_open_system_store_w(0_usize, (&raw root_name[0])) };\n" ++
-            "    let first_cert = unsafe { win32_cert_enum_certificates_in_store(store, 0_usize as *Win32CertContext) };\n" ++
+            "    let first_cert = unsafe { win32_cert_enum_certificates_in_store(store, .null) };\n" ++
             "    let has_cert = not first_cert.is_null() and unsafe { first_cert.*.cert_encoded_len } > 0_u32;\n" ++
             "    _ = unsafe { win32_cert_close_store(store, 0_u32) };\n" ++
             "    let ok_rng: i32 = if rng_rc == 0 and any_nonzero => 1 else 0;\n" ++
@@ -573,7 +573,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let is_sock_valid = wsa_rc == 0 and sock != INVALID_SOCKET and bind_rc == 0;\n" ++
             "    let ok_sock: i32 = if is_sock_valid and name_rc == 0 and bind_addr.sin_port != 0_u16 => 100 else 0;\n" ++
             "    let ok_cert: i32 = if has_cert => 1000 else 0;\n" ++
-            "    ok_rng + ok_futex + ok_sock + ok_cert\n" ++
+            "    return ok_rng + ok_futex + ok_sock + ok_cert;\n" ++
             "}\n"
     else if (builtin.os.tag == .linux)
         "use core/sys/linux.{\n" ++
@@ -603,7 +603,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let cpus = unsafe { linux_sysconf(SC_NPROCESSORS_ONLN) };\n" ++
             "    let sock_fd = unsafe { linux_socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP) };\n" ++
             "    var bind_addr = PosixSockaddrIn {\n" ++
-            "        sin_family: AF_INET as u16,\n" ++
+            "        sin_family: AF_INET as% u16,\n" ++
             "        sin_port: 0_u16,\n" ++
             "        sin_addr: [127, 0, 0, 1],\n" ++
             "        sin_zero: [0; 8],\n" ++
@@ -613,7 +613,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let name_rc = unsafe { linux_getsockname(sock_fd, (&raw mut bind_addr) as *mut opaque, &raw mut addr_len) };\n" ++
             "    _ = unsafe { linux_close(sock_fd) };\n" ++
             "    let is_sys_ok = rng_n == 32 and fut_rc < 0 and cpus >= 1 and sock_fd >= 0;\n" ++
-            "    if is_sys_ok and bind_rc == 0 and name_rc == 0 and bind_addr.sin_port != 0_u16 => 1111 else 0\n" ++
+            "    return if is_sys_ok and bind_rc == 0 and name_rc == 0 and bind_addr.sin_port != 0_u16 => 1111 else 0;\n" ++
             "}\n"
     else
         "use core/sys/macos.{\n" ++
@@ -642,7 +642,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let sock_fd = unsafe { darwin_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };\n" ++
             "    var bind_addr = DarwinSockaddrIn {\n" ++
             "        sin_len: 16,\n" ++
-            "        sin_family: AF_INET as u8,\n" ++
+            "        sin_family: AF_INET as% u8,\n" ++
             "        sin_port: 0_u16,\n" ++
             "        sin_addr: [127, 0, 0, 1],\n" ++
             "        sin_zero: [0; 8],\n" ++
@@ -652,7 +652,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let name_rc = unsafe { darwin_getsockname(sock_fd, (&raw mut bind_addr) as *mut opaque, &raw mut addr_len) };\n" ++
             "    _ = unsafe { darwin_close(sock_fd) };\n" ++
             "    let is_sys_ok = rng_rc == 0 and fut_rc <= 0 and cpus >= 1 and sock_fd >= 0;\n" ++
-            "    if is_sys_ok and bind_rc == 0 and name_rc == 0 and bind_addr.sin_port != 0_u16 => 1111 else 0\n" ++
+            "    return if is_sys_ok and bind_rc == 0 and name_rc == 0 and bind_addr.sin_port != 0_u16 => 1111 else 0;\n" ++
             "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -697,14 +697,14 @@ test "test_phase11_std03_tier1_inline_mod_future_arg_shared_close_and_channel_se
         "}\n\n" ++
         "impl SharedGate {\n" ++
         "    pub fn new(seed: i32): SharedGate {\n" ++
-        "        SharedGate { val: seed + K_OFFSET }\n" ++
+        "        return SharedGate { val: seed + K_OFFSET };\n" ++
         "    }\n\n" ++
         "    pub fn close(&self): i32 {\n" ++
-        "        self.val\n" ++
+        "        return self.val;\n" ++
         "    }\n" ++
         "}\n\n" ++
         "pub fn compute_with_parent(delta: i32): i32 {\n" ++
-        "    parent_base() + K_OFFSET + delta\n" ++
+        "    return parent_base() + K_OFFSET + delta;\n" ++
         "}\n";
 
     const probe_src =
@@ -714,10 +714,10 @@ test "test_phase11_std03_tier1_inline_mod_future_arg_shared_close_and_channel_se
         "    raw_slot: *mut u8,\n" ++
         "}\n\n" ++
         "pub(super) fn parent_base(): i32 {\n" ++
-        "    7\n" ++
+        "    return 7;\n" ++
         "}\n\n" ++
         "async fn forward_future[T](fut: own Future[T]): T!TimeoutError {\n" ++
-        "    with_timeout(50_000_000_u64, own fut).await\n" ++
+        "    return with_timeout(50_000_000_u64, own fut).await;\n" ++
         "}\n\n" ++
         "pub fn run_tier1_regressions(): i32 {\n" ++
         "    let gate = inner.SharedGate.new(4);\n" ++
@@ -742,13 +742,13 @@ test "test_phase11_std03_tier1_inline_mod_future_arg_shared_close_and_channel_se
         "        .Ok(num) => num,\n" ++
         "        .Err(_) => return -1,\n" ++
         "    };\n" ++
-        "    first_close + second_close + sync_ok + inline_val + async_val\n" ++
+        "    return first_close + second_close + sync_ok + inline_val + async_val;\n" ++
         "}\n";
 
     const app_src =
         "use core/tier1_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    tier1_probe.run_tier1_regressions()\n" ++
+        "    return tier1_probe.run_tier1_regressions();\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -848,7 +848,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    pub fn with_lock[R](&self, body: ||: R, /): R {\n" ++
         "        self.state.store(9_u32, order: .Release);\n" ++
         "        defer self.state.store(0_u32, order: .Release);\n" ++
-        "        body()\n" ++
+        "        return body();\n" ++
         "    }\n" ++
         "}\n\n" ++
         "impl AutoDrop for LockCell {\n" ++
@@ -858,14 +858,14 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "}\n\n" ++
         "pub async fn make_async_val(val: i32, /): i32 {\n" ++
         "    yield_now().await;\n" ++
-        "    val\n" ++
+        "    return val;\n" ++
         "}\n\n" ++
         "pub fn wrap_sync_future(val: i32, /): Future[i32] {\n" ++
-        "    make_async_val(val)\n" ++
+        "    return make_async_val(val);\n" ++
         "}\n\n" ++
         "pub async fn sleep_brief_ns(dur_ns: u64, /) {\n" ++
         "    let word = AtomicU32.new(1_u32);\n" ++
-        "    with_timeout(dur_ns, park_if_eq((&raw word) as *u32, 1_u32)).await catch {};\n" ++
+        "    with_timeout(dur_ns, park_if_eq((&raw word).cast[u32](), 1_u32)).await catch {};\n" ++
         "}\n\n" ++
         "fn peek_first(src: &[u8], /): u8 => if src.len() > 0 => src[0] else 0_u8;\n\n" ++
         "pub fn fill_half(dst: &mut [u8], /) {\n" ++
@@ -890,7 +890,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    let v_ret = block_on(wrap_sync_future(17));\n\n" ++
         "    let cell = LockCell.new();\n" ++
         "    let v_lock = cell.with_lock(||: i32 {\n" ++
-        "        cell.read() as i32\n" ++
+        "        cell.read() as% i32\n" ++
         "    });\n\n" ++
         "    let v_spawn = block_on(task_group(|grp| {\n" ++
         "        let left_h = grp.spawn(own async {\n" ++
@@ -905,7 +905,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    }));\n\n" ++
         "    var buf: [u8; 8] = [0; 8];\n" ++
         "    fill_half(buf[0..4]);\n" ++
-        "    v_opt + v_res + v_ret + v_lock + v_spawn + (buf[0] as i32)\n" ++
+        "    return v_opt + v_res + v_ret + v_lock + v_spawn + (buf[0] as i32);\n" ++
         "}\n";
 
     const app_src =
@@ -925,7 +925,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "fn hash_pair[T: Hash](item: &T, /): u64 {\n" ++
         "    var hasher = SumHasher { acc: 0_u64 };\n" ++
         "    item.hash(&mut hasher);\n" ++
-        "    hasher.finish()\n" ++
+        "    return hasher.finish();\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    let pair_a = nested_derive.TagPair { low: 3_u64, high: 5_u64 };\n" ++
@@ -933,7 +933,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    let ha = hash_pair(&pair_a);\n" ++
         "    let hb = hash_pair(&pair_b);\n" ++
         "    let derive_ok: i32 = if ha != 0_u64 and ha != hb and pair_a != pair_b => 8 else 0;\n" ++
-        "    run_stage0_regressions() + derive_ok\n" ++
+        "    return run_stage0_regressions() + derive_ok;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -1012,7 +1012,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "fn read_half(src: &[u8], /): u8 => if src.len() > 0 => src[0] else 0_u8;\n" ++
         "pub fn main(): i32 {\n" ++
         "    var unused_mut_arr: [u8; 8] = [0; 8];\n" ++
-        "    read_half(unused_mut_arr[0..4]) as i32\n" ++
+        "    return read_half(unused_mut_arr[0..4]) as i32;\n" ++
         "}\n";
     const neg_fid = FileId.fromInt(21);
     try mountUserSourceIntoDb(io, &db, &vfs_map, neg_fid, "src/neg_w0405.cx", neg_w0405_src);

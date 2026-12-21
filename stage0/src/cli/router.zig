@@ -3206,7 +3206,7 @@ fn buildFallbackPanicRunnerSrc(
     }
     try out_src.appendSlice(allocator, "/| Runs expected-panic test.\npub fn main(): i32 {\n");
     try out_src.appendSlice(allocator, call_stmt);
-    try out_src.appendSlice(allocator, "    0\n}\n");
+    try out_src.appendSlice(allocator, "    return 0;\n}\n");
 }
 
 /// Emits a CLI error and returns `true` when `--update-snapshots` (`-u`) conflicts with `--locked`/`--frozen`/CI/hermetic mode.
@@ -3961,7 +3961,7 @@ fn executeCxTestOrBenchSuite(
                 const hdr_line = std.fmt.bufPrint(
                     &line_buf,
                     "    {{\n        var raw_b: [usize; 8] = [0_usize, {d}_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize];\n" ++
-                        "        let b_ptr = &raw mut raw_b as *mut {s};\n        if not b_ptr.is_null() {{\n" ++
+                        "        let b_ptr = (&raw mut raw_b).cast[{s}]();\n        if not b_ptr.is_null() {{\n" ++
                         "            let b_ref: &mut {s} = unsafe {{ &mut b_ptr.* }};\n",
                     .{ fallback_bench_iters, ty_alias_name, ty_alias_name },
                 ) catch unreachable;
@@ -3992,7 +3992,7 @@ fn executeCxTestOrBenchSuite(
                     if (item.is_fallible_result) {
                         const shim_fn = std.fmt.bufPrint(
                             &line_buf,
-                            "/| Blocking fallible runner wrapper for async test.\nfn {s}(): unit!{s} {{\n    {s}.block_on({s}())\n}}\n\n",
+                            "/| Blocking fallible runner wrapper for async test.\nfn {s}(): unit!{s} {{\n    return {s}.block_on({s}());\n}}\n\n",
                             .{ shim_name, err_alias_name, async_mod_prefix, fn_alias_name },
                         ) catch unreachable;
                         try async_shims_src.appendSlice(allocator, shim_fn);
@@ -4172,7 +4172,7 @@ fn executeCxTestOrBenchSuite(
                 "    if has_suite_failure { return 1; }\n",
         );
     }
-    try runner_body_src.appendSlice(allocator, "    0\n}\n");
+    try runner_body_src.appendSlice(allocator, "    return 0;\n}\n");
 
     var runner_src: std.ArrayListUnmanaged(u8) = .empty;
     defer runner_src.deinit(allocator);
@@ -9864,7 +9864,7 @@ comptime {
         }
     }
     std.debug.assert(upgrade_rules.UPGRADE_RULE_COUNT == 49);
-    std.debug.assert(diag.DIAGNOSTIC_LINT_CATALOG.len == 50);
+    std.debug.assert(diag.DIAGNOSTIC_LINT_CATALOG.len == 54);
 }
 
 test "test_cli_router_subcommands_flags_and_typo_suggestions" {

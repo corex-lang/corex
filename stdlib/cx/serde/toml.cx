@@ -82,13 +82,13 @@ pub enum TomlTokenKind: u8 {
 @derive(Copy, Equatable, Clone, Debug)
 pub bit_field TomlTokenFlags: u8 {
     /| `true` when a basic string token contains `\` escape sequences.
-    pub has_escapes: bool | 1,
+    pub has_escapes: bool,
     /| `true` when a `Newline` token is `"\r\n"` (`2 B`).
-    pub is_crlf: bool | 1,
+    pub is_crlf: bool,
     /| `true` when `byte_len == 0xFFFF` and the true `u32` length resides in `large_lengths`.
-    pub len_overflow: bool | 1,
+    pub len_overflow: bool,
     /| Zero-initialized padding bits keeping `sizeof(TomlTokenFlags) == 1 B`.
-    reserved: u8 | 5,
+    reserved: u8[5],
 }
 
 /| Exact 8-byte lossless TOML lexical token (`1 + 1 + 2 + 4 = 8 B`).
@@ -161,15 +161,15 @@ pub enum TomlNodeKind: u8 {
 @derive(Copy, Equatable, Clone, Debug)
 pub bit_field TomlNodeFlags: u8 {
     /| `true` when an `Array` or `InlineTable` has a trailing `,` before `]` / `}`.
-    pub has_trailing_comma: bool | 1,
+    pub has_trailing_comma: bool,
     /| `true` when an `Array` or `InlineTable` spans `>= 1` `Newline` token.
-    pub is_multiline: bool | 1,
+    pub is_multiline: bool,
     /| `true` when a `KeyValue` or section header owns a same-line `# comment`.
-    pub has_inline_comment: bool | 1,
+    pub has_inline_comment: bool,
     /| `true` when the subtree contains a syntax error.
-    pub has_error: bool | 1,
+    pub has_error: bool,
     /| Zero-initialized padding bits keeping `sizeof(TomlNodeFlags) == 1 B`.
-    reserved: u8 | 4,
+    reserved: u8[4],
 }
 
 /| Exact 16-byte lossless TOML CST node (`1 + 1 + 2 + 4 + 4 + 4 = 16 B`).
@@ -406,7 +406,7 @@ fn compute_toml_line(source: str, byte_offset: usize, /): u32 {
         }
         i += 1_usize;
     }
-    line
+    return line;
 }
 
 /| Constructs a `SerdeError` with 1-based `line` and `byte_offset`.
@@ -418,27 +418,29 @@ fn make_toml_err(
     aux: u8,
     /,
 ): SerdeError {
-    SerdeError {
+    return SerdeError {
         kind,
         code_aux: aux,
         depth,
         line: compute_toml_line(source, byte_offset),
         byte_offset,
-    }
+    };
 }
 
 /| Returns `true` when `byte_val` is forbidden inside TOML comments and literal strings (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`).
 fn is_illegal_toml_ctrl(byte_val: u8, /): bool {
-    (byte_val <= 0x08_u8) or (byte_val >= 0x0A_u8 and byte_val <= 0x1F_u8) or (byte_val == 0x7F_u8)
+    return (byte_val <= 0x08_u8)
+        or (byte_val >= 0x0A_u8 and byte_val <= 0x1F_u8)
+        or (byte_val == 0x7F_u8);
 }
 
 /| Returns `true` when `byte_val` is a valid TOML bare key character (`[A-Za-z0-9_-]`).
 fn is_toml_bare_key_char(byte_val: u8, /): bool {
-    (byte_val >= b'a' and byte_val <= b'z')
+    return (byte_val >= b'a' and byte_val <= b'z')
         or (byte_val >= b'A' and byte_val <= b'Z')
         or (byte_val >= b'0' and byte_val <= b'9')
         or byte_val == b'_'
-        or byte_val == b'-'
+        or byte_val == b'-';
 }
 
 /| Appends a `TomlToken` into `buf` (`recording overflow length >= 65535 in large_lengths`).
@@ -451,11 +453,11 @@ fn push_toml_token(
     is_crlf_nl: bool,
     /,
 ) {
-    let tok_idx = buf.tokens.len() as u32;
+    let tok_idx = buf.tokens.len() as% u32;
     let overflow: bool = len >= (TOML_LEN_OVERFLOW_U16 as usize);
-    let len_u16: u16 = if overflow => TOML_LEN_OVERFLOW_U16 else len as u16;
+    let len_u16: u16 = if overflow => TOML_LEN_OVERFLOW_U16 else len as% u16;
     if overflow {
-        buf.large_lengths.push((tok_idx, len as u32));
+        buf.large_lengths.push((tok_idx, len as% u32));
     }
     buf.tokens.push(
         TomlToken {
@@ -467,7 +469,7 @@ fn push_toml_token(
                 reserved: 0_u8,
             },
             byte_len: len_u16,
-            byte_offset: start_off as u32,
+            byte_offset: start_off as% u32,
         },
     );
 }
@@ -827,7 +829,7 @@ fn lex_toml_lossless(arena: &mut Arena, source: str, /): TomlTokenBuffer!SerdeEr
     }
 
     push_toml_token(&mut buf, .Eof, total, 0_usize, false, false);
-    .Ok(own buf)
+    return .Ok(own buf);
 }
 
 // ---------------- Token & CST Column Accessors ----------------
@@ -846,7 +848,7 @@ fn get_toml_token(buf: &TomlTokenBuffer, tok_idx: u32, /): TomlToken {
             byte_offset: offs[idx],
         };
     }
-    TomlToken {
+    return TomlToken {
         kind: .Eof,
         flags: TomlTokenFlags {
             has_escapes: false,
@@ -855,8 +857,8 @@ fn get_toml_token(buf: &TomlTokenBuffer, tok_idx: u32, /): TomlToken {
             reserved: 0_u8,
         },
         byte_len: 0_u16,
-        byte_offset: buf.source.len() as u32,
-    }
+        byte_offset: buf.source.len() as% u32,
+    };
 }
 
 /| Returns the exact `u32` byte length of `tok_idx` (`consulting large_lengths when len_overflow is set`).
@@ -874,14 +876,14 @@ fn get_toml_token_byte_len(buf: &TomlTokenBuffer, tok_idx: u32, /): u32 {
         }
         i += 1_usize;
     }
-    tok.byte_len as u32
+    return tok.byte_len as u32;
 }
 
 /| Returns `(start_byte, end_byte)` of `tok_idx` in `buf.source`.
 fn get_toml_token_span(buf: &TomlTokenBuffer, tok_idx: u32, /): (u32, u32) {
     let tok: TomlToken = get_toml_token(buf, tok_idx);
     let len_u32: u32 = get_toml_token_byte_len(buf, tok_idx);
-    (tok.byte_offset, tok.byte_offset + len_u32)
+    return (tok.byte_offset, tok.byte_offset + len_u32);
 }
 
 /| Borrows the raw source `str` slice of `[start_byte .. end_byte]` inside `source`.
@@ -893,9 +895,9 @@ fn slice_source_str(source: str, start_byte: u32, end_byte: u32, /): str {
     if start >= end or end > raw.len() {
         return "";
     }
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(@slice_from_raw_parts(raw.as_ptr().add(start), end - start))
-    }
+    };
 }
 
 /| Reads `TomlCstNode` `node_idx` from `@soa Vec[TomlCstNode]` columns.
@@ -922,7 +924,7 @@ fn get_cst_node(cst: &TomlCstArena, node_idx: u32, /): TomlCstNode {
             next_sibling: nexts[idx],
         };
     }
-    TomlCstNode {
+    return TomlCstNode {
         kind: .ErrorNode,
         flags: TomlNodeFlags {
             has_trailing_comma: false,
@@ -935,7 +937,7 @@ fn get_cst_node(cst: &TomlCstArena, node_idx: u32, /): TomlCstNode {
         first_token: 0_u32,
         last_token: 0_u32,
         next_sibling: TOML_NONE_U32,
-    }
+    };
 }
 
 /| Returns `cst.first_child[node_idx]` (`or TOML_NONE_U32 if out of bounds`).
@@ -945,7 +947,7 @@ fn get_cst_first_child(cst: &TomlCstArena, node_idx: u32, /): u32 {
     if idx < slice.len() {
         return slice[idx];
     }
-    TOML_NONE_U32
+    return TOML_NONE_U32;
 }
 
 /| Sets `cst.first_child[parent_idx] = child_idx`.
@@ -994,7 +996,7 @@ fn alloc_cst_node(
     last_token: u32,
     /,
 ): u32 {
-    let idx = cst.nodes.len() as u32;
+    let idx = cst.nodes.len() as% u32;
     cst.nodes.push(
         TomlCstNode {
             kind,
@@ -1006,7 +1008,7 @@ fn alloc_cst_node(
         },
     );
     cst.first_child.push(TOML_NONE_U32);
-    idx
+    return idx;
 }
 
 /| Appends `child_idx` onto `(first_child_opt, last_child_opt)` sibling list of `parent_idx`.
@@ -1030,7 +1032,7 @@ fn get_cst_node_byte_span(cst: &TomlCstArena, node_idx: u32, /): (u32, u32) {
     let node: TomlCstNode = get_cst_node(cst, node_idx);
     let (start_b, _) = get_toml_token_span(&cst.tokens, node.first_token);
     let (_, end_b) = get_toml_token_span(&cst.tokens, node.last_token);
-    (start_b, end_b)
+    return (start_b, end_b);
 }
 
 // ------ TOML String, Number & RFC 3339 DateTime Decoders ------
@@ -1050,7 +1052,7 @@ fn parse_toml_hex_n(raw: &[u8], pos: usize, count: usize, /): u32? {
         acc = (acc << 4_u32) | nib;
         i += 1_usize;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Appends Unicode scalar `cp` (`rejecting surrogates & > 0x10_FFFF`) as UTF-8 into `out`.
@@ -1059,21 +1061,21 @@ fn push_toml_scalar_utf8(out: &mut Vec[u8], cp: u32, /): bool {
         return false;
     }
     if cp < 0x80_u32 {
-        out.push(cp as u8);
+        out.push(cp as% u8);
     } else if cp < 0x800_u32 {
-        out.push((0xC0_u32 | (cp >> 6_u32)) as u8);
-        out.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        out.push((0xC0_u32 | (cp >> 6_u32)) as% u8);
+        out.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     } else if cp < 0x1_0000_u32 {
-        out.push((0xE0_u32 | (cp >> 12_u32)) as u8);
-        out.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-        out.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        out.push((0xE0_u32 | (cp >> 12_u32)) as% u8);
+        out.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+        out.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     } else {
-        out.push((0xF0_u32 | (cp >> 18_u32)) as u8);
-        out.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8);
-        out.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-        out.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        out.push((0xF0_u32 | (cp >> 18_u32)) as% u8);
+        out.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as% u8);
+        out.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+        out.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     }
-    true
+    return true;
 }
 
 /| Resolves a `TomlSpan` against `(src_ptr, src_len)` (`in_src == true`) or `(unesc_ptr, unesc_len)` (`in_src == false`).
@@ -1108,20 +1110,20 @@ fn resolve_toml_span_raw(
     let slice: &[u8] = unsafe {
         @slice_from_raw_parts(unesc_ptr.add(off), len)
     };
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(slice)
-    }
+    };
 }
 
 /| Resolves a `TomlSpan` during parsing against `source` and `unesc_buf`.
 fn resolve_toml_span_parse(source: str, unesc_buf: &[u8], span: TomlSpan, /): str {
-    resolve_toml_span_raw(
+    return resolve_toml_span_raw(
         source.as_bytes().as_ptr(),
         source.len(),
         unesc_buf.as_ptr(),
         unesc_buf.len(),
         span,
-    )
+    );
 }
 
 /| Decodes a TOML string token (`BasicStr`, `MlBasicStr`, `LiteralStr`, `MlLiteralStr`) into a region-free `TomlSpan`.
@@ -1173,13 +1175,13 @@ fn decode_toml_string_token(
             }
         }
         if not has_crlf {
-            let doc_start: u32 = start_b + (inner_start as u32);
-            let doc_end: u32 = start_b + (inner_end as u32);
+            let doc_start: u32 = start_b + (inner_start as% u32);
+            let doc_end: u32 = start_b + (inner_end as% u32);
             return .Ok(TomlSpan { off: doc_start, len: doc_end - doc_start, in_src: true });
         }
     }
 
-    let unesc_start = unesc_out.len() as u32;
+    let unesc_start = unesc_out.len() as% u32;
     var i: usize = inner_start;
     while i < inner_end {
         let ch_b: u8 = read_byte_at(bytes, i) orelse break;
@@ -1329,8 +1331,8 @@ fn decode_toml_string_token(
         }
     }
 
-    let unesc_end = unesc_out.len() as u32;
-    .Ok(TomlSpan { off: unesc_start, len: unesc_end - unesc_start, in_src: false })
+    let unesc_end = unesc_out.len() as% u32;
+    return .Ok(TomlSpan { off: unesc_start, len: unesc_end - unesc_start, in_src: false });
 }
 
 /| Decodes a single `KeySegment` token (`BareKeyOrScalar`, `BasicStr`, or `LiteralStr`) into a `TomlSpan`.
@@ -1344,7 +1346,7 @@ fn decode_toml_key_segment(
 ): TomlSpan!SerdeError {
     let tok: TomlToken = get_toml_token(buf, tok_idx);
     let (start_b, end_b) = get_toml_token_span(buf, tok_idx);
-    match tok.kind {
+    return match tok.kind {
         .BareKeyOrScalar => {
             let raw_key: str = slice_source_str(buf.source, start_b, end_b);
             let kb: &[u8] = raw_key.as_bytes();
@@ -1373,7 +1375,7 @@ fn decode_toml_key_segment(
         },
         .BasicStr | .LiteralStr => decode_toml_string_token(unesc_out, buf, tok_idx, spec, depth),
         _ => .Err(make_toml_err(buf.source, .UnexpectedToken, start_b as usize, depth, 0_u8)),
-    }
+    };
 }
 
 /| Parses fixed `count` ASCII digits at `bytes[pos .. pos + count]` into `u32`.
@@ -1391,7 +1393,7 @@ fn parse_fixed_digits_u32(bytes: &[u8], pos: usize, count: usize, /): u32? {
         acc = (acc * 10_u32) + ((db - b'0') as u32);
         i += 1_usize;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Validates `YYYY-MM-DD` calendar date (`bytes[0..10]`) including leap-year February rules.
@@ -1414,7 +1416,7 @@ fn is_valid_toml_ymd(bytes: &[u8], /): bool {
         4_u32 | 6_u32 | 9_u32 | 11_u32 => 30_u32,
         _ => 31_u32,
     };
-    day <= max_day
+    return day <= max_day;
 }
 
 /| Validates TOML time suffix `HH:MM[:SS[.frac]][Z|[+-]HH:MM]`, returning `.Ok((true, omitted_seconds))` when valid.
@@ -1479,7 +1481,7 @@ fn validate_toml_time_part(bytes: &[u8], allow_offset: bool, /): (bool, bool) {
             orelse return (false, false);
         return (off_h <= 23_u32 and off_m <= 59_u32, omitted_secs);
     }
-    (false, false)
+    return (false, false);
 }
 
 /| Checks whether `raw_text` is a valid TOML Date/Time/DateTime (`gating omitted seconds when spec == .V1_0`).
@@ -1534,12 +1536,12 @@ fn try_classify_toml_datetime(
         return .Ok(true);
     }
 
-    .Ok(false)
+    return .Ok(false);
 }
 
 /| Returns `true` if `ch_b` is valid in radix `base` (`2`, `8`, `10`, or `16`).
 fn is_toml_digit_for_base(ch_b: u8, base: u32, /): bool {
-    match base {
+    return match base {
         2_u32 => ch_b == b'0' or ch_b == b'1',
         8_u32 => ch_b >= b'0' and ch_b <= b'7',
         10_u32 => ch_b >= b'0' and ch_b <= b'9',
@@ -1547,7 +1549,7 @@ fn is_toml_digit_for_base(ch_b: u8, base: u32, /): bool {
             or (ch_b >= b'a' and ch_b <= b'f')
             or (ch_b >= b'A' and ch_b <= b'F'),
         _ => false,
-    }
+    };
 }
 
 /| Validates `_` underscore placement inside a TOML numeric digit sequence (`every _ must sit between two valid base digits`).
@@ -1575,7 +1577,7 @@ fn is_valid_toml_digit_segment(bytes: &[u8], base: u32, /): bool {
         }
         idx += 1_usize;
     }
-    prev_was_digit
+    return prev_was_digit;
 }
 
 /| Strips `_` and leading `+` from validated TOML numeric `raw_bytes` without digit loss and parses an IEEE-754 `f64`.
@@ -1614,7 +1616,7 @@ fn parse_stripped_toml_f64(raw_bytes: &[u8], /): f64? {
     let clean_str: str = unsafe {
         @str_from_utf8_unchecked(heap_buf.as_slice())
     };
-    parse_float[f64](clean_str).ok()
+    return parse_float[f64](clean_str).ok();
 }
 
 /| Parses decimal digits (ignoring `_`) into `u128`, returning `.None` on empty input, non-digit, or `> u128.MAX`.
@@ -1640,7 +1642,7 @@ fn parse_toml_u128_digits(bytes: &[u8], /): u128? {
         acc = (acc * 10_u128) + dv;
         i += 1_usize;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Parses a validated non-datetime TOML scalar (`Bool`, `Integer`, or `Float`) into `(TomlNodeKind, TomlDomKind, raw_bits)`.
@@ -1711,10 +1713,10 @@ fn parse_toml_scalar_atom(
                 acc = (acc * (radix as u64)) + dv;
                 i += 1_usize;
             }
-            if spec == .V1_0 and acc > (i64.MAX as u64) {
+            if spec == .V1_0 and acc > (i64.MAX as% u64) {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, pfx));
             }
-            let dom_k: TomlDomKind = if acc <= (i64.MAX as u64) => .Int else .Uint;
+            let dom_k: TomlDomKind = if acc <= (i64.MAX as% u64) => .Int else .Uint;
             return .Ok((.Integer, dom_k, acc));
         }
     }
@@ -1778,7 +1780,7 @@ fn parse_toml_scalar_atom(
             let mag128: u128 = parse_toml_u128_digits(body) orelse {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
             };
-            if is_neg and mag128 > (i128.MAX as u128) + 1_u128 {
+            if is_neg and mag128 > (i128.MAX as% u128) + 1_u128 {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
             }
             return .Ok((.Integer, if is_neg => .Int else .Uint, 0_u64));
@@ -1795,10 +1797,10 @@ fn parse_toml_scalar_atom(
             }
             return .Ok((.Integer, .Int, 0_u64 -% acc));
         }
-        if spec == .V1_0 and acc > (i64.MAX as u64) {
+        if spec == .V1_0 and acc > (i64.MAX as% u64) {
             return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
         }
-        let dom_k: TomlDomKind = if acc <= (i64.MAX as u64) => .Int else .Uint;
+        let dom_k: TomlDomKind = if acc <= (i64.MAX as% u64) => .Int else .Uint;
         return .Ok((.Integer, dom_k, acc));
     }
 
@@ -1877,7 +1879,7 @@ fn parse_toml_scalar_atom(
     let parsed_flt: f64 = parse_stripped_toml_f64(bytes) orelse {
         return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
     };
-    .Ok((.Float, .Float, @bit_cast[u64](parsed_flt)))
+    return .Ok((.Float, .Float, @bit_cast[u64](parsed_flt)));
 }
 
 // --- Logical DOM Construction & Duplicate/Reopen Validation ---
@@ -1890,7 +1892,7 @@ fn alloc_dom_node(
     byte_off: usize,
     /,
 ): u32 {
-    let idx = dom.nodes.len() as u32;
+    let idx = dom.nodes.len() as% u32;
     let entries_vec = Vec[(TomlSpan, u32)].in_arena(&mut arena.*);
     let items_vec = Vec[u32].in_arena(arena);
     dom.nodes.push(
@@ -1903,7 +1905,7 @@ fn alloc_dom_node(
             ..
         },
     );
-    idx
+    return idx;
 }
 
 /| Finds `key_span` in `dom.nodes[table_idx].entries` by decoded UTF-8 key equality, returning its `dom_idx` if present.
@@ -1930,7 +1932,7 @@ fn find_dom_table_entry(
         }
         i += 1_usize;
     }
-    .None
+    return .None;
 }
 
 /| Navigates/creates intermediate tables for `[header]` or `[[aot_header]]`, enforcing TOML table sealing rules.
@@ -2074,7 +2076,7 @@ fn resolve_dom_section_header(
     if arr_usize < nodes_mut.len() {
         nodes_mut[arr_usize].items.push(elem_tbl);
     }
-    .Ok(elem_tbl)
+    return .Ok(elem_tbl);
 }
 
 /| Inserts `val_dom_id` at dotted `key_path` inside `base_table` (`enforcing DuplicateKey & InlineSealed rules`).
@@ -2153,7 +2155,7 @@ fn insert_dom_dotted_kv(
     if cur_usize < nodes_mut.len() {
         nodes_mut[cur_usize].entries.push((leaf_key, val_dom_id));
     }
-    .Ok(())
+    return .Ok(());
 }
 
 // ---- Recursive-Descent Lossless CST + Logical DOM Parser -----
@@ -2204,7 +2206,7 @@ fn consume_same_line_tail(
     if term_tok.kind == .Eof {
         return .Ok((owned_last, has_comment));
     }
-    .Err(
+    return .Err(
         make_toml_err(
             buf.source,
             .TrailingCharacters,
@@ -2212,7 +2214,7 @@ fn consume_same_line_tail(
             0_u16,
             0_u8,
         ),
-    )
+    );
 }
 
 /| Parses a `DottedKey` (`seg1 . seg2 …`), appending `(cst_dotted_node, key_segments_vec)`.
@@ -2296,7 +2298,7 @@ fn parse_toml_dotted_key(
     }
 
     set_cst_last_token(cst, dotted_idx, last_seg_tok);
-    .Ok(dotted_idx)
+    return .Ok(dotted_idx);
 }
 
 /| Parses any TOML value (`Strings`, `Numbers`, `Bool`, `DateTime`, `Array`, `InlineTable`), returning `(cst_idx, dom_idx)`.
@@ -2613,7 +2615,7 @@ fn parse_toml_value(
                     dom,
                     tok_cursor,
                     spec,
-                    depth +| (seg_scratch.len() as u16) +| 1_u16,
+                    depth +| (seg_scratch.len() as| u16) +| 1_u16,
                     inline_epoch_counter,
                 )?;
                 let val_last_tok: u32 = get_cst_node(cst, val_cst_id).last_token;
@@ -2806,7 +2808,7 @@ fn parse_toml_cst_and_dom(
         return .Err(make_toml_err(source, .PayloadTooLarge, source.len(), 0_u16, 0_u8));
     }
     let tok_buf: TomlTokenBuffer = lex_toml_lossless(arena, source)?;
-    let eof_tok_idx = (tok_buf.tokens.len() -| 1_usize) as u32;
+    let eof_tok_idx = (tok_buf.tokens.len() -| 1_usize) as% u32;
 
     let cst_nodes = (@soa Vec[TomlCstNode]).with_capacity(16_usize);
     let cst_first_child = Vec[u32].in_arena(arena, 32_usize);
@@ -2835,7 +2837,7 @@ fn parse_toml_cst_and_dom(
     let dom_nodes = Vec[TomlDomNode].in_arena(arena, 16_usize);
     var dom = TomlDomArena {
         nodes: own dom_nodes,
-        unescaped_ptr: 0_usize as *u8,
+        unescaped_ptr: .null,
         unescaped_len: 0_usize,
     };
     _ = alloc_dom_node(arena, &mut dom, .Table, .ExplicitHeader, 0_usize);
@@ -3019,22 +3021,22 @@ fn parse_toml_cst_and_dom(
         dom.unescaped_len = arena_unesc.len();
     }
 
-    .Ok((own cst, own dom))
+    return .Ok((own cst, own dom));
 }
 
 // ------------- TomlDeserializer VTable Callbacks --------------
 /| Casts `ctx` to `&mut TomlDeserializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_toml_de(ctx: *mut opaque, /): (&mut TomlDeserializerState)!SerdeError {
-    let ptr = ctx as *mut TomlDeserializerState;
+    let ptr = ctx.cast[TomlDeserializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Resolves a `TomlSpan` using `state`'s source and `dom_ptr`'s arena-backed unescaped buffer.
@@ -3047,13 +3049,13 @@ fn resolve_de_toml_span(state: &TomlDeserializerState, span: TomlSpan, /): str {
     let dom: &TomlDomArena = unsafe {
         &dom_ptr.*
     };
-    resolve_toml_span_raw(
+    return resolve_toml_span_raw(
         state.source_ptr,
         state.source_len,
         dom.unescaped_ptr,
         dom.unescaped_len,
         span,
-    )
+    );
 }
 
 /| Borrows the active `&TomlDomNode` at `state.cur_dom_idx`.
@@ -3071,7 +3073,7 @@ fn cur_toml_dom_node(state: &TomlDeserializerState, /): (&TomlDomNode)!SerdeErro
     if idx >= slice.len() {
         return .Err(SerdeError { kind: .UnexpectedToken, .. });
     }
-    .Ok(&slice[idx])
+    return .Ok(&slice[idx]);
 }
 
 /| Reads `bool` from `TomlDomArena`.
@@ -3081,7 +3083,7 @@ fn toml_de_read_bool(ctx: *mut opaque, /): bool!SerdeError {
     if node.kind != .Bool {
         return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
     }
-    .Ok(node.raw_bits != 0_u64)
+    return .Ok(node.raw_bits != 0_u64);
 }
 
 /| Reads `i64` from `TomlDomArena`.
@@ -3095,23 +3097,22 @@ fn toml_de_read_i64(ctx: *mut opaque, /): i64!SerdeError {
             and raw_s != "0"
             and raw_s != "+0"
             and raw_s != "-0" {
-            let v128: i128 = toml_de_read_i128(ctx)?;
-            if v128 < (i64.MIN as i128) or v128 > (i64.MAX as i128) {
+            let val64: i64 = (toml_de_read_i128(ctx)? as? i64) orelse {
                 return .Err(
                     SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. },
                 );
-            }
-            return .Ok(v128 as i64);
+            };
+            return .Ok(val64);
         }
         return .Ok(@bit_cast[i64](node.raw_bits));
     }
-    .Err(
+    return .Err(
         SerdeError {
             kind: if node.kind == .Uint => .InvalidNumber else .TypeMismatch,
             byte_offset: node.byte_offset,
             ..
         },
-    )
+    );
 }
 
 /| Reads `i128` from `TomlDomArena`.
@@ -3146,16 +3147,17 @@ fn toml_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. });
     };
     if not is_neg {
-        if mag > (i128.MAX as u128) {
-            return .Err(SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. });
-        }
-        return .Ok(mag as i128);
+        let pos_val: i128 = (mag as? i128)
+            orelse return .Err(
+                SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. },
+            );
+        return .Ok(pos_val);
     }
-    let min_mag: u128 = (i128.MAX as u128) + 1_u128;
+    let min_mag: u128 = (i128.MAX as% u128) + 1_u128;
     if mag > min_mag {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. });
     }
-    .Ok(@bit_cast[i128](0_u128 -% mag))
+    return .Ok(@bit_cast[i128](0_u128 -% mag));
 }
 
 /| Reads `u64` from `TomlDomArena`.
@@ -3179,9 +3181,9 @@ fn toml_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
             ) {
             return .Err(SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. });
         }
-        return .Ok(sv as u64);
+        return .Ok(sv as% u64);
     }
-    .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. })
+    return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
 }
 
 /| Reads `u128` from `TomlDomArena`.
@@ -3211,13 +3213,13 @@ fn toml_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
     let mag: u128 = parse_toml_u128_digits(body) orelse {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. });
     };
-    .Ok(mag)
+    return .Ok(mag);
 }
 
 /| Reads `f32` from `TomlDomArena` (`preserving TOML inf/-inf/nan`).
 fn toml_de_read_f32(ctx: *mut opaque, /): f32!SerdeError {
     let v64: f64 = toml_de_read_f64(ctx)?;
-    .Ok(v64 as f32)
+    return .Ok(v64 as% f32);
 }
 
 /| Reads `f64` from `TomlDomArena` (`parsing raw_span when a > 64-bit integer stored sentinel raw_bits == 0`).
@@ -3253,11 +3255,11 @@ fn toml_de_read_f64(ctx: *mut opaque, /): f64!SerdeError {
             }
         }
         if node.kind == .Int {
-            return .Ok((@bit_cast[i64](node.raw_bits)) as f64);
+            return .Ok((@bit_cast[i64](node.raw_bits)) as% f64);
         }
-        return .Ok(node.raw_bits as f64);
+        return .Ok(node.raw_bits as% f64);
     }
-    .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. })
+    return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
 }
 
 /| Reads a 1-scalar `char` from a TOML string.
@@ -3268,7 +3270,7 @@ fn toml_de_read_char(ctx: *mut opaque, /): char!SerdeError {
     if iter.next() is .Some(_) {
         return .Err(SerdeError { kind: .TypeMismatch, .. });
     }
-    .Ok(ch)
+    return .Ok(ch);
 }
 
 /| Reads `str` (`or RFC 3339 DateTime text` / staged map key) from `TomlDomArena`.
@@ -3282,7 +3284,7 @@ fn toml_de_read_str(ctx: *mut opaque, /): str!SerdeError {
     if node.kind != .Str {
         return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
     }
-    .Ok(resolve_de_toml_span(state, node.str_span))
+    return .Ok(resolve_de_toml_span(state, node.str_span));
 }
 
 /| Reads `(str, is_borrowed)` from `TomlDomArena`.
@@ -3297,7 +3299,7 @@ fn toml_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
         return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
     }
     let span: TomlSpan = node.str_span;
-    .Ok((resolve_de_toml_span(state, span), span.in_src))
+    return .Ok((resolve_de_toml_span(state, span), span.in_src));
 }
 
 /| Reads `&[u8]` from a TOML integer array `[b0, b1, …]`.
@@ -3306,11 +3308,9 @@ fn toml_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let opt_len: usize? = toml_de_seq_begin(ctx)?;
     var temp = Vec[u8].with_capacity(opt_len orelse 0_usize);
     while toml_de_seq_has_next(ctx)? {
-        let b_val: u64 = toml_de_read_u64(ctx)?;
-        if b_val > 255_u64 {
-            return .Err(SerdeError { kind: .InvalidNumber, .. });
-        }
-        temp.push(b_val as u8);
+        let byte_val: u8 = (toml_de_read_u64(ctx)? as? u8)
+            orelse return .Err(SerdeError { kind: .InvalidNumber, .. });
+        temp.push(byte_val);
     }
     toml_de_seq_end(ctx)?;
     if temp.is_empty() {
@@ -3324,20 +3324,20 @@ fn toml_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let arena: &mut Arena = unsafe {
         &mut arena_ptr.*
     };
-    .Ok(arena.dupe[u8](temp.as_slice()))
+    return .Ok(arena.dupe[u8](temp.as_slice()));
 }
 
 /| Any present value in TOML is `Option.Some` (`absent optional keys are omitted from the TOML table`).
 fn toml_de_read_is_some(ctx: *mut opaque, /): bool!SerdeError {
     _ = ctx;
-    .Ok(true)
+    return .Ok(true);
 }
 
 /| Opens a TOML `Array` (`or [[array_of_tables]]`).
 fn toml_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
     let state = as_toml_de(ctx)?;
     if state.depth >= (MAX_TOML_DEPTH as u32) {
-        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as| u16, .. });
     }
     let node = cur_toml_dom_node(state)?;
     if node.kind != .Array {
@@ -3349,7 +3349,7 @@ fn toml_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
         child_cursor: 0_usize,
     };
     state.depth += 1_u32;
-    .Ok(.Some(count))
+    return .Ok(.Some(count));
 }
 
 /| Advances `cur_dom_idx` to the next array element if available.
@@ -3380,7 +3380,7 @@ fn toml_de_seq_has_next(ctx: *mut opaque, /): bool!SerdeError {
     }
     state.cur_dom_idx = items_slice[elem_pos];
     state.scopes[top_slot].child_cursor = elem_pos + 1_usize;
-    .Ok(true)
+    return .Ok(true);
 }
 
 /| Pops the active TOML `Array` scope.
@@ -3391,14 +3391,14 @@ fn toml_de_seq_end(ctx: *mut opaque, /): unit!SerdeError {
     }
     state.depth -= 1_u32;
     state.cur_dom_idx = state.scopes[(state.depth as usize) & 63_usize].dom_idx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Opens a TOML `Table` (`root, [section], or { inline }`).
 fn toml_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
     let state = as_toml_de(ctx)?;
     if state.depth >= (MAX_TOML_DEPTH as u32) {
-        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as| u16, .. });
     }
     let node = cur_toml_dom_node(state)?;
     if node.kind != .Table {
@@ -3410,7 +3410,7 @@ fn toml_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
         child_cursor: 0_usize,
     };
     state.depth += 1_u32;
-    .Ok(.Some(count))
+    return .Ok(.Some(count));
 }
 
 /| Returns `true` when unread entries remain in the active TOML `Table`, staging `(key, val_idx)` for `Map.deserialize`.
@@ -3447,7 +3447,7 @@ fn toml_de_map_has_next(ctx: *mut opaque, /): bool!SerdeError {
     state.pending_map_val_idx = pair.1;
     state.has_pending_val = true;
     state.scopes[top_slot].child_cursor = entry_pos + 1_usize;
-    .Ok(true)
+    return .Ok(true);
 }
 
 /| Reads the next table key and stages `state.cur_dom_idx` at its corresponding value node.
@@ -3485,7 +3485,7 @@ fn toml_de_map_next_key(ctx: *mut opaque, /): str?!SerdeError {
     let pair: (TomlSpan, u32) = entries_slice[entry_pos];
     state.cur_dom_idx = pair.1;
     state.scopes[top_slot].child_cursor = entry_pos + 1_usize;
-    .Ok(.Some(resolve_de_toml_span(state, pair.0)))
+    return .Ok(.Some(resolve_de_toml_span(state, pair.0)));
 }
 
 /| Transitions from map key to map value (`activating pending_map_val_idx when Map.deserialize is running`).
@@ -3495,12 +3495,12 @@ fn toml_de_map_val(ctx: *mut opaque, /): unit!SerdeError {
         state.cur_dom_idx = state.pending_map_val_idx;
         state.has_pending_val = false;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Pops the active TOML `Table` scope.
 fn toml_de_map_end(ctx: *mut opaque, /): unit!SerdeError {
-    toml_de_seq_end(ctx)
+    return toml_de_seq_end(ctx);
 }
 
 /| Reads externally tagged enum (`"UnitVariant"` or `{ Variant = payload }`).
@@ -3520,7 +3520,7 @@ fn toml_de_enum_begin(ctx: *mut opaque, /): (EnumTag, bool)!SerdeError {
         };
         return .Ok((.Name(var_name), true));
     }
-    .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. })
+    return .Err(SerdeError { kind: .TypeMismatch, byte_offset: node.byte_offset, .. });
 }
 
 /| Closes externally tagged enum table wrapper when `has_wrapper` is `true`.
@@ -3528,13 +3528,13 @@ fn toml_de_enum_end(ctx: *mut opaque, has_wrapper: bool, /): unit!SerdeError {
     if has_wrapper {
         return toml_de_map_end(ctx);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Skipping a DOM value is an $O(1)$ no-op because `toml_de_map_next_key` already advanced `child_cursor`.
 fn toml_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Saves a lossless `TomlCheckpoint` in $O(1)$ for `@serde(tag: …)` / `@serde(untagged: true)` rewind.
@@ -3542,11 +3542,11 @@ fn toml_de_save_cursor(ctx: *mut opaque, /): usize {
     if as_toml_de(ctx) is .Ok(state) {
         let (top_dom, top_cur) = if state.depth > 0_u32 {
             let top_s: TomlDeScope = state.scopes[((state.depth - 1_u32) as usize) & 63_usize];
-            (top_s.dom_idx, top_s.child_cursor as u32)
+            (top_s.dom_idx, top_s.child_cursor as% u32)
         } else {
             (0_u32, 0_u32)
         };
-        let cur_depth_u16 = state.depth as u16;
+        let cur_depth_u16 = state.depth as| u16;
         if state.checkpoint_len > 0_u32 {
             let prev_slot: usize = ((state.checkpoint_len - 1_u32) as usize) & 63_usize;
             let prev: TomlCheckpoint = state.checkpoints[prev_slot];
@@ -3573,7 +3573,7 @@ fn toml_de_save_cursor(ctx: *mut opaque, /): usize {
         state.checkpoint_len +%= 1_u32;
         return slot;
     }
-    0_usize
+    return 0_usize;
 }
 
 /| Restores a lossless `TomlCheckpoint` from `saved`, clearing any stale `pending_map_key`.
@@ -3614,22 +3614,22 @@ fn toml_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
     let raw_ptr: *mut u8 = arena.alloc_raw(layout) catch {
         return .Err(SerdeError { kind: .BufferTooSmall, .. });
     };
-    .Ok(raw_ptr)
+    return .Ok(raw_ptr);
 }
 
 // ----------- Deterministic Two-Pass TomlSerializer ------------
 /| Casts `ctx` to `&mut TomlSerializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_toml_ser(ctx: *mut opaque, /): (&mut TomlSerializerState)!SerdeError {
-    let ptr = ctx as *mut TomlSerializerState;
+    let ptr = ctx.cast[TomlSerializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Appends a completed `TomlOutVal` into the top container frame (or `state.root_val` at depth `0`).
@@ -3652,7 +3652,7 @@ fn toml_ser_push_val(state: &mut TomlSerializerState, val: own TomlOutVal, /): u
             frames_mut[top_idx].items.push(own val);
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Formats `val` (`str`) as a quoted & escaped TOML basic string `"…"`.
@@ -3689,7 +3689,7 @@ fn format_toml_basic_string(val: str, /): String {
                         else if other_b < 0xF0_u8 => 3_usize
                         else 4_usize;
                     let end_i: usize = if i + seq_w <= raw.len() => i + seq_w else raw.len();
-                    out.push_str(slice_source_str(val, i as u32, end_i as u32));
+                    out.push_str(slice_source_str(val, i as% u32, end_i as% u32));
                     i = end_i;
                     continue;
                 }
@@ -3698,7 +3698,7 @@ fn format_toml_basic_string(val: str, /): String {
         i += 1_usize;
     }
     out.push_char('"');
-    out
+    return out;
 }
 
 /| Formats `key` bare when non-empty `[A-Za-z0-9_-]+`, or quoted `"…"` otherwise.
@@ -3728,7 +3728,7 @@ fn append_formatted_toml_key(dst: &mut String, key: str, /) {
 /| Writes `bool` (`true` / `false`) into `TomlSerializerState`.
 fn toml_ser_write_bool(ctx: *mut opaque, val: bool, /): unit!SerdeError {
     let state = as_toml_ser(ctx)?;
-    toml_ser_push_val(state, .Scalar(String.from_str(if val => "true" else "false")))
+    return toml_ser_push_val(state, .Scalar(String.from_str(if val => "true" else "false")));
 }
 
 /| Writes `i64` into `TomlSerializerState`.
@@ -3738,7 +3738,7 @@ fn toml_ser_write_i64(ctx: *mut opaque, val: i64, /): unit!SerdeError {
     let text: str = format_int[i64](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `i128` into `TomlSerializerState`.
@@ -3748,7 +3748,7 @@ fn toml_ser_write_i128(ctx: *mut opaque, val: i128, /): unit!SerdeError {
     let text: str = format_int[i128](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `u64` into `TomlSerializerState`.
@@ -3758,7 +3758,7 @@ fn toml_ser_write_u64(ctx: *mut opaque, val: u64, /): unit!SerdeError {
     let text: str = format_int[u64](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `u128` into `TomlSerializerState`.
@@ -3768,7 +3768,7 @@ fn toml_ser_write_u128(ctx: *mut opaque, val: u128, /): unit!SerdeError {
     let text: str = format_int[u128](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `f32` (`mapping NaN/Inf to TOML nan/inf/-inf`).
@@ -3786,7 +3786,7 @@ fn toml_ser_write_f32(ctx: *mut opaque, val: f32, /): unit!SerdeError {
     let text: str = format_float[f32](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `f64` (`mapping NaN/Inf to TOML nan/inf/-inf`).
@@ -3804,14 +3804,14 @@ fn toml_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
     let text: str = format_float[f64](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     };
-    toml_ser_push_val(state, .Scalar(String.from_str(text)))
+    return toml_ser_push_val(state, .Scalar(String.from_str(text)));
 }
 
 /| Writes `char` as a 1-character TOML basic string.
 fn toml_ser_write_char(ctx: *mut opaque, val: char, /): unit!SerdeError {
     var ch_str = String.with_capacity(4_usize);
     ch_str.push_char(val);
-    toml_ser_write_str(ctx, ch_str.as_str())
+    return toml_ser_write_str(ctx, ch_str.as_str());
 }
 
 /| Captures map key string (when `expecting_key`) or pushes quoted TOML basic string value.
@@ -3829,7 +3829,7 @@ fn toml_ser_write_str(ctx: *mut opaque, val: str, /): unit!SerdeError {
             return .Ok(());
         }
     }
-    toml_ser_push_val(state, .Scalar(format_toml_basic_string(val)))
+    return toml_ser_push_val(state, .Scalar(format_toml_basic_string(val)));
 }
 
 /| Writes `&[u8]` as a TOML array of integers.
@@ -3841,19 +3841,19 @@ fn toml_ser_write_bytes(ctx: *mut opaque, val: &[u8], /): unit!SerdeError {
         toml_ser_write_u64(ctx, (read_byte_at(val, i) orelse 0_u8) as u64)?;
         i += 1_usize;
     }
-    toml_ser_seq_end(ctx)
+    return toml_ser_seq_end(ctx);
 }
 
 /| Bare `null` / `Option.None` outside struct-field omission is unsupported in TOML (`UnsupportedTomlNull`).
 fn toml_ser_write_none(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Err(SerdeError { kind: .UnsupportedTomlNull, .. })
+    return .Err(SerdeError { kind: .UnsupportedTomlNull, .. });
 }
 
 /| No-op prefix for `Option.Some` in TOML.
 fn toml_ser_write_some_begin(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Opens a TOML array frame.
@@ -3861,7 +3861,7 @@ fn toml_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
     let state = as_toml_ser(ctx)?;
     if state.frames.len() >= (MAX_TOML_DEPTH as usize) {
         return .Err(
-            SerdeError { kind: .DepthLimitExceeded, depth: state.frames.len() as u16, .. },
+            SerdeError { kind: .DepthLimitExceeded, depth: state.frames.len() as| u16, .. },
         );
     }
     state.frames.push(
@@ -3873,14 +3873,14 @@ fn toml_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
             items: Vec[TomlOutVal].with_capacity(len orelse 0_usize),
         },
     );
-    .Ok(())
+    return .Ok(());
 }
 
 /| No-op before sequence element.
 fn toml_ser_seq_elem(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
     _ = ctx;
     _ = idx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Closes the active TOML array frame.
@@ -3889,7 +3889,7 @@ fn toml_ser_seq_end(ctx: *mut opaque, /): unit!SerdeError {
     let popped: TomlSerFrame = state.frames.pop() orelse {
         return .Err(SerdeError { kind: .UnexpectedToken, .. });
     };
-    toml_ser_push_val(state, .Array(own popped.items))
+    return toml_ser_push_val(state, .Array(own popped.items));
 }
 
 /| Opens a TOML table frame.
@@ -3897,7 +3897,7 @@ fn toml_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
     let state = as_toml_ser(ctx)?;
     if state.frames.len() >= (MAX_TOML_DEPTH as usize) {
         return .Err(
-            SerdeError { kind: .DepthLimitExceeded, depth: state.frames.len() as u16, .. },
+            SerdeError { kind: .DepthLimitExceeded, depth: state.frames.len() as| u16, .. },
         );
     }
     state.frames.push(
@@ -3909,7 +3909,7 @@ fn toml_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
             items: Vec[TomlOutVal].new(),
         },
     );
-    .Ok(())
+    return .Ok(());
 }
 
 /| Marks the top table frame as expecting a string key.
@@ -3925,7 +3925,7 @@ fn toml_ser_map_key(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
     if top_idx < frames_mut.len() {
         frames_mut[top_idx].expecting_key = true;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Verifies a string key was provided before the table value.
@@ -3940,7 +3940,7 @@ fn toml_ser_map_val(ctx: *mut opaque, /): unit!SerdeError {
     if top_idx < frames_slice.len() and frames_slice[top_idx].expecting_key {
         return .Err(SerdeError { kind: .TypeMismatch, .. });
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Closes the active TOML table frame.
@@ -3949,13 +3949,13 @@ fn toml_ser_map_end(ctx: *mut opaque, /): unit!SerdeError {
     let popped: TomlSerFrame = state.frames.pop() orelse {
         return .Err(SerdeError { kind: .UnexpectedToken, .. });
     };
-    toml_ser_push_val(state, .Table(own popped.entries))
+    return toml_ser_push_val(state, .Table(own popped.entries));
 }
 
 /| Writes externally tagged unit enum variant as `"Variant"`.
 fn toml_ser_enum_unit(ctx: *mut opaque, ordinal: u32, name: str, /): unit!SerdeError {
     _ = ordinal;
-    toml_ser_write_str(ctx, name)
+    return toml_ser_write_str(ctx, name);
 }
 
 /| Opens externally tagged newtype enum variant `{ Variant = … }`.
@@ -3964,12 +3964,12 @@ fn toml_ser_enum_newtype_begin(ctx: *mut opaque, ordinal: u32, name: str, /): un
     toml_ser_map_begin(ctx, .Some(1_usize))?;
     toml_ser_map_key(ctx, 0_usize)?;
     toml_ser_write_str(ctx, name)?;
-    toml_ser_map_val(ctx)
+    return toml_ser_map_val(ctx);
 }
 
 /| Closes externally tagged newtype enum variant.
 fn toml_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
-    toml_ser_map_end(ctx)
+    return toml_ser_map_end(ctx);
 }
 
 /| Opens externally tagged struct enum variant.
@@ -3981,13 +3981,13 @@ fn toml_ser_enum_struct_begin(
     /,
 ): unit!SerdeError {
     toml_ser_enum_newtype_begin(ctx, ordinal, name)?;
-    toml_ser_map_begin(ctx, len)
+    return toml_ser_map_begin(ctx, len);
 }
 
 /| Closes externally tagged struct enum variant.
 fn toml_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
     toml_ser_map_end(ctx)?;
-    toml_ser_enum_newtype_end(ctx)
+    return toml_ser_enum_newtype_end(ctx);
 }
 
 /| Returns `true` when `arr` is a non-empty array whose elements are ALL `.Table` (`emitted as [[section]]`).
@@ -4002,7 +4002,7 @@ fn is_out_array_of_tables(items: &[TomlOutVal], /): bool {
         }
         i += 1_usize;
     }
-    true
+    return true;
 }
 
 /| Renders `val` inline (`for array elements or inline values`) into `out`.
@@ -4190,7 +4190,7 @@ fn matches_editor_key_segment(cst: &TomlCstArena, seg_node_idx: u32, expected: s
         let unquoted: str = slice_source_str(cst.tokens.source, s_b + 1_u32, e_b - 1_u32);
         return unquoted == expected;
     }
-    false
+    return false;
 }
 
 /| Returns `true` when CST `DottedKey` `dotted_idx` equals `path` segment-for-segment.
@@ -4207,7 +4207,7 @@ fn matches_editor_dotted_key(cst: &TomlCstArena, dotted_idx: u32, path: &[str], 
         seg_idx = get_cst_node(cst, seg_idx).next_sibling;
         i += 1_usize;
     }
-    seg_idx == TOML_NONE_U32
+    return seg_idx == TOML_NONE_U32;
 }
 
 /| Finds the target `TableSection` CST index matching `table_path` (`returns TOML_NONE_U32 when not found`).
@@ -4226,7 +4226,7 @@ fn editor_find_table_section(cst: &TomlCstArena, table_path: &[str], /): u32 {
         }
         child = node.next_sibling;
     }
-    TOML_NONE_U32
+    return TOML_NONE_U32;
 }
 
 /| Finds `(kv_node_idx, val_node_idx, last_kv_in_scope)` for `key` inside `scope_cst_idx` (`0 == root pre-section`).
@@ -4260,7 +4260,7 @@ fn editor_find_kv_in_scope(cst: &TomlCstArena, scope_cst_idx: u32, key: str, /):
         }
         child = node.next_sibling;
     }
-    (TOML_NONE_U32, TOML_NONE_U32, last_kv)
+    return (TOML_NONE_U32, TOML_NONE_U32, last_kv);
 }
 
 /| Copies `text` into `arena` as an arena-owned `str` slice.
@@ -4270,9 +4270,9 @@ fn alloc_str_in_arena(arena: &mut Arena, text: str, /): str {
         return "";
     }
     let duped: &[u8] = arena.dupe[u8](text.as_bytes());
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(duped)
-    }
+    };
 }
 
 /| Inserts `new_edit` at exact index `target_pos` inside `edits`.
@@ -4451,7 +4451,7 @@ fn has_insertion_at(edits: &[ByteTextEdit], byte_off: u32, /): bool {
         }
         i += 1_usize;
     }
-    false
+    return false;
 }
 
 /| Finds the insertion slot in `edits` right after an existing newly-added `[table.path]` section at `eof_u32`.
@@ -4481,7 +4481,7 @@ fn find_missing_table_append_pos(
         }
         i += 1_usize;
     }
-    .None
+    return .None;
 }
 
 /| Strips leading/trailing ASCII whitespace and `,` separators from a pending array-insertion patch.
@@ -4503,7 +4503,7 @@ fn trim_toml_array_patch_item(patch: str, /): str {
         }
         end -= 1_usize;
     }
-    slice_source_str(patch, start as u32, end as u32)
+    return slice_source_str(patch, start as% u32, end as% u32);
 }
 
 /| Returns `true` when a zero-length insertion at `byte_off` already added `raw_item_toml` (`normalized`).
@@ -4525,7 +4525,7 @@ fn has_pending_array_item(
         }
         i += 1_usize;
     }
-    false
+    return false;
 }
 
 /| Trims ASCII whitespace around `text`.
@@ -4547,7 +4547,7 @@ fn trim_ascii_str(text: str, /): str {
         }
         end -= 1_usize;
     }
-    slice_source_str(text, start as u32, end as u32)
+    return slice_source_str(text, start as% u32, end as% u32);
 }
 
 /| Strips matching outer `"` or `'` quotes from `text` when present.
@@ -4558,15 +4558,15 @@ fn strip_toml_outer_quotes(text: str, /): str {
         let first_q: u8 = read_byte_at(raw, 0_usize) orelse 0_u8;
         let last_q: u8 = read_byte_at(raw, raw.len() - 1_usize) orelse 0_u8;
         if (first_q == b'"' and last_q == b'"') or (first_q == b'\'' and last_q == b'\'') {
-            return slice_source_str(trimmed, 1_u32, (raw.len() - 1_usize) as u32);
+            return slice_source_str(trimmed, 1_u32, (raw.len() - 1_usize) as% u32);
         }
     }
-    trimmed
+    return trimmed;
 }
 
 /| Constructs the `SerializerVTable` for `TomlSerializerState`.
 fn make_toml_ser_vtable(): SerializerVTable {
-    SerializerVTable {
+    return SerializerVTable {
         format: .Toml,
         write_bool: toml_ser_write_bool,
         write_i64: toml_ser_write_i64,
@@ -4592,12 +4592,12 @@ fn make_toml_ser_vtable(): SerializerVTable {
         enum_newtype_end: toml_ser_enum_newtype_end,
         enum_struct_begin: toml_ser_enum_struct_begin,
         enum_struct_end: toml_ser_enum_struct_end,
-    }
+    };
 }
 
 /| Constructs the `DeserializerVTable` for `TomlDeserializerState`.
 fn make_toml_de_vtable(): DeserializerVTable {
-    DeserializerVTable {
+    return DeserializerVTable {
         format: .Toml,
         read_bool: toml_de_read_bool,
         read_i64: toml_de_read_i64,
@@ -4625,18 +4625,18 @@ fn make_toml_de_vtable(): DeserializerVTable {
         save_cursor: toml_de_save_cursor,
         restore_cursor: toml_de_restore_cursor,
         alloc_arena: toml_de_alloc_arena,
-    }
+    };
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
 impl TomlEditor {
     /| Constructs a surgical `TomlEditor` over `cst` backed by `arena`.
     pub fn new(arena: &mut Arena, cst: &TomlCstArena, /): TomlEditor {
-        TomlEditor {
+        return TomlEditor {
             arena_ptr: &raw mut arena.*,
             cst_ptr: &raw cst.*,
             edits: Vec[ByteTextEdit].in_arena(arena),
-        }
+        };
     }
 
     /| Sets `key = raw_toml_val` inside `table_path`, preserving inline comments AND subsequent section doc comments.
@@ -4660,7 +4660,7 @@ impl TomlEditor {
         // [1] Missing `[table.path]` section; append or coalesce section at EOF:
         if sec_idx == TOML_NONE_U32 {
             let src: str = cst.tokens.source;
-            let eof_u32 = src.len() as u32;
+            let eof_u32 = src.len() as% u32;
             var hdr_buf = String.with_capacity(32_usize);
             hdr_buf.push_char('[');
             var p_i = 0_usize;
@@ -4784,7 +4784,7 @@ impl TomlEditor {
             &mut self.edits,
             ByteTextEdit { start_byte: kv_start, end_byte: kv_end, replacement: "" },
         );
-        true
+        return true;
     }
 
     /| Appends `raw_item_toml` to array `key` in `table_path` iff not already present (`preserving inline/multiline layout`).
@@ -4900,7 +4900,7 @@ impl TomlEditor {
             &mut self.edits,
             ByteTextEdit { start_byte: close_off, end_byte: close_off, replacement: repl },
         );
-        true
+        return true;
     }
 
     /| Removes matching `item_str_match` from array `key` in `table_path`.
@@ -4984,7 +4984,7 @@ impl TomlEditor {
             prev_elem = cur_elem;
             cur_elem = cur_node.next_sibling;
         }
-        false
+        return false;
     }
 
     /| Borrows the sorted disjoint `ByteTextEdit` list accumulated so far.
@@ -5011,7 +5011,7 @@ impl TomlEditor {
 
         var out = Vec[u8].with_capacity(src.len() + 64_usize);
         var cursor = 0_u32;
-        let src_len_u32 = src.len() as u32;
+        let src_len_u32 = src.len() as% u32;
         var i = 0_usize;
 
         while i < edit_slice.len() {
@@ -5037,9 +5037,9 @@ impl TomlEditor {
             return "";
         }
         let arena_bytes: &[u8] = arena.dupe[u8](out.as_slice());
-        unsafe {
+        return unsafe {
             @str_from_utf8_unchecked(arena_bytes)
-        }
+        };
     }
 }
 
@@ -5053,7 +5053,7 @@ pub fn parse_cst(
     max_bytes: usize = DEFAULT_MAX_TOML_BYTES,
 ): TomlCstArena!SerdeError {
     let (cst, _) = parse_toml_cst_and_dom(arena, source, spec, max_bytes)?;
-    .Ok(own cst)
+    return .Ok(own cst);
 }
 
 /| Deserializes `T` from TOML `source` (`supporting out-of-order [tables], dotted keys, and [[array_of_tables]]`).
@@ -5083,7 +5083,7 @@ pub fn from_str[T: Deserialize](
         ctx: (&raw mut state) as *mut opaque,
         vtable: &raw local_vtable,
     };
-    deserialize_value[T](&mut de)
+    return deserialize_value[T](&mut de);
 }
 
 /| Serializes `val` (`&T`) into deterministic canonical TOML (`scalars ahead of [table] & [[array_of_tables]]`).
@@ -5101,20 +5101,20 @@ pub fn to_string[T: Serialize](val: &T, /): String!SerdeError {
     let root_node: TomlOutVal = (own state.root_val) orelse {
         return .Err(SerdeError { kind: .TypeMismatch, .. });
     };
-    match root_node {
+    return match root_node {
         .Table(&root_entries) => {
             var out = String.with_capacity(128_usize);
             render_toml_table_section(&mut out, root_entries.as_slice(), "", false, false);
             .Ok(own out)
         },
         _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-    }
+    };
 }
 
 /| Serializes `val` (`&T`) as a UTF-8 TOML `str` slice inside `arena`.
 pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
     let owned_str: String = to_string[T](val)?;
-    .Ok(alloc_str_in_arena(arena, owned_str.as_str()))
+    return .Ok(alloc_str_in_arena(arena, owned_str.as_str()));
 }
 
 /| Streams deterministic TOML output for `val` (`&T`) into `out` (`&mut Writer`).
@@ -5122,5 +5122,5 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
     let rendered: String = to_string[T](val) catch {
         return .Err(IoError.from_kind(.InvalidData, op: .Write));
     };
-    out.write_all(rendered.as_bytes())
+    return out.write_all(rendered.as_bytes());
 }

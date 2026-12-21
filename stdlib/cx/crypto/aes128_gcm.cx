@@ -21,7 +21,7 @@ const MAX_AAD_BYTES: u64 = u64.MAX >> 3_u64;
 // -------------------------------------- INTERNALS --------------------------------------
 /| Rotates an 8-bit byte left by `bits`.
 fn rotl8(val: u8, bits: u8, /): u8 {
-    (val << (bits & 7_u8)) | (val >> ((8_u8 -% bits) & 7_u8))
+    return (val << (bits & 7_u8)) | (val >> ((8_u8 -% bits) & 7_u8));
 }
 
 /| Constant-time multiplication in `GF(2^8)` modulo `x^8 + x^4 + x^3 + x + 1` (`0x11B`).
@@ -38,7 +38,7 @@ fn gf256_mul(lhs: u8, rhs: u8, /): u8 {
         cur_b >>= 1_u8;
         bit_i +%= 1;
     }
-    prod
+    return prod;
 }
 
 /| Constant-time table-free AES `SubBytes` via Fermat inversion `x^254` + affine `GF(2)` map (`H-03`).
@@ -54,7 +54,7 @@ fn aes_sbox_ct(byte_in: u8, /): u8 {
     let x120: u8 = gf256_mul(x60, x60);
     let x127: u8 = gf256_mul(x120, x7);
     let inv: u8 = gf256_mul(x127, x127);
-    inv ^ rotl8(inv, 1_u8) ^ rotl8(inv, 2_u8) ^ rotl8(inv, 3_u8) ^ rotl8(inv, 4_u8) ^ 0x63_u8
+    return inv ^ rotl8(inv, 1_u8) ^ rotl8(inv, 2_u8) ^ rotl8(inv, 3_u8) ^ rotl8(inv, 4_u8) ^ 0x63_u8;
 }
 
 /| Expands a 16-byte AES-128 key into 11 round keys (`176` bytes) without table lookups.
@@ -116,7 +116,7 @@ fn expand_key_128(key: &[u8; 16], /): [u8; 176] {
         }
         word_idx +%= 1;
     }
-    round_keys
+    return round_keys;
 }
 
 /| Encrypts a single 16-byte block under expanded AES-128 `round_keys` in constant time.
@@ -188,7 +188,7 @@ fn aes128_encrypt_block(round_keys: &[u8; 176], input_blk: &[u8; 16], /): [u8; 1
         }
         round_idx +%= 1;
     }
-    state
+    return state;
 }
 
 /| Increments ONLY the low 32-bit big-endian counter `cb[12..16]` per NIST SP 800-38D `inc32` (`H-03`).
@@ -270,7 +270,7 @@ fn ghash_mul_ct(block_x: &[u8; 16], subkey_h: &[u8; 16], /): [u8; 16] {
 
     let hi_be: [u8; 8] = @to_be_bytes(z_hi);
     let lo_be: [u8; 8] = @to_be_bytes(z_lo);
-    [
+    return [
         hi_be[0],
         hi_be[1],
         hi_be[2],
@@ -287,7 +287,7 @@ fn ghash_mul_ct(block_x: &[u8; 16], subkey_h: &[u8; 16], /): [u8; 16] {
         lo_be[5],
         lo_be[6],
         lo_be[7],
-    ]
+    ];
 }
 
 /| Absorbs arbitrary-length `slice` padded to 16-byte blocks into GHASH accumulator `acc`.
@@ -345,7 +345,7 @@ fn compute_gcm_tag(
         t_i +%= 1;
     }
     zeroize(&mut tag_mask);
-    out_tag
+    return out_tag;
 }
 
 /| XORs `buf` in place with AES-128-GCTR keystream starting at `inc32(j0)`.
@@ -390,7 +390,7 @@ pub fn seal_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8
     gctr_xor(&round_keys, &j0, buf);
     let tag: [u8; 16] = compute_gcm_tag(&round_keys, &j0, aad, buf);
     zeroize(&mut round_keys);
-    tag
+    return tag;
 }
 
 /| Verifies `tag` in constant time BEFORE decrypting `buf` in place (never mutates `buf` on error).
@@ -422,5 +422,5 @@ pub fn open_in_place(
     }
     gctr_xor(&round_keys, &j0, buf);
     zeroize(&mut round_keys);
-    .Ok(())
+    return .Ok(());
 }

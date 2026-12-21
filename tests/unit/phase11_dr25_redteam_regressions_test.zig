@@ -100,12 +100,12 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
         const src =
             \\fn bump(slot: &mut i32): i32 {
             \\    slot.* = 100;
-            \\    5
+            \\    return 5;
             \\}
             \\pub fn compute_order(): i32 {
             \\    var val: i32 = 10;
             \\    val = val + bump(&mut val);
-            \\    val
+            \\    return val;
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -141,7 +141,7 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
             \\    let tmp = lhs;
             \\    lhs = rhs;
             \\    rhs = tmp;
-            \\    lhs + rhs
+            \\    return lhs + rhs;
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -176,21 +176,21 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
     const other_src =
         \\@allow(non-canonical-case, reason: "external fixture")
         \\pub fn badHelper(): i32 {
-        \\    10
+        \\    return 10;
         \\}
     ;
     const api_src =
         \\pub fn badHelper(): i32 {
-        \\    20
+        \\    return 20;
         \\}
         \\fn badLocalOnly(): i32 {
-        \\    30
+        \\    return 30;
         \\}
         \\pub struct Bad_Type {
         \\    pub count: i32,
         \\}
         \\pub fn read_api(item: Bad_Type): i32 {
-        \\    badHelper() + badLocalOnly() + item.count
+        \\    return badHelper() + badLocalOnly() + item.count;
         \\}
     ;
     const main_src =
@@ -202,16 +202,16 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
         \\}
         \\impl Bad_Type {
         \\    fn eval_local(&self): i32 {
-        \\        self.val
+        \\        return self.val;
         \\    }
         \\}
         \\@allow(non-canonical-case, reason: "distinct local private fn")
         \\fn badLocalOnly(): i32 {
-        \\    5
+        \\    return 5;
         \\}
         \\pub fn entry(): i32 {
         \\    let local_inst = Bad_Type { val: 7 };
-        \\    badHelper() + badLocalOnly() + local_inst.eval_local() + api.badHelper()
+        \\    return badHelper() + badLocalOnly() + local_inst.eval_local() + api.badHelper();
         \\}
     ;
 
@@ -266,29 +266,29 @@ test "test_redteam_bug03_early_cutoff_live_usage_and_span_rebasing_w0404_w0406_w
 
     const util_src =
         \\pub fn imported_calc(seed: i32): i32 {
-        \\    seed + 1
+        \\    return seed + 1;
         \\}
     ;
     const nested_src =
         \\pub(pkg) fn shared_across_pkg(): i32 {
-        \\    40
+        \\    return 40;
         \\}
     ;
     const peer_src =
         \\pub(super) fn shared_with_parent(): i32 {
-        \\    7
+        \\    return 7;
         \\}
         \\pub(pkg) fn unused_outside_peer(): i32 {
-        \\    2
+        \\    return 2;
         \\}
         \\pub fn peer_entry(): i32 {
-        \\    unused_outside_peer()
+        \\    return unused_outside_peer();
         \\}
     ;
     const sub_src =
         \\use ./sub/peer;
         \\pub fn sub_caller(): i32 {
-        \\    peer.shared_with_parent()
+        \\    return peer.shared_with_parent();
         \\}
     ;
     const main_src_v1 =
@@ -296,13 +296,13 @@ test "test_redteam_bug03_early_cutoff_live_usage_and_span_rebasing_w0404_w0406_w
         \\use ./sub;
         \\use ./sub/peer/nested;
         \\fn local_helper(): i32 {
-        \\    10
+        \\    return 10;
         \\}
         \\pub fn stable_caller(): i32 {
-        \\    imported_calc(5) + nested.shared_across_pkg() + sub.sub_caller()
+        \\    return imported_calc(5) + nested.shared_across_pkg() + sub.sub_caller();
         \\}
         \\pub fn changing_caller(): i32 {
-        \\    local_helper()
+        \\    return local_helper();
         \\}
     ;
 
@@ -358,13 +358,13 @@ test "test_redteam_bug03_early_cutoff_live_usage_and_span_rebasing_w0404_w0406_w
         \\use ./sub;
         \\use ./sub/peer/nested;
         \\fn local_helper(): i32 {
-        \\    10
+        \\    return 10;
         \\}
         \\pub fn stable_caller(): i32 {
-        \\    nested.shared_across_pkg() + sub.sub_caller()
+        \\    return nested.shared_across_pkg() + sub.sub_caller();
         \\}
         \\pub fn changing_caller(): i32 {
-        \\    99
+        \\    return 99;
         \\}
     ;
     _ = try db.setInput(mounted_main, main_src_v2, .low);
@@ -394,9 +394,9 @@ test "test_redteam_bug04_and_bug05_w0102_multiline_raw_dedent_and_incremental_re
         const fid = FileId.fromInt(9009);
         const src =
             "pub fn get_trojan(): str {\n" ++
-            "    r\"\n" ++
+            "    return r\"\n" ++
             "        hello \u{202E} world\n" ++
-            "        \"\n" ++
+            "        \";\n" ++
             "}\n";
         var db = try initSingleFileDb(allocator, fid, src);
         defer db.deinit();
@@ -419,7 +419,7 @@ test "test_redteam_bug04_and_bug05_w0102_multiline_raw_dedent_and_incremental_re
     // [2] `[BUG-05]` `reparseIncrementalWithOptions` shifts `W0102` `fix_kind == 3` packed `lit_start`/`lit_end`:
     {
         const fid = FileId.fromInt(9010);
-        const initial_src = "pub fn msg(): str {\n    r\"alert \u{202E}!\"\n}\n";
+        const initial_src = "pub fn msg(): str {\n    return r\"alert \u{202E}!\";\n}\n";
         const inserted_prefix = "// shifted by 24 bytes!\n";
         const edited_src = inserted_prefix ++ initial_src;
 
@@ -498,10 +498,10 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
         const fid = FileId.fromInt(9011);
         const src =
             \\pub fn unwrap_flag(opt: bool?, alt: i32?): bool {
-            \\    match opt {
+            \\    return match opt {
             \\        .Some(flag) => flag,
             \\        .None => alt is .Some(_),
-            \\    }
+            \\    };
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -534,12 +534,12 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             \\    let unparen = (param).*;
             \\    let msg = f"{param.hi}";
             \\    _ = msg;
-            \\    unparen.lo + shadowed + bonus
+            \\    return unparen.lo + shadowed + bonus;
             \\}
             \\pub fn run_pair(item: Pair8): i32 {
             \\    let text = f"{add_pair(&item, 3)}";
             \\    _ = text;
-            \\    add_pair(&item, 10)
+            \\    return add_pair(&item, 10);
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -608,7 +608,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             "    let fmt_cooked = f\"say \u{201D}hi {num}\";\n" ++
             "    _ = fmt_guarded;\n" ++
             "    _ = fmt_cooked;\n" ++
-            "    raw_guarded\n" ++
+            "    return raw_guarded;\n" ++
             "}\n";
         var db = try initSingleFileDb(allocator, fid, src);
         defer db.deinit();
@@ -644,14 +644,14 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             \\}
             \\impl OwnedBuf {
             \\    pub fn clone(&self): OwnedBuf {
-            \\        OwnedBuf { tag: self.tag }
+            \\        return OwnedBuf { tag: self.tag };
             \\    }
             \\}
             \\fn consume_owned(buf: own OwnedBuf): i32 {
-            \\    buf.tag
+            \\    return buf.tag;
             \\}
             \\pub fn forward_call(item: own OwnedBuf): i32 {
-            \\    consume_owned(item.clone())
+            \\    return consume_owned(item.clone());
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -686,7 +686,7 @@ test "test_redteam_bug11_linear_cst_suppression_bounds_and_function_window_ast_s
         var line_buf: [192]u8 = undefined;
         const fn_text = try std.fmt.bufPrint(
             &line_buf,
-            "pub fn step_{d}(item: &Small4): i32 {{\n    {{ {{ {{ item.val + {d} }} }} }}\n}}\n",
+            "pub fn step_{d}(item: &Small4): i32 {{\n    return {{ {{ {{ item.val + {d} }} }} }};\n}}\n",
             .{ fn_idx, fn_idx },
         );
         try src_buf.appendSlice(allocator, fn_text);
@@ -709,8 +709,9 @@ test "test_redteam_bug12_w0119_inner_warn_fix_and_cli_e0240_stderr_and_disable_h
     {
         const fid = FileId.fromInt(9017);
         const src =
-            \\pub fn static_fmt(): str {
-            \\    f"it\'s static"
+            \\pub fn static_fmt() {
+            \\    let msg = f"it\'s static";
+            \\    _ = msg;
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -743,7 +744,7 @@ test "test_redteam_bug12_w0119_inner_warn_fix_and_cli_e0240_stderr_and_disable_h
         defer allocator.free(bad_cx_path);
         const bad_cx_src =
             "// corex check: expect(bogus-nonexistent-rule) -- bad selector\n" ++
-            "pub fn main(): i32 {\n    0\n}\n";
+            "pub fn main(): i32 {\n    return 0;\n}\n";
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_cx_path, .data = bad_cx_src });
 
         var out_alloc: std.Io.Writer.Allocating = .init(allocator);
@@ -794,10 +795,10 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    }
         \\}
         \\pub fn steal_deref(shared_ref: &NonCopyBox): NonCopyBox {
-        \\    shared_ref.*
+        \\    return shared_ref.*;
         \\}
         ,
-        // Form 2: `match &Enum { .Var(v) => v }`
+        // Form 2: `match (&Enum).* { .Var(v) => v }`
         \\pub struct NonCopyToken {
         \\    pub code: i32,
         \\}
@@ -811,10 +812,10 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    Empty,
         \\}
         \\pub fn steal_match(shared_enum: &HolderEnum): i32 {
-        \\    match shared_enum {
+        \\    return match shared_enum.* {
         \\        .Full(moved_tok) => moved_tok.code,
         \\        .Empty => 0,
-        \\    }
+        \\    };
         \\}
         ,
         // Form 3: Struct field read `(&Struct).field`
@@ -830,7 +831,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    pub inner: InnerResource,
         \\}
         \\pub fn steal_field(shared_outer: &OuterHolder): InnerResource {
-        \\    shared_outer.inner
+        \\    return shared_outer.inner;
         \\}
         ,
         // Form 4: Shared slice element read `&[NonCopy][0]`
@@ -843,11 +844,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    }
         \\}
         \\pub fn steal_elem(items: &[NonCopyElem]): NonCopyElem {
-        \\    if items.len() > 0 {
-        \\        items[0]
-        \\    } else {
-        \\        NonCopyElem { id: 0 }
-        \\    }
+        \\    return if items.len() > 0 => items[0] else NonCopyElem { id: 0 };
         \\}
         ,
     };
@@ -875,6 +872,40 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         try std.testing.expect(saw_shared_ref_msg);
     }
 
+    // Direct `match &Enum { .Full(moved_tok) => … }` is caught even earlier by `ADR-26E` (`E0446`):
+    {
+        const ref_enum_match_src =
+            \\pub struct NonCopyToken {
+            \\    pub code: i32,
+            \\}
+            \\impl NonCopyToken {
+            \\    pub fn drop(&mut self) {
+            \\        _ = self;
+            \\    }
+            \\}
+            \\pub enum HolderEnum {
+            \\    Full(NonCopyToken),
+            \\    Empty,
+            \\}
+            \\pub fn steal_ref_match(shared_enum: &HolderEnum): i32 {
+            \\    return match shared_enum {
+            \\        .Full(moved_tok) => moved_tok.code,
+            \\        .Empty => 0,
+            \\    };
+            \\}
+        ;
+        var ref_bundle = try mir_sast.lowerAndVerifySourceMirSast(
+            allocator,
+            FileId.fromInt(9029),
+            ref_enum_match_src,
+            type_system.TargetLayout.NATIVE_64,
+            .{},
+        );
+        defer ref_bundle.deinit();
+        try std.testing.expect(ref_bundle.diagnostics.hasErrors());
+        try std.testing.expect(hasDiagCode(&ref_bundle.diagnostics, .e0446_invalid_match_ref_enum_binding));
+    }
+
     // Positive forms: generic `T: Copy`, generic `Equatable + Comparable` on non-`Copy`, `const`, & `unsafe { ptr.* }`:
     const positive_src =
         \\@derive(Equatable, Comparable)
@@ -888,19 +919,19 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\}
         \\const GLOBAL_KEY: NonCopyKey = NonCopyKey { weight: 7 };
         \\pub fn read_copy_head[T: Copy](slice_in: &[T], fallback: T): T {
-        \\    if slice_in.len() > 0 { slice_in[0] } else { fallback }
+        \\    return if slice_in.len() > 0 => slice_in[0] else fallback;
         \\}
-        \\pub fn compare_borrowed[T: Equatable + Comparable](lhs: &T, rhs: &T): bool {
-        \\    lhs.* != rhs.* and lhs.* <= rhs.*
+        \\pub fn compare_borrowed[T: Equatable & Comparable](lhs: &T, rhs: &T): bool {
+        \\    return lhs.* != rhs.* and lhs.* <= rhs.*;
         \\}
         \\pub fn check_positive(a_ref: &NonCopyKey, b_ref: &NonCopyKey, raw_ptr: *NonCopyKey): i32 {
-        \\    if raw_ptr as usize == 0 {
+        \\    if raw_ptr.addr() == 0 {
         \\        return 0;
         \\    }
         \\    let cmp_ok = compare_borrowed[NonCopyKey](a_ref, b_ref);
         \\    let from_raw = unsafe { raw_ptr.* };
         \\    let const_w = (&GLOBAL_KEY).weight;
-        \\    if cmp_ok { from_raw.weight + const_w } else { const_w }
+        \\    return if cmp_ok => from_raw.weight + const_w else const_w;
         \\}
     ;
     var pos_bundle = try mir_sast.lowerAndVerifySourceMirSast(

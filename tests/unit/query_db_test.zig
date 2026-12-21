@@ -1017,7 +1017,7 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
         "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as% i64 };\n" ++
         "        val + tv\n" ++
         "    };\n" ++
         "}\n";
@@ -1030,7 +1030,7 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
         "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as% i64 };\n" ++
         "        val + tv\n" ++
         "    };\n" ++
         "}\n";
@@ -1277,4 +1277,79 @@ test "test_query_db_wyhash_v43_kats_and_streaming_equivalence" {
             try std.testing.expectEqual(expected_hi, stream_hi.final());
         }
     }
+}
+
+// --- Phase 11.4b MetaTypeId Fingerprints & Multi-Trait dyn ----
+
+test "test_query_db_phase114b_meta_type_id_pool_order_independent_fingerprint_and_multi_trait_dyn" {
+    const allocator = std.testing.allocator;
+    const file_id = FileId.fromInt(85);
+
+    const rev1_src =
+        \\use cx/meta.MetaTypeId;
+        \\pub struct ExtraAlpha { pub word: u64, pub pair: (u32, u16) }
+        \\pub struct ExtraBeta { pub items: [ExtraAlpha; 4] }
+        \\pub struct TargetRec { pub tag: u32 }
+        \\pub fn warm_pool(alpha: ExtraAlpha, beta: &ExtraBeta): u64 => alpha.word + beta.items[0].word;
+        \\pub const TARGET_META_ID: MetaTypeId = @type_info[TargetRec]().id;
+    ;
+
+    // `rev2_src` removes `ExtraAlpha`/`ExtraBeta`/`warm_pool`, shifting `TargetRec`'s raw `TypeId` index in a fresh DB:
+    const rev2_src =
+        \\use cx/meta.MetaTypeId;
+        \\pub struct TargetRec { pub tag: u32 }
+        \\pub const TARGET_META_ID: MetaTypeId = @type_info[TargetRec]().id;
+    ;
+
+    var inc_db = try CompilerDb.init(allocator);
+    defer inc_db.deinit();
+    _ = try inc_db.setInput(file_id, rev1_src, .low);
+    _ = try inc_db.resolveSignatures(file_id);
+    _ = try inc_db.typecheckBody(DefId.init(file_id, 3));
+    _ = try inc_db.evalComptimeDef(DefId.init(file_id, 4));
+
+    _ = try inc_db.setInput(file_id, rev2_src, .low);
+    const inc_eval = try inc_db.evalComptimeDef(DefId.init(file_id, 1));
+    const inc_hir_hdr = try inc_db.fetchQuery(QueryKey.forDef(.lower_def_hir, DefId.init(file_id, 1)));
+    try std.testing.expect(!inc_eval.has_errors);
+
+    var fresh_db = try CompilerDb.init(allocator);
+    defer fresh_db.deinit();
+    _ = try fresh_db.setInput(file_id, rev2_src, .low);
+    const fresh_eval = try fresh_db.evalComptimeDef(DefId.init(file_id, 1));
+    const fresh_hir_hdr = try fresh_db.fetchQuery(QueryKey.forDef(.lower_def_hir, DefId.init(file_id, 1)));
+    try std.testing.expect(!fresh_eval.has_errors);
+
+    // Raw `TypeId` pool indices differ (`inc_db` interned `ExtraAlpha`/`ExtraBeta` first), yet canonical
+    // `MetaTypeId` fingerprints MUST match identically:
+    try std.testing.expect(inc_db.type_pool.countTypes() > fresh_db.type_pool.countTypes());
+    try std.testing.expect(Fingerprint128.eql(fresh_eval.value_fingerprint, inc_eval.value_fingerprint));
+    try std.testing.expect(Fingerprint128.eql(fresh_hir_hdr.output_fingerprint, inc_hir_hdr.output_fingerprint));
+
+    // [2] Multi-trait `dyn (ReadPort & WritePort)` replays usage on BOTH imported traits (`0` `W0404`):
+    var dyn_db = try CompilerDb.init(allocator);
+    defer dyn_db.deinit();
+    var vfs_map = corex.VfsSourceMap.init(allocator, &dyn_db.interner);
+    defer vfs_map.deinit(std.testing.io);
+    try dyn_db.setPackageSourceRoot(.root, "src");
+    const fid_main = FileId.fromInt(86);
+    const fid_ports = FileId.fromInt(87);
+    try dyn_db.setFilePackageId(fid_main, .root);
+    try dyn_db.setFilePackageId(fid_ports, .root);
+    try dyn_db.setFilePath(fid_main, "src/lib.cx");
+    try dyn_db.setFilePath(fid_ports, "src/ports.cx");
+    _ = try dyn_db.setInput(
+        fid_ports,
+        "pub trait ReadPort { fn read_byte(&self): u8; }\npub trait WritePort { fn write_byte(&mut self, byte_val: u8); }\n",
+        .low,
+    );
+    _ = try dyn_db.setInput(
+        fid_main,
+        "use ./ports.{ReadPort, WritePort};\npub fn poll_port(port: &(dyn (ReadPort & WritePort))): u8 {\n    return port.read_byte();\n}\n",
+        .low,
+    );
+    try dyn_db.discoverAndMountReachableUseGraph(&.{ fid_main, fid_ports }, .{ .vfs_map = &vfs_map });
+    const dyn_sink = try dyn_db.projectFileDiagnostics(fid_main);
+    try std.testing.expect(!dyn_sink.hasErrors());
+    try std.testing.expectEqual(@as(u32, 0), dyn_sink.warning_count);
 }

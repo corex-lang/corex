@@ -188,23 +188,33 @@ fn executeVmTierOnDb(
     is_release_mode: bool,
     host_spec: TargetSpec,
     options: DiffOracleOptions,
+    compile_diag_sink: ?*DiagnosticSink,
 ) DiffOracleError!OracleTierOutcome {
     var owned_bodies: std.ArrayListUnmanaged(mir.MirBody) = .empty;
     defer {
         for (owned_bodies.items) |*body_item| body_item.deinit();
         owned_bodies.deinit(allocator);
     }
+    var local_opt_sink = DiagnosticSink.init(allocator);
+    defer local_opt_sink.deinit();
     db.collectOptimizedModuleBodies(
         allocator,
         root_file_id,
         reachable_files,
         is_release_mode,
-        options.diagnostic_sink,
+        &local_opt_sink,
         &owned_bodies,
     ) catch |comp_err| switch (comp_err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        else => return error.FrontendErrors,
+        else => {
+            if (compile_diag_sink) |ext_sink| {
+                for (local_opt_sink.asSlice()) |diag_item| {
+                    ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                }
+            }
+            return error.FrontendErrors;
+        },
     };
 
     const main_body = findMainEntrypointBody(owned_bodies.items, db, root_file_id) orelse
@@ -423,7 +433,8 @@ fn executeNativeTierOnDb(
 ) DiffOracleError!OracleTierOutcome {
     const host_spec = backend.targetSpec();
     const seq_id = next_oracle_scratch_seq.fetchAdd(1, .monotonic);
-    const proc_salt = @intFromPtr(&next_oracle_scratch_seq) ^ (@intFromPtr(&seq_id) >> 4);
+    const proc_salt = @intFromPtr(&next_oracle_scratch_seq) ^ (@intFromPtr(&seq_id) >> 4) ^
+        @as(usize, codegen_abi.currentProcessNonceTag());
     const scratch_dir = try std.fmt.allocPrint(
         allocator,
         ".zig-cache/cx_oracle_{s}_{x}_{d}",
@@ -666,6 +677,7 @@ pub fn runSimulatedVmOnDb(
         is_release_mode,
         host_spec,
         options,
+        options.diagnostic_sink,
     );
 }
 
@@ -861,7 +873,34 @@ pub fn runFourTierDiffOracleOnDb(
             }
         }
     }
-    if (has_front_errors) return error.FrontendErrors;
+    if (has_front_errors) {
+        if (options.diagnostic_sink) |ext_sink| {
+            for (reachable_files.items) |mod_fid| {
+                const proj = db.projectFileDiagnostics(mod_fid) catch continue;
+                for (proj.diagnostics.items) |diag_item| {
+                    ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                }
+            }
+            for (active_defs.items) |active_def| {
+                if (db.getHirDiagnostics(active_def)) |hir_sink| {
+                    for (hir_sink.diagnostics.items) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
+                if (db.getMirDiagnostics(active_def)) |mir_sink| {
+                    for (mir_sink.diagnostics.items) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
+                if (db.getComptimeDiagnostics(active_def)) |ct_sink| {
+                    for (ct_sink.diagnostics.items) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
+            }
+        }
+        return error.FrontendErrors;
+    }
 
     var outcomes: [TIER_COUNT]OracleTierOutcome = undefined;
     var completed_tiers: usize = 0;
@@ -872,6 +911,9 @@ pub fn runFourTierDiffOracleOnDb(
         }
     }
 
+    var vm_options = options;
+    vm_options.diagnostic_sink = null;
+
     // [1] Execute Tier 1 post-SAST `--dev` (`D1`–`D5`) `MirVm`:
     outcomes[0] = try executeVmTierOnDb(
         allocator,
@@ -880,7 +922,8 @@ pub fn runFourTierDiffOracleOnDb(
         reachable_files.items,
         false,
         host_spec,
-        options,
+        vm_options,
+        options.diagnostic_sink,
     );
     completed_tiers = 1;
 
@@ -892,7 +935,8 @@ pub fn runFourTierDiffOracleOnDb(
         reachable_files.items,
         true,
         host_spec,
-        options,
+        vm_options,
+        options.diagnostic_sink,
     );
     completed_tiers = 2;
 

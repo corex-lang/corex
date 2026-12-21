@@ -110,7 +110,7 @@ pub(super) fn add_carry_u64(lhs: u64, rhs: u64, carry_in: u64, /): (u64, u64) {
     let cin: u64 = carry_in & 1_u64;
     let sum1: u64 = sum0 +% cin;
     let c1: u64 = (((sum0 & cin) | ((sum0 | cin) & (~sum1))) >> 63_u64) & 1_u64;
-    (sum1, c0 | c1)
+    return (sum1, c0 | c1);
 }
 
 /| Branchless constant-time 64-bit unsigned subtraction with `borrow_in` (`0` or `1`), returning `(diff, borrow_out)`.
@@ -120,7 +120,7 @@ pub(super) fn sub_borrow_u64(lhs: u64, rhs: u64, borrow_in: u64, /): (u64, u64) 
     let bin: u64 = borrow_in & 1_u64;
     let diff1: u64 = diff0 -% bin;
     let b1: u64 = ((((~diff0) & bin) | (((~diff0) | bin) & diff1)) >> 63_u64) & 1_u64;
-    (diff1, b0 | b1)
+    return (diff1, b0 | b1);
 }
 
 /| Branchless constant-time 128-bit multiply-accumulate `acc + lhs * rhs + carry_in = (lo, hi)` (zero `u128` / `__multi3`).
@@ -128,14 +128,14 @@ pub(super) fn mul_add2_u64(acc: u64, lhs: u64, rhs: u64, carry_in: u64, /): (u64
     let (prod_lo, prod_hi) = widening_mul_u64(lhs, rhs);
     let (sum1, c1) = add_carry_u64(prod_lo, acc, 0_u64);
     let (sum2, c2) = add_carry_u64(sum1, carry_in, 0_u64);
-    (sum2, prod_hi +% c1 +% c2)
+    return (sum2, prod_hi +% c1 +% c2);
 }
 
 /| Branchless 128-bit pair accumulator `(acc_lo, acc_hi) + lhs * rhs` using pure `u64` limbs.
 pub(super) fn mul_acc_pair_u64(acc_lo: u64, acc_hi: u64, lhs: u64, rhs: u64, /): (u64, u64) {
     let (prod_lo, prod_hi) = widening_mul_u64(lhs, rhs);
     let (next_lo, carry) = add_carry_u64(acc_lo, prod_lo, 0_u64);
-    (next_lo, acc_hi +% prod_hi +% carry)
+    return (next_lo, acc_hi +% prod_hi +% carry);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -156,9 +156,9 @@ pub fn constant_time_eq(lhs: &[u8], rhs: &[u8], /): bool {
     }
     let sink: u8 = acc;
     let masked: u32 = unsafe {
-        @atomic_load(&raw sink, 2_u8) as u32
+        @atomic_load(&raw sink, .Acquire) as u32
     };
-    ((masked -% 1_u32) >> 31_u32) == 1_u32
+    return ((masked -% 1_u32) >> 31_u32) == 1_u32;
 }
 
 /| Overwrites every byte of `buf` with `0` via non-elidable atomic RMW stores and a `SeqCst` fence.
@@ -168,12 +168,12 @@ pub fn zeroize(buf: &mut [u8], /) {
     var i: usize = 0;
     while i < buf.len() {
         unsafe {
-            _ = @atomic_rmw_xchg(base.add(i), 0_u8, 3_u8);
+            _ = @atomic_rmw_xchg(base.add(i), 0_u8, .Release);
         }
         i += 1;
     }
     unsafe {
-        @atomic_fence(5_u8);
+        @atomic_fence(.SeqCst);
     }
 }
 
@@ -181,13 +181,13 @@ impl Key16 {
     /| Wraps 16 secret key bytes into an auto-zeroizing `Key16`.
     @no_alloc @no_panic @no_block
     pub fn from_bytes(raw_bytes: [u8; 16], /): Self {
-        Self { bytes: raw_bytes }
+        return Self { bytes: raw_bytes };
     }
 
     /| Borrows the underlying 16-byte secret array.
     @inline @no_alloc @no_panic @no_block
     pub fn as_bytes(&self): &[u8; 16] {
-        &self.bytes
+        return &self.bytes;
     }
 }
 
@@ -203,7 +203,7 @@ impl Equatable for Key16 {
     /| Compares two `Key16` values in constant time.
     @no_alloc @no_panic @no_block
     pub fn eq(&self, other: &Self, /): bool {
-        constant_time_eq(&self.bytes, &other.bytes)
+        return constant_time_eq(&self.bytes, &other.bytes);
     }
 }
 
@@ -211,13 +211,13 @@ impl Key32 {
     /| Wraps 32 secret key bytes into an auto-zeroizing `Key32`.
     @no_alloc @no_panic @no_block
     pub fn from_bytes(raw_bytes: [u8; 32], /): Self {
-        Self { bytes: raw_bytes }
+        return Self { bytes: raw_bytes };
     }
 
     /| Borrows the underlying 32-byte secret array.
     @inline @no_alloc @no_panic @no_block
     pub fn as_bytes(&self): &[u8; 32] {
-        &self.bytes
+        return &self.bytes;
     }
 }
 
@@ -233,7 +233,7 @@ impl Equatable for Key32 {
     /| Compares two `Key32` values in constant time.
     @no_alloc @no_panic @no_block
     pub fn eq(&self, other: &Self, /): bool {
-        constant_time_eq(&self.bytes, &other.bytes)
+        return constant_time_eq(&self.bytes, &other.bytes);
     }
 }
 
@@ -241,25 +241,25 @@ impl Ed25519SigningKey {
     /| Wraps a 32-byte RFC 8032 Ed25519 signing seed.
     @no_alloc @no_panic @no_block
     pub fn from_seed(raw_seed: [u8; 32], /): Self {
-        Self { seed: raw_seed }
+        return Self { seed: raw_seed };
     }
 
     /| Borrows the underlying 32-byte signing seed.
     @inline @no_alloc @no_panic @no_block
     pub fn as_seed(&self): &[u8; 32] {
-        &self.seed
+        return &self.seed;
     }
 
     /| Derives the canonical 32-byte compressed Ed25519 public key from `self`.
     @no_alloc @no_panic @no_block
     pub fn public_key(&self): [u8; 32] {
-        ed25519.public_key_from_seed(&self.seed)
+        return ed25519.public_key_from_seed(&self.seed);
     }
 
     /| Signs `msg` deterministically under `self` per RFC 8032 §5.1.6.
     @no_alloc @no_panic @no_block
     pub fn sign(&self, msg: &[u8], /): [u8; 64] {
-        ed25519.sign(&self.seed, msg)
+        return ed25519.sign(&self.seed, msg);
     }
 }
 
@@ -275,25 +275,25 @@ impl X25519Secret {
     /| Wraps 32 secret X25519 bytes into an auto-zeroizing `X25519Secret`.
     @no_alloc @no_panic @no_block
     pub fn from_bytes(raw_bytes: [u8; 32], /): Self {
-        Self { bytes: raw_bytes }
+        return Self { bytes: raw_bytes };
     }
 
     /| Borrows the underlying 32-byte X25519 secret scalar.
     @inline @no_alloc @no_panic @no_block
     pub fn as_bytes(&self): &[u8; 32] {
-        &self.bytes
+        return &self.bytes;
     }
 
     /| Computes the 32-byte RFC 7748 X25519 public key corresponding to `self`.
     @no_alloc @no_panic @no_block
     pub fn public_key(&self): [u8; 32] {
-        x25519.public_from_secret(&self.bytes)
+        return x25519.public_from_secret(&self.bytes);
     }
 
     /| Computes the RFC 7748 shared secret with `peer_pub`, rejecting low-order all-zero outputs.
     @no_alloc @no_panic @no_block
     pub fn diffie_hellman(&self, peer_pub: &[u8; 32], /): [u8; 32]!CryptoError {
-        x25519.diffie_hellman(&self.bytes, peer_pub)
+        return x25519.diffie_hellman(&self.bytes, peer_pub);
     }
 }
 
@@ -310,25 +310,25 @@ impl P256Secret {
     @no_alloc @no_panic @no_block
     pub fn from_bytes(raw_bytes: [u8; 32], /): Self!CryptoError {
         _ = p256.public_from_secret(&raw_bytes)?;
-        .Ok(Self { bytes: raw_bytes })
+        return .Ok(Self { bytes: raw_bytes });
     }
 
     /| Borrows the validated 32-byte big-endian secret scalar.
     @inline @no_alloc @no_panic @no_block
     pub fn as_bytes(&self): &[u8; 32] {
-        &self.bytes
+        return &self.bytes;
     }
 
     /| Derives the 65-byte uncompressed SEC1 public key `0x04 || X || Y`.
     @no_alloc @no_panic @no_block
     pub fn public_key(&self): [u8; 65]!CryptoError {
-        p256.public_from_secret(&self.bytes)
+        return p256.public_from_secret(&self.bytes);
     }
 
     /| Performs constant-time P-256 ECDH with `peer_sec1_65`, returning big-endian affine `X`.
     @no_alloc @no_panic @no_block
     pub fn diffie_hellman(&self, peer_sec1_65: &[u8; 65], /): [u8; 32]!CryptoError {
-        p256.diffie_hellman(&self.bytes, peer_sec1_65)
+        return p256.diffie_hellman(&self.bytes, peer_sec1_65);
     }
 }
 

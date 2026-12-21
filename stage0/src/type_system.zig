@@ -1090,6 +1090,8 @@ pub const WireLayoutViolationReason = enum(u8) {
     union_requires_zero_pad = 7,
     /// `@bit_cast[Dst](src)` source and destination byte sizes differ.
     size_mismatch = 8,
+    /// Struct contains a non-ZST private / package-scoped field inaccessible from the caller's module (`ADR-31A` / `ADR-31C`).
+    inaccessible_private_field = 9,
 };
 
 /// Structured layout diagnostic explanation for `E0315` wire-contract violations.
@@ -1894,6 +1896,18 @@ pub const IntrinsicKind = enum(u8) {
     view_bytes = 76,
     /// `@wasm_memory_grow(mem_idx: u32, delta_pages: usize) -> usize` (`77`, `usize.MAX` on failure).
     wasm_memory_grow = 77,
+    /// `@ptr_eq(a, b) -> bool` (`78`, `ADR-26F` address-identity pointer comparison).
+    ptr_eq = 78,
+    /// `@simd_store_unaligned(dst_ptr: *mut Elem, vec: [Elem; N]) -> unit` (`79`, `E0450`).
+    simd_store_unaligned = 79,
+    /// `@variant_extract[const V_IDX: u32](own val: E) -> PayloadTy ! E` (`80`, `ADR-26C`).
+    variant_extract = 80,
+    /// `@variant_field[const V_IDX: u32, const F_IDX: u32](target: &[mut] E) -> (&[mut] FieldTy)?` (`81`, `ADR-26C`).
+    variant_field = 81,
+    /// `@variant_init[E, const V_IDX: u32]([own] pay) -> E` (`82`, `ADR-26C`).
+    variant_init = 82,
+    /// `@variant_tag(val: &E) -> u32` (`83`, `ADR-26C`).
+    variant_tag = 83,
 };
 
 /// Canonical integer primitive associated constant tags (`MIN`, `MAX`, `BITS`).
@@ -2545,6 +2559,7 @@ pub const INTRINSIC_NAME_MAP = std.StaticStringMap(IntrinsicKind).initComptime(.
     .{ "poll_reload", .poll_reload },
     .{ "ptr_copy", .ptr_copy },
     .{ "ptr_copy_nonoverlapping", .ptr_copy_nonoverlapping },
+    .{ "ptr_eq", .ptr_eq },
     .{ "ptr_read", .ptr_read },
     .{ "ptr_write", .ptr_write },
     .{ "simd_add", .simd_add },
@@ -2565,6 +2580,7 @@ pub const INTRINSIC_NAME_MAP = std.StaticStringMap(IntrinsicKind).initComptime(.
     .{ "simd_shr_u8", .simd_shr_u8 },
     .{ "simd_shuffle", .simd_shuffle },
     .{ "simd_splat", .simd_splat },
+    .{ "simd_store_unaligned", .simd_store_unaligned },
     .{ "simd_sub", .simd_sub },
     .{ "simd_swizzle", .simd_swizzle },
     .{ "simd_xor", .simd_xor },
@@ -2585,6 +2601,10 @@ pub const INTRINSIC_NAME_MAP = std.StaticStringMap(IntrinsicKind).initComptime(.
     .{ "type_info", .type_info },
     .{ "type_info_id", .type_info_id },
     .{ "type_name", .type_name },
+    .{ "variant_extract", .variant_extract },
+    .{ "variant_field", .variant_field },
+    .{ "variant_init", .variant_init },
+    .{ "variant_tag", .variant_tag },
     .{ "view_bytes", .view_bytes },
     .{ "wasm_memory_grow", .wasm_memory_grow },
 });
@@ -2674,16 +2694,19 @@ pub const COPY_BUILTIN_NOMINAL_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "Waker", {} },
 });
 
-/// $O(1)$ static lookup map of the 8 `cx.meta` value-based reflection mirror type names (`DR-05` §3.3).
+/// $O(1)$ static lookup map of the 10 `cx.meta` value-based reflection mirror type names (`DR-05` §3.3, `ADR-26C`).
 const REFLECTION_MIRROR_NAME_MAP = std.StaticStringMap(void).initComptime(.{
+    .{ "ComptimeStrBuilder", {} },
     .{ "EnumInfo", {} },
     .{ "FieldInfo", {} },
     .{ "MetaId", {} },
+    .{ "MetaTypeId", {} },
     .{ "PrimKind", {} },
     .{ "StructInfo", {} },
     .{ "TypeInfo", {} },
     .{ "TypeKind", {} },
     .{ "VariantInfo", {} },
+    .{ "VariantKind", {} },
 });
 
 /// $O(1)$ static lookup map of integer primitive associated constants (`MIN`, `MAX`, `BITS`).
@@ -2866,7 +2889,9 @@ fn isTypeAstTag(tag: AstTag) bool {
         .ptr_type,
         .optional_type,
         .result_type,
-        .refined_type,
+        .assoc_type_arg,
+        .reified_type,
+        .bit_field_subwidth_type,
         .fn_type,
         .closure_type,
         .mode_type,
@@ -3463,7 +3488,135 @@ pub fn scanNextInterpolationSegmentMode(body: []const u8, start_pos: usize, is_r
     return null;
 }
 
-/// Splits an interpolation hole `{expr[=][:spec]}` into its expression, optional `=` debug prefix, and optional `:spec` (`SE-12`).
+/// Target-portable integer width bounds used by `ADR-31A` modal casts (`usize`/`isize` span `32..64` bits).
+pub const IntMeta = struct {
+    /// `true` for signed integer primitives (`i8..i128`, `isize`).
+    is_signed: bool,
+    /// Minimum bit width across all supported 32-bit and 64-bit targets.
+    min_bits: u16,
+    /// Maximum bit width across all supported 32-bit and 64-bit targets.
+    max_bits: u16,
+};
+
+/// Returns portable `IntMeta` for an integer primitive `TypeId` (`DR-31` §3.1), or `null` for non-integers.
+pub fn intMeta(ty: TypeId) ?IntMeta {
+    return switch (ty) {
+        .u8_ty => .{ .is_signed = false, .min_bits = 8, .max_bits = 8 },
+        .u16_ty => .{ .is_signed = false, .min_bits = 16, .max_bits = 16 },
+        .u32_ty => .{ .is_signed = false, .min_bits = 32, .max_bits = 32 },
+        .u64_ty => .{ .is_signed = false, .min_bits = 64, .max_bits = 64 },
+        .u128_ty => .{ .is_signed = false, .min_bits = 128, .max_bits = 128 },
+        .usize_ty => .{ .is_signed = false, .min_bits = 32, .max_bits = 64 },
+        .i8_ty => .{ .is_signed = true, .min_bits = 8, .max_bits = 8 },
+        .i16_ty => .{ .is_signed = true, .min_bits = 16, .max_bits = 16 },
+        .i32_ty => .{ .is_signed = true, .min_bits = 32, .max_bits = 32 },
+        .i64_ty => .{ .is_signed = true, .min_bits = 64, .max_bits = 64 },
+        .i128_ty => .{ .is_signed = true, .min_bits = 128, .max_bits = 128 },
+        .isize_ty => .{ .is_signed = true, .min_bits = 32, .max_bits = 64 },
+        else => null,
+    };
+}
+
+/// Returns `true` iff `src_ty -> dst_ty` is mathematically lossless on every 32-bit and 64-bit target (`ADR-31A`).
+pub fn isPortableLosslessIntCast(src_ty: TypeId, dst_ty: TypeId) bool {
+    if (src_ty == dst_ty) return intMeta(src_ty) != null;
+    const src = intMeta(src_ty) orelse return false;
+    const dst = intMeta(dst_ty) orelse return false;
+    if (!src.is_signed and !dst.is_signed) return dst.min_bits >= src.max_bits;
+    if (src.is_signed and dst.is_signed) return dst.min_bits >= src.max_bits;
+    if (!src.is_signed and dst.is_signed) return dst.min_bits > src.max_bits;
+    return false;
+}
+
+/// Resolved `ADR-31C` wire layout, fixed padding template, and bit-width metadata for a `bit_field`.
+pub const BitFieldInfo = struct {
+    /// Underlying primitive integer or `[u8; N]` backing `TypeId`.
+    backing_ty: TypeId = .err_ty,
+    /// Declared total backing width in bits.
+    backing_bits: u16 = 0,
+    /// Sum of all named field + anonymous `_: W [= Val]` padding widths in bits.
+    total_bits: u16 = 0,
+    /// Accumulated fixed wire bit-pattern `(Val << bit_offset)` across all `_: W [= Val]` padding spans.
+    fixed_wire_template: u128 = 0,
+    /// Bitmask covering every anonymous `_: W [= Val]` padding bit (`((1 << W) - 1) << bit_offset`).
+    fixed_wire_mask: u128 = 0,
+    /// `true` when at least one `_: W [= Val]` padding span is declared (excludes from `FromBytes`).
+    has_reserved_padding: bool = false,
+    /// Little-endian 64-byte fixed wire template for `[u8; 1..64]`-backed `bit_field` types (`ADR-31C`).
+    wire_template_bytes: [64]u8 = @splat(0),
+    /// `true` when any anonymous `_: W = Val` padding bit (or nested `bit_field` template) is non-zero.
+    has_nonzero_wire_template: bool = false,
+};
+
+/// Diagnostic descriptor returned when concrete post-monomorphization modal-cast validation fails (`ADR-31A`).
+pub const ConcreteModalCastFailure = struct {
+    /// Canonical diagnostic code (`E0401`, `E0405`, `E0406`, `E0423`, `E0451`, `E0452`, `E0502`).
+    code: DiagnosticCode,
+    /// Human-readable primary diagnostic message.
+    message: []const u8,
+    /// Primary span label text.
+    label: []const u8,
+};
+
+/// Deferred polymorphic modal cast (`as`, `as%`, `as|`, `as?`) re-verified on concrete instantiation (`ADR-31A`).
+pub const PendingModalCastCheck = struct {
+    /// Generic source `TypeId` inside the function body.
+    src_ty: TypeId,
+    /// Generic destination `TypeId` inside the function body.
+    dst_ty: TypeId,
+    /// Modal cast mode (`.lossless`, `.trunc_wrap`, `.saturate`, `.checked`).
+    cast_mode: syntax_arenas.CastMode,
+    /// `true` when the cast expression occurred inside an `unsafe` block or `unsafe fn`.
+    is_unsafe_site: bool,
+    /// `true` when the uninstantiated source operand already carried `@secret` taint.
+    is_src_secret: bool,
+    /// Optional constant integer value when `src_ty == .untyped_int_ty` (`0 as T`, `999999 as T`).
+    const_int_val: ?i128 = null,
+    /// Originating cast expression span.
+    span: Span,
+};
+
+/// Deferred generic `@bit_cast[Dst](src)` layout, ownership, and visibility obligation (`ADR-31A`).
+pub const PendingBitCastCheck = struct {
+    /// Generic source `TypeId` inside the function body.
+    src_ty: TypeId,
+    /// Generic destination `TypeId` inside the function body.
+    dst_ty: TypeId,
+    /// `true` when `@bit_cast` occurred inside an `unsafe` block or `unsafe fn`.
+    is_unsafe_site: bool = false,
+    /// Source file where `src_ty` (or the `@bit_cast` site) was written for `IntoBytes` field visibility.
+    caller_file_id: FileId = .none,
+    /// Source file where `dst_ty` was bound (`caller_file_id` when concrete at origin) for `FromBytes` visibility.
+    dst_caller_file_id: FileId = .none,
+    /// Originating `@bit_cast` call span.
+    span: Span,
+};
+
+/// Deferred generic `@default_init[T]()` zero-initialization safety obligation (`ADR-26C` / `ADR-31C`).
+pub const PendingDefaultInitCheck = struct {
+    /// Unresolved type variable `TypeId` requiring concrete `@default_init` validation.
+    target_ty: TypeId,
+    /// Originating `@default_init` call span.
+    span: Span,
+};
+
+/// Deferred generic `@variant_field` / `@variant_extract` / `@variant_init` / `@variant_tag` check (`ADR-26C`).
+pub const PendingVariantIntrinsicCheck = struct {
+    /// Generic enum operand `TypeId` inside the function body.
+    enum_ty: TypeId,
+    /// Evaluated variant index `V_IDX` when statically known (`null` for `@variant_tag` or symbolic `V_IDX`).
+    ord_opt: ?i128 = null,
+    /// Evaluated field index `F_IDX` on `@variant_field` (`null` otherwise).
+    field_ord_opt: ?i128 = null,
+    /// `true` for `@variant_extract`; `false` for `@variant_field` / `@variant_init` / `@variant_tag`.
+    is_extract: bool = false,
+    /// `true` when this obligation only requires verifying `conc_enum` is a nominal `enum` (`@variant_tag`).
+    is_tag_only: bool = false,
+    /// Originating intrinsic call span.
+    span: Span,
+};
+
+/// Splits an interpolation hole `{expr[=][:spec]}` into its expression, optional `=` debug prefix, and optional `:spec` (`SE-12`, `SW-035`).
 pub fn splitInterpolationHole(raw_hole: []const u8) struct {
     expr_slice: []const u8,
     debug_prefix_slice: []const u8,
@@ -3489,14 +3642,26 @@ pub fn splitInterpolationHole(raw_hole: []const u8) struct {
             ']' => bracket_depth -|= 1,
             '{' => brace_depth += 1,
             '}' => brace_depth -|= 1,
+            '=' => {
+                if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and
+                    cursor + 1 < raw_hole.len and raw_hole[cursor + 1] == '>')
+                {
+                    colon_idx = null;
+                    cursor += 2;
+                    continue;
+                }
+            },
             ':' => {
                 if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
-                    const has_next_eq_or_colon = cursor + 1 < raw_hole.len and
-                        (raw_hole[cursor + 1] == '=' or raw_hole[cursor + 1] == ':');
+                    if (cursor + 1 < raw_hole.len and raw_hole[cursor + 1] == '=') {
+                        colon_idx = null;
+                        cursor += 2;
+                        continue;
+                    }
+                    const has_next_colon = cursor + 1 < raw_hole.len and raw_hole[cursor + 1] == ':';
                     const has_prev_colon = cursor > 0 and raw_hole[cursor - 1] == ':';
-                    if (!has_next_eq_or_colon and !has_prev_colon) {
+                    if (!has_next_colon and !has_prev_colon and colon_idx == null) {
                         colon_idx = cursor;
-                        break;
                     }
                 }
             },
@@ -3689,6 +3854,7 @@ inline fn tryComputeFastTypeLayout(
     pool: *const InternPool,
     type_id: TypeId,
     target_layout: TargetLayout,
+    subst: *const NominalTypeSubst,
 ) ?TypeLayout {
     switch (type_id) {
         .unit_ty, .never_ty, .err_ty => {
@@ -3748,16 +3914,33 @@ inline fn tryComputeFastTypeLayout(
 
     const node = pool.getNode(type_id);
     return switch (node.tag) {
-        .ref_ty, .mut_ref_ty => .{
-            .byte_size = if (pool.getSliceRefInner(type_id)) |inner_sl|
-                @as(u64, target_layout.ptr_byte_size) *
-                    (if (pool.getNode(inner_sl).tag == .soa_slice_ty) @as(u64, 4) else @as(u64, 2))
-            else
-                target_layout.ptr_byte_size,
-            .align_bytes = target_layout.ptrAlignBytes(),
-            .align_log2 = target_layout.ptr_align_log2,
+        .ref_ty, .mut_ref_ty => blk_ref: {
+            const pointee_ty = pool.unwrapUnderlyingType(subst.lookupExisting(pool, TypeId.fromInt(node.lhs)));
+            const pointee_tag = if (!pointee_ty.isError()) pool.getNode(pointee_ty).tag else .primitive;
+            break :blk_ref .{
+                .byte_size = if (pointee_tag == .soa_slice_ty)
+                    @as(u64, target_layout.ptr_byte_size) * 4
+                else if (pointee_tag == .slice_ty or pointee_tag == .dyn_trait_ty)
+                    @as(u64, target_layout.ptr_byte_size) * 2
+                else
+                    target_layout.ptr_byte_size,
+                .align_bytes = target_layout.ptrAlignBytes(),
+                .align_log2 = target_layout.ptr_align_log2,
+            };
         },
-        .raw_ptr_ty, .fn_ty => .{
+        .raw_ptr_ty => blk_ptr: {
+            const pointee_ty = pool.unwrapUnderlyingType(subst.lookupExisting(pool, TypeId.fromInt(node.lhs)));
+            const is_dyn_pt = !pointee_ty.isError() and pool.getNode(pointee_ty).tag == .dyn_trait_ty;
+            break :blk_ptr .{
+                .byte_size = if (is_dyn_pt)
+                    @as(u64, target_layout.ptr_byte_size) * 2
+                else
+                    target_layout.ptr_byte_size,
+                .align_bytes = target_layout.ptrAlignBytes(),
+                .align_log2 = target_layout.ptr_align_log2,
+            };
+        },
+        .fn_ty => .{
             .byte_size = target_layout.ptr_byte_size,
             .align_bytes = target_layout.ptrAlignBytes(),
             .align_log2 = target_layout.ptr_align_log2,
@@ -3805,7 +3988,7 @@ fn computeTypeLayoutBounded(
     if (depth >= MAX_TYPE_DEPTH) {
         return .{ .byte_size = 0, .align_bytes = 1, .align_log2 = 0, .is_sized = false };
     }
-    if (tryComputeFastTypeLayout(pool, type_id, target_layout)) |fast_layout| {
+    if (tryComputeFastTypeLayout(pool, type_id, target_layout, subst)) |fast_layout| {
         return fast_layout;
     }
     var memo: LayoutNicheMemo = .{};
@@ -3826,7 +4009,7 @@ fn computeTypeLayoutBoundedMemo(
     if (depth >= MAX_TYPE_DEPTH) {
         return .{ .byte_size = 0, .align_bytes = 1, .align_log2 = 0, .is_sized = false };
     }
-    if (tryComputeFastTypeLayout(pool, type_id, target_layout)) |fast_layout| {
+    if (tryComputeFastTypeLayout(pool, type_id, target_layout, subst)) |fast_layout| {
         return fast_layout;
     }
     const maybe_key = LayoutNicheKey.fromQuery(type_id, subst, depth);
@@ -4311,7 +4494,7 @@ fn computeFieldLeafNicheBoundedMemo(
     memo: *LayoutNicheMemo,
 ) LeafNicheInfo {
     if (field_sym.extra_flags.is_non_null) {
-        const resolved_field_ty = pool.unwrapUnderlyingType(subst.resolve(field_sym.type_id));
+        const resolved_field_ty = pool.unwrapUnderlyingType(subst.lookupExisting(pool, field_sym.type_id));
         if (!resolved_field_ty.isError() and pool.getTag(resolved_field_ty) == .raw_ptr_ty) {
             return .{
                 .kind = .zero_ptr,
@@ -5311,8 +5494,22 @@ pub const InternPool = struct {
     backed_enum_int_types: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
     /// Evaluated 128-bit discriminant per `(enum_ty.toU32() << 32) | variant_ordinal` on backed enums (`ADR-22D`).
     backed_enum_discriminants: std.AutoHashMapUnmanaged(u64, i128) = .empty,
+    /// Sub-width bit count `W` (`enum Op: u8[4]` -> `4`) keyed by nominal `enum_ty.toU32()` (`ADR-31C`).
+    backed_enum_subwidths: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+    /// Resolved wire template and padding metadata keyed by nominal `bit_field_ty.toU32()` (`ADR-31C`).
+    bit_field_infos: std.AutoHashMapUnmanaged(u32, BitFieldInfo) = .empty,
     /// Synthesized `@derive(From)` 0-based enum variant ordinal keyed by `packFromErrorPair(src_err, dst_enum)` (`SE-10`).
     derived_from_variants: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Cross-`DefId` deferred generic modal cast obligations keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-31A`).
+    pending_modal_casts: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingModalCastCheck)) = .empty,
+    /// Cross-`DefId` deferred generic `@bit_cast` obligations keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-31A`).
+    pending_bit_casts: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingBitCastCheck)) = .empty,
+    /// Cross-`DefId` deferred generic `@default_init` obligations keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-26C`).
+    pending_default_inits: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingDefaultInitCheck)) = .empty,
+    /// Cross-`DefId` deferred generic `@variant_*` obligations keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-26C`).
+    pending_variant_checks: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingVariantIntrinsicCheck)) = .empty,
+    /// Set of `fn_sym` `SymbolIndex.asInt()` handles whose body pending checks have been collected.
+    checked_generic_fn_bodies: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// Initializes a new `InternPool` and pre-populates static `TypeId` slots `0..63`.
     pub fn init(allocator: std.mem.Allocator) !InternPool {
@@ -5331,7 +5528,22 @@ pub const InternPool = struct {
         self.dedup_buckets.deinit(self.allocator);
         self.backed_enum_int_types.deinit(self.allocator);
         self.backed_enum_discriminants.deinit(self.allocator);
+        self.backed_enum_subwidths.deinit(self.allocator);
+        self.bit_field_infos.deinit(self.allocator);
         self.derived_from_variants.deinit(self.allocator);
+        var pmc_it = self.pending_modal_casts.valueIterator();
+        while (pmc_it.next()) |list_ptr| list_ptr.deinit(self.allocator);
+        self.pending_modal_casts.deinit(self.allocator);
+        var pbc_it = self.pending_bit_casts.valueIterator();
+        while (pbc_it.next()) |list_ptr| list_ptr.deinit(self.allocator);
+        self.pending_bit_casts.deinit(self.allocator);
+        var pdi_it = self.pending_default_inits.valueIterator();
+        while (pdi_it.next()) |list_ptr| list_ptr.deinit(self.allocator);
+        self.pending_default_inits.deinit(self.allocator);
+        var pvc_it = self.pending_variant_checks.valueIterator();
+        while (pvc_it.next()) |list_ptr| list_ptr.deinit(self.allocator);
+        self.pending_variant_checks.deinit(self.allocator);
+        self.checked_generic_fn_bodies.deinit(self.allocator);
         self.extra.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.* = undefined;
@@ -5345,7 +5557,22 @@ pub const InternPool = struct {
         }
         self.backed_enum_int_types.clearRetainingCapacity();
         self.backed_enum_discriminants.clearRetainingCapacity();
+        self.backed_enum_subwidths.clearRetainingCapacity();
+        self.bit_field_infos.clearRetainingCapacity();
         self.derived_from_variants.clearRetainingCapacity();
+        var pmc_it = self.pending_modal_casts.valueIterator();
+        while (pmc_it.next()) |list_ptr| list_ptr.clearRetainingCapacity();
+        self.pending_modal_casts.clearRetainingCapacity();
+        var pbc_it = self.pending_bit_casts.valueIterator();
+        while (pbc_it.next()) |list_ptr| list_ptr.clearRetainingCapacity();
+        self.pending_bit_casts.clearRetainingCapacity();
+        var pdi_it = self.pending_default_inits.valueIterator();
+        while (pdi_it.next()) |list_ptr| list_ptr.clearRetainingCapacity();
+        self.pending_default_inits.clearRetainingCapacity();
+        var pvc_it = self.pending_variant_checks.valueIterator();
+        while (pvc_it.next()) |list_ptr| list_ptr.clearRetainingCapacity();
+        self.pending_variant_checks.clearRetainingCapacity();
+        self.checked_generic_fn_bodies.clearRetainingCapacity();
         self.extra.clearRetainingCapacity();
         if (self.nodes.len > STATIC_TYPE_SLOT_COUNT) {
             self.nodes.shrinkRetainingCapacity(STATIC_TYPE_SLOT_COUNT);
@@ -5750,6 +5977,83 @@ pub const InternPool = struct {
             return self.getNode(inner_sl).tag == .soa_slice_ty;
         }
         return false;
+    }
+
+    /// Interns an unsized existential `dyn Trait` or `dyn (TraitA & TraitB)` type (`ADR-31B`).
+    pub fn internDynTrait(self: *InternPool, inner_bound_ty: TypeId) !TypeId {
+        if (inner_bound_ty.isError()) return .err_ty;
+        const inner_flags = self.getFlags(inner_bound_ty);
+        const trait_sym_rhs: u32 = if (self.getTag(inner_bound_ty) == .trait_ty)
+            self.getNode(inner_bound_ty).rhs
+        else
+            0;
+        return self.internSimple(.dyn_trait_ty, .{
+            .is_copy = false,
+            .has_type_vars = inner_flags.has_type_vars,
+            .has_regions = inner_flags.has_regions,
+            .is_sized = false,
+            .is_secret = inner_flags.is_secret,
+        }, inner_bound_ty.toU32(), trait_sym_rhs);
+    }
+
+    /// Returns the inner `.dyn_trait_ty` `TypeId` when `raw_ty` unwraps to `&dyn …`, `&mut dyn …`,
+    /// `*dyn …`, or `*mut dyn …`, or `null` otherwise (`ADR-31B`).
+    pub inline fn getDynTraitInner(self: *const InternPool, raw_ty: TypeId) ?TypeId {
+        const ty = self.unwrapUnderlyingType(raw_ty);
+        if (ty.isError() or ty.isPrimitiveOrSentinel()) return null;
+        const node = self.getNode(ty);
+        if (node.tag != .ref_ty and node.tag != .mut_ref_ty and node.tag != .raw_ptr_ty) return null;
+        const pointee = self.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
+        if (pointee.isError() or pointee.isPrimitiveOrSentinel()) return null;
+        if (self.getNode(pointee).tag == .dyn_trait_ty) return pointee;
+        return null;
+    }
+
+    /// Returns `true` iff `raw_ty` unwraps to a 2-word fat pointer/reference to `dyn …` (`ADR-31B`).
+    pub inline fn isDynTraitPointee(self: *const InternPool, raw_ty: TypeId) bool {
+        return self.getDynTraitInner(raw_ty) != null;
+    }
+
+    /// Records the explicit sub-width `W` for a backed `enum E: HostInt[W]` (`ADR-31C`).
+    pub fn registerEnumSubwidth(self: *InternPool, enum_ty: TypeId, subwidth_bits: u16) !void {
+        const base_enum = self.unwrapNominalInstantiationBase(enum_ty);
+        try self.backed_enum_subwidths.put(self.allocator, base_enum.toU32(), subwidth_bits);
+    }
+
+    /// Returns the declared sub-width `W` (`1 <= W < Bits(Host)`) for `enum E: HostInt[W]`, or `null` (`ADR-31C`).
+    pub inline fn getEnumSubwidthBits(self: *const InternPool, enum_ty: TypeId) ?u16 {
+        const base_enum = self.unwrapNominalInstantiationBase(self.unwrapUnderlyingType(enum_ty));
+        return self.backed_enum_subwidths.get(base_enum.toU32());
+    }
+
+    /// Records `BitFieldInfo` (`fixed_wire_template`, `fixed_wire_mask`, `total_bits`) for `bit_field_ty` (`ADR-31C`).
+    pub fn registerBitFieldInfo(self: *InternPool, bit_field_ty: TypeId, info: BitFieldInfo) !void {
+        const base_bf = self.unwrapNominalInstantiationBase(self.unwrapUnderlyingType(bit_field_ty));
+        try self.bit_field_infos.put(self.allocator, base_bf.toU32(), info);
+    }
+
+    /// Looks up `BitFieldInfo` for `bit_field_ty`, or `null` when `bit_field_ty` is not a resolved `bit_field` (`ADR-31C`).
+    pub inline fn getBitFieldInfo(self: *const InternPool, bit_field_ty: TypeId) ?BitFieldInfo {
+        const base_bf = self.unwrapNominalInstantiationBase(self.unwrapUnderlyingType(bit_field_ty));
+        return self.bit_field_infos.get(base_bf.toU32());
+    }
+
+    /// Returns `true` when `raw_ty` resolves to the built-in `cx.meta.MetaTypeId` reflection handle (`ADR-26C`).
+    pub fn isCxMetaTypeId(self: *const InternPool, raw_ty: TypeId, sym_table: *const SymbolTable) bool {
+        const ty = self.unwrapUnderlyingType(raw_ty);
+        if (ty.isError()) return false;
+        if (ty == sym_table.reflection_mirror_types.meta_type_id_ty or
+            ty == sym_table.reflection_mirror_types.meta_id_ty)
+        {
+            return true;
+        }
+        const node = self.getNode(ty);
+        if (node.tag != .struct_ty) return false;
+        const sym_idx = SymbolIndex.fromInt(node.rhs);
+        if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return false;
+        const st_sym = sym_table.getSymbol(sym_idx).*;
+        return st_sym.flags.is_builtin and
+            (std.mem.eql(u8, st_sym.name_text, "MetaTypeId") or std.mem.eql(u8, st_sym.name_text, "MetaId"));
     }
 
     /// Interns `#soa Vec[T]` (`soa_vec_ty`, `AutoDrop` column-oriented vector).
@@ -6879,6 +7183,14 @@ pub const InternPool = struct {
                 self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 return writer.writeAll("]");
             },
+            .dyn_trait_ty => {
+                const inner_ty = TypeId.fromInt(node.lhs);
+                const needs_parens = self.getTag(inner_ty) == .user_group;
+                writer.writeAll(if (needs_parens) "dyn (" else "dyn ");
+                self.writeTypeToWriterOpts(inner_ty, sym_table, interner, writer, depth + 1, preserve_tp);
+                if (needs_parens) writer.writeAll(")");
+                return;
+            },
             else => return writer.writeAll("<type>"),
         }
     }
@@ -6890,7 +7202,25 @@ pub const InternPool = struct {
         sym_table: *const SymbolTable,
         target_layout: TargetLayout,
     ) ?WireLayoutViolation {
-        return self.explainFromBytesViolationBounded(ty, sym_table, target_layout, &NominalTypeSubst.EMPTY, 0);
+        return self.explainFromBytesViolationBounded(ty, sym_table, target_layout, &NominalTypeSubst.EMPTY, .none, 0);
+    }
+
+    /// Returns `null` if `ty` satisfies `FromBytes` and all non-ZST struct fields are visible to `caller_file_id` (`ADR-31A`).
+    pub fn explainFromBytesViolationForFile(
+        self: *const InternPool,
+        ty: TypeId,
+        sym_table: *const SymbolTable,
+        target_layout: TargetLayout,
+        caller_file_id: FileId,
+    ) ?WireLayoutViolation {
+        return self.explainFromBytesViolationBounded(
+            ty,
+            sym_table,
+            target_layout,
+            &NominalTypeSubst.EMPTY,
+            caller_file_id,
+            0,
+        );
     }
 
     /// Returns `true` if every possible bit pattern of `ty` is a valid, non-secret, `Copy` value (`DR-20` `D-01`).
@@ -6903,13 +7233,14 @@ pub const InternPool = struct {
         return self.explainFromBytesViolation(ty, sym_table, target_layout) == null;
     }
 
-    /// Depth-bounded helper for `explainFromBytesViolation` with generic nominal substitution `subst`.
+    /// Depth-bounded helper for `explainFromBytesViolation` with generic nominal substitution `subst` and `caller_file_id`.
     fn explainFromBytesViolationBounded(
         self: *const InternPool,
         raw_ty: TypeId,
         sym_table: *const SymbolTable,
         target_layout: TargetLayout,
         subst: *const NominalTypeSubst,
+        caller_file_id: FileId,
         depth: u32,
     ) ?WireLayoutViolation {
         const ty = subst.resolve(raw_ty);
@@ -6955,6 +7286,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         subst,
+                        caller_file_id,
                         depth + 1,
                     );
                 }
@@ -6968,6 +7300,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 )) |violation| {
                     return violation;
@@ -6995,6 +7328,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7007,6 +7341,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7065,6 +7400,7 @@ pub const InternPool = struct {
                             sym_table,
                             target_layout,
                             subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return .{
@@ -7092,6 +7428,11 @@ pub const InternPool = struct {
                     return .{ .reason = .secret_type, .field_name = bf_sym.name_text };
                 }
                 if (bf_sym.target_scope.isNone()) return null;
+                if (self.getBitFieldInfo(ty)) |bf_info| {
+                    if (bf_info.has_reserved_padding or bf_info.has_nonzero_wire_template or bf_info.fixed_wire_mask != 0) {
+                        return .{ .reason = .invalid_bit_patterns, .field_name = bf_sym.name_text };
+                    }
+                }
                 var total_bits: u32 = 0;
                 for (sym_table.getScopeMembers(bf_sym.target_scope)) |mem_idx| {
                     const mem_sym = sym_table.getSymbol(mem_idx).*;
@@ -7145,6 +7486,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         subst,
+                        caller_file_id,
                         depth + 1,
                     )) |violation| {
                         return .{
@@ -7164,6 +7506,14 @@ pub const InternPool = struct {
                     return .{ .reason = .invalid_bit_patterns };
                 }
                 const st_sym = sym_table.getSymbol(sym_idx).*;
+                if (ty == sym_table.reflection_mirror_types.meta_type_id_ty or
+                    ty == sym_table.reflection_mirror_types.meta_id_ty or
+                    (st_sym.flags.is_builtin and
+                        (std.mem.eql(u8, st_sym.name_text, "MetaTypeId") or
+                            std.mem.eql(u8, st_sym.name_text, "MetaId"))))
+                {
+                    return .{ .reason = .indirection_or_handle, .field_name = st_sym.name_text };
+                }
                 if (st_sym.contract_flags.is_secret) {
                     return .{ .reason = .secret_type, .field_name = st_sym.name_text };
                 }
@@ -7178,7 +7528,7 @@ pub const InternPool = struct {
                 if (is_decl_order) {
                     for (members) |mem_idx| {
                         const mem_sym = sym_table.getSymbol(mem_idx).*;
-                        if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                         const f_layout = computeTypeLayoutBounded(
                             self,
                             sym_table,
@@ -7192,11 +7542,21 @@ pub const InternPool = struct {
                         else
                             f_layout.align_bytes;
                         const aligned_off = alignUpU64(cur_offset, eff_align);
+                        if (f_layout.byte_size > 0 and !caller_file_id.isNone() and
+                            !sym_table.isMemberVisibleFromFile(sym_idx, mem_idx, caller_file_id))
+                        {
+                            return .{
+                                .reason = .inaccessible_private_field,
+                                .byte_offset = aligned_off,
+                                .field_name = mem_sym.name_text,
+                            };
+                        }
                         if (self.explainFromBytesViolationBounded(
                             mem_sym.type_id,
                             sym_table,
                             target_layout,
                             active_subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return .{
@@ -7213,7 +7573,7 @@ pub const InternPool = struct {
                 var rank_mask: u64 = 0;
                 for (members) |mem_idx| {
                     const mem_sym = sym_table.getSymbol(mem_idx).*;
-                    if (mem_sym.kind != .field_sym) continue;
+                    if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                     const f_layout = computeTypeLayoutBounded(
                         self,
                         sym_table,
@@ -7238,7 +7598,7 @@ pub const InternPool = struct {
                     rank_mask &= ~(@as(u64, 1) << top_rank);
                     for (members) |mem_idx| {
                         const mem_sym = sym_table.getSymbol(mem_idx).*;
-                        if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                         const f_layout = computeTypeLayoutBounded(
                             self,
                             sym_table,
@@ -7259,11 +7619,21 @@ pub const InternPool = struct {
                             @intFromBool(has_niche);
                         if (rank != top_rank) continue;
                         const aligned_off = alignUpU64(cur_offset, f_layout.align_bytes);
+                        if (f_layout.byte_size > 0 and !caller_file_id.isNone() and
+                            !sym_table.isMemberVisibleFromFile(sym_idx, mem_idx, caller_file_id))
+                        {
+                            return .{
+                                .reason = .inaccessible_private_field,
+                                .byte_offset = aligned_off,
+                                .field_name = mem_sym.name_text,
+                            };
+                        }
                         if (self.explainFromBytesViolationBounded(
                             mem_sym.type_id,
                             sym_table,
                             target_layout,
                             active_subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return .{
@@ -7298,6 +7668,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         active_subst,
+                        caller_file_id,
                         depth + 1,
                     )) |sub_v| {
                         return .{
@@ -7320,6 +7691,9 @@ pub const InternPool = struct {
                     return .{ .reason = .secret_type, .field_name = enum_sym.name_text };
                 }
                 if (self.getEnumBackingIntType(ty)) |backing_int_ty| {
+                    if (self.getEnumSubwidthBits(ty) != null) {
+                        return .{ .reason = .invalid_bit_patterns, .field_name = enum_sym.name_text };
+                    }
                     const backing_bits = getTargetPrimitiveIntBits(
                         self.unwrapUnderlyingType(backing_int_ty),
                         target_layout,
@@ -7336,6 +7710,12 @@ pub const InternPool = struct {
                 }
                 return null;
             },
+            .type_param, .bind_once_group_var, .bind_many_any_var => {
+                if (isTypeGroupSubsetWithSymbols(self, sym_table, TypeId.fromInt(node.lhs), .group_from_bytes, depth + 1)) {
+                    return null;
+                }
+                return .{ .reason = .invalid_bit_patterns };
+            },
             else => return .{ .reason = .invalid_bit_patterns },
         }
     }
@@ -7347,7 +7727,25 @@ pub const InternPool = struct {
         sym_table: *const SymbolTable,
         target_layout: TargetLayout,
     ) ?WireLayoutViolation {
-        return self.explainIntoBytesViolationBounded(ty, sym_table, target_layout, &NominalTypeSubst.EMPTY, 0);
+        return self.explainIntoBytesViolationBounded(ty, sym_table, target_layout, &NominalTypeSubst.EMPTY, .none, 0);
+    }
+
+    /// Returns `null` if `ty` satisfies `IntoBytes` and all non-ZST struct fields are visible to `caller_file_id` (`ADR-31A`).
+    pub fn explainIntoBytesViolationForFile(
+        self: *const InternPool,
+        ty: TypeId,
+        sym_table: *const SymbolTable,
+        target_layout: TargetLayout,
+        caller_file_id: FileId,
+    ) ?WireLayoutViolation {
+        return self.explainIntoBytesViolationBounded(
+            ty,
+            sym_table,
+            target_layout,
+            &NominalTypeSubst.EMPTY,
+            caller_file_id,
+            0,
+        );
     }
 
     /// Returns `true` if `ty` has initialized, non-secret, pointer-free bytes (`DR-20` `D-01`).
@@ -7360,13 +7758,14 @@ pub const InternPool = struct {
         return self.explainIntoBytesViolation(ty, sym_table, target_layout) == null;
     }
 
-    /// Depth-bounded helper for `explainIntoBytesViolation` with generic nominal substitution `subst`.
+    /// Depth-bounded helper for `explainIntoBytesViolation` with generic nominal substitution `subst` and `caller_file_id`.
     fn explainIntoBytesViolationBounded(
         self: *const InternPool,
         raw_ty: TypeId,
         sym_table: *const SymbolTable,
         target_layout: TargetLayout,
         subst: *const NominalTypeSubst,
+        caller_file_id: FileId,
         depth: u32,
     ) ?WireLayoutViolation {
         const ty = subst.resolve(raw_ty);
@@ -7411,6 +7810,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         subst,
+                        caller_file_id,
                         depth + 1,
                     );
                 }
@@ -7419,6 +7819,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7434,6 +7835,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7459,6 +7861,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7471,6 +7874,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 );
             },
@@ -7483,6 +7887,7 @@ pub const InternPool = struct {
                     sym_table,
                     target_layout,
                     subst,
+                    caller_file_id,
                     depth + 1,
                 )) |elem_v| {
                     return elem_v;
@@ -7595,6 +8000,7 @@ pub const InternPool = struct {
                             sym_table,
                             target_layout,
                             subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return .{
@@ -7631,6 +8037,14 @@ pub const InternPool = struct {
                     return .{ .reason = .invalid_bit_patterns };
                 }
                 const st_sym = sym_table.getSymbol(sym_idx).*;
+                if (ty == sym_table.reflection_mirror_types.meta_type_id_ty or
+                    ty == sym_table.reflection_mirror_types.meta_id_ty or
+                    (st_sym.flags.is_builtin and
+                        (std.mem.eql(u8, st_sym.name_text, "MetaTypeId") or
+                            std.mem.eql(u8, st_sym.name_text, "MetaId"))))
+                {
+                    return .{ .reason = .indirection_or_handle, .field_name = st_sym.name_text };
+                }
                 if (st_sym.contract_flags.is_secret) {
                     return .{ .reason = .secret_type, .field_name = st_sym.name_text };
                 }
@@ -7647,7 +8061,7 @@ pub const InternPool = struct {
                 if (is_decl_order) {
                     for (members) |mem_idx| {
                         const mem_sym = sym_table.getSymbol(mem_idx).*;
-                        if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                         const f_layout = computeTypeLayoutBounded(
                             self,
                             sym_table,
@@ -7663,11 +8077,21 @@ pub const InternPool = struct {
                         const eff_log2: u8 = @intCast(std.math.log2_int(u32, @max(eff_align, 1)));
                         if (eff_log2 > max_align_log2) max_align_log2 = eff_log2;
                         const aligned_off = alignUpU64(cur_offset, eff_align);
+                        if (f_layout.byte_size > 0 and !caller_file_id.isNone() and
+                            !sym_table.isMemberVisibleFromFile(sym_idx, mem_idx, caller_file_id))
+                        {
+                            return .{
+                                .reason = .inaccessible_private_field,
+                                .byte_offset = aligned_off,
+                                .field_name = mem_sym.name_text,
+                            };
+                        }
                         if (self.explainIntoBytesViolationBounded(
                             mem_sym.type_id,
                             sym_table,
                             target_layout,
                             active_subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return .{
@@ -7691,7 +8115,7 @@ pub const InternPool = struct {
                     var rank_mask: u64 = 0;
                     for (members) |mem_idx| {
                         const mem_sym = sym_table.getSymbol(mem_idx).*;
-                        if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                         const f_layout = computeTypeLayoutBounded(
                             self,
                             sym_table,
@@ -7718,7 +8142,7 @@ pub const InternPool = struct {
                         rank_mask &= ~(@as(u64, 1) << top_rank);
                         for (members) |mem_idx| {
                             const mem_sym = sym_table.getSymbol(mem_idx).*;
-                            if (mem_sym.kind != .field_sym) continue;
+                            if (mem_sym.kind != .field_sym or mem_sym.flags.is_cfg_disabled) continue;
                             const f_layout = computeTypeLayoutBounded(
                                 self,
                                 sym_table,
@@ -7739,11 +8163,21 @@ pub const InternPool = struct {
                                 @intFromBool(has_niche);
                             if (rank != top_rank) continue;
                             const aligned_off = alignUpU64(cur_offset, f_layout.align_bytes);
+                            if (f_layout.byte_size > 0 and !caller_file_id.isNone() and
+                                !sym_table.isMemberVisibleFromFile(sym_idx, mem_idx, caller_file_id))
+                            {
+                                return .{
+                                    .reason = .inaccessible_private_field,
+                                    .byte_offset = aligned_off,
+                                    .field_name = mem_sym.name_text,
+                                };
+                            }
                             if (self.explainIntoBytesViolationBounded(
                                 mem_sym.type_id,
                                 sym_table,
                                 target_layout,
                                 active_subst,
+                                caller_file_id,
                                 depth + 1,
                             )) |sub_v| {
                                 return .{
@@ -7791,6 +8225,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         subst,
+                        caller_file_id,
                         depth + 1,
                     );
                 }
@@ -7816,6 +8251,7 @@ pub const InternPool = struct {
                         sym_table,
                         target_layout,
                         active_subst,
+                        caller_file_id,
                         depth + 1,
                     )) |sub_v| {
                         return .{
@@ -7860,6 +8296,7 @@ pub const InternPool = struct {
                             sym_table,
                             target_layout,
                             active_subst,
+                            caller_file_id,
                             depth + 1,
                         )) |sub_v| {
                             return sub_v;
@@ -7876,6 +8313,12 @@ pub const InternPool = struct {
                     };
                 }
                 return null;
+            },
+            .type_param, .bind_once_group_var, .bind_many_any_var => {
+                if (isTypeGroupSubsetWithSymbols(self, sym_table, TypeId.fromInt(node.lhs), .group_into_bytes, depth + 1)) {
+                    return null;
+                }
+                return .{ .reason = .invalid_bit_patterns };
             },
             else => return .{ .reason = .invalid_bit_patterns },
         }
@@ -7975,7 +8418,7 @@ pub const NominalTypeSubst = struct {
         while (step < self.len) : (step += 1) {
             var has_matched = false;
             for (0..self.len) |i| {
-                if (self.const_syms[i] != .empty and self.const_syms[i] == cur_sym) {
+                if (self.const_syms[i] != .empty and !self.const_syms[i].isNone() and self.const_syms[i] == cur_sym) {
                     const bound_node = pool.getNode(self.vals[i]);
                     if (bound_node.tag == .array_ty) {
                         if ((bound_node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0) {
@@ -8028,7 +8471,7 @@ pub const NominalTypeSubst = struct {
         var subst_map: SubstitutionMap = .{};
         defer subst_map.deinit(allocator);
         for (0..self.len) |i| {
-            if (self.const_syms[i] != .empty) {
+            if (self.const_syms[i] != .empty and !self.const_syms[i].isNone()) {
                 const len_key = try pool.internSymbolicArray(.unit_ty, self.const_syms[i], false);
                 try subst_map.put(
                     allocator,
@@ -8550,6 +8993,414 @@ pub inline fn isStdCoreOrBuiltinSymbol(sym_table: *const SymbolTable, sym: Symbo
     return sym.flags.is_builtin or sym_table.getFilePackageId(sym.decl_span.file_id) == .std_core;
 }
 
+/// Returns `true` when `sym` is a built-in / `.std_core` container or a standalone Stage-0 unit-test mock (`core` unmounted).
+pub inline fn isStdCoreOrStandaloneMockContainer(sym_table: *const SymbolTable, sym: SymbolRecord) bool {
+    return isStdCoreOrBuiltinSymbol(sym_table, sym) or sym_table.core_kernel_files.count() == 0;
+}
+
+/// Returns `true` if `raw_ty` or any transitive aggregate/variant field contains `cx.meta.MetaTypeId` (`ADR-26C`).
+pub fn poolContainsCxMetaTypeId(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    raw_ty: TypeId,
+    depth: u32,
+) bool {
+    return poolContainsCxMetaTypeIdBounded(pool, sym_table, raw_ty, &NominalTypeSubst.EMPTY, depth);
+}
+
+/// Bounded zero-allocation helper traversing composites, variants, and nominal fields for `MetaTypeId`.
+fn poolContainsCxMetaTypeIdBounded(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    raw_ty: TypeId,
+    subst: *const NominalTypeSubst,
+    depth: u32,
+) bool {
+    const resolved_raw = subst.resolve(raw_ty);
+    if (resolved_raw.isError() or depth >= MAX_TYPE_DEPTH) return false;
+    if (pool.isCxMetaTypeId(resolved_raw, sym_table)) return true;
+    const ty = pool.unwrapUnderlyingType(resolved_raw);
+    if (ty.isError() or ty.isPrimitiveOrSentinel() or ty.isBuiltinGroup()) return false;
+    if (pool.isCxMetaTypeId(ty, sym_table)) return true;
+
+    const node = pool.getNode(ty);
+    return switch (node.tag) {
+        .distinct_ty => poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(node.lhs), subst, depth + 1),
+        .refined_ty => if (pool.getRefinementBounds(ty)) |bounds|
+            poolContainsCxMetaTypeIdBounded(pool, sym_table, bounds.base_ty, subst, depth + 1)
+        else
+            false,
+        .array_ty, .soa_array_ty => if ((node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0 and node.rhs == 0)
+            false
+        else
+            poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(node.lhs), subst, depth + 1),
+        .optional_ty => poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(node.lhs), subst, depth + 1),
+        .result_ty => poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(node.lhs), subst, depth + 1) or
+            poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(node.rhs), subst, depth + 1),
+        .tuple_ty => blk: {
+            for (pool.getTupleElements(ty)) |raw_elem| {
+                if (poolContainsCxMetaTypeIdBounded(pool, sym_table, TypeId.fromInt(raw_elem), subst, depth + 1)) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .struct_ty, .union_ty => blk: {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) break :blk false;
+            const nom_sym = sym_table.getSymbol(sym_idx).*;
+            if (nom_sym.target_scope.isNone()) break :blk false;
+            const child_subst = NominalTypeSubst.fromNominal(pool, sym_table, ty, nom_sym, subst);
+            const active_subst = if (child_subst.len > 0) &child_subst else subst;
+            for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if (mem_sym.kind != .field_sym) continue;
+                if (poolContainsCxMetaTypeIdBounded(pool, sym_table, mem_sym.type_id, active_subst, depth + 1)) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .enum_ty => blk: {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) break :blk false;
+            const enum_sym = sym_table.getSymbol(sym_idx).*;
+            if (enum_sym.target_scope.isNone()) break :blk false;
+            const child_subst = NominalTypeSubst.fromNominal(pool, sym_table, ty, enum_sym, subst);
+            const active_subst = if (child_subst.len > 0) &child_subst else subst;
+            for (sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                const var_sym = sym_table.getSymbol(mem_idx).*;
+                if (var_sym.kind != .enum_variant_sym) continue;
+                if (!var_sym.target_scope.isNone()) {
+                    for (sym_table.getScopeMembers(var_sym.target_scope)) |f_idx| {
+                        const f_sym = sym_table.getSymbol(f_idx).*;
+                        if (f_sym.kind != .field_sym) continue;
+                        if (poolContainsCxMetaTypeIdBounded(pool, sym_table, f_sym.type_id, active_subst, depth + 1)) {
+                            break :blk true;
+                        }
+                    }
+                } else if (var_sym.type_id != .unit_ty and !var_sym.type_id.isError()) {
+                    if (poolContainsCxMetaTypeIdBounded(pool, sym_table, var_sym.type_id, active_subst, depth + 1)) {
+                        break :blk true;
+                    }
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns `true` if `src_base -> dst_base` is a statically lossless scalar conversion (`ADR-31A`).
+pub fn isLosslessModalScalarCastWithPool(pool: *const InternPool, src_base: TypeId, dst_base: TypeId) bool {
+    if (isPortableLosslessIntCast(src_base, dst_base)) return true;
+    if (src_base == .bool_ty and dst_base.isIntegerPrimitive()) return true;
+    if (src_base == .u8_ty and dst_base == .char_ty) return true;
+    if (src_base == .char_ty and
+        (dst_base == .u32_ty or dst_base == .u64_ty or dst_base == .u128_ty or
+            dst_base == .usize_ty or dst_base == .i64_ty or dst_base == .i128_ty))
+    {
+        return true;
+    }
+    if (pool.getTag(src_base) == .enum_ty) {
+        if (pool.getEnumBackingIntType(src_base)) |backing_int| {
+            if (pool.getEnumSubwidthBits(src_base)) |sub_w| {
+                if (intMeta(backing_int)) |bm| {
+                    if (intMeta(dst_base)) |dm| {
+                        if (!bm.is_signed) {
+                            return (!dm.is_signed and sub_w <= dm.min_bits) or
+                                (dm.is_signed and sub_w < dm.min_bits);
+                        }
+                        return dm.is_signed and sub_w <= dm.min_bits;
+                    }
+                }
+            }
+            if (isPortableLosslessIntCast(backing_int, dst_base)) return true;
+        }
+    }
+    if (src_base == .f32_ty and dst_base == .f64_ty) return true;
+    if (dst_base == .f32_ty and
+        (src_base == .u8_ty or src_base == .u16_ty or src_base == .i8_ty or src_base == .i16_ty))
+    {
+        return true;
+    }
+    if (dst_base == .f64_ty and
+        (src_base == .u8_ty or src_base == .u16_ty or src_base == .u32_ty or
+            src_base == .i8_ty or src_base == .i16_ty or src_base == .i32_ty))
+    {
+        return true;
+    }
+    return false;
+}
+
+/// Validates a concrete specialized modal cast (`as` / `as%` / `as|` / `as?`) against `ADR-31A` & `ADR-31C`.
+pub fn checkConcreteModalCastWithPool(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    target_layout: TargetLayout,
+    cast_mode: syntax_arenas.CastMode,
+    conc_src: TypeId,
+    conc_dst: TypeId,
+    const_int_val: ?i128,
+) ?ConcreteModalCastFailure {
+    if (conc_src.isError() or conc_dst.isError()) return null;
+    if (pool.getFlags(conc_src).is_secret and !pool.getFlags(conc_dst).is_secret) {
+        return .{
+            .code = .e0405_distinct_type_mixing,
+            .message = "cannot strip `@secret` classification via instantiated modal cast",
+            .label = "`@secret` taint cannot be removed with `as`",
+        };
+    }
+
+    const dst_unwrapped = pool.unwrapUnderlyingType(conc_dst);
+    const dst_base = pool.unwrapRefinementBase(dst_unwrapped);
+    if (dst_unwrapped != dst_base) {
+        return .{
+            .code = .e0406_range_refinement_violation,
+            .message = "cannot cast into range-refined type via `as`",
+            .label = "`as` cannot bypass range refinement predicate",
+        };
+    }
+
+    if (conc_src == .untyped_int_ty) {
+        if (dst_base.isIntegerPrimitive()) {
+            if (cast_mode == .lossless) {
+                if (const_int_val) |lit_val| {
+                    if (getTargetPrimitiveIntBounds(dst_base, target_layout)) |bounds| {
+                        if (lit_val < bounds.min_val or lit_val > bounds.max_val) {
+                            return .{
+                                .code = .e0502_integer_constant_overflow,
+                                .message = "integer literal overflows instantiated modal `as` target type (`ADR-31A`)",
+                                .label = "literal value is out of range for instantiated integer type",
+                            };
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+        if (dst_base.isFloatPrimitive()) return null;
+    } else if (conc_src == .untyped_float_ty) {
+        if (dst_base.isFloatPrimitive()) return null;
+        if (dst_base.isIntegerPrimitive() and (cast_mode == .saturate or cast_mode == .checked)) return null;
+    }
+
+    const mat_src = switch (conc_src) {
+        .untyped_int_ty => TypeId.i32_ty,
+        .untyped_float_ty => TypeId.f64_ty,
+        else => conc_src,
+    };
+    const src_unwrapped = pool.unwrapUnderlyingType(mat_src);
+    const src_base = pool.unwrapRefinementBase(src_unwrapped);
+    const src_tag = pool.getTag(src_base);
+    const dst_tag = pool.getTag(dst_base);
+
+    if (poolContainsCxMetaTypeId(pool, sym_table, dst_base, 0) or pool.isCxMetaTypeId(src_base, sym_table)) {
+        return .{
+            .code = .e0452_invalid_ptr_or_bit_cast,
+            .message = "cannot forge or convert `cx.meta.MetaTypeId` via modal cast (`ADR-26C` / `ADR-31A`)",
+            .label = "`MetaTypeId` handles can only be obtained via `@type_info[T]().id`",
+        };
+    }
+
+    const is_src_ptr_or_ref = (src_tag == .raw_ptr_ty or src_tag == .ref_ty or src_tag == .mut_ref_ty);
+    const is_dst_raw_ptr = (dst_tag == .raw_ptr_ty);
+    if (is_src_ptr_or_ref or is_dst_raw_ptr) {
+        if (dst_tag == .ref_ty or dst_tag == .mut_ref_ty) {
+            return .{
+                .code = .e0401_type_mismatch,
+                .message = "cannot construct a safe reference via modal cast",
+                .label = "safe references cannot be forged via `as`",
+            };
+        }
+        if (is_src_ptr_or_ref and is_dst_raw_ptr and cast_mode == .lossless) {
+            if (src_base == dst_base) return null;
+            const src_node = pool.getNode(src_base);
+            const dst_node = pool.getNode(dst_base);
+            const src_pt = pool.unwrapUnderlyingType(TypeId.fromInt(src_node.lhs));
+            const dst_pt = pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+            const is_src_mut = if (src_tag == .raw_ptr_ty) (src_node.rhs != 0) else (src_tag == .mut_ref_ty);
+            const is_dst_mut = (dst_node.rhs != 0);
+            if ((is_src_mut or !is_dst_mut) and (src_pt == dst_pt or dst_pt == .opaque_ty)) return null;
+        }
+        return .{
+            .code = .e0452_invalid_ptr_or_bit_cast,
+            .message = "pointer and provenance casts cannot use modal `as` (`ADR-31A`); use `.cast[U]()`, `.addr()`, or `.from_addr(…)`",
+            .label = "retired pointer `as` cast here",
+        };
+    }
+
+    const is_forbidden_builtin_dst = dst_base == .source_loc_ty or
+        dst_base == .fmt_args_ty or
+        dst_base == .fmt_spec_ty or
+        dst_base == .opaque_ty or
+        dst_base == .never_ty or
+        dst_base == .bencher_ty;
+    if (is_forbidden_builtin_dst or
+        dst_tag == .ref_ty or
+        dst_tag == .mut_ref_ty or
+        dst_tag == .closure_ty or
+        dst_tag == .trait_ty or
+        dst_tag == .dyn_trait_ty)
+    {
+        return .{
+            .code = .e0401_type_mismatch,
+            .message = "invalid destination type for modal cast",
+            .label = "cannot cast to this target type",
+        };
+    }
+
+    if (src_base == dst_base) return null;
+
+    if (src_tag == .bit_field_ty) {
+        if (cast_mode != .lossless) {
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "`bit_field` extraction requires lossless `as` to its declared backing type (`ADR-31C`)",
+                .label = "invalid modal cast on `bit_field`",
+            };
+        }
+        const bf_base = pool.unwrapNominalInstantiationBase(src_base);
+        const backing_ty = pool.unwrapUnderlyingType(TypeId.fromInt(pool.getNode(bf_base).lhs));
+        if (dst_base != backing_ty) {
+            return if (dst_base.isIntegerPrimitive()) .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "`bit_field` can only be cast via `as` to its exact declared backing type (`ADR-31C`)",
+                .label = "target integer width does not match `bit_field` backing type",
+            } else .{
+                .code = .e0423_invalid_bitfield_or_enum_cast,
+                .message = "`bit_field` can only be cast via `as` to its exact declared backing type (`ADR-31C`)",
+                .label = "target type does not match `bit_field` backing type",
+            };
+        }
+        return null;
+    }
+    if (dst_tag == .bit_field_ty) {
+        if (cast_mode != .lossless) {
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "casting into `bit_field` requires lossless `as` from its exact backing type (`ADR-31C`)",
+                .label = "invalid modal cast into `bit_field`",
+            };
+        }
+        const bf_base = pool.unwrapNominalInstantiationBase(dst_base);
+        const backing_ty = pool.unwrapUnderlyingType(TypeId.fromInt(pool.getNode(bf_base).lhs));
+        if (pool.getBitFieldInfo(dst_base)) |bf_info| {
+            if (bf_info.has_reserved_padding or bf_info.has_nonzero_wire_template or bf_info.fixed_wire_template != 0) {
+                return .{
+                    .code = .e0451_invalid_modal_cast,
+                    .message = "cannot construct `bit_field` with reserved `_: W = Val` padding via modal `as` (`ADR-31C`)",
+                    .label = "raw integer cast would bypass reserved `bit_field` padding / wire template invariants",
+                };
+            }
+        }
+        if (src_base != backing_ty) {
+            return if (src_base.isIntegerPrimitive()) .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "value cast via `as` to `bit_field` must match its exact declared backing type (`ADR-31C`)",
+                .label = "source integer width does not match `bit_field` backing type",
+            } else .{
+                .code = .e0423_invalid_bitfield_or_enum_cast,
+                .message = "value cast via `as` to `bit_field` must match its exact declared backing type (`ADR-31C`)",
+                .label = "source type does not match `bit_field` backing type",
+            };
+        }
+        return null;
+    }
+
+    const is_src_modal_domain = src_base.isIntegerPrimitive() or src_base.isFloatPrimitive() or
+        src_base == .bool_ty or src_base == .char_ty or src_tag == .enum_ty;
+    const is_dst_modal_domain = dst_base.isIntegerPrimitive() or dst_base.isFloatPrimitive() or
+        dst_base == .char_ty or dst_tag == .enum_ty;
+    if (!is_src_modal_domain or !is_dst_modal_domain) {
+        return .{
+            .code = .e0401_type_mismatch,
+            .message = "modal cast requires numeric, `bool`, `char`, or integer-backed `enum` operands (`ADR-31A`)",
+            .label = "type cannot participate in modal cast",
+        };
+    }
+    if (src_tag == .enum_ty and pool.getEnumBackingIntType(src_base) == null) {
+        return .{
+            .code = .e0423_invalid_bitfield_or_enum_cast,
+            .message = "cannot cast unbacked or payload-bearing `enum` to an integer; add `: Int` backing type",
+            .label = "`enum` lacks an explicit integer backing type",
+        };
+    }
+    if (dst_tag == .enum_ty and pool.getEnumBackingIntType(dst_base) == null) {
+        return .{
+            .code = .e0423_invalid_bitfield_or_enum_cast,
+            .message = "cannot cast integer to unbacked or payload-bearing `enum`; add `: Int` backing type",
+            .label = "`enum` lacks an explicit integer backing type",
+        };
+    }
+
+    const is_lossless = isLosslessModalScalarCastWithPool(pool, src_base, dst_base);
+    switch (cast_mode) {
+        .lossless => {
+            if (is_lossless) return null;
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "lossy or narrowing conversion is forbidden with `as` (`ADR-31A`); use `as%`, `as|`, or `as?`",
+                .label = "narrowing or sign-losing cast requires explicit modal operator",
+            };
+        },
+        .trunc_wrap => {
+            if (is_lossless) return null;
+            const eff_src = if (src_tag == .enum_ty)
+                (pool.getEnumBackingIntType(src_base) orelse src_base)
+            else
+                src_base;
+            if (intMeta(eff_src)) |sm| {
+                if (intMeta(dst_base)) |dm| {
+                    const is_cwe195 = sm.is_signed and !dm.is_signed and
+                        !((sm.min_bits != sm.max_bits) and (dm.min_bits != dm.max_bits)) and
+                        sm.min_bits < dm.max_bits;
+                    if (!is_cwe195) return null;
+                } else if (dst_base == .f32_ty and sm.max_bits >= 32) {
+                    return null;
+                } else if (dst_base == .f64_ty and sm.max_bits >= 64) {
+                    return null;
+                }
+            } else if (src_base == .f64_ty and dst_base == .f32_ty) {
+                return null;
+            }
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "invalid modular/truncating `as%` conversion (`ADR-31A`); " ++
+                    "`CWE-195` sign-extending widenings and float-to-int require explicit casts",
+                .label = "forbidden `as%` conversion here",
+            };
+        },
+        .saturate => {
+            if (is_lossless) return null;
+            if (((src_base.isIntegerPrimitive() or src_base.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                (src_base == .f64_ty and dst_base == .f32_ty))
+            {
+                return null;
+            }
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "invalid saturating `as|` conversion (`ADR-31A`)",
+                .label = "saturating `as|` requires numeric source and integer or `f32` target",
+            };
+        },
+        .checked => {
+            if (is_lossless) return null;
+            const is_ok = ((src_base.isIntegerPrimitive() or src_base.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                (src_base == .f64_ty and dst_base == .f32_ty) or
+                (src_base.isIntegerPrimitive() and dst_base == .char_ty) or
+                (src_base.isIntegerPrimitive() and dst_tag == .enum_ty and
+                    pool.getEnumBackingIntType(dst_base) != null);
+            if (is_ok) return null;
+            return .{
+                .code = .e0451_invalid_modal_cast,
+                .message = "invalid checked `as?` conversion (`ADR-31A`)",
+                .label = "checked `as?` is not supported between these types",
+            };
+        },
+    }
+}
+
 /// Returns `true` when `sym_idx` resolves to `over_uninit` on `.std_core` `OutBuf`, `BufReader`, or `BufWriter`.
 pub fn isStdUninitBackingBorrowCtor(sym_table: *const SymbolTable, sym_idx: SymbolIndex) bool {
     var cur = sym_idx;
@@ -9043,14 +9894,19 @@ fn classifyOwnershipTierCore(
                 break :blk if (pool.getFlags(ty).has_drop) .auto_drop_tier else .copy_tier;
             }
             const nom_sym = sym_table.getSymbol(sym_idx).*;
-            if (nom_sym.contract_flags.is_linear or LINEAR_BUILTIN_TYPE_MAP.has(nom_sym.name_text)) {
+            const is_std_or_builtin = isStdCoreOrBuiltinSymbol(sym_table, nom_sym);
+            const is_std_or_mock_linear = is_std_or_builtin or
+                (sym_table.core_kernel_files.count() == 0 and !std.mem.eql(u8, nom_sym.name_text, "OwnPtr"));
+            if (nom_sym.contract_flags.is_linear or
+                (is_std_or_mock_linear and LINEAR_BUILTIN_TYPE_MAP.has(nom_sym.name_text)))
+            {
                 break :blk .linear_tier;
             }
-            if (COPY_BUILTIN_NOMINAL_MAP.has(nom_sym.name_text)) {
+            if (is_std_or_builtin and COPY_BUILTIN_NOMINAL_MAP.has(nom_sym.name_text)) {
                 break :blk .copy_tier;
             }
             var max_tier: OwnershipTier = .copy_tier;
-            if (AUTO_DROP_CONTAINER_MAP.has(nom_sym.name_text) or
+            if ((isStdCoreOrStandaloneMockContainer(sym_table, nom_sym) and AUTO_DROP_CONTAINER_MAP.has(nom_sym.name_text)) or
                 pool.getFlags(ty).has_drop or
                 hasNominalDropTraitImpl(sym_table, ty, nom_sym.type_id, nom_sym.target_scope))
             {
@@ -9295,7 +10151,10 @@ pub fn evalStaticImplements(
     if (bound_node.tag == .user_group) {
         return satisfiesGroup(pool, sym_table, target_layout, target_ty, bound_ty);
     }
-    if (bound_node.tag == .trait_ty or bound_node.tag == .dyn_trait_ty) {
+    if (bound_node.tag == .dyn_trait_ty) {
+        return evalStaticImplements(pool, sym_table, target_layout, target_ty, TypeId.fromInt(bound_node.lhs));
+    }
+    if (bound_node.tag == .trait_ty) {
         const trait_sym_idx = SymbolIndex.fromInt(bound_node.rhs);
         if (!trait_sym_idx.isNone() and trait_sym_idx.asInt() < sym_table.symbols.items.len) {
             const bound_trait_sym = sym_table.getSymbol(trait_sym_idx).*;
@@ -9790,7 +10649,7 @@ pub fn resolveConcreteTraitMethodImpl(
                 }
                 return .{
                     .impl_sym_idx = direct_impl,
-                    .impl_def_id = impl_sym.def_id,
+                    .impl_def_id = if (!impl_sym.def_id.isNone()) impl_sym.def_id else impl_sym.owner_def_id,
                     .type_args_len = t_len,
                 };
             }
@@ -9830,7 +10689,7 @@ pub fn resolveConcreteTraitMethodImpl(
             }
             return .{
                 .impl_sym_idx = impl_sym_idx,
-                .impl_def_id = impl_sym.def_id,
+                .impl_def_id = if (!impl_sym.def_id.isNone()) impl_sym.def_id else impl_sym.owner_def_id,
                 .type_args_len = t_len,
             };
         }
@@ -9878,7 +10737,7 @@ pub fn resolveConcreteTraitMethodImpl(
             if (!all_bound) continue;
             return .{
                 .impl_sym_idx = cand_idx,
-                .impl_def_id = cand_sym.def_id,
+                .impl_def_id = if (!cand_sym.def_id.isNone()) cand_sym.def_id else cand_sym.owner_def_id,
                 .type_args_len = @intCast(param_count),
             };
         }
@@ -10311,7 +11170,9 @@ fn checkGroupSatisfactionBounded(
             const exact_ty = TypeId.fromInt(exact_raw);
             if (unwrapped_refinement == exact_ty) return .matched_exact;
             const exact_tag = pool.getTag(exact_ty);
-            if (exact_ty.isBuiltinGroup() or exact_tag == .user_group or exact_tag == .tilde_approx) {
+            if (exact_ty.isBuiltinGroup() or exact_tag == .user_group or
+                exact_tag == .tilde_approx or exact_tag == .trait_ty)
+            {
                 const sub_res = checkGroupSatisfactionBounded(
                     pool,
                     sym_table,
@@ -10842,6 +11703,8 @@ pub const TypeChecker = struct {
     comptime_boundary_scope_depth: u16 = 0,
     /// Nesting depth of `comptime if` / `comptime match` branches whose condition is not statically folded yet.
     comptime_branch_guard_depth: u32 = 0,
+    /// Nesting depth of unresolved reflective `comptime if` / `comptime match` / `comptime for` branches (`Phase 11.4b`).
+    comptime_branch_depth: u32 = 0,
     /// `true` while binding `comptime for` pattern variables so each binding receives `flags.is_comptime = true`.
     is_binding_comptime: bool = false,
     /// `true` when checking a direct positive `if` / `while` condition where `expr is Pat` bindings scope into `then`.
@@ -10898,6 +11761,32 @@ pub const TypeChecker = struct {
     mirror_type_kind_ty: TypeId = .err_ty,
     /// Lazily synthesized `cx.meta.TypeInfo` `TypeId`.
     mirror_type_info_ty: TypeId = .err_ty,
+    /// Lazily synthesized `cx.meta.VariantKind` `TypeId` (`ADR-26C`).
+    mirror_variant_kind_ty: TypeId = .err_ty,
+    /// Lazily synthesized `cx.meta.ComptimeStrBuilder` `TypeId` (`ADR-26C`).
+    mirror_comptime_str_builder_ty: TypeId = .err_ty,
+    /// `true` while resolving declaration/item signatures where `@Type(…)` is forbidden (`E0444`, `ADR-26C`).
+    is_in_item_signature: bool = false,
+    /// `true` while collecting `impl[…]` header inline predicates before cloning onto `impl` methods (`ADR-31B`).
+    is_collecting_impl_predicates: bool = false,
+    /// Active `fn_sym` receiving inline `[Self: …]` / `[T.Assoc: …]` predicates during signature resolution (`ADR-31B`).
+    active_decl_sym_for_predicates: SymbolIndex = .none,
+    /// Active `.type_param` name while resolving `[I: Iterator[Item = T]]` bounds (`ADR-31B`).
+    active_type_param_name_for_assoc: SymbolId = .none,
+    /// Deferred polymorphic modal cast checks keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-31A`).
+    pending_modal_casts: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingModalCastCheck)) = .empty,
+    /// Deferred generic `@bit_cast[Dst](src)` byte-size and safety checks keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-31A`).
+    pending_bit_casts: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingBitCastCheck)) = .empty,
+    /// Deferred generic `@default_init[T]()` checks keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-26C`).
+    pending_default_inits: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingDefaultInitCheck)) = .empty,
+    /// Deferred generic `@variant_*` checks keyed by `fn_sym` `SymbolIndex.asInt()` (`ADR-26C`).
+    pending_variant_checks: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(PendingVariantIntrinsicCheck)) = .empty,
+    /// Conditional method/function inline predicates (`[Self: Clone]`, `[Self.Item: Bound]`, `[I.Item = T]`) keyed by `fn_sym` (`ADR-31B`).
+    method_predicates: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(InlineTypePredicate)) = .empty,
+    /// Scratch buffer of `impl[…]` header inline predicates propagated to member `fn_sym`s (`ADR-31B`).
+    active_impl_predicates: std.ArrayListUnmanaged(InlineTypePredicate) = .empty,
+    /// Lexical `(scope_id, subject_sym_id, assoc_sym_id)` associated-type equality and bound projections (`ADR-31B`).
+    scope_assoc_bindings: std.AutoHashMapUnmanaged(AssocScopeKey, AssocTypeBinding) = .empty,
     /// Active `const` evaluation stack for cycle detection (`E0509`).
     active_const_eval: [32]SymbolIndex = @splat(.none),
     /// Current length of `active_const_eval`.
@@ -10920,6 +11809,22 @@ pub const TypeChecker = struct {
     subscript_yield_count: u32 = 0,
     /// `true` while resolving the direct pointee of `*opaque` / `*mut opaque` (`ADR-22F`).
     is_allowing_opaque_type: bool = false,
+    /// `true` while resolving the direct pointee of `&dyn`, `&mut dyn`, `*dyn`, or `*mut dyn` (`ADR-31B`).
+    is_allowing_unsized_dyn: bool = false,
+    /// `true` when checking the root `{ … }` block of a braced `fn` / method declaration (`SW-033`).
+    is_in_braced_fn_root_block: bool = false,
+    /// Active outer `&Enum` (`1`) or `&mut Enum` (`2`) transparent dereference mode inside `bindPattern` (`E0446`, `ADR-26E`).
+    active_ref_enum_pat_mode: u2 = 0,
+    /// Outermost assignment write target place `NodeIndex` (exempts `extern var` LHS writes from `T: Copy` read gate, `ADR-31D`).
+    active_assign_write_lhs: NodeIndex = .none,
+    /// First `errdefer` span encountered inside an unannotated closure body before return-type inference (`E0447`, `ADR-26E`).
+    pending_closure_errdefer_span: ?Span = null,
+    /// `true` when checking inside a standalone `and` child scope opened for `SW-035` `:=` bindings.
+    is_in_standalone_and_walrus: bool = false,
+    /// `true` when `checkBlock` checks the direct tail expression of a braced `fn` body (`SW-033` `.never_ty` preservation).
+    preserve_top_never_in_check_expr: bool = false,
+    /// `true` when `checkExpr` expects `&mut [T]` / `&mut @soa [T]` on a direct `arr[a..b]` range slice (`ADR-26F`).
+    is_expecting_mut_slice_index: bool = false,
     /// Set of `SymbolIndex` values pruned by `@cfg(false)` (`SE-18`).
     cfg_disabled_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// `true` when checking an explicit `own expr` operand (`ADR-22B`).
@@ -11059,6 +11964,40 @@ pub const TypeChecker = struct {
         end_byte: u32,
         /// Canonical target `SymbolIndex` carrying the `@deprecated` metadata.
         target_sym: SymbolIndex,
+    };
+
+    /// Inline receiver or associated-type predicate declared inside `[TypeParams]` or `[TypeArgs]` (`ADR-31B`).
+    const InlineTypePredicate = struct {
+        /// `true` when the predicate subject is `Self` (`[Self: Clone]` or `[Self.Item: Comparable]`).
+        is_self_subject: bool = false,
+        /// Subject type parameter name (`SymbolId.none` when `is_self_subject == true`).
+        subject_tp_name: SymbolId = .none,
+        /// Optional associated type member name (`SymbolId.none` for direct `[Self: Bound]`).
+        assoc_name: SymbolId = .none,
+        /// Target constraint `TypeId` (or exact target `TypeId` when `is_equality == true`).
+        bound_ty: TypeId = .err_ty,
+        /// `true` for `[I: Trait[Item = T]]` equality constraints; `false` for `: ConstraintExpr` bounds.
+        is_equality: bool = false,
+        /// Declaration span of the inline predicate.
+        span: Span = Span.ZERO,
+    };
+
+    /// Lexical lookup key `(scope_id, subject_name, assoc_name)` for associated-type projections (`T.Item`, `Self.Item`).
+    const AssocScopeKey = struct {
+        /// Scope defining the generic parameter or inline predicate.
+        scope_id: ScopeId,
+        /// Subject identifier (`"Self"` or type parameter name `T`).
+        subject_name: SymbolId,
+        /// Associated type identifier (`"Item"`, or `SymbolId.none` for direct `[Self: Bound]`).
+        assoc_name: SymbolId,
+    };
+
+    /// Resolved associated-type equality (`Item = T`) or trait bound (`Item: Bound`) in `scope_assoc_bindings`.
+    const AssocTypeBinding = struct {
+        /// Exact target `TypeId` when bound via `Item = T` (`.err_ty` when bound-only).
+        eq_ty: TypeId = .err_ty,
+        /// Constraint `TypeId` when constrained via `Item: Bound` (`.err_ty` when unconstrained).
+        bound_ty: TypeId = .err_ty,
     };
 
     /// Initializes a `TypeChecker` for `file_id`, building the shared $O(N)$ lookup and side tables.
@@ -11244,6 +12183,23 @@ pub const TypeChecker = struct {
         self.cfg_disabled_symbols.deinit(self.allocator);
         self.impl_member_self_ty.deinit(self.allocator);
         self.impl_member_hdr_scope.deinit(self.allocator);
+        var pending_mc_it = self.pending_modal_casts.valueIterator();
+        while (pending_mc_it.next()) |mc_list| mc_list.deinit(self.allocator);
+        self.pending_modal_casts.deinit(self.allocator);
+        var pending_bc_it = self.pending_bit_casts.valueIterator();
+        while (pending_bc_it.next()) |bc_list| bc_list.deinit(self.allocator);
+        self.pending_bit_casts.deinit(self.allocator);
+        var pending_di_it = self.pending_default_inits.valueIterator();
+        while (pending_di_it.next()) |di_list| di_list.deinit(self.allocator);
+        self.pending_default_inits.deinit(self.allocator);
+        var pending_vc_it = self.pending_variant_checks.valueIterator();
+        while (pending_vc_it.next()) |vc_list| vc_list.deinit(self.allocator);
+        self.pending_variant_checks.deinit(self.allocator);
+        var pred_it = self.method_predicates.valueIterator();
+        while (pred_it.next()) |pred_list| pred_list.deinit(self.allocator);
+        self.method_predicates.deinit(self.allocator);
+        self.active_impl_predicates.deinit(self.allocator);
+        self.scope_assoc_bindings.deinit(self.allocator);
         var target_st_it = self.impl_target_side_tables.valueIterator();
         while (target_st_it.next()) |st_ptr| {
             st_ptr.*.deinit();
@@ -12887,8 +13843,13 @@ pub const TypeChecker = struct {
     /// Recursively resolves declarations in `scope_id` and its child module/type scopes.
     fn resolveScopeSignaturesRecursive(self: *TypeChecker, scope_id: ScopeId) anyerror!void {
         const saved_scope = self.current_scope;
+        const saved_item_sig = self.is_in_item_signature;
         self.current_scope = scope_id;
-        defer self.current_scope = saved_scope;
+        self.is_in_item_signature = true;
+        defer {
+            self.current_scope = saved_scope;
+            self.is_in_item_signature = saved_item_sig;
+        }
 
         const members_copy = try self.allocator.dupe(
             SymbolIndex,
@@ -13063,11 +14024,24 @@ pub const TypeChecker = struct {
                             try self.resolveTypeAst(NodeIndex.fromInt(static_node.lhs.payload))
                         else
                             .err_ty;
+                        const ty_span = if (static_node.lhs.tag == .node)
+                            self.getAstNodeSpan(NodeIndex.fromInt(static_node.lhs.payload))
+                        else
+                            sym.decl_span;
+                        try self.rejectBareDynValueType(static_ty, ty_span);
+                        if (sym.flags.is_mut) {
+                            const has_trusted_contract = sym.extra_flags.is_trusted_ffi or
+                                (if (self.sym_table.getFfiContract(sym_idx)) |fc| fc.is_trusted else false);
+                            if (has_trusted_contract) {
+                                try self.emitDiagnosticSimple(
+                                    .e0455_invalid_extern_global_access,
+                                    sym.decl_span,
+                                    "`@trusted` cannot be applied to mutable `extern var` declaration (`ADR-31D`)",
+                                    "mutable foreign globals can be mutated concurrently or re-entrantly by foreign code",
+                                );
+                            }
+                        }
                         if (sym.flags.is_extern and !static_ty.isError()) {
-                            const ty_span = if (static_node.lhs.tag == .node)
-                                self.getAstNodeSpan(NodeIndex.fromInt(static_node.lhs.payload))
-                            else
-                                sym.decl_span;
                             try self.checkCAbiBoundaryType(static_ty, ty_span);
                         }
                         self.sym_table.getSymbolMut(sym_idx).type_id = static_ty;
@@ -13589,7 +14563,12 @@ pub const TypeChecker = struct {
         item_slice: []const u32,
     ) !void {
         const saved_scope = self.current_scope;
-        defer self.current_scope = saved_scope;
+        const saved_item_sig = self.is_in_item_signature;
+        self.is_in_item_signature = true;
+        defer {
+            self.current_scope = saved_scope;
+            self.is_in_item_signature = saved_item_sig;
+        }
 
         for (item_slice) |raw_item_id| {
             const item_node_id = NodeIndex.fromInt(raw_item_id);
@@ -13655,6 +14634,7 @@ pub const TypeChecker = struct {
                 self.sym_table.scope_arena.addAllowMask(impl_hdr_scope, impl_directives.allow_mask);
             }
             self.current_scope = impl_hdr_scope;
+            self.active_impl_predicates.clearRetainingCapacity();
 
             var for_cst_pos: ?usize = null;
             var header_end_pos: usize = end_idx;
@@ -13663,6 +14643,9 @@ pub const TypeChecker = struct {
                 const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
                 if (sub.kind == .type_param) {
                     const param_end = @min(cursor + @max(@as(usize, sub.subtree_size), 1), end_idx);
+                    const saved_collect = self.is_collecting_impl_predicates;
+                    self.is_collecting_impl_predicates = true;
+                    defer self.is_collecting_impl_predicates = saved_collect;
                     try self.registerGenericTypeParamFromCst(impl_hdr_scope, cursor, param_end);
                     cursor = param_end;
                     continue;
@@ -13901,6 +14884,7 @@ pub const TypeChecker = struct {
                                 const proto_mut = self.sym_table.getSymbolMut(proto_idx);
                                 proto_mut.owner_def_id = .NONE;
                                 proto_mut.flags.is_used = true;
+                                _ = self.sym_table.impl_method_trait.remove(proto_idx.asInt());
                                 try self.cfg_disabled_symbols.put(self.allocator, proto_idx.asInt(), {});
                             }
                             try self.sym_table.impl_member_target_ord.put(
@@ -13936,6 +14920,7 @@ pub const TypeChecker = struct {
                                 try self.ensureConstSymbolResolved(active_idx);
                             } else if (self.sym_table.getSymbol(active_idx).kind == .fn_sym) {
                                 self.sym_table.getSymbolMut(active_idx).type_id = .err_ty;
+                                try self.attachActiveImplPredicatesToFn(active_idx);
                                 try self.resolveFnSignatureSymbol(active_idx);
                             }
                         }
@@ -13946,6 +14931,7 @@ pub const TypeChecker = struct {
                                 const proto_mut = self.sym_table.getSymbolMut(proto_idx);
                                 proto_mut.owner_def_id = .NONE;
                                 proto_mut.flags.is_used = true;
+                                _ = self.sym_table.impl_method_trait.remove(proto_idx.asInt());
                                 try self.cfg_disabled_symbols.put(self.allocator, proto_idx.asInt(), {});
                             }
                         }
@@ -13980,6 +14966,7 @@ pub const TypeChecker = struct {
                             if (cloned_rec.kind == .const_sym) {
                                 try self.ensureConstSymbolResolved(cloned_idx);
                             } else if (cloned_rec.kind == .fn_sym) {
+                                try self.attachActiveImplPredicatesToFn(cloned_idx);
                                 try self.resolveFnSignatureSymbol(cloned_idx);
                             }
                         }
@@ -14811,6 +15798,34 @@ pub const TypeChecker = struct {
                             }
                             if (child_sym.kind == .field_sym or child_sym.kind == .enum_variant_sym) {
                                 try self.validateSymbolAttributes(child_idx, sym.def_id);
+                                if (child_sym.kind == .enum_variant_sym and !child_sym.target_scope.isNone()) {
+                                    const var_fields = try self.allocator.dupe(
+                                        SymbolIndex,
+                                        self.sym_table.getScopeMembers(child_sym.target_scope),
+                                    );
+                                    defer self.allocator.free(var_fields);
+                                    for (var_fields) |vf_idx| {
+                                        const vf_sym = self.sym_table.getSymbol(vf_idx).*;
+                                        if (vf_sym.flags.is_builtin or vf_sym.flags.is_imported) continue;
+                                        if (vf_sym.contract_flags.is_std_cap_boundary and
+                                            !(self.is_stdlib_file or self.is_internal_core) and
+                                            !self.hasDiagnosticInCstSubtree(
+                                                .e0327_forbidden_sandbox_bypass_attribute,
+                                                vf_sym.cst_node,
+                                            ))
+                                        {
+                                            try self.emitDiagnosticSimple(
+                                                .e0327_forbidden_sandbox_bypass_attribute,
+                                                vf_sym.decl_span,
+                                                "`@std_cap_boundary` is restricted to privileged `cx` / `core` library modules",
+                                                "forbidden capability-boundary attribute in user code",
+                                            );
+                                        }
+                                        if (vf_sym.kind == .field_sym) {
+                                            try self.validateSymbolAttributes(vf_idx, sym.def_id);
+                                        }
+                                    }
+                                }
                             } else if (child_sym.kind == .fn_sym or child_sym.kind == .const_sym) {
                                 if (child_sym.kind == .fn_sym) {
                                     try self.verifySymbolGenericDefaultBounds(child_idx);
@@ -15453,6 +16468,12 @@ pub const TypeChecker = struct {
         }
 
         if (!isStdCoreOrBuiltinSymbol(self.sym_table, trait_sym)) return false;
+        if (std.mem.eql(u8, t_name, "Sized")) {
+            return target_ty != .opaque_ty and
+                target_node.tag != .slice_ty and
+                target_node.tag != .soa_slice_ty and
+                target_node.tag != .dyn_trait_ty;
+        }
         if (std.mem.eql(u8, t_name, "Copy")) {
             return classifyOwnershipTier(self.pool, self.sym_table, target_ty) == .copy_tier;
         }
@@ -15591,6 +16612,7 @@ pub const TypeChecker = struct {
         owner_def_id: DefId,
     ) !void {
         const target_sym = self.sym_table.getSymbol(target_sym_idx).*;
+        if (target_sym.sym_extra_flags.is_tuple_struct_ctor) return;
         if (target_sym.cst_node.isNone() or target_sym.cst_node.asInt() >= self.cst_arena.countNodes()) return;
 
         const start_idx: usize = target_sym.cst_node.asInt();
@@ -18897,12 +19919,102 @@ pub const TypeChecker = struct {
         }
 
         if (target_field_slot) |slot_i| {
-            const expected_ty = self.sym_table.getSymbol(schema_fields[slot_i]).type_id;
-            _ = try self.checkExpr(expr_ast_id, expected_ty);
+            const field_sym = self.sym_table.getSymbol(schema_fields[slot_i]).*;
+            const expected_ty = field_sym.type_id;
+            const unwrapped_exp = self.pool.unwrapUnderlyingType(expected_ty);
+            const exp_node = self.pool.getNode(unwrapped_exp);
+            if (exp_node.tag == .optional_ty) {
+                const inner_ty = TypeId.fromInt(exp_node.lhs);
+                const is_nested_opt = self.pool.getTag(self.pool.unwrapUnderlyingType(inner_ty)) == .optional_ty;
+                const expr_node = self.ast_arena.getNode(expr_ast_id);
+                if (!is_nested_opt and expr_node.tag == .contextual_variant) {
+                    const var_tok = if (expr_node.lhs.tag == .token)
+                        TokenIndex.fromInt(expr_node.lhs.payload)
+                    else
+                        expr_node.main_token;
+                    const var_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, var_tok);
+                    if (std.mem.eql(u8, var_name, "None")) {
+                        _ = try self.checkExpr(expr_ast_id, expected_ty);
+                    } else if (std.mem.eql(u8, var_name, "Some")) {
+                        _ = try self.checkExpr(expr_ast_id, expected_ty);
+                        try self.emitRedundantAttrSomeW0212(expr_ast_id);
+                    } else {
+                        _ = try self.checkExpr(expr_ast_id, inner_ty);
+                    }
+                } else if (!is_nested_opt) {
+                    const is_qualified_some = (expr_node.tag == .call_expr or expr_node.tag == .generic_call) and
+                        expr_node.lhs.tag == .node and blk_qsome: {
+                        const cal_node = self.ast_arena.getNode(NodeIndex.fromInt(expr_node.lhs.payload));
+                        if (cal_node.tag == .field_access and cal_node.rhs.tag == .token) {
+                            const m_lex = symbol_resolver.extractTokenSlice(
+                                self.source,
+                                self.token_buffer,
+                                TokenIndex.fromInt(cal_node.rhs.payload),
+                            );
+                            break :blk_qsome std.mem.eql(u8, m_lex, "Some");
+                        }
+                        break :blk_qsome false;
+                    };
+                    if (is_qualified_some) {
+                        _ = try self.checkExpr(expr_ast_id, expected_ty);
+                        try self.emitRedundantAttrSomeW0212(expr_ast_id);
+                    } else {
+                        const synth_ty = try self.synthExpr(expr_ast_id);
+                        if (!synth_ty.isError() and self.pool.unwrapUnderlyingType(synth_ty) == unwrapped_exp) {
+                            _ = self.recordNodeType(expr_ast_id, expected_ty);
+                        } else if (!synth_ty.isError()) {
+                            if (try self.checkTypeCompatibility(expr_ast_id, synth_ty, inner_ty)) {
+                                _ = self.recordNodeType(expr_ast_id, inner_ty);
+                            }
+                        }
+                    }
+                } else {
+                    _ = try self.checkExpr(expr_ast_id, expected_ty);
+                }
+            } else {
+                _ = try self.checkExpr(expr_ast_id, expected_ty);
+            }
             supplied_values[slot_i] = try self.evalAttrArgValue(expr_ast_id, expected_ty);
         } else {
             _ = try self.synthExpr(expr_ast_id);
         }
+    }
+
+    /// Emits `W0212` (`redundant-attr-some`) with a `.machine_applicable` fix unwrapping `.Some(val)` to `val` (`ADR-26D`).
+    fn emitRedundantAttrSomeW0212(self: *TypeChecker, expr_ast_id: NodeIndex) !void {
+        if (!self.isStandaloneOrDbLintTargetFile()) return;
+        const expr_node = self.ast_arena.getNode(expr_ast_id);
+        const arg_nodes = self.getNodeExtraSlice(expr_ast_id, true);
+        const inner_arg_id: NodeIndex = if (arg_nodes.len == 1)
+            self.unwrapCallArgExpr(NodeIndex.fromInt(arg_nodes[0]))
+        else if (arg_nodes.len == 0 and expr_node.rhs.tag == .node)
+            self.unwrapCallArgExpr(NodeIndex.fromInt(expr_node.rhs.payload))
+        else
+            return;
+        if (inner_arg_id.isNone() or inner_arg_id.asInt() >= self.ast_arena.countNodes()) return;
+
+        const outer_span = self.computeFullAstSubtreeSpan(expr_ast_id);
+        const inner_span = self.computeFullAstSubtreeSpan(inner_arg_id);
+        if (outer_span.end_byte <= outer_span.start_byte or
+            inner_span.end_byte <= inner_span.start_byte or
+            outer_span.end_byte > self.source.len or
+            inner_span.end_byte > self.source.len)
+        {
+            return;
+        }
+        if (self.hasAnyCommentInByteRange(outer_span.start_byte, outer_span.end_byte)) return;
+        const inner_text = std.mem.trim(u8, self.source[inner_span.start_byte..inner_span.end_byte], " \t\r\n");
+        if (inner_text.len == 0) return;
+
+        try self.emitDiagnosticWithSingleFix(
+            .w0212_redundant_attr_some,
+            outer_span,
+            "explicit `.Some(…)` wrapper is redundant on optional `@attribute_schema` argument (`ADR-26D`)",
+            "optional attribute arguments lift `val` to `.Some(val)` automatically",
+            "unwrap `.Some(…)` to bare argument value",
+            outer_span,
+            inner_text,
+        );
     }
 
     /// Evaluates a `.struct_field`'s optional `= default_expr` into an `AttrArgValue`, or returns `null`.
@@ -19460,7 +20572,7 @@ pub const TypeChecker = struct {
 
         const owner_sym = self.sym_table.getSymbol(owner_sym_idx).*;
         var param_tys: [NominalTypeSubst.MAX_PARAMS]TypeId = @splat(.err_ty);
-        var param_const_syms: [NominalTypeSubst.MAX_PARAMS]SymbolId = @splat(.none);
+        var param_const_syms: [NominalTypeSubst.MAX_PARAMS]SymbolId = @splat(.empty);
         var param_count: usize = 0;
         if (!owner_sym.target_scope.isNone()) {
             for (self.sym_table.getScopeMembers(owner_sym.target_scope)) |mem_idx| {
@@ -19576,6 +20688,17 @@ pub const TypeChecker = struct {
         try self.registerNominalHeaderTypeParams(sym.target_scope, sym.cst_node);
         try self.validateAndPopulateGenericParamSpecs(sym_idx, sym.target_scope);
 
+        const is_item_level_alias = sym.scope_id.isNone() or blk_item_sc: {
+            const sc_kind = self.sym_table.scope_arena.getScope(sym.scope_id).kind;
+            break :blk_item_sc switch (sc_kind) {
+                .global_prelude, .module_scope, .nominal_type_scope, .trait_scope, .impl_scope => true,
+                else => false,
+            };
+        };
+        const saved_item_sig = self.is_in_item_signature;
+        if (is_item_level_alias) self.is_in_item_signature = true;
+        defer self.is_in_item_signature = saved_item_sig;
+
         const ast_node = self.ast_arena.getNode(sym.ast_node);
 
         // [1] User-defined Constrained Type Group (`type G = A | ~B;`):
@@ -19627,11 +20750,16 @@ pub const TypeChecker = struct {
                     if (isOpenCapabilityBuiltinGroup(mem_ty)) has_open_capability = true;
                     prim_mask |= TypeGroupMask.forBuiltinGroup(mem_ty);
                 } else if (self.pool.getUserGroupView(mem_ty)) |sub_view| {
-                    if (sub_view.has_open_capability) has_open_capability = true;
-                    prim_mask |= sub_view.prim_mask;
-                    tilde_prim_mask |= sub_view.tilde_prim_mask;
-                    try exact_members.appendSlice(self.allocator, sub_view.exact_members);
-                    try tilde_members.appendSlice(self.allocator, sub_view.tilde_members);
+                    if (sub_view.tilde_prim_mask != INTERSECT_GROUP_SENTINEL) {
+                        if (sub_view.has_open_capability) has_open_capability = true;
+                        prim_mask |= sub_view.prim_mask;
+                        tilde_prim_mask |= sub_view.tilde_prim_mask;
+                        try exact_members.appendSlice(self.allocator, sub_view.exact_members);
+                        try tilde_members.appendSlice(self.allocator, sub_view.tilde_members);
+                    } else {
+                        has_open_capability = true;
+                        try exact_members.append(self.allocator, mem_ty.toU32());
+                    }
                 } else {
                     if (mem_node.tag == .trait_ty or mem_node.tag == .dyn_trait_ty) {
                         has_open_capability = true;
@@ -19649,7 +20777,41 @@ pub const TypeChecker = struct {
             );
         }
 
-        if (ast_node.lhs.tag != .node) return .err_ty;
+        if (ast_node.lhs.tag != .node) {
+            if (!sym.scope_id.isNone() and
+                self.sym_table.scope_arena.getScope(sym.scope_id).kind == .trait_scope)
+            {
+                var assoc_bound_ty: TypeId = .group_copy;
+                if (!sym.cst_node.isNone() and sym.cst_node.asInt() < self.cst_arena.countNodes()) {
+                    const cst_start: usize = sym.cst_node.asInt();
+                    const cst_end: usize = @min(
+                        cst_start + @max(@as(usize, self.cst_arena.getNode(sym.cst_node).subtree_size), 1),
+                        self.cst_arena.countNodes(),
+                    );
+                    var colon_pos: ?usize = null;
+                    var cur = cst_start + 1;
+                    while (cur < cst_end) : (cur += 1) {
+                        const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                        if (sub.subtree_size <= 1 and !sub.token.isNone() and
+                            sub.token.asInt() < self.token_buffer.countTokens() and
+                            self.token_buffer.getToken(sub.token).kind == .colon)
+                        {
+                            colon_pos = cur;
+                            break;
+                        }
+                    }
+                    if (colon_pos) |col_idx| {
+                        const bound_ast = self.findFirstAstInCstRange(col_idx + 1, cst_end);
+                        if (!bound_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(bound_ast).tag)) {
+                            const resolved_b = try self.resolveTypeAst(bound_ast);
+                            if (!resolved_b.isError()) assoc_bound_ty = resolved_b;
+                        }
+                    }
+                }
+                return self.pool.internTypeParam(assoc_bound_ty, sym.name);
+            }
+            return .err_ty;
+        }
         const target_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
         const target_ast = self.ast_arena.getNode(target_ast_id);
 
@@ -19924,20 +21086,1128 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Resolves field types of a `struct`, `union`, or `bit_field` declaration and checks `bit_field` widths.
+    /// Emits `E0454` when `ty` unwraps directly to a bare unsized `dyn` existential outside `&`/`*`/`OwnPtr` (`ADR-31B`).
+    fn rejectBareDynValueType(self: *TypeChecker, ty: TypeId, span: Span) !void {
+        if (ty.isError()) return;
+        const unwrapped = self.pool.unwrapUnderlyingType(ty);
+        if (!unwrapped.isError() and self.pool.getTag(unwrapped) == .dyn_trait_ty) {
+            try self.emitDiagnosticSimple(
+                .e0454_invalid_dyn_existential,
+                span,
+                "bare existential `dyn` trait value is unsized; place behind `&dyn …`, `&mut dyn …`, " ++
+                    "`*dyn …`, `*mut dyn …`, or `OwnPtr[dyn …]` (`ADR-31B`)",
+                "unsized `dyn` existential cannot be held directly by value",
+            );
+        }
+    }
+
+    /// Returns `true` when `bound_ty` is `Sized`, `Copy`, or an `&`-intersection containing `Sized`/`Copy` (`ADR-31B`).
+    fn boundContainsSizedOrCopyOptOut(self: *const TypeChecker, bound_ty: TypeId, depth: u32) bool {
+        if (bound_ty.isError() or depth > 8) return false;
+        const unwrapped = self.pool.unwrapUnderlyingType(bound_ty);
+        if (unwrapped == .group_copy) return true;
+        const node = self.pool.getNode(unwrapped);
+        if (node.tag == .trait_ty) {
+            const b_sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (!b_sym_idx.isNone() and b_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                const b_sym = self.sym_table.getSymbol(b_sym_idx).*;
+                return std.mem.eql(u8, b_sym.name_text, "Sized") or std.mem.eql(u8, b_sym.name_text, "Copy");
+            }
+            return false;
+        }
+        if (node.tag == .user_group) {
+            if (self.pool.getUserGroupView(unwrapped)) |view| {
+                if (view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL) {
+                    for (view.exact_members) |raw_mem| {
+                        if (self.boundContainsSizedOrCopyOptOut(TypeId.fromInt(raw_mem), depth + 1)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Returns `true` if `ty` or any transitive aggregate/variant field contains `cx.meta.MetaTypeId` (`ADR-26C`).
+    pub fn typeContainsCxMetaTypeId(self: *TypeChecker, ty: TypeId, depth: u32) bool {
+        return self.typeContainsCxMetaTypeIdBounded(ty, &NominalTypeSubst.EMPTY, depth);
+    }
+
+    /// Bounded zero-allocation helper traversing composites, variants, and nominal fields for `MetaTypeId`.
+    fn typeContainsCxMetaTypeIdBounded(
+        self: *TypeChecker,
+        raw_ty: TypeId,
+        subst: *const NominalTypeSubst,
+        depth: u32,
+    ) bool {
+        const resolved_raw = subst.resolve(raw_ty);
+        if (resolved_raw.isError() or depth >= MAX_TYPE_DEPTH) return false;
+        if (self.pool.isCxMetaTypeId(resolved_raw, self.sym_table)) return true;
+        const ty = self.pool.unwrapUnderlyingType(resolved_raw);
+        if (ty.isError() or ty.isPrimitiveOrSentinel() or ty.isBuiltinGroup()) return false;
+        if (self.pool.isCxMetaTypeId(ty, self.sym_table)) return true;
+
+        const node = self.pool.getNode(ty);
+        return switch (node.tag) {
+            .distinct_ty => self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(node.lhs), subst, depth + 1),
+            .refined_ty => if (self.pool.getRefinementBounds(ty)) |bounds|
+                self.typeContainsCxMetaTypeIdBounded(bounds.base_ty, subst, depth + 1)
+            else
+                false,
+            .array_ty, .soa_array_ty => if ((node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0 and node.rhs == 0)
+                false
+            else
+                self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(node.lhs), subst, depth + 1),
+            .optional_ty => self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(node.lhs), subst, depth + 1),
+            .result_ty => self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(node.lhs), subst, depth + 1) or
+                self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(node.rhs), subst, depth + 1),
+            .tuple_ty => blk: {
+                for (self.pool.getTupleElements(ty)) |raw_elem| {
+                    if (self.typeContainsCxMetaTypeIdBounded(TypeId.fromInt(raw_elem), subst, depth + 1)) {
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            },
+            .struct_ty, .union_ty => blk: {
+                const sym_idx = SymbolIndex.fromInt(node.rhs);
+                if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.symbols.items.len) break :blk false;
+                const nom_sym = self.sym_table.getSymbol(sym_idx).*;
+                if (nom_sym.target_scope.isNone()) break :blk false;
+                const child_subst = NominalTypeSubst.fromNominal(self.pool, self.sym_table, ty, nom_sym, subst);
+                const active_subst = if (child_subst.len > 0) &child_subst else subst;
+                for (self.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                    if (self.isSymbolCfgDisabled(mem_idx)) continue;
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .field_sym) continue;
+                    if (self.typeContainsCxMetaTypeIdBounded(mem_sym.type_id, active_subst, depth + 1)) {
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            },
+            .enum_ty => blk: {
+                const sym_idx = SymbolIndex.fromInt(node.rhs);
+                if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.symbols.items.len) break :blk false;
+                const enum_sym = self.sym_table.getSymbol(sym_idx).*;
+                if (enum_sym.target_scope.isNone()) break :blk false;
+                const child_subst = NominalTypeSubst.fromNominal(self.pool, self.sym_table, ty, enum_sym, subst);
+                const active_subst = if (child_subst.len > 0) &child_subst else subst;
+                for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                    if (self.isSymbolCfgDisabled(mem_idx)) continue;
+                    const var_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (var_sym.kind != .enum_variant_sym) continue;
+                    if (!var_sym.target_scope.isNone()) {
+                        for (self.sym_table.getScopeMembers(var_sym.target_scope)) |f_idx| {
+                            if (self.isSymbolCfgDisabled(f_idx)) continue;
+                            const f_sym = self.sym_table.getSymbol(f_idx).*;
+                            if (f_sym.kind != .field_sym) continue;
+                            if (self.typeContainsCxMetaTypeIdBounded(f_sym.type_id, active_subst, depth + 1)) {
+                                break :blk true;
+                            }
+                        }
+                    } else if (var_sym.type_id != .unit_ty and !var_sym.type_id.isError()) {
+                        if (self.typeContainsCxMetaTypeIdBounded(var_sym.type_id, active_subst, depth + 1)) {
+                            break :blk true;
+                        }
+                    }
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    /// Clears any previously recorded generic body obligations for `fn_sym_idx` prior to (re-)checking its body.
+    fn clearPendingGenericBodyChecks(self: *TypeChecker, fn_sym_idx: SymbolIndex) void {
+        if (fn_sym_idx.isNone()) return;
+        const key = fn_sym_idx.asInt();
+        if (self.pending_modal_casts.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pending_bit_casts.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pending_default_inits.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pending_variant_checks.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pool.pending_modal_casts.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pool.pending_bit_casts.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pool.pending_default_inits.getPtr(key)) |list| list.clearRetainingCapacity();
+        if (self.pool.pending_variant_checks.getPtr(key)) |list| list.clearRetainingCapacity();
+    }
+
+    /// Records a deferred `PendingModalCastCheck` on `fn_sym_idx` (deduplicated across local and `InternPool` maps).
+    fn recordPendingModalCast(self: *TypeChecker, fn_sym_idx: SymbolIndex, check: PendingModalCastCheck) !void {
+        if (fn_sym_idx.isNone()) return;
+        const key = fn_sym_idx.asInt();
+        {
+            const gop = try self.pending_modal_casts.getOrPut(self.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            var is_dup = false;
+            for (gop.value_ptr.items) |existing| {
+                if (existing.src_ty == check.src_ty and existing.dst_ty == check.dst_ty and
+                    existing.cast_mode == check.cast_mode and existing.is_unsafe_site == check.is_unsafe_site and
+                    existing.is_src_secret == check.is_src_secret)
+                {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) try gop.value_ptr.append(self.allocator, check);
+        }
+        {
+            const pool_gop = try self.pool.pending_modal_casts.getOrPut(self.pool.allocator, key);
+            if (!pool_gop.found_existing) pool_gop.value_ptr.* = .empty;
+            for (pool_gop.value_ptr.items) |existing| {
+                if (existing.src_ty == check.src_ty and existing.dst_ty == check.dst_ty and
+                    existing.cast_mode == check.cast_mode and existing.is_unsafe_site == check.is_unsafe_site and
+                    existing.is_src_secret == check.is_src_secret)
+                {
+                    return;
+                }
+            }
+            try pool_gop.value_ptr.append(self.pool.allocator, check);
+        }
+    }
+
+    /// Records a deferred `PendingBitCastCheck` on `fn_sym_idx` (deduplicated across local and `InternPool` maps).
+    fn recordPendingBitCast(self: *TypeChecker, fn_sym_idx: SymbolIndex, check: PendingBitCastCheck) !void {
+        if (fn_sym_idx.isNone()) return;
+        const key = fn_sym_idx.asInt();
+        {
+            const gop = try self.pending_bit_casts.getOrPut(self.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            var is_dup = false;
+            for (gop.value_ptr.items) |existing| {
+                if (existing.src_ty == check.src_ty and existing.dst_ty == check.dst_ty and
+                    existing.is_unsafe_site == check.is_unsafe_site and
+                    existing.caller_file_id == check.caller_file_id and
+                    existing.dst_caller_file_id == check.dst_caller_file_id)
+                {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) try gop.value_ptr.append(self.allocator, check);
+        }
+        {
+            const pool_gop = try self.pool.pending_bit_casts.getOrPut(self.pool.allocator, key);
+            if (!pool_gop.found_existing) pool_gop.value_ptr.* = .empty;
+            for (pool_gop.value_ptr.items) |existing| {
+                if (existing.src_ty == check.src_ty and existing.dst_ty == check.dst_ty and
+                    existing.is_unsafe_site == check.is_unsafe_site and
+                    existing.caller_file_id == check.caller_file_id and
+                    existing.dst_caller_file_id == check.dst_caller_file_id)
+                {
+                    return;
+                }
+            }
+            try pool_gop.value_ptr.append(self.pool.allocator, check);
+        }
+    }
+
+    /// Records a deferred `PendingDefaultInitCheck` on `fn_sym_idx` (deduplicated across local and `InternPool` maps).
+    fn recordPendingDefaultInit(self: *TypeChecker, fn_sym_idx: SymbolIndex, check: PendingDefaultInitCheck) !void {
+        if (fn_sym_idx.isNone()) return;
+        const key = fn_sym_idx.asInt();
+        {
+            const gop = try self.pending_default_inits.getOrPut(self.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            var is_dup = false;
+            for (gop.value_ptr.items) |existing| {
+                if (existing.target_ty == check.target_ty) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) try gop.value_ptr.append(self.allocator, check);
+        }
+        {
+            const pool_gop = try self.pool.pending_default_inits.getOrPut(self.pool.allocator, key);
+            if (!pool_gop.found_existing) pool_gop.value_ptr.* = .empty;
+            for (pool_gop.value_ptr.items) |existing| {
+                if (existing.target_ty == check.target_ty) return;
+            }
+            try pool_gop.value_ptr.append(self.pool.allocator, check);
+        }
+    }
+
+    /// Records a deferred `PendingVariantIntrinsicCheck` on `fn_sym_idx` (deduplicated across local and `InternPool` maps).
+    fn recordPendingVariantCheck(
+        self: *TypeChecker,
+        fn_sym_idx: SymbolIndex,
+        check: PendingVariantIntrinsicCheck,
+    ) !void {
+        if (fn_sym_idx.isNone()) return;
+        const key = fn_sym_idx.asInt();
+        {
+            const gop = try self.pending_variant_checks.getOrPut(self.allocator, key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            var is_dup = false;
+            for (gop.value_ptr.items) |existing| {
+                if (existing.enum_ty == check.enum_ty and existing.ord_opt == check.ord_opt and
+                    existing.field_ord_opt == check.field_ord_opt and existing.is_extract == check.is_extract and
+                    existing.is_tag_only == check.is_tag_only)
+                {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) try gop.value_ptr.append(self.allocator, check);
+        }
+        {
+            const pool_gop = try self.pool.pending_variant_checks.getOrPut(self.pool.allocator, key);
+            if (!pool_gop.found_existing) pool_gop.value_ptr.* = .empty;
+            for (pool_gop.value_ptr.items) |existing| {
+                if (existing.enum_ty == check.enum_ty and existing.ord_opt == check.ord_opt and
+                    existing.field_ord_opt == check.field_ord_opt and existing.is_extract == check.is_extract and
+                    existing.is_tag_only == check.is_tag_only)
+                {
+                    return;
+                }
+            }
+            try pool_gop.value_ptr.append(self.pool.allocator, check);
+        }
+    }
+
+    /// Ensures a generic callee's body has been scanned for `Pending*Check` obligations before instantiation checks run.
+    fn ensureGenericCalleePendingChecksCollected(self: *TypeChecker, callee_sym_idx: SymbolIndex) !void {
+        if (callee_sym_idx.isNone() or callee_sym_idx.asInt() >= self.sym_table.symbols.items.len) return;
+        if (self.pool.checked_generic_fn_bodies.contains(callee_sym_idx.asInt())) return;
+        const callee_sym = self.sym_table.getSymbol(callee_sym_idx).*;
+        if (callee_sym.kind != .fn_sym or callee_sym.flags.is_builtin or
+            callee_sym.flags.is_prototype_only or callee_sym.flags.is_extern or callee_sym.is_derived)
+        {
+            try self.pool.checked_generic_fn_bodies.put(self.pool.allocator, callee_sym_idx.asInt(), {});
+            return;
+        }
+        if (self.db) |db_ptr| {
+            const callee_def = if (!callee_sym.def_id.isNone()) callee_sym.def_id else callee_sym.owner_def_id;
+            if (!callee_def.isNone()) {
+                const body_qk = query_db.QueryKey.forDef(.typecheck_body, callee_def).asU64();
+                if (!db_ptr.in_flight_keys.contains(body_qk)) {
+                    _ = db_ptr.typecheckBody(callee_def) catch {};
+                    return;
+                }
+            }
+        }
+        if (self.db == null and callee_sym.decl_span.file_id == self.file_id and
+            !callee_sym.ast_node.isNone() and callee_sym.ast_node.asInt() < self.ast_arena.countNodes() and
+            callee_sym_idx != self.current_checking_sym)
+        {
+            const saved_sink = self.diagnostic_sink;
+            self.diagnostic_sink = null;
+            defer self.diagnostic_sink = saved_sink;
+            try self.checkFnDeclBody(callee_sym_idx);
+        }
+    }
+
+    /// Appends an `InlineTypePredicate` onto `fn_sym_idx` (or `active_impl_predicates` during `impl[…]` header scanning).
+    fn recordMethodPredicate(
+        self: *TypeChecker,
+        fn_sym_idx: SymbolIndex,
+        pred: InlineTypePredicate,
+    ) !void {
+        if (self.is_collecting_impl_predicates) {
+            try self.active_impl_predicates.append(self.allocator, pred);
+            return;
+        }
+        if (fn_sym_idx.isNone()) return;
+        if (pred.is_self_subject and pred.assoc_name.isNone() and !pred.is_equality and
+            self.boundContainsSizedOrCopyOptOut(pred.bound_ty, 0))
+        {
+            self.sym_table.getSymbolMut(fn_sym_idx).sym_extra_flags.is_dyn_opted_out_self_bound = true;
+        }
+        const gop = try self.method_predicates.getOrPut(self.allocator, fn_sym_idx.asInt());
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        for (gop.value_ptr.items) |existing| {
+            if (existing.is_self_subject == pred.is_self_subject and
+                existing.subject_tp_name == pred.subject_tp_name and
+                existing.assoc_name == pred.assoc_name and
+                existing.bound_ty == pred.bound_ty and
+                existing.is_equality == pred.is_equality)
+            {
+                return;
+            }
+        }
+        try gop.value_ptr.append(self.allocator, pred);
+    }
+
+    /// Clones active `impl[…]` header inline predicates onto member `fn_sym_idx` (`ADR-31B`).
+    fn attachActiveImplPredicatesToFn(self: *TypeChecker, fn_sym_idx: SymbolIndex) !void {
+        if (fn_sym_idx.isNone() or self.active_impl_predicates.items.len == 0) return;
+        const saved_collect = self.is_collecting_impl_predicates;
+        self.is_collecting_impl_predicates = false;
+        defer self.is_collecting_impl_predicates = saved_collect;
+        for (self.active_impl_predicates.items) |pred| {
+            try self.recordMethodPredicate(fn_sym_idx, pred);
+        }
+    }
+
+    /// Returns `true` if `enum_sym` is fieldless and declares all `2^bit_width` variants (`ADR-31C`).
+    fn isExhaustiveFieldlessEnumForBits(
+        self: *const TypeChecker,
+        enum_ty: TypeId,
+        enum_sym: SymbolRecord,
+        bit_width: u32,
+    ) bool {
+        if (bit_width == 0 or bit_width >= 20 or enum_sym.target_scope.isNone()) return false;
+        if (self.pool.getEnumBackingIntType(enum_ty) == null) return false;
+        var variant_count: usize = 0;
+        for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .enum_variant_sym) continue;
+            if (!mem_sym.type_id.isError() and mem_sym.type_id != .unit_ty) return false;
+            variant_count += 1;
+        }
+        return variant_count == (@as(usize, 1) << @intCast(bit_width));
+    }
+
+    /// Resolves a `.bit_field_subwidth_type` (`Host[W]`) node, validating `W` (`E0453`) and emitting `W0422` when `W == Bits(Host)`.
+    fn resolveValidatedSubwidthSpec(
+        self: *TypeChecker,
+        subwidth_ast_id: NodeIndex,
+    ) !struct { host_ty: TypeId, bit_width: u32, is_valid: bool } {
+        const sub_node = self.ast_arena.getNode(subwidth_ast_id);
+        const sub_span = self.computeFullAstSubtreeSpan(subwidth_ast_id);
+        if (sub_node.lhs.tag != .node or sub_node.rhs.tag != .node) {
+            return .{ .host_ty = .err_ty, .bit_width = 0, .is_valid = false };
+        }
+        const host_ast_id = NodeIndex.fromInt(sub_node.lhs.payload);
+        const width_ast_id = NodeIndex.fromInt(sub_node.rhs.payload);
+        const raw_host = try self.resolveTypeAst(host_ast_id);
+        const host_ty = self.pool.unwrapUnderlyingType(raw_host);
+        const width_eval_opt = eval_w: {
+            self.pure_comptime_depth += 1;
+            defer self.pure_comptime_depth -= 1;
+            _ = try self.synthExpr(width_ast_id);
+            break :eval_w try self.evalConstIntExpr(width_ast_id, true);
+        };
+        if (host_ty.isError()) return .{ .host_ty = .err_ty, .bit_width = 0, .is_valid = false };
+        if (!host_ty.isIntegerPrimitive() or host_ty == .usize_ty or host_ty == .isize_ty) {
+            try self.emitDiagnosticSimple(
+                .e0453_invalid_bit_field_spec,
+                self.getAstNodeSpan(host_ast_id),
+                "sub-width specifier `Int[W]` requires a fixed-width integer host type (`u8`..`u128`, `i8`..`i128`)",
+                "use a fixed-width primitive integer host type",
+            );
+            return .{ .host_ty = host_ty, .bit_width = 0, .is_valid = false };
+        }
+        const host_bits: u32 = getTargetPrimitiveIntBits(host_ty, self.target_layout) orelse 0;
+        const is_signed_host = TypeGroupMask.containsPrimitive(TypeGroupMask.SIGNED, host_ty);
+        const min_bits: i128 = if (is_signed_host) 2 else 1;
+        const width_val = width_eval_opt orelse return .{ .host_ty = host_ty, .bit_width = host_bits, .is_valid = false };
+
+        if (width_val == @as(i128, host_bits)) {
+            if (self.isStandaloneOrDbLintTargetFile()) {
+                const host_span = self.getAstNodeSpan(host_ast_id);
+                const host_text = if (host_span.end_byte >= host_span.start_byte and
+                    @as(usize, host_span.end_byte) <= self.source.len)
+                    self.source[host_span.start_byte..host_span.end_byte]
+                else
+                    "u8";
+                var msg_buf: [192]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "redundant full-width sub-width specifier `{s}[{d}]`; write `{s}` directly (`ADR-31C`)",
+                    .{ host_text, host_bits, host_text },
+                ) catch "redundant full-width sub-width specifier `Int[N]`";
+                try self.emitDiagnosticWithSingleFix(
+                    .w0422_redundant_bit_field_subwidth,
+                    sub_span,
+                    msg,
+                    "sub-width equals full host integer bit width",
+                    "replace redundant `Int[N]` with `Int`",
+                    sub_span,
+                    host_text,
+                );
+            }
+            return .{ .host_ty = host_ty, .bit_width = host_bits, .is_valid = true };
+        }
+
+        if (width_val < min_bits or width_val > @as(i128, host_bits)) {
+            var msg_buf: [220]u8 = undefined;
+            const msg = if (is_signed_host and width_val == 1)
+                "signed sub-width integer `iN[W]` requires `W >= 2` bits (sign bit + magnitude) (`ADR-31C`)"
+            else
+                std.fmt.bufPrint(
+                    &msg_buf,
+                    "sub-width `[{d}]` is out of bounds for `{d}`-bit host integer (expected `{d}..{d}`)",
+                    .{ width_val, host_bits, min_bits, host_bits - 1 },
+                ) catch "sub-width `[W]` is out of bounds for host integer";
+            try self.emitDiagnosticSimple(
+                .e0453_invalid_bit_field_spec,
+                self.getAstNodeSpan(width_ast_id),
+                msg,
+                "invalid sub-width bit count",
+            );
+            return .{ .host_ty = host_ty, .bit_width = host_bits, .is_valid = false };
+        }
+        return .{ .host_ty = host_ty, .bit_width = @intCast(width_val), .is_valid = true };
+    }
+
+    /// Returns `true` if `cur_ty` contains `trait_ty` (`Self`) at any structural position (`ADR-31B` object safety).
+    fn containsTraitSelfType(
+        pool: *const InternPool,
+        trait_ty: TypeId,
+        cur_ty: TypeId,
+        depth: u32,
+    ) bool {
+        if (cur_ty.isError() or trait_ty.isError() or depth > 16) return false;
+        if (cur_ty == trait_ty) return true;
+        if (cur_ty.isPrimitiveOrSentinel() or cur_ty.isBuiltinGroup()) return false;
+        const node = pool.getNode(cur_ty);
+        return switch (node.tag) {
+            .ref_ty,
+            .mut_ref_ty,
+            .raw_ptr_ty,
+            .optional_ty,
+            .slice_ty,
+            .soa_slice_ty,
+            .array_ty,
+            .soa_array_ty,
+            => containsTraitSelfType(pool, trait_ty, TypeId.fromInt(node.lhs), depth + 1),
+            .result_ty => containsTraitSelfType(pool, trait_ty, TypeId.fromInt(node.lhs), depth + 1) or
+                containsTraitSelfType(pool, trait_ty, TypeId.fromInt(node.rhs), depth + 1),
+            .tuple_ty => blk: {
+                for (pool.getTupleElements(cur_ty)) |raw_el| {
+                    if (containsTraitSelfType(pool, trait_ty, TypeId.fromInt(raw_el), depth + 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            .struct_ty, .enum_ty, .union_ty => blk: {
+                for (pool.getGenericTypeArgs(cur_ty)) |raw_arg| {
+                    if (containsTraitSelfType(pool, trait_ty, TypeId.fromInt(raw_arg), depth + 1)) break :blk true;
+                }
+                break :blk false;
+            },
+            .fn_ty, .closure_ty => blk: {
+                const sv = pool.getFnSignatureView(cur_ty) orelse break :blk false;
+                for (0..sv.paramCount()) |p_i| {
+                    if (containsTraitSelfType(pool, trait_ty, sv.getParamType(p_i), depth + 1)) break :blk true;
+                }
+                break :blk containsTraitSelfType(pool, trait_ty, sv.ret_ty, depth + 1);
+            },
+            else => false,
+        };
+    }
+
+    /// Validates that `inner_ty` is a `dyn`-compatible trait or `&`-intersection of `dyn`-compatible traits (`E0454`).
+    fn validateDynTraitInner(self: *TypeChecker, inner_ty: TypeId, span: Span) anyerror!bool {
+        if (inner_ty.isError()) return false;
+        const node = self.pool.getNode(inner_ty);
+        if (node.tag == .user_group) {
+            if (self.pool.getUserGroupView(inner_ty)) |view| {
+                if (view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL and view.exact_members.len > 0) {
+                    var all_ok = true;
+                    for (view.exact_members) |raw_mem| {
+                        if (!(try self.validateDynTraitInner(TypeId.fromInt(raw_mem), span))) {
+                            all_ok = false;
+                        }
+                    }
+                    return all_ok;
+                }
+            }
+            try self.emitDiagnosticSimple(
+                .e0454_invalid_dyn_existential,
+                span,
+                "`dyn` existential only supports a trait or `&` trait intersection (`dyn (TraitA & TraitB)`), not `|` union Type Groups (`ADR-31B`)",
+                "expected trait or `TraitA & TraitB` intersection after `dyn`",
+            );
+            return false;
+        }
+        if (node.tag != .trait_ty) {
+            try self.emitDiagnosticSimple(
+                .e0454_invalid_dyn_existential,
+                span,
+                "`dyn` existential target must be a `trait` declaration (`ADR-31B`)",
+                "expected `trait` after `dyn`",
+            );
+            return false;
+        }
+
+        const trait_sym_idx = SymbolIndex.fromInt(node.rhs);
+        if (trait_sym_idx.isNone() or trait_sym_idx.asInt() >= self.sym_table.symbols.items.len) return true;
+        const trait_sym = self.sym_table.getSymbol(trait_sym_idx).*;
+        if (std.mem.eql(u8, trait_sym.name_text, "Copy") or
+            std.mem.eql(u8, trait_sym.name_text, "Sized") or
+            std.mem.eql(u8, trait_sym.name_text, "Clone") or
+            std.mem.eql(u8, trait_sym.name_text, "Equatable") or
+            std.mem.eql(u8, trait_sym.name_text, "Comparable") or
+            std.mem.eql(u8, trait_sym.name_text, "Default"))
+        {
+            if (isStdCoreOrBuiltinSymbol(self.sym_table, trait_sym)) {
+                var msg_buf: [200]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because its contract depends on concrete `Self` value representation (`ADR-31B`)",
+                    .{trait_sym.name_text},
+                ) catch "trait is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "non-object-safe trait in `dyn` existential",
+                );
+                return false;
+            }
+        }
+        if (trait_sym.target_scope.isNone()) return true;
+
+        const members_copy = try self.allocator.dupe(
+            SymbolIndex,
+            self.sym_table.getScopeMembers(trait_sym.target_scope),
+        );
+        defer self.allocator.free(members_copy);
+
+        for (members_copy) |mem_idx| {
+            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind == .const_sym) {
+                var msg_buf: [220]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because it declares associated constant `{s}` (`ADR-31B`)",
+                    .{ trait_sym.name_text, mem_sym.name_text },
+                ) catch "trait with associated constant is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "associated constants prevent `dyn` vtable construction",
+                );
+                return false;
+            }
+            if (mem_sym.kind == .type_alias_sym and !mem_sym.flags.is_builtin and
+                !std.mem.eql(u8, mem_sym.name_text, "Self"))
+            {
+                var msg_buf: [220]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because it declares unpinned associated type `{s}` (`ADR-31B`)",
+                    .{ trait_sym.name_text, mem_sym.name_text },
+                ) catch "trait with unpinned associated type is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "unpinned associated types prevent `dyn` vtable construction",
+                );
+                return false;
+            }
+            if (mem_sym.extra_flags.is_subscript) {
+                var msg_buf: [220]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because it declares a `subscript` accessor (`ADR-31B`)",
+                    .{trait_sym.name_text},
+                ) catch "trait with `subscript` member is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "`subscript` coroutines cannot be dispatched through a `dyn` vtable",
+                );
+                return false;
+            }
+            if (mem_sym.kind != .fn_sym) continue;
+            try self.resolveFnSignatureSymbol(mem_idx);
+
+            // Check for explicit `[Self: Sized]` or `[Self: Copy]` vtable opt-out predicate:
+            var has_self_sized_opt_out = self.sym_table.getSymbol(mem_idx).sym_extra_flags.is_dyn_opted_out_self_bound;
+            if (!has_self_sized_opt_out) {
+                if (self.method_predicates.get(mem_idx.asInt())) |preds| {
+                    for (preds.items) |pred| {
+                        if (pred.is_self_subject and pred.assoc_name.isNone() and !pred.is_equality and
+                            self.boundContainsSizedOrCopyOptOut(pred.bound_ty, 0))
+                        {
+                            has_self_sized_opt_out = true;
+                            self.sym_table.getSymbolMut(mem_idx).sym_extra_flags.is_dyn_opted_out_self_bound = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_self_sized_opt_out) continue;
+
+            if (self.sym_table.getGenericParamSpecs(mem_idx).len > 0) {
+                var msg_buf: [220]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because method `{s}` has generic parameters " ++
+                        "(add `[Self: Sized]` to opt `{s}` out of `dyn` dispatch)",
+                    .{ trait_sym.name_text, mem_sym.name_text, mem_sym.name_text },
+                ) catch "trait with generic method is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "generic methods cannot be dispatched through a `dyn` vtable",
+                );
+                return false;
+            }
+
+            const fn_ty = self.sym_table.getSymbol(mem_idx).type_id;
+            const sv = self.pool.getFnSignatureView(fn_ty) orelse continue;
+            var has_indirected_self_recv = false;
+            if (sv.paramCount() >= 1) {
+                const p0 = self.pool.unwrapUnderlyingType(sv.getParamType(0));
+                if (!p0.isError()) {
+                    const p0_node = self.pool.getNode(p0);
+                    if ((p0_node.tag == .ref_ty or p0_node.tag == .mut_ref_ty or p0_node.tag == .raw_ptr_ty) and
+                        self.pool.unwrapUnderlyingType(TypeId.fromInt(p0_node.lhs)) == inner_ty)
+                    {
+                        has_indirected_self_recv = true;
+                    } else if (p0_node.tag == .struct_ty) {
+                        const st_sym_idx = SymbolIndex.fromInt(p0_node.rhs);
+                        const st_sym = self.sym_table.getSymbol(st_sym_idx).*;
+                        const gen_args = self.pool.getGenericTypeArgs(p0);
+                        if (std.mem.eql(u8, st_sym.name_text, "OwnPtr") and
+                            self.sym_table.isStdCoreOrBuiltinSymbol(st_sym_idx) and
+                            gen_args.len == 1 and
+                            self.pool.unwrapUnderlyingType(TypeId.fromInt(gen_args[0])) == inner_ty)
+                        {
+                            has_indirected_self_recv = true;
+                        }
+                    }
+                }
+            }
+            if (!has_indirected_self_recv) {
+                var msg_buf: [240]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because method `{s}` lacks an `&self` / `&mut self` " ++
+                        "receiver or takes bare `Self` by value (`ADR-31B`)",
+                    .{ trait_sym.name_text, mem_sym.name_text },
+                ) catch "trait method without indirected `self` receiver is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "add `[Self: Sized]` to opt this method out of `dyn` dispatch",
+                );
+                return false;
+            }
+            var mentions_self = containsTraitSelfType(self.pool, inner_ty, sv.ret_ty, 0);
+            var p_i: usize = 1;
+            while (!mentions_self and p_i < sv.paramCount()) : (p_i += 1) {
+                if (containsTraitSelfType(self.pool, inner_ty, sv.getParamType(p_i), 0)) {
+                    mentions_self = true;
+                }
+            }
+            if (mentions_self) {
+                var msg_buf: [240]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "trait `{s}` is not `dyn`-compatible because method `{s}` references `Self` in a " ++
+                        "non-receiver parameter or return type (`ADR-31B`)",
+                    .{ trait_sym.name_text, mem_sym.name_text },
+                ) catch "trait method referencing `Self` in parameter or return position is not `dyn`-compatible";
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    span,
+                    msg,
+                    "add `[Self: Sized]` to opt this method out of `dyn` dispatch",
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Returns `true` if `raw_id` is a valid reifiable `InternPool` `TypeId` for `@Type(id)` (`ADR-26C`, `E0523`).
+    pub fn isReifiableTypeId(self: *const TypeChecker, raw_id: u32) bool {
+        if (raw_id < TypeId.first_dynamic.toU32()) {
+            const static_ty = TypeId.fromInt(raw_id);
+            if (static_ty.isSizedPrimitive()) return true;
+            if (static_ty == .opaque_ty) return true;
+            return switch (static_ty) {
+                .source_loc_ty, .fmt_spec_ty, .fmt_args_ty, .bencher_ty => true,
+                else => false,
+            };
+        }
+        if (raw_id >= self.pool.nodes.len) return false;
+        const cand_ty = TypeId.fromInt(raw_id);
+        if (self.pool.isOutRef(cand_ty)) return false;
+        const node = self.pool.getNode(cand_ty);
+        if (node.flags.has_error) return false;
+        return switch (node.tag) {
+            .primitive => self.pool.isTaskGroupType(cand_ty) or self.pool.isTaskHandleType(cand_ty),
+            .builtin_group,
+            .user_group,
+            .tilde_approx,
+            .trait_ty,
+            .bind_once_group_var,
+            .bind_many_any_var,
+            => false,
+            else => true,
+        };
+    }
+
+    /// Returns `true` if `expr_id` depends on an uninstantiated generic `type_param` or unrolled `comptime for` variable.
+    fn exprDependsOnComptimeLoopOrTypeParam(self: *TypeChecker, expr_id: NodeIndex, depth: u32) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes() or depth > 24) return false;
+        if (expr_id.asInt() < self.node_types.len) {
+            const expr_ty = self.node_types[expr_id.asInt()];
+            if (!expr_ty.isError() and self.pool.getFlags(expr_ty).has_type_vars) return true;
+        }
+        const node = self.ast_arena.getNode(expr_id);
+        switch (node.tag) {
+            .ident_expr, .path_expr => {
+                const sym_idx = blk_sym: {
+                    if (expr_id.asInt() < self.node_symbols.len and !self.node_symbols[expr_id.asInt()].isNone()) {
+                        break :blk_sym self.unwrapAliasSymbolIdx(self.node_symbols[expr_id.asInt()]);
+                    }
+                    break :blk_sym self.unwrapAliasSymbolIdx(self.lookupExprSymbolQuiet(expr_id) catch .none);
+                };
+                if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const sym = self.sym_table.getSymbol(sym_idx).*;
+                    if (sym.kind == .type_param_sym or sym.kind == .const_param_sym) return true;
+                    if (!sym.type_id.isError() and self.pool.getFlags(sym.type_id).has_type_vars) return true;
+                    if ((sym.kind == .local_let_sym or sym.kind == .local_var_sym or sym.kind == .param_sym) and
+                        sym.flags.is_comptime)
+                    {
+                        if (sym.ast_node.isNone()) return true;
+                        if (sym.decl_span.file_id == self.file_id and sym.ast_node.asInt() < self.ast_arena.countNodes()) {
+                            const decl_n = self.ast_arena.getNode(sym.ast_node);
+                            if (decl_n.tag != .local_var_decl) return true;
+                            if (decl_n.rhs.tag == .node) {
+                                return self.exprDependsOnComptimeLoopOrTypeParam(
+                                    NodeIndex.fromInt(decl_n.rhs.payload),
+                                    depth + 1,
+                                );
+                            }
+                        }
+                        return true;
+                    }
+                    if (sym.kind == .const_sym and !sym.ast_node.isNone() and
+                        sym.decl_span.file_id == self.file_id and sym.ast_node.asInt() < self.ast_arena.countNodes())
+                    {
+                        const c_node = self.ast_arena.getNode(sym.ast_node);
+                        if (c_node.rhs.tag == .node) {
+                            return self.exprDependsOnComptimeLoopOrTypeParam(
+                                NodeIndex.fromInt(c_node.rhs.payload),
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                return false;
+            },
+            .field_access, .index_expr, .unary_expr, .binary_expr, .cast_expr => {
+                return (node.lhs.tag == .node and
+                    self.exprDependsOnComptimeLoopOrTypeParam(NodeIndex.fromInt(node.lhs.payload), depth + 1)) or
+                    (node.rhs.tag == .node and
+                        self.exprDependsOnComptimeLoopOrTypeParam(NodeIndex.fromInt(node.rhs.payload), depth + 1));
+            },
+            .struct_lit => {
+                for (self.getNodeExtraSlice(expr_id, true)) |raw_item| {
+                    if (self.exprDependsOnComptimeLoopOrTypeParam(NodeIndex.fromInt(raw_item), depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            },
+            .call_expr, .generic_call, .method_call => {
+                if (node.lhs.tag == .node and
+                    self.exprDependsOnComptimeLoopOrTypeParam(NodeIndex.fromInt(node.lhs.payload), depth + 1))
+                {
+                    return true;
+                }
+                for (self.getNodeExtraSlice(expr_id, true)) |raw_item| {
+                    const item_id = NodeIndex.fromInt(raw_item);
+                    if (item_id.asInt() < self.node_types.len) {
+                        const item_ty = self.node_types[item_id.asInt()];
+                        if (!item_ty.isError() and self.pool.getFlags(item_ty).has_type_vars) return true;
+                    }
+                    if (self.exprDependsOnComptimeLoopOrTypeParam(item_id, depth + 1)) return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// Evaluates a compile-time `MetaTypeId` expression (`@type_info[T]().id`, `MetaTypeId { raw_id: N }`, `const`, or `fields[i].ty_id`).
+    fn evalConstMetaTypeIdExpr(self: *TypeChecker, expr_id: NodeIndex, depth: u32) anyerror!?u32 {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes() or depth > 24) return null;
+        const node = self.ast_arena.getNode(expr_id);
+        switch (node.tag) {
+            .struct_lit => {
+                for (self.getNodeExtraSlice(expr_id, true)) |raw_val_node| {
+                    if (try self.evalConstIntExpr(NodeIndex.fromInt(raw_val_node), false)) |val| {
+                        if (val >= 0 and val <= std.math.maxInt(u32)) return @intCast(val);
+                    }
+                }
+                return null;
+            },
+            .ident_expr, .path_expr => {
+                const sym_idx = blk_sym: {
+                    if (expr_id.asInt() < self.node_symbols.len and !self.node_symbols[expr_id.asInt()].isNone()) {
+                        break :blk_sym self.unwrapAliasSymbolIdx(self.node_symbols[expr_id.asInt()]);
+                    }
+                    break :blk_sym self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(expr_id));
+                };
+                if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const sym = self.sym_table.getSymbol(sym_idx).*;
+                    if (sym.kind == .const_sym and !sym.ast_node.isNone() and sym.decl_span.file_id == self.file_id) {
+                        const c_node = self.ast_arena.getNode(sym.ast_node);
+                        if (c_node.rhs.tag == .node) {
+                            return self.evalConstMetaTypeIdExpr(NodeIndex.fromInt(c_node.rhs.payload), depth + 1);
+                        }
+                    } else if ((sym.kind == .local_let_sym or sym.kind == .local_var_sym) and sym.flags.is_comptime and
+                        !sym.ast_node.isNone() and sym.decl_span.file_id == self.file_id)
+                    {
+                        const v_node = self.ast_arena.getNode(sym.ast_node);
+                        if (v_node.tag == .local_var_decl and v_node.rhs.tag == .node) {
+                            return self.evalConstMetaTypeIdExpr(NodeIndex.fromInt(v_node.rhs.payload), depth + 1);
+                        }
+                    }
+                    if (sym.kind == .const_sym and !sym.def_id.isNone()) {
+                        if (self.db) |db_ptr| {
+                            if (db_ptr.evalComptimeDef(sym.def_id) catch null) |ct_res| {
+                                if (ct_res.value == .int_val and
+                                    ct_res.value.int_val >= 0 and
+                                    ct_res.value.int_val <= std.math.maxInt(u32))
+                                {
+                                    return @intCast(ct_res.value.int_val);
+                                }
+                                if (ct_res.rodata_id.domain() == .rodata_blob) {
+                                    if (db_ptr.rodata_pool.getBlob(ct_res.rodata_id.payloadIndex())) |blob| {
+                                        if (blob.bytes.len == 4) {
+                                            return std.mem.readInt(u32, blob.bytes[0..4], .little);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            },
+            .field_access => {
+                if (node.lhs.tag != .node or node.rhs.tag != .token) return null;
+                const base_id = NodeIndex.fromInt(node.lhs.payload);
+                const field_lex = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.token_buffer,
+                    TokenIndex.fromInt(node.rhs.payload),
+                );
+                // [a] `@type_info[T]().id`:
+                if (std.mem.eql(u8, field_lex, "id")) {
+                    if (try self.extractTypeInfoTargetType(base_id, depth + 1)) |target_ty| {
+                        return target_ty.toU32();
+                    }
+                }
+                // [b] `@type_info[S]().as_struct().fields[idx].ty_id`:
+                if (std.mem.eql(u8, field_lex, "ty_id")) {
+                    const base_node = self.ast_arena.getNode(base_id);
+                    if (base_node.tag == .index_expr and base_node.lhs.tag == .node and base_node.rhs.tag == .node) {
+                        const idx_val = (try self.evalConstIntExpr(NodeIndex.fromInt(base_node.rhs.payload), false)) orelse return null;
+                        if (idx_val >= 0) {
+                            if (try self.extractReflectedFieldsOwnerType(NodeIndex.fromInt(base_node.lhs.payload), depth + 1)) |owner_ty| {
+                                const unw = self.pool.unwrapUnderlyingType(owner_ty);
+                                const owner_node = self.pool.getNode(unw);
+                                if (owner_node.tag == .struct_ty or owner_node.tag == .union_ty) {
+                                    const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(owner_node.rhs)).*;
+                                    if (!st_sym.target_scope.isNone()) {
+                                        var f_ord: i128 = 0;
+                                        for (self.sym_table.getScopeMembers(st_sym.target_scope)) |m_idx| {
+                                            const m_sym = self.sym_table.getSymbol(m_idx).*;
+                                            if (m_sym.kind != .field_sym) continue;
+                                            if (f_ord == idx_val) {
+                                                const f_ty = try self.substituteNominalMemberType(unw, m_sym.type_id);
+                                                return f_ty.toU32();
+                                            }
+                                            f_ord += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // [c] `@type_info[E]().as_enum().variants[idx].payload_ty_id`:
+                if (std.mem.eql(u8, field_lex, "payload_ty_id")) {
+                    const base_node = self.ast_arena.getNode(base_id);
+                    if (base_node.tag == .index_expr and base_node.lhs.tag == .node and base_node.rhs.tag == .node) {
+                        const idx_val = (try self.evalConstIntExpr(NodeIndex.fromInt(base_node.rhs.payload), false)) orelse return null;
+                        if (idx_val >= 0) {
+                            if (try self.extractReflectedVariantsOwnerType(NodeIndex.fromInt(base_node.lhs.payload), depth + 1)) |owner_ty| {
+                                const unw = self.pool.unwrapUnderlyingType(owner_ty);
+                                const owner_node = self.pool.getNode(unw);
+                                if (owner_node.tag == .enum_ty) {
+                                    const en_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(owner_node.rhs)).*;
+                                    if (!en_sym.target_scope.isNone()) {
+                                        var v_ord: i128 = 0;
+                                        for (self.sym_table.getScopeMembers(en_sym.target_scope)) |m_idx| {
+                                            const m_sym = self.sym_table.getSymbol(m_idx).*;
+                                            if (m_sym.kind != .enum_variant_sym) continue;
+                                            if (v_ord == idx_val) {
+                                                const pay_ty = try self.substituteNominalMemberType(unw, m_sym.type_id);
+                                                return pay_ty.toU32();
+                                            }
+                                            v_ord += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            },
+            .unary_expr => {
+                if (node.lhs.tag == .node and
+                    self.token_buffer.getToken(node.main_token).kind == .kw_comptime)
+                {
+                    return self.evalConstMetaTypeIdExpr(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Extracts `T` from an `@type_info[T]()` call expression (or `const` bound to `@type_info[T]()`).
+    fn extractTypeInfoTargetType(self: *TypeChecker, expr_id: NodeIndex, depth: u32) anyerror!?TypeId {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes() or depth > 24) return null;
+        const node = self.ast_arena.getNode(expr_id);
+        if ((node.tag == .call_expr or node.tag == .generic_call) and node.lhs.tag == .node) {
+            const callee_id = NodeIndex.fromInt(node.lhs.payload);
+            var intr_target = callee_id;
+            var type_arg_ast: NodeIndex = .none;
+            const callee_node = self.ast_arena.getNode(callee_id);
+            if (callee_node.tag == .generic_call and callee_node.lhs.tag == .node) {
+                intr_target = NodeIndex.fromInt(callee_node.lhs.payload);
+                const inner_args = self.getNodeExtraSlice(callee_id, true);
+                if (inner_args.len >= 1) type_arg_ast = NodeIndex.fromInt(inner_args[0]);
+            } else {
+                const outer_args = self.getNodeExtraSlice(expr_id, true);
+                if (outer_args.len >= 1 and isTypeAstTag(self.ast_arena.getNode(NodeIndex.fromInt(outer_args[0])).tag)) {
+                    type_arg_ast = NodeIndex.fromInt(outer_args[0]);
+                }
+            }
+            const intr_node = self.ast_arena.getNode(intr_target);
+            if (intr_node.tag == .ident_expr and !intr_node.main_token.isNone() and
+                self.token_buffer.getToken(intr_node.main_token).kind == .at and intr_node.lhs.tag == .token)
+            {
+                const intr_name = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.token_buffer,
+                    TokenIndex.fromInt(intr_node.lhs.payload),
+                );
+                if (std.mem.eql(u8, intr_name, "type_info") and !type_arg_ast.isNone()) {
+                    const resolved = if (type_arg_ast.asInt() < self.node_types.len and
+                        !self.node_types[type_arg_ast.asInt()].isError())
+                        self.node_types[type_arg_ast.asInt()]
+                    else
+                        try self.resolveTypeAst(type_arg_ast);
+                    if (!resolved.isError()) return resolved;
+                }
+            }
+        }
+        if (node.tag == .ident_expr) {
+            const sym_idx = self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(expr_id));
+            if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                const sym = self.sym_table.getSymbol(sym_idx).*;
+                if (sym.kind == .const_sym and !sym.ast_node.isNone() and sym.decl_span.file_id == self.file_id) {
+                    const c_node = self.ast_arena.getNode(sym.ast_node);
+                    if (c_node.rhs.tag == .node) {
+                        return self.extractTypeInfoTargetType(NodeIndex.fromInt(c_node.rhs.payload), depth + 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Extracts `S` from `@type_info[S]().as_struct().fields` (or `const` intermediate).
+    fn extractReflectedFieldsOwnerType(self: *TypeChecker, expr_id: NodeIndex, depth: u32) anyerror!?TypeId {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes() or depth > 24) return null;
+        const node = self.ast_arena.getNode(expr_id);
+        if (node.tag == .field_access and node.lhs.tag == .node and node.rhs.tag == .token) {
+            const f_lex = symbol_resolver.extractTokenSlice(
+                self.source,
+                self.token_buffer,
+                TokenIndex.fromInt(node.rhs.payload),
+            );
+            if (std.mem.eql(u8, f_lex, "fields")) {
+                const as_st_id = NodeIndex.fromInt(node.lhs.payload);
+                const as_st_node = self.ast_arena.getNode(as_st_id);
+                if (as_st_node.tag == .method_call and as_st_node.lhs.tag == .node) {
+                    return self.extractTypeInfoTargetType(NodeIndex.fromInt(as_st_node.lhs.payload), depth + 1);
+                }
+                if (as_st_node.tag == .ident_expr) {
+                    const sym_idx = self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(as_st_id));
+                    if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        const sym = self.sym_table.getSymbol(sym_idx).*;
+                        if (sym.kind == .const_sym and !sym.ast_node.isNone() and sym.decl_span.file_id == self.file_id) {
+                            const c_node = self.ast_arena.getNode(sym.ast_node);
+                            if (c_node.rhs.tag == .node) {
+                                const init_node = self.ast_arena.getNode(NodeIndex.fromInt(c_node.rhs.payload));
+                                if (init_node.tag == .method_call and init_node.lhs.tag == .node) {
+                                    return self.extractTypeInfoTargetType(NodeIndex.fromInt(init_node.lhs.payload), depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Extracts `E` from `@type_info[E]().as_enum().variants` (or `const` intermediate).
+    fn extractReflectedVariantsOwnerType(self: *TypeChecker, expr_id: NodeIndex, depth: u32) anyerror!?TypeId {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes() or depth > 24) return null;
+        const node = self.ast_arena.getNode(expr_id);
+        if (node.tag == .field_access and node.lhs.tag == .node and node.rhs.tag == .token) {
+            const f_lex = symbol_resolver.extractTokenSlice(
+                self.source,
+                self.token_buffer,
+                TokenIndex.fromInt(node.rhs.payload),
+            );
+            if (std.mem.eql(u8, f_lex, "variants")) {
+                const as_en_id = NodeIndex.fromInt(node.lhs.payload);
+                const as_en_node = self.ast_arena.getNode(as_en_id);
+                if (as_en_node.tag == .method_call and as_en_node.lhs.tag == .node) {
+                    return self.extractTypeInfoTargetType(NodeIndex.fromInt(as_en_node.lhs.payload), depth + 1);
+                }
+                if (as_en_node.tag == .ident_expr) {
+                    const sym_idx = self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(as_en_id));
+                    if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        const sym = self.sym_table.getSymbol(sym_idx).*;
+                        if (sym.kind == .const_sym and !sym.ast_node.isNone() and sym.decl_span.file_id == self.file_id) {
+                            const c_node = self.ast_arena.getNode(sym.ast_node);
+                            if (c_node.rhs.tag == .node) {
+                                const init_node = self.ast_arena.getNode(NodeIndex.fromInt(c_node.rhs.payload));
+                                if (init_node.tag == .method_call and init_node.lhs.tag == .node) {
+                                    return self.extractTypeInfoTargetType(NodeIndex.fromInt(init_node.lhs.payload), depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Resolves field types of a `struct`, tuple `struct`, `union`, or `bit_field` declaration (`ADR-31C`).
     fn resolveStructOrBitFieldFields(self: *TypeChecker, struct_sym_idx: SymbolIndex) !void {
         const struct_sym = self.sym_table.getSymbol(struct_sym_idx).*;
         if (struct_sym.target_scope.isNone() or struct_sym.ast_node.isNone()) return;
 
         const saved_scope = self.current_scope;
+        const saved_item_sig = self.is_in_item_signature;
         self.current_scope = struct_sym.target_scope;
-        defer self.current_scope = saved_scope;
+        self.is_in_item_signature = true;
+        defer {
+            self.current_scope = saved_scope;
+            self.is_in_item_signature = saved_item_sig;
+        }
 
         try self.registerNominalHeaderTypeParams(struct_sym.target_scope, struct_sym.cst_node);
         try self.validateAndPopulateGenericParamSpecs(struct_sym_idx, struct_sym.target_scope);
         try self.syncGenericSelfAliasInTargetScope(struct_sym_idx);
 
-        const ast_node = self.ast_arena.getNode(struct_sym.ast_node);
         const field_members = try self.allocator.dupe(
             SymbolIndex,
             self.sym_table.getScopeMembers(struct_sym.target_scope),
@@ -19948,7 +22218,8 @@ pub const TypeChecker = struct {
             const bf_node = self.pool.getNode(self.pool.unwrapUnderlyingType(struct_sym.type_id));
             const raw_backing_ty = TypeId.fromInt(bf_node.lhs);
             const backing_ty = self.pool.unwrapUnderlyingType(raw_backing_ty);
-            const backing_bits_opt: ?u32 = if (TypeGroupMask.containsPrimitive(TypeGroupMask.UNSIGNED, backing_ty))
+            const backing_bits_opt: ?u32 = if (TypeGroupMask.containsPrimitive(TypeGroupMask.UNSIGNED, backing_ty) and
+                backing_ty != .usize_ty)
                 (if (getTargetPrimitiveIntBits(backing_ty, self.target_layout)) |bits_u16| @as(u32, bits_u16) else null)
             else blk_arr: {
                 const b_node = self.pool.getNode(backing_ty);
@@ -19962,82 +22233,308 @@ pub const TypeChecker = struct {
             };
             if (backing_bits_opt == null and !backing_ty.isError()) {
                 try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
+                    .e0453_invalid_bit_field_spec,
                     struct_sym.decl_span,
-                    "`bit_field` backing type must be an unsigned integer (`u8`..`u128`, `usize`) or `[u8; N]`",
+                    "`bit_field` backing type must be a fixed-width unsigned integer (`u8`..`u128`) or `[u8; N]` (`ADR-31C`)",
                     "invalid `bit_field` backing type",
                 );
             }
-            const backing_bits: u32 = if (backing_bits_opt) |bits_val| bits_val else 64;
+            const backing_bits: u32 = backing_bits_opt orelse 64;
             var total_bits: u32 = 0;
+            var fixed_wire_template: u128 = 0;
+            var fixed_wire_mask: u128 = 0;
+            var wire_template_bytes: [64]u8 = @splat(0);
+            var has_reserved_padding = false;
             var has_field_error = false;
 
-            for (field_members) |f_sym_idx| {
-                const f_sym = self.sym_table.getSymbol(f_sym_idx).*;
-                if (f_sym.kind != .field_sym) continue;
-                const field_ty = try self.resolveFieldTypeFromCst(f_sym.cst_node);
-                self.sym_table.getSymbolMut(f_sym_idx).type_id = field_ty;
-                if (field_ty.isError()) {
-                    has_field_error = true;
+            var named_field_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+            defer named_field_syms.deinit(self.allocator);
+            for (field_members) |cand_idx| {
+                if (self.sym_table.getSymbol(cand_idx).kind == .field_sym) {
+                    try named_field_syms.append(self.allocator, cand_idx);
+                }
+            }
+
+            const bf_member_count = self.ast_arena.getBitFieldMemberCount(struct_sym.ast_node);
+            var named_cursor: usize = 0;
+            var mem_i: usize = 0;
+            while (mem_i < bf_member_count) : (mem_i += 1) {
+                const bf_mem = self.ast_arena.getBitFieldMember(struct_sym.ast_node, mem_i);
+                if (bf_mem.isPadding(self.token_buffer)) {
+                    has_reserved_padding = true;
+                    const pad_span = if (!bf_mem.type_or_width_node.isNone())
+                        self.getAstNodeSpan(bf_mem.type_or_width_node)
+                    else
+                        self.token_buffer.getTokenSpan(self.file_id, bf_mem.name_or_underscore_tok);
+                    var pad_width: u32 = 0;
+                    if (!bf_mem.type_or_width_node.isNone()) {
+                        self.pure_comptime_depth += 1;
+                        defer self.pure_comptime_depth -= 1;
+                        _ = try self.synthExpr(bf_mem.type_or_width_node);
+                        if (try self.evalConstIntExpr(bf_mem.type_or_width_node, true)) |w_val| {
+                            if (w_val < 1 or w_val > @as(i128, backing_bits)) {
+                                try self.emitDiagnosticSimple(
+                                    .e0453_invalid_bit_field_spec,
+                                    pad_span,
+                                    "`bit_field` anonymous padding width `_: W` must satisfy `1 <= W <= Bits(BackingType)` (`ADR-31C`)",
+                                    "invalid padding bit width",
+                                );
+                                has_field_error = true;
+                            } else {
+                                pad_width = @intCast(w_val);
+                            }
+                        } else {
+                            has_field_error = true;
+                        }
+                    }
+                    var pad_val_u128: u128 = 0;
+                    if (!bf_mem.pad_val_node.isNone()) {
+                        self.pure_comptime_depth += 1;
+                        defer self.pure_comptime_depth -= 1;
+                        _ = try self.synthExpr(bf_mem.pad_val_node);
+                        if (try self.evalConstIntExpr(bf_mem.pad_val_node, true)) |p_val| {
+                            const max_pad_val: i128 = if (pad_width == 0)
+                                0
+                            else if (pad_width >= 127)
+                                std.math.maxInt(i128)
+                            else
+                                (@as(i128, 1) << @intCast(pad_width)) - 1;
+                            if (pad_width > 0 and (p_val < 0 or p_val > max_pad_val)) {
+                                try self.emitDiagnosticSimple(
+                                    .e0453_invalid_bit_field_spec,
+                                    self.getAstNodeSpan(bf_mem.pad_val_node),
+                                    "`bit_field` padding constant `= Val` overflows `W`-bit unsigned padding range (`ADR-31C`)",
+                                    "padding constant value out of bounds",
+                                );
+                                has_field_error = true;
+                            } else if (p_val >= 0) {
+                                pad_val_u128 = @intCast(p_val);
+                            }
+                        } else {
+                            has_field_error = true;
+                        }
+                    }
+                    if (pad_width > 0 and total_bits < 128) {
+                        const clamp_w: u32 = @min(pad_width, 128 - total_bits);
+                        const pad_mask: u128 = if (clamp_w == 128)
+                            std.math.maxInt(u128)
+                        else
+                            ((@as(u128, 1) << @intCast(clamp_w)) - 1);
+                        fixed_wire_mask |= (pad_mask << @intCast(total_bits));
+                        fixed_wire_template |= ((pad_val_u128 & pad_mask) << @intCast(total_bits));
+                    }
+                    if (pad_width > 0 and pad_val_u128 != 0) {
+                        var bit_k: u32 = 0;
+                        const eff_pad_bits: u32 = @min(pad_width, 128);
+                        while (bit_k < eff_pad_bits) : (bit_k += 1) {
+                            const dst_bit = total_bits + bit_k;
+                            if (dst_bit >= 512) break;
+                            if (((pad_val_u128 >> @intCast(bit_k)) & 1) != 0) {
+                                wire_template_bytes[dst_bit >> 3] |= (@as(u8, 1) << @intCast(dst_bit & 7));
+                            }
+                        }
+                    }
+                    total_bits += pad_width;
                     continue;
                 }
-                const unwrapped_field_ty = self.pool.unwrapUnderlyingType(field_ty);
-                const enum_backing = self.pool.getEnumBackingIntType(unwrapped_field_ty);
-                const eff_field_ty = enum_backing orelse unwrapped_field_ty;
-                const field_max_bits: u32 = if (getTargetPrimitiveIntBits(eff_field_ty, self.target_layout)) |fb|
-                    fb
-                else if (eff_field_ty == .bool_ty)
-                    1
-                else
-                    backing_bits;
-                var eff_width: u32 = f_sym.bit_width;
-                if (eff_width == 0 and !self.hasPipeBitWidthInFieldCst(f_sym.cst_node)) {
-                    eff_width = field_max_bits;
-                    self.sym_table.getSymbolMut(f_sym_idx).bit_width = @intCast(@min(eff_width, 0xFFFF));
+
+                if (named_cursor >= named_field_syms.items.len) break;
+                const f_sym_idx = named_field_syms.items[named_cursor];
+                named_cursor += 1;
+                const f_sym = self.sym_table.getSymbol(f_sym_idx).*;
+
+                var field_ty: TypeId = .err_ty;
+                var eff_width: u32 = 0;
+                if (!bf_mem.type_or_width_node.isNone() and
+                    self.ast_arena.getNode(bf_mem.type_or_width_node).tag == .bit_field_subwidth_type)
+                {
+                    const sub_spec = try self.resolveValidatedSubwidthSpec(bf_mem.type_or_width_node);
+                    field_ty = sub_spec.host_ty;
+                    eff_width = sub_spec.bit_width;
+                    if (!sub_spec.is_valid) has_field_error = true;
+                } else {
+                    field_ty = if (!bf_mem.type_or_width_node.isNone())
+                        try self.resolveTypeAst(bf_mem.type_or_width_node)
+                    else
+                        try self.resolveFieldTypeFromCst(f_sym.cst_node);
+                    if (field_ty.isError()) {
+                        self.sym_table.getSymbolMut(f_sym_idx).type_id = .err_ty;
+                        has_field_error = true;
+                        continue;
+                    }
+                    const unwrapped_field_ty = self.pool.unwrapUnderlyingType(field_ty);
+                    const f_node = self.pool.getNode(unwrapped_field_ty);
+                    if (unwrapped_field_ty == .bool_ty) {
+                        eff_width = 1;
+                    } else if (unwrapped_field_ty.isIntegerPrimitive() and
+                        unwrapped_field_ty != .usize_ty and unwrapped_field_ty != .isize_ty)
+                    {
+                        eff_width = getTargetPrimitiveIntBits(unwrapped_field_ty, self.target_layout) orelse 0;
+                    } else if (f_node.tag == .bit_field_ty) {
+                        const nested_sym_idx = SymbolIndex.fromInt(f_node.rhs);
+                        if (!nested_sym_idx.isNone() and nested_sym_idx != struct_sym_idx and
+                            self.pool.getBitFieldInfo(unwrapped_field_ty) == null)
+                        {
+                            const nested_sym = self.sym_table.getSymbol(nested_sym_idx).*;
+                            if (nested_sym.decl_span.file_id == self.file_id) {
+                                try self.resolveStructOrBitFieldFields(nested_sym_idx);
+                            }
+                        }
+                        if (self.pool.getBitFieldInfo(unwrapped_field_ty)) |nested_bf| {
+                            eff_width = nested_bf.backing_bits;
+                            if (nested_bf.has_reserved_padding) has_reserved_padding = true;
+                            if (total_bits < 128 and nested_bf.fixed_wire_mask != 0) {
+                                fixed_wire_mask |= (nested_bf.fixed_wire_mask << @intCast(total_bits));
+                                fixed_wire_template |= (nested_bf.fixed_wire_template << @intCast(total_bits));
+                            }
+                            if (nested_bf.has_nonzero_wire_template or nested_bf.fixed_wire_template != 0) {
+                                var n_bit: u32 = 0;
+                                const max_nested_bits: u32 = @min(eff_width, 512);
+                                while (n_bit < max_nested_bits) : (n_bit += 1) {
+                                    const dst_bit = total_bits + n_bit;
+                                    if (dst_bit >= 512) break;
+                                    const byte_bit_set =
+                                        ((nested_bf.wire_template_bytes[n_bit >> 3] >> @intCast(n_bit & 7)) & 1) != 0;
+                                    const u128_bit_set =
+                                        n_bit < 128 and ((nested_bf.fixed_wire_template >> @intCast(n_bit)) & 1) != 0;
+                                    if (byte_bit_set or u128_bit_set) {
+                                        wire_template_bytes[dst_bit >> 3] |= (@as(u8, 1) << @intCast(dst_bit & 7));
+                                    }
+                                }
+                            }
+                        } else {
+                            const nested_backing = self.pool.unwrapUnderlyingType(TypeId.fromInt(f_node.lhs));
+                            eff_width = getTargetPrimitiveIntBits(nested_backing, self.target_layout) orelse 0;
+                        }
+                    } else if (f_node.tag == .enum_ty) {
+                        const en_sym_idx = SymbolIndex.fromInt(f_node.rhs);
+                        if (!en_sym_idx.isNone()) {
+                            const en_sym = self.sym_table.getSymbol(en_sym_idx).*;
+                            if (en_sym.decl_span.file_id == self.file_id and
+                                self.pool.getEnumBackingIntType(unwrapped_field_ty) == null)
+                            {
+                                try self.resolveEnumVariantPayloads(en_sym_idx);
+                            }
+                            const refreshed_en = self.sym_table.getSymbol(en_sym_idx).*;
+                            if (self.pool.getEnumBackingIntType(unwrapped_field_ty)) |en_backing| {
+                                eff_width = if (self.pool.getEnumSubwidthBits(unwrapped_field_ty)) |sub_w|
+                                    sub_w
+                                else
+                                    (getTargetPrimitiveIntBits(en_backing, self.target_layout) orelse 0);
+                                if (!self.isExhaustiveFieldlessEnumForBits(unwrapped_field_ty, refreshed_en, eff_width)) {
+                                    try self.emitDiagnosticSimple(
+                                        .e0453_invalid_bit_field_spec,
+                                        f_sym.decl_span,
+                                        "`bit_field` enum member must be an exhaustive fieldless integer-backed " ++
+                                            "`enum` covering all `2^W` bit patterns (`ADR-31C`)",
+                                        "non-exhaustive enum in `bit_field` could decode invalid bit patterns",
+                                    );
+                                    has_field_error = true;
+                                }
+                            } else {
+                                try self.emitDiagnosticSimple(
+                                    .e0453_invalid_bit_field_spec,
+                                    f_sym.decl_span,
+                                    "`bit_field` enum member must declare an explicit integer backing type (`enum E: u8[W]`) (`ADR-31C`)",
+                                    "expected integer-backed fieldless `enum`",
+                                );
+                                has_field_error = true;
+                            }
+                        }
+                    } else {
+                        try self.emitDiagnosticSimple(
+                            .e0453_invalid_bit_field_spec,
+                            f_sym.decl_span,
+                            "`bit_field` member type must be `bool`, fixed-width integer, `Int[W]`, " ++
+                                "nested `bit_field`, or exhaustive backed `enum` (`ADR-31C`)",
+                            "unsupported `bit_field` member type",
+                        );
+                        has_field_error = true;
+                    }
                 }
-                if (eff_width == 0 or eff_width > field_max_bits) {
-                    try self.emitDiagnosticSimple(
-                        .e0423_invalid_bitfield_or_enum_cast,
-                        f_sym.decl_span,
-                        "`bit_field` member bit width is out of bounds for its field type",
-                        "invalid field bit width here",
-                    );
-                }
+
+                const f_mut = self.sym_table.getSymbolMut(f_sym_idx);
+                f_mut.type_id = field_ty;
+                f_mut.bit_offset = @intCast(@min(total_bits, 0xFFFF));
+                f_mut.bit_width = @intCast(@min(eff_width, 0xFFFF));
                 total_bits += eff_width;
             }
+
             if (!has_field_error and backing_bits_opt != null and total_bits != backing_bits) {
                 var msg_buf: [200]u8 = undefined;
                 const msg = std.fmt.bufPrint(
                     &msg_buf,
-                    "`bit_field` member bit widths sum to `{d}` bits, but backing type requires `{d}` bits",
+                    "`bit_field` member and padding widths sum to `{d}` bits, but backing type requires `{d}` bits (`ADR-31C`)",
                     .{ total_bits, backing_bits },
                 ) catch "`bit_field` member bit widths do not match backing integer width";
                 try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
+                    .e0453_invalid_bit_field_spec,
                     struct_sym.decl_span,
                     msg,
-                    "total bit width must equal backing integer bit width",
+                    "total bit width must equal backing integer bit width (add `_: W = 0` padding if needed)",
                 );
+            }
+            if (!struct_sym.type_id.isError()) {
+                var has_nonzero_wire_template = (fixed_wire_template != 0);
+                if (!has_nonzero_wire_template) {
+                    for (wire_template_bytes) |tmpl_byte| {
+                        if (tmpl_byte != 0) {
+                            has_nonzero_wire_template = true;
+                            break;
+                        }
+                    }
+                }
+                try self.pool.registerBitFieldInfo(struct_sym.type_id, .{
+                    .backing_ty = backing_ty,
+                    .backing_bits = @intCast(@min(backing_bits, std.math.maxInt(u16))),
+                    .total_bits = @intCast(@min(total_bits, std.math.maxInt(u16))),
+                    .fixed_wire_template = fixed_wire_template,
+                    .fixed_wire_mask = fixed_wire_mask,
+                    .has_reserved_padding = has_reserved_padding,
+                    .wire_template_bytes = wire_template_bytes,
+                    .has_nonzero_wire_template = has_nonzero_wire_template,
+                });
             }
             return;
         }
 
-        const type_ast_slice: []const u32 = if (ast_node.lhs.tag == .extra and ast_node.rhs.tag == .extra)
-            self.ast_arena.getExtraSlice(ExtraIndex.fromInt(ast_node.lhs.payload), ast_node.rhs.payload)
+        const type_ast_slice = if (self.ast_arena.getNode(struct_sym.ast_node).tag == .struct_decl)
+            self.ast_arena.getStructFieldTypeNodes(struct_sym.ast_node)
         else
-            &.{};
+            self.getNodeExtraSlice(struct_sym.ast_node, false);
 
         var field_i: usize = 0;
         var has_all_copy_fields = true;
+        var resolved_field_tys: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer resolved_field_tys.deinit(self.allocator);
+
         for (field_members) |f_sym_idx| {
             const f_sym = self.sym_table.getSymbol(f_sym_idx).*;
             if (f_sym.kind != .field_sym) continue;
-            const field_ty = if (field_i < type_ast_slice.len)
-                try self.resolveTypeAst(NodeIndex.fromInt(type_ast_slice[field_i]))
+            const field_ty_ast: NodeIndex = if (field_i < type_ast_slice.len)
+                NodeIndex.fromInt(type_ast_slice[field_i])
+            else
+                .none;
+            const field_ty = if (!field_ty_ast.isNone())
+                try self.resolveTypeAst(field_ty_ast)
             else
                 try self.resolveFieldTypeFromCst(f_sym.cst_node);
+            const field_ty_span = if (!field_ty_ast.isNone())
+                self.getAstNodeSpan(field_ty_ast)
+            else
+                f_sym.decl_span;
+            try self.rejectBareDynValueType(field_ty, field_ty_span);
 
             self.sym_table.getSymbolMut(f_sym_idx).type_id = field_ty;
+            try resolved_field_tys.append(self.allocator, field_ty);
+            if (f_sym.extra_flags.is_non_null and f_sym.sym_extra_flags.has_field_default) {
+                try self.emitDiagnosticSimple(
+                    .e0401_type_mismatch,
+                    f_sym.decl_span,
+                    "field annotated with `@non_null` cannot declare a default initializer",
+                    "`@non_null` pointer field must be initialized explicitly at construction",
+                );
+            }
             if (struct_sym.contract_flags.is_repr_c and !field_ty.isError()) {
                 try self.checkCAbiBoundaryType(field_ty, f_sym.decl_span);
             }
@@ -20050,6 +22547,98 @@ pub const TypeChecker = struct {
             !self.pool.getFlags(struct_sym.type_id).has_drop)
         {
             self.pool.nodes.items(.flags)[struct_sym.type_id.toU32()].is_copy = true;
+        }
+
+        // Populate synthesized tuple-struct constructor `fn(T0, T1, …): Self` (`ADR-31C`, Critic Hazard 7):
+        if (struct_sym.sym_extra_flags.is_tuple_struct) {
+            for (field_members) |cand_idx| {
+                const cand_sym = self.sym_table.getSymbol(cand_idx).*;
+                if (cand_sym.kind != .fn_sym or !cand_sym.sym_extra_flags.is_tuple_struct_ctor) continue;
+                var self_ret_ty = struct_sym.type_id;
+                const self_sym_id = try self.interner.intern("Self");
+                const self_alias_idx = self.sym_table.lookupInScopeDirect(
+                    struct_sym.target_scope,
+                    self_sym_id,
+                    NamespaceMask.TYPE_ONLY,
+                );
+                if (!self_alias_idx.isNone() and !self.sym_table.getSymbol(self_alias_idx).type_id.isError()) {
+                    self_ret_ty = self.sym_table.getSymbol(self_alias_idx).type_id;
+                }
+                const ctor_scope = try self.sym_table.scope_arena.allocScope(
+                    .fn_scope,
+                    struct_sym.target_scope,
+                    struct_sym.def_id,
+                    self.file_id,
+                    .{},
+                );
+                for (field_members) |tp_cand_idx| {
+                    const tp_cand = self.sym_table.getSymbol(tp_cand_idx).*;
+                    if (tp_cand.kind == .type_param_sym or tp_cand.kind == .const_param_sym) {
+                        _ = try self.sym_table.defineSymbol(.{
+                            .name = tp_cand.name,
+                            .name_text = tp_cand.name_text,
+                            .kind = tp_cand.kind,
+                            .namespace = tp_cand.namespace,
+                            .visibility = .private,
+                            .flags = .{ .is_used = true, .is_builtin = true },
+                            .sym_extra_flags = tp_cand.sym_extra_flags,
+                            .scope_id = ctor_scope,
+                            .type_id = tp_cand.type_id,
+                        }, null);
+                    }
+                }
+                const nom_gen_specs = self.sym_table.getGenericParamSpecs(struct_sym_idx);
+                if (nom_gen_specs.len > 0) {
+                    const dup_specs = try self.sym_table.allocator.dupe(
+                        symbol_resolver.GenericParamSpec,
+                        nom_gen_specs,
+                    );
+                    try self.sym_table.generic_param_specs.put(
+                        self.sym_table.allocator,
+                        cand_idx.asInt(),
+                        dup_specs,
+                    );
+                }
+
+                var ctor_modes = try self.allocator.alloc(ParamMode, resolved_field_tys.items.len);
+                defer if (ctor_modes.len > 0) self.allocator.free(ctor_modes);
+                var ctor_specs = try self.allocator.alloc(symbol_resolver.FnParamSpec, resolved_field_tys.items.len);
+                defer if (ctor_specs.len > 0) self.allocator.free(ctor_specs);
+                for (resolved_field_tys.items, 0..) |f_ty, f_idx| {
+                    const is_copy_f = !f_ty.isError() and !self.pool.getFlags(f_ty).has_type_vars and self.isCopyType(f_ty);
+                    ctor_modes[f_idx] = if (is_copy_f) .let_mode else .sink_mode;
+                    var idx_buf: [16]u8 = undefined;
+                    const idx_str = std.fmt.bufPrint(&idx_buf, "_{d}", .{f_idx}) catch "_0";
+                    const p_id = try self.interner.intern(idx_str);
+                    ctor_specs[f_idx] = .{
+                        .name = p_id,
+                        .name_text = self.interner.get(p_id),
+                        .is_positional_only = true,
+                        .decl_file_id = self.file_id,
+                        .owner_def_id = struct_sym.def_id,
+                    };
+                }
+                try self.sym_table.setFnParamSpecs(cand_idx, ctor_specs);
+                const ctor_fn_ty = try self.pool.internFnSignatureExt(
+                    .fn_ty,
+                    resolved_field_tys.items,
+                    ctor_modes,
+                    self_ret_ty,
+                    struct_sym.flags.is_must_use,
+                    .{ .has_no_alloc = true, .has_no_panic = true },
+                    .copy_tier,
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+                const ctor_mut = self.sym_table.getSymbolMut(cand_idx);
+                ctor_mut.target_scope = ctor_scope;
+                ctor_mut.type_id = ctor_fn_ty;
+                ctor_mut.contract_flags.is_no_alloc = true;
+                ctor_mut.contract_flags.is_no_panic = true;
+                break;
+            }
         }
     }
 
@@ -20072,49 +22661,117 @@ pub const TypeChecker = struct {
         return false;
     }
 
-    /// Resolves the type AST node inside a `.struct_field` CST subtree.
-    fn resolveFieldTypeFromCst(self: *TypeChecker, field_cst: CstNodeIndex) !TypeId {
-        if (field_cst.isNone() or field_cst.asInt() >= self.cst_arena.countNodes()) return .err_ty;
+    /// Locates the field type AST node inside a `.struct_field` CST subtree, skipping leading `@attribute` children.
+    fn findFieldTypeAstInCst(self: *const TypeChecker, field_cst: CstNodeIndex) NodeIndex {
+        if (field_cst.isNone() or field_cst.asInt() >= self.cst_arena.countNodes()) return .none;
         const start_idx: usize = field_cst.asInt();
         const rec = self.cst_arena.getNode(field_cst);
         const end_idx: usize = @min(start_idx + @max(@as(usize, rec.subtree_size), 1), self.cst_arena.countNodes());
-        const ty_ast = self.findFirstAstInCstRange(start_idx + 1, end_idx);
+        var cur = start_idx + 1;
+        while (cur < end_idx) {
+            const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            const sub_size = @max(@as(usize, sub.subtree_size), 1);
+            if (sub.kind == .attribute) {
+                cur += sub_size;
+                continue;
+            }
+            if (sub.subtree_size <= 1 and !sub.token.isNone() and
+                sub.token.asInt() < self.token_buffer.countTokens() and
+                self.token_buffer.getToken(sub.token).kind == .eq)
+            {
+                break;
+            }
+            const cand_ast = self.findFirstAstInCstRange(cur, @min(cur + sub_size, end_idx));
+            if (!cand_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(cand_ast).tag)) {
+                return cand_ast;
+            }
+            cur += sub_size;
+        }
+        return .none;
+    }
+
+    /// Resolves the type AST node inside a `.struct_field` CST subtree.
+    fn resolveFieldTypeFromCst(self: *TypeChecker, field_cst: CstNodeIndex) !TypeId {
+        const ty_ast = self.findFieldTypeAstInCst(field_cst);
         if (!ty_ast.isNone()) return self.resolveTypeAst(ty_ast);
         return .err_ty;
     }
 
-    /// Resolves tuple/struct payloads, backed `enum Name: Int` discriminants (`ADR-22D`), and `@derive(From)` (`SE-10B`).
+    /// Resolves tuple/struct payloads, backed `enum Name: Int` / `Host[W]` discriminants (`ADR-22D`, `ADR-31C`), and `@derive(From)`.
     fn resolveEnumVariantPayloads(self: *TypeChecker, enum_sym_idx: SymbolIndex) !void {
         const enum_sym = self.sym_table.getSymbol(enum_sym_idx).*;
         if (enum_sym.target_scope.isNone()) return;
 
+        // Idempotency guard when lazily triggered by an earlier `bit_field` member in the same module:
+        var has_any_variant_sym = false;
+        var is_already_resolved = true;
+        for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |cand_idx| {
+            const cand_sym = self.sym_table.getSymbol(cand_idx).*;
+            if (cand_sym.kind == .enum_variant_sym) {
+                has_any_variant_sym = true;
+                if (cand_sym.type_id.isError()) {
+                    is_already_resolved = false;
+                    break;
+                }
+            }
+        }
+        if ((has_any_variant_sym and is_already_resolved) or
+            (!has_any_variant_sym and self.pool.getEnumBackingIntType(enum_sym.type_id) != null))
+        {
+            return;
+        }
+
         const saved_scope = self.current_scope;
+        const saved_item_sig = self.is_in_item_signature;
         self.current_scope = enum_sym.target_scope;
-        defer self.current_scope = saved_scope;
+        self.is_in_item_signature = true;
+        defer {
+            self.current_scope = saved_scope;
+            self.is_in_item_signature = saved_item_sig;
+        }
 
         try self.registerNominalHeaderTypeParams(enum_sym.target_scope, enum_sym.cst_node);
         try self.validateAndPopulateGenericParamSpecs(enum_sym_idx, enum_sym.target_scope);
         try self.syncGenericSelfAliasInTargetScope(enum_sym_idx);
 
-        // Check for integer-backed `enum Name: BackingInt` (`ADR-22D`):
+        // Check for integer-backed `enum Name: BackingInt` or sub-width `enum Name: Host[W]` (`ADR-22D`, `ADR-31C`):
         var backing_int_ty: ?TypeId = null;
+        var subwidth_bits_opt: ?u16 = null;
         if (!enum_sym.ast_node.isNone() and enum_sym.ast_node.asInt() < self.ast_arena.countNodes()) {
             const enum_ast = self.ast_arena.getNode(enum_sym.ast_node);
             if (enum_ast.lhs.tag == .node) {
-                const raw_backing = try self.resolveTypeAst(NodeIndex.fromInt(enum_ast.lhs.payload));
-                const unwrapped_backing = self.pool.unwrapUnderlyingType(raw_backing);
-                if (!unwrapped_backing.isError()) {
-                    if (!unwrapped_backing.isIntegerPrimitive()) {
-                        try self.emitDiagnosticSimple(
-                            .e0423_invalid_bitfield_or_enum_cast,
-                            self.getAstNodeSpan(NodeIndex.fromInt(enum_ast.lhs.payload)),
-                            "backed `enum` representation type must be a primitive integer (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`)",
-                            "expected primitive integer backing type",
-                        );
-                    } else {
-                        backing_int_ty = unwrapped_backing;
+                const backing_ast_id = NodeIndex.fromInt(enum_ast.lhs.payload);
+                if (self.ast_arena.getNode(backing_ast_id).tag == .bit_field_subwidth_type) {
+                    const sub_spec = try self.resolveValidatedSubwidthSpec(backing_ast_id);
+                    if (!sub_spec.host_ty.isError() and sub_spec.host_ty.isIntegerPrimitive()) {
+                        backing_int_ty = sub_spec.host_ty;
                         if (!enum_sym.type_id.isError()) {
-                            try self.pool.setEnumBackingIntType(enum_sym.type_id, unwrapped_backing);
+                            try self.pool.setEnumBackingIntType(enum_sym.type_id, sub_spec.host_ty);
+                            if (sub_spec.is_valid and sub_spec.bit_width > 0) {
+                                const host_bits = getTargetPrimitiveIntBits(sub_spec.host_ty, self.target_layout) orelse 0;
+                                if (sub_spec.bit_width < host_bits) {
+                                    subwidth_bits_opt = @intCast(sub_spec.bit_width);
+                                    try self.pool.registerEnumSubwidth(enum_sym.type_id, @intCast(sub_spec.bit_width));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const raw_backing = try self.resolveTypeAst(backing_ast_id);
+                    const unwrapped_backing = self.pool.unwrapUnderlyingType(raw_backing);
+                    if (!unwrapped_backing.isError()) {
+                        if (!unwrapped_backing.isIntegerPrimitive()) {
+                            try self.emitDiagnosticSimple(
+                                .e0423_invalid_bitfield_or_enum_cast,
+                                self.getAstNodeSpan(backing_ast_id),
+                                "backed `enum` representation type must be a primitive integer (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`)",
+                                "expected primitive integer backing type",
+                            );
+                        } else {
+                            backing_int_ty = unwrapped_backing;
+                            if (!enum_sym.type_id.isError()) {
+                                try self.pool.setEnumBackingIntType(enum_sym.type_id, unwrapped_backing);
+                            }
                         }
                     }
                 }
@@ -20159,17 +22816,10 @@ pub const TypeChecker = struct {
                         const f_sym = self.sym_table.getSymbol(f_sym_idx).*;
                         if (f_sym.kind != .field_sym) continue;
                         var f_ty: TypeId = .err_ty;
-                        if (!f_sym.cst_node.isNone() and f_sym.cst_node.asInt() < self.cst_arena.countNodes()) {
-                            const f_start: usize = f_sym.cst_node.asInt();
-                            const f_rec = self.cst_arena.getNode(f_sym.cst_node);
-                            const f_end: usize = @min(
-                                f_start + @max(@as(usize, f_rec.subtree_size), 1),
-                                self.cst_arena.countNodes(),
-                            );
-                            const f_ty_ast = self.findFirstAstInCstRange(f_start + 1, f_end);
-                            if (!f_ty_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(f_ty_ast).tag)) {
-                                f_ty = try self.resolveTypeAst(f_ty_ast);
-                            }
+                        const f_ty_ast = self.findFieldTypeAstInCst(f_sym.cst_node);
+                        if (!f_ty_ast.isNone()) {
+                            f_ty = try self.resolveTypeAst(f_ty_ast);
+                            try self.rejectBareDynValueType(f_ty, self.getAstNodeSpan(f_ty_ast));
                         }
                         self.sym_table.getSymbolMut(f_sym_idx).type_id = f_ty;
                         if (!self.isSymbolCfgDisabled(f_sym_idx) and !f_ty.isError()) {
@@ -20194,7 +22844,9 @@ pub const TypeChecker = struct {
                         if (child_rec.kind != .attribute) {
                             const ty_ast = self.findFirstAstInCstRange(child_idx, @min(child_idx + child_size, end_idx));
                             if (!ty_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(ty_ast).tag)) {
-                                try elem_tys.append(self.allocator, try self.resolveTypeAst(ty_ast));
+                                const resolved_el_ty = try self.resolveTypeAst(ty_ast);
+                                try self.rejectBareDynValueType(resolved_el_ty, self.getAstNodeSpan(ty_ast));
+                                try elem_tys.append(self.allocator, resolved_el_ty);
                             }
                         }
                         child_idx += child_size;
@@ -20229,7 +22881,27 @@ pub const TypeChecker = struct {
                             }
                         }
                     }
-                    if (getPrimitiveIntBounds(b_int)) |bounds| {
+                    if (subwidth_bits_opt) |sub_w| {
+                        const is_signed_host = TypeGroupMask.containsPrimitive(TypeGroupMask.SIGNED, b_int);
+                        const min_sub: i128 = if (is_signed_host)
+                            -(@as(i128, 1) << @intCast(sub_w - 1))
+                        else
+                            0;
+                        const max_sub: i128 = if (is_signed_host)
+                            (@as(i128, 1) << @intCast(sub_w - 1)) - 1
+                        else if (sub_w >= 127)
+                            std.math.maxInt(i128)
+                        else
+                            (@as(i128, 1) << @intCast(sub_w)) - 1;
+                        if (next_discrim < min_sub or next_discrim > max_sub) {
+                            try self.emitDiagnosticSimple(
+                                .e0453_invalid_bit_field_spec,
+                                var_sym.decl_span,
+                                "sub-width backed `enum` variant discriminant overflows `[W]` bit range (`ADR-31C`)",
+                                "discriminant value out of bounds for sub-width backing specification",
+                            );
+                        }
+                    } else if (getPrimitiveIntBounds(b_int)) |bounds| {
                         if (next_discrim < bounds.min_val or next_discrim > bounds.max_val) {
                             try self.emitDiagnosticSimple(
                                 .e0423_invalid_bitfield_or_enum_cast,
@@ -20449,10 +23121,25 @@ pub const TypeChecker = struct {
         }
 
         const c_node = self.ast_arena.getNode(sym.ast_node);
+        const is_item_const = sym.scope_id.isNone() or blk_sc: {
+            const sc_kind = self.sym_table.scope_arena.getScope(sym.scope_id).kind;
+            break :blk_sc switch (sc_kind) {
+                .global_prelude, .module_scope, .nominal_type_scope, .trait_scope, .impl_scope => true,
+                else => false,
+            };
+        };
         var const_ty: TypeId = .err_ty;
         if (c_node.lhs.tag == .node) {
-            const_ty = try self.resolveTypeAst(NodeIndex.fromInt(c_node.lhs.payload));
+            const saved_item_sig = self.is_in_item_signature;
+            if (is_item_const) self.is_in_item_signature = true;
+            defer self.is_in_item_signature = saved_item_sig;
+            const ty_ast_id = NodeIndex.fromInt(c_node.lhs.payload);
+            const_ty = try self.resolveTypeAst(ty_ast_id);
+            try self.rejectBareDynValueType(const_ty, self.getAstNodeSpan(ty_ast_id));
         } else if (c_node.rhs.tag == .node) {
+            const saved_item_sig = self.is_in_item_signature;
+            self.is_in_item_signature = false;
+            defer self.is_in_item_signature = saved_item_sig;
             const init_id = NodeIndex.fromInt(c_node.rhs.payload);
             self.pure_comptime_depth += 1;
             defer self.pure_comptime_depth -= 1;
@@ -20496,10 +23183,16 @@ pub const TypeChecker = struct {
         self.active_bind_once_vars.clearRetainingCapacity();
         const saved_scope = self.current_scope;
         const saved_in_sig = self.is_in_fn_signature;
+        const saved_item_sig = self.is_in_item_signature;
+        const saved_pred_sym = self.active_decl_sym_for_predicates;
         self.is_in_fn_signature = true;
+        self.is_in_item_signature = true;
+        self.active_decl_sym_for_predicates = fn_sym_idx;
         defer {
             self.current_scope = saved_scope;
             self.is_in_fn_signature = saved_in_sig;
+            self.is_in_item_signature = saved_item_sig;
+            self.active_decl_sym_for_predicates = saved_pred_sym;
         }
 
         const explicit_impl_self = self.impl_member_self_ty.get(fn_sym_idx.asInt());
@@ -20717,7 +23410,9 @@ pub const TypeChecker = struct {
         if (fn_ast.lhs.tag == .node) {
             self.is_in_return_type_pos = true;
             defer self.is_in_return_type_pos = false;
-            ret_ty = try self.resolveTypeAst(NodeIndex.fromInt(fn_ast.lhs.payload));
+            const ret_ast_id = NodeIndex.fromInt(fn_ast.lhs.payload);
+            ret_ty = try self.resolveTypeAst(ret_ast_id);
+            try self.rejectBareDynValueType(ret_ty, self.getAstNodeSpan(ret_ast_id));
         }
         if (fn_ast.tag == .test_decl or fn_ast.tag == .bench_decl) {
             const is_valid_test_ret = ret_ty.isError() or ret_ty == .unit_ty or
@@ -21639,7 +24334,7 @@ pub const TypeChecker = struct {
         return false;
     }
 
-    /// Returns `true` if a `subscript` declaration CST contains an `inout` accessor arm.
+    /// Returns `true` if a `subscript` declaration CST contains an `&mut` (or legacy `inout`) accessor arm (`ADR-31D`).
     fn hasSubscriptInoutArmInCst(self: *const TypeChecker, sub_cst: CstNodeIndex) bool {
         if (sub_cst.isNone() or sub_cst.asInt() >= self.cst_arena.countNodes()) return false;
         const start_idx: usize = sub_cst.asInt();
@@ -21650,12 +24345,19 @@ pub const TypeChecker = struct {
             const node = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
             if (node.kind == .subscript_arm) {
                 const arm_end = @min(cur + @max(@as(usize, node.subtree_size), 1), end_idx);
+                var saw_amp = false;
                 var arm_cur = cur + 1;
                 while (arm_cur < arm_end) : (arm_cur += 1) {
                     const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(arm_cur)));
                     if (leaf.subtree_size <= 1 and !leaf.token.isNone() and
                         leaf.token.asInt() < self.token_buffer.countTokens())
                     {
+                        const tk = self.token_buffer.getToken(leaf.token).kind;
+                        if (tk == .amp) {
+                            saw_amp = true;
+                            continue;
+                        }
+                        if (saw_amp and tk == .kw_mut) return true;
                         const lex = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, leaf.token);
                         if (std.mem.eql(u8, lex, "inout")) return true;
                         break;
@@ -21666,16 +24368,97 @@ pub const TypeChecker = struct {
         return false;
     }
 
-    /// Registers a generic `[T: Bound]` or `[const N: usize]` parameter inside `fn_scope`.
+    /// Registers a generic `[T: Bound]`, `[const N: usize]`, or inline `[Self: Bound]` / `[T.Assoc: Bound]` predicate inside `fn_scope` (`ADR-31B`).
     fn registerGenericTypeParamFromCst(
         self: *TypeChecker,
         fn_scope: ScopeId,
         cst_start: usize,
         cst_end: usize,
     ) !void {
+        // [1] Detect inline receiver / associated-type predicate `[Self: Bound]` or `[T.Assoc: Bound]`
+        // (`AstTag.assoc_type_arg` with `lhs.tag == .node`):
+        const first_ast = self.findFirstAstInCstRange(cst_start, cst_end);
+        if (!first_ast.isNone()) {
+            const first_node = self.ast_arena.getNode(first_ast);
+            if (first_node.tag == .assoc_type_arg and first_node.lhs.tag == .node and first_node.rhs.tag == .node) {
+                const subj_node_id = NodeIndex.fromInt(first_node.lhs.payload);
+                const subj_node = self.ast_arena.getNode(subj_node_id);
+                const bound_node_id = NodeIndex.fromInt(first_node.rhs.payload);
+                const saved_in_fn_sig = self.is_in_fn_signature;
+                self.is_in_fn_signature = false;
+                defer self.is_in_fn_signature = saved_in_fn_sig;
+
+                const resolved_bound = try self.resolveTypeAst(bound_node_id);
+                const is_self_subj = !subj_node.main_token.isNone() and
+                    self.token_buffer.getToken(subj_node.main_token).kind == .kw_self_type;
+                const subj_lex = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.token_buffer,
+                    subj_node.main_token,
+                );
+                if (subj_lex.len == 0) return;
+                const subj_sym_id = try self.interner.intern(subj_lex);
+                if (!is_self_subj) {
+                    const found_subj = self.sym_table.lookupLexical(fn_scope, subj_sym_id, NamespaceMask.TYPE_ONLY);
+                    if (found_subj == .not_found) {
+                        if (self.diagnostic_sink) |sink| {
+                            try symbol_resolver.emitUnresolvedSymbolDiagnostic(
+                                sink,
+                                self.interner,
+                                subj_lex,
+                                self.token_buffer.getTokenSpan(self.file_id, subj_node.main_token),
+                                null,
+                            );
+                        }
+                        return;
+                    }
+                }
+                var assoc_sym_id: SymbolId = .none;
+                if (subj_node.lhs.tag == .token) {
+                    const assoc_tok = TokenIndex.fromInt(subj_node.lhs.payload);
+                    const assoc_lex = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, assoc_tok);
+                    if (assoc_lex.len > 0) assoc_sym_id = try self.interner.intern(assoc_lex);
+                }
+                if (!assoc_sym_id.isNone() and !resolved_bound.isError()) {
+                    const gop = try self.scope_assoc_bindings.getOrPut(self.allocator, .{
+                        .scope_id = fn_scope,
+                        .subject_name = subj_sym_id,
+                        .assoc_name = assoc_sym_id,
+                    });
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{ .bound_ty = resolved_bound };
+                    } else if (gop.value_ptr.bound_ty.isError()) {
+                        gop.value_ptr.bound_ty = resolved_bound;
+                    } else {
+                        const members = [2]u32{ gop.value_ptr.bound_ty.toU32(), resolved_bound.toU32() };
+                        gop.value_ptr.bound_ty = try self.pool.internUserGroup(
+                            SymbolIndex.fromInt(INTERSECT_GROUP_SENTINEL),
+                            0,
+                            INTERSECT_GROUP_SENTINEL,
+                            &members,
+                            &.{},
+                            true,
+                        );
+                    }
+                }
+                if (!resolved_bound.isError()) {
+                    try self.recordMethodPredicate(self.active_decl_sym_for_predicates, .{
+                        .is_self_subject = is_self_subj,
+                        .subject_tp_name = if (is_self_subj) .none else subj_sym_id,
+                        .assoc_name = assoc_sym_id,
+                        .bound_ty = resolved_bound,
+                        .is_equality = false,
+                        .span = self.getAstNodeSpan(first_ast),
+                    });
+                }
+                return;
+            }
+        }
+
         var is_const_param = false;
         var name_tok: TokenIndex = .none;
         var eq_pos: ?usize = null;
+        var bracket_depth: u32 = 0;
 
         var cur = cst_start + 1;
         while (cur < cst_end) : (cur += 1) {
@@ -21684,11 +24467,15 @@ pub const TypeChecker = struct {
             if (!is_leaf or sub.flags.is_missing_or_injected or sub.token.isNone()) continue;
             if (sub.token.asInt() >= self.token_buffer.countTokens()) continue;
             const kind = self.token_buffer.getToken(sub.token).kind;
-            if (kind == .kw_const) {
+            if (kind == .lbracket) {
+                bracket_depth += 1;
+            } else if (kind == .rbracket) {
+                bracket_depth -|= 1;
+            } else if (bracket_depth == 0 and kind == .kw_const) {
                 is_const_param = true;
-            } else if (name_tok.isNone() and symbol_resolver.isIdentifierToken(kind)) {
+            } else if (bracket_depth == 0 and name_tok.isNone() and symbol_resolver.isIdentifierToken(kind)) {
                 name_tok = sub.token;
-            } else if (kind == .eq and eq_pos == null) {
+            } else if (bracket_depth == 0 and kind == .eq and eq_pos == null) {
                 eq_pos = cur;
                 break;
             }
@@ -21703,8 +24490,15 @@ pub const TypeChecker = struct {
         const has_explicit_bound = !bound_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(bound_ast).tag);
         const bound_ty = if (has_explicit_bound) blk: {
             const saved_in_fn_sig = self.is_in_fn_signature;
-            if (!is_const_param) self.is_in_fn_signature = false;
-            defer self.is_in_fn_signature = saved_in_fn_sig;
+            const saved_tp_assoc = self.active_type_param_name_for_assoc;
+            if (!is_const_param) {
+                self.is_in_fn_signature = false;
+                self.active_type_param_name_for_assoc = name_sym;
+            }
+            defer {
+                self.is_in_fn_signature = saved_in_fn_sig;
+                self.active_type_param_name_for_assoc = saved_tp_assoc;
+            }
             break :blk try self.resolveTypeAst(bound_ast);
         } else TypeId.group_copy;
 
@@ -21777,6 +24571,46 @@ pub const TypeChecker = struct {
                         t_scope,
                         member_sym_id,
                         NamespaceMask.VALUE_ONLY,
+                    ).isNone()) {
+                        return .{ .scope = t_scope, .trait_ty = mem_ty };
+                    }
+                }
+                return fallback;
+            }
+        }
+        return .{};
+    }
+
+    /// Resolves the `target_scope` and `trait_ty` of a trait (or `&` intersection bound) declaring associated type `assoc_sym_id`.
+    fn findTraitBoundTypeScope(
+        self: *const TypeChecker,
+        bound_ty: TypeId,
+        assoc_sym_id: SymbolId,
+    ) TraitBoundScopeMatch {
+        if (bound_ty.isError()) return .{};
+        const bound_node = self.pool.getNode(bound_ty);
+        if (bound_node.tag == .trait_ty) {
+            return .{
+                .scope = self.sym_table.getSymbol(SymbolIndex.fromInt(bound_node.rhs)).target_scope,
+                .trait_ty = bound_ty,
+            };
+        }
+        if (self.pool.getUserGroupView(bound_ty)) |view| {
+            if (view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL or
+                bound_node.rhs == INTERSECT_GROUP_SENTINEL)
+            {
+                var fallback: TraitBoundScopeMatch = .{};
+                for (view.exact_members) |raw_mem| {
+                    const mem_ty = TypeId.fromInt(raw_mem);
+                    const mem_node = self.pool.getNode(mem_ty);
+                    if (mem_node.tag != .trait_ty) continue;
+                    const t_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(mem_node.rhs)).target_scope;
+                    if (t_scope.isNone()) continue;
+                    if (fallback.scope.isNone()) fallback = .{ .scope = t_scope, .trait_ty = mem_ty };
+                    if (!self.sym_table.lookupInScopeDirect(
+                        t_scope,
+                        assoc_sym_id,
+                        NamespaceMask.TYPE_ONLY,
                     ).isNone()) {
                         return .{ .scope = t_scope, .trait_ty = mem_ty };
                     }
@@ -22211,6 +25045,7 @@ pub const TypeChecker = struct {
         var param_ty: TypeId = .unit_ty;
         if (!ty_ast.isNone() and isTypeAstTag(self.ast_arena.getNode(ty_ast).tag)) {
             param_ty = try self.resolveTypeAst(ty_ast);
+            try self.rejectBareDynValueType(param_ty, self.getAstNodeSpan(ty_ast));
         } else if (is_self_param) {
             const self_type_sym = try self.interner.intern("Self");
             switch (self.sym_table.lookupLexical(fn_scope, self_type_sym, NamespaceMask.TYPE_ONLY)) {
@@ -22342,7 +25177,9 @@ pub const TypeChecker = struct {
 
         const ast_node = self.ast_arena.getNode(type_node_id);
         const allow_opaque_here = self.is_allowing_opaque_type;
+        const allow_dyn_here = self.is_allowing_unsized_dyn;
         self.is_allowing_opaque_type = false;
+        self.is_allowing_unsized_dyn = false;
 
         const resolved: TypeId = switch (ast_node.tag) {
             .type_hole => .err_ty,
@@ -22368,14 +25205,19 @@ pub const TypeChecker = struct {
             },
             .optional_type => blk: {
                 if (ast_node.lhs.tag != .node) break :blk .err_ty;
-                const inner_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
+                const inner_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const inner_ty = try self.resolveTypeAst(inner_ast_id);
+                try self.rejectBareDynValueType(inner_ty, self.getAstNodeSpan(inner_ast_id));
                 break :blk try self.pool.internOptional(inner_ty);
             },
             .result_type => blk: {
                 if (ast_node.lhs.tag != .node or ast_node.rhs.tag != .node) break :blk .err_ty;
-                const ok_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
+                const ok_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const ok_ty = try self.resolveTypeAst(ok_ast_id);
+                try self.rejectBareDynValueType(ok_ty, self.getAstNodeSpan(ok_ast_id));
                 const err_ast_id = NodeIndex.fromInt(ast_node.rhs.payload);
                 const err_ty = try self.resolveTypeAst(err_ast_id);
+                try self.rejectBareDynValueType(err_ty, self.getAstNodeSpan(err_ast_id));
                 if (!err_ty.isError()) {
                     const err_tag = self.pool.getTag(err_ty);
                     if (err_ty.isBuiltinGroup() or err_tag == .builtin_group or err_tag == .user_group or
@@ -22394,13 +25236,20 @@ pub const TypeChecker = struct {
             },
             .ref_type => blk: {
                 if (ast_node.lhs.tag != .node) break :blk .err_ty;
-                const inner_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
                 const main_lex = if (!ast_node.main_token.isNone() and
                     ast_node.main_token.asInt() < self.token_buffer.countTokens())
                     symbol_resolver.extractTokenSlice(self.source, self.token_buffer, ast_node.main_token)
                 else
                     "";
-                if (std.mem.eql(u8, main_lex, "out")) {
+                const is_out_ref = std.mem.eql(u8, main_lex, "out");
+                const inner_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                if (!is_out_ref) self.is_allowing_unsized_dyn = true;
+                const inner_ty = resolve_ref_inner: {
+                    defer self.is_allowing_unsized_dyn = false;
+                    break :resolve_ref_inner try self.resolveTypeAst(inner_ast_id);
+                };
+                if (is_out_ref) {
+                    try self.rejectBareDynValueType(inner_ty, self.getAstNodeSpan(inner_ast_id));
                     break :blk try self.pool.internOutRef(inner_ty);
                 }
                 const is_mut = self.hasMutKeywordInCst(self.ast_arena.getCstOrigin(type_node_id));
@@ -22410,11 +25259,15 @@ pub const TypeChecker = struct {
                 if (ast_node.lhs.tag != .node) break :blk .err_ty;
                 const inner_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
                 const inner_tag = self.ast_arena.getNode(inner_ast_id).tag;
-                if (inner_tag == .prim_type or inner_tag == .named_type or inner_tag == .ptr_type) {
+                if (inner_tag == .prim_type or inner_tag == .named_type or inner_tag == .ptr_type or inner_tag == .reified_type) {
                     self.is_allowing_opaque_type = true;
                 }
+                self.is_allowing_unsized_dyn = true;
                 const inner_ty = resolve_ptr_inner: {
-                    defer self.is_allowing_opaque_type = false;
+                    defer {
+                        self.is_allowing_opaque_type = false;
+                        self.is_allowing_unsized_dyn = false;
+                    }
                     break :resolve_ptr_inner try self.resolveTypeAst(inner_ast_id);
                 };
                 const is_mut = self.hasMutKeywordInCst(self.ast_arena.getCstOrigin(type_node_id));
@@ -22422,12 +25275,16 @@ pub const TypeChecker = struct {
             },
             .slice_type => blk: {
                 if (ast_node.lhs.tag != .node) break :blk .err_ty;
-                const elem_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
+                const elem_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const elem_ty = try self.resolveTypeAst(elem_ast_id);
+                try self.rejectBareDynValueType(elem_ty, self.getAstNodeSpan(elem_ast_id));
                 break :blk try self.pool.internSlice(elem_ty, false);
             },
             .array_type => blk: {
                 if (ast_node.lhs.tag != .node) break :blk .err_ty;
-                const elem_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
+                const elem_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const elem_ty = try self.resolveTypeAst(elem_ast_id);
+                try self.rejectBareDynValueType(elem_ty, self.getAstNodeSpan(elem_ast_id));
                 if (ast_node.rhs.tag != .node) {
                     break :blk try self.pool.internArray(elem_ty, 0, false);
                 }
@@ -22488,7 +25345,9 @@ pub const TypeChecker = struct {
                 const elem_types = try self.allocator.alloc(TypeId, elem_nodes.len);
                 defer self.allocator.free(elem_types);
                 for (elem_nodes, 0..) |raw_elem, i| {
-                    elem_types[i] = try self.resolveTypeAst(NodeIndex.fromInt(raw_elem));
+                    const elem_ast_id = NodeIndex.fromInt(raw_elem);
+                    elem_types[i] = try self.resolveTypeAst(elem_ast_id);
+                    try self.rejectBareDynValueType(elem_types[i], self.getAstNodeSpan(elem_ast_id));
                 }
                 break :blk try self.pool.internTuple(elem_types);
             },
@@ -22551,7 +25410,9 @@ pub const TypeChecker = struct {
 
                 var ret_ty: TypeId = .unit_ty;
                 if (ast_node.rhs.tag == .node) {
-                    ret_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.rhs.payload));
+                    const ret_ast_id = NodeIndex.fromInt(ast_node.rhs.payload);
+                    ret_ty = try self.resolveTypeAst(ret_ast_id);
+                    try self.rejectBareDynValueType(ret_ty, self.getAstNodeSpan(ret_ast_id));
                 }
                 var param_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer param_types.deinit(self.allocator);
@@ -22605,6 +25466,7 @@ pub const TypeChecker = struct {
                             }
                         }
                         const resolved_p_ty = try self.resolveTypeAst(cand_id);
+                        try self.rejectBareDynValueType(resolved_p_ty, self.getAstNodeSpan(cand_id));
                         if (self.pool.isOutRef(resolved_p_ty)) fn_param_mode = .set_mode;
                         try param_types.append(self.allocator, resolved_p_ty);
                         try param_modes.append(self.allocator, fn_param_mode);
@@ -22684,7 +25546,9 @@ pub const TypeChecker = struct {
 
                 var ret_ty: TypeId = .unit_ty;
                 if (ast_node.lhs.tag == .node) {
-                    ret_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
+                    const ret_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                    ret_ty = try self.resolveTypeAst(ret_ast_id);
+                    try self.rejectBareDynValueType(ret_ty, self.getAstNodeSpan(ret_ast_id));
                 }
                 var param_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer param_types.deinit(self.allocator);
@@ -22731,6 +25595,7 @@ pub const TypeChecker = struct {
                             }
                         }
                         const resolved_p_ty = try self.resolveTypeAst(cand_id);
+                        try self.rejectBareDynValueType(resolved_p_ty, self.getAstNodeSpan(cand_id));
                         if (self.pool.isOutRef(resolved_p_ty)) cl_param_mode = .set_mode;
                         try param_types.append(self.allocator, resolved_p_ty);
                         try param_modes.append(self.allocator, cl_param_mode);
@@ -22785,11 +25650,16 @@ pub const TypeChecker = struct {
                         if (isOpenCapabilityBuiltinGroup(mem_ty)) has_open_capability = true;
                         prim_mask |= TypeGroupMask.forBuiltinGroup(mem_ty);
                     } else if (self.pool.getUserGroupView(mem_ty)) |sub_view| {
-                        if (sub_view.has_open_capability) has_open_capability = true;
-                        prim_mask |= sub_view.prim_mask;
-                        tilde_prim_mask |= sub_view.tilde_prim_mask;
-                        try exact_members.appendSlice(self.allocator, sub_view.exact_members);
-                        try tilde_members.appendSlice(self.allocator, sub_view.tilde_members);
+                        if (sub_view.tilde_prim_mask != INTERSECT_GROUP_SENTINEL) {
+                            if (sub_view.has_open_capability) has_open_capability = true;
+                            prim_mask |= sub_view.prim_mask;
+                            tilde_prim_mask |= sub_view.tilde_prim_mask;
+                            try exact_members.appendSlice(self.allocator, sub_view.exact_members);
+                            try tilde_members.appendSlice(self.allocator, sub_view.tilde_members);
+                        } else {
+                            has_open_capability = true;
+                            try exact_members.append(self.allocator, mem_ty.toU32());
+                        }
                     } else {
                         if (mem_node.tag == .trait_ty or mem_node.tag == .dyn_trait_ty) {
                             has_open_capability = true;
@@ -22891,30 +25761,22 @@ pub const TypeChecker = struct {
                     break :blk inner_ty;
                 }
 
-                // [c] `any Group` Bind-Many parameter (or forbidden `-> any Group` return type, `DR-04` Section 1.3):
-                if (std.mem.eql(u8, mode_lexeme, "any")) {
-                    if (self.is_in_return_type_pos) {
-                        try self.emitDiagnosticSimple(
-                            .e0402_unsatisfied_trait_bound,
-                            self.getAstNodeSpan(type_node_id),
-                            "existential `any Group` is not permitted in function return position",
-                            "`any` Type Group cannot be returned by value; use a bare Type Group name or concrete type",
-                        );
-                        break :blk .err_ty;
+                // [c] `dyn Trait` / `dyn (TraitA & TraitB)` existential (and recovered `"any"` from `Parser`, `ADR-31B`, `E0454`):
+                if (std.mem.eql(u8, mode_lexeme, "dyn") or std.mem.eql(u8, mode_lexeme, "any")) {
+                    const saved_in_sig = self.is_in_fn_signature;
+                    self.is_in_fn_signature = false;
+                    defer self.is_in_fn_signature = saved_in_sig;
+                    const inner_ty = try self.resolveTypeAst(inner_ast_id);
+                    if (inner_ty.isError()) break :blk .err_ty;
+                    if (std.mem.eql(u8, mode_lexeme, "dyn")) {
+                        if (!(try self.validateDynTraitInner(inner_ty, self.getAstNodeSpan(type_node_id)))) {
+                            break :blk .err_ty;
+                        }
+                    } else {
+                        const in_tag = self.pool.getTag(inner_ty);
+                        if (in_tag != .trait_ty and in_tag != .user_group) break :blk .err_ty;
                     }
-                    const inner_ast = self.ast_arena.getNode(inner_ast_id);
-                    const inner_raw_ty = if (inner_ast.tag == .mode_type and
-                        self.token_buffer.getToken(inner_ast.main_token).kind == .tilde and
-                        inner_ast.lhs.tag == .node)
-                        try self.pool.internTildeApprox(
-                            try self.resolveNamedOrGroupTypeRaw(NodeIndex.fromInt(inner_ast.lhs.payload)),
-                        )
-                    else
-                        try self.resolveNamedOrGroupTypeRaw(inner_ast_id);
-                    if (inner_raw_ty.isError()) break :blk .err_ty;
-                    const ord = self.next_any_ordinal;
-                    self.next_any_ordinal += 1;
-                    break :blk try self.pool.internBindManyVar(inner_raw_ty, ord);
+                    break :blk try self.pool.internDynTrait(inner_ty);
                 }
 
                 // [d] `own |…| -> R` escaping closure type vs `own T` sink parameter mode:
@@ -22948,15 +25810,97 @@ pub const TypeChecker = struct {
 
                 break :blk try self.resolveTypeAst(inner_ast_id);
             },
-            .refined_type => blk: {
-                if (ast_node.lhs.tag != .node) break :blk .err_ty;
-                const base_ty = try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload));
-                if (base_ty.isError() or ast_node.rhs.tag != .node) break :blk base_ty;
-                break :blk try self.resolveRefinementPredicate(
-                    base_ty,
-                    NodeIndex.fromInt(ast_node.rhs.payload),
-                    .none,
+            .assoc_type_arg => if (ast_node.rhs.tag == .node)
+                try self.resolveTypeAst(NodeIndex.fromInt(ast_node.rhs.payload))
+            else
+                .err_ty,
+            .bit_field_subwidth_type => blk: {
+                try self.emitDiagnosticSimple(
+                    .e0453_invalid_bit_field_spec,
+                    self.getAstNodeSpan(type_node_id),
+                    "sub-width integer specifier `Int[W]` is only permitted on `bit_field` members and backed `enum` headers (`ADR-31C`)",
+                    "use a standard integer type outside `bit_field` / `enum` headers",
                 );
+                break :blk if (ast_node.lhs.tag == .node)
+                    try self.resolveTypeAst(NodeIndex.fromInt(ast_node.lhs.payload))
+                else
+                    .err_ty;
+            },
+            .reified_type => blk: {
+                const reified_span = self.getAstNodeSpan(type_node_id);
+                if (self.is_in_item_signature) {
+                    try self.emitDiagnosticSimple(
+                        .e0444_reified_type_in_item_signature,
+                        reified_span,
+                        "compile-time type reification `@Type(…)` is body-scoped and forbidden in declaration signatures (`ADR-26C`)",
+                        "move `@Type(…)` inside a function, method, `test`, `bench`, or `comptime` body",
+                    );
+                    break :blk .err_ty;
+                }
+                if (ast_node.lhs.tag != .node) break :blk .err_ty;
+                try self.ensureReflectionMirrorTypes();
+                const arg_expr_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const arg_ty = check_arg: {
+                    const prev_pure = self.pure_comptime_depth;
+                    const prev_bound = self.comptime_boundary_scope_depth;
+                    if (prev_pure == 0) {
+                        self.comptime_boundary_scope_depth = if (self.current_scope.isNone())
+                            0
+                        else
+                            self.sym_table.scope_arena.getScope(self.current_scope).depth;
+                    }
+                    self.pure_comptime_depth = prev_pure + 1;
+                    defer {
+                        self.pure_comptime_depth = prev_pure;
+                        self.comptime_boundary_scope_depth = prev_bound;
+                    }
+                    break :check_arg try self.checkExpr(arg_expr_id, self.mirror_meta_id_ty);
+                };
+                if (arg_ty.isError()) break :blk .err_ty;
+                const eval_raw_opt = try self.evalConstMetaTypeIdExpr(arg_expr_id, 0);
+                if (eval_raw_opt == null) {
+                    if (self.exprDependsOnComptimeLoopOrTypeParam(arg_expr_id, 0)) {
+                        break :blk .err_ty;
+                    }
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(arg_expr_id),
+                        "`@Type(…)` argument must evaluate at `comptime` to a valid `cx.meta.MetaTypeId` (`ADR-26C`)",
+                        "could not evaluate `MetaTypeId` handle at compile time",
+                    );
+                    break :blk .err_ty;
+                }
+                const raw_id = eval_raw_opt.?;
+                if (!self.isReifiableTypeId(raw_id)) {
+                    var msg_buf: [200]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "invalid or non-reifiable `MetaTypeId` `{d}` passed to `@Type(…)` (`ADR-26C`)",
+                        .{raw_id},
+                    ) catch "invalid or non-reifiable `MetaTypeId` passed to `@Type(…)`";
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        reified_span,
+                        msg,
+                        "`@Type(…)` only reifies concrete value types minted by `@type_info`",
+                    );
+                    break :blk .err_ty;
+                }
+                const cand_ty = TypeId.fromInt(raw_id);
+                if (cand_ty == .opaque_ty and !allow_opaque_here) {
+                    try self.emitDiagnosticSimple(
+                        .e0425_invalid_opaque_type_usage,
+                        reified_span,
+                        "`opaque` is unsized and may only appear behind a raw pointer (`*opaque` or `*mut opaque`)",
+                        "use `*@Type(id)` or `*mut @Type(id)` instead of bare `opaque`",
+                    );
+                    break :blk .err_ty;
+                }
+                if (!allow_dyn_here and self.pool.getTag(self.pool.unwrapUnderlyingType(cand_ty)) == .dyn_trait_ty) {
+                    try self.rejectBareDynValueType(cand_ty, reified_span);
+                    break :blk .err_ty;
+                }
+                break :blk cand_ty;
             },
             .named_type => blk: {
                 const raw_ty = try self.resolveNamedOrGroupTypeRaw(type_node_id);
@@ -23003,13 +25947,16 @@ pub const TypeChecker = struct {
                     &.{};
 
                 if (std.mem.eql(u8, name_lexeme, "Result")) {
-                    const ok_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .unit_ty;
+                    const ok_ty = if (arg_slice.len >= 1) blk_ok: {
+                        const ok_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_ok = try self.resolveTypeAst(ok_node_id);
+                        try self.rejectBareDynValueType(resolved_ok, self.getAstNodeSpan(ok_node_id));
+                        break :blk_ok resolved_ok;
+                    } else .unit_ty;
                     const err_ty_arg = if (arg_slice.len >= 2) blk_err: {
                         const err_node_id = NodeIndex.fromInt(arg_slice[1]);
                         const resolved_err = try self.resolveTypeAst(err_node_id);
+                        try self.rejectBareDynValueType(resolved_err, self.getAstNodeSpan(err_node_id));
                         if (!resolved_err.isError()) {
                             const err_tag = self.pool.getTag(resolved_err);
                             if (resolved_err.isBuiltinGroup() or err_tag == .builtin_group or err_tag == .user_group) {
@@ -23027,48 +25974,60 @@ pub const TypeChecker = struct {
                     break :blk try self.pool.internResult(ok_ty, err_ty_arg);
                 }
                 if (std.mem.eql(u8, name_lexeme, "Option")) {
-                    const payload_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .unit_ty;
+                    const payload_ty = if (arg_slice.len >= 1) blk_opt: {
+                        const pay_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_pay = try self.resolveTypeAst(pay_node_id);
+                        try self.rejectBareDynValueType(resolved_pay, self.getAstNodeSpan(pay_node_id));
+                        break :blk_opt resolved_pay;
+                    } else .unit_ty;
                     break :blk try self.pool.internOptional(payload_ty);
                 }
                 if (std.mem.eql(u8, name_lexeme, "TaskGroup")) {
-                    const err_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .never_ty;
+                    const err_ty = if (arg_slice.len >= 1) blk_tg: {
+                        const tg_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_tg = try self.resolveTypeAst(tg_node_id);
+                        try self.rejectBareDynValueType(resolved_tg, self.getAstNodeSpan(tg_node_id));
+                        break :blk_tg resolved_tg;
+                    } else .never_ty;
                     break :blk try self.pool.internTaskGroup(err_ty);
                 }
                 if (std.mem.eql(u8, name_lexeme, "TaskHandle")) {
-                    const val_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .unit_ty;
+                    const val_ty = if (arg_slice.len >= 1) blk_th: {
+                        const th_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_th = try self.resolveTypeAst(th_node_id);
+                        try self.rejectBareDynValueType(resolved_th, self.getAstNodeSpan(th_node_id));
+                        break :blk_th resolved_th;
+                    } else .unit_ty;
                     break :blk try self.pool.internTaskHandle(val_ty);
                 }
                 if (std.mem.eql(u8, name_lexeme, "Future")) {
-                    const out_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .unit_ty;
+                    const out_ty = if (arg_slice.len >= 1) blk_fut: {
+                        const fut_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_fut = try self.resolveTypeAst(fut_node_id);
+                        try self.rejectBareDynValueType(resolved_fut, self.getAstNodeSpan(fut_node_id));
+                        break :blk_fut resolved_fut;
+                    } else .unit_ty;
                     break :blk try self.pool.internFuture(out_ty, 0);
                 }
 
                 const base_ty = try self.resolveNamedOrGroupTypeRaw(type_node_id);
                 const resolved_base_sym = self.last_resolved_type_sym;
                 if (base_ty == .task_group_base_ty) {
-                    const err_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .never_ty;
+                    const err_ty = if (arg_slice.len >= 1) blk_qtg: {
+                        const qtg_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_qtg = try self.resolveTypeAst(qtg_node_id);
+                        try self.rejectBareDynValueType(resolved_qtg, self.getAstNodeSpan(qtg_node_id));
+                        break :blk_qtg resolved_qtg;
+                    } else .never_ty;
                     break :blk try self.pool.internTaskGroup(err_ty);
                 }
                 if (base_ty == .task_handle_base_ty) {
-                    const val_ty = if (arg_slice.len >= 1)
-                        try self.resolveTypeAst(NodeIndex.fromInt(arg_slice[0]))
-                    else
-                        .unit_ty;
+                    const val_ty = if (arg_slice.len >= 1) blk_qth: {
+                        const qth_node_id = NodeIndex.fromInt(arg_slice[0]);
+                        const resolved_qth = try self.resolveTypeAst(qth_node_id);
+                        try self.rejectBareDynValueType(resolved_qth, self.getAstNodeSpan(qth_node_id));
+                        break :blk_qth resolved_qth;
+                    } else .unit_ty;
                     break :blk try self.pool.internTaskHandle(val_ty);
                 }
                 if (base_ty.isError()) break :blk .err_ty;
@@ -23090,13 +26049,67 @@ pub const TypeChecker = struct {
 
                 var resolved_args: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer resolved_args.deinit(self.allocator);
+                const is_own_ptr_base = !base_sym_idx.isNone() and
+                    std.mem.eql(u8, self.sym_table.getSymbol(base_sym_idx).name_text, "OwnPtr") and
+                    self.sym_table.isStdCoreOrBuiltinSymbol(base_sym_idx);
+                const is_trait_base = self.pool.getTag(base_ty) == .trait_ty and !base_sym_idx.isNone();
                 for (arg_slice, 0..) |raw_arg_ast, i| {
                     const arg_ast_id = NodeIndex.fromInt(raw_arg_ast);
+                    const arg_ast = self.ast_arena.getNode(arg_ast_id);
+                    if (arg_ast.tag == .assoc_type_arg and arg_ast.lhs.tag == .token and arg_ast.rhs.tag == .node) {
+                        const assoc_tok = TokenIndex.fromInt(arg_ast.lhs.payload);
+                        const assoc_lex = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, assoc_tok);
+                        const rhs_ast_id = NodeIndex.fromInt(arg_ast.rhs.payload);
+                        const saved_in_sig = self.is_in_fn_signature;
+                        self.is_in_fn_signature = false;
+                        defer self.is_in_fn_signature = saved_in_sig;
+                        const rhs_ty = try self.resolveTypeAst(rhs_ast_id);
+                        const is_eq = !arg_ast.main_token.isNone() and
+                            self.token_buffer.getToken(arg_ast.main_token).kind == .eq;
+                        if (is_trait_base and assoc_lex.len > 0) {
+                            const trait_scope = self.sym_table.getSymbol(base_sym_idx).target_scope;
+                            const assoc_sym_id = try self.interner.intern(assoc_lex);
+                            if (!trait_scope.isNone() and
+                                self.sym_table.lookupInScopeDirect(trait_scope, assoc_sym_id, NamespaceMask.TYPE_ONLY).isNone())
+                            {
+                                if (self.diagnostic_sink) |sink| {
+                                    try symbol_resolver.emitUnresolvedSymbolDiagnostic(
+                                        sink,
+                                        self.interner,
+                                        assoc_lex,
+                                        self.token_buffer.getTokenSpan(self.file_id, assoc_tok),
+                                        null,
+                                    );
+                                }
+                            } else if (!self.active_type_param_name_for_assoc.isNone() and !rhs_ty.isError()) {
+                                const gop = try self.scope_assoc_bindings.getOrPut(self.allocator, .{
+                                    .scope_id = self.current_scope,
+                                    .subject_name = self.active_type_param_name_for_assoc,
+                                    .assoc_name = assoc_sym_id,
+                                });
+                                if (!gop.found_existing) gop.value_ptr.* = .{};
+                                if (is_eq) {
+                                    gop.value_ptr.eq_ty = rhs_ty;
+                                } else {
+                                    gop.value_ptr.bound_ty = rhs_ty;
+                                }
+                                try self.recordMethodPredicate(self.active_decl_sym_for_predicates, .{
+                                    .is_self_subject = false,
+                                    .subject_tp_name = self.active_type_param_name_for_assoc,
+                                    .assoc_name = assoc_sym_id,
+                                    .bound_ty = rhs_ty,
+                                    .is_equality = is_eq,
+                                    .span = self.getAstNodeSpan(arg_ast_id),
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     const is_const_slot = i < g_specs.len and g_specs[i].is_const;
-                    if (is_const_slot or !isTypeAstTag(self.ast_arena.getNode(arg_ast_id).tag)) {
+                    if (is_const_slot or !isTypeAstTag(arg_ast.tag)) {
                         self.pure_comptime_depth += 1;
                         defer self.pure_comptime_depth -= 1;
-                        if (!isTypeAstTag(self.ast_arena.getNode(arg_ast_id).tag)) {
+                        if (!isTypeAstTag(arg_ast.tag)) {
                             _ = try self.synthExpr(arg_ast_id);
                         }
                         if (try self.findConstParamInExpr(arg_ast_id, 0)) |const_param_sym_idx| {
@@ -23110,7 +26123,15 @@ pub const TypeChecker = struct {
                             try resolved_args.append(self.allocator, try self.pool.internConstIntArg(c_val));
                         }
                     } else {
-                        try resolved_args.append(self.allocator, try self.resolveTypeAst(arg_ast_id));
+                        if (is_own_ptr_base) self.is_allowing_unsized_dyn = true;
+                        const resolved_arg = resolve_gen_arg: {
+                            defer self.is_allowing_unsized_dyn = false;
+                            break :resolve_gen_arg try self.resolveTypeAst(arg_ast_id);
+                        };
+                        if (!is_own_ptr_base) {
+                            try self.rejectBareDynValueType(resolved_arg, self.getAstNodeSpan(arg_ast_id));
+                        }
+                        try resolved_args.append(self.allocator, resolved_arg);
                     }
                 }
                 // Fill omitted trailing generic defaults (`SE-10A`):
@@ -23212,32 +26233,48 @@ pub const TypeChecker = struct {
             return base_ty;
         }
         const base_sym_idx = SymbolIndex.fromInt(base_node.rhs);
+        var padded_args_buf: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer padded_args_buf.deinit(self.allocator);
+        var eff_args = resolved_args;
+        if (!base_sym_idx.isNone()) {
+            const g_specs = self.sym_table.getGenericParamSpecs(base_sym_idx);
+            if (resolved_args.len < g_specs.len) {
+                try padded_args_buf.appendSlice(self.allocator, resolved_args);
+                try self.appendResolvedTrailingGenericDefaults(base_sym_idx, &padded_args_buf, Span.ZERO);
+                eff_args = padded_args_buf.items;
+            }
+        }
         const base_name = if (!base_sym_idx.isNone())
             self.sym_table.getSymbol(base_sym_idx).name_text
         else
             "";
         var has_non_copy_arg = false;
-        for (resolved_args) |arg_ty| {
+        for (eff_args) |arg_ty| {
             if (arg_ty.isError()) return .err_ty;
             if (classifyOwnershipTier(self.pool, self.sym_table, arg_ty) != .copy_tier) {
                 has_non_copy_arg = true;
             }
         }
+        const is_std_base = !base_sym_idx.isNone() and self.sym_table.isStdCoreOrBuiltinSymbol(base_sym_idx);
+        const is_std_or_mock_auto_drop = !base_sym_idx.isNone() and
+            (is_std_base or self.sym_table.core_kernel_files.count() == 0);
+        const is_std_or_mock_linear = !base_sym_idx.isNone() and
+            (is_std_base or (self.sym_table.core_kernel_files.count() == 0 and !std.mem.eql(u8, base_name, "OwnPtr")));
         var provisional_is_copy = base_node.flags.is_copy and !has_non_copy_arg;
         var provisional_has_drop = base_node.flags.has_drop;
-        if (COPY_BUILTIN_NOMINAL_MAP.has(base_name)) {
+        if (is_std_base and COPY_BUILTIN_NOMINAL_MAP.has(base_name)) {
             provisional_is_copy = true;
             provisional_has_drop = false;
-        } else if (LINEAR_BUILTIN_TYPE_MAP.has(base_name)) {
+        } else if (is_std_or_mock_linear and LINEAR_BUILTIN_TYPE_MAP.has(base_name)) {
             provisional_is_copy = false;
             provisional_has_drop = false;
-        } else if (AUTO_DROP_CONTAINER_MAP.has(base_name)) {
+        } else if (is_std_or_mock_auto_drop and AUTO_DROP_CONTAINER_MAP.has(base_name)) {
             provisional_is_copy = false;
             provisional_has_drop = true;
         }
         const inst_ty = try self.pool.internNominalInstantiation(
             base_ty,
-            resolved_args,
+            eff_args,
             provisional_is_copy,
             provisional_has_drop,
         );
@@ -23866,6 +26903,50 @@ pub const TypeChecker = struct {
                 const chosen_branch = NodeIndex.fromInt(if (cond_val != 0) branches[0] else branches[1]);
                 return self.evalConstIntExpr(chosen_branch, is_emitting_diags);
             },
+            .cast_expr => {
+                if (ast_node.lhs.tag != .node or ast_node.rhs.tag != .node) return null;
+                const cast_mode = self.ast_arena.getCastMode(self.token_buffer, expr_id);
+                if (cast_mode == .checked) return null;
+                const saved_sink = self.diagnostic_sink;
+                if (!is_emitting_diags) self.diagnostic_sink = null;
+                const dst_ty = resolve_dst: {
+                    defer self.diagnostic_sink = saved_sink;
+                    break :resolve_dst try self.resolveTypeAst(NodeIndex.fromInt(ast_node.rhs.payload));
+                };
+                const dst_base = self.pool.unwrapUnderlyingType(dst_ty);
+                if (!dst_base.isIntegerPrimitive()) return null;
+                const inner_val = (try self.evalConstIntExpr(
+                    NodeIndex.fromInt(ast_node.lhs.payload),
+                    is_emitting_diags,
+                )) orelse return null;
+                const prim_bounds = getTargetPrimitiveIntBounds(dst_base, self.target_layout) orelse return null;
+                const dst_bits = getTargetPrimitiveIntBits(dst_base, self.target_layout) orelse return null;
+                return switch (cast_mode) {
+                    .lossless => if (inner_val >= prim_bounds.min_val and inner_val <= prim_bounds.max_val)
+                        inner_val
+                    else
+                        null,
+                    .saturate => @max(prim_bounds.min_val, @min(prim_bounds.max_val, inner_val)),
+                    .trunc_wrap => blk_trunc: {
+                        if (dst_bits >= 128) {
+                            if (dst_base == .u128_ty and inner_val < 0) break :blk_trunc null;
+                            break :blk_trunc inner_val;
+                        }
+                        const raw_bits: u128 = @bitCast(inner_val);
+                        const mask: u128 = (@as(u128, 1) << @intCast(dst_bits)) - 1;
+                        const masked: u128 = raw_bits & mask;
+                        if (dst_base.isSignedIntPrimitive()) {
+                            const sign_bit: u128 = @as(u128, 1) << @intCast(dst_bits - 1);
+                            break :blk_trunc if ((masked & sign_bit) != 0)
+                                @bitCast(masked | ~mask)
+                            else
+                                @intCast(masked);
+                        }
+                        break :blk_trunc @intCast(masked);
+                    },
+                    .checked => null,
+                };
+            },
             else => return null,
         }
     }
@@ -24058,7 +27139,7 @@ pub const TypeChecker = struct {
         return .none;
     }
 
-    /// Lazily populates the 8 `cx.meta` reflection mirror types, fields, variants, and methods (`DR-05` §3.3).
+    /// Lazily populates the 10 `cx.meta` reflection & string-builder mirror types, fields, variants, and methods (`ADR-26C`).
     pub fn ensureReflectionMirrorTypes(self: *TypeChecker) !void {
         if (self.has_reflection_mirrors and !self.mirror_type_info_ty.isError()) return;
 
@@ -24070,42 +27151,49 @@ pub const TypeChecker = struct {
             }
         }.get;
 
-        const meta_id_sym = try lookupMetaSym(self, meta_scope, "MetaId");
+        const meta_id_sym = try lookupMetaSym(self, meta_scope, "MetaTypeId");
         const prim_kind_sym = try lookupMetaSym(self, meta_scope, "PrimKind");
+        const variant_kind_sym = try lookupMetaSym(self, meta_scope, "VariantKind");
         const field_info_sym = try lookupMetaSym(self, meta_scope, "FieldInfo");
         const struct_info_sym = try lookupMetaSym(self, meta_scope, "StructInfo");
         const variant_info_sym = try lookupMetaSym(self, meta_scope, "VariantInfo");
         const enum_info_sym = try lookupMetaSym(self, meta_scope, "EnumInfo");
         const type_kind_sym = try lookupMetaSym(self, meta_scope, "TypeKind");
         const type_info_sym = try lookupMetaSym(self, meta_scope, "TypeInfo");
+        const str_builder_sym = try lookupMetaSym(self, meta_scope, "ComptimeStrBuilder");
 
         // Reuse existing `InternPool` handles if another `TypeChecker` on the same `SymbolTable` populated them:
         if (!self.sym_table.getSymbol(type_info_sym).type_id.isError()) {
             self.mirror_meta_id_ty = self.sym_table.getSymbol(meta_id_sym).type_id;
             self.mirror_prim_kind_ty = self.sym_table.getSymbol(prim_kind_sym).type_id;
+            self.mirror_variant_kind_ty = self.sym_table.getSymbol(variant_kind_sym).type_id;
             self.mirror_field_info_ty = self.sym_table.getSymbol(field_info_sym).type_id;
             self.mirror_struct_info_ty = self.sym_table.getSymbol(struct_info_sym).type_id;
             self.mirror_variant_info_ty = self.sym_table.getSymbol(variant_info_sym).type_id;
             self.mirror_enum_info_ty = self.sym_table.getSymbol(enum_info_sym).type_id;
             self.mirror_type_kind_ty = self.sym_table.getSymbol(type_kind_sym).type_id;
             self.mirror_type_info_ty = self.sym_table.getSymbol(type_info_sym).type_id;
+            self.mirror_comptime_str_builder_ty = self.sym_table.getSymbol(str_builder_sym).type_id;
             self.sym_table.reflection_mirror_types = .{
+                .meta_type_id_ty = self.mirror_meta_id_ty,
                 .meta_id_ty = self.mirror_meta_id_ty,
                 .prim_kind_ty = self.mirror_prim_kind_ty,
+                .variant_kind_ty = self.mirror_variant_kind_ty,
                 .field_info_ty = self.mirror_field_info_ty,
                 .struct_info_ty = self.mirror_struct_info_ty,
                 .variant_info_ty = self.mirror_variant_info_ty,
                 .enum_info_ty = self.mirror_enum_info_ty,
                 .type_kind_ty = self.mirror_type_kind_ty,
                 .type_info_ty = self.mirror_type_info_ty,
+                .comptime_str_builder_ty = self.mirror_comptime_str_builder_ty,
             };
             self.has_reflection_mirrors = true;
             return;
         }
 
         const bindNominal = struct {
-            fn run(checker: *TypeChecker, tag: TypeTag, sym_idx: SymbolIndex, ordinal_seed: u32) !TypeId {
-                const tid = try checker.pool.internNominal(tag, 0xFFFF_0000 | ordinal_seed, sym_idx, true, false, false);
+            fn run(checker: *TypeChecker, tag: TypeTag, sym_idx: SymbolIndex, ordinal_seed: u32, is_copy: bool) !TypeId {
+                const tid = try checker.pool.internNominal(tag, 0xFFFF_0000 | ordinal_seed, sym_idx, is_copy, false, false);
                 checker.sym_table.getSymbolMut(sym_idx).type_id = tid;
                 try checker.sym_table.type_to_symbol.put(checker.allocator, tid.toU32(), sym_idx);
                 return tid;
@@ -24146,52 +27234,98 @@ pub const TypeChecker = struct {
             }
         }.run;
 
-        self.mirror_meta_id_ty = try bindNominal(self, .struct_ty, meta_id_sym, 1);
-        self.mirror_prim_kind_ty = try bindNominal(self, .enum_ty, prim_kind_sym, 2);
-        self.mirror_field_info_ty = try bindNominal(self, .struct_ty, field_info_sym, 3);
-        self.mirror_struct_info_ty = try bindNominal(self, .struct_ty, struct_info_sym, 4);
-        self.mirror_variant_info_ty = try bindNominal(self, .struct_ty, variant_info_sym, 5);
-        self.mirror_enum_info_ty = try bindNominal(self, .struct_ty, enum_info_sym, 6);
-        self.mirror_type_kind_ty = try bindNominal(self, .enum_ty, type_kind_sym, 7);
-        self.mirror_type_info_ty = try bindNominal(self, .struct_ty, type_info_sym, 8);
+        const addComptimeMethod = struct {
+            fn run(
+                checker: *TypeChecker,
+                owner_scope: ScopeId,
+                method_name: []const u8,
+                params: []const TypeId,
+                modes: []const ParamMode,
+                ret_ty: TypeId,
+                is_must_use: bool,
+            ) !void {
+                const fn_ty = try checker.pool.internFn(.fn_ty, params, modes, ret_ty, is_must_use);
+                const m_id = try checker.interner.intern(method_name);
+                _ = try checker.sym_table.defineSymbol(.{
+                    .name = m_id,
+                    .name_text = checker.interner.get(m_id),
+                    .kind = .fn_sym,
+                    .namespace = .value_ns,
+                    .visibility = .public,
+                    .flags = .{
+                        .is_pub = true,
+                        .is_used = true,
+                        .is_builtin = true,
+                        .is_prototype_only = true,
+                        .is_comptime = true,
+                        .is_must_use = is_must_use,
+                    },
+                    .scope_id = owner_scope,
+                    .type_id = fn_ty,
+                }, null);
+            }
+        }.run;
+
+        self.mirror_meta_id_ty = try bindNominal(self, .struct_ty, meta_id_sym, 1, true);
+        self.mirror_prim_kind_ty = try bindNominal(self, .enum_ty, prim_kind_sym, 2, true);
+        self.mirror_field_info_ty = try bindNominal(self, .struct_ty, field_info_sym, 3, true);
+        self.mirror_struct_info_ty = try bindNominal(self, .struct_ty, struct_info_sym, 4, true);
+        self.mirror_variant_info_ty = try bindNominal(self, .struct_ty, variant_info_sym, 5, true);
+        self.mirror_enum_info_ty = try bindNominal(self, .struct_ty, enum_info_sym, 6, true);
+        self.mirror_type_kind_ty = try bindNominal(self, .enum_ty, type_kind_sym, 7, true);
+        self.mirror_type_info_ty = try bindNominal(self, .struct_ty, type_info_sym, 8, true);
+        self.mirror_variant_kind_ty = try bindNominal(self, .enum_ty, variant_kind_sym, 9, true);
+        self.mirror_comptime_str_builder_ty = try bindNominal(self, .struct_ty, str_builder_sym, 10, false);
         self.sym_table.reflection_mirror_types = .{
+            .meta_type_id_ty = self.mirror_meta_id_ty,
             .meta_id_ty = self.mirror_meta_id_ty,
             .prim_kind_ty = self.mirror_prim_kind_ty,
+            .variant_kind_ty = self.mirror_variant_kind_ty,
             .field_info_ty = self.mirror_field_info_ty,
             .struct_info_ty = self.mirror_struct_info_ty,
             .variant_info_ty = self.mirror_variant_info_ty,
             .enum_info_ty = self.mirror_enum_info_ty,
             .type_kind_ty = self.mirror_type_kind_ty,
             .type_info_ty = self.mirror_type_info_ty,
+            .comptime_str_builder_ty = self.mirror_comptime_str_builder_ty,
         };
 
-        // `MetaId { raw_id: u32 }` + `MetaId.type_info(self) -> TypeInfo`:
+        // Also register `MetaId` alias in `cx.meta` pointing to `MetaTypeId`:
+        const legacy_meta_id_name = try self.interner.intern("MetaId");
+        if (self.sym_table.lookupInScopeDirect(meta_scope, legacy_meta_id_name, NamespaceMask.TYPE_ONLY).isNone()) {
+            _ = try self.sym_table.defineSymbol(.{
+                .name = legacy_meta_id_name,
+                .name_text = self.interner.get(legacy_meta_id_name),
+                .kind = .type_alias_sym,
+                .namespace = .type_ns,
+                .visibility = .public,
+                .flags = .{ .is_pub = true, .is_used = true, .is_builtin = true },
+                .scope_id = meta_scope,
+                .type_id = self.mirror_meta_id_ty,
+            }, null);
+        }
+
+        // `MetaTypeId { raw_id: u32 }` + `MetaTypeId.type_info(self) -> TypeInfo`:
         const meta_id_scope = self.sym_table.getSymbol(meta_id_sym).target_scope;
         try addField(self, meta_id_scope, "raw_id", .u32_ty, 0);
-        const meta_type_info_fn_ty = try self.pool.internFn(
-            .fn_ty,
+        try addComptimeMethod(
+            self,
+            meta_id_scope,
+            "type_info",
             &[_]TypeId{self.mirror_meta_id_ty},
             &[_]ParamMode{.let_mode},
             self.mirror_type_info_ty,
             false,
         );
-        const type_info_m_id = try self.interner.intern("type_info");
-        _ = try self.sym_table.defineSymbol(.{
-            .name = type_info_m_id,
-            .name_text = self.interner.get(type_info_m_id),
-            .kind = .fn_sym,
-            .namespace = .value_ns,
-            .visibility = .public,
-            .flags = .{
-                .is_pub = true,
-                .is_used = true,
-                .is_builtin = true,
-                .is_prototype_only = true,
-                .is_comptime = true,
-            },
-            .scope_id = meta_id_scope,
-            .type_id = meta_type_info_fn_ty,
-        }, null);
+
+        // `VariantKind: u8 { Unit = 0, Tuple = 1, Struct = 2 }` (`ADR-26C`):
+        const variant_kind_scope = self.sym_table.getSymbol(variant_kind_sym).target_scope;
+        try self.pool.setEnumBackingIntType(self.mirror_variant_kind_ty, .u8_ty);
+        const vk_names = [_][]const u8{ "Unit", "Tuple", "Struct" };
+        for (vk_names, 0..) |vk_name, vk_i| {
+            try addVariant(self, variant_kind_scope, vk_name, .unit_ty, @intCast(vk_i));
+            try self.pool.setEnumVariantDiscriminant(self.mirror_variant_kind_ty, @intCast(vk_i), @intCast(vk_i));
+        }
 
         const addGetAttrMethod = struct {
             fn run(checker: *TypeChecker, owner_scope: ScopeId, owner_ty: TypeId) !void {
@@ -24305,26 +27439,43 @@ pub const TypeChecker = struct {
         try addField(self, struct_info_scope, "is_repr_c", .bool_ty, 1);
         try addField(self, struct_info_scope, "is_soa_compatible", .bool_ty, 2);
 
-        // `VariantInfo` + `VariantInfo.get_attr[A: Copy](&self) -> A?`:
+        // `VariantInfo` + `is_unit(&self)` + `get_attr[A: Copy](&self) -> A?` (`ADR-26C`):
         const variant_info_scope = self.sym_table.getSymbol(variant_info_sym).target_scope;
         try addField(self, variant_info_scope, "index", .u32_ty, 0);
         try addField(self, variant_info_scope, "name", .str_ty, 1);
         try addField(self, variant_info_scope, "discriminant", .i128_ty, 2);
-        try addField(self, variant_info_scope, "fields", field_slice_ty, 3);
-        const opt_meta_id_ty = try self.pool.internOptional(self.mirror_meta_id_ty);
-        try addField(self, variant_info_scope, "payload_ty_id", opt_meta_id_ty, 4);
-        try addPrivateField(self, variant_info_scope, "__owner_id", .u32_ty, 5);
+        try addField(self, variant_info_scope, "kind", self.mirror_variant_kind_ty, 3);
+        try addField(self, variant_info_scope, "payload_ty_id", self.mirror_meta_id_ty, 4);
+        try addField(self, variant_info_scope, "payload_offset", .usize_ty, 5);
+        try addField(self, variant_info_scope, "fields", field_slice_ty, 6);
+        try addPrivateField(self, variant_info_scope, "__owner_id", .u32_ty, 7);
+        const variant_info_ref_ty = try self.pool.internRef(self.mirror_variant_info_ty, false);
+        try addComptimeMethod(
+            self,
+            variant_info_scope,
+            "is_unit",
+            &[_]TypeId{variant_info_ref_ty},
+            &[_]ParamMode{.let_mode},
+            .bool_ty,
+            true,
+        );
         try addGetAttrMethod(self, variant_info_scope, self.mirror_variant_info_ty);
 
-        // `EnumInfo`:
+        // `EnumInfo` (`ADR-26C`):
+        const opt_meta_id_ty = try self.pool.internOptional(self.mirror_meta_id_ty);
         const variant_slice_ty = try self.pool.internRef(
             try self.pool.internSlice(self.mirror_variant_info_ty, false),
             false,
         );
         const enum_info_scope = self.sym_table.getSymbol(enum_info_sym).target_scope;
-        try addField(self, enum_info_scope, "tag_ty", self.mirror_prim_kind_ty, 0);
-        try addField(self, enum_info_scope, "variants", variant_slice_ty, 1);
-        try addField(self, enum_info_scope, "is_niche_optimized", .bool_ty, 2);
+        try addField(self, enum_info_scope, "tag_ty", opt_meta_id_ty, 0);
+        try addField(self, enum_info_scope, "tag_byte_size", .usize_ty, 1);
+        try addField(self, enum_info_scope, "tag_byte_offset", .usize_ty, 2);
+        try addField(self, enum_info_scope, "max_payload_offset", .usize_ty, 3);
+        try addField(self, enum_info_scope, "variants", variant_slice_ty, 4);
+        try addField(self, enum_info_scope, "is_niche_optimized", .bool_ty, 5);
+        try addField(self, enum_info_scope, "is_repr_c", .bool_ty, 6);
+        try addField(self, enum_info_scope, "is_linear", .bool_ty, 7);
 
         // `TypeKind`:
         const type_kind_scope = self.sym_table.getSymbol(type_kind_sym).target_scope;
@@ -24355,55 +27506,104 @@ pub const TypeChecker = struct {
         try addGetAttrMethod(self, type_info_scope, self.mirror_type_info_ty);
 
         const type_info_ref_ty = try self.pool.internRef(self.mirror_type_info_ty, false);
-        const as_struct_ty = try self.pool.internFn(
-            .fn_ty,
+        try addComptimeMethod(
+            self,
+            type_info_scope,
+            "as_struct",
             &[_]TypeId{type_info_ref_ty},
             &[_]ParamMode{.let_mode},
             self.mirror_struct_info_ty,
             false,
         );
-        const as_struct_id = try self.interner.intern("as_struct");
-        _ = try self.sym_table.defineSymbol(.{
-            .name = as_struct_id,
-            .name_text = self.interner.get(as_struct_id),
-            .kind = .fn_sym,
-            .namespace = .value_ns,
-            .visibility = .public,
-            .flags = .{
-                .is_pub = true,
-                .is_used = true,
-                .is_builtin = true,
-                .is_prototype_only = true,
-                .is_comptime = true,
-            },
-            .scope_id = type_info_scope,
-            .type_id = as_struct_ty,
-        }, null);
-
-        const as_enum_ty = try self.pool.internFn(
-            .fn_ty,
+        try addComptimeMethod(
+            self,
+            type_info_scope,
+            "as_enum",
             &[_]TypeId{type_info_ref_ty},
             &[_]ParamMode{.let_mode},
             self.mirror_enum_info_ty,
             false,
         );
-        const as_enum_id = try self.interner.intern("as_enum");
-        _ = try self.sym_table.defineSymbol(.{
-            .name = as_enum_id,
-            .name_text = self.interner.get(as_enum_id),
-            .kind = .fn_sym,
-            .namespace = .value_ns,
-            .visibility = .public,
-            .flags = .{
-                .is_pub = true,
-                .is_used = true,
-                .is_builtin = true,
-                .is_prototype_only = true,
-                .is_comptime = true,
-            },
-            .scope_id = type_info_scope,
-            .type_id = as_enum_ty,
-        }, null);
+
+        // `ComptimeStrBuilder` (`ADR-26C` / `ADR-26D`):
+        const sb_scope = self.sym_table.getSymbol(str_builder_sym).target_scope;
+        try addPrivateField(self, sb_scope, "buf_handle", .u32_ty, 0);
+        try addPrivateField(self, sb_scope, "byte_len", .u32_ty, 1);
+        const sb_ref_ty = try self.pool.internRef(self.mirror_comptime_str_builder_ty, false);
+        const sb_mut_ref_ty = try self.pool.internRef(self.mirror_comptime_str_builder_ty, true);
+        try addComptimeMethod(self, sb_scope, "new", &.{}, &.{}, self.mirror_comptime_str_builder_ty, true);
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "with_capacity",
+            &[_]TypeId{.usize_ty},
+            &[_]ParamMode{.let_mode},
+            self.mirror_comptime_str_builder_ty,
+            true,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "push_str",
+            &[_]TypeId{ sb_mut_ref_ty, .str_ty },
+            &[_]ParamMode{ .let_mode, .let_mode },
+            .unit_ty,
+            false,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "push_char",
+            &[_]TypeId{ sb_mut_ref_ty, .char_ty },
+            &[_]ParamMode{ .let_mode, .let_mode },
+            .unit_ty,
+            false,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "print",
+            &[_]TypeId{ sb_mut_ref_ty, .fmt_args_ty },
+            &[_]ParamMode{ .let_mode, .let_mode },
+            .unit_ty,
+            false,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "len",
+            &[_]TypeId{sb_ref_ty},
+            &[_]ParamMode{.let_mode},
+            .usize_ty,
+            true,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "is_empty",
+            &[_]TypeId{sb_ref_ty},
+            &[_]ParamMode{.let_mode},
+            .bool_ty,
+            true,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "as_str",
+            &[_]TypeId{sb_ref_ty},
+            &[_]ParamMode{.let_mode},
+            .str_ty,
+            true,
+        );
+        try addComptimeMethod(
+            self,
+            sb_scope,
+            "finish",
+            &[_]TypeId{self.mirror_comptime_str_builder_ty},
+            &[_]ParamMode{.sink_mode},
+            .str_ty,
+            true,
+        );
 
         self.has_reflection_mirrors = true;
     }
@@ -24473,6 +27673,101 @@ pub const TypeChecker = struct {
 
         const target_sym_id = try self.interner.intern(target_lexeme);
         const target_span = self.token_buffer.getTokenSpan(self.file_id, target_tok);
+
+        // Associated-type projection `Self.Assoc` or `T.Assoc` (`ADR-31B`):
+        if (seg_count == 2) {
+            const subj_lex = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, seg_tokens.items[0]);
+            if (subj_lex.len > 0) {
+                const subj_sym_id = try self.interner.intern(subj_lex);
+                var walk_sc = self.current_scope;
+                var steps: u32 = 0;
+                while (!walk_sc.isNone() and steps < 64) : (steps += 1) {
+                    if (self.scope_assoc_bindings.get(.{
+                        .scope_id = walk_sc,
+                        .subject_name = subj_sym_id,
+                        .assoc_name = target_sym_id,
+                    })) |assoc_bind| {
+                        if (!assoc_bind.eq_ty.isError()) return assoc_bind.eq_ty;
+                        if (!assoc_bind.bound_ty.isError()) {
+                            var proj_buf: [128]u8 = undefined;
+                            const proj_str = std.fmt.bufPrint(&proj_buf, "{s}.{s}", .{ subj_lex, target_lexeme }) catch target_lexeme;
+                            const proj_sym_id = try self.interner.intern(proj_str);
+                            return self.pool.internTypeParam(assoc_bind.bound_ty, proj_sym_id);
+                        }
+                    }
+                    walk_sc = self.sym_table.scope_arena.getScope(walk_sc).parent;
+                }
+                switch (self.sym_table.lookupLexical(self.current_scope, subj_sym_id, NamespaceMask.TYPE_ONLY)) {
+                    .found => |subj_idx| {
+                        const subj_sym = self.sym_table.getSymbol(subj_idx).*;
+                        const subj_ty = try self.ensureTypeSymbolResolved(subj_idx);
+                        if (!subj_ty.isError()) {
+                            const subj_node = self.pool.getNode(subj_ty);
+                            // [a] `T.Assoc` where `T` is a `.type_param` bounded by a trait declaring `type Assoc`:
+                            if (subj_node.tag == .type_param) {
+                                const bound_ty = TypeId.fromInt(subj_node.lhs);
+                                const m_match = self.findTraitBoundTypeScope(bound_ty, target_sym_id);
+                                if (!m_match.scope.isNone()) {
+                                    const assoc_idx = self.sym_table.lookupInScopeDirect(
+                                        m_match.scope,
+                                        target_sym_id,
+                                        NamespaceMask.TYPE_ONLY,
+                                    );
+                                    if (!assoc_idx.isNone()) {
+                                        const assoc_ty = try self.ensureTypeSymbolResolved(assoc_idx);
+                                        if (!assoc_ty.isError()) {
+                                            if (self.pool.getTag(assoc_ty) == .type_param) {
+                                                const assoc_bound = TypeId.fromInt(self.pool.getNode(assoc_ty).lhs);
+                                                var proj_buf: [128]u8 = undefined;
+                                                const proj_str = std.fmt.bufPrint(
+                                                    &proj_buf,
+                                                    "{s}.{s}",
+                                                    .{ subj_sym.name_text, target_lexeme },
+                                                ) catch target_lexeme;
+                                                const proj_id = try self.interner.intern(proj_str);
+                                                return self.pool.internTypeParam(assoc_bound, proj_id);
+                                            }
+                                            return assoc_ty;
+                                        }
+                                    }
+                                }
+                            } else if (subj_node.tag == .trait_ty) {
+                                // [b] `Self.Assoc` inside a `trait` declaration:
+                                const tr_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(subj_node.rhs)).target_scope;
+                                if (!tr_scope.isNone()) {
+                                    const assoc_idx = self.sym_table.lookupInScopeDirect(
+                                        tr_scope,
+                                        target_sym_id,
+                                        NamespaceMask.TYPE_ONLY,
+                                    );
+                                    if (!assoc_idx.isNone()) {
+                                        self.recordNodeSymbol(type_node_id, assoc_idx);
+                                        return self.ensureTypeSymbolResolved(assoc_idx);
+                                    }
+                                }
+                            } else if (subj_node.tag == .struct_ty or subj_node.tag == .enum_ty or
+                                subj_node.tag == .union_ty or subj_node.tag == .bit_field_ty)
+                            {
+                                // [c] `Self.Assoc` or `Concrete.Assoc` where `Concrete` defines `type Assoc = …`:
+                                const nom_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(subj_node.rhs)).target_scope;
+                                if (!nom_scope.isNone()) {
+                                    const assoc_idx = self.sym_table.lookupInScopeDirect(
+                                        nom_scope,
+                                        target_sym_id,
+                                        NamespaceMask.TYPE_ONLY,
+                                    );
+                                    if (!assoc_idx.isNone()) {
+                                        const raw_assoc = try self.ensureTypeSymbolResolved(assoc_idx);
+                                        return self.substituteNominalMemberType(subj_ty, raw_assoc);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
 
         const lookup_scope = if (seg_count > 1)
             try symbol_resolver.resolveModulePathSegmentsWithOpts(
@@ -24557,6 +27852,27 @@ pub const TypeChecker = struct {
                     if (!meta_sym_idx.isNone()) {
                         return self.sym_table.getSymbol(meta_sym_idx).type_id;
                     }
+                }
+                // Synthesize built-in `Sized` marker trait on demand for `[Self: Sized]` (`ADR-31B`):
+                if (seg_count <= 1 and std.mem.eql(u8, target_lexeme, "Sized") and !self.sym_table.prelude_scope.isNone()) {
+                    const trait_scope = try self.sym_table.scope_arena.allocScope(
+                        .trait_scope,
+                        self.sym_table.prelude_scope,
+                        .NONE,
+                        .none,
+                        .{},
+                    );
+                    const sized_idx = try self.sym_table.defineSymbol(.{
+                        .name = target_sym_id,
+                        .name_text = self.interner.get(target_sym_id),
+                        .kind = .trait_sym,
+                        .namespace = .type_ns,
+                        .visibility = .public,
+                        .flags = .{ .is_pub = true, .is_used = true, .is_builtin = true },
+                        .scope_id = self.sym_table.prelude_scope,
+                        .target_scope = trait_scope,
+                    }, null);
+                    return self.ensureTraitSymbolTypeId(sized_idx);
                 }
                 // Lazily synthesize built-in `Context`, `@linear` resources, `AutoDrop` containers, and `Copy` handles:
                 if (seg_count <= 1) {
@@ -24730,6 +28046,38 @@ pub const TypeChecker = struct {
         } else if (std.mem.eql(u8, type_name, "Waker")) {
             try addSyntheticField(self, member_scope, "data", try self.pool.internRawPtr(.u8_ty, true), 0);
             try addSyntheticField(self, member_scope, "wake_fn", .usize_ty, 1);
+        } else if (std.mem.eql(u8, type_name, "OwnPtr")) {
+            const tp_id = try self.interner.intern("T");
+            const tp_ty = try self.pool.internTypeParam(.group_copy, tp_id);
+            _ = try self.sym_table.defineSymbol(.{
+                .name = tp_id,
+                .name_text = self.interner.get(tp_id),
+                .kind = .type_param_sym,
+                .namespace = .type_ns,
+                .visibility = .private,
+                .flags = .{ .is_used = true, .is_builtin = true },
+                .scope_id = member_scope,
+                .type_id = tp_ty,
+            }, null);
+            const gen_specs = try self.sym_table.allocator.alloc(symbol_resolver.GenericParamSpec, 1);
+            gen_specs[0] = .{
+                .name = tp_id,
+                .name_text = self.interner.get(tp_id),
+            };
+            try self.sym_table.generic_param_specs.put(self.sym_table.allocator, sym_idx.asInt(), gen_specs);
+            const ptr_id = try self.interner.intern("ptr");
+            _ = try self.sym_table.defineSymbol(.{
+                .name = ptr_id,
+                .name_text = self.interner.get(ptr_id),
+                .kind = .field_sym,
+                .namespace = .value_ns,
+                .visibility = .public,
+                .flags = .{ .is_pub = true, .is_used = true, .is_builtin = true },
+                .extra_flags = .{ .is_non_null = true },
+                .scope_id = member_scope,
+                .type_id = try self.pool.internRawPtr(tp_ty, true),
+                .member_ordinal = 0,
+            }, null);
         } else if (is_allocator or is_linear or is_copy_handle) {
             try addSyntheticField(self, member_scope, "_handle", .usize_ty, 0);
         } else if (is_auto_drop) {
@@ -26588,6 +29936,57 @@ pub const TypeChecker = struct {
         return self.recordNodeType(decl_id, .unit_ty);
     }
 
+    /// Defines and resolves a block-local `type Name = …;` alias declaration (`ADR-26C` body-local `type T0 = @Type(…);`).
+    fn checkLocalTypeAliasDecl(self: *TypeChecker, decl_id: NodeIndex) anyerror!TypeId {
+        const decl_node = self.ast_arena.getNode(decl_id);
+        const decl_cst = self.ast_arena.getCstOrigin(decl_id);
+
+        const name_tok = symbol_resolver.findItemNameToken(
+            self.token_buffer,
+            self.cst_arena,
+            decl_cst,
+            decl_node.main_token,
+        );
+        if (!name_tok.isNone()) {
+            const name_lex = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, name_tok);
+            if (name_lex.len > 0) {
+                const name_sym = try self.interner.intern(name_lex);
+                var alias_kind: SymbolKind = .type_alias_sym;
+                var is_group = false;
+                if (decl_node.lhs.tag == .extra and decl_node.rhs.tag == .extra) {
+                    alias_kind = .type_group_sym;
+                    is_group = true;
+                } else if (decl_node.lhs.tag == .node) {
+                    const target_ast = self.ast_arena.getNode(NodeIndex.fromInt(decl_node.lhs.payload));
+                    if (target_ast.tag == .union_bound_type or target_ast.tag == .intersect_bound_type) {
+                        alias_kind = .type_group_sym;
+                        is_group = true;
+                    }
+                }
+                const created_idx = try self.sym_table.defineSymbol(.{
+                    .name = name_sym,
+                    .name_text = self.interner.get(name_sym),
+                    .kind = alias_kind,
+                    .namespace = .type_ns,
+                    .visibility = .private,
+                    .flags = .{ .is_type_group = is_group },
+                    .scope_id = self.current_scope,
+                    .ast_node = decl_id,
+                    .cst_node = decl_cst,
+                    .decl_span = self.token_buffer.getTokenSpan(self.file_id, name_tok),
+                    .type_id = .err_ty,
+                }, self.diagnostic_sink);
+                if (self.active_allow_mask.hasAny()) {
+                    try self.sym_table.mergeSymbolAllowMask(created_idx, self.active_allow_mask);
+                }
+                const resolved_ty = try self.resolveTypeAliasSymbol(created_idx);
+                self.sym_table.getSymbolMut(created_idx).type_id = resolved_ty;
+                self.recordNodeSymbol(decl_id, created_idx);
+            }
+        }
+        return self.recordNodeType(decl_id, .unit_ty);
+    }
+
     /// Defines, resolves the signature of, and type-checks a block-local `fn` declaration (`decl_id`).
     fn checkLocalFnDecl(self: *TypeChecker, decl_id: NodeIndex) anyerror!TypeId {
         const decl_node = self.ast_arena.getNode(decl_id);
@@ -26681,6 +30080,8 @@ pub const TypeChecker = struct {
             );
         }
         if (fn_sym.ast_node.isNone()) return;
+        self.clearPendingGenericBodyChecks(fn_sym_idx);
+        try self.pool.checked_generic_fn_bodies.put(self.pool.allocator, fn_sym_idx.asInt(), {});
 
         const fn_ast = self.ast_arena.getNode(fn_sym.ast_node);
         const sig_view = self.pool.getFnSignatureView(fn_sym.type_id) orelse return;
@@ -26690,6 +30091,8 @@ pub const TypeChecker = struct {
         const saved_defer_loop_depth = self.defer_inner_loop_depth;
         const prev_pure_depth = self.pure_comptime_depth;
         const prev_boundary = self.comptime_boundary_scope_depth;
+        const saved_ct_branch_depth = self.comptime_branch_depth;
+        self.comptime_branch_depth = 0;
         const saved_extern = self.is_extern_fn;
         const saved_unsafe_depth = self.unsafe_depth;
         const saved_builder_depth = self.active_builder_depth;
@@ -26702,6 +30105,13 @@ pub const TypeChecker = struct {
         const saved_dep = self.is_in_deprecated_context;
         const saved_allow = self.active_allow_mask;
         const saved_chk = self.current_checking_sym;
+        const saved_loop_depth = self.loop_frame_depth;
+        const saved_bracket_depth = self.bracket_len_depth;
+        const saved_pos = self.is_direct_positive_cond;
+        const saved_walrus = self.is_dominating_walrus_pos;
+        const saved_neg = self.is_negated_is_context;
+        const saved_and_conj = self.has_following_and_conjunct;
+        const saved_def_max_ord = self.active_default_param_max_ordinal;
         const is_trait_deprecated = if (self.sym_table.impl_method_trait.get(fn_sym_idx.asInt())) |tr_idx|
             (!tr_idx.isNone() and self.sym_table.getSymbol(tr_idx).extra_flags.is_deprecated)
         else
@@ -26750,6 +30160,7 @@ pub const TypeChecker = struct {
             self.defer_inner_loop_depth = saved_defer_loop_depth;
             self.pure_comptime_depth = prev_pure_depth;
             self.comptime_boundary_scope_depth = prev_boundary;
+            self.comptime_branch_depth = saved_ct_branch_depth;
             self.is_extern_fn = saved_extern;
             self.unsafe_depth = saved_unsafe_depth;
             self.active_builder_depth = saved_builder_depth;
@@ -26762,6 +30173,13 @@ pub const TypeChecker = struct {
             self.is_in_deprecated_context = saved_dep;
             self.active_allow_mask = saved_allow;
             self.current_checking_sym = saved_chk;
+            self.loop_frame_depth = saved_loop_depth;
+            self.bracket_len_depth = saved_bracket_depth;
+            self.is_direct_positive_cond = saved_pos;
+            self.is_dominating_walrus_pos = saved_walrus;
+            self.is_negated_is_context = saved_neg;
+            self.has_following_and_conjunct = saved_and_conj;
+            self.active_default_param_max_ordinal = saved_def_max_ord;
         }
 
         const fn_decl_cst = if (!fn_sym.cst_node.isNone())
@@ -26906,6 +30324,10 @@ pub const TypeChecker = struct {
         const body_block_id = NodeIndex.fromInt(fn_ast.rhs.payload);
         if (body_block_id.isNone() or body_block_id.asInt() >= self.ast_arena.countNodes()) return;
 
+        const saved_braced_root = self.is_in_braced_fn_root_block;
+        self.is_in_braced_fn_root_block = (fn_ast.tag == .fn_decl and !self.hasFnExprBodyInCst(fn_decl_cst));
+        defer self.is_in_braced_fn_root_block = saved_braced_root;
+
         _ = try self.checkBlock(body_block_id, sig_view.ret_ty, true);
         try self.flushPendingIdentDiscards(discard_start_idx);
         try self.flushPendingInnerShadows(shadow_start_idx);
@@ -26931,6 +30353,8 @@ pub const TypeChecker = struct {
         defer self.recursion_depth -= 1;
 
         const block_node = self.ast_arena.getNode(block_id);
+        const is_braced_fn_root = is_fn_body and self.is_in_braced_fn_root_block;
+        self.is_in_braced_fn_root_block = false;
         if (block_node.tag == .expr_hole) return self.recordNodeType(block_id, .err_ty);
         if (block_node.tag != .block) {
             const saved_arm_scope = self.current_scope;
@@ -27066,7 +30490,20 @@ pub const TypeChecker = struct {
         if (block_node.rhs.tag == .node) {
             const tail_id = NodeIndex.fromInt(block_node.rhs.payload);
             if (!inner_expected_ty.isError() and inner_expected_ty != .unit_ty) {
-                result_ty = try self.checkExpr(tail_id, inner_expected_ty);
+                const saved_preserve_never = self.preserve_top_never_in_check_expr;
+                self.preserve_top_never_in_check_expr = true;
+                defer self.preserve_top_never_in_check_expr = saved_preserve_never;
+                const tail_ty = try self.checkExpr(tail_id, inner_expected_ty);
+                if (is_braced_fn_root and inner_expected_ty != .never_ty) {
+                    if (tail_ty == .never_ty) {
+                        result_ty = .never_ty;
+                    } else {
+                        try self.emitMissingExplicitFnReturnE0401(self.getAstSubtreeSpan(tail_id));
+                        result_ty = tail_ty;
+                    }
+                } else {
+                    result_ty = tail_ty;
+                }
             } else if (inner_expected_ty == .unit_ty) {
                 const tail_ty = try self.synthExpr(tail_id);
                 if (tail_ty == .never_ty) {
@@ -27155,11 +30592,11 @@ pub const TypeChecker = struct {
             .local_var_decl => self.checkLocalVarDecl(stmt_id),
             .const_decl => self.checkLocalConstDecl(stmt_id),
             .fn_decl => self.checkLocalFnDecl(stmt_id),
+            .type_alias_decl => self.checkLocalTypeAliasDecl(stmt_id),
             .struct_decl,
             .bit_field_decl,
             .enum_decl,
             .union_decl,
-            .type_alias_decl,
             .trait_decl,
             .impl_decl,
             .use_decl,
@@ -27193,6 +30630,69 @@ pub const TypeChecker = struct {
                 break :blk self.recordNodeType(stmt_id, expr_ty);
             },
         };
+    }
+
+    /// Returns `true` if `fn_cst` contains an `=> expr;` `.fn_expr_body` child rather than a braced `{ … }` body.
+    fn hasFnExprBodyInCst(self: *const TypeChecker, fn_cst: CstNodeIndex) bool {
+        if (fn_cst.isNone() or fn_cst.asInt() >= self.cst_arena.countNodes()) return false;
+        const start_idx: usize = fn_cst.asInt();
+        const rec = self.cst_arena.getNode(fn_cst);
+        const end_idx: usize = @min(start_idx + @max(@as(usize, rec.subtree_size), 1), self.cst_arena.countNodes());
+        var cur = start_idx + 1;
+        while (cur < end_idx) {
+            const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (sub.kind == .fn_expr_body) return true;
+            if (sub.kind == .block) return false;
+            cur += if (sub.kind == .attribute or sub.kind == .param_list or sub.kind == .type_params)
+                @max(@as(usize, sub.subtree_size), 1)
+            else
+                1;
+        }
+        return false;
+    }
+
+    /// Emits `E0401` with a `MachineApplicable` `SuggestedFix` wrapping `tail_span` in `return …;` (`SW-033`).
+    fn emitMissingExplicitFnReturnE0401(self: *TypeChecker, tail_span: Span) !void {
+        const sink = self.diagnostic_sink orelse return;
+        const arena_alloc = sink.arena.asAllocator();
+        const labels = try arena_alloc.alloc(LabeledSpan, 1);
+        labels[0] = .{
+            .span = tail_span,
+            .label = "expected explicit `return …;` statement here",
+            .style = .primary,
+        };
+        var suggestions: []const SuggestedFix = &.{};
+        if (!tail_span.file_id.isNone()) {
+            const edits = try arena_alloc.alloc(TextEdit, 2);
+            edits[0] = .{
+                .file_id = tail_span.file_id,
+                .start_byte = tail_span.start_byte,
+                .end_byte = tail_span.start_byte,
+                .replacement_id = try self.interner.intern("return "),
+            };
+            edits[1] = .{
+                .file_id = tail_span.file_id,
+                .start_byte = tail_span.end_byte,
+                .end_byte = tail_span.end_byte,
+                .replacement_id = try self.interner.intern(";"),
+            };
+            const fixes = try arena_alloc.alloc(SuggestedFix, 1);
+            fixes[0] = .{
+                .message = "wrap trailing expression in explicit `return …;`",
+                .applicability = .machine_applicable,
+                .priority = .syntax_canonicalization,
+                .edits = edits,
+            };
+            suggestions = fixes;
+        }
+        try sink.emit(.{
+            .code = .e0401_type_mismatch,
+            .severity = .err,
+            .primary_span = tail_span,
+            .message = "non-'unit' braced function body requires an explicit 'return' statement",
+            .labels = labels,
+            .suggestions = suggestions,
+        });
     }
 
     /// Returns `true` if `block_cst` carries a leading `unsafe` keyword leaf (`unsafe { … }`).
@@ -27512,7 +31012,7 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Type-checks `yield expr;` inside a `subscript` `let` or `inout` accessor arm (`SE-21`).
+    /// Type-checks `yield expr;` inside a `subscript` `&` or `&mut` accessor arm (`ADR-31D`).
     fn checkYieldStmt(self: *TypeChecker, stmt_id: NodeIndex) anyerror!TypeId {
         const stmt_node = self.ast_arena.getNode(stmt_id);
         const val_id = if (stmt_node.lhs.tag == .node) NodeIndex.fromInt(stmt_node.lhs.payload) else .none;
@@ -27520,7 +31020,7 @@ pub const TypeChecker = struct {
             try self.emitDiagnosticSimple(
                 .e0401_type_mismatch,
                 self.getAstNodeSpan(stmt_id),
-                "`yield` is only permitted inside a `subscript` `let` or `inout` accessor arm",
+                "`yield` is only permitted inside a `subscript` `&` or `&mut` accessor arm",
                 "unexpected `yield` outside `subscript` arm",
             );
             if (!val_id.isNone()) _ = try self.synthExpr(val_id);
@@ -27533,23 +31033,35 @@ pub const TypeChecker = struct {
                 TypeId.fromInt(elem_node.lhs)
             else
                 self.current_subscript_elem_ty;
-            const val_node = self.ast_arena.getNode(val_id);
-            const is_amp_yield = val_node.tag == .unary_expr and !val_node.main_token.isNone() and
-                self.token_buffer.getToken(val_node.main_token).kind == .amp;
-            const expected_yield_ty = if (elem_node.tag == .ref_ty or elem_node.tag == .mut_ref_ty or is_amp_yield)
-                try self.pool.internRef(base_elem_ty, self.is_in_subscript_inout_arm)
-            else
-                base_elem_ty;
-            const yielded_ty = try self.checkExpr(val_id, expected_yield_ty);
-            if (!yielded_ty.isError() and self.is_in_subscript_inout_arm) {
-                const is_mut_ref_yield = self.pool.getTag(self.pool.unwrapUnderlyingType(yielded_ty)) == .mut_ref_ty;
-                if (!is_mut_ref_yield and !self.isMutableAssignablePlace(val_id)) {
-                    try self.emitDiagnosticSimple(
-                        .e0305_exclusivity_violation,
-                        self.getAstNodeSpan(val_id),
-                        "`inout` `subscript` arm must `yield` a mutable place expression",
-                        "cannot yield immutable or temporary value from `inout` arm",
-                    );
+            if (self.is_in_subscript_inout_arm) {
+                const expected_mut_ref = try self.pool.internRef(base_elem_ty, true);
+                _ = try self.checkExpr(val_id, expected_mut_ref);
+            } else {
+                const val_node = self.ast_arena.getNode(val_id);
+                const is_amp_yield = val_node.tag == .unary_expr and !val_node.main_token.isNone() and
+                    self.token_buffer.getToken(val_node.main_token).kind == .amp;
+                if (elem_node.tag == .ref_ty or elem_node.tag == .mut_ref_ty or is_amp_yield) {
+                    const expected_ref = try self.pool.internRef(base_elem_ty, false);
+                    _ = try self.checkExpr(val_id, expected_ref);
+                } else if (val_node.tag == .contextual_variant or val_node.tag == .int_lit or
+                    val_node.tag == .float_lit or val_node.tag == .closure_expr or
+                    val_node.tag == .struct_lit or val_node.tag == .array_lit or val_node.tag == .tuple_lit)
+                {
+                    _ = try self.checkExpr(val_id, base_elem_ty);
+                } else {
+                    const synth_y = try self.synthExpr(val_id);
+                    if (!synth_y.isError() and synth_y != .never_ty) {
+                        const unw_y = self.pool.unwrapUnderlyingType(synth_y);
+                        const target_y = if (self.pool.getTag(unw_y) == .ref_ty)
+                            try self.pool.internRef(base_elem_ty, false)
+                        else
+                            base_elem_ty;
+                        if (try self.checkTypeCompatibility(val_id, synth_y, target_y)) {
+                            _ = self.recordNodeType(val_id, target_y);
+                        } else {
+                            _ = self.recordNodeType(val_id, .err_ty);
+                        }
+                    }
                 }
             }
         }
@@ -27641,6 +31153,7 @@ pub const TypeChecker = struct {
         var declared_ty: TypeId = .err_ty;
         if (!explicit_ty_ast.isNone()) {
             declared_ty = try self.resolveTypeAst(explicit_ty_ast);
+            try self.rejectBareDynValueType(declared_ty, self.getAstNodeSpan(explicit_ty_ast));
         }
 
         var val_ty: TypeId = declared_ty;
@@ -27648,8 +31161,14 @@ pub const TypeChecker = struct {
             if (!declared_ty.isError()) {
                 val_ty = try self.checkExpr(init_expr_ast, declared_ty);
             } else {
-                const raw_init_ty = try self.synthExpr(init_expr_ast);
+                const saved_def_rhs = self.is_in_deferred_generic_rhs;
+                if (!explicit_ty_ast.isNone()) self.is_in_deferred_generic_rhs = true;
+                const raw_init_ty = blk_def_init: {
+                    defer self.is_in_deferred_generic_rhs = saved_def_rhs;
+                    break :blk_def_init try self.synthExpr(init_expr_ast);
+                };
                 val_ty = self.materializeUntypedType(raw_init_ty);
+                try self.rejectBareDynValueType(val_ty, self.getAstNodeSpan(init_expr_ast));
             }
             if (!pat_id.isNone() and self.hasByValuePatternBinding(pat_id, 0)) {
                 try self.checkGuardOrErrdeferMoveAllowed(init_expr_ast, val_ty, self.getAstNodeSpan(init_expr_ast));
@@ -27811,7 +31330,7 @@ pub const TypeChecker = struct {
     }
 
     /// Returns `true` if `pat_id` discards a `Result[T, E]` via `_` (directly or nested inside a tuple/slice/`@` pattern).
-    fn hasWildcardDiscardOfResult(self: *const TypeChecker, pat_id: NodeIndex, val_ty: TypeId) bool {
+    fn hasWildcardDiscardOfResult(self: *TypeChecker, pat_id: NodeIndex, val_ty: TypeId) bool {
         if (pat_id.isNone() or pat_id.asInt() >= self.ast_arena.countNodes() or val_ty.isError()) return false;
         const pat_node = self.ast_arena.getNode(pat_id);
         if (pat_node.tag == .wildcard_pat) {
@@ -27845,10 +31364,25 @@ pub const TypeChecker = struct {
             if (self.pool.getTag(val_ty) == .tuple_ty) {
                 const elem_types = self.pool.getTupleElements(val_ty);
                 for (sub_pats, 0..) |raw_sub, i| {
-                    if (i < elem_types.len) {
-                        if (self.hasWildcardDiscardOfResult(NodeIndex.fromInt(raw_sub), TypeId.fromInt(elem_types[i]))) {
-                            return true;
+                    return self.hasWildcardDiscardOfResult(NodeIndex.fromInt(raw_sub), TypeId.fromInt(elem_types[i]));
+                }
+            }
+        }
+        if (pat_node.tag == .variant_pat) {
+            const unwrapped = self.pool.unwrapUnderlyingType(self.unwrapRefType(val_ty));
+            if (!unwrapped.isError() and self.pool.getTag(unwrapped) == .struct_ty) {
+                const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(self.pool.getNode(unwrapped).rhs)).*;
+                if (st_sym.sym_extra_flags.is_tuple_struct and !st_sym.target_scope.isNone()) {
+                    const sub_pats = self.getNodeExtraSlice(pat_id, false);
+                    var f_ord: usize = 0;
+                    for (self.sym_table.getScopeMembers(st_sym.target_scope)) |m_idx| {
+                        const m_sym = self.sym_table.getSymbol(m_idx).*;
+                        if (m_sym.kind != .field_sym) continue;
+                        if (f_ord < sub_pats.len) {
+                            const f_ty = self.substituteNominalMemberType(unwrapped, m_sym.type_id) catch m_sym.type_id;
+                            if (self.hasWildcardDiscardOfResult(NodeIndex.fromInt(sub_pats[f_ord]), f_ty)) return true;
                         }
+                        f_ord += 1;
                     }
                 }
             }
@@ -27883,11 +31417,13 @@ pub const TypeChecker = struct {
             else blk: {
                 if (!self.current_fn_ret_ty.isError()) {
                     try self.emitDiagnosticSimple(
-                        .e0410_try_outside_fallible_fn,
+                        .e0447_errdefer_in_infallible_fn,
                         self.getAstNodeSpan(stmt_id),
-                        "`errdefer` is only permitted inside functions returning `Result[T, E]` or `T?`",
-                        "enclosing function does not return a fallible type",
+                        "`errdefer` is only permitted inside fallible functions or closures returning `T!E` or `T?` (`ADR-26E`)",
+                        "enclosing function or closure is infallible; use `defer` instead",
                     );
+                } else if (self.pending_closure_errdefer_span == null) {
+                    self.pending_closure_errdefer_span = self.getAstNodeSpan(stmt_id);
                 }
                 break :blk .err_ty;
             };
@@ -28334,6 +31870,7 @@ pub const TypeChecker = struct {
 
         const saved_scope = self.current_scope;
         var elem_ty: TypeId = .err_ty;
+        var is_known_nonempty_ct_for = false;
         if (!iter_id.isNone()) {
             const iter_ty = eval_iter: {
                 const prev_pos = self.is_direct_positive_cond;
@@ -28396,6 +31933,27 @@ pub const TypeChecker = struct {
 
             const unwrapped_iter = self.pool.unwrapUnderlyingType(self.unwrapRefType(iter_ty));
             const iter_node = self.pool.getNode(unwrapped_iter);
+            if (is_comptime_for) {
+                const iter_ast = self.ast_arena.getNode(iter_id);
+                if (iter_ast.tag == .range_expr and iter_ast.lhs.tag == .node and iter_ast.rhs.tag == .node) {
+                    const prev_pure = self.pure_comptime_depth;
+                    self.pure_comptime_depth = prev_pure + 1;
+                    defer self.pure_comptime_depth = prev_pure;
+                    const r_start = try self.evalConstIntExpr(NodeIndex.fromInt(iter_ast.lhs.payload), false);
+                    const r_end = try self.evalConstIntExpr(NodeIndex.fromInt(iter_ast.rhs.payload), false);
+                    if (r_start != null and r_end != null) {
+                        const is_incl = !iter_ast.main_token.isNone() and
+                            self.token_buffer.getToken(iter_ast.main_token).kind == .dotdoteq;
+                        is_known_nonempty_ct_for = if (is_incl) (r_start.? <= r_end.?) else (r_start.? < r_end.?);
+                    }
+                } else if (!unwrapped_iter.isError()) {
+                    is_known_nonempty_ct_for = switch (iter_node.tag) {
+                        .array_ty, .soa_array_ty => (iter_node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0 and iter_node.rhs > 0,
+                        .tuple_ty => self.pool.getTupleElements(unwrapped_iter).len > 0,
+                        else => false,
+                    };
+                }
+            }
             var is_pre_wrapped_elem = false;
             const raw_elem_ty: TypeId = switch (iter_node.tag) {
                 .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty, .soa_vec_ty => TypeId.fromInt(iter_node.lhs),
@@ -28656,6 +32214,11 @@ pub const TypeChecker = struct {
             }
         }
         if (stmt_node.rhs.tag == .node) {
+            const guard_ct_for = is_comptime_for and !is_known_nonempty_ct_for;
+            if (guard_ct_for) self.comptime_branch_depth += 1;
+            defer if (guard_ct_for) {
+                self.comptime_branch_depth -= 1;
+            };
             _ = try self.checkBlock(NodeIndex.fromInt(stmt_node.rhs.payload), .unit_ty, true);
         }
 
@@ -29469,14 +33032,20 @@ pub const TypeChecker = struct {
         // Leaf place target in parallel assignment:
         const target_tag = self.ast_arena.getNode(target_id).tag;
         const saved_assign_lhs = self.active_simple_assign_lhs;
+        const saved_write_lhs = self.active_assign_write_lhs;
         if (target_tag == .ident_expr or target_tag == .self_val) {
             self.active_simple_assign_lhs = target_id;
         }
+        self.active_assign_write_lhs = target_id;
         const leaf_ty = blk_leaf_ty: {
-            defer self.active_simple_assign_lhs = saved_assign_lhs;
+            defer {
+                self.active_simple_assign_lhs = saved_assign_lhs;
+                self.active_assign_write_lhs = saved_write_lhs;
+            }
             break :blk_leaf_ty try self.synthExpr(target_id);
         };
         try self.checkGuardOrErrdeferMutationAllowed(target_id, self.getAstSubtreeSpan(target_id));
+        if (try self.rejectExternLetMutation(target_id, self.getAstSubtreeSpan(target_id))) return;
         if (!self.isAssignablePlace(target_id) or !self.isMutableAssignablePlace(target_id)) {
             try self.emitDiagnosticSimple(
                 .e0434_invalid_parallel_assign_target,
@@ -29607,26 +33176,31 @@ pub const TypeChecker = struct {
         }
 
         const assign_err_before: u32 = if (self.diagnostic_sink) |sink| sink.error_count else 0;
-        const is_simple_ident_assign = !stmt_node.main_token.isNone() and
-            self.token_buffer.getToken(stmt_node.main_token).kind == .eq and
-            (lhs_node.tag == .ident_expr or lhs_node.tag == .self_val);
-        const prev_assign_lhs = self.active_simple_assign_lhs;
-        if (is_simple_ident_assign) self.active_simple_assign_lhs = lhs_id;
-        const lhs_ty = blk_lhs: {
-            defer self.active_simple_assign_lhs = prev_assign_lhs;
-            break :blk_lhs try self.synthExpr(lhs_id);
-        };
         const assign_op_kind: TokenKind = if (!stmt_node.main_token.isNone() and
             stmt_node.main_token.asInt() < self.token_buffer.countTokens())
             self.token_buffer.getToken(stmt_node.main_token).kind
         else
             .eq;
+        const is_simple_ident_assign = assign_op_kind == .eq and
+            (lhs_node.tag == .ident_expr or lhs_node.tag == .self_val);
+        const prev_assign_lhs = self.active_simple_assign_lhs;
+        const prev_write_lhs = self.active_assign_write_lhs;
+        if (is_simple_ident_assign) self.active_simple_assign_lhs = lhs_id;
+        if (assign_op_kind == .eq) self.active_assign_write_lhs = lhs_id;
+        const lhs_ty = blk_lhs: {
+            defer {
+                self.active_simple_assign_lhs = prev_assign_lhs;
+                self.active_assign_write_lhs = prev_write_lhs;
+            }
+            break :blk_lhs try self.synthExpr(lhs_id);
+        };
         try self.checkGuardOrErrdeferMutationAllowed(lhs_id, self.getAstSubtreeSpan(lhs_id));
+        const rejected_extern_let = try self.rejectExternLetMutation(lhs_id, self.getAstSubtreeSpan(lhs_id));
         const has_field_intr_lhs = if (self.unwrapFieldIntrinsicTargetAst(lhs_id)) |ft_id|
             (ft_id.asInt() < self.node_types.len and !self.node_types[ft_id.asInt()].isError())
         else
             false;
-        if (!lhs_ty.isError() or has_field_intr_lhs) {
+        if (!rejected_extern_let and (!lhs_ty.isError() or has_field_intr_lhs)) {
             if (!self.isAssignablePlace(lhs_id)) {
                 try self.emitDiagnosticSimple(
                     .e0434_invalid_parallel_assign_target,
@@ -29662,14 +33236,27 @@ pub const TypeChecker = struct {
         }
         self.markRootPlaceMutated(lhs_id);
         if (!rhs_id.isNone()) {
-            const assigned_ty = if (!lhs_ty.isError())
-                try self.checkExpr(rhs_id, lhs_ty)
-            else blk_def_rhs: {
-                const saved_def_rhs = self.is_in_deferred_generic_rhs;
-                self.is_in_deferred_generic_rhs = true;
-                defer self.is_in_deferred_generic_rhs = saved_def_rhs;
-                break :blk_def_rhs try self.synthExpr(rhs_id);
-            };
+            var handled_nominal_pipe_eq = false;
+            var assigned_ty: TypeId = .err_ty;
+            if (assign_op_kind == .pipe_eq and !lhs_ty.isError()) {
+                if (try self.tryCheckNominalMergePipe(stmt_id, lhs_id, lhs_ty, rhs_id, true)) |merge_ret| {
+                    handled_nominal_pipe_eq = true;
+                    assigned_ty = merge_ret;
+                }
+            }
+            if (!handled_nominal_pipe_eq) {
+                assigned_ty = if (!lhs_ty.isError())
+                    try self.checkExpr(rhs_id, lhs_ty)
+                else blk_def_rhs: {
+                    const saved_def_rhs = self.is_in_deferred_generic_rhs;
+                    self.is_in_deferred_generic_rhs = true;
+                    defer self.is_in_deferred_generic_rhs = saved_def_rhs;
+                    break :blk_def_rhs try self.synthExpr(rhs_id);
+                };
+                if (assign_op_kind == .eq and lhs_id.asInt() < self.node_symbols.len) {
+                    try self.validateNonNullFieldWrite(self.node_symbols[lhs_id.asInt()], rhs_id);
+                }
+            }
             const assign_err_after: u32 = if (self.diagnostic_sink) |sink| sink.error_count else 0;
             if (assign_err_after == assign_err_before and !lhs_ty.isError() and !assigned_ty.isError()) {
                 try self.checkCompoundAssignLintW0210(stmt_id, lhs_id, rhs_id, lhs_ty, assigned_ty);
@@ -30318,18 +33905,55 @@ pub const TypeChecker = struct {
                     }
                 }
 
+                if (has_amp) {
+                    if (!self.active_pat_scrutinee_expr.isNone()) {
+                        _ = try self.rejectExternVarSafeBorrow(self.active_pat_scrutinee_expr, self.getAstNodeSpan(pat_id));
+                    }
+                }
                 if (has_amp and has_explicit_mut_kw) {
                     if (!scrutinee_ty.isError() and !is_scrutinee_mut) {
-                        try self.emitDiagnosticSimple(
-                            .e0305_exclusivity_violation,
-                            self.getAstNodeSpan(pat_id),
-                            "cannot bind `&mut` pattern from an immutable binding or `&T` borrow",
-                            "scrutinee place is not mutable",
-                        );
+                        if (self.active_ref_enum_pat_mode == 1) {
+                            try self.emitDiagnosticSimple(
+                                .e0446_invalid_match_ref_enum_binding,
+                                self.getAstNodeSpan(pat_id),
+                                "cannot bind `&mut` payload reference when matching shared `&` enum reference (`ADR-26E`)",
+                                "scrutinee is an immutable `&` reference; bind with `&` instead",
+                            );
+                        } else {
+                            try self.emitDiagnosticSimple(
+                                .e0305_exclusivity_violation,
+                                self.getAstNodeSpan(pat_id),
+                                "cannot bind `&mut` pattern from an immutable binding or `&T` borrow",
+                                "scrutinee place is not mutable",
+                            );
+                        }
                     }
                     if (!self.active_pat_scrutinee_expr.isNone()) {
                         self.markRootPlaceMutated(self.active_pat_scrutinee_expr);
                     }
+                } else if (!has_amp and self.active_ref_enum_pat_mode != 0 and
+                    !bound_ty.isError() and !self.pool.getFlags(bound_ty).has_type_vars and
+                    !self.isCopyType(bound_ty))
+                {
+                    const bind_tok_span = self.token_buffer.getTokenSpan(self.file_id, pat_node.main_token);
+                    const insert_byte = first_leaf_start_byte orelse bind_tok_span.start_byte;
+                    const insert_span = Span.init(bind_tok_span.file_id, insert_byte, insert_byte);
+                    var msg_buf: [220]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "cannot move non-`Copy` payload binding `{s}` out of borrowed enum reference; borrow as `&{s}` (`ADR-26E`)",
+                        .{ name_str, name_str },
+                    ) catch "cannot move non-`Copy` payload out of borrowed enum reference";
+                    try self.emitDiagnosticWithSingleFix(
+                        .e0446_invalid_match_ref_enum_binding,
+                        self.getAstNodeSpan(pat_id),
+                        msg,
+                        "non-`Copy` payload cannot be moved out of `&Enum` / `&mut Enum`",
+                        "borrow payload field with `&`",
+                        insert_span,
+                        "&",
+                    );
+                    bound_ty = try self.pool.internRef(bound_ty, false);
                 }
 
                 const name_sym = try self.interner.intern(name_str);
@@ -30441,9 +34065,119 @@ pub const TypeChecker = struct {
                 }
             },
             .variant_pat => {
-                _ = self.recordNodeType(pat_id, self.unwrapRefType(scrutinee_ty));
                 const sub_pats = self.getNodeExtraSlice(pat_id, false);
+                // [a] Contextual `.null` pattern (`ADR-31A`, `E0449`):
+                if (sub_pats.len == 0 and !pat_node.main_token.isNone() and
+                    pat_node.main_token.asInt() < self.token_buffer.countTokens() and
+                    self.token_buffer.getToken(pat_node.main_token).kind == .dot and
+                    std.mem.eql(u8, self.extractVariantPatName(pat_id), "null"))
+                {
+                    const raw_scr = self.pool.unwrapUnderlyingType(scrutinee_ty);
+                    if (!raw_scr.isError() and self.pool.getTag(raw_scr) != .raw_ptr_ty) {
+                        try self.emitInvalidContextualNullE0449(self.getAstNodeSpan(pat_id), raw_scr);
+                    }
+                    return;
+                }
+
+                const outer_scr = self.pool.unwrapUnderlyingType(scrutinee_ty);
+                const outer_scr_tag = self.pool.getTag(outer_scr);
+                const saved_ref_enum_mode = self.active_ref_enum_pat_mode;
+                if (outer_scr_tag == .ref_ty) {
+                    self.active_ref_enum_pat_mode = 1;
+                } else if (outer_scr_tag == .mut_ref_ty and self.active_ref_enum_pat_mode != 1) {
+                    self.active_ref_enum_pat_mode = 2;
+                }
+                defer self.active_ref_enum_pat_mode = saved_ref_enum_mode;
+
+                const unwrapped_scr = self.pool.unwrapUnderlyingType(self.unwrapRefType(scrutinee_ty));
+                _ = self.recordNodeType(pat_id, unwrapped_scr);
                 const child_scr_mut = self.isChildScrutineeMut(scrutinee_ty, is_scrutinee_mut);
+
+                // [b] Tuple-struct destructuring `WatchId(inner_pat)` / `Pair(a, b)` (`ADR-31C`, `E0433`):
+                if (!unwrapped_scr.isError() and self.pool.getTag(unwrapped_scr) == .struct_ty) {
+                    const st_sym_idx = SymbolIndex.fromInt(self.pool.getNode(unwrapped_scr).rhs);
+                    if (!st_sym_idx.isNone() and st_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        const st_sym = self.sym_table.getSymbol(st_sym_idx).*;
+                        if (st_sym.sym_extra_flags.is_tuple_struct and !st_sym.target_scope.isNone()) {
+                            const pat_name = self.extractVariantPatName(pat_id);
+                            var matches_tuple_struct = std.mem.eql(u8, pat_name, st_sym.name_text);
+                            if (!matches_tuple_struct and pat_name.len > 0) {
+                                if (self.interner.lookup(pat_name)) |pat_sym_id| {
+                                    switch (self.sym_table.lookupLexical(self.current_scope, pat_sym_id, NamespaceMask.TYPE_ONLY)) {
+                                        .found => |found_t| {
+                                            if (self.unwrapAliasSymbolIdx(found_t) == st_sym_idx) {
+                                                matches_tuple_struct = true;
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                }
+                            }
+                            if (!matches_tuple_struct) {
+                                try self.emitTypeMismatch(self.getAstNodeSpan(pat_id), unwrapped_scr, .err_ty);
+                                return;
+                            }
+                            self.sym_table.markSymbolUsed(st_sym_idx);
+                            self.recordNodeSymbol(pat_id, st_sym_idx);
+                            var tuple_fields: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                            defer tuple_fields.deinit(self.allocator);
+                            for (self.sym_table.getScopeMembers(st_sym.target_scope)) |m_idx| {
+                                if (self.sym_table.getSymbol(m_idx).kind == .field_sym) {
+                                    try tuple_fields.append(self.allocator, m_idx);
+                                }
+                            }
+                            if (sub_pats.len != tuple_fields.items.len) {
+                                var arity_buf: [200]u8 = undefined;
+                                const arity_msg = std.fmt.bufPrint(
+                                    &arity_buf,
+                                    "tuple struct `{s}` expects `{d}` pattern field(s), found `{d}` (`ADR-31C`)",
+                                    .{ st_sym.name_text, tuple_fields.items.len, sub_pats.len },
+                                ) catch "tuple struct pattern field count mismatch";
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(pat_id),
+                                    arity_msg,
+                                    "pattern arity does not match tuple struct declaration",
+                                );
+                            }
+                            for (sub_pats, 0..) |raw_sub, f_i| {
+                                const sub_id = NodeIndex.fromInt(raw_sub);
+                                var f_ty: TypeId = .err_ty;
+                                if (f_i < tuple_fields.items.len) {
+                                    const f_idx = tuple_fields.items[f_i];
+                                    const f_sym = self.sym_table.getSymbol(f_idx).*;
+                                    switch (self.sym_table.lookupInTargetScope(
+                                        st_sym.target_scope,
+                                        self.current_scope,
+                                        f_sym.name,
+                                        NamespaceMask.VALUE_ONLY,
+                                    )) {
+                                        .private_error => |priv_idx| {
+                                            if (self.diagnostic_sink) |sink| {
+                                                try symbol_resolver.emitPrivateAccessDiagnostic(
+                                                    sink,
+                                                    self.sym_table.getSymbol(priv_idx),
+                                                    self.getAstNodeSpan(sub_id),
+                                                );
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                    self.sym_table.markTargetScopeSymbolUsed(self.current_scope, f_idx);
+                                    f_ty = try self.substituteNominalMemberType(unwrapped_scr, f_sym.type_id);
+                                }
+                                try self.bindPattern(
+                                    sub_id,
+                                    f_ty,
+                                    is_decl_mut,
+                                    self.isChildScrutineeMut(f_ty, child_scr_mut),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+
                 const payload_ty = try self.resolveVariantPatPayloadType(pat_id, scrutinee_ty);
                 if (sub_pats.len == 0) return;
                 if (sub_pats.len == 1) {
@@ -30480,7 +34214,23 @@ pub const TypeChecker = struct {
                 const struct_scope: ScopeId = if (struct_node.tag == .struct_ty) blk: {
                     const struct_sym_idx = SymbolIndex.fromInt(struct_node.rhs);
                     self.recordNodeSymbol(pat_id, struct_sym_idx);
-                    break :blk self.sym_table.getSymbol(struct_sym_idx).target_scope;
+                    const st_sym = self.sym_table.getSymbol(struct_sym_idx).*;
+                    if (st_sym.sym_extra_flags.is_tuple_struct) {
+                        var msg_buf: [200]u8 = undefined;
+                        const msg = std.fmt.bufPrint(
+                            &msg_buf,
+                            "tuple struct `{s}` cannot be destructured with braced `{{ … }}` syntax; use `{s}(…)` (`ADR-31C`)",
+                            .{ st_sym.name_text, st_sym.name_text },
+                        ) catch "tuple struct cannot be destructured with `{ … }` syntax";
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(pat_id),
+                            msg,
+                            "use positional `(…)` tuple-struct pattern instead",
+                        );
+                        return;
+                    }
+                    break :blk st_sym.target_scope;
                 } else .none;
                 var seen_field_syms: std.AutoHashMapUnmanaged(u32, void) = .empty;
                 defer seen_field_syms.deinit(self.allocator);
@@ -30735,17 +34485,47 @@ pub const TypeChecker = struct {
 
                 if (name_str.len > 0 and !std.mem.eql(u8, name_str, "_")) {
                     var bound_ty = self.materializeUntypedType(scrutinee_ty);
+                    if (is_ref) {
+                        if (!self.active_pat_scrutinee_expr.isNone()) {
+                            _ = try self.rejectExternVarSafeBorrow(self.active_pat_scrutinee_expr, self.getAstNodeSpan(pat_id));
+                        }
+                    }
                     if (is_ref and !bound_ty.isError()) {
                         if (has_mut_kw and !is_scrutinee_mut) {
-                            try self.emitDiagnosticSimple(
-                                .e0305_exclusivity_violation,
-                                self.getAstNodeSpan(pat_id),
-                                "cannot bind `&mut` `:=` sub-pattern from an immutable binding or `&T` borrow",
-                                "scrutinee place is not mutable",
-                            );
+                            if (self.active_ref_enum_pat_mode == 1) {
+                                try self.emitDiagnosticSimple(
+                                    .e0446_invalid_match_ref_enum_binding,
+                                    self.getAstNodeSpan(pat_id),
+                                    "cannot bind `&mut` `:=` sub-pattern when matching shared `&` enum reference (`ADR-26E`)",
+                                    "scrutinee is an immutable `&` reference; bind with `&` instead",
+                                );
+                            } else {
+                                try self.emitDiagnosticSimple(
+                                    .e0305_exclusivity_violation,
+                                    self.getAstNodeSpan(pat_id),
+                                    "cannot bind `&mut` `:=` sub-pattern from an immutable binding or `&T` borrow",
+                                    "scrutinee place is not mutable",
+                                );
+                            }
                         }
                         bound_ty = try self.pool.internRef(bound_ty, has_mut_kw);
                         is_mut = is_decl_mut;
+                    } else if (!is_ref and self.active_ref_enum_pat_mode != 0 and
+                        !bound_ty.isError() and !self.pool.getFlags(bound_ty).has_type_vars and
+                        !self.isCopyType(bound_ty))
+                    {
+                        const bind_tok_span = self.token_buffer.getTokenSpan(self.file_id, pat_node.main_token);
+                        const insert_span = Span.init(bind_tok_span.file_id, bind_tok_span.start_byte, bind_tok_span.start_byte);
+                        try self.emitDiagnosticWithSingleFix(
+                            .e0446_invalid_match_ref_enum_binding,
+                            self.getAstNodeSpan(pat_id),
+                            "cannot move non-`Copy` `:=` sub-pattern binding out of borrowed enum reference (`ADR-26E`)",
+                            "non-`Copy` payload cannot be moved out of `&Enum` / `&mut Enum`",
+                            "borrow payload with `&`",
+                            insert_span,
+                            "&",
+                        );
+                        bound_ty = try self.pool.internRef(bound_ty, false);
                     } else if (pat_node.rhs.tag == .node and
                         classifyOwnershipTier(self.pool, self.sym_table, bound_ty) == .linear_tier and
                         self.hasByValuePatternBinding(NodeIndex.fromInt(pat_node.rhs.payload), 0))
@@ -30857,6 +34637,12 @@ pub const TypeChecker = struct {
                         }
                         const sub_node = self.ast_arena.getNode(sub_id);
                         if (sub_node.tag == .bind_pat) {
+                            if (!self.active_pat_scrutinee_expr.isNone()) {
+                                _ = try self.rejectExternVarSafeBorrow(
+                                    self.active_pat_scrutinee_expr,
+                                    self.getAstNodeSpan(sub_id),
+                                );
+                            }
                             const rest_name = symbol_resolver.extractTokenSlice(
                                 self.source,
                                 self.token_buffer,
@@ -31210,6 +34996,8 @@ pub const TypeChecker = struct {
 
     /// Checking mode ($\Gamma \vdash e \Leftarrow T$): verifies `expr_id` against `expected_ty`.
     pub fn checkExpr(self: *TypeChecker, expr_id: NodeIndex, expected_ty: TypeId) anyerror!TypeId {
+        const preserve_never = self.preserve_top_never_in_check_expr;
+        self.preserve_top_never_in_check_expr = false;
         if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
         if (self.recursion_depth >= MAX_TYPE_DEPTH) return self.recordNodeType(expr_id, .err_ty);
         self.recursion_depth += 1;
@@ -31218,6 +35006,8 @@ pub const TypeChecker = struct {
         if (expected_ty.isError()) {
             return self.synthExpr(expr_id);
         }
+
+        const never_or_exp: TypeId = if (preserve_never) .never_ty else expected_ty;
 
         const expr_node = self.ast_arena.getNode(expr_id);
         switch (expr_node.tag) {
@@ -31233,7 +35023,7 @@ pub const TypeChecker = struct {
                     .method_call => {
                         const method_ty = try self.synthOrCheckMethodCallExpr(expr_id, expected_ty);
                         if (method_ty.isError() or method_ty == .never_ty) {
-                            return self.recordNodeType(expr_id, if (method_ty == .never_ty) expected_ty else .err_ty);
+                            return self.recordNodeType(expr_id, if (method_ty == .never_ty) never_or_exp else .err_ty);
                         }
                         if (try self.checkTypeCompatibility(expr_id, method_ty, expected_ty)) {
                             return self.recordNodeType(expr_id, expected_ty);
@@ -31259,6 +35049,16 @@ pub const TypeChecker = struct {
                     return self.recordNodeType(expr_id, fmt_ty);
                 }
                 if (unwrapped_exp == .str_ty) {
+                    if (self.pure_comptime_depth == 0) {
+                        _ = try self.synthOrCheckFmtStringLit(expr_id, .str_ty);
+                        try self.emitDiagnosticSimple(
+                            .e0445_runtime_fmt_string_to_str,
+                            self.getAstNodeSpan(expr_id),
+                            "interpolated `f\"…\"` produces `FmtArgs` at runtime and cannot allocate a `str` slice (`ADR-26D`)",
+                            "use `String.fmt(f\"…\")` for runtime formatting or evaluate inside `comptime`",
+                        );
+                        return self.recordNodeType(expr_id, .err_ty);
+                    }
                     const str_ty = try self.synthOrCheckFmtStringLit(expr_id, .str_ty);
                     return self.recordNodeType(expr_id, str_ty);
                 }
@@ -31288,11 +35088,12 @@ pub const TypeChecker = struct {
                         const inner_id = NodeIndex.fromInt(expr_node.lhs.payload);
                         const is_mut = self.hasDirectMutLeafAfterAmp(self.ast_arena.getCstOrigin(expr_id));
                         if (self.ast_arena.getNode(inner_id).tag == .array_lit) {
-                            const exp_node = self.pool.getNode(expected_ty);
+                            const unwrapped_exp = self.pool.unwrapUnderlyingType(expected_ty);
+                            const exp_node = self.pool.getNode(unwrapped_exp);
                             const slice_elem_opt: ?TypeId = if (exp_node.tag == .slice_ty)
                                 TypeId.fromInt(exp_node.lhs)
-                            else if (exp_node.tag == .ref_ty or (exp_node.tag == .mut_ref_ty and is_mut and exp_node.rhs == 0)) blk_ref: {
-                                const inner_exp = self.pool.getNode(TypeId.fromInt(exp_node.lhs));
+                            else if (exp_node.tag == .ref_ty or (exp_node.tag == .mut_ref_ty and is_mut and exp_node.rhs != 2)) blk_ref: {
+                                const inner_exp = self.pool.getNode(self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_node.lhs)));
                                 if (inner_exp.tag == .slice_ty) break :blk_ref TypeId.fromInt(inner_exp.lhs);
                                 break :blk_ref null;
                             } else null;
@@ -31317,7 +35118,7 @@ pub const TypeChecker = struct {
             .for_stmt => {
                 const for_ty = try self.synthOrCheckForExpr(expr_id, expected_ty);
                 if (for_ty.isError() or for_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (for_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (for_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, for_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31327,7 +35128,7 @@ pub const TypeChecker = struct {
             .while_stmt => {
                 const while_ty = try self.synthOrCheckWhileExpr(expr_id, expected_ty);
                 if (while_ty.isError() or while_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (while_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (while_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, while_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31337,7 +35138,7 @@ pub const TypeChecker = struct {
             .loop_expr => {
                 const loop_ty = try self.synthOrCheckLoopExpr(expr_id, expected_ty);
                 if (loop_ty.isError() or loop_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (loop_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (loop_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, loop_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31350,7 +35151,7 @@ pub const TypeChecker = struct {
             .walrus_expr => {
                 const walrus_ty = try self.synthOrCheckWalrusExpr(expr_id, expected_ty);
                 if (walrus_ty.isError() or walrus_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (walrus_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (walrus_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, walrus_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31362,14 +35163,46 @@ pub const TypeChecker = struct {
                     const elem_nodes = self.getNodeExtraSlice(expr_id, false);
                     const expected_elems = self.pool.getTupleElements(expected_ty);
                     if (elem_nodes.len == expected_elems.len) {
+                        const is_grouping_paren = elem_nodes.len == 1 and !hasShallowCommaInTupleCst(
+                            self.cst_arena,
+                            self.token_buffer,
+                            self.ast_arena.getCstOrigin(expr_id),
+                        );
+                        var has_elem_walrus = false;
+                        if (!is_grouping_paren) {
+                            for (elem_nodes) |raw_elem| {
+                                if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_elem), 0)) {
+                                    has_elem_walrus = true;
+                                    break;
+                                }
+                            }
+                        }
+                        const saved_scope = self.current_scope;
+                        const tup_scope = if (has_elem_walrus)
+                            try self.sym_table.scope_arena.allocScope(
+                                .condition_scope,
+                                saved_scope,
+                                .NONE,
+                                self.file_id,
+                                .{},
+                            )
+                        else
+                            saved_scope;
+                        self.current_scope = tup_scope;
+                        defer self.current_scope = saved_scope;
                         const saved_walrus = self.is_dominating_walrus_pos;
-                        self.is_dominating_walrus_pos = false;
+                        if (!is_grouping_paren) {
+                            self.is_dominating_walrus_pos = has_elem_walrus;
+                        }
                         defer self.is_dominating_walrus_pos = saved_walrus;
                         for (elem_nodes, 0..) |raw_elem, i| {
                             _ = try self.checkExpr(
                                 NodeIndex.fromInt(raw_elem),
                                 TypeId.fromInt(expected_elems[i]),
                             );
+                        }
+                        if (has_elem_walrus) {
+                            try self.checkScopeUnusedAndMutBindings(tup_scope);
                         }
                         return self.recordNodeType(expr_id, expected_ty);
                     }
@@ -31399,13 +35232,31 @@ pub const TypeChecker = struct {
                 }
                 return self.recordNodeType(expr_id, .err_ty);
             },
+            .index_expr => {
+                const unwrapped_exp = self.pool.unwrapUnderlyingType(expected_ty);
+                const exp_node = self.pool.getNode(unwrapped_exp);
+                if (exp_node.tag == .mut_ref_ty) {
+                    const inner_exp_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_node.lhs)));
+                    if (inner_exp_tag == .slice_ty or inner_exp_tag == .soa_slice_ty) {
+                        const saved_mut_idx = self.is_expecting_mut_slice_index;
+                        self.is_expecting_mut_slice_index = true;
+                        defer self.is_expecting_mut_slice_index = saved_mut_idx;
+                        const actual_idx_ty = try self.synthIndexExpr(expr_id);
+                        if (actual_idx_ty.isError()) return self.recordNodeType(expr_id, .err_ty);
+                        if (try self.checkTypeCompatibility(expr_id, actual_idx_ty, expected_ty)) {
+                            return self.recordNodeType(expr_id, expected_ty);
+                        }
+                        return self.recordNodeType(expr_id, .err_ty);
+                    }
+                }
+            },
             .binary_expr => {
                 if (!expr_node.main_token.isNone()) {
                     const bin_op = self.token_buffer.getToken(expr_node.main_token).kind;
                     if (bin_op == .kw_catch) {
                         const catch_ty = try self.synthCatchExpr(expr_id, expected_ty);
                         if (catch_ty.isError() or catch_ty == .never_ty) {
-                            return self.recordNodeType(expr_id, if (catch_ty == .never_ty) expected_ty else .err_ty);
+                            return self.recordNodeType(expr_id, if (catch_ty == .never_ty) never_or_exp else .err_ty);
                         }
                         if (try self.checkTypeCompatibility(expr_id, catch_ty, expected_ty)) {
                             return self.recordNodeType(expr_id, expected_ty);
@@ -31415,7 +35266,7 @@ pub const TypeChecker = struct {
                     if (bin_op == .kw_orelse) {
                         const orelse_ty = try self.synthOrelseExpr(expr_id, expected_ty);
                         if (orelse_ty.isError() or orelse_ty == .never_ty) {
-                            return self.recordNodeType(expr_id, if (orelse_ty == .never_ty) expected_ty else .err_ty);
+                            return self.recordNodeType(expr_id, if (orelse_ty == .never_ty) never_or_exp else .err_ty);
                         }
                         if (try self.checkTypeCompatibility(expr_id, orelse_ty, expected_ty)) {
                             return self.recordNodeType(expr_id, expected_ty);
@@ -31427,7 +35278,7 @@ pub const TypeChecker = struct {
                     {
                         const bin_ty = try self.synthOrCheckBinaryExpr(expr_id, expected_ty);
                         if (bin_ty.isError() or bin_ty == .never_ty) {
-                            return self.recordNodeType(expr_id, if (bin_ty == .never_ty) expected_ty else .err_ty);
+                            return self.recordNodeType(expr_id, if (bin_ty == .never_ty) never_or_exp else .err_ty);
                         }
                         if (try self.checkTypeCompatibility(expr_id, bin_ty, expected_ty)) {
                             return self.recordNodeType(expr_id, expected_ty);
@@ -31442,7 +35293,7 @@ pub const TypeChecker = struct {
                 defer self.expected_carrier_ok_hint = saved_ok_hint;
                 const try_ty = try self.synthTryExpr(expr_id);
                 if (try_ty.isError() or try_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (try_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (try_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, try_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31452,7 +35303,7 @@ pub const TypeChecker = struct {
             .method_call => {
                 const method_ty = try self.synthOrCheckMethodCallExpr(expr_id, expected_ty);
                 if (method_ty.isError() or method_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (method_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (method_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, method_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31471,7 +35322,7 @@ pub const TypeChecker = struct {
             .await_expr => {
                 const aw_ty = try self.synthOrCheckAwaitExpr(expr_id, expected_ty);
                 if (aw_ty.isError() or aw_ty == .never_ty) {
-                    return self.recordNodeType(expr_id, if (aw_ty == .never_ty) expected_ty else .err_ty);
+                    return self.recordNodeType(expr_id, if (aw_ty == .never_ty) never_or_exp else .err_ty);
                 }
                 if (try self.checkTypeCompatibility(expr_id, aw_ty, expected_ty)) {
                     return self.recordNodeType(expr_id, expected_ty);
@@ -31482,9 +35333,22 @@ pub const TypeChecker = struct {
         }
 
         // Subsumption rule ($\Rightarrow$ followed by compatibility/refinement check):
-        const synth_ty = try self.synthExpr(expr_id);
+        const is_mut_slice_expected = blk_mut_sl: {
+            if (expr_node.tag != .index_expr) break :blk_mut_sl false;
+            const exp_unw = self.pool.unwrapUnderlyingType(expected_ty);
+            const exp_n = self.pool.getNode(exp_unw);
+            if (exp_n.tag != .mut_ref_ty or exp_n.rhs == 2) break :blk_mut_sl false;
+            const inner_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_n.lhs)));
+            break :blk_mut_sl (inner_tag == .slice_ty or inner_tag == .soa_slice_ty);
+        };
+        const saved_mut_slice_idx = self.is_expecting_mut_slice_index;
+        if (is_mut_slice_expected) self.is_expecting_mut_slice_index = true;
+        const synth_ty = blk_synth_sub: {
+            defer self.is_expecting_mut_slice_index = saved_mut_slice_idx;
+            break :blk_synth_sub try self.synthExpr(expr_id);
+        };
         if (synth_ty.isError() or synth_ty == .never_ty) {
-            return self.recordNodeType(expr_id, if (synth_ty == .never_ty) expected_ty else .err_ty);
+            return self.recordNodeType(expr_id, if (synth_ty == .never_ty) never_or_exp else .err_ty);
         }
 
         if (try self.checkTypeCompatibility(expr_id, synth_ty, expected_ty)) {
@@ -31591,6 +35455,19 @@ pub const TypeChecker = struct {
                 else
                     ast_node.main_token;
                 const var_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, var_tok);
+                if (self.is_in_deferred_generic_rhs and !std.mem.eql(u8, var_name, "null")) {
+                    for (self.getNodeExtraSlice(expr_id, true)) |raw_varg| {
+                        const varg_id = NodeIndex.fromInt(raw_varg);
+                        if (!varg_id.isNone() and varg_id.asInt() < self.ast_arena.countNodes()) {
+                            _ = try self.synthExpr(self.unwrapCallArgExpr(varg_id));
+                        }
+                    }
+                    break :blk .err_ty;
+                }
+                if (std.mem.eql(u8, var_name, "null")) {
+                    try self.emitInvalidContextualNullE0449(self.getAstNodeSpan(expr_id), .err_ty);
+                    break :blk .err_ty;
+                }
                 var msg_buf: [160]u8 = undefined;
                 const msg = std.fmt.bufPrint(
                     &msg_buf,
@@ -31608,14 +35485,45 @@ pub const TypeChecker = struct {
             .tuple_lit => blk: {
                 const elem_nodes = self.getNodeExtraSlice(expr_id, false);
                 if (elem_nodes.len == 0) break :blk .unit_ty;
+                const is_grouping_paren = elem_nodes.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(expr_id),
+                );
+                if (is_grouping_paren) {
+                    break :blk try self.synthExpr(NodeIndex.fromInt(elem_nodes[0]));
+                }
                 const elem_types = try self.allocator.alloc(TypeId, elem_nodes.len);
                 defer self.allocator.free(elem_types);
+                var has_elem_walrus = false;
+                for (elem_nodes) |raw_elem| {
+                    if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_elem), 0)) {
+                        has_elem_walrus = true;
+                        break;
+                    }
+                }
+                const saved_scope = self.current_scope;
+                const tup_scope = if (has_elem_walrus)
+                    try self.sym_table.scope_arena.allocScope(
+                        .condition_scope,
+                        saved_scope,
+                        .NONE,
+                        self.file_id,
+                        .{},
+                    )
+                else
+                    saved_scope;
+                self.current_scope = tup_scope;
+                defer self.current_scope = saved_scope;
                 const saved_walrus = self.is_dominating_walrus_pos;
-                self.is_dominating_walrus_pos = false;
+                self.is_dominating_walrus_pos = has_elem_walrus;
                 defer self.is_dominating_walrus_pos = saved_walrus;
                 for (elem_nodes, 0..) |raw_elem, i| {
                     const e_ty = try self.synthExpr(NodeIndex.fromInt(raw_elem));
                     elem_types[i] = self.materializeUntypedType(e_ty);
+                }
+                if (has_elem_walrus) {
+                    try self.checkScopeUnusedAndMutBindings(tup_scope);
                 }
                 break :blk try self.pool.internTuple(elem_types);
             },
@@ -31627,26 +35535,22 @@ pub const TypeChecker = struct {
             .pipe_expr => try self.synthPipeExpr(expr_id),
             .try_expr => try self.synthTryExpr(expr_id),
             .cast_expr => blk: {
+                const cast_mode = self.ast_arena.getCastMode(self.token_buffer, expr_id);
                 const dst_ty = if (ast_node.rhs.tag == .node)
                     try self.resolveTypeAst(NodeIndex.fromInt(ast_node.rhs.payload))
                 else
                     .err_ty;
-                const src_ty = if (ast_node.lhs.tag == .node) blk_src: {
-                    const lhs_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                const lhs_id = if (ast_node.lhs.tag == .node)
+                    NodeIndex.fromInt(ast_node.lhs.payload)
+                else
+                    NodeIndex.none;
+                const src_ty = if (!lhs_id.isNone()) blk_src: {
                     if (!dst_ty.isError()) {
                         const lhs_tag = self.ast_arena.getNode(lhs_id).tag;
-                        const dst_node = self.pool.getNode(dst_ty);
-                        if (lhs_tag == .contextual_variant) {
-                            const ctx_target = if (dst_node.tag == .distinct_ty)
-                                TypeId.fromInt(dst_node.lhs)
-                            else
-                                dst_ty;
-                            break :blk_src try self.checkExpr(lhs_id, ctx_target);
-                        }
-                        if (dst_node.tag == .distinct_ty and
-                            (lhs_tag == .int_lit or lhs_tag == .float_lit))
-                        {
-                            break :blk_src try self.checkExpr(lhs_id, TypeId.fromInt(dst_node.lhs));
+                        const dst_unw = self.pool.unwrapUnderlyingType(dst_ty);
+                        const dst_node = self.pool.getNode(dst_unw);
+                        if (lhs_tag == .contextual_variant and cast_mode == .lossless) {
+                            break :blk_src try self.checkExpr(lhs_id, dst_ty);
                         }
                         if (dst_node.tag == .raw_ptr_ty and lhs_tag == .int_lit) {
                             break :blk_src try self.checkExpr(lhs_id, .usize_ty);
@@ -31654,28 +35558,12 @@ pub const TypeChecker = struct {
                     }
                     break :blk_src try self.synthExpr(lhs_id);
                 } else .err_ty;
-                try self.validateCastExpr(expr_id, src_ty, dst_ty);
-                if (self.pure_comptime_depth > 0 and !src_ty.isError() and !dst_ty.isError()) {
-                    const src_node = self.pool.getNode(src_ty);
-                    const dst_node = self.pool.getNode(dst_ty);
-                    const is_src_ptr = src_node.tag == .raw_ptr_ty or src_node.tag == .ref_ty or
-                        src_node.tag == .mut_ref_ty;
-                    const is_dst_ptr = dst_node.tag == .raw_ptr_ty or dst_node.tag == .ref_ty or
-                        dst_node.tag == .mut_ref_ty;
-                    const is_src_int = src_ty.isIntegerPrimitive() or src_ty == .untyped_int_ty;
-                    const is_dst_int = dst_ty.isIntegerPrimitive() or dst_ty == .untyped_int_ty;
-                    if ((is_src_ptr and is_dst_int) or (is_src_int and is_dst_ptr) or
-                        (is_src_ptr and is_dst_ptr and src_node.lhs != dst_node.lhs))
-                    {
-                        try self.emitDiagnosticSimple(
-                            .e0503_forbidden_comptime_operation,
-                            self.getAstNodeSpan(expr_id),
-                            "pointer-to-integer or type-punning pointer cast is forbidden in `comptime` evaluation",
-                            "unsafe pointer reinterpretation is disallowed at compile time",
-                        );
-                    }
-                }
-                break :blk dst_ty;
+                try self.validateModalCastExpr(expr_id, lhs_id, src_ty, dst_ty, cast_mode);
+                if (dst_ty.isError()) break :blk .err_ty;
+                break :blk if (cast_mode == .checked)
+                    try self.pool.internOptional(dst_ty)
+                else
+                    dst_ty;
             },
             .field_access => try self.synthFieldAccess(expr_id),
             .index_expr => try self.synthIndexExpr(expr_id),
@@ -32961,36 +36849,516 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Validates `expr as TargetTy` against the exhaustive CoreX cast safety whitelist (`ADR-22D`, `E0401`/`E0405`/`E0406`/`E0423`).
-    fn validateCastExpr(self: *TypeChecker, expr_id: NodeIndex, src_ty: TypeId, dst_ty: TypeId) !void {
+    /// Returns `true` if `src_base -> dst_base` is a statically lossless scalar conversion (`ADR-31A`).
+    fn isLosslessModalScalarCast(self: *const TypeChecker, src_base: TypeId, dst_base: TypeId) bool {
+        return isLosslessModalScalarCastWithPool(self.pool, src_base, dst_base);
+    }
+
+    /// Emits `W0218` (`redundant-modal-cast`) with a `.machine_applicable` rewrite (`ADR-31A`).
+    fn emitRedundantModalCastW0218(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        lhs_id: NodeIndex,
+        cast_mode: syntax_arenas.CastMode,
+        is_identity: bool,
+    ) !void {
+        if (!self.isStandaloneOrDbLintTargetFile()) return;
+        const full_span = self.computeFullAstSubtreeSpan(expr_id);
+        if (self.hasAnyCommentInByteRange(full_span.start_byte, full_span.end_byte)) return;
+
+        if (is_identity and cast_mode != .checked and !lhs_id.isNone()) {
+            const lhs_span = self.computeFullAstSubtreeSpan(lhs_id);
+            if (lhs_span.end_byte > lhs_span.start_byte and full_span.end_byte > lhs_span.end_byte) {
+                const strip_span = Span.init(self.file_id, lhs_span.end_byte, full_span.end_byte);
+                try self.emitDiagnosticWithSingleFix(
+                    .w0218_redundant_modal_cast,
+                    full_span,
+                    "redundant identity modal cast (`Src == Dst`) (`ADR-31A`)",
+                    "expression already has the target type",
+                    "remove redundant identity cast",
+                    strip_span,
+                    "",
+                );
+                return;
+            }
+        }
+
+        const as_tok: TokenIndex = if (!expr_id.isNone() and
+            expr_id.asInt() < self.ast_arena.countNodes() and
+            self.ast_arena.getNode(expr_id).tag == .cast_expr)
+            self.ast_arena.getCastAsToken(self.token_buffer, expr_id)
+        else
+            .none;
+        if (cast_mode != .checked and !as_tok.isNone() and as_tok.asInt() < self.token_buffer.countTokens()) {
+            const as_sp = self.token_buffer.getTokenSpan(self.file_id, as_tok);
+            const sigil_end: u32 = if (as_tok.asInt() + 1 < self.token_buffer.countTokens()) blk_end: {
+                const next_sp = self.token_buffer.getTokenSpan(self.file_id, TokenIndex.fromInt(as_tok.asInt() + 1));
+                break :blk_end if (next_sp.start_byte == as_sp.end_byte) next_sp.end_byte else as_sp.end_byte;
+            } else as_sp.end_byte;
+            const op_span = Span.init(self.file_id, as_sp.start_byte, sigil_end);
+            try self.emitDiagnosticWithSingleFix(
+                .w0218_redundant_modal_cast,
+                op_span,
+                "lossy modal cast operator on a statically lossless conversion (`ADR-31A`); use `as`",
+                "conversion is guaranteed lossless across all targets",
+                "simplify modal cast operator to `as`",
+                op_span,
+                "as",
+            );
+            return;
+        }
+
+        if (cast_mode == .checked and !lhs_id.isNone()) {
+            const ast_node = self.ast_arena.getNode(expr_id);
+            if (ast_node.rhs.tag == .node) {
+                const lhs_sp = self.computeFullAstSubtreeSpan(lhs_id);
+                const rhs_sp = self.computeFullAstSubtreeSpan(NodeIndex.fromInt(ast_node.rhs.payload));
+                if (lhs_sp.end_byte <= self.source.len and rhs_sp.end_byte <= self.source.len and
+                    lhs_sp.end_byte > lhs_sp.start_byte and rhs_sp.end_byte > rhs_sp.start_byte)
+                {
+                    const lhs_txt = self.source[lhs_sp.start_byte..lhs_sp.end_byte];
+                    const rhs_txt = self.source[rhs_sp.start_byte..rhs_sp.end_byte];
+                    var repl_buf: [256]u8 = undefined;
+                    const repl = if (is_identity)
+                        std.fmt.bufPrint(&repl_buf, ".Some({s})", .{lhs_txt}) catch null
+                    else
+                        std.fmt.bufPrint(&repl_buf, ".Some({s} as {s})", .{ lhs_txt, rhs_txt }) catch null;
+                    if (repl) |repl_str| {
+                        try self.emitDiagnosticWithSingleFix(
+                            .w0218_redundant_modal_cast,
+                            full_span,
+                            "checked `as?` cast on a statically lossless conversion always succeeds (`ADR-31A`)",
+                            "conversion never fails at runtime",
+                            "replace infallible `as?` with `.Some(…)`",
+                            full_span,
+                            repl_str,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits `E0452` with a `.machine_applicable` provenance-preserving pointer rewrite (`ADR-31A`).
+    fn emitPointerModalCastErrorE0452(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        lhs_id: NodeIndex,
+        src_base: TypeId,
+        dst_base: TypeId,
+    ) !void {
+        const full_span = self.computeFullAstSubtreeSpan(expr_id);
+        const src_node = self.pool.getNode(src_base);
+        const dst_node = self.pool.getNode(dst_base);
+        const is_src_ptr = (src_node.tag == .raw_ptr_ty or src_node.tag == .ref_ty or src_node.tag == .mut_ref_ty);
+        const is_dst_ptr = (dst_node.tag == .raw_ptr_ty);
+
+        var src_buf: [96]u8 = undefined;
+        var dst_buf: [96]u8 = undefined;
+        const src_str = self.pool.formatType(self.materializeUntypedType(src_base), self.sym_table, &src_buf);
+        const dst_str = self.pool.formatType(dst_base, self.sym_table, &dst_buf);
+
+        var msg_buf: [240]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &msg_buf,
+            "raw pointer conversion `{s}` -> `{s}` cannot use modal `as` (`ADR-31A`); use provenance-preserving pointer methods",
+            .{ src_str, dst_str },
+        ) catch "raw pointer conversion cannot use modal `as`; use provenance-preserving pointer methods";
+
+        if (!lhs_id.isNone() and full_span.end_byte <= self.source.len) {
+            const lhs_sp = self.computeFullAstSubtreeSpan(lhs_id);
+            if (lhs_sp.end_byte > lhs_sp.start_byte and lhs_sp.end_byte <= self.source.len) {
+                const raw_lhs = self.source[lhs_sp.start_byte..lhs_sp.end_byte];
+                const is_atomic = self.isAtomicUpgradeExprAst(lhs_id);
+                var lhs_wrap_buf: [224]u8 = undefined;
+                const recv_txt = if (is_atomic)
+                    raw_lhs
+                else
+                    (std.fmt.bufPrint(&lhs_wrap_buf, "({s})", .{raw_lhs}) catch raw_lhs);
+
+                const cast_ast = self.ast_arena.getNode(expr_id);
+                const rhs_ty_ast: NodeIndex = if (cast_ast.rhs.tag == .node)
+                    NodeIndex.fromInt(cast_ast.rhs.payload)
+                else
+                    .none;
+                const rhs_ty_sp = if (!rhs_ty_ast.isNone()) self.computeFullAstSubtreeSpan(rhs_ty_ast) else Span.ZERO;
+                const verbatim_dst_str: []const u8 = if (rhs_ty_sp.end_byte > rhs_ty_sp.start_byte and
+                    rhs_ty_sp.end_byte <= self.source.len)
+                    std.mem.trim(u8, self.source[rhs_ty_sp.start_byte..rhs_ty_sp.end_byte], " \t\r\n")
+                else
+                    dst_str;
+
+                var fix_buf: [288]u8 = undefined;
+                var fix_opt: ?[]const u8 = null;
+                if (is_src_ptr and dst_base == .usize_ty) {
+                    fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.addr()", .{recv_txt}) catch null;
+                } else if (is_src_ptr and dst_base.isIntegerPrimitive()) {
+                    const addr_op = if (isPortableLosslessIntCast(.usize_ty, dst_base)) "as" else "as%";
+                    fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.addr() {s} {s}", .{ recv_txt, addr_op, verbatim_dst_str }) catch null;
+                } else if ((src_base.isIntegerPrimitive() or src_base == .untyped_int_ty) and is_dst_ptr) {
+                    if (src_base == .usize_ty or src_base == .untyped_int_ty) {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "({s}).from_addr({s})", .{ verbatim_dst_str, raw_lhs }) catch null;
+                    } else if (isPortableLosslessIntCast(src_base, .usize_ty)) {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "({s}).from_addr({s} as usize)", .{ verbatim_dst_str, recv_txt }) catch null;
+                    } else {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "({s}).from_addr({s} as% usize)", .{ verbatim_dst_str, recv_txt }) catch null;
+                    }
+                } else if (src_node.tag == .raw_ptr_ty and is_dst_ptr) {
+                    const src_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(src_node.lhs));
+                    const dst_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+                    var pt_buf: [96]u8 = undefined;
+                    var pt_str: []const u8 = self.pool.formatType(dst_pt, self.sym_table, &pt_buf);
+                    if (!rhs_ty_ast.isNone()) {
+                        const rhs_ty_node = self.ast_arena.getNode(rhs_ty_ast);
+                        if (rhs_ty_node.tag == .ptr_type and rhs_ty_node.lhs.tag == .node) {
+                            const pt_ast_sp = self.computeFullAstSubtreeSpan(NodeIndex.fromInt(rhs_ty_node.lhs.payload));
+                            if (pt_ast_sp.end_byte > pt_ast_sp.start_byte and pt_ast_sp.end_byte <= self.source.len) {
+                                pt_str = std.mem.trim(u8, self.source[pt_ast_sp.start_byte..pt_ast_sp.end_byte], " \t\r\n");
+                            }
+                        }
+                    }
+                    const is_src_mut = (src_node.rhs != 0);
+                    const is_dst_mut = (dst_node.rhs != 0);
+                    if (!is_src_mut and is_dst_mut and src_pt == dst_pt) {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.cast_mut()", .{recv_txt}) catch null;
+                    } else if (!is_src_mut and is_dst_mut) {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.cast_mut().cast[{s}]()", .{ recv_txt, pt_str }) catch null;
+                    } else if (is_src_mut == is_dst_mut) {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.cast[{s}]()", .{ recv_txt, pt_str }) catch null;
+                    } else {
+                        fix_opt = std.fmt.bufPrint(&fix_buf, "{s}.cast_const().cast[{s}]()", .{ recv_txt, pt_str }) catch null;
+                    }
+                }
+                if (fix_opt) |fix_text| {
+                    try self.emitDiagnosticWithSingleFix(
+                        .e0452_invalid_ptr_or_bit_cast,
+                        full_span,
+                        msg,
+                        "use `.cast[U]()`, `.cast_mut()`, `.addr()`, `.with_addr()`, or `(*T).from_addr(…)`",
+                        "rewrite to provenance-preserving pointer call",
+                        full_span,
+                        fix_text,
+                    );
+                    return;
+                }
+            }
+        }
+
+        try self.emitDiagnosticSimple(
+            .e0452_invalid_ptr_or_bit_cast,
+            full_span,
+            msg,
+            "use `.cast[U]()`, `.cast_mut()`, `.addr()`, `.with_addr()`, or `(*T).from_addr(…)`",
+        );
+    }
+
+    /// Emits `E0451` with ranked modal cast `SuggestedFix` choices (`as?`, `as|`, `as%`, or sign-extension `ADR-31A`).
+    fn emitInvalidModalCastE0451(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        lhs_id: NodeIndex,
+        src_base: TypeId,
+        dst_base: TypeId,
+        cast_mode: syntax_arenas.CastMode,
+    ) !void {
+        const sink = self.diagnostic_sink orelse return;
+        const full_span = self.computeFullAstSubtreeSpan(expr_id);
+        const mat_src = self.materializeUntypedType(src_base);
+
+        var src_buf: [96]u8 = undefined;
+        var dst_buf: [96]u8 = undefined;
+        const src_str = self.pool.formatType(mat_src, self.sym_table, &src_buf);
+        const dst_str = self.pool.formatType(dst_base, self.sym_table, &dst_buf);
+
+        const eff_src = if (self.pool.getTag(mat_src) == .enum_ty)
+            (self.pool.getEnumBackingIntType(mat_src) orelse mat_src)
+        else
+            mat_src;
+        const src_im = intMeta(eff_src);
+        const dst_im = intMeta(dst_base);
+        const is_cwe195_narrow_signed_to_wide_unsigned = if (src_im != null and dst_im != null)
+            (src_im.?.is_signed and !dst_im.?.is_signed and
+                !((src_im.?.min_bits != src_im.?.max_bits) and (dst_im.?.min_bits != dst_im.?.max_bits)) and
+                src_im.?.min_bits < dst_im.?.max_bits)
+        else
+            false;
+
+        var msg_buf: [256]u8 = undefined;
+        const msg = if (cast_mode == .trunc_wrap and is_cwe195_narrow_signed_to_wide_unsigned)
+            std.fmt.bufPrint(
+                &msg_buf,
+                "narrow signed `{s}` -> wider unsigned `{s}` cannot use single-step `as%` (`CWE-195`, `ADR-31A`); " ++
+                    "state sign-extension or byte-masking explicitly",
+                .{ src_str, dst_str },
+            ) catch "narrow signed to wider unsigned conversion cannot use single-step `as%` (`CWE-195`)"
+        else if (cast_mode == .trunc_wrap and mat_src.isFloatPrimitive() and dst_base.isIntegerPrimitive())
+            std.fmt.bufPrint(
+                &msg_buf,
+                "float-to-integer conversion `{s}` -> `{s}` cannot use bit-truncating `as%` (`ADR-31A`); use clamping `as|` or checked `as?`",
+                .{ src_str, dst_str },
+            ) catch "float-to-integer conversion cannot use `as%`; use `as|` or `as?`"
+        else if (cast_mode == .lossless)
+            std.fmt.bufPrint(
+                &msg_buf,
+                "potentially lossy or narrowing conversion `{s}` -> `{s}` cannot use lossless `as` (`ADR-31A`)",
+                .{ src_str, dst_str },
+            ) catch "potentially lossy conversion cannot use lossless `as`"
+        else
+            std.fmt.bufPrint(
+                &msg_buf,
+                "invalid modal conversion `{s}` -> `{s}` (`ADR-31A`)",
+                .{ src_str, dst_str },
+            ) catch "invalid modal conversion";
+
+        const arena_alloc = sink.arena.asAllocator();
+        var fixes_list: std.ArrayListUnmanaged(SuggestedFix) = .empty;
+        const as_tok: TokenIndex = if (!expr_id.isNone() and
+            expr_id.asInt() < self.ast_arena.countNodes() and
+            self.ast_arena.getNode(expr_id).tag == .cast_expr)
+            self.ast_arena.getCastAsToken(self.token_buffer, expr_id)
+        else
+            .none;
+        const op_span_opt: ?Span = if (!as_tok.isNone() and as_tok.asInt() < self.token_buffer.countTokens()) blk_op: {
+            const as_sp = self.token_buffer.getTokenSpan(self.file_id, as_tok);
+            const sig_end: u32 = if (as_tok.asInt() + 1 < self.token_buffer.countTokens()) blk_s: {
+                const n_sp = self.token_buffer.getTokenSpan(self.file_id, TokenIndex.fromInt(as_tok.asInt() + 1));
+                break :blk_s if (n_sp.start_byte == as_sp.end_byte and
+                    (self.token_buffer.getToken(TokenIndex.fromInt(as_tok.asInt() + 1)).kind == .percent or
+                        self.token_buffer.getToken(TokenIndex.fromInt(as_tok.asInt() + 1)).kind == .pipe or
+                        self.token_buffer.getToken(TokenIndex.fromInt(as_tok.asInt() + 1)).kind == .question))
+                    n_sp.end_byte
+                else
+                    as_sp.end_byte;
+            } else as_sp.end_byte;
+            break :blk_op Span.init(self.file_id, as_sp.start_byte, sig_end);
+        } else null;
+
+        const can_checked = ((mat_src.isIntegerPrimitive() or mat_src.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+            (mat_src == .f64_ty and dst_base == .f32_ty) or
+            (mat_src.isIntegerPrimitive() and dst_base == .char_ty) or
+            (mat_src.isIntegerPrimitive() and self.pool.getTag(dst_base) == .enum_ty and
+                self.pool.getEnumBackingIntType(dst_base) != null);
+        const can_saturate = ((mat_src.isIntegerPrimitive() or mat_src.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+            (mat_src == .f64_ty and dst_base == .f32_ty);
+        const can_trunc = !is_cwe195_narrow_signed_to_wide_unsigned and
+            ((src_im != null and dst_im != null) or
+                (src_im != null and dst_base == .f32_ty and src_im.?.max_bits >= 32) or
+                (src_im != null and dst_base == .f64_ty and src_im.?.max_bits >= 64) or
+                (mat_src == .f64_ty and dst_base == .f32_ty));
+
+        if (op_span_opt) |op_sp| {
+            if (can_checked) {
+                const ed = try arena_alloc.alloc(TextEdit, 1);
+                ed[0] = .{
+                    .file_id = op_sp.file_id,
+                    .start_byte = op_sp.start_byte,
+                    .end_byte = op_sp.end_byte,
+                    .replacement_id = try self.interner.intern("as?"),
+                };
+                try fixes_list.append(arena_alloc, .{
+                    .message = "use checked `as?` (returns `T?`)",
+                    .applicability = .maybe_incorrect,
+                    .priority = .type_migration,
+                    .edits = ed,
+                });
+            }
+            if (can_saturate) {
+                const ed = try arena_alloc.alloc(TextEdit, 1);
+                ed[0] = .{
+                    .file_id = op_sp.file_id,
+                    .start_byte = op_sp.start_byte,
+                    .end_byte = op_sp.end_byte,
+                    .replacement_id = try self.interner.intern("as|"),
+                };
+                try fixes_list.append(arena_alloc, .{
+                    .message = "use saturating/clamping `as|`",
+                    .applicability = .maybe_incorrect,
+                    .priority = .type_migration,
+                    .edits = ed,
+                });
+            }
+            if (can_trunc) {
+                const ed = try arena_alloc.alloc(TextEdit, 1);
+                ed[0] = .{
+                    .file_id = op_sp.file_id,
+                    .start_byte = op_sp.start_byte,
+                    .end_byte = op_sp.end_byte,
+                    .replacement_id = try self.interner.intern("as%"),
+                };
+                try fixes_list.append(arena_alloc, .{
+                    .message = "use modular bit-truncating / lossy rounding `as%`",
+                    .applicability = .maybe_incorrect,
+                    .priority = .type_migration,
+                    .edits = ed,
+                });
+            }
+        }
+        if (is_cwe195_narrow_signed_to_wide_unsigned and !lhs_id.isNone()) {
+            const lhs_sp = self.computeFullAstSubtreeSpan(lhs_id);
+            if (lhs_sp.end_byte > lhs_sp.start_byte and lhs_sp.end_byte <= self.source.len) {
+                const lhs_txt = self.source[lhs_sp.start_byte..lhs_sp.end_byte];
+                const signed_wide: []const u8 = switch (dst_base) {
+                    .u16_ty => "i16",
+                    .u32_ty => "i32",
+                    .u64_ty => "i64",
+                    .u128_ty => "i128",
+                    .usize_ty => "isize",
+                    else => "i64",
+                };
+                const lhs_tag = self.ast_arena.getNode(lhs_id).tag;
+                const needs_lhs_parens = switch (lhs_tag) {
+                    .binary_expr, .if_expr, .match_expr, .walrus_expr, .with_expr => !(lhs_txt.len >= 2 and
+                        lhs_txt[0] == '(' and lhs_txt[lhs_txt.len - 1] == ')'),
+                    else => false,
+                };
+                const step_txt = if (needs_lhs_parens)
+                    try std.fmt.allocPrint(
+                        arena_alloc,
+                        "(({s}) as {s}) as% {s}",
+                        .{ lhs_txt, signed_wide, dst_str },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        arena_alloc,
+                        "({s} as {s}) as% {s}",
+                        .{ lhs_txt, signed_wide, dst_str },
+                    );
+                const ed = try arena_alloc.alloc(TextEdit, 1);
+                ed[0] = .{
+                    .file_id = full_span.file_id,
+                    .start_byte = full_span.start_byte,
+                    .end_byte = full_span.end_byte,
+                    .replacement_id = try self.interner.intern(step_txt),
+                };
+                try fixes_list.append(arena_alloc, .{
+                    .message = "sign-extend first, then reinterpret sign with `as%`",
+                    .applicability = .maybe_incorrect,
+                    .priority = .type_migration,
+                    .edits = ed,
+                });
+            }
+        }
+
+        const labels = try arena_alloc.alloc(LabeledSpan, 1);
+        labels[0] = .{
+            .span = full_span,
+            .label = "choose an explicit modal cast (`as?`, `as|`, or `as%`) matching intended overflow/loss behavior",
+            .style = .primary,
+        };
+        _ = try sink.emit(.{
+            .code = .e0451_invalid_modal_cast,
+            .severity = .err,
+            .primary_span = full_span,
+            .message = try arena_alloc.dupe(u8, msg),
+            .labels = labels,
+            .suggestions = fixes_list.items,
+        });
+    }
+
+    /// Validates `expr as[%|?] TargetTy` under the `ADR-31A` modal cast algebra (`E0451`, `E0452`, `W0218`).
+    fn validateModalCastExpr(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        lhs_id: NodeIndex,
+        src_ty: TypeId,
+        dst_ty: TypeId,
+        cast_mode: syntax_arenas.CastMode,
+    ) !void {
         if (src_ty.isError() or dst_ty.isError()) return;
 
-        // [0] Forbid stripping `@secret` classification via `as` (`E0405`):
+        // [0] Forbid stripping `@secret` classification via modal casts (`E0405`):
         if (self.pool.getFlags(src_ty).is_secret and !self.pool.getFlags(dst_ty).is_secret) {
             try self.emitDiagnosticSimple(
                 .e0405_distinct_type_mixing,
                 self.getAstNodeSpan(expr_id),
-                "cannot strip `@secret` classification via `as` cast",
+                "cannot strip `@secret` classification via modal cast",
                 "`@secret` taint cannot be removed with `as`",
             );
             return;
         }
-        if (src_ty == dst_ty) return;
 
-        // [1] Forbid casting into a range-refined type (`T is min..=max`) via `as` (`E0406`):
-        const dst_base = self.pool.unwrapRefinementBase(dst_ty);
-        if (dst_ty != dst_base) {
+        // [1] Forbid casting into a range-refined type (`E0406`):
+        const dst_unwrapped = self.pool.unwrapUnderlyingType(dst_ty);
+        const dst_base = self.pool.unwrapRefinementBase(dst_unwrapped);
+        if (dst_unwrapped != dst_base) {
             try self.emitDiagnosticSimple(
                 .e0406_range_refinement_violation,
                 self.getAstNodeSpan(expr_id),
-                "cannot cast into range-refined type via `as`; use `.narrow[Target]()` or `.try_narrow[Target]()`",
+                "cannot cast into range-refined type via `as`",
                 "`as` cannot bypass range refinement predicate",
             );
             return;
         }
 
-        // [2] Forbid casting into safe references or compiler-managed types (`E0401`):
+        const was_untyped_int = (src_ty == .untyped_int_ty);
+        const was_untyped_float = (src_ty == .untyped_float_ty);
+        const was_untyped_lit = was_untyped_int or was_untyped_float;
+        const src_unwrapped = self.pool.unwrapUnderlyingType(src_ty);
+        const src_base = self.pool.unwrapRefinementBase(src_unwrapped);
+        const src_tag = self.pool.getTag(src_base);
         const dst_tag = self.pool.getTag(dst_base);
+        const is_src_type_var = (src_tag == .type_param or src_tag == .bind_once_group_var or src_tag == .bind_many_any_var);
+        const is_dst_type_var = (dst_tag == .type_param or dst_tag == .bind_once_group_var or dst_tag == .bind_many_any_var);
+
+        // [1b] Forbid forging or converting `cx.meta.MetaTypeId` via modal casts (`E0452`, `ADR-26C` / `ADR-31A`):
+        if (self.typeContainsCxMetaTypeId(dst_base, 0) or self.pool.isCxMetaTypeId(src_base, self.sym_table)) {
+            try self.emitDiagnosticSimple(
+                .e0452_invalid_ptr_or_bit_cast,
+                self.getAstNodeSpan(expr_id),
+                "cannot forge or convert `cx.meta.MetaTypeId` via modal cast (`ADR-26C` / `ADR-31A`)",
+                "`MetaTypeId` handles can only be obtained via `@type_info[T]().id`",
+            );
+            return;
+        }
+
+        // [2] Raw pointer & pointer-to-integer / integer-to-pointer isolation (`E0452`, `ADR-31A`):
+        const is_src_ptr_or_ref = (src_tag == .raw_ptr_ty or src_tag == .ref_ty or src_tag == .mut_ref_ty);
+        const is_dst_raw_ptr = (dst_tag == .raw_ptr_ty);
+        if (dst_tag == .ref_ty or dst_tag == .mut_ref_ty) {
+            try self.emitTypeMismatch(
+                self.getAstNodeSpan(expr_id),
+                dst_ty,
+                self.materializeUntypedType(src_ty),
+            );
+            return;
+        }
+        if ((is_src_ptr_or_ref or is_dst_raw_ptr) and !(is_src_type_var or is_dst_type_var)) {
+            if (is_src_ptr_or_ref and is_dst_raw_ptr and cast_mode == .lossless) {
+                if (src_base == dst_base) {
+                    try self.emitRedundantModalCastW0218(expr_id, lhs_id, cast_mode, true);
+                    return;
+                }
+                const src_node = self.pool.getNode(src_base);
+                const dst_node = self.pool.getNode(dst_base);
+                const src_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(src_node.lhs));
+                const dst_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+                const is_src_mut = if (src_tag == .raw_ptr_ty) (src_node.rhs != 0) else (src_tag == .mut_ref_ty);
+                const is_dst_mut = (dst_node.rhs != 0);
+                const is_mut_safe = is_src_mut or !is_dst_mut;
+                if (is_mut_safe) {
+                    if (self.pool.getFlags(src_base).has_type_vars or self.pool.getFlags(dst_base).has_type_vars) {
+                        if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                            try self.recordPendingModalCast(self.current_checking_sym, .{
+                                .src_ty = src_ty,
+                                .dst_ty = dst_ty,
+                                .cast_mode = cast_mode,
+                                .is_unsafe_site = self.unsafe_depth > 0,
+                                .is_src_secret = self.pool.getFlags(src_ty).is_secret,
+                                .span = self.getAstNodeSpan(expr_id),
+                            });
+                        }
+                        return;
+                    }
+                    if (src_pt == dst_pt or dst_pt == .opaque_ty) {
+                        return;
+                    }
+                }
+            }
+            try self.emitPointerModalCastErrorE0452(expr_id, lhs_id, src_base, dst_base);
+            return;
+        }
+
+        // [3] Forbid casting into safe references or compiler-managed types (`E0401`):
         const is_forbidden_builtin_dst = dst_base == .source_loc_ty or
             dst_base == .fmt_args_ty or
             dst_base == .fmt_spec_ty or
@@ -33012,184 +37380,219 @@ pub const TypeChecker = struct {
             return;
         }
 
-        const src_base = self.pool.unwrapRefinementBase(src_ty);
-        if (src_base == dst_base) return;
-        const src_tag = self.pool.getTag(src_base);
+        // [4] Identity cast (`Src == Dst` -> `W0218`):
+        if (!was_untyped_lit and src_base == dst_base) {
+            try self.emitRedundantModalCastW0218(expr_id, lhs_id, cast_mode, true);
+            return;
+        }
 
-        // Allow polymorphic type variables in generic bodies once unsafe target categories are ruled out:
-        if (src_tag == .type_param or src_tag == .bind_once_group_var or src_tag == .bind_many_any_var or
-            dst_tag == .type_param or dst_tag == .bind_once_group_var or dst_tag == .bind_many_any_var)
+        // [5] Record deferred instantiation obligation for polymorphic type variables (`ADR-31A`):
+        if (is_src_type_var or is_dst_type_var or
+            self.pool.getFlags(src_base).has_type_vars or self.pool.getFlags(dst_base).has_type_vars)
         {
+            if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                const untyped_int_val: ?i128 = if (was_untyped_int and !lhs_id.isNone())
+                    (try self.evalConstIntExpr(lhs_id, false))
+                else
+                    null;
+                try self.recordPendingModalCast(self.current_checking_sym, .{
+                    .src_ty = src_ty,
+                    .dst_ty = dst_ty,
+                    .cast_mode = cast_mode,
+                    .is_unsafe_site = self.unsafe_depth > 0,
+                    .is_src_secret = self.pool.getFlags(src_ty).is_secret,
+                    .const_int_val = untyped_int_val,
+                    .span = self.getAstNodeSpan(expr_id),
+                });
+            }
             return;
         }
 
-        // [3] `distinct` wrap (`T as DistinctT`) and unwrap (`DistinctT as T`):
-        if (dst_tag == .distinct_ty) {
-            const dst_inner = TypeId.fromInt(self.pool.getNode(dst_base).lhs);
-            if (src_ty == dst_inner or
-                (self.pool.getTag(dst_inner) != .refined_ty and src_base == dst_inner))
-            {
-                return;
-            }
-            if (self.pool.getTag(dst_inner) == .refined_ty and
-                src_base == self.pool.unwrapRefinementBase(dst_inner))
-            {
-                try self.emitDiagnosticSimple(
-                    .e0406_range_refinement_violation,
-                    self.getAstNodeSpan(expr_id),
-                    "cannot wrap unrefined value into `distinct` over range-refined type via `as`; narrow first",
-                    "underlying range refinement has not been proven",
-                );
-                return;
-            }
-            try self.emitTypeMismatch(
-                self.getAstNodeSpan(expr_id),
-                dst_ty,
-                self.materializeUntypedType(src_ty),
-            );
-            return;
-        }
-        if (src_tag == .distinct_ty) {
-            const src_inner = TypeId.fromInt(self.pool.getNode(src_base).lhs);
-            if (dst_base == src_inner or dst_base == self.pool.unwrapRefinementBase(src_inner)) {
-                return;
-            }
-            try self.emitTypeMismatch(
-                self.getAstNodeSpan(expr_id),
-                dst_ty,
-                self.materializeUntypedType(src_ty),
-            );
-            return;
-        }
-
-        // [4] `bit_field` <-> `BackingInt` exact-width cast (`ADR-22D`):
+        // [6] `bit_field` <-> exact declared `BackingTy` lossless cast (`ADR-22D` / `ADR-31C`):
         if (src_tag == .bit_field_ty) {
+            if (cast_mode != .lossless) {
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+                return;
+            }
             const bf_base = self.pool.unwrapNominalInstantiationBase(src_base);
             const backing_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(bf_base).lhs));
-            const bf_bits = self.computeBitFieldBackingBits(backing_ty);
-            const dst_bits: ?u32 = if (getTargetPrimitiveIntBits(dst_base, self.target_layout)) |bits|
-                @as(u32, bits)
-            else
-                null;
-            const is_ok = dst_base == backing_ty or
-                (dst_base.isIntegerPrimitive() and bf_bits != null and dst_bits == bf_bits);
-            if (!is_ok) {
-                try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
-                    self.getAstNodeSpan(expr_id),
-                    "`bit_field` can only be cast to its exact-width backing type",
-                    "target width does not match `bit_field` backing width",
-                );
+            if (dst_base != backing_ty) {
+                if (dst_base.isIntegerPrimitive()) {
+                    try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+                } else {
+                    try self.emitDiagnosticSimple(
+                        .e0423_invalid_bitfield_or_enum_cast,
+                        self.getAstNodeSpan(expr_id),
+                        "`bit_field` can only be cast via `as` to its exact declared backing type (`ADR-31C`)",
+                        "target type does not match `bit_field` backing type",
+                    );
+                }
             }
             return;
         }
         if (dst_tag == .bit_field_ty) {
+            if (cast_mode != .lossless) {
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+                return;
+            }
             const bf_base = self.pool.unwrapNominalInstantiationBase(dst_base);
-            const backing_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(bf_base).lhs));
-            const bf_bits = self.computeBitFieldBackingBits(backing_ty);
-            const src_bits: ?u32 = if (getTargetPrimitiveIntBits(src_base, self.target_layout)) |bits|
-                @as(u32, bits)
-            else
-                null;
-            const is_ok = src_base == backing_ty or src_base == .untyped_int_ty or
-                (src_base.isIntegerPrimitive() and bf_bits != null and src_bits == bf_bits);
-            if (!is_ok) {
-                try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
-                    self.getAstNodeSpan(expr_id),
-                    "value cast to `bit_field` must match its exact backing bit width",
-                    "source width does not match `bit_field` backing width",
-                );
+            const bf_node = self.pool.getNode(bf_base);
+            const backing_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(bf_node.lhs));
+            if (self.pool.getBitFieldInfo(dst_base) == null) {
+                const bf_sym_idx = SymbolIndex.fromInt(bf_node.rhs);
+                if (!bf_sym_idx.isNone() and bf_sym_idx.asInt() < self.sym_table.symbols.items.len and
+                    self.sym_table.getSymbol(bf_sym_idx).decl_span.file_id == self.file_id)
+                {
+                    try self.resolveStructOrBitFieldFields(bf_sym_idx);
+                }
+            }
+            if (self.pool.getBitFieldInfo(dst_base)) |bf_info| {
+                if (bf_info.has_reserved_padding or bf_info.has_nonzero_wire_template or bf_info.fixed_wire_template != 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0451_invalid_modal_cast,
+                        self.getAstNodeSpan(expr_id),
+                        "cannot construct `bit_field` with reserved `_: W = Val` padding via modal `as` (`ADR-31C`); " ++
+                            "use a `bit_field` literal or `@from_bytes`",
+                        "raw integer cast would bypass reserved `bit_field` padding / wire template invariants",
+                    );
+                    return;
+                }
+            }
+            if (was_untyped_int and backing_ty.isIntegerPrimitive() and !lhs_id.isNone()) {
+                _ = try self.checkExpr(lhs_id, backing_ty);
+                return;
+            }
+            if (src_base != backing_ty) {
+                if (src_base.isIntegerPrimitive() or was_untyped_int) {
+                    try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+                } else {
+                    try self.emitDiagnosticSimple(
+                        .e0423_invalid_bitfield_or_enum_cast,
+                        self.getAstNodeSpan(expr_id),
+                        "value cast via `as` to `bit_field` must match its exact declared backing type (`ADR-31C`)",
+                        "source type does not match `bit_field` backing type",
+                    );
+                }
             }
             return;
         }
 
-        // [5] Backed `enum` -> `Int` (`dst_bits >= backing_bits`) and reject `Int as Enum` / unbacked `enum as Int`:
-        if (src_tag == .enum_ty) {
-            if (self.pool.getEnumBackingIntType(src_base)) |backing_int| {
-                const backing_bits = getTargetPrimitiveIntBits(backing_int, self.target_layout);
-                const dst_bits = getTargetPrimitiveIntBits(dst_base, self.target_layout);
-                const is_ok = dst_base.isIntegerPrimitive() and backing_bits != null and
-                    dst_bits != null and dst_bits.? >= backing_bits.?;
-                if (!is_ok) {
-                    try self.emitDiagnosticSimple(
-                        .e0423_invalid_bitfield_or_enum_cast,
-                        self.getAstNodeSpan(expr_id),
-                        "backed `enum` can only be cast via `as` to an integer at least as wide as its backing type",
-                        "narrowing or non-integer cast of backed `enum`",
-                    );
-                }
-            } else {
-                try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
-                    self.getAstNodeSpan(expr_id),
-                    "cannot cast unbacked or payload-bearing `enum` to an integer; add `: Int` backing type",
-                    "`enum` lacks an explicit integer backing type",
-                );
-            }
+        // [7] Reject unrelated composite / aggregate casts (`E0401`) unless scalar/enum modal cast applies:
+        const mat_src = self.materializeUntypedType(src_base);
+        const is_src_modal_domain = mat_src.isIntegerPrimitive() or mat_src.isFloatPrimitive() or
+            mat_src == .bool_ty or mat_src == .char_ty or src_tag == .enum_ty;
+        const is_dst_modal_domain = dst_base.isIntegerPrimitive() or dst_base.isFloatPrimitive() or
+            dst_base == .char_ty or dst_tag == .enum_ty;
+        if (!is_src_modal_domain or !is_dst_modal_domain) {
+            try self.emitTypeMismatch(self.getAstNodeSpan(expr_id), dst_ty, mat_src);
             return;
         }
-        if (dst_tag == .enum_ty) {
+        if (src_tag == .enum_ty and self.pool.getEnumBackingIntType(src_base) == null) {
             try self.emitDiagnosticSimple(
                 .e0423_invalid_bitfield_or_enum_cast,
                 self.getAstNodeSpan(expr_id),
-                "cannot cast raw value directly to `enum` via `as`; match or construct a variant explicitly",
-                "unchecked cast to `enum` is forbidden",
+                "cannot cast unbacked or payload-bearing `enum` to an integer; add `: Int` backing type",
+                "`enum` lacks an explicit integer backing type",
+            );
+            return;
+        }
+        if (dst_tag == .enum_ty and self.pool.getEnumBackingIntType(dst_base) == null) {
+            try self.emitDiagnosticSimple(
+                .e0423_invalid_bitfield_or_enum_cast,
+                self.getAstNodeSpan(expr_id),
+                "cannot cast integer to unbacked or payload-bearing `enum`; add `: Int` backing type",
+                "`enum` lacks an explicit integer backing type",
             );
             return;
         }
 
-        // [6] `bool as Int` (`ADR-22D`: `false -> 0`, `true -> 1` for any `Integer`; reject non-integer targets):
-        if (src_base == .bool_ty) {
-            if (!dst_base.isIntegerPrimitive()) {
-                try self.emitDiagnosticSimple(
-                    .e0423_invalid_bitfield_or_enum_cast,
-                    self.getAstNodeSpan(expr_id),
-                    "`bool` can only be cast via `as` to an integer type (`false -> 0`, `true -> 1`)",
-                    "non-integer target in `bool as …` cast",
-                );
-            }
-            return;
-        }
+        const is_lossless = !was_untyped_lit and self.isLosslessModalScalarCast(src_base, dst_base);
 
-        // [7] Numeric & `char` scalar casts:
-        const is_src_int = src_base.isIntegerPrimitive() or src_base == .untyped_int_ty;
-        const is_src_flt = src_base.isFloatPrimitive() or src_base == .untyped_float_ty;
-        if ((is_src_int or is_src_flt) and (dst_base.isIntegerPrimitive() or dst_base.isFloatPrimitive())) {
-            return;
+        // [8] Modal cast validation across `.lossless` (`as`), `.trunc_wrap` (`as%`), `.saturate` (`as|`), and `.checked` (`as?`):
+        switch (cast_mode) {
+            .lossless => {
+                if (is_lossless) return;
+                if (was_untyped_int and dst_base.isIntegerPrimitive() and !lhs_id.isNone()) {
+                    if (try self.evalConstIntExpr(lhs_id, false)) |lit_val| {
+                        const min_portable: i128 = if (dst_base == .usize_ty)
+                            0
+                        else if (dst_base == .isize_ty)
+                            std.math.minInt(i32)
+                        else if (getPrimitiveIntBounds(dst_base)) |pb|
+                            pb.min_val
+                        else
+                            1;
+                        const max_portable: i128 = if (dst_base == .usize_ty)
+                            std.math.maxInt(u32)
+                        else if (dst_base == .isize_ty)
+                            std.math.maxInt(i32)
+                        else if (getPrimitiveIntBounds(dst_base)) |pb|
+                            pb.max_val
+                        else
+                            0;
+                        if (lit_val >= min_portable and lit_val <= max_portable) {
+                            _ = try self.checkExpr(lhs_id, dst_base);
+                            return;
+                        }
+                    } else if (dst_base == .u128_ty and self.ast_arena.getNode(lhs_id).tag == .int_lit) {
+                        _ = try self.checkExpr(lhs_id, dst_base);
+                        return;
+                    }
+                }
+                if (was_untyped_float and dst_base == .f64_ty) return;
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+            },
+            .trunc_wrap => {
+                if (is_lossless) {
+                    try self.emitRedundantModalCastW0218(expr_id, lhs_id, cast_mode, false);
+                    return;
+                }
+                const eff_src = if (src_tag == .enum_ty)
+                    (self.pool.getEnumBackingIntType(src_base) orelse mat_src)
+                else
+                    mat_src;
+                if (intMeta(eff_src)) |sm| {
+                    if (intMeta(dst_base)) |dm| {
+                        const is_cwe195 = sm.is_signed and !dm.is_signed and
+                            !((sm.min_bits != sm.max_bits) and (dm.min_bits != dm.max_bits)) and
+                            sm.min_bits < dm.max_bits;
+                        if (!is_cwe195) return;
+                    } else if (dst_base == .f32_ty and sm.max_bits >= 32) {
+                        return;
+                    } else if (dst_base == .f64_ty and sm.max_bits >= 64) {
+                        return;
+                    }
+                } else if ((mat_src == .f64_ty or was_untyped_float) and dst_base == .f32_ty) {
+                    return;
+                }
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+            },
+            .saturate => {
+                if (is_lossless) {
+                    try self.emitRedundantModalCastW0218(expr_id, lhs_id, cast_mode, false);
+                    return;
+                }
+                if (((mat_src.isIntegerPrimitive() or mat_src.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                    ((mat_src == .f64_ty or was_untyped_float) and dst_base == .f32_ty))
+                {
+                    return;
+                }
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+            },
+            .checked => {
+                if (is_lossless) {
+                    try self.emitRedundantModalCastW0218(expr_id, lhs_id, cast_mode, false);
+                    return;
+                }
+                const is_ok = ((mat_src.isIntegerPrimitive() or mat_src.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                    ((mat_src == .f64_ty or was_untyped_float) and dst_base == .f32_ty) or
+                    (mat_src.isIntegerPrimitive() and dst_base == .char_ty) or
+                    (mat_src.isIntegerPrimitive() and dst_tag == .enum_ty and
+                        self.pool.getEnumBackingIntType(dst_base) != null);
+                if (is_ok) return;
+                try self.emitInvalidModalCastE0451(expr_id, lhs_id, src_base, dst_base, cast_mode);
+            },
         }
-        if (src_base == .u8_ty and dst_base == .char_ty) return;
-        if (src_base == .char_ty and (dst_base == .u32_ty or dst_base == .usize_ty)) return;
-
-        // [8] Raw pointer and safe-reference-to-raw-pointer/address casts:
-        if (src_tag == .raw_ptr_ty and
-            (dst_tag == .raw_ptr_ty or dst_base == .usize_ty or dst_base == .isize_ty))
-        {
-            return;
-        }
-        if ((src_base == .usize_ty or src_base == .isize_ty or src_base == .untyped_int_ty) and
-            dst_tag == .raw_ptr_ty)
-        {
-            return;
-        }
-        if (src_tag == .ref_ty and
-            ((dst_tag == .raw_ptr_ty and self.pool.getNode(dst_base).rhs == 0) or
-                dst_base == .usize_ty or dst_base == .isize_ty))
-        {
-            return;
-        }
-        if (src_tag == .mut_ref_ty and
-            (dst_tag == .raw_ptr_ty or dst_base == .usize_ty or dst_base == .isize_ty))
-        {
-            return;
-        }
-
-        // [9] Reject all other unrelated / composite casts (`E0401`):
-        try self.emitTypeMismatch(
-            self.getAstNodeSpan(expr_id),
-            dst_ty,
-            self.materializeUntypedType(src_ty),
-        );
     }
 
     /// Returns the bit width of a `bit_field` backing type (`uN`, `usize`, or `[u8; N]`), or `null` if invalid.
@@ -33205,6 +37608,265 @@ pub const TypeChecker = struct {
             return b_node.rhs * 8;
         }
         return null;
+    }
+
+    /// Re-runs full concrete modal cast validation (`ADR-31A`) at generic call site `call_id` (`E0405`, `E0406`, `E0451`, `E0452`).
+    fn validateInstantiatedModalCast(
+        self: *TypeChecker,
+        call_id: NodeIndex,
+        conc_src: TypeId,
+        conc_dst: TypeId,
+        mc: PendingModalCastCheck,
+    ) !void {
+        if (conc_src.isError() or conc_dst.isError()) return;
+        const saved_unsafe = self.unsafe_depth;
+        self.unsafe_depth = if (mc.is_unsafe_site) 1 else 0;
+        defer self.unsafe_depth = saved_unsafe;
+
+        const call_span = self.getAstNodeSpan(call_id);
+        const is_src_secret = mc.is_src_secret or self.pool.getFlags(conc_src).is_secret;
+        if (is_src_secret and !self.pool.getFlags(conc_dst).is_secret) {
+            try self.emitDiagnosticSimple(
+                .e0405_distinct_type_mixing,
+                call_span,
+                "cannot strip `@secret` classification via instantiated modal cast",
+                "`@secret` taint cannot be removed with `as`",
+            );
+            return;
+        }
+
+        const dst_unwrapped = self.pool.unwrapUnderlyingType(conc_dst);
+        const dst_base = self.pool.unwrapRefinementBase(dst_unwrapped);
+        if (dst_unwrapped != dst_base) {
+            try self.emitDiagnosticSimple(
+                .e0406_range_refinement_violation,
+                call_span,
+                "cannot cast into range-refined type via `as`",
+                "`as` cannot bypass range refinement predicate",
+            );
+            return;
+        }
+
+        if (conc_src == .untyped_int_ty) {
+            if (dst_base.isIntegerPrimitive()) {
+                if (mc.cast_mode == .lossless) {
+                    if (mc.const_int_val) |lit_val| {
+                        if (getTargetPrimitiveIntBounds(dst_base, self.target_layout)) |bounds| {
+                            if (lit_val < bounds.min_val or lit_val > bounds.max_val) {
+                                try self.emitDiagnosticSimple(
+                                    .e0502_integer_constant_overflow,
+                                    call_span,
+                                    "integer literal overflows instantiated modal `as` target type (`ADR-31A`)",
+                                    "literal value is out of range for instantiated integer type",
+                                );
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if (dst_base.isFloatPrimitive()) return;
+        } else if (conc_src == .untyped_float_ty) {
+            if (dst_base.isFloatPrimitive()) return;
+            if (dst_base.isIntegerPrimitive() and (mc.cast_mode == .saturate or mc.cast_mode == .checked)) return;
+        }
+
+        const mat_conc_src = self.materializeUntypedType(conc_src);
+        const src_unwrapped = self.pool.unwrapUnderlyingType(mat_conc_src);
+        const src_base = self.pool.unwrapRefinementBase(src_unwrapped);
+        const src_tag = self.pool.getTag(src_base);
+        const dst_tag = self.pool.getTag(dst_base);
+
+        if (self.typeContainsCxMetaTypeId(dst_base, 0) or self.pool.isCxMetaTypeId(src_base, self.sym_table)) {
+            try self.emitDiagnosticSimple(
+                .e0452_invalid_ptr_or_bit_cast,
+                call_span,
+                "cannot forge or convert `cx.meta.MetaTypeId` via modal cast (`ADR-26C` / `ADR-31A`)",
+                "`MetaTypeId` handles can only be obtained via `@type_info[T]().id`",
+            );
+            return;
+        }
+
+        const is_src_ptr_or_ref = (src_tag == .raw_ptr_ty or src_tag == .ref_ty or src_tag == .mut_ref_ty);
+        const is_dst_raw_ptr = (dst_tag == .raw_ptr_ty);
+        if (is_src_ptr_or_ref or is_dst_raw_ptr) {
+            if (dst_tag == .ref_ty or dst_tag == .mut_ref_ty) {
+                try self.emitTypeMismatch(call_span, conc_dst, mat_conc_src);
+                return;
+            }
+            if (is_src_ptr_or_ref and is_dst_raw_ptr and mc.cast_mode == .lossless) {
+                if (src_base == dst_base) return;
+                const src_node = self.pool.getNode(src_base);
+                const dst_node = self.pool.getNode(dst_base);
+                const src_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(src_node.lhs));
+                const dst_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+                const is_src_mut = if (src_tag == .raw_ptr_ty) (src_node.rhs != 0) else (src_tag == .mut_ref_ty);
+                const is_dst_mut = (dst_node.rhs != 0);
+                const is_mut_safe = is_src_mut or !is_dst_mut;
+                if (is_mut_safe and (src_pt == dst_pt or dst_pt == .opaque_ty)) return;
+            }
+            try self.emitPointerModalCastErrorE0452(call_id, .none, src_base, dst_base);
+            return;
+        }
+
+        const is_forbidden_builtin_dst = dst_base == .source_loc_ty or
+            dst_base == .fmt_args_ty or
+            dst_base == .fmt_spec_ty or
+            dst_base == .opaque_ty or
+            dst_base == .never_ty or
+            dst_base == .bencher_ty;
+        if (is_forbidden_builtin_dst or
+            dst_tag == .ref_ty or
+            dst_tag == .mut_ref_ty or
+            dst_tag == .closure_ty or
+            dst_tag == .trait_ty or
+            dst_tag == .dyn_trait_ty)
+        {
+            try self.emitTypeMismatch(call_span, conc_dst, mat_conc_src);
+            return;
+        }
+
+        if (src_base == dst_base) return;
+
+        if (src_tag == .bit_field_ty) {
+            if (mc.cast_mode != .lossless) {
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+                return;
+            }
+            const bf_base = self.pool.unwrapNominalInstantiationBase(src_base);
+            const backing_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(bf_base).lhs));
+            if (dst_base != backing_ty) {
+                if (dst_base.isIntegerPrimitive()) {
+                    try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+                } else {
+                    try self.emitDiagnosticSimple(
+                        .e0423_invalid_bitfield_or_enum_cast,
+                        call_span,
+                        "`bit_field` can only be cast via `as` to its exact declared backing type (`ADR-31C`)",
+                        "target type does not match `bit_field` backing type",
+                    );
+                }
+            }
+            return;
+        }
+        if (dst_tag == .bit_field_ty) {
+            if (mc.cast_mode != .lossless) {
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+                return;
+            }
+            const bf_base = self.pool.unwrapNominalInstantiationBase(dst_base);
+            const bf_node = self.pool.getNode(bf_base);
+            const backing_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(bf_node.lhs));
+            if (self.pool.getBitFieldInfo(dst_base) == null) {
+                const bf_sym_idx = SymbolIndex.fromInt(bf_node.rhs);
+                if (!bf_sym_idx.isNone() and bf_sym_idx.asInt() < self.sym_table.symbols.items.len and
+                    self.sym_table.getSymbol(bf_sym_idx).decl_span.file_id == self.file_id)
+                {
+                    try self.resolveStructOrBitFieldFields(bf_sym_idx);
+                }
+            }
+            if (self.pool.getBitFieldInfo(dst_base)) |bf_info| {
+                if (bf_info.has_reserved_padding or bf_info.has_nonzero_wire_template or bf_info.fixed_wire_template != 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0451_invalid_modal_cast,
+                        call_span,
+                        "cannot construct `bit_field` with reserved `_: W = Val` padding via modal `as` (`ADR-31C`); " ++
+                            "use a `bit_field` literal or `@from_bytes`",
+                        "raw integer cast would bypass reserved `bit_field` padding / wire template invariants",
+                    );
+                    return;
+                }
+            }
+            if (src_base != backing_ty) {
+                if (src_base.isIntegerPrimitive()) {
+                    try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+                } else {
+                    try self.emitDiagnosticSimple(
+                        .e0423_invalid_bitfield_or_enum_cast,
+                        call_span,
+                        "value cast via `as` to `bit_field` must match its exact declared backing type (`ADR-31C`)",
+                        "source type does not match `bit_field` backing type",
+                    );
+                }
+            }
+            return;
+        }
+
+        const is_src_modal_domain = src_base.isIntegerPrimitive() or src_base.isFloatPrimitive() or
+            src_base == .bool_ty or src_base == .char_ty or src_tag == .enum_ty;
+        const is_dst_modal_domain = dst_base.isIntegerPrimitive() or dst_base.isFloatPrimitive() or
+            dst_base == .char_ty or dst_tag == .enum_ty;
+        if (!is_src_modal_domain or !is_dst_modal_domain) {
+            try self.emitTypeMismatch(call_span, conc_dst, src_base);
+            return;
+        }
+        if (src_tag == .enum_ty and self.pool.getEnumBackingIntType(src_base) == null) {
+            try self.emitDiagnosticSimple(
+                .e0423_invalid_bitfield_or_enum_cast,
+                call_span,
+                "cannot cast unbacked or payload-bearing `enum` to an integer; add `: Int` backing type",
+                "`enum` lacks an explicit integer backing type",
+            );
+            return;
+        }
+        if (dst_tag == .enum_ty and self.pool.getEnumBackingIntType(dst_base) == null) {
+            try self.emitDiagnosticSimple(
+                .e0423_invalid_bitfield_or_enum_cast,
+                call_span,
+                "cannot cast integer to unbacked or payload-bearing `enum`; add `: Int` backing type",
+                "`enum` lacks an explicit integer backing type",
+            );
+            return;
+        }
+
+        const is_lossless = self.isLosslessModalScalarCast(src_base, dst_base);
+        switch (mc.cast_mode) {
+            .lossless => {
+                if (is_lossless) return;
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+            },
+            .trunc_wrap => {
+                if (is_lossless) return;
+                const eff_src = if (src_tag == .enum_ty)
+                    (self.pool.getEnumBackingIntType(src_base) orelse src_base)
+                else
+                    src_base;
+                if (intMeta(eff_src)) |sm| {
+                    if (intMeta(dst_base)) |dm| {
+                        const is_cwe195 = sm.is_signed and !dm.is_signed and
+                            !((sm.min_bits != sm.max_bits) and (dm.min_bits != dm.max_bits)) and
+                            sm.min_bits < dm.max_bits;
+                        if (!is_cwe195) return;
+                    } else if (dst_base == .f32_ty and sm.max_bits >= 32) {
+                        return;
+                    } else if (dst_base == .f64_ty and sm.max_bits >= 64) {
+                        return;
+                    }
+                } else if (src_base == .f64_ty and dst_base == .f32_ty) {
+                    return;
+                }
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+            },
+            .saturate => {
+                if (is_lossless) return;
+                if (((src_base.isIntegerPrimitive() or src_base.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                    (src_base == .f64_ty and dst_base == .f32_ty))
+                {
+                    return;
+                }
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+            },
+            .checked => {
+                if (is_lossless) return;
+                const is_ok = ((src_base.isIntegerPrimitive() or src_base.isFloatPrimitive()) and dst_base.isIntegerPrimitive()) or
+                    (src_base == .f64_ty and dst_base == .f32_ty) or
+                    (src_base.isIntegerPrimitive() and dst_base == .char_ty) or
+                    (src_base.isIntegerPrimitive() and dst_tag == .enum_ty and
+                        self.pool.getEnumBackingIntType(dst_base) != null);
+                if (is_ok) return;
+                try self.emitInvalidModalCastE0451(call_id, .none, src_base, dst_base, mc.cast_mode);
+            },
+        }
     }
 
     /// Synthesizes or checks `comptime { … }`, `comptime if …`, `comptime match …`, or `comptime expr` (`DR-05` §3.2).
@@ -33295,8 +37957,12 @@ pub const TypeChecker = struct {
         if (ast_node.rhs.tag == .node) {
             const then_id = NodeIndex.fromInt(ast_node.rhs.payload);
             if (folded_cond == null or folded_cond.? != 0) {
-                if (folded_cond == null) self.comptime_branch_guard_depth += 1;
+                if (folded_cond == null) {
+                    self.comptime_branch_guard_depth += 1;
+                    self.comptime_branch_depth += 1;
+                }
                 defer if (folded_cond == null) {
+                    self.comptime_branch_depth -= 1;
                     self.comptime_branch_guard_depth -= 1;
                 };
                 _ = try self.checkBlock(then_id, .unit_ty, false);
@@ -33346,9 +38012,13 @@ pub const TypeChecker = struct {
             return self.recordNodeType(if_node_id, mat_else);
         }
 
-        // Unfolded polymorphic `comptime if`: check both branches under `comptime_branch_guard_depth`:
+        // Unfolded polymorphic `comptime if`: check both branches under `comptime_branch_guard_depth` and `comptime_branch_depth`:
         self.comptime_branch_guard_depth += 1;
-        defer self.comptime_branch_guard_depth -= 1;
+        self.comptime_branch_depth += 1;
+        defer {
+            self.comptime_branch_depth -= 1;
+            self.comptime_branch_guard_depth -= 1;
+        }
 
         const then_ty = if (!expected_ty.isError())
             try self.checkBlock(then_id, expected_ty, false)
@@ -33695,6 +38365,14 @@ pub const TypeChecker = struct {
             (if (!es.ret_ty.isError() and !self.pool.getFlags(es.ret_ty).has_type_vars) es.ret_ty else .err_ty)
         else
             .err_ty;
+        const saved_closure_errdefer = self.pending_closure_errdefer_span;
+        const saved_closure_unsafe = self.unsafe_depth;
+        self.pending_closure_errdefer_span = null;
+        self.unsafe_depth = 0;
+        defer {
+            self.pending_closure_errdefer_span = saved_closure_errdefer;
+            self.unsafe_depth = saved_closure_unsafe;
+        }
         self.current_fn_ret_ty = target_ret_ty;
 
         const body_ty: TypeId = if (ast_node.rhs.tag == .node) blk: {
@@ -33705,6 +38383,17 @@ pub const TypeChecker = struct {
             }
             break :blk self.materializeUntypedType(try self.synthExpr(body_node));
         } else .unit_ty;
+        if (self.pending_closure_errdefer_span) |errdef_span| {
+            const ret_unw = self.pool.unwrapUnderlyingType(body_ty);
+            if (!ret_unw.isError() and self.pool.getTag(ret_unw) != .result_ty and self.pool.getTag(ret_unw) != .optional_ty) {
+                try self.emitDiagnosticSimple(
+                    .e0447_errdefer_in_infallible_fn,
+                    errdef_span,
+                    "`errdefer` is only permitted inside fallible functions or closures returning `T!E` or `T?` (`ADR-26E`)",
+                    "enclosing closure is infallible; use `defer` instead",
+                );
+            }
+        }
         if (is_outermost_closure_discard_scope) {
             try self.flushPendingIdentDiscards(closure_discard_start);
         }
@@ -33729,11 +38418,25 @@ pub const TypeChecker = struct {
                 cst_start + @max(@as(usize, cst_rec.subtree_size), 1),
                 self.cst_to_ast.len,
             );
+            var seen_extern_var_cap = false;
             for (self.cst_to_ast[cst_start..cst_end]) |mapped_ast| {
                 if (mapped_ast.isNone() or mapped_ast.asInt() >= self.node_symbols.len) continue;
-                const cap_sym_idx = self.node_symbols[mapped_ast.asInt()];
+                const cap_sym_idx = self.unwrapAliasSymbolIdx(self.node_symbols[mapped_ast.asInt()]);
                 if (cap_sym_idx.isNone()) continue;
                 const cap_sym = self.sym_table.getSymbol(cap_sym_idx).*;
+                if (!seen_extern_var_cap and !is_own_closure and
+                    cap_sym.kind == .extern_static_sym and cap_sym.flags.is_mut)
+                {
+                    if (!self.isAstInsideRawAddrOfInCst(mapped_ast, cst_start, cst_end)) {
+                        seen_extern_var_cap = true;
+                        try self.emitDiagnosticSimple(
+                            .e0455_invalid_extern_global_access,
+                            self.getAstNodeSpan(mapped_ast),
+                            "cannot capture or borrow mutable foreign `extern var` inside a non-`own` closure (`ADR-31D`)",
+                            "take `&raw` / `&raw mut` pointer before the closure or use an `own` closure with `unsafe`",
+                        );
+                    }
+                }
                 if ((cap_sym.kind == .local_let_sym or cap_sym.kind == .local_var_sym or
                     cap_sym.kind == .param_sym) and !cap_sym.scope_id.isNone())
                 {
@@ -33861,6 +38564,132 @@ pub const TypeChecker = struct {
         return false;
     }
 
+    /// Returns `true` if `val_id` is a payloadless `.None` / `Option[T].None` repeat initializer (`ADR-26E`).
+    fn isOptionNoneRepeatValue(self: *const TypeChecker, raw_val_id: NodeIndex, elem_ty: TypeId) bool {
+        const unw_elem = self.pool.unwrapUnderlyingType(elem_ty);
+        if (unw_elem.isError() or self.pool.getTag(unw_elem) != .optional_ty) return false;
+        var cur = raw_val_id;
+        var guard: u32 = 0;
+        while (guard < 8 and !cur.isNone() and cur.asInt() < self.ast_arena.countNodes()) : (guard += 1) {
+            const node = self.ast_arena.getNode(cur);
+            if (node.tag == .tuple_lit) {
+                const elems = self.getNodeExtraSlice(cur, false);
+                if (elems.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(cur),
+                )) {
+                    cur = NodeIndex.fromInt(elems[0]);
+                    continue;
+                }
+                return false;
+            }
+            if (node.tag == .contextual_variant) {
+                const var_tok = if (node.lhs.tag == .token)
+                    TokenIndex.fromInt(node.lhs.payload)
+                else
+                    node.main_token;
+                const var_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, var_tok);
+                return std.mem.eql(u8, var_name, "None") and self.getNodeExtraSlice(cur, true).len == 0;
+            }
+            if (node.tag == .field_access and node.rhs.tag == .token) {
+                const mem_name = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.token_buffer,
+                    TokenIndex.fromInt(node.rhs.payload),
+                );
+                return std.mem.eql(u8, mem_name, "None");
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /// Returns `true` if `expr_id` contains a `walrus_expr` belonging to the enclosing expression construct (`SW-035`),
+    /// stopping at nested constructs that open their own lexical/bounded child scopes.
+    fn exprContainsConstructWalrus(self: *const TypeChecker, expr_id: NodeIndex, depth: u32) bool {
+        if (depth >= 32 or expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const node = self.ast_arena.getNode(expr_id);
+        return switch (node.tag) {
+            .walrus_expr => true,
+            // Nested constructs that open their own scope:
+            .block,
+            .if_expr,
+            .while_stmt,
+            .for_stmt,
+            .loop_expr,
+            .match_expr,
+            .closure_expr,
+            .fmt_string_lit,
+            .call_expr,
+            .generic_call,
+            .method_call,
+            .incomplete_call,
+            .struct_lit,
+            .array_lit,
+            => false,
+            .tuple_lit => blk_tup: {
+                const elems = self.getNodeExtraSlice(expr_id, false);
+                const is_grouping = elems.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(expr_id),
+                );
+                if (!is_grouping) break :blk_tup false;
+                break :blk_tup self.exprContainsConstructWalrus(NodeIndex.fromInt(elems[0]), depth + 1);
+            },
+            .named_arg => node.lhs.tag == .node and
+                self.exprContainsConstructWalrus(NodeIndex.fromInt(node.lhs.payload), depth + 1),
+            .unary_expr,
+            .deref_expr,
+            .try_expr,
+            .await_expr,
+            .cast_expr,
+            .field_access,
+            .is_expr,
+            => node.lhs.tag == .node and
+                self.exprContainsConstructWalrus(NodeIndex.fromInt(node.lhs.payload), depth + 1),
+            .binary_expr, .pipe_expr, .range_expr => blk_bin: {
+                if (node.tag == .binary_expr and !node.main_token.isNone()) {
+                    const op_k = self.token_buffer.getToken(node.main_token).kind;
+                    if (op_k == .kw_or or op_k == .pipepipe) break :blk_bin false;
+                }
+                const has_l = node.lhs.tag == .node and
+                    self.exprContainsConstructWalrus(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+                if (has_l) break :blk_bin true;
+                if (node.tag == .binary_expr and !node.main_token.isNone()) {
+                    const op_k = self.token_buffer.getToken(node.main_token).kind;
+                    if (op_k == .kw_catch or op_k == .kw_orelse) break :blk_bin false;
+                }
+                break :blk_bin node.rhs.tag == .node and
+                    self.exprContainsConstructWalrus(NodeIndex.fromInt(node.rhs.payload), depth + 1);
+            },
+            .index_expr => blk_idx: {
+                if (node.lhs.tag == .node and
+                    self.exprContainsConstructWalrus(NodeIndex.fromInt(node.lhs.payload), depth + 1))
+                {
+                    break :blk_idx true;
+                }
+                if (node.rhs.tag == .node) {
+                    break :blk_idx self.exprContainsConstructWalrus(NodeIndex.fromInt(node.rhs.payload), depth + 1);
+                }
+                if (node.rhs.tag == .extra) {
+                    for (self.getNodeExtraSlice(expr_id, true)) |raw_idx| {
+                        if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_idx), depth + 1)) break :blk_idx true;
+                    }
+                }
+                break :blk_idx false;
+            },
+            .contextual_variant => blk_cv: {
+                for (self.getNodeExtraSlice(expr_id, true)) |raw_arg| {
+                    if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_arg), depth + 1)) break :blk_cv true;
+                }
+                break :blk_cv false;
+            },
+            else => false,
+        };
+    }
+
     /// Type-checks `[e_0, …, e_k]` or `[val; count]` array literals with optional expected element type and length.
     fn checkArrayLitWithElemType(
         self: *TypeChecker,
@@ -33868,10 +38697,6 @@ pub const TypeChecker = struct {
         expected_elem_ty: TypeId,
         expected_rhs_opt: ?u32,
     ) !TypeId {
-        const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
-        defer self.is_dominating_walrus_pos = saved_walrus;
-
         const elem_nodes = self.getNodeExtraSlice(expr_id, false);
         const has_expected_elem = !expected_elem_ty.isError();
         if (elem_nodes.len == 0) {
@@ -33881,12 +38706,17 @@ pub const TypeChecker = struct {
 
         const arr_cst = self.ast_arena.getCstOrigin(expr_id);
         if (elem_nodes.len == 2 and hasShallowSemicolonInArrayCst(self.cst_arena, self.token_buffer, arr_cst)) {
+            const saved_walrus = self.is_dominating_walrus_pos;
+            self.is_dominating_walrus_pos = false;
+            defer self.is_dominating_walrus_pos = saved_walrus;
+
             const val_id = NodeIndex.fromInt(elem_nodes[0]);
             const count_id = NodeIndex.fromInt(elem_nodes[1]);
             const resolved_elem_ty = if (has_expected_elem)
                 try self.checkExpr(val_id, expected_elem_ty)
             else
                 self.materializeUntypedType(try self.synthExpr(val_id));
+            const elem_final = if (has_expected_elem) expected_elem_ty else resolved_elem_ty;
 
             if (try self.findConstParamInExpr(count_id, 0)) |const_param_sym_idx| {
                 self.pure_comptime_depth += 1;
@@ -33901,8 +38731,13 @@ pub const TypeChecker = struct {
                     );
                     return self.recordNodeType(expr_id, .err_ty);
                 }
+                if (!elem_final.isError() and !self.pool.getFlags(elem_final).has_type_vars and
+                    !self.isCopyType(elem_final) and !self.isOptionNoneRepeatValue(val_id, elem_final))
+                {
+                    try self.emitGroupConstraintError(self.getAstNodeSpan(val_id), elem_final, .group_copy, false);
+                }
                 const sym_arr = try self.pool.internSymbolicArray(
-                    if (has_expected_elem) expected_elem_ty else resolved_elem_ty,
+                    elem_final,
                     self.sym_table.getSymbol(const_param_sym_idx).name,
                     false,
                 );
@@ -33927,11 +38762,39 @@ pub const TypeChecker = struct {
                 );
                 return self.recordNodeType(expr_id, .err_ty);
             }
+            if (count_val > 1 and !elem_final.isError() and !self.pool.getFlags(elem_final).has_type_vars and
+                !self.isCopyType(elem_final) and !self.isOptionNoneRepeatValue(val_id, elem_final))
+            {
+                try self.emitGroupConstraintError(self.getAstNodeSpan(val_id), elem_final, .group_copy, false);
+            }
             _ = expected_rhs_opt;
-            const elem_final = if (has_expected_elem) expected_elem_ty else resolved_elem_ty;
             const rep_ty = try self.pool.internArray(elem_final, @intCast(count_val), false);
             return self.recordNodeType(expr_id, rep_ty);
         }
+
+        var has_elem_walrus = false;
+        for (elem_nodes) |raw_elem| {
+            if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_elem), 0)) {
+                has_elem_walrus = true;
+                break;
+            }
+        }
+        const saved_scope = self.current_scope;
+        const arr_scope = if (has_elem_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_scope;
+        self.current_scope = arr_scope;
+        defer self.current_scope = saved_scope;
+        const saved_walrus = self.is_dominating_walrus_pos;
+        self.is_dominating_walrus_pos = has_elem_walrus;
+        defer self.is_dominating_walrus_pos = saved_walrus;
 
         const elem_ty = if (has_expected_elem) blk_exp: {
             for (elem_nodes) |raw_elem| {
@@ -33947,12 +38810,16 @@ pub const TypeChecker = struct {
             }
             break :blk_inf first_ty;
         };
+        if (has_elem_walrus) {
+            try self.checkScopeUnusedAndMutBindings(arr_scope);
+        }
         const arr_ty = try self.pool.internArray(elem_ty, @intCast(elem_nodes.len), false);
         return self.recordNodeType(expr_id, arr_ty);
     }
 
     /// Resolves the synthesized `TypeId` of a standalone `f"…"` / `f#"…"#` (`cx.str.String` when mounted, else `str`).
     fn resolveDefaultFmtStringType(self: *TypeChecker, expr_id: NodeIndex) !TypeId {
+        if (self.pure_comptime_depth > 0) return .str_ty;
         if (self.sym_table.lookupCxSubmoduleType(self.interner, "str", "String")) |cx_str_ty| {
             const unwrapped = self.pool.unwrapUnderlyingType(cx_str_ty);
             const str_node = self.pool.getNode(unwrapped);
@@ -34258,6 +39125,18 @@ pub const TypeChecker = struct {
             nested_holes_list.deinit(self.allocator);
         }
 
+        // `SW-035`: Open one shared `.condition_scope` spanning all holes `0..H-1` of this `f"…"` literal:
+        const saved_fmt_outer_scope = self.current_scope;
+        const fmt_scope = try self.sym_table.scope_arena.allocScope(
+            .condition_scope,
+            saved_fmt_outer_scope,
+            .NONE,
+            self.file_id,
+            .{},
+        );
+        self.current_scope = fmt_scope;
+        defer self.current_scope = saved_fmt_outer_scope;
+
         var scan_pos: usize = 0;
         while (scanNextInterpolationSegmentMode(body, scan_pos, hash_count > 0)) |seg| {
             scan_pos = seg.after_close;
@@ -34380,6 +39259,7 @@ pub const TypeChecker = struct {
             var hole_dots_list: std.ArrayListUnmanaged(InterpHoleDotInfo) = .empty;
             defer hole_dots_list.deinit(self.allocator);
 
+            const fmt_members_before = self.sym_table.getScopeMembers(fmt_scope).len;
             if (sub_ast.countNodes() > 1) {
                 var sub_checker = try TypeChecker.init(
                     self.allocator,
@@ -34394,7 +39274,8 @@ pub const TypeChecker = struct {
                     &sub_diags,
                 );
                 defer sub_checker.deinit();
-                sub_checker.current_scope = self.current_scope;
+                sub_checker.current_scope = fmt_scope;
+                sub_checker.is_dominating_walrus_pos = true;
                 sub_checker.current_fn_ret_ty = self.current_fn_ret_ty;
                 sub_checker.defer_depth = self.defer_depth;
                 sub_checker.unsafe_depth = self.unsafe_depth;
@@ -34413,12 +39294,41 @@ pub const TypeChecker = struct {
                     );
                     const fn_node = sub_ast.getNode(NodeIndex.fromInt(root_items[0]));
                     if (fn_node.rhs.tag == .node) {
-                        const raw_hole_ty = try sub_checker.checkBlock(
-                            NodeIndex.fromInt(fn_node.rhs.payload),
-                            .err_ty,
-                            false,
-                        );
-                        hole_ty = sub_checker.materializeUntypedType(raw_hole_ty);
+                        const block_id = NodeIndex.fromInt(fn_node.rhs.payload);
+                        const block_node = sub_ast.getNode(block_id);
+                        const block_stmts = sub_checker.getNodeExtraSlice(block_id, false);
+                        if (block_stmts.len == 0 and block_node.rhs.tag == .node) {
+                            const hole_expr_ast_id = NodeIndex.fromInt(block_node.rhs.payload);
+                            const raw_hole_ty = try sub_checker.synthExpr(hole_expr_ast_id);
+                            hole_ty = sub_checker.materializeUntypedType(raw_hole_ty);
+                            if (sub_checker.findRootExternStaticPlace(hole_expr_ast_id)) |ext_idx| {
+                                if (self.sym_table.getSymbol(ext_idx).flags.is_mut) {
+                                    const hole_err_span = Span.init(
+                                        self.file_id,
+                                        @min(tok_span.start_byte + hole_expr_rel_base, tok_span.end_byte),
+                                        @min(
+                                            tok_span.start_byte + hole_expr_rel_base +
+                                                @max(@as(u32, @intCast(seg.expr_end - seg.expr_start)), 1),
+                                            tok_span.end_byte,
+                                        ),
+                                    );
+                                    try self.emitDiagnosticSimple(
+                                        .e0455_invalid_extern_global_access,
+                                        hole_err_span,
+                                        "cannot format mutable foreign `extern var` directly in `f\"…\"` " ++
+                                            "because formatting borrows `&T` (`ADR-31D`)",
+                                        "copy the `extern var` value into a local variable inside `unsafe` first",
+                                    );
+                                }
+                            }
+                        } else {
+                            const raw_hole_ty = try sub_checker.checkBlock(
+                                block_id,
+                                .err_ty,
+                                false,
+                            );
+                            hole_ty = sub_checker.materializeUntypedType(raw_hole_ty);
+                        }
                     }
                 }
                 const extracted_st_ptr = try self.allocator.create(BodySemanticSideTables);
@@ -34663,6 +39573,23 @@ pub const TypeChecker = struct {
             }
 
             const base_in_file: u32 = tok_span.start_byte + hole_expr_rel_base;
+            const fmt_members_now = self.sym_table.getScopeMembers(fmt_scope);
+            if (fmt_members_now.len > fmt_members_before) {
+                for (fmt_members_now[fmt_members_before..]) |added_sym_idx| {
+                    const added_sym = self.sym_table.getSymbolMut(added_sym_idx);
+                    if (added_sym.decl_span.start_byte >= prefix_u32 and
+                        added_sym.decl_span.start_byte < expr_end_in_wrapped)
+                    {
+                        const rebased_start = base_in_file + (added_sym.decl_span.start_byte - prefix_u32);
+                        const span_len = added_sym.decl_span.end_byte -| added_sym.decl_span.start_byte;
+                        added_sym.decl_span = Span.init(
+                            self.file_id,
+                            @min(rebased_start, tok_span.end_byte),
+                            @min(rebased_start + @max(span_len, 1), tok_span.end_byte),
+                        );
+                    }
+                }
+            }
             if (self.diagnostic_sink) |main_sink| {
                 for (sub_diags.asSlice()) |sub_diag| {
                     if (sub_diag.severity != .err) continue;
@@ -34740,6 +39667,7 @@ pub const TypeChecker = struct {
             nested_holes_list.clearRetainingCapacity();
         }
 
+        try self.checkScopeUnusedAndMutBindings(fmt_scope);
         if (holes_list.items.len > 0 or is_fmt_args_target) {
             try self.recordStringInterpMeta(
                 expr_id,
@@ -35127,7 +40055,142 @@ pub const TypeChecker = struct {
         return true;
     }
 
-    /// Enforces `unsafe` on `extern static mut` and unannotated (non-`@trusted`) `extern static` accesses (`DR-10` §2.3).
+    /// Walks `.field_access`, `.index_expr`, and 1-element `.tuple_lit` to find a root `.extern_static_sym` place (`ADR-31D`).
+    fn findRootExternStaticPlace(self: *const TypeChecker, raw_place_id: NodeIndex) ?SymbolIndex {
+        var cur = raw_place_id;
+        var steps: u32 = 0;
+        while (steps < 32 and !cur.isNone() and cur.asInt() < self.ast_arena.countNodes()) : (steps += 1) {
+            const node = self.ast_arena.getNode(cur);
+            switch (node.tag) {
+                .deref_expr => return null,
+                .tuple_lit => {
+                    const elems = self.getNodeExtraSlice(cur, false);
+                    if (elems.len == 1 and !hasShallowCommaInTupleCst(
+                        self.cst_arena,
+                        self.token_buffer,
+                        self.ast_arena.getCstOrigin(cur),
+                    )) {
+                        cur = NodeIndex.fromInt(elems[0]);
+                        continue;
+                    }
+                    return null;
+                },
+                .field_access, .index_expr => {
+                    if (node.lhs.tag != .node) return null;
+                    const base_id = NodeIndex.fromInt(node.lhs.payload);
+                    if (base_id.asInt() < self.node_types.len) {
+                        const base_ty = self.pool.unwrapUnderlyingType(self.node_types[base_id.asInt()]);
+                        if (!base_ty.isError()) {
+                            const base_tag = self.pool.getTag(base_ty);
+                            if (base_tag == .ref_ty or base_tag == .mut_ref_ty or
+                                base_tag == .raw_ptr_ty or base_tag == .slice_ty or base_tag == .soa_slice_ty)
+                            {
+                                return null;
+                            }
+                        }
+                    }
+                    cur = base_id;
+                    continue;
+                },
+                .ident_expr, .path_expr => {
+                    if (cur.asInt() >= self.node_symbols.len) return null;
+                    const sym_idx = self.unwrapAliasSymbolIdx(self.node_symbols[cur.asInt()]);
+                    if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.symbols.items.len) return null;
+                    if (self.sym_table.getSymbol(sym_idx).kind == .extern_static_sym) return sym_idx;
+                    return null;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Emits `E0455` and returns `true` if `place_id` forms a safe MVS `&` / `&mut` borrow of a mutable `extern var` (`ADR-31D`).
+    fn rejectExternVarSafeBorrow(self: *TypeChecker, place_id: NodeIndex, span: Span) !bool {
+        const ext_sym_idx = self.findRootExternStaticPlace(place_id) orelse return false;
+        const ext_sym = self.sym_table.getSymbol(ext_sym_idx).*;
+        if (!ext_sym.flags.is_mut) return false;
+        try self.emitDiagnosticSimple(
+            .e0455_invalid_extern_global_access,
+            span,
+            "cannot form safe MVS `&` or `&mut` reference to mutable foreign `extern var` (`ADR-31D`)",
+            "use `&raw` / `&raw mut` raw pointers or copy a `Copy` value inside `unsafe`",
+        );
+        return true;
+    }
+
+    /// Emits `E0455` and returns `true` if `place_id` mutates or takes `&mut` / `&raw mut` of an immutable `extern let` (`ADR-31D`).
+    fn rejectExternLetMutation(self: *TypeChecker, place_id: NodeIndex, span: Span) !bool {
+        const ext_sym_idx = self.findRootExternStaticPlace(place_id) orelse return false;
+        const ext_sym = self.sym_table.getSymbol(ext_sym_idx).*;
+        if (ext_sym.flags.is_mut) return false;
+        try self.emitDiagnosticSimple(
+            .e0455_invalid_extern_global_access,
+            span,
+            "cannot mutate or take mutable pointer/reference to immutable foreign `extern let` (`ADR-31D`)",
+            "declare as `extern \"C\" { var …; }` if the foreign global is mutable",
+        );
+        return true;
+    }
+
+    /// Returns `true` if `target_ast` lies inside a `&raw` / `&raw mut` `.unary_expr` within `[cst_start .. cst_end)`.
+    fn isAstInsideRawAddrOfInCst(
+        self: *const TypeChecker,
+        target_ast: NodeIndex,
+        cst_start: usize,
+        cst_end: usize,
+    ) bool {
+        const target_cst = self.ast_arena.getCstOrigin(target_ast);
+        if (target_cst.isNone()) return false;
+        const t_pos: usize = target_cst.asInt();
+        var cur = cst_start;
+        while (cur < cst_end and cur <= t_pos) : (cur += 1) {
+            const mapped = self.cst_to_ast[cur];
+            if (mapped.isNone() or mapped == target_ast or mapped.asInt() >= self.ast_arena.countNodes()) continue;
+            const m_node = self.ast_arena.getNode(mapped);
+            if (m_node.tag == .unary_expr and !m_node.main_token.isNone() and
+                self.token_buffer.getToken(m_node.main_token).kind == .amp)
+            {
+                const sub_rec = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                const sub_end = cur + @max(@as(usize, sub_rec.subtree_size), 1);
+                if (t_pos >= cur and t_pos < sub_end) {
+                    const mod = self.classifyAmpUnaryModifier(CstNodeIndex.fromInt(@intCast(cur)));
+                    if (mod == .raw_const or mod == .raw_mut) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Emits `E0449` when contextual `.null` is checked or matched against a non-raw-pointer `target_ty` (`ADR-31A`).
+    fn emitInvalidContextualNullE0449(self: *TypeChecker, span: Span, target_ty: TypeId) !void {
+        var ty_buf: [96]u8 = undefined;
+        const ty_str = if (!target_ty.isError())
+            self.pool.formatType(target_ty, self.sym_table, &ty_buf)
+        else
+            "unannotated context";
+        const target_tag = if (!target_ty.isError()) self.pool.getTag(target_ty) else .primitive;
+        const help_label = if (target_tag == .optional_ty)
+            "use `.None` for optional `T?` values; `.null` is exclusively for `*T` / `*mut T`"
+        else if (target_tag == .ref_ty or target_tag == .mut_ref_ty)
+            "safe MVS references `&T` / `&mut T` are non-null by construction; use `*T` or `(&T)?`"
+        else
+            "contextual `.null` requires an expected `*T` or `*mut T` raw pointer type (or write `(*T).null`)";
+        var msg_buf: [220]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &msg_buf,
+            "contextual `.null` is only valid for nullable raw pointers `*T` and `*mut T`, found `{s}` (`ADR-31A`)",
+            .{ty_str},
+        ) catch "contextual `.null` is only valid for nullable raw pointers `*T` and `*mut T`";
+        try self.emitDiagnosticSimple(
+            .e0449_invalid_contextual_null,
+            span,
+            msg,
+            help_label,
+        );
+    }
+
+    /// Enforces `unsafe` and `T: Copy` on `extern var` and unannotated (non-`@trusted`) `extern let` accesses (`ADR-31D`, `E0455`).
     fn checkExternStaticAccess(self: *TypeChecker, expr_id: NodeIndex, sym_idx: SymbolIndex) !void {
         if (sym_idx.isNone() or self.is_in_raw_addr_of) return;
         const resolved_idx = self.unwrapAliasSymbolIdx(sym_idx);
@@ -35139,31 +40202,62 @@ pub const TypeChecker = struct {
             try self.emitDiagnosticSimple(
                 .e0503_forbidden_comptime_operation,
                 self.getAstNodeSpan(expr_id),
-                "cannot access foreign `extern static` variable during `comptime` evaluation",
+                "cannot access foreign `extern` `let`/`var` global during `comptime` evaluation",
                 "foreign linker global is unavailable at compile time",
             );
             return;
         }
-        if (self.unsafe_depth > 0) return;
 
-        const is_trusted = if (self.sym_table.getFfiContract(resolved_idx)) |contract|
-            (contract.is_trusted and !contract.is_unsafe_extern)
-        else
-            false;
-        if (sym.flags.is_mut) {
-            try self.emitDiagnosticSimple(
-                .e0324_package_capability_violation,
-                self.getAstNodeSpan(expr_id),
-                "accessing mutable foreign `extern static mut` requires an `unsafe` block or `unsafe fn`",
-                "mutable foreign static accessed outside `unsafe` context",
-            );
-        } else if (!is_trusted) {
-            try self.emitDiagnosticSimple(
-                .e0324_package_capability_violation,
-                self.getAstNodeSpan(expr_id),
-                "reading untrusted foreign `extern static` requires an `unsafe` block or `@trusted` contract",
-                "foreign static accessed outside `unsafe` context",
-            );
+        const is_trusted = !sym.flags.is_mut and (sym.extra_flags.is_trusted_ffi or
+            (if (self.sym_table.getFfiContract(resolved_idx)) |contract|
+                (contract.is_trusted and !contract.is_unsafe_extern)
+            else
+                false));
+
+        if (self.unsafe_depth == 0) {
+            if (sym.flags.is_mut) {
+                try self.emitDiagnosticSimple(
+                    .e0455_invalid_extern_global_access,
+                    self.getAstNodeSpan(expr_id),
+                    "accessing mutable foreign `extern var` requires an `unsafe` block or `unsafe fn` (`ADR-31D`)",
+                    "mutable foreign global accessed outside `unsafe` context",
+                );
+                return;
+            } else if (!is_trusted) {
+                try self.emitDiagnosticSimple(
+                    .e0455_invalid_extern_global_access,
+                    self.getAstNodeSpan(expr_id),
+                    "reading untrusted foreign `extern let` requires an `unsafe` block or `@trusted` contract (`ADR-31D`)",
+                    "foreign global accessed outside `unsafe` context",
+                );
+                return;
+            }
+        }
+
+        // `ADR-31D`: Direct by-value read of `extern var b: T` requires `T: Copy` (unless `b` is the write LHS):
+        if (sym.flags.is_mut and expr_id != self.active_simple_assign_lhs and
+            expr_id != self.active_assign_write_lhs and
+            !sym.type_id.isError() and !self.isCopyType(sym.type_id))
+        {
+            // Check whether `expr_id` is inside the active write LHS (`b.field = val;` or `b[i] = val;`):
+            var is_within_write_lhs = false;
+            if (!self.active_assign_write_lhs.isNone()) {
+                const w_span = self.getAstSubtreeSpan(self.active_assign_write_lhs);
+                const e_span = self.getAstNodeSpan(expr_id);
+                if (w_span.file_id == e_span.file_id and
+                    e_span.start_byte >= w_span.start_byte and e_span.end_byte <= w_span.end_byte)
+                {
+                    is_within_write_lhs = true;
+                }
+            }
+            if (!is_within_write_lhs) {
+                try self.emitDiagnosticSimple(
+                    .e0455_invalid_extern_global_access,
+                    self.getAstNodeSpan(expr_id),
+                    "reading mutable foreign `extern var` by value requires `T: Copy` (`ADR-31D`); use `&raw` / `&raw mut` pointer operations",
+                    "non-`Copy` mutable foreign global cannot be moved or shallow-copied by value",
+                );
+            }
         }
     }
 
@@ -35470,8 +40564,33 @@ pub const TypeChecker = struct {
         expr_id: NodeIndex,
         expected_ty: TypeId,
     ) !TypeId {
+        var has_arg_walrus = false;
+        for (self.getNodeExtraSlice(expr_id, true)) |raw_arg_id| {
+            if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(NodeIndex.fromInt(raw_arg_id)), 0)) {
+                has_arg_walrus = true;
+                break;
+            }
+        }
+        const saved_outer_scope = self.current_scope;
+        const var_arg_scope: ScopeId = if (has_arg_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_outer_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_outer_scope;
+        self.current_scope = var_arg_scope;
+        defer {
+            if (has_arg_walrus) {
+                self.checkScopeUnusedAndMutBindings(var_arg_scope) catch {};
+            }
+            self.current_scope = saved_outer_scope;
+        }
         const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
+        self.is_dominating_walrus_pos = has_arg_walrus;
         defer self.is_dominating_walrus_pos = saved_walrus;
 
         const expr_node = self.ast_arena.getNode(expr_id);
@@ -35495,6 +40614,24 @@ pub const TypeChecker = struct {
             }
         }
         try self.rejectNamedArgsInRawSlice(arg_nodes);
+
+        const unwrapped_exp_null = self.pool.unwrapUnderlyingType(expected_ty);
+        if (std.mem.eql(u8, var_name, "null")) {
+            if (self.pool.getTag(unwrapped_exp_null) == .raw_ptr_ty) {
+                if (arg_nodes.len > 0) {
+                    for (arg_nodes) |raw_arg| {
+                        _ = try self.synthExpr(self.unwrapCallArgExpr(NodeIndex.fromInt(raw_arg)));
+                    }
+                    try self.emitTypeMismatch(self.getAstNodeSpan(expr_id), expected_ty, .unit_ty);
+                }
+                return self.recordNodeType(expr_id, expected_ty);
+            }
+            for (arg_nodes) |raw_arg| {
+                _ = try self.synthExpr(self.unwrapCallArgExpr(NodeIndex.fromInt(raw_arg)));
+            }
+            try self.emitInvalidContextualNullE0449(self.getAstNodeSpan(expr_id), unwrapped_exp_null);
+            return self.recordNodeType(expr_id, .err_ty);
+        }
 
         const exp_node = self.pool.getNode(expected_ty);
         switch (exp_node.tag) {
@@ -36120,6 +41257,27 @@ pub const TypeChecker = struct {
             return struct_ty;
         }
         const struct_node = self.pool.getNode(unwrapped_struct_ty);
+        if (struct_node.tag == .struct_ty and enum_variant_field_scope.isNone()) {
+            const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(struct_node.rhs)).*;
+            if (st_sym.sym_extra_flags.is_tuple_struct) {
+                var tup_msg_buf: [200]u8 = undefined;
+                const tup_msg = std.fmt.bufPrint(
+                    &tup_msg_buf,
+                    "tuple struct `{s}` cannot be constructed with braced `{{ … }}` syntax (`ADR-31C`); use `{s}(…)`",
+                    .{ st_sym.name_text, st_sym.name_text },
+                ) catch "tuple struct cannot be constructed with `{ … }` syntax; use positional `(…)` constructor";
+                try self.emitDiagnosticSimple(
+                    .e0401_type_mismatch,
+                    self.getAstNodeSpan(expr_id),
+                    tup_msg,
+                    "construct tuple struct with positional call syntax",
+                );
+                for (self.getNodeExtraSlice(expr_id, true)) |raw_val| {
+                    _ = try self.synthExpr(NodeIndex.fromInt(raw_val));
+                }
+                return .err_ty;
+            }
+        }
         const target_scope: ScopeId = if (!enum_variant_field_scope.isNone())
             enum_variant_field_scope
         else if (struct_node.tag == .struct_ty or
@@ -36192,8 +41350,29 @@ pub const TypeChecker = struct {
             }
         }
 
+        var has_field_walrus = false;
+        for (field_exprs) |raw_val| {
+            if (self.exprContainsConstructWalrus(NodeIndex.fromInt(raw_val), 0)) {
+                has_field_walrus = true;
+                break;
+            }
+        }
+        const saved_st_lit_scope = self.current_scope;
+        const st_lit_scope = if (has_field_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_st_lit_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_st_lit_scope;
+        self.current_scope = st_lit_scope;
+        defer self.current_scope = saved_st_lit_scope;
+
         const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
+        self.is_dominating_walrus_pos = has_field_walrus;
         defer self.is_dominating_walrus_pos = saved_walrus;
 
         const explicit_field_count: usize = if (has_dotdot_rest)
@@ -36211,6 +41390,7 @@ pub const TypeChecker = struct {
         for (field_exprs[0..explicit_field_count], 0..) |raw_val_expr, i| {
             const val_expr_id = NodeIndex.fromInt(raw_val_expr);
             var expected_field_ty: TypeId = .err_ty;
+            var matched_field_sym: SymbolIndex = .none;
             if (!target_scope.isNone() and i < field_name_tokens.items.len) {
                 const f_tok = field_name_tokens.items[i];
                 const f_span = self.token_buffer.getTokenSpan(self.file_id, f_tok);
@@ -36223,6 +41403,7 @@ pub const TypeChecker = struct {
                     NamespaceMask.VALUE_ONLY,
                 )) {
                     .found => |f_sym_idx| {
+                        matched_field_sym = f_sym_idx;
                         self.sym_table.markTargetScopeSymbolUsed(self.current_scope, f_sym_idx);
                         try mentioned_fields.put(self.allocator, f_sym_idx.asInt(), {});
                         const val_span = self.getAstNodeSpan(val_expr_id);
@@ -36242,6 +41423,7 @@ pub const TypeChecker = struct {
                         );
                     },
                     .private_error => |priv_idx| {
+                        matched_field_sym = priv_idx;
                         try mentioned_fields.put(self.allocator, priv_idx.asInt(), {});
                         if (self.diagnostic_sink) |sink| {
                             try symbol_resolver.emitFieldVisibilityDiagnostic(
@@ -36293,6 +41475,7 @@ pub const TypeChecker = struct {
                 } else {
                     _ = try self.checkExpr(val_expr_id, expected_field_ty);
                 }
+                try self.validateNonNullFieldWrite(matched_field_sym, val_expr_id);
             } else {
                 _ = try self.synthExpr(val_expr_id);
             }
@@ -36481,6 +41664,9 @@ pub const TypeChecker = struct {
                     "field has no default value and must be initialized",
                 );
             }
+        }
+        if (has_field_walrus) {
+            try self.checkScopeUnusedAndMutBindings(st_lit_scope);
         }
         return struct_ty;
     }
@@ -36796,6 +41982,9 @@ pub const TypeChecker = struct {
                     },
                     .raw_mut => {
                         try self.checkGuardOrErrdeferMutationAllowed(inner_id, self.getAstNodeSpan(expr_id));
+                        if (try self.rejectExternLetMutation(inner_id, self.getAstNodeSpan(expr_id))) {
+                            return self.pool.internRawPtr(operand_ty, true);
+                        }
                         self.markRootPlaceMutated(inner_id);
                         if (should_check_place) {
                             if (!self.isAssignablePlace(inner_id)) {
@@ -36818,6 +42007,12 @@ pub const TypeChecker = struct {
                     },
                     .out_ref => {
                         try self.checkGuardOrErrdeferMutationAllowed(inner_id, self.getAstNodeSpan(expr_id));
+                        if (try self.rejectExternVarSafeBorrow(inner_id, self.getAstNodeSpan(expr_id))) {
+                            return self.pool.internOutRef(operand_ty);
+                        }
+                        if (try self.rejectExternLetMutation(inner_id, self.getAstNodeSpan(expr_id))) {
+                            return self.pool.internOutRef(operand_ty);
+                        }
                         self.markRootPlaceMutated(inner_id);
                         if (should_check_place and
                             (!self.isAssignablePlace(inner_id) or !self.isMutableAssignablePlace(inner_id)))
@@ -36836,8 +42031,14 @@ pub const TypeChecker = struct {
                     },
                     .normal_ref => {
                         const is_mut = self.hasDirectMutLeafAfterAmp(expr_cst);
+                        if (try self.rejectExternVarSafeBorrow(inner_id, self.getAstNodeSpan(expr_id))) {
+                            return self.pool.internRef(operand_ty, is_mut);
+                        }
                         if (is_mut) {
                             try self.checkGuardOrErrdeferMutationAllowed(inner_id, self.getAstNodeSpan(expr_id));
+                            if (try self.rejectExternLetMutation(inner_id, self.getAstNodeSpan(expr_id))) {
+                                return self.pool.internRef(operand_ty, true);
+                            }
                             self.markRootPlaceMutated(inner_id);
                         }
                         if (is_mut and should_check_place and
@@ -37225,6 +42426,131 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// Resolves nominal `lhs | rhs` and `lhs |= rhs` against a visible inherent `merge` method (`STD-08`).
+    fn tryCheckNominalMergePipe(
+        self: *TypeChecker,
+        site_node_id: NodeIndex,
+        lhs_id: NodeIndex,
+        lhs_ty: TypeId,
+        rhs_id: NodeIndex,
+        is_compound_assign: bool,
+    ) !?TypeId {
+        const unwrapped_raw_lhs = self.pool.unwrapUnderlyingType(lhs_ty);
+        const lhs_base = self.pool.unwrapUnderlyingType(self.unwrapRefType(unwrapped_raw_lhs));
+        const lhs_node = self.pool.getNode(lhs_base);
+        if (lhs_node.tag != .struct_ty and lhs_node.tag != .enum_ty and lhs_node.tag != .bit_field_ty) {
+            return null;
+        }
+        const owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(lhs_node.rhs)).*;
+        if (owner_sym.target_scope.isNone()) return null;
+        const merge_sym_id = self.interner.lookup("merge") orelse return null;
+
+        switch (self.sym_table.lookupInTargetScope(
+            owner_sym.target_scope,
+            self.current_scope,
+            merge_sym_id,
+            NamespaceMask.VALUE_ONLY,
+        )) {
+            .found => |raw_merge_idx| {
+                const merge_idx = self.unwrapAliasSymbolIdx(raw_merge_idx);
+                if (merge_idx.isNone() or self.sym_table.getSymbol(merge_idx).kind != .fn_sym) return null;
+                try self.resolveFnSignatureSymbol(merge_idx);
+                const merge_fn_ty = try self.substituteNominalMemberType(
+                    lhs_base,
+                    self.sym_table.getSymbol(merge_idx).type_id,
+                );
+                const sig = self.pool.getFnSignatureView(self.pool.unwrapUnderlyingType(merge_fn_ty)) orelse return null;
+                if (sig.paramCount() != 2) return null;
+
+                const p0_ty = self.pool.unwrapUnderlyingType(sig.getParamType(0));
+                const p0_tag = self.pool.getTag(p0_ty);
+                const p0_mode = sig.getParamMode(0);
+                const raw_lhs_tag = self.pool.getTag(unwrapped_raw_lhs);
+                if ((p0_tag == .ref_ty or p0_tag == .mut_ref_ty or p0_mode == .inout_mode) and
+                    raw_lhs_tag != .ref_ty and raw_lhs_tag != .mut_ref_ty)
+                {
+                    _ = try self.rejectExternVarSafeBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+                    try self.checkAlignedPlaceBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+                    if ((p0_tag == .mut_ref_ty or p0_mode == .inout_mode) and !is_compound_assign and
+                        !self.isMutableAssignablePlace(lhs_id))
+                    {
+                        try self.emitDiagnosticSimple(
+                            .e0305_exclusivity_violation,
+                            self.getAstNodeSpan(lhs_id),
+                            "`merge` requires a mutable `&mut` receiver",
+                            "declare receiver with `var` to mutate in place",
+                        );
+                    }
+                } else if (p0_mode == .sink_mode) {
+                    try self.verifyCallSiteOwnArgument(lhs_id, lhs_ty);
+                }
+
+                _ = try self.checkExpr(rhs_id, sig.getParamType(1));
+                self.sym_table.markTargetScopeSymbolUsed(self.current_scope, raw_merge_idx);
+                self.recordNodeSymbol(site_node_id, merge_idx);
+                return sig.ret_ty;
+            },
+            .private_error => |priv_idx| {
+                if (self.diagnostic_sink) |sink| {
+                    try symbol_resolver.emitPrivateAccessDiagnostic(
+                        sink,
+                        self.sym_table.getSymbol(priv_idx),
+                        self.getAstNodeSpan(site_node_id),
+                    );
+                }
+                _ = try self.synthExpr(rhs_id);
+                return .err_ty;
+            },
+            .not_found => return null,
+        }
+    }
+
+    /// Extracted element type and shape metadata for `[T; N]` / `&[T; N]` / `&[T]` structural `==` / `!=` (`ADR-26F`).
+    const SeqEqOperandView = struct {
+        /// Element `TypeId`.
+        elem_ty: TypeId,
+        /// Fixed array length when the operand unwraps to `[T; N]` (`null` when dynamic `[T]`).
+        fixed_len: ?u32,
+        /// `true` when the operand is a direct `[T; N]` value (not behind `&` / `&mut`).
+        is_direct_array_val: bool,
+    };
+
+    /// Classifies `ty` when it is `[T; N]`, `[T]`, `&[mut] [T; N]`, or `&[mut] [T]` for `==` / `!=` (`ADR-26F`).
+    fn classifySeqEqOperand(self: *const TypeChecker, ty: TypeId) ?SeqEqOperandView {
+        const under = self.pool.unwrapUnderlyingType(ty);
+        const node = self.pool.getNode(under);
+        switch (node.tag) {
+            .array_ty => return .{
+                .elem_ty = TypeId.fromInt(node.lhs),
+                .fixed_len = if ((node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0) node.rhs else null,
+                .is_direct_array_val = true,
+            },
+            .slice_ty => return .{
+                .elem_ty = TypeId.fromInt(node.lhs),
+                .fixed_len = null,
+                .is_direct_array_val = false,
+            },
+            .ref_ty, .mut_ref_ty => {
+                const inner = self.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
+                const inner_node = self.pool.getNode(inner);
+                return switch (inner_node.tag) {
+                    .array_ty => .{
+                        .elem_ty = TypeId.fromInt(inner_node.lhs),
+                        .fixed_len = if ((inner_node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) == 0) inner_node.rhs else null,
+                        .is_direct_array_val = false,
+                    },
+                    .slice_ty => .{
+                        .elem_ty = TypeId.fromInt(inner_node.lhs),
+                        .fixed_len = null,
+                        .is_direct_array_val = false,
+                    },
+                    else => null,
+                };
+            },
+            else => return null,
+        }
+    }
+
     /// Synthesizes a binary infix expression, enforcing `distinct` isolation (`E0405`), `expr is Pattern`, and `catch`.
     fn synthBinaryExpr(self: *TypeChecker, expr_id: NodeIndex) !TypeId {
         return self.synthOrCheckBinaryExpr(expr_id, .err_ty);
@@ -37257,18 +42583,46 @@ pub const TypeChecker = struct {
         }
 
         if (op_kind == .kw_and) {
+            const is_outer_standalone_and = !was_direct_pos and
+                !self.is_in_standalone_and_walrus and
+                self.exprContainsConstructWalrus(expr_id, 0);
+            const saved_scope = self.current_scope;
+            const and_scope = if (is_outer_standalone_and)
+                try self.sym_table.scope_arena.allocScope(
+                    .condition_scope,
+                    saved_scope,
+                    .NONE,
+                    self.file_id,
+                    .{},
+                )
+            else
+                saved_scope;
+            self.current_scope = and_scope;
+            defer self.current_scope = saved_scope;
+
+            const saved_standalone_and = self.is_in_standalone_and_walrus;
+            if (is_outer_standalone_and) self.is_in_standalone_and_walrus = true;
+            defer self.is_in_standalone_and_walrus = saved_standalone_and;
+
+            const saved_rhs_walrus = self.is_dominating_walrus_pos;
+            if (is_outer_standalone_and or self.is_in_standalone_and_walrus) {
+                self.is_dominating_walrus_pos = true;
+            }
+            defer self.is_dominating_walrus_pos = saved_rhs_walrus;
+
             const saved_and = self.has_following_and_conjunct;
             self.has_following_and_conjunct = true;
             const and_lhs_ty = try self.checkExpr(lhs_id, .bool_ty);
             self.has_following_and_conjunct = saved_and;
-            const saved_rhs_walrus = self.is_dominating_walrus_pos;
-            if (!was_direct_pos) {
+            if (!was_direct_pos and !self.is_in_standalone_and_walrus) {
                 self.is_dominating_walrus_pos = false;
             }
-            defer self.is_dominating_walrus_pos = saved_rhs_walrus;
             const and_rhs_ty = try self.checkExpr(rhs_id, .bool_ty);
             if (!and_lhs_ty.isError() and !and_rhs_ty.isError()) {
                 try self.checkIdenticalBinaryOperandsW0414(expr_id, op_kind, lhs_id, rhs_id, .bool_ty);
+            }
+            if (is_outer_standalone_and) {
+                try self.checkScopeUnusedAndMutBindings(and_scope);
             }
             return .bool_ty;
         }
@@ -37298,7 +42652,29 @@ pub const TypeChecker = struct {
 
         var lhs_ty: TypeId = .err_ty;
         var rhs_ty: TypeId = .err_ty;
-        if (is_lhs_ctx_var and !is_rhs_ctx_var) {
+        if (op_kind == .pipe and !is_lhs_ctx_var) {
+            lhs_ty = if (has_numeric_expected and self.isTopDownNumericOperand(lhs_id))
+                try self.checkExpr(lhs_id, expected_ty)
+            else
+                try self.synthExpr(lhs_id);
+            if (!lhs_ty.isError()) {
+                if (try self.tryCheckNominalMergePipe(expr_id, lhs_id, lhs_ty, rhs_id, false)) |merge_ret| {
+                    return merge_ret;
+                }
+            }
+            if (is_rhs_ctx_var) {
+                lhs_ty = self.materializeUntypedType(lhs_ty);
+                rhs_ty = if (!lhs_ty.isError())
+                    try self.checkExpr(rhs_id, lhs_ty)
+                else
+                    try self.synthExpr(rhs_id);
+            } else {
+                rhs_ty = if (has_numeric_expected and self.isTopDownNumericOperand(rhs_id))
+                    try self.checkExpr(rhs_id, expected_ty)
+                else
+                    try self.synthExpr(rhs_id);
+            }
+        } else if (is_lhs_ctx_var and !is_rhs_ctx_var) {
             rhs_ty = self.materializeUntypedType(try self.synthExpr(rhs_id));
             lhs_ty = if (!rhs_ty.isError())
                 try self.checkExpr(lhs_id, rhs_ty)
@@ -37333,6 +42709,70 @@ pub const TypeChecker = struct {
         // [2] Unwrap zero-cost `is` range refinements (`T is low..=high` widens to `T` under arithmetic, `DR-04` Section 1.5):
         const lhs_base = self.pool.unwrapRefinementBase(lhs_ty);
         const rhs_base = self.pool.unwrapRefinementBase(rhs_ty);
+
+        // [2b] Symmetric `[T; N] / &[T] == &[T; N]` (`b"…"`) and structural pointee `&T == &T` (`ADR-26F` `SW-022`/`SW-023`):
+        if (op_kind == .eqeq or op_kind == .bang_eq) {
+            if (self.classifySeqEqOperand(lhs_base)) |lhs_seq| {
+                if (self.classifySeqEqOperand(rhs_base)) |rhs_seq| {
+                    const elem_lhs = self.pool.unwrapUnderlyingType(lhs_seq.elem_ty);
+                    const elem_rhs = self.pool.unwrapUnderlyingType(rhs_seq.elem_ty);
+                    if (elem_lhs == elem_rhs) {
+                        if (lhs_seq.fixed_len != null and rhs_seq.fixed_len != null and
+                            lhs_seq.fixed_len.? != rhs_seq.fixed_len.?)
+                        {
+                            try self.emitTypeMismatch(
+                                self.getAstNodeSpan(rhs_id),
+                                self.materializeUntypedType(lhs_ty),
+                                self.materializeUntypedType(rhs_ty),
+                            );
+                            return .err_ty;
+                        }
+                        if (lhs_seq.is_direct_array_val) {
+                            _ = try self.rejectExternVarSafeBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+                        }
+                        if (rhs_seq.is_direct_array_val) {
+                            _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+                        }
+                        if (!self.pool.getFlags(elem_lhs).has_type_vars and
+                            !(try self.hasTraitImplementation(elem_lhs, .group_equatable, 0)))
+                        {
+                            try self.emitGroupConstraintError(
+                                self.getAstNodeSpan(expr_id),
+                                elem_lhs,
+                                .group_equatable,
+                                false,
+                            );
+                        }
+                        try self.checkIdenticalBinaryOperandsW0414(expr_id, op_kind, lhs_id, rhs_id, lhs_base);
+                        return .bool_ty;
+                    }
+                }
+            }
+            const lhs_under = self.pool.unwrapUnderlyingType(lhs_base);
+            const rhs_under = self.pool.unwrapUnderlyingType(rhs_base);
+            const lhs_utag = self.pool.getTag(lhs_under);
+            const rhs_utag = self.pool.getTag(rhs_under);
+            if ((lhs_utag == .ref_ty or lhs_utag == .mut_ref_ty) and
+                (rhs_utag == .ref_ty or rhs_utag == .mut_ref_ty))
+            {
+                const pt_lhs = self.pool.unwrapUnderlyingType(self.unwrapRefType(lhs_under));
+                const pt_rhs = self.pool.unwrapUnderlyingType(self.unwrapRefType(rhs_under));
+                if (pt_lhs == pt_rhs) {
+                    if (!self.pool.getFlags(pt_lhs).has_type_vars and
+                        !(try self.hasTraitImplementation(pt_lhs, .group_equatable, 0)))
+                    {
+                        try self.emitGroupConstraintError(
+                            self.getAstNodeSpan(expr_id),
+                            pt_lhs,
+                            .group_equatable,
+                            false,
+                        );
+                    }
+                    try self.checkIdenticalBinaryOperandsW0414(expr_id, op_kind, lhs_id, rhs_id, lhs_base);
+                    return .bool_ty;
+                }
+            }
+        }
 
         const unified_ty: TypeId = blk: {
             if (lhs_base == rhs_base) break :blk lhs_base;
@@ -37421,13 +42861,21 @@ pub const TypeChecker = struct {
             }
         }
 
-        // [4] Enforce `Comparable` trait / `@derive(Comparable)` on `<`, `<=`, `>`, `>=` for non-primitive types (`STD-01`):
-        if (op_kind == .lt or op_kind == .le or op_kind == .gt or op_kind == .ge) {
+        // [4] Reject `extern var` implicit operator auto-borrows (`E0455`, `ADR-31D`) and enforce `Comparable` (`STD-01`):
+        if (op_kind == .eqeq or op_kind == .bang_eq or
+            op_kind == .lt or op_kind == .le or op_kind == .gt or op_kind == .ge)
+        {
             const cmp_base = self.pool.unwrapUnderlyingType(unified_ty);
             const cmp_tag = self.pool.getTag(cmp_base);
-            if ((cmp_tag == .struct_ty or cmp_tag == .enum_ty or cmp_tag == .union_ty) and
-                !self.pool.getFlags(cmp_base).has_type_vars and
-                !(cmp_tag == .enum_ty and self.pool.getEnumBackingIntType(cmp_base) != null))
+            const is_auto_borrowed_nominal = (cmp_tag == .struct_ty or cmp_tag == .enum_ty or cmp_tag == .union_ty) and
+                !(cmp_tag == .enum_ty and self.pool.getEnumBackingIntType(cmp_base) != null);
+            if (is_auto_borrowed_nominal or cmp_tag == .array_ty) {
+                _ = try self.rejectExternVarSafeBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+                _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+            }
+            if ((op_kind == .lt or op_kind == .le or op_kind == .gt or op_kind == .ge) and
+                is_auto_borrowed_nominal and
+                !self.pool.getFlags(cmp_base).has_type_vars)
             {
                 if (!(try self.hasTraitImplementation(unified_ty, .group_comparable, 0))) {
                     try self.emitGroupConstraintError(
@@ -37876,7 +43324,8 @@ pub const TypeChecker = struct {
             try self.emitDiagnosticSimple(
                 .e0215_invalid_walrus_position,
                 self.getAstNodeSpan(expr_id),
-                "walrus binding `:=` is only permitted in a dominating `if` or `while` condition",
+                "walrus binding `:=` is only permitted in dominating `if`/`while`/`and` conditions, " ++
+                    "`match` scrutinees, `f\"…\"` holes, or argument/element lists",
                 "declare with `let` or `var` before the expression instead",
             );
         }
@@ -38864,7 +44313,14 @@ pub const TypeChecker = struct {
                     .value_expr, .module_ns => return .value_expr,
                 }
             },
-            .prim_type, .named_type, .generic_type, .mode_type, .refined_type => {
+            .prim_type,
+            .named_type,
+            .generic_type,
+            .mode_type,
+            .ptr_type,
+            .reified_type,
+            .bit_field_subwidth_type,
+            => {
                 const resolved_ty = try self.resolveTypeAst(recv_id);
                 _ = self.recordNodeType(recv_id, resolved_ty);
                 return .{ .type_ns = resolved_ty };
@@ -38898,6 +44354,21 @@ pub const TypeChecker = struct {
                             return .poisoned;
                         }
                     }
+                }
+                return .value_expr;
+            },
+            .tuple_lit => {
+                const elems = self.getNodeExtraSlice(recv_id, false);
+                if (elems.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(recv_id),
+                )) {
+                    const inner_class = try self.classifyDotReceiver(NodeIndex.fromInt(elems[0]));
+                    if (inner_class == .type_ns) {
+                        _ = self.recordNodeType(recv_id, inner_class.type_ns);
+                    }
+                    return inner_class;
                 }
                 return .value_expr;
             },
@@ -39109,7 +44580,11 @@ pub const TypeChecker = struct {
                 }
 
                 const static_node = self.pool.getNode(unwrapped_static);
-                if (static_node.tag == .optional_ty) {
+                if (static_node.tag == .raw_ptr_ty) {
+                    if (std.mem.eql(u8, member_lexeme, "null")) {
+                        return static_ty;
+                    }
+                } else if (static_node.tag == .optional_ty) {
                     if (std.mem.eql(u8, member_lexeme, "None")) {
                         return static_ty;
                     } else if (std.mem.eql(u8, member_lexeme, "Some")) {
@@ -39347,8 +44822,12 @@ pub const TypeChecker = struct {
             }
         }
 
-        // [1] Tuple index access (`tup.0`, `tup.1`):
-        if (recv_node.tag == .tuple_ty and self.token_buffer.getToken(member_tok).kind == .int_lit) {
+        // [1] Tuple & tuple-struct index access (`tup.0`, `tup.1`, `newtype.0`):
+        if ((recv_node.tag == .tuple_ty or
+            (recv_node.tag == .struct_ty and
+                self.sym_table.getSymbol(SymbolIndex.fromInt(recv_node.rhs)).sym_extra_flags.is_tuple_struct)) and
+            self.token_buffer.getToken(member_tok).kind == .int_lit)
+        {
             var is_canonical_digits = member_lexeme.len > 0 and
                 !(member_lexeme.len > 1 and member_lexeme[0] == '0');
             if (is_canonical_digits) {
@@ -39371,6 +44850,57 @@ pub const TypeChecker = struct {
                     member_span,
                     inv_msg,
                     "tuple index must be a plain decimal integer (`0`, `1`, …)",
+                );
+                return .err_ty;
+            }
+            if (recv_node.tag == .struct_ty) {
+                const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(recv_node.rhs)).*;
+                if (!st_sym.target_scope.isNone()) {
+                    const member_sym_id = try self.interner.intern(member_lexeme);
+                    switch (self.sym_table.lookupInTargetScope(
+                        st_sym.target_scope,
+                        self.current_scope,
+                        member_sym_id,
+                        NamespaceMask.VALUE_ONLY,
+                    )) {
+                        .found => |f_idx| {
+                            self.sym_table.markTargetScopeSymbolUsed(self.current_scope, f_idx);
+                            self.recordNodeSymbol(expr_id, f_idx);
+                            return self.substituteNominalMemberType(
+                                recv_ty,
+                                self.sym_table.getSymbol(f_idx).type_id,
+                            );
+                        },
+                        .private_error => |priv_idx| {
+                            if (self.diagnostic_sink) |sink| {
+                                try symbol_resolver.emitPrivateAccessDiagnostic(
+                                    sink,
+                                    self.sym_table.getSymbol(priv_idx),
+                                    member_span,
+                                );
+                            }
+                            return .err_ty;
+                        },
+                        .not_found => {},
+                    }
+                }
+                var st_field_count: usize = 0;
+                if (!st_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(st_sym.target_scope)) |m_idx| {
+                        if (self.sym_table.getSymbol(m_idx).kind == .field_sym) st_field_count += 1;
+                    }
+                }
+                var oob_st_buf: [192]u8 = undefined;
+                const oob_st_msg = std.fmt.bufPrint(
+                    &oob_st_buf,
+                    "tuple struct index `{s}` is out of bounds for `{s}` with {d} field(s)",
+                    .{ member_lexeme, st_sym.name_text, st_field_count },
+                ) catch "tuple struct field index out of bounds";
+                try self.emitDiagnosticSimple(
+                    .e0403_unresolved_symbol,
+                    member_span,
+                    oob_st_msg,
+                    "tuple struct field index out of bounds",
                 );
                 return .err_ty;
             }
@@ -39811,13 +45341,15 @@ pub const TypeChecker = struct {
                         else
                             sub_idx;
                         const raw_outer_tag = self.pool.getTag(unwrapped_raw_base);
-                        if ((sub_sym.flags.is_overload or !self.hasExplicitSelfParam(sub_idx)) and
-                            raw_outer_tag != .ref_ty and
+                        if (raw_outer_tag != .ref_ty and
                             raw_outer_tag != .mut_ref_ty and
                             raw_outer_tag != .raw_ptr_ty and
                             self.doesSubscriptBorrowSelf(resolved_sub_idx))
                         {
-                            try self.checkAlignedPlaceBorrow(base_id, self.getAstNodeSpan(base_id));
+                            _ = try self.rejectExternVarSafeBorrow(base_id, self.getAstNodeSpan(base_id));
+                            if (sub_sym.flags.is_overload or !self.hasExplicitSelfParam(sub_idx)) {
+                                try self.checkAlignedPlaceBorrow(base_id, self.getAstNodeSpan(base_id));
+                            }
                         }
                         if (!raw_sub_ret.isError()) {
                             const ret_node = self.pool.getNode(raw_sub_ret);
@@ -39896,29 +45428,48 @@ pub const TypeChecker = struct {
 
         if (is_range_index) {
             const raw_outer_tag = self.pool.getTag(unwrapped_raw_base);
-            if (unwrapped_raw_base != .str_ty and
-                raw_outer_tag != .ref_ty and
+            if (raw_outer_tag != .ref_ty and
                 raw_outer_tag != .mut_ref_ty and
-                raw_outer_tag != .slice_ty and
-                raw_outer_tag != .soa_slice_ty and
                 raw_outer_tag != .raw_ptr_ty)
             {
-                try self.checkAlignedPlaceBorrow(base_id, self.getAstNodeSpan(expr_id));
+                _ = try self.rejectExternVarSafeBorrow(base_id, self.getAstNodeSpan(expr_id));
+                if (unwrapped_raw_base != .str_ty and
+                    raw_outer_tag != .slice_ty and
+                    raw_outer_tag != .soa_slice_ty)
+                {
+                    try self.checkAlignedPlaceBorrow(base_id, self.getAstNodeSpan(expr_id));
+                }
             }
             if (base_ty == .str_ty) return .str_ty;
             if (union_caps.has_len_and_empty and !union_caps.shared_elem_ty.isError()) {
                 return base_ty;
             }
+            const is_mut_fixed_array_slice = if (raw_outer_tag == .mut_ref_ty)
+                true
+            else if (raw_outer_tag == .ref_ty)
+                false
+            else
+                (self.is_expecting_mut_slice_index and is_mut_place);
             switch (base_node.tag) {
-                .slice_ty, .array_ty => {
+                .slice_ty => {
                     const elem_ty = TypeId.fromInt(base_node.lhs);
                     const slice_ty = try self.pool.internSlice(elem_ty, false);
                     return self.pool.internRef(slice_ty, is_mut_place);
                 },
-                .soa_slice_ty, .soa_array_ty, .soa_vec_ty => {
+                .array_ty => {
+                    const elem_ty = TypeId.fromInt(base_node.lhs);
+                    const slice_ty = try self.pool.internSlice(elem_ty, false);
+                    return self.pool.internRef(slice_ty, is_mut_fixed_array_slice);
+                },
+                .soa_slice_ty, .soa_vec_ty => {
                     const elem_ty = TypeId.fromInt(base_node.lhs);
                     const slice_ty = try self.pool.internSlice(elem_ty, true);
                     return self.pool.internRef(slice_ty, is_mut_place);
+                },
+                .soa_array_ty => {
+                    const elem_ty = TypeId.fromInt(base_node.lhs);
+                    const slice_ty = try self.pool.internSlice(elem_ty, true);
+                    return self.pool.internRef(slice_ty, is_mut_fixed_array_slice);
                 },
                 .struct_ty => {
                     const s_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(base_node.rhs)).*;
@@ -39980,6 +45531,118 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// Returns `true` if `child_id`'s CST origin lies inside `call_id`'s `.type_args` (`[…]`) CST list.
+    fn isAstItemInsideCallTypeArgs(self: *const TypeChecker, call_id: NodeIndex, child_id: NodeIndex) bool {
+        if (child_id.isNone() or child_id.asInt() >= self.ast_arena.countNodes()) return false;
+        if (isTypeAstTag(self.ast_arena.getNode(child_id).tag)) return true;
+        if (call_id.isNone()) return false;
+        const call_cst = self.ast_arena.getCstOrigin(call_id);
+        const child_origin = self.ast_arena.getCstOrigin(child_id);
+        if (call_cst.isNone() or child_origin.isNone() or call_cst.asInt() >= self.cst_arena.countNodes()) {
+            return false;
+        }
+        const call_rec = self.cst_arena.getNode(call_cst);
+        const call_end: usize = @min(
+            @as(usize, call_cst.asInt()) + @max(@as(usize, call_rec.subtree_size), 1),
+            self.cst_arena.countNodes(),
+        );
+        var cur: usize = @as(usize, call_cst.asInt()) + 1;
+        while (cur < call_end) {
+            const sub_rec = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            const sub_len = @max(@as(usize, sub_rec.subtree_size), 1);
+            if (sub_rec.kind == .type_args) {
+                const orig_idx: usize = child_origin.asInt();
+                if (orig_idx >= cur and orig_idx < cur + sub_len) return true;
+            }
+            cur += sub_len;
+        }
+        return false;
+    }
+
+    /// Evaluated result of a bracketed `[const N: usize]` / `[const V_IDX: u32]` generic argument (`ADR-26C/F`).
+    const BracketedConstArgVal = struct {
+        /// Concrete folded integer value when statically known during Pass-2 typechecking.
+        const_val: ?i128 = null,
+        /// Symbolic `const` generic parameter `SymbolId` (`[const N: usize]`) when symbolic.
+        sym_param_name: ?SymbolId = null,
+        /// `true` when the expression depends on an unrolled `comptime` variable/parameter without error.
+        has_comptime_var: bool = false,
+    };
+
+    /// Evaluates a bracketed `[const …]` AST argument (handling both `.named_type` uppercase constants and value expressions).
+    fn evalBracketedConstArg(self: *TypeChecker, node_id: NodeIndex) !BracketedConstArgVal {
+        if (node_id.isNone() or node_id.asInt() >= self.ast_arena.countNodes()) return .{};
+        const prev_pure = self.pure_comptime_depth;
+        const prev_bound = self.comptime_boundary_scope_depth;
+        if (prev_pure == 0) {
+            self.comptime_boundary_scope_depth = if (self.current_scope.isNone())
+                0
+            else
+                self.sym_table.scope_arena.getScope(self.current_scope).depth;
+        }
+        self.pure_comptime_depth = prev_pure + 1;
+        defer {
+            self.pure_comptime_depth = prev_pure;
+            self.comptime_boundary_scope_depth = prev_bound;
+        }
+
+        const ast_node = self.ast_arena.getNode(node_id);
+        if (ast_node.tag == .named_type and ast_node.lhs.tag == .none and !ast_node.main_token.isNone()) {
+            const lexeme = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, ast_node.main_token);
+            if (self.interner.lookup(lexeme)) |sym_id| {
+                switch (self.sym_table.lookupLexical(self.current_scope, sym_id, NamespaceMask.VALUE_OR_CONST)) {
+                    .found => |raw_idx| {
+                        self.sym_table.markLexicalSymbolUsed(self.current_scope, sym_id, raw_idx);
+                        self.recordNodeSymbol(node_id, raw_idx);
+                        const target_idx = self.unwrapAliasSymbolIdx(raw_idx);
+                        const sym = self.sym_table.getSymbol(target_idx).*;
+                        if (sym.kind == .const_sym) {
+                            if (sym.type_id.isError()) try self.ensureConstSymbolResolved(raw_idx);
+                            _ = self.recordNodeType(node_id, self.sym_table.getSymbol(target_idx).type_id);
+                            if (try self.evalConstIntExpr(node_id, false)) |c_val| {
+                                return .{ .const_val = c_val };
+                            }
+                            return .{ .has_comptime_var = true };
+                        }
+                        if (sym.kind == .const_param_sym or sym.kind == .param_sym or sym.flags.is_comptime) {
+                            _ = self.recordNodeType(node_id, sym.type_id);
+                            return .{
+                                .sym_param_name = if (sym.kind == .const_param_sym or sym.kind == .param_sym) sym.name else null,
+                                .has_comptime_var = true,
+                            };
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (isTypeAstTag(ast_node.tag)) {
+            _ = try self.resolveTypeAst(node_id);
+            return .{};
+        }
+
+        const expr_ty = try self.synthExpr(node_id);
+        const expr_base = self.pool.unwrapRefinementBase(expr_ty);
+        if (expr_base == .untyped_int_ty) {
+            _ = try self.checkExpr(node_id, .usize_ty);
+        } else if (!expr_base.isError() and !self.pool.getFlags(expr_base).has_type_vars and
+            !expr_base.isIntegerPrimitive() and !self.isIntegerBoundedVar(expr_base))
+        {
+            try self.emitTypeMismatch(self.getAstNodeSpan(node_id), .usize_ty, expr_ty);
+            return .{};
+        }
+        if (try self.findConstParamInExpr(node_id, 0)) |const_param_idx| {
+            return .{
+                .sym_param_name = self.sym_table.getSymbol(const_param_idx).name,
+                .has_comptime_var = true,
+            };
+        }
+        if (try self.evalConstIntExpr(node_id, false)) |c_val| {
+            return .{ .const_val = c_val };
+        }
+        return .{ .has_comptime_var = !expr_ty.isError() };
+    }
+
     /// Synthesizes `lhs |> rhs` pipeline calls (`lhs |> f`, `lhs |> f(a_1, …)`, and `lhs |> obj.m(a_1, …)`).
     fn synthPipeExpr(self: *TypeChecker, expr_id: NodeIndex) !TypeId {
         const ast_node = self.ast_arena.getNode(expr_id);
@@ -40007,7 +45670,7 @@ pub const TypeChecker = struct {
             for (raw_items[1..]) |raw_item| {
                 const item_id = NodeIndex.fromInt(raw_item);
                 if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-                if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+                if (self.isAstItemInsideCallTypeArgs(rhs_id, item_id)) {
                     try type_arg_nodes.append(self.allocator, item_id);
                 } else {
                     try arg_nodes.append(self.allocator, item_id);
@@ -40124,6 +45787,11 @@ pub const TypeChecker = struct {
             {
                 lookup_owner_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(recv_node.rhs)).target_scope;
                 if (recv_node.tag == .trait_ty) owner_trait_ty = unwrapped_recv;
+            } else if (recv_node.tag == .dyn_trait_ty) {
+                const m_lookup_id = try self.interner.intern(member_name);
+                const tb_match = self.findTraitBoundMemberScope(TypeId.fromInt(recv_node.lhs), m_lookup_id);
+                lookup_owner_scope = tb_match.scope;
+                owner_trait_ty = tb_match.trait_ty;
             } else if (recv_node.tag == .type_param or recv_node.tag == .bind_once_group_var or
                 recv_node.tag == .bind_many_any_var)
             {
@@ -40196,7 +45864,7 @@ pub const TypeChecker = struct {
             for (raw_items) |raw_item| {
                 const item_id = NodeIndex.fromInt(raw_item);
                 if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-                if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+                if (self.isAstItemInsideCallTypeArgs(rhs_id, item_id)) {
                     try type_arg_nodes.append(self.allocator, item_id);
                 } else {
                     try arg_nodes.append(self.allocator, item_id);
@@ -40350,11 +46018,38 @@ pub const TypeChecker = struct {
                     try type_arg_nodes.append(self.allocator, single_gen_id);
                 }
             }
+        } else if (ast_node.tag == .call_expr and
+            self.ast_arena.getNode(callee_id).tag == .index_expr and
+            self.ast_arena.getNode(callee_id).lhs.tag == .node)
+        {
+            const idx_callee = callee_id;
+            const idx_node = self.ast_arena.getNode(idx_callee);
+            const idx_base_id = NodeIndex.fromInt(idx_node.lhs.payload);
+            const idx_base_node = self.ast_arena.getNode(idx_base_id);
+            if (idx_base_node.tag == .ident_expr or idx_base_node.tag == .path_expr) {
+                const base_sym_idx = self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(idx_base_id));
+                if (!base_sym_idx.isNone() and self.sym_table.getSymbol(base_sym_idx).kind == .fn_sym) {
+                    callee_id = idx_base_id;
+                    if (idx_node.rhs.tag == .node) {
+                        const single_idx_id = NodeIndex.fromInt(idx_node.rhs.payload);
+                        if (single_idx_id.asInt() < self.ast_arena.countNodes()) {
+                            try type_arg_nodes.append(self.allocator, single_idx_id);
+                        }
+                    } else if (idx_node.rhs.tag == .extra) {
+                        for (self.getNodeExtraSlice(idx_callee, true)) |raw_idx_item| {
+                            const idx_item_id = NodeIndex.fromInt(raw_idx_item);
+                            if (idx_item_id.asInt() < self.ast_arena.countNodes()) {
+                                try type_arg_nodes.append(self.allocator, idx_item_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
         for (raw_items) |raw_item| {
             const item_id = NodeIndex.fromInt(raw_item);
             if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-            if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+            if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
                 try type_arg_nodes.append(self.allocator, item_id);
                 continue;
             }
@@ -40363,7 +46058,7 @@ pub const TypeChecker = struct {
         if (raw_items.len == 0 and ast_node.rhs.tag == .node) {
             const single_rhs = NodeIndex.fromInt(ast_node.rhs.payload);
             if (single_rhs.asInt() < self.ast_arena.countNodes()) {
-                if (isTypeAstTag(self.ast_arena.getNode(single_rhs).tag)) {
+                if (self.isAstItemInsideCallTypeArgs(expr_id, single_rhs)) {
                     try type_arg_nodes.append(self.allocator, single_rhs);
                 } else {
                     try arg_nodes.append(self.allocator, single_rhs);
@@ -40374,11 +46069,106 @@ pub const TypeChecker = struct {
         const args = arg_nodes.items;
         const callee_node = self.ast_arena.getNode(callee_id);
 
+        var has_call_walrus = self.exprContainsConstructWalrus(callee_id, 0);
+        if (!has_call_walrus) {
+            for (args) |arg_id| {
+                if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(arg_id), 0)) {
+                    has_call_walrus = true;
+                    break;
+                }
+            }
+        }
+        const saved_call_scope = self.current_scope;
+        const call_walrus_scope = if (has_call_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_call_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_call_scope;
+        self.current_scope = call_walrus_scope;
+        defer self.current_scope = saved_call_scope;
+
+        const call_result_ty = try self.synthCallExprInner(
+            expr_id,
+            ast_node,
+            callee_id,
+            callee_node,
+            explicit_type_args,
+            args,
+            has_call_walrus,
+        );
+        if (has_call_walrus) {
+            try self.checkScopeUnusedAndMutBindings(call_walrus_scope);
+        }
+        return call_result_ty;
+    }
+
+    /// Inner call dispatcher for `synthCallExpr` executing inside the call's `SW-035` child scope.
+    fn synthCallExprInner(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        ast_node: syntax_arenas.AstNode,
+        callee_id: NodeIndex,
+        callee_node: syntax_arenas.AstNode,
+        explicit_type_args: []const NodeIndex,
+        args: []const NodeIndex,
+        has_call_walrus: bool,
+    ) !TypeId {
+
         // [1] Dispatch `@intrinsic` calls (`DR-05` §3.3):
         if (callee_node.tag == .ident_expr and !callee_node.main_token.isNone() and
             self.token_buffer.getToken(callee_node.main_token).kind == .at)
         {
             return self.synthIntrinsicCall(expr_id, callee_id, explicit_type_args, args);
+        }
+
+        // [1a] Dispatch `recv.method[N](args)` const-generic method calls parsed as `call_expr(index_expr(field_access))`:
+        if (ast_node.tag == .call_expr and callee_node.tag == .index_expr and callee_node.lhs.tag == .node) {
+            const idx_base_id = NodeIndex.fromInt(callee_node.lhs.payload);
+            const idx_base_node = self.ast_arena.getNode(idx_base_id);
+            if (idx_base_node.tag == .field_access and idx_base_node.lhs.tag == .node and idx_base_node.rhs.tag == .token) {
+                const recv_id = NodeIndex.fromInt(idx_base_node.lhs.payload);
+                const member_tok = TokenIndex.fromInt(idx_base_node.rhs.payload);
+                const member_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, member_tok);
+                if (!(try self.receiverHasDataFieldNamed(recv_id, member_name))) {
+                    var idx_type_args: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer idx_type_args.deinit(self.allocator);
+                    if (callee_node.rhs.tag == .node) {
+                        const single_idx_id = NodeIndex.fromInt(callee_node.rhs.payload);
+                        if (single_idx_id.asInt() < self.ast_arena.countNodes()) {
+                            try idx_type_args.append(self.allocator, single_idx_id);
+                        }
+                    } else if (callee_node.rhs.tag == .extra) {
+                        for (self.getNodeExtraSlice(callee_id, true)) |raw_idx_item| {
+                            const idx_item_id = NodeIndex.fromInt(raw_idx_item);
+                            if (idx_item_id.asInt() < self.ast_arena.countNodes()) {
+                                try idx_type_args.append(self.allocator, idx_item_id);
+                            }
+                        }
+                    }
+                    try idx_type_args.appendSlice(self.allocator, explicit_type_args);
+                    const member_span = self.token_buffer.getTokenSpan(self.file_id, member_tok);
+                    const m_ret_ty = try self.synthOrCheckMethodCallExprInner(
+                        expr_id,
+                        ast_node,
+                        recv_id,
+                        member_tok,
+                        member_name,
+                        member_span,
+                        idx_type_args.items,
+                        args,
+                        .err_ty,
+                        self.expected_carrier_ok_hint,
+                        has_call_walrus,
+                    );
+                    _ = self.recordNodeType(callee_id, m_ret_ty);
+                    return m_ret_ty;
+                }
+            }
         }
 
         // [1b] Dispatch `@constructor` calls on nominal `TypeName(args)` / `TypeName[T](args)` (`SE-22`):
@@ -40528,9 +46318,14 @@ pub const TypeChecker = struct {
         }
 
         const saved_call_supp = self.suppress_ident_deprecated_node;
+        const saved_callee_walrus = self.is_dominating_walrus_pos;
         self.suppress_ident_deprecated_node = callee_id;
+        self.is_dominating_walrus_pos = has_call_walrus;
         const callee_ty = blk_call_callee: {
-            defer self.suppress_ident_deprecated_node = saved_call_supp;
+            defer {
+                self.suppress_ident_deprecated_node = saved_call_supp;
+                self.is_dominating_walrus_pos = saved_callee_walrus;
+            }
             break :blk_call_callee try self.synthExpr(callee_id);
         };
         const callee_sym_idx = if (callee_id.asInt() < self.node_symbols.len)
@@ -40582,10 +46377,14 @@ pub const TypeChecker = struct {
                 );
             }
             const saved_walrus = self.is_dominating_walrus_pos;
-            self.is_dominating_walrus_pos = false;
+            self.is_dominating_walrus_pos = has_call_walrus;
             defer self.is_dominating_walrus_pos = saved_walrus;
             for (explicit_type_args) |type_node_id| {
-                _ = try self.resolveTypeAst(type_node_id);
+                if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                    _ = try self.resolveTypeAst(type_node_id);
+                } else {
+                    _ = try self.synthExpr(type_node_id);
+                }
             }
             for (args) |arg_id| {
                 _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
@@ -40593,14 +46392,218 @@ pub const TypeChecker = struct {
             return .err_ty;
         }
 
-        return self.checkCallArgumentsAgainstFn(
+        // [3] `STD-08`: Dispatch nominal callable `expr(args)` to visible inherent `call` method:
+        const unwrapped_raw_callee = self.pool.unwrapUnderlyingType(callee_ty);
+        const callee_base = self.pool.unwrapUnderlyingType(self.unwrapRefType(unwrapped_raw_callee));
+        const callee_base_node = self.pool.getNode(callee_base);
+        if (callee_base_node.tag == .struct_ty or callee_base_node.tag == .enum_ty or
+            callee_base_node.tag == .bit_field_ty)
+        {
+            const nom_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(callee_base_node.rhs)).*;
+            if (!nom_sym.target_scope.isNone()) {
+                if (self.interner.lookup("call")) |call_method_id| {
+                    switch (self.sym_table.lookupInTargetScope(
+                        nom_sym.target_scope,
+                        self.current_scope,
+                        call_method_id,
+                        NamespaceMask.VALUE_ONLY,
+                    )) {
+                        .found => |raw_call_idx| {
+                            const call_idx = self.unwrapAliasSymbolIdx(raw_call_idx);
+                            if (!call_idx.isNone() and self.sym_table.getSymbol(call_idx).kind == .fn_sym) {
+                                self.sym_table.markTargetScopeSymbolUsed(self.current_scope, raw_call_idx);
+                                self.recordNodeSymbol(expr_id, call_idx);
+                                try self.checkComptimeSymbolAccess(expr_id, call_idx);
+                                const call_sym = self.sym_table.getSymbol(call_idx).*;
+                                if (call_sym.flags.is_overload) {
+                                    if (self.sym_table.getOverloadSet(nom_sym.target_scope, call_method_id)) |ov_set| {
+                                        if (ov_set.members.items.len > 0) {
+                                            return self.resolveAndCheckMemberOverloadCall(
+                                                expr_id,
+                                                callee_base,
+                                                callee_id,
+                                                ov_set.members.items,
+                                                explicit_type_args,
+                                                args,
+                                            );
+                                        }
+                                    }
+                                }
+                                try self.resolveFnSignatureSymbol(call_idx);
+                                const subst_call_ty = try self.substituteNominalMemberType(
+                                    callee_base,
+                                    self.sym_table.getSymbol(call_idx).type_id,
+                                );
+                                const saved_supp_nom = self.is_suppressing_nominal_owner_tps;
+                                self.is_suppressing_nominal_owner_tps = self.pool.getGenericTypeArgs(callee_base).len > 0;
+                                defer self.is_suppressing_nominal_owner_tps = saved_supp_nom;
+                                return self.checkCallArgumentsAgainstFn(
+                                    expr_id,
+                                    subst_call_ty,
+                                    call_idx,
+                                    if (self.hasExplicitSelfParam(call_idx)) callee_id else null,
+                                    explicit_type_args,
+                                    args,
+                                );
+                            }
+                        },
+                        .private_error => |priv_idx| {
+                            if (self.diagnostic_sink) |sink| {
+                                try symbol_resolver.emitPrivateAccessDiagnostic(
+                                    sink,
+                                    self.sym_table.getSymbol(priv_idx),
+                                    self.getAstNodeSpan(callee_id),
+                                );
+                            }
+                            const saved_walrus = self.is_dominating_walrus_pos;
+                            self.is_dominating_walrus_pos = has_call_walrus;
+                            defer self.is_dominating_walrus_pos = saved_walrus;
+                            for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            return .err_ty;
+                        },
+                        .not_found => {},
+                    }
+                }
+            }
+        }
+
+        var eff_callee_ty = callee_ty;
+        if (!callee_sym_idx.isNone() and (args.len > 1 or ast_node.tag == .incomplete_call)) {
+            const var_sym = self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(callee_sym_idx)).*;
+            if (var_sym.kind == .enum_variant_sym) {
+                if (self.pool.getFnSignatureView(eff_callee_ty)) |sv| {
+                    if (sv.paramCount() == 1 and self.pool.getTag(sv.getParamType(0)) == .tuple_ty) {
+                        const raw_tup = self.pool.getTupleElements(sv.getParamType(0));
+                        if (raw_tup.len > 1 and raw_tup.len <= 32) {
+                            var tup_tys: [32]TypeId = undefined;
+                            var tup_modes: [32]ParamMode = @splat(.let_mode);
+                            for (raw_tup, 0..) |raw_el, ti| tup_tys[ti] = TypeId.fromInt(raw_el);
+                            eff_callee_ty = try self.pool.internFn(
+                                .fn_ty,
+                                tup_tys[0..raw_tup.len],
+                                tup_modes[0..raw_tup.len],
+                                sv.ret_ty,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        const call_ret_ty = try self.checkCallArgumentsAgainstFn(
             expr_id,
-            callee_ty,
+            eff_callee_ty,
             callee_sym_idx,
             null,
             explicit_type_args,
             args,
         );
+        if (!callee_sym_idx.isNone()) {
+            const unwrapped_callee = self.unwrapAliasSymbolIdx(callee_sym_idx);
+            if (!unwrapped_callee.isNone() and unwrapped_callee.asInt() < self.sym_table.symbols.items.len) {
+                const ctor_sym = self.sym_table.getSymbol(unwrapped_callee).*;
+                if (ctor_sym.sym_extra_flags.is_tuple_struct_ctor and !ctor_sym.scope_id.isNone()) {
+                    var f_ord: usize = 0;
+                    for (self.sym_table.getScopeMembers(ctor_sym.scope_id)) |m_idx| {
+                        const m_sym = self.sym_table.getSymbol(m_idx).*;
+                        if (m_sym.kind != .field_sym) continue;
+                        if (f_ord < args.len) {
+                            try self.validateNonNullFieldWrite(m_idx, args[f_ord]);
+                        }
+                        f_ord += 1;
+                    }
+                }
+            }
+        }
+        return call_ret_ty;
+    }
+
+    /// Returns `true` when `expr_id` is a literal null raw-pointer expression (`.null` or `(*T).null`).
+    fn isKnownNullPtrExpr(self: *const TypeChecker, expr_id: NodeIndex) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const node = self.ast_arena.getNode(expr_id);
+        return switch (node.tag) {
+            .contextual_variant => blk: {
+                if (node.lhs.tag == .token) {
+                    const lex = symbol_resolver.extractTokenSlice(
+                        self.source,
+                        self.token_buffer,
+                        TokenIndex.fromInt(node.lhs.payload),
+                    );
+                    break :blk std.mem.eql(u8, lex, "null");
+                }
+                break :blk false;
+            },
+            .field_access => blk: {
+                if (node.rhs.tag == .token) {
+                    const lex = symbol_resolver.extractTokenSlice(
+                        self.source,
+                        self.token_buffer,
+                        TokenIndex.fromInt(node.rhs.payload),
+                    );
+                    break :blk std.mem.eql(u8, lex, "null");
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    /// Returns `true` when `expr_id` is `&raw place` / `&raw mut place` over a non-deref local/global place.
+    fn isProvablyNonNullRawAddrExpr(self: *const TypeChecker, expr_id: NodeIndex) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const node = self.ast_arena.getNode(expr_id);
+        if (node.tag == .unary_expr and !node.main_token.isNone() and
+            self.token_buffer.getToken(node.main_token).kind == .amp and
+            node.lhs.tag == .node)
+        {
+            var place_id = NodeIndex.fromInt(node.lhs.payload);
+            var p_depth: u32 = 0;
+            while (!place_id.isNone() and place_id.asInt() < self.ast_arena.countNodes() and p_depth < 8) : (p_depth += 1) {
+                const p_node = self.ast_arena.getNode(place_id);
+                if (p_node.tag == .ident_expr or p_node.tag == .self_val) return true;
+                if (p_node.tag == .field_access or p_node.tag == .index_expr) {
+                    if (p_node.lhs.tag == .node) {
+                        place_id = NodeIndex.fromInt(p_node.lhs.payload);
+                        continue;
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// Rejects null or unvalidated safe writes into `@non_null` raw-pointer fields (`Option` `0x0` niche soundness).
+    fn validateNonNullFieldWrite(
+        self: *TypeChecker,
+        field_sym_idx: SymbolIndex,
+        val_expr_id: NodeIndex,
+    ) anyerror!void {
+        if (field_sym_idx.isNone() or field_sym_idx.asInt() >= self.sym_table.symbols.items.len) return;
+        const field_sym = self.sym_table.getSymbol(field_sym_idx).*;
+        if (field_sym.kind != .field_sym or !field_sym.extra_flags.is_non_null) return;
+        if (val_expr_id.isNone() or val_expr_id.asInt() >= self.ast_arena.countNodes()) return;
+
+        if (self.isKnownNullPtrExpr(val_expr_id)) {
+            try self.emitDiagnosticSimple(
+                .e0401_type_mismatch,
+                self.getAstSubtreeSpan(val_expr_id),
+                "cannot store `.null` into `@non_null` pointer field; `Option` layout niche reserves `0x0`",
+                "`@non_null` field forbids null pointers",
+            );
+            return;
+        }
+        if (self.unsafe_depth == 0 and !self.is_stdlib_file and !self.is_internal_core and
+            !self.isProvablyNonNullRawAddrExpr(val_expr_id))
+        {
+            try self.emitDiagnosticSimple(
+                .e0311_unchecked_nullable_ffi_ptr,
+                self.getAstSubtreeSpan(val_expr_id),
+                "storing unvalidated raw pointer into `@non_null` field requires `unsafe` (or `&raw` over a local/global place)",
+                "raw pointer could be null at runtime and corrupt `Option` layout niche",
+            );
+        }
     }
 
     /// Validates that `target_ty` (and its non-`Option` transitive fields/elements) can be safely zero-initialized via `@default_init[T]()`.
@@ -40625,7 +46628,27 @@ pub const TypeChecker = struct {
         // `Option[T]` (`T?`) default-initializes to `.None` without synthesizing an inner `T`:
         if (ty_node.tag == .optional_ty) return true;
 
-        if (self.pool.getFlags(target_ty).is_secret) {
+        if (self.pool.isCxMetaTypeId(target_ty, self.sym_table)) {
+            try self.emitDiagnosticSimple(
+                .e0523_invalid_comptime_reflection,
+                span,
+                "cannot zero-initialize `cx.meta.MetaTypeId` via `@default_init` (`ADR-26C`); obtain handles via `@type_info[T]().id`",
+                "`MetaTypeId` cannot be forged with zeroed bits",
+            );
+            return false;
+        }
+
+        const is_direct_secret = switch (ty_node.tag) {
+            .struct_ty, .enum_ty, .union_ty => blk_sec: {
+                const nom_idx = SymbolIndex.fromInt(ty_node.rhs);
+                break :blk_sec !nom_idx.isNone() and
+                    nom_idx.asInt() < self.sym_table.symbols.items.len and
+                    self.sym_table.getSymbol(nom_idx).contract_flags.is_secret;
+            },
+            .tuple_ty, .array_ty, .soa_array_ty, .result_ty => false,
+            else => self.pool.getFlags(target_ty).is_secret,
+        };
+        if (is_direct_secret) {
             try self.emitDiagnosticSimple(
                 .e0401_type_mismatch,
                 span,
@@ -40675,7 +46698,17 @@ pub const TypeChecker = struct {
         }
 
         switch (ty_node.tag) {
-            .type_param, .bind_once_group_var, .bind_many_any_var, .raw_ptr_ty => return true,
+            .raw_ptr_ty => return true,
+            .type_param, .bind_once_group_var, .bind_many_any_var => {
+                if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                    try self.recordPendingDefaultInit(self.current_checking_sym, .{
+                        .target_ty = target_ty,
+                        .span = span,
+                    });
+                }
+                return true;
+            },
+            .result_ty => return self.validateDefaultInitType(TypeId.fromInt(ty_node.lhs), span, depth + 1),
             .ref_ty,
             .mut_ref_ty,
             .slice_ty,
@@ -40709,15 +46742,140 @@ pub const TypeChecker = struct {
                 return self.validateDefaultInitType(TypeId.fromInt(ty_node.lhs), span, depth + 1);
             },
             .struct_ty => {
-                const struct_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                const struct_sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+                const initial_struct_sym = self.sym_table.getSymbol(struct_sym_idx).*;
+                if (initial_struct_sym.target_scope.isNone() and initial_struct_sym.decl_span.file_id == self.file_id) {
+                    try self.resolveStructOrBitFieldFields(struct_sym_idx);
+                }
+                const struct_sym = self.sym_table.getSymbol(struct_sym_idx).*;
                 if (!struct_sym.target_scope.isNone()) {
                     for (self.sym_table.getScopeMembers(struct_sym.target_scope)) |mem_idx| {
+                        if (self.isSymbolCfgDisabled(mem_idx)) continue;
                         const mem_sym = self.sym_table.getSymbol(mem_idx).*;
                         if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.sym_extra_flags.has_field_default) continue;
+                        if (mem_sym.extra_flags.is_non_null) {
+                            try self.emitDiagnosticSimple(
+                                .e0401_type_mismatch,
+                                span,
+                                "cannot synthesize `@non_null` pointer field via `@default_init`",
+                                "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                            );
+                            return false;
+                        }
                         const subst_field_ty = try self.substituteNominalMemberType(target_ty, mem_sym.type_id);
                         if (!(try self.validateDefaultInitType(subst_field_ty, span, depth + 1))) {
                             return false;
                         }
+                    }
+                }
+                return true;
+            },
+            .enum_ty => {
+                const enum_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                var first_var_idx: SymbolIndex = .none;
+                if (!enum_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                        if (self.isSymbolCfgDisabled(mem_idx)) continue;
+                        if (self.sym_table.getSymbol(mem_idx).kind == .enum_variant_sym) {
+                            first_var_idx = mem_idx;
+                            break;
+                        }
+                    }
+                }
+                if (first_var_idx.isNone()) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        span,
+                        "cannot synthesize uninhabited empty `enum` via `@default_init`",
+                        "`enum` declares zero active variants",
+                    );
+                    return false;
+                }
+                const first_var = self.sym_table.getSymbol(first_var_idx).*;
+                if (!first_var.target_scope.isNone()) {
+                    var saw_named_field = false;
+                    for (self.sym_table.getScopeMembers(first_var.target_scope)) |f_idx| {
+                        if (self.isSymbolCfgDisabled(f_idx)) continue;
+                        const f_sym = self.sym_table.getSymbol(f_idx).*;
+                        if (f_sym.kind != .field_sym) continue;
+                        saw_named_field = true;
+                        if (f_sym.sym_extra_flags.has_field_default) continue;
+                        if (f_sym.extra_flags.is_non_null) {
+                            try self.emitDiagnosticSimple(
+                                .e0401_type_mismatch,
+                                span,
+                                "cannot synthesize `@non_null` pointer field via `@default_init`",
+                                "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                            );
+                            return false;
+                        }
+                        const subst_f_ty = try self.substituteNominalMemberType(target_ty, f_sym.type_id);
+                        if (!(try self.validateDefaultInitType(subst_f_ty, span, depth + 1))) {
+                            return false;
+                        }
+                    }
+                    if (saw_named_field) return true;
+                }
+                if (first_var.type_id != .unit_ty and !first_var.type_id.isError()) {
+                    const subst_pay_ty = try self.substituteNominalMemberType(target_ty, first_var.type_id);
+                    return self.validateDefaultInitType(subst_pay_ty, span, depth + 1);
+                }
+                return true;
+            },
+            .union_ty => {
+                const union_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                var first_field_idx: SymbolIndex = .none;
+                if (!union_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(union_sym.target_scope)) |mem_idx| {
+                        if (self.isSymbolCfgDisabled(mem_idx)) continue;
+                        if (self.sym_table.getSymbol(mem_idx).kind == .field_sym) {
+                            first_field_idx = mem_idx;
+                            break;
+                        }
+                    }
+                }
+                if (first_field_idx.isNone()) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        span,
+                        "cannot synthesize empty `union` with zero fields via `@default_init`",
+                        "`union` declares zero active fields",
+                    );
+                    return false;
+                }
+                const first_field = self.sym_table.getSymbol(first_field_idx).*;
+                if (first_field.sym_extra_flags.has_field_default) return true;
+                if (first_field.extra_flags.is_non_null) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        span,
+                        "cannot synthesize `@non_null` pointer field via `@default_init`",
+                        "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                    );
+                    return false;
+                }
+                const subst_f_ty = try self.substituteNominalMemberType(target_ty, first_field.type_id);
+                return self.validateDefaultInitType(subst_f_ty, span, depth + 1);
+            },
+            .bit_field_ty => {
+                if (self.pool.getBitFieldInfo(target_ty) == null) {
+                    const bf_sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+                    if (!bf_sym_idx.isNone() and bf_sym_idx.asInt() < self.sym_table.symbols.items.len and
+                        self.sym_table.getSymbol(bf_sym_idx).decl_span.file_id == self.file_id)
+                    {
+                        try self.resolveStructOrBitFieldFields(bf_sym_idx);
+                    }
+                }
+                if (self.pool.getBitFieldInfo(target_ty)) |bf_info| {
+                    if (bf_info.fixed_wire_template != 0 or bf_info.has_nonzero_wire_template) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            span,
+                            "cannot zero-initialize `bit_field` with non-zero reserved `_: W = Val` wire template via `@default_init` (`ADR-31C`)",
+                            "all-zero bits violate the `bit_field` wire template invariant",
+                        );
+                        return false;
                     }
                 }
                 return true;
@@ -40734,8 +46892,15 @@ pub const TypeChecker = struct {
         type_arg_nodes: []const NodeIndex,
         val_args: []const NodeIndex,
     ) !TypeId {
+        var has_intr_walrus = false;
+        for (val_args) |arg_id| {
+            if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(arg_id), 0)) {
+                has_intr_walrus = true;
+                break;
+            }
+        }
         const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
+        self.is_dominating_walrus_pos = has_intr_walrus;
         defer self.is_dominating_walrus_pos = saved_walrus;
 
         const callee_node = self.ast_arena.getNode(callee_id);
@@ -40745,16 +46910,35 @@ pub const TypeChecker = struct {
             callee_node.main_token;
         const intr_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, intr_tok);
 
+        const intr_kind_opt = INTRINSIC_NAME_MAP.get(intr_name);
+        const skip_eager_type_args = if (intr_kind_opt) |ik|
+            (ik == .variant_init or ik == .variant_field or ik == .variant_extract or
+                ((ik == .simd_load_unaligned or ik == .simd_store_unaligned) and type_arg_nodes.len == 2))
+        else
+            false;
+
         const type_args = try self.allocator.alloc(TypeId, type_arg_nodes.len);
         defer if (type_args.len > 0) self.allocator.free(type_args);
-        for (type_arg_nodes, 0..) |type_node_id, i| {
-            type_args[i] = try self.resolveTypeAst(type_node_id);
-        }
-        if (type_arg_nodes.len > 0) {
-            try self.recordCallInstantiation(call_id, type_args);
+        if (!skip_eager_type_args) {
+            for (type_arg_nodes, 0..) |type_node_id, i| {
+                if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                    type_args[i] = try self.resolveTypeAst(type_node_id);
+                } else {
+                    const c_arg = try self.evalBracketedConstArg(type_node_id);
+                    type_args[i] = if (c_arg.const_val) |cv|
+                        try self.pool.internConstIntArg(cv)
+                    else
+                        .usize_ty;
+                }
+            }
+            if (type_arg_nodes.len > 0) {
+                try self.recordCallInstantiation(call_id, type_args);
+            }
+        } else {
+            @memset(type_args, .err_ty);
         }
 
-        const intr_kind = INTRINSIC_NAME_MAP.get(intr_name) orelse {
+        const intr_kind = intr_kind_opt orelse {
             var msg_buf: [160]u8 = undefined;
             const msg = std.fmt.bufPrint(
                 &msg_buf,
@@ -41194,10 +47378,25 @@ pub const TypeChecker = struct {
                     defer if (cooked_field) |bytes| self.allocator.free(bytes);
                     const field_name = dr24_field orelse cooked_field orelse
                         (if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "");
-                    if ((target_node.tag == .slice_ty or target_node.tag == .array_ty or target_ty == .str_ty) and
+                if ((target_node.tag == .slice_ty or target_node.tag == .array_ty or target_ty == .str_ty) and
                         std.mem.eql(u8, field_name, "len"))
                     {
                         return self.recordNodeType(callee_id, .usize_ty);
+                    }
+                    if (target_node.tag == .tuple_ty) {
+                        const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(target_ty));
+                        if (extractIntLiteralValue(field_name)) |parsed_idx| {
+                            if (parsed_idx.value >= 0 and parsed_idx.value < tup_elems.len) {
+                                return self.recordNodeType(callee_id, TypeId.fromInt(tup_elems[@intCast(parsed_idx.value)]));
+                            }
+                        }
+                        try self.emitDiagnosticSimple(
+                            .e0403_unresolved_symbol,
+                            self.getAstNodeSpan(val_args[1]),
+                            "tuple `@field` index is out of bounds",
+                            "tuple element index out of bounds",
+                        );
+                        return .err_ty;
                     }
                     if (target_node.tag == .struct_ty or target_node.tag == .union_ty) {
                         const owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(target_node.rhs)).*;
@@ -41262,9 +47461,41 @@ pub const TypeChecker = struct {
 
                 const unwrapped_spec = self.unwrapRefType(spec_ty);
                 const is_field_info = self.has_reflection_mirrors and unwrapped_spec == self.mirror_field_info_ty;
-                if (unwrapped_spec != .str_ty and !is_field_info) {
+                const is_int_idx = target_node.tag == .tuple_ty and
+                    (unwrapped_spec == .untyped_int_ty or unwrapped_spec.isIntegerPrimitive());
+                if (unwrapped_spec != .str_ty and !is_field_info and !is_int_idx) {
                     try self.emitTypeMismatch(self.getAstNodeSpan(val_args[1]), .str_ty, spec_ty);
                     return .err_ty;
+                }
+
+                if (target_node.tag == .tuple_ty) {
+                    const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(target_ty));
+                    if (try self.evalConstIntExpr(val_args[1], false)) |idx_val| {
+                        if (idx_val >= 0 and idx_val < tup_elems.len) {
+                            return self.recordNodeType(callee_id, TypeId.fromInt(tup_elems[@intCast(idx_val)]));
+                        }
+                        try self.emitDiagnosticSimple(
+                            .e0403_unresolved_symbol,
+                            self.getAstNodeSpan(val_args[1]),
+                            "tuple `@field` index is out of bounds",
+                            "tuple element index out of bounds",
+                        );
+                        return .err_ty;
+                    }
+                    if (!self.pool.getFlags(target_ty).has_type_vars and tup_elems.len > 0) {
+                        const first_elem_ty = TypeId.fromInt(tup_elems[0]);
+                        var is_tup_homogeneous = true;
+                        for (tup_elems[1..]) |raw_elem| {
+                            if (TypeId.fromInt(raw_elem) != first_elem_ty) {
+                                is_tup_homogeneous = false;
+                                break;
+                            }
+                        }
+                        if (is_tup_homogeneous) {
+                            return self.recordNodeType(callee_id, first_elem_ty);
+                        }
+                    }
+                    return self.recordNodeType(callee_id, .err_ty);
                 }
 
                 // Polymorphic or `comptime for` `FieldInfo` projection before unrolling:
@@ -41504,7 +47735,12 @@ pub const TypeChecker = struct {
                 } else self.materializeUntypedType(self.unwrapRefType(try self.synthExpr(val_args[0])));
 
                 if (!raw_val_ty.isError() and !self.pool.getFlags(raw_val_ty).has_type_vars) {
-                    if (self.pool.explainIntoBytesViolation(raw_val_ty, self.sym_table, self.target_layout)) |viol| {
+                    if (self.pool.explainIntoBytesViolationForFile(
+                        raw_val_ty,
+                        self.sym_table,
+                        self.target_layout,
+                        self.file_id,
+                    )) |viol| {
                         try self.emitWireLayoutViolation(self.getAstNodeSpan(call_id), raw_val_ty, "IntoBytes", viol);
                     }
                 }
@@ -41522,40 +47758,148 @@ pub const TypeChecker = struct {
                     return if (type_arg_nodes.len >= 1) type_args[0] else .err_ty;
                 }
                 const dst_ty = type_args[0];
-                const src_ty = self.materializeUntypedType(try self.synthExpr(val_args[0]));
-                if (!src_ty.isError() and !dst_ty.isError() and
-                    !self.pool.getFlags(src_ty).has_type_vars and
-                    !self.pool.getFlags(dst_ty).has_type_vars)
-                {
-                    if (self.pool.explainIntoBytesViolation(src_ty, self.sym_table, self.target_layout)) |src_viol| {
-                        try self.emitWireLayoutViolation(self.getAstNodeSpan(val_args[0]), src_ty, "IntoBytes", src_viol);
-                    } else if (self.pool.explainFromBytesViolation(dst_ty, self.sym_table, self.target_layout)) |dst_viol| {
-                        try self.emitWireLayoutViolation(
+                const src_arg_id = self.unwrapCallArgExpr(val_args[0]);
+                const src_ty = self.materializeUntypedType(try self.synthExpr(src_arg_id));
+                if (!src_ty.isError() and !dst_ty.isError()) {
+                    const has_src_vars = self.pool.getFlags(src_ty).has_type_vars;
+                    const has_dst_vars = self.pool.getFlags(dst_ty).has_type_vars;
+                    var has_contract_err = false;
+
+                    if (self.typeContainsCxMetaTypeId(dst_ty, 0)) {
+                        has_contract_err = true;
+                        try self.emitDiagnosticSimple(
+                            .e0523_invalid_comptime_reflection,
                             self.getAstNodeSpan(type_arg_nodes[0]),
-                            dst_ty,
-                            "FromBytes",
-                            dst_viol,
+                            "cannot `@bit_cast` arbitrary bits into `cx.meta.MetaTypeId` or an aggregate containing " ++
+                                "`MetaTypeId` (`ADR-26C` / `ADR-31A`)",
+                            "`MetaTypeId` cannot be forged via `@bit_cast`",
                         );
-                    } else {
-                        const src_layout = self.computeTypeLayout(src_ty, self.target_layout);
-                        const dst_layout = self.computeTypeLayout(dst_ty, self.target_layout);
-                        if (src_layout.byte_size != dst_layout.byte_size) {
-                            var src_buf: [64]u8 = undefined;
-                            var dst_buf: [64]u8 = undefined;
-                            const src_str = self.pool.formatType(src_ty, self.sym_table, &src_buf);
-                            const dst_str = self.pool.formatType(dst_ty, self.sym_table, &dst_buf);
+                    } else if (self.unsafe_depth == 0) {
+                        if (has_src_vars) {
+                            if (checkGroupSatisfaction(
+                                self.pool,
+                                self.sym_table,
+                                self.target_layout,
+                                src_ty,
+                                .group_into_bytes,
+                            ) != .matched_exact) {
+                                has_contract_err = true;
+                                try self.emitDiagnosticSimple(
+                                    .e0452_invalid_ptr_or_bit_cast,
+                                    self.getAstNodeSpan(src_arg_id),
+                                    "safe `@bit_cast` requires generic source type to satisfy `IntoBytes` " ++
+                                        "(`ADR-31A`); add an `IntoBytes` bound or use `unsafe`",
+                                    "generic source lacks `IntoBytes` bound",
+                                );
+                            }
+                        } else if (self.pool.explainIntoBytesViolationForFile(
+                            src_ty,
+                            self.sym_table,
+                            self.target_layout,
+                            self.file_id,
+                        ) != null) {
+                            has_contract_err = true;
+                            var s_buf: [80]u8 = undefined;
+                            const s_str = self.pool.formatType(src_ty, self.sym_table, &s_buf);
                             var msg_buf: [240]u8 = undefined;
                             const msg = std.fmt.bufPrint(
                                 &msg_buf,
-                                "`@bit_cast` size mismatch: source `{s}` is {d} byte(s) whereas destination `{s}` is {d} byte(s)",
-                                .{ src_str, src_layout.byte_size, dst_str, dst_layout.byte_size },
-                            ) catch "`@bit_cast` source and destination types have different byte sizes";
+                                "safe `@bit_cast` requires source `{s}` to satisfy `IntoBytes` with all non-ZST fields visible (`ADR-31A`)",
+                                .{s_str},
+                            ) catch "safe `@bit_cast` requires source type to satisfy `IntoBytes`";
                             try self.emitDiagnosticSimple(
-                                .e0315_wire_layout_contract_violation,
-                                self.getAstNodeSpan(call_id),
+                                .e0452_invalid_ptr_or_bit_cast,
+                                self.getAstNodeSpan(src_arg_id),
                                 msg,
-                                "source and destination byte sizes must match exactly",
+                                "source type has inaccessible fields, padding, indirection, or non-`IntoBytes` invariants",
                             );
+                        }
+                        if (!has_contract_err) {
+                            if (has_dst_vars) {
+                                if (checkGroupSatisfaction(
+                                    self.pool,
+                                    self.sym_table,
+                                    self.target_layout,
+                                    dst_ty,
+                                    .group_from_bytes,
+                                ) != .matched_exact) {
+                                    has_contract_err = true;
+                                    try self.emitDiagnosticSimple(
+                                        .e0452_invalid_ptr_or_bit_cast,
+                                        self.getAstNodeSpan(type_arg_nodes[0]),
+                                        "safe `@bit_cast` requires generic destination type to satisfy `FromBytes` " ++
+                                            "(`ADR-31A`); add a `FromBytes` bound or use `unsafe`",
+                                        "generic destination lacks `FromBytes` bound",
+                                    );
+                                }
+                            } else if (self.pool.explainFromBytesViolationForFile(
+                                dst_ty,
+                                self.sym_table,
+                                self.target_layout,
+                                self.file_id,
+                            ) != null) {
+                                has_contract_err = true;
+                                var d_buf: [80]u8 = undefined;
+                                const d_str = self.pool.formatType(dst_ty, self.sym_table, &d_buf);
+                                var msg_buf: [240]u8 = undefined;
+                                const msg = std.fmt.bufPrint(
+                                    &msg_buf,
+                                    "safe `@bit_cast` requires destination `{s}` to satisfy `FromBytes` with all non-ZST fields visible (`ADR-31A`)",
+                                    .{d_str},
+                                ) catch "safe `@bit_cast` requires destination type to satisfy `FromBytes`";
+                                try self.emitDiagnosticSimple(
+                                    .e0452_invalid_ptr_or_bit_cast,
+                                    self.getAstNodeSpan(type_arg_nodes[0]),
+                                    msg,
+                                    "destination type has inaccessible fields, invalid bit patterns, or indirection",
+                                );
+                            }
+                        }
+                    } else {
+                        if ((!has_src_vars and classifyOwnershipTier(self.pool, self.sym_table, src_ty) != .copy_tier) or
+                            (!has_dst_vars and classifyOwnershipTier(self.pool, self.sym_table, dst_ty) != .copy_tier))
+                        {
+                            has_contract_err = true;
+                            try self.emitDiagnosticSimple(
+                                .e0452_invalid_ptr_or_bit_cast,
+                                self.getAstNodeSpan(call_id),
+                                "`@bit_cast` cannot transmute non-`Copy` or `@linear` resource types even inside `unsafe` (`ADR-31A`)",
+                                "`AutoDrop` and `@linear` values cannot be bit-cast",
+                            );
+                        }
+                    }
+
+                    if (!has_contract_err) {
+                        if (!has_src_vars and !has_dst_vars) {
+                            const src_layout = self.computeTypeLayout(src_ty, self.target_layout);
+                            const dst_layout = self.computeTypeLayout(dst_ty, self.target_layout);
+                            if (src_layout.byte_size != dst_layout.byte_size) {
+                                var src_buf: [64]u8 = undefined;
+                                var dst_buf: [64]u8 = undefined;
+                                const src_str = self.pool.formatType(src_ty, self.sym_table, &src_buf);
+                                const dst_str = self.pool.formatType(dst_ty, self.sym_table, &dst_buf);
+                                var msg_buf: [240]u8 = undefined;
+                                const msg = std.fmt.bufPrint(
+                                    &msg_buf,
+                                    "`@bit_cast` size mismatch (`ADR-31A`): source `{s}` is {d} byte(s) whereas destination `{s}` is {d} byte(s)",
+                                    .{ src_str, src_layout.byte_size, dst_str, dst_layout.byte_size },
+                                ) catch "`@bit_cast` source and destination types have different byte sizes";
+                                try self.emitDiagnosticSimple(
+                                    .e0452_invalid_ptr_or_bit_cast,
+                                    self.getAstNodeSpan(call_id),
+                                    msg,
+                                    "source and destination byte sizes must match exactly",
+                                );
+                            }
+                        } else if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                            try self.recordPendingBitCast(self.current_checking_sym, .{
+                                .src_ty = src_ty,
+                                .dst_ty = dst_ty,
+                                .is_unsafe_site = self.unsafe_depth > 0,
+                                .caller_file_id = self.file_id,
+                                .dst_caller_file_id = self.file_id,
+                                .span = self.getAstNodeSpan(call_id),
+                            });
                         }
                     }
                 }
@@ -41611,7 +47955,12 @@ pub const TypeChecker = struct {
                 }
 
                 if (!target_ty.isError() and !self.pool.getFlags(target_ty).has_type_vars) {
-                    if (self.pool.explainFromBytesViolation(target_ty, self.sym_table, self.target_layout)) |viol| {
+                    if (self.pool.explainFromBytesViolationForFile(
+                        target_ty,
+                        self.sym_table,
+                        self.target_layout,
+                        self.file_id,
+                    )) |viol| {
                         try self.emitWireLayoutViolation(
                             self.getAstNodeSpan(type_arg_nodes[0]),
                             target_ty,
@@ -41636,7 +47985,7 @@ pub const TypeChecker = struct {
                     return .unit_ty;
                 }
                 if (val_args.len == 1) {
-                    try self.checkAtomicOrderingArg(val_args[0]);
+                    try self.checkAtomicOrderingArg(val_args[0], .fence);
                 }
                 return self.recordNodeType(callee_id, .unit_ty);
             },
@@ -41658,7 +48007,7 @@ pub const TypeChecker = struct {
                     false,
                 );
                 if (val_args.len == 2) {
-                    try self.checkAtomicOrderingArg(val_args[1]);
+                    try self.checkAtomicOrderingArg(val_args[1], .load);
                 }
                 return self.recordNodeType(callee_id, pointee_ty);
             },
@@ -41685,7 +48034,7 @@ pub const TypeChecker = struct {
                     _ = try self.synthExpr(val_args[1]);
                 }
                 if (val_args.len == 3) {
-                    try self.checkAtomicOrderingArg(val_args[2]);
+                    try self.checkAtomicOrderingArg(val_args[2], .store);
                 }
                 return self.recordNodeType(callee_id, .unit_ty);
             },
@@ -41713,7 +48062,7 @@ pub const TypeChecker = struct {
                     _ = try self.synthExpr(val_args[1]);
                 }
                 if (val_args.len == 3) {
-                    try self.checkAtomicOrderingArg(val_args[2]);
+                    try self.checkAtomicOrderingArg(val_args[2], .rmw);
                 }
                 return self.recordNodeType(callee_id, pointee_ty);
             },
@@ -41741,15 +48090,13 @@ pub const TypeChecker = struct {
                     _ = try self.synthExpr(val_args[1]);
                     _ = try self.synthExpr(val_args[2]);
                 }
-                if (val_args.len >= 4) try self.checkAtomicOrderingArg(val_args[3]);
-                if (val_args.len >= 5) try self.checkAtomicOrderingArg(val_args[4]);
+                if (val_args.len >= 4) try self.checkAtomicOrderingArg(val_args[3], .cmpxchg_succ);
+                if (val_args.len >= 5) try self.checkAtomicOrderingArg(val_args[4], .cmpxchg_fail);
                 if (val_args.len == 6) {
                     const weak_ty = try self.synthExpr(val_args[5]);
                     const weak_base = self.pool.unwrapRefinementBase(weak_ty);
-                    if (weak_base == .untyped_int_ty) {
-                        _ = try self.checkExpr(val_args[5], .u8_ty);
-                    } else if (!weak_base.isError() and weak_base != .u8_ty and weak_base != .bool_ty) {
-                        try self.emitTypeMismatch(self.getAstNodeSpan(val_args[5]), .u8_ty, weak_ty);
+                    if (!weak_base.isError() and weak_base != .bool_ty) {
+                        try self.emitTypeMismatch(self.getAstNodeSpan(val_args[5]), .bool_ty, weak_ty);
                     }
                 }
                 if (pointee_ty.isError()) return .err_ty;
@@ -42539,11 +48886,31 @@ pub const TypeChecker = struct {
                 if (type_arg_nodes.len == 1 and val_args.len == 1) {
                     vec_ty = type_args[0];
                     ptr_arg_id = val_args[0];
+                } else if (type_arg_nodes.len == 2 and val_args.len == 1) {
+                    const lane_arg_ty = try self.resolveTypeAst(type_arg_nodes[0]);
+                    const n_arg = try self.evalBracketedConstArg(type_arg_nodes[1]);
+                    if (n_arg.const_val) |n_val| {
+                        if (n_val >= 0 and n_val <= std.math.maxInt(u32)) {
+                            vec_ty = try self.pool.internArray(lane_arg_ty, @intCast(n_val), false);
+                            const vec_t = [1]TypeId{vec_ty};
+                            try self.recordCallInstantiation(call_id, &vec_t);
+                        } else {
+                            try self.emitDiagnosticSimple(
+                                .e0450_invalid_simd_unaligned_store,
+                                self.getAstNodeSpan(type_arg_nodes[1]),
+                                "SIMD unaligned lane count must be a power of two in `2..=64` (`ADR-26F`)",
+                                "invalid SIMD lane count",
+                            );
+                        }
+                    } else if (n_arg.sym_param_name) |sym_name| {
+                        vec_ty = try self.pool.internSymbolicArray(lane_arg_ty, sym_name, false);
+                    }
+                    ptr_arg_id = val_args[0];
                 } else if (type_arg_nodes.len == 1 and val_args.len == 2) {
                     const n_opt = try self.evalConstIntExpr(val_args[0], true);
                     _ = self.recordNodeType(val_args[0], .usize_ty);
                     if (n_opt) |n_val| {
-                        if (n_val >= 2 and n_val <= 64) {
+                        if (n_val >= 0 and n_val <= std.math.maxInt(u32)) {
                             vec_ty = try self.pool.internArray(type_args[0], @intCast(n_val), false);
                             const vec_t = [1]TypeId{vec_ty};
                             try self.recordCallInstantiation(call_id, &vec_t);
@@ -42560,15 +48927,15 @@ pub const TypeChecker = struct {
                     for (val_args) |arg_id| _ = try self.synthExpr(arg_id);
                     return .err_ty;
                 }
-                _ = self.extractSimdVectorLaneType(vec_ty, self.getAstNodeSpan(type_arg_nodes[0])) catch .err_ty;
+                _ = try self.validateSimdUnalignedVecType(vec_ty, self.getAstNodeSpan(type_arg_nodes[0]));
                 const ptr_ty = try self.synthExpr(ptr_arg_id);
                 if (!ptr_ty.isError() and !self.pool.getFlags(ptr_ty).has_type_vars) {
                     const p_node = self.pool.getNode(self.pool.unwrapUnderlyingType(ptr_ty));
                     if (p_node.tag != .raw_ptr_ty and p_node.tag != .ref_ty and p_node.tag != .mut_ref_ty) {
                         try self.emitDiagnosticSimple(
-                            .e0401_type_mismatch,
+                            .e0450_invalid_simd_unaligned_store,
                             self.getAstNodeSpan(ptr_arg_id),
-                            "`@simd_load_unaligned` argument must be a pointer `*u8` / `*Lane`",
+                            "`@simd_load_unaligned` argument must be a pointer `*u8` / `*Lane` (`ADR-26F`)",
                             "expected pointer argument",
                         );
                     } else if (self.pool.unwrapUnderlyingType(TypeId.fromInt(p_node.lhs)) == .opaque_ty) {
@@ -42581,6 +48948,539 @@ pub const TypeChecker = struct {
                     }
                 }
                 return self.recordNodeType(callee_id, vec_ty);
+            },
+            .simd_store_unaligned => {
+                if (self.unsafe_depth == 0 and self.pure_comptime_depth == 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0324_package_capability_violation,
+                        self.getAstNodeSpan(call_id),
+                        "`@simd_store_unaligned` requires an `unsafe` block or `unsafe fn` (`ADR-26F`)",
+                        "unaligned SIMD pointer store outside `unsafe` context",
+                    );
+                }
+                if (type_arg_nodes.len > 2 or val_args.len != 2) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@simd_store_unaligned` expects `(dst: *mut Lane, vec: [Lane; N])`",
+                        "expected `@simd_store_unaligned(dst_ptr, vec)`",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return self.recordNodeType(callee_id, .unit_ty);
+                }
+                var expected_vec_ty: TypeId = .err_ty;
+                if (type_arg_nodes.len == 1) {
+                    expected_vec_ty = type_args[0];
+                } else if (type_arg_nodes.len == 2) {
+                    const lane_arg_ty = try self.resolveTypeAst(type_arg_nodes[0]);
+                    const n_arg = try self.evalBracketedConstArg(type_arg_nodes[1]);
+                    if (n_arg.const_val) |n_val| {
+                        if (n_val >= 0 and n_val <= std.math.maxInt(u32)) {
+                            expected_vec_ty = try self.pool.internArray(lane_arg_ty, @intCast(n_val), false);
+                        } else {
+                            try self.emitDiagnosticSimple(
+                                .e0450_invalid_simd_unaligned_store,
+                                self.getAstNodeSpan(type_arg_nodes[1]),
+                                "SIMD unaligned lane count must be a power of two in `2..=64` (`ADR-26F`)",
+                                "invalid SIMD lane count",
+                            );
+                        }
+                    } else if (n_arg.sym_param_name) |sym_name| {
+                        expected_vec_ty = try self.pool.internSymbolicArray(lane_arg_ty, sym_name, false);
+                    }
+                }
+                const dst_arg_id = self.unwrapCallArgExpr(val_args[0]);
+                const vec_arg_id = self.unwrapCallArgExpr(val_args[1]);
+                const dst_ptr_ty = try self.synthExpr(dst_arg_id);
+                const vec_ty = if (!expected_vec_ty.isError())
+                    try self.checkExpr(vec_arg_id, expected_vec_ty)
+                else
+                    self.materializeUntypedType(try self.synthExpr(vec_arg_id));
+                const lane_ty = try self.validateSimdUnalignedVecType(
+                    if (!expected_vec_ty.isError()) expected_vec_ty else vec_ty,
+                    self.getAstNodeSpan(if (type_arg_nodes.len > 0) type_arg_nodes[0] else vec_arg_id),
+                );
+                if (!vec_ty.isError()) {
+                    const inst_v = [1]TypeId{vec_ty};
+                    try self.recordCallInstantiation(call_id, &inst_v);
+                }
+                if (!dst_ptr_ty.isError() and !self.pool.getFlags(dst_ptr_ty).has_type_vars) {
+                    const ptr_node = self.pool.getNode(self.pool.unwrapUnderlyingType(dst_ptr_ty));
+                    if (ptr_node.tag != .raw_ptr_ty or ptr_node.rhs == 0) {
+                        try self.emitDiagnosticSimple(
+                            .e0450_invalid_simd_unaligned_store,
+                            self.getAstNodeSpan(dst_arg_id),
+                            "`@simd_store_unaligned` destination must be a mutable raw pointer `*mut Lane` (`ADR-26F`)",
+                            "expected `*mut Lane` destination pointer",
+                        );
+                    } else {
+                        const pt_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(ptr_node.lhs));
+                        if (pt_ty == .opaque_ty) {
+                            try self.emitDiagnosticSimple(
+                                .e0425_invalid_opaque_type_usage,
+                                self.getAstNodeSpan(dst_arg_id),
+                                "cannot `@simd_store_unaligned` into `*mut opaque`; cast to `*mut Lane` first",
+                                "`*mut opaque` has no element lane type",
+                            );
+                        } else if (!lane_ty.isError() and !self.pool.getFlags(lane_ty).has_type_vars and
+                            pt_ty != self.pool.unwrapUnderlyingType(lane_ty))
+                        {
+                            try self.emitDiagnosticSimple(
+                                .e0450_invalid_simd_unaligned_store,
+                                self.getAstNodeSpan(dst_arg_id),
+                                "`@simd_store_unaligned` pointer element type does not match SIMD vector lane type (`ADR-26F`)",
+                                "destination `*mut Elem` must match vector `[Elem; N]` lane type",
+                            );
+                        }
+                    }
+                }
+                return self.recordNodeType(callee_id, .unit_ty);
+            },
+            .ptr_eq => {
+                if (type_arg_nodes.len > 1 or val_args.len != 2) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@ptr_eq` expects `(a: &T | *T, b: &T | *T) -> bool`",
+                        "expected 2 reference or raw-pointer arguments",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return self.recordNodeType(callee_id, .bool_ty);
+                }
+                const arg_a = self.unwrapCallArgExpr(val_args[0]);
+                const arg_b = self.unwrapCallArgExpr(val_args[1]);
+                const ty_a = try self.synthExpr(arg_a);
+                const ty_b = try self.synthExpr(arg_b);
+                if (!ty_a.isError() and !ty_b.isError()) {
+                    const node_a = self.pool.getNode(self.pool.unwrapUnderlyingType(ty_a));
+                    const node_b = self.pool.getNode(self.pool.unwrapUnderlyingType(ty_b));
+                    const is_ptr_a = (node_a.tag == .ref_ty or node_a.tag == .mut_ref_ty or node_a.tag == .raw_ptr_ty);
+                    const is_ptr_b = (node_b.tag == .ref_ty or node_b.tag == .mut_ref_ty or node_b.tag == .raw_ptr_ty);
+                    if (!is_ptr_a and !self.pool.getFlags(ty_a).has_type_vars) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(arg_a),
+                            "`@ptr_eq` arguments must be references (`&T` / `&mut T`) or raw pointers (`*T` / `*mut T`)",
+                            "expected reference or raw pointer",
+                        );
+                    } else if (!is_ptr_b and !self.pool.getFlags(ty_b).has_type_vars) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(arg_b),
+                            "`@ptr_eq` arguments must be references (`&T` / `&mut T`) or raw pointers (`*T` / `*mut T`)",
+                            "expected reference or raw pointer",
+                        );
+                    } else if (is_ptr_a and is_ptr_b) {
+                        const pt_a = self.pool.unwrapUnderlyingType(TypeId.fromInt(node_a.lhs));
+                        const pt_b = self.pool.unwrapUnderlyingType(TypeId.fromInt(node_b.lhs));
+                        if (!self.pool.getFlags(pt_a).has_type_vars and
+                            !self.pool.getFlags(pt_b).has_type_vars and pt_a != pt_b)
+                        {
+                            try self.emitTypeMismatch(self.getAstNodeSpan(arg_b), pt_a, pt_b);
+                        } else if (type_arg_nodes.len == 1 and !type_args[0].isError() and
+                            !self.pool.getFlags(pt_a).has_type_vars and
+                            pt_a != self.pool.unwrapUnderlyingType(type_args[0]))
+                        {
+                            try self.emitTypeMismatch(self.getAstNodeSpan(arg_a), type_args[0], pt_a);
+                        } else if (type_arg_nodes.len == 0 and !pt_a.isError()) {
+                            const inst_pt = [1]TypeId{pt_a};
+                            try self.recordCallInstantiation(call_id, &inst_pt);
+                        }
+                    }
+                }
+                return self.recordNodeType(callee_id, .bool_ty);
+            },
+            .variant_tag => {
+                if (type_arg_nodes.len > 1 or val_args.len != 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@variant_tag` expects `(val: &E | E) -> u32`",
+                        "expected 1 enum argument",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return self.recordNodeType(callee_id, .u32_ty);
+                }
+                const target_arg = self.unwrapCallArgExpr(val_args[0]);
+                const raw_val_ty = try self.synthExpr(target_arg);
+                if (!raw_val_ty.isError()) {
+                    const raw_under = self.pool.unwrapUnderlyingType(raw_val_ty);
+                    if (self.pool.getTag(raw_under) != .ref_ty and self.pool.getTag(raw_under) != .mut_ref_ty) {
+                        _ = try self.rejectExternVarSafeBorrow(target_arg, self.getAstNodeSpan(target_arg));
+                    }
+                    const enum_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(raw_under));
+                    if (!enum_ty.isError()) {
+                        const enum_tag = self.pool.getTag(enum_ty);
+                        const is_enum_var = (enum_tag == .type_param or enum_tag == .bind_once_group_var or
+                            enum_tag == .bind_many_any_var);
+                        if (is_enum_var) {
+                            if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                                try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                                    .enum_ty = enum_ty,
+                                    .ord_opt = null,
+                                    .field_ord_opt = null,
+                                    .is_extract = false,
+                                    .is_tag_only = true,
+                                    .span = self.getAstNodeSpan(call_id),
+                                });
+                            }
+                        } else if (enum_tag != .enum_ty) {
+                            try self.emitDiagnosticSimple(
+                                .e0523_invalid_comptime_reflection,
+                                self.getAstNodeSpan(target_arg),
+                                "`@variant_tag` requires a nominal `enum` value or reference (`ADR-26C`)",
+                                "operand is not a nominal `enum`",
+                            );
+                        } else if (type_arg_nodes.len == 1 and !type_args[0].isError() and
+                            enum_ty != self.pool.unwrapUnderlyingType(type_args[0]))
+                        {
+                            try self.emitTypeMismatch(self.getAstNodeSpan(target_arg), type_args[0], enum_ty);
+                        }
+                    }
+                }
+                return self.recordNodeType(callee_id, .u32_ty);
+            },
+            .variant_init => {
+                if (type_arg_nodes.len != 2) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@variant_init` expects `[E, const V_IDX: u32]([own] payload…)`",
+                        "expected `@variant_init[E, V_IDX](…)`",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const raw_enum_ty = try self.resolveTypeAst(type_arg_nodes[0]);
+                const v_idx_arg = try self.evalBracketedConstArg(type_arg_nodes[1]);
+                const enum_ty = self.pool.unwrapUnderlyingType(raw_enum_ty);
+                if (enum_ty.isError()) {
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const enum_tag = self.pool.getTag(enum_ty);
+                const is_enum_var = (enum_tag == .type_param or enum_tag == .bind_once_group_var or
+                    enum_tag == .bind_many_any_var);
+                if (is_enum_var) {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                            .enum_ty = enum_ty,
+                            .ord_opt = v_idx_arg.const_val,
+                            .field_ord_opt = null,
+                            .is_extract = false,
+                            .is_tag_only = false,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                } else if (enum_tag != .enum_ty) {
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(type_arg_nodes[0]),
+                        "`@variant_init[E, V_IDX]` target type `E` must be a nominal `enum` (`ADR-26C`)",
+                        "type is not a nominal `enum`",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                if (enum_tag == .enum_ty) {
+                    var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                    defer variants.deinit(self.allocator);
+                    try self.collectOrderedEnumVariants(enum_ty, &variants);
+                    if (v_idx_arg.const_val) |v_val| {
+                        if (v_val < 0 or v_val >= variants.items.len) {
+                            try self.emitVariantIndexOutOfBoundsE0523(
+                                self.getAstNodeSpan(type_arg_nodes[1]),
+                                enum_ty,
+                                v_val,
+                                variants.items.len,
+                            );
+                            for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            return .err_ty;
+                        }
+                        const inst_pair = [2]TypeId{ raw_enum_ty, try self.pool.internConstIntArg(v_val) };
+                        try self.recordCallInstantiation(call_id, &inst_pair);
+                        const var_sym_idx = variants.items[@intCast(v_val)];
+                        const field_count = self.countEnumVariantPayloadFields(var_sym_idx);
+                        const pay_ty = try self.substituteNominalMemberType(
+                            enum_ty,
+                            self.sym_table.getSymbol(var_sym_idx).type_id,
+                        );
+                        if (field_count == 0) {
+                            if (val_args.len == 1) {
+                                _ = try self.checkExpr(self.unwrapCallArgExpr(val_args[0]), .unit_ty);
+                            } else if (val_args.len > 1) {
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(call_id),
+                                    "unit enum variant takes 0 arguments (or `unit`) in `@variant_init`",
+                                    "unexpected payload arguments for unit variant",
+                                );
+                                for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            }
+                        } else if (field_count == 1) {
+                            if (val_args.len != 1) {
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(call_id),
+                                    "single-field enum variant expects 1 payload argument in `@variant_init`",
+                                    "expected 1 payload argument",
+                                );
+                                for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            } else {
+                                const arg0 = self.unwrapCallArgExpr(val_args[0]);
+                                _ = try self.checkExpr(arg0, pay_ty);
+                                try self.verifyCallSiteOwnArgument(arg0, pay_ty);
+                            }
+                        } else {
+                            const tup_elems = if (self.pool.getTag(self.pool.unwrapUnderlyingType(pay_ty)) == .tuple_ty)
+                                self.pool.getTupleElements(self.pool.unwrapUnderlyingType(pay_ty))
+                            else
+                                &[_]u32{};
+                            if (val_args.len == 1) {
+                                const arg0 = self.unwrapCallArgExpr(val_args[0]);
+                                _ = try self.checkExpr(arg0, pay_ty);
+                                try self.verifyCallSiteOwnArgument(arg0, pay_ty);
+                            } else if (val_args.len == tup_elems.len and tup_elems.len > 0) {
+                                for (val_args, 0..) |raw_arg, idx_k| {
+                                    const arg_k = self.unwrapCallArgExpr(raw_arg);
+                                    const f_ty = TypeId.fromInt(tup_elems[idx_k]);
+                                    _ = try self.checkExpr(arg_k, f_ty);
+                                    try self.verifyCallSiteOwnArgument(arg_k, f_ty);
+                                }
+                            } else {
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(call_id),
+                                    "multi-field enum variant expects 1 payload tuple or matching positional field arguments in `@variant_init`",
+                                    "payload argument count mismatch",
+                                );
+                                for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            }
+                        }
+                        return self.recordNodeType(callee_id, raw_enum_ty);
+                    }
+                }
+                for (val_args) |raw_arg| {
+                    const arg_k = self.unwrapCallArgExpr(raw_arg);
+                    const syn_k = self.materializeUntypedType(try self.synthExpr(arg_k));
+                    try self.verifyCallSiteOwnArgument(arg_k, syn_k);
+                }
+                return self.recordNodeType(callee_id, raw_enum_ty);
+            },
+            .variant_field => {
+                if ((type_arg_nodes.len != 2 and type_arg_nodes.len != 3) or val_args.len != 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@variant_field` expects `[const V_IDX: u32, const F_IDX: u32](target: &[mut] E)`",
+                        "expected `@variant_field[V_IDX, F_IDX](&enum_val)`",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const has_lead_ty = (type_arg_nodes.len == 3);
+                const explicit_e_ty = if (has_lead_ty) try self.resolveTypeAst(type_arg_nodes[0]) else .err_ty;
+                const v_node_id = type_arg_nodes[if (has_lead_ty) 1 else 0];
+                const f_node_id = type_arg_nodes[if (has_lead_ty) 2 else 1];
+                const v_idx_arg = try self.evalBracketedConstArg(v_node_id);
+                const f_idx_arg = try self.evalBracketedConstArg(f_node_id);
+
+                const target_arg = self.unwrapCallArgExpr(val_args[0]);
+                const raw_target_ty = try self.synthExpr(target_arg);
+                if (raw_target_ty.isError()) return .err_ty;
+                const target_under = self.pool.unwrapUnderlyingType(raw_target_ty);
+                const target_node = self.pool.getNode(target_under);
+                if (target_node.tag != .ref_ty and target_node.tag != .mut_ref_ty) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(target_arg),
+                        "`@variant_field` target must be a reference `&E` or `&mut E` (`ADR-26C`)",
+                        "pass `&val` or `&mut val`",
+                    );
+                    return .err_ty;
+                }
+                const is_mut_ref = (target_node.tag == .mut_ref_ty);
+                const enum_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(target_node.lhs));
+                if (has_lead_ty and !explicit_e_ty.isError() and !enum_ty.isError() and
+                    enum_ty != self.pool.unwrapUnderlyingType(explicit_e_ty))
+                {
+                    try self.emitTypeMismatch(self.getAstNodeSpan(target_arg), explicit_e_ty, enum_ty);
+                }
+                if (enum_ty.isError()) return self.recordNodeType(callee_id, .err_ty);
+                const enum_tag = self.pool.getTag(enum_ty);
+                if (enum_tag == .type_param or enum_tag == .bind_once_group_var or enum_tag == .bind_many_any_var) {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                            .enum_ty = enum_ty,
+                            .ord_opt = v_idx_arg.const_val,
+                            .field_ord_opt = f_idx_arg.const_val,
+                            .is_extract = false,
+                            .is_tag_only = false,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                    return self.recordNodeType(callee_id, .err_ty);
+                }
+                if (enum_tag != .enum_ty) {
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(target_arg),
+                        "`@variant_field` requires a reference to a nominal `enum` (`ADR-26C`)",
+                        "pointee is not a nominal `enum`",
+                    );
+                    return .err_ty;
+                }
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectOrderedEnumVariants(enum_ty, &variants);
+                if (v_idx_arg.const_val) |v_val| {
+                    if (v_val < 0 or v_val >= variants.items.len) {
+                        try self.emitVariantIndexOutOfBoundsE0523(
+                            self.getAstNodeSpan(v_node_id),
+                            enum_ty,
+                            v_val,
+                            variants.items.len,
+                        );
+                        return .err_ty;
+                    }
+                    const var_sym_idx = variants.items[@intCast(v_val)];
+                    const field_count = self.countEnumVariantPayloadFields(var_sym_idx);
+                    const pay_ty = try self.substituteNominalMemberType(
+                        enum_ty,
+                        self.sym_table.getSymbol(var_sym_idx).type_id,
+                    );
+                    if (f_idx_arg.const_val) |f_val| {
+                        if (f_val < 0 or f_val >= field_count) {
+                            var f_msg_buf: [224]u8 = undefined;
+                            const f_msg = std.fmt.bufPrint(
+                                &f_msg_buf,
+                                "`@variant_field` field index `{d}` is out of bounds for variant `.{s}` with {d} field(s) (`ADR-26C`)",
+                                .{ f_val, self.sym_table.getSymbol(var_sym_idx).name_text, field_count },
+                            ) catch "`@variant_field` field index is out of bounds";
+                            try self.emitDiagnosticSimple(
+                                .e0523_invalid_comptime_reflection,
+                                self.getAstNodeSpan(f_node_id),
+                                f_msg,
+                                "variant field index out of bounds",
+                            );
+                            return .err_ty;
+                        }
+                        const field_ty: TypeId = if (field_count == 1)
+                            pay_ty
+                        else blk_tf: {
+                            const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(pay_ty));
+                            break :blk_tf if (@as(usize, @intCast(f_val)) < tup_elems.len)
+                                TypeId.fromInt(tup_elems[@intCast(f_val)])
+                            else
+                                .err_ty;
+                        };
+                        const enum_sym_idx = SymbolIndex.fromInt(self.pool.getNode(enum_ty).rhs);
+                        const packed_cap = self.sym_table.getSymbol(enum_sym_idx).packedCapBytes();
+                        if (packed_cap > 0) {
+                            if (!self.pool.getFlags(field_ty).has_type_vars) {
+                                const req_align = self.computeTypeLayout(field_ty, self.target_layout).align_bytes;
+                                if (req_align > packed_cap) {
+                                    try self.emitDiagnosticSimple(
+                                        .e0441_unaligned_packed_field_borrow,
+                                        self.getAstNodeSpan(call_id),
+                                        "cannot borrow misaligned variant field from `@repr(packed)` enum via `@variant_field` (`ADR-26C`)",
+                                        "packed variant field is not aligned for a safe reference",
+                                    );
+                                }
+                            } else if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                                try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                                    .enum_ty = enum_ty,
+                                    .ord_opt = v_val,
+                                    .field_ord_opt = f_val,
+                                    .is_extract = false,
+                                    .is_tag_only = false,
+                                    .span = self.getAstNodeSpan(call_id),
+                                });
+                            }
+                        }
+                        const inst_triple = [3]TypeId{
+                            TypeId.fromInt(target_node.lhs),
+                            try self.pool.internConstIntArg(v_val),
+                            try self.pool.internConstIntArg(f_val),
+                        };
+                        try self.recordCallInstantiation(call_id, &inst_triple);
+                        const opt_ref_ty = try self.pool.internOptional(try self.pool.internRef(field_ty, is_mut_ref));
+                        return self.recordNodeType(callee_id, opt_ref_ty);
+                    }
+                }
+                return self.recordNodeType(callee_id, .err_ty);
+            },
+            .variant_extract => {
+                if ((type_arg_nodes.len != 1 and type_arg_nodes.len != 2) or val_args.len != 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(call_id),
+                        "`@variant_extract` expects `[const V_IDX: u32](own val: E) -> PayloadTy ! E`",
+                        "expected `@variant_extract[V_IDX](own enum_val)`",
+                    );
+                    for (val_args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const has_lead_ty = (type_arg_nodes.len == 2);
+                const explicit_e_ty = if (has_lead_ty) try self.resolveTypeAst(type_arg_nodes[0]) else .err_ty;
+                const v_node_id = type_arg_nodes[if (has_lead_ty) 1 else 0];
+                const v_idx_arg = try self.evalBracketedConstArg(v_node_id);
+
+                const val_arg = self.unwrapCallArgExpr(val_args[0]);
+                const raw_val_ty = if (has_lead_ty and !explicit_e_ty.isError())
+                    try self.checkExpr(val_arg, explicit_e_ty)
+                else
+                    self.materializeUntypedType(try self.synthExpr(val_arg));
+                try self.verifyCallSiteOwnArgument(val_arg, raw_val_ty);
+                if (raw_val_ty.isError()) return .err_ty;
+                const enum_ty = self.pool.unwrapUnderlyingType(raw_val_ty);
+                const enum_tag = self.pool.getTag(enum_ty);
+                if (enum_tag == .type_param or enum_tag == .bind_once_group_var or enum_tag == .bind_many_any_var) {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                            .enum_ty = enum_ty,
+                            .ord_opt = v_idx_arg.const_val,
+                            .field_ord_opt = null,
+                            .is_extract = true,
+                            .is_tag_only = false,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                    return self.recordNodeType(callee_id, .err_ty);
+                }
+                if (enum_tag != .enum_ty) {
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(val_arg),
+                        "`@variant_extract` requires a nominal `enum` value (`ADR-26C`)",
+                        "operand is not a nominal `enum`",
+                    );
+                    return .err_ty;
+                }
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectOrderedEnumVariants(enum_ty, &variants);
+                if (v_idx_arg.const_val) |v_val| {
+                    if (v_val < 0 or v_val >= variants.items.len) {
+                        try self.emitVariantIndexOutOfBoundsE0523(
+                            self.getAstNodeSpan(v_node_id),
+                            enum_ty,
+                            v_val,
+                            variants.items.len,
+                        );
+                        return .err_ty;
+                    }
+                    const var_sym_idx = variants.items[@intCast(v_val)];
+                    const pay_ty = try self.substituteNominalMemberType(
+                        enum_ty,
+                        self.sym_table.getSymbol(var_sym_idx).type_id,
+                    );
+                    const inst_pair = [2]TypeId{ raw_val_ty, try self.pool.internConstIntArg(v_val) };
+                    try self.recordCallInstantiation(call_id, &inst_pair);
+                    const res_ty = try self.pool.internResult(pay_ty, raw_val_ty);
+                    return self.recordNodeType(callee_id, res_ty);
+                }
+                return self.recordNodeType(callee_id, .err_ty);
             },
             .simd_and, .simd_or, .simd_xor, .simd_eq, .simd_gt_s8, .simd_lt_s8, .simd_swizzle => {
                 if (type_arg_nodes.len > 1 or val_args.len != 2) {
@@ -42722,18 +49622,324 @@ pub const TypeChecker = struct {
         }
     }
 
-    /// Type-checks an optional memory ordering argument (`u8` / integer or fieldless `Ordering` enum).
-    fn checkAtomicOrderingArg(self: *TypeChecker, arg_id: NodeIndex) !void {
-        const ord_ty = try self.synthExpr(arg_id);
-        if (ord_ty.isError() or self.pool.getFlags(ord_ty).has_type_vars) return;
-        const unwrapped = self.pool.unwrapUnderlyingType(ord_ty);
-        if (unwrapped == .untyped_int_ty) {
-            _ = try self.checkExpr(arg_id, .u8_ty);
-            return;
+    /// Collects all active `.enum_variant_sym` members of `enum_ty` ordered by `member_ordinal` (`0..K-1`).
+    fn collectOrderedEnumVariants(
+        self: *const TypeChecker,
+        enum_ty: TypeId,
+        out_variants: *std.ArrayListUnmanaged(SymbolIndex),
+    ) !void {
+        const enum_node = self.pool.getNode(self.pool.unwrapUnderlyingType(enum_ty));
+        if (enum_node.tag != .enum_ty) return;
+        const enum_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(enum_node.rhs)).*;
+        if (enum_sym.target_scope.isNone()) return;
+        for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+            if (self.isSymbolCfgDisabled(mem_idx)) continue;
+            if (self.sym_table.getSymbol(mem_idx).kind == .enum_variant_sym) {
+                try out_variants.append(self.allocator, mem_idx);
+            }
         }
-        if (unwrapped.isIntegerPrimitive()) return;
-        if (self.pool.getTag(unwrapped) == .enum_ty) return;
-        try self.emitTypeMismatch(self.getAstNodeSpan(arg_id), .u8_ty, ord_ty);
+    }
+
+    /// Counts the declared payload field count (`0` for unit, `1` for single-field, `>= 2` for multi-field) of `var_sym_idx`.
+    fn countEnumVariantPayloadFields(self: *const TypeChecker, var_sym_idx: SymbolIndex) usize {
+        const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+        if (var_sym.type_id == .unit_ty) return 0;
+        if (!var_sym.target_scope.isNone()) {
+            var named_fields: usize = 0;
+            for (self.sym_table.getScopeMembers(var_sym.target_scope)) |mem_idx| {
+                if (self.isSymbolCfgDisabled(mem_idx)) continue;
+                if (self.sym_table.getSymbol(mem_idx).kind == .field_sym) named_fields += 1;
+            }
+            if (named_fields > 0) return named_fields;
+        }
+        if (var_sym.decl_span.file_id == self.file_id and
+            !var_sym.ast_node.isNone() and var_sym.ast_node.asInt() < self.ast_arena.countNodes())
+        {
+            const var_ast = self.ast_arena.getNode(var_sym.ast_node);
+            if (var_ast.lhs.tag == .node) return 1;
+            if (var_ast.lhs.tag == .extra) {
+                const slice = self.getNodeExtraSlice(var_sym.ast_node, false);
+                if (slice.len > 0) return slice.len;
+            }
+        }
+        const pay_under = self.pool.unwrapUnderlyingType(var_sym.type_id);
+        if (self.pool.getTag(pay_under) == .tuple_ty) {
+            return self.pool.getTupleElements(pay_under).len;
+        }
+        return 1;
+    }
+
+    /// Emits `E0523` displaying the valid `0..K-1` variant index range on `enum_ty` (`ADR-26C`).
+    fn emitVariantIndexOutOfBoundsE0523(
+        self: *TypeChecker,
+        span: Span,
+        enum_ty: TypeId,
+        bad_idx: i128,
+        variant_count: usize,
+    ) !void {
+        var e_buf: [80]u8 = undefined;
+        const e_str = self.pool.formatType(enum_ty, self.sym_table, &e_buf);
+        var msg_buf: [240]u8 = undefined;
+        const msg = if (variant_count > 0)
+            std.fmt.bufPrint(
+                &msg_buf,
+                "variant index `{d}` is out of bounds for enum `{s}` (valid range `0..={d}`, `ADR-26C`)",
+                .{ bad_idx, e_str, variant_count - 1 },
+            ) catch "enum variant index is out of bounds"
+        else
+            std.fmt.bufPrint(
+                &msg_buf,
+                "variant index `{d}` is out of bounds for uninhabited enum `{s}` (`0` variants, `ADR-26C`)",
+                .{ bad_idx, e_str },
+            ) catch "enum variant index is out of bounds";
+        try self.emitDiagnosticSimple(
+            .e0523_invalid_comptime_reflection,
+            span,
+            msg,
+            "variant index exceeds `EnumInfo.variants.len()`",
+        );
+    }
+
+    /// Atomic intrinsic operation class for `P3475R2` `MemoryOrder` validation (`E0448`, `ADR-26F`).
+    const AtomicOrderingOp = enum(u8) {
+        load,
+        store,
+        rmw,
+        cmpxchg_succ,
+        cmpxchg_fail,
+        fence,
+    };
+
+    /// Canonical 5-variant `core.atomic.MemoryOrder` discriminant (`0..4`, `.Consume` retired per `P3475R2`).
+    const MemoryOrderKind = enum(u8) {
+        relaxed = 0,
+        acquire = 1,
+        release = 2,
+        acq_rel = 3,
+        seq_cst = 4,
+    };
+
+    /// Maps a `PascalCase` `MemoryOrder` variant identifier to its `MemoryOrderKind`.
+    fn classifyMemoryOrderVariantName(variant_name: []const u8) ?MemoryOrderKind {
+        if (std.mem.eql(u8, variant_name, "Relaxed")) return .relaxed;
+        if (std.mem.eql(u8, variant_name, "Acquire")) return .acquire;
+        if (std.mem.eql(u8, variant_name, "Release")) return .release;
+        if (std.mem.eql(u8, variant_name, "AcqRel")) return .acq_rel;
+        if (std.mem.eql(u8, variant_name, "SeqCst")) return .seq_cst;
+        return null;
+    }
+
+    /// Resolves `core.atomic.MemoryOrder` `TypeId` when loaded in scope/stdlib (falling back to `.u8_ty`).
+    fn resolveOptionalMemoryOrderEnumType(self: *TypeChecker) TypeId {
+        if (self.interner.lookup("MemoryOrder")) |mo_id| {
+            switch (self.sym_table.lookupLexical(self.current_scope, mo_id, NamespaceMask.TYPE_ONLY)) {
+                .found => |mo_idx| {
+                    const resolved = self.ensureTypeSymbolResolved(mo_idx) catch .err_ty;
+                    if (!resolved.isError()) return resolved;
+                },
+                else => {},
+            }
+        }
+        return .u8_ty;
+    }
+
+    /// Validates an atomic `MemoryOrder` operand (`E0448` on retired `.Consume`, raw ints, non-const, or invalid op/order pair).
+    fn checkAtomicOrderingArg(self: *TypeChecker, raw_arg_id: NodeIndex, atomic_op: AtomicOrderingOp) !void {
+        const arg_id = self.unwrapCallArgExpr(raw_arg_id);
+        if (arg_id.isNone() or arg_id.asInt() >= self.ast_arena.countNodes()) return;
+        const arg_node = self.ast_arena.getNode(arg_id);
+        const arg_span = self.computeFullAstSubtreeSpan(arg_id);
+
+        var resolved_order: ?MemoryOrderKind = null;
+
+        if (arg_node.tag == .contextual_variant) {
+            const var_tok = if (arg_node.lhs.tag == .token)
+                TokenIndex.fromInt(arg_node.lhs.payload)
+            else
+                arg_node.main_token;
+            const var_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, var_tok);
+            const mo_ty = self.resolveOptionalMemoryOrderEnumType();
+            _ = self.recordNodeType(arg_id, mo_ty);
+            if (raw_arg_id != arg_id) _ = self.recordNodeType(raw_arg_id, mo_ty);
+            if (self.pool.getTag(mo_ty) == .enum_ty) {
+                const mo_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(self.pool.getNode(mo_ty).rhs)).*;
+                if (!mo_sym.target_scope.isNone()) {
+                    if (self.interner.lookup(var_name)) |v_id| {
+                        const v_idx = self.sym_table.lookupInScopeDirect(mo_sym.target_scope, v_id, NamespaceMask.VALUE_ONLY);
+                        if (!v_idx.isNone()) {
+                            self.sym_table.markSymbolUsed(v_idx);
+                            self.recordNodeSymbol(arg_id, v_idx);
+                        }
+                    }
+                }
+            }
+            if (std.mem.eql(u8, var_name, "Consume")) {
+                try self.emitDiagnosticWithSingleFix(
+                    .e0448_invalid_memory_order,
+                    arg_span,
+                    "`MemoryOrder.Consume` is retired per ISO C++26 `P3475R2` (`ADR-26F`); use `.Acquire`",
+                    "retired `.Consume` ordering",
+                    "replace `.Consume` with `.Acquire`",
+                    arg_span,
+                    ".Acquire",
+                );
+                return;
+            }
+            if (classifyMemoryOrderVariantName(var_name)) |ord_kind| {
+                resolved_order = ord_kind;
+            } else {
+                try self.emitDiagnosticSimple(
+                    .e0448_invalid_memory_order,
+                    arg_span,
+                    "unknown atomic `MemoryOrder` variant (`ADR-26F`); expected `.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, or `.SeqCst`",
+                    "unrecognized `MemoryOrder` variant",
+                );
+                return;
+            }
+        } else {
+            if (arg_node.tag == .field_access and arg_node.rhs.tag == .token) {
+                const rhs_tok = TokenIndex.fromInt(arg_node.rhs.payload);
+                const rhs_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, rhs_tok);
+                if (std.mem.eql(u8, rhs_name, "Consume")) {
+                    const rhs_span = self.token_buffer.getTokenSpan(self.file_id, rhs_tok);
+                    try self.emitDiagnosticWithSingleFix(
+                        .e0448_invalid_memory_order,
+                        arg_span,
+                        "`MemoryOrder.Consume` is retired per ISO C++26 `P3475R2` (`ADR-26F`); use `MemoryOrder.Acquire`",
+                        "retired `.Consume` ordering",
+                        "replace `Consume` with `Acquire`",
+                        rhs_span,
+                        "Acquire",
+                    );
+                    return;
+                }
+            }
+
+            const ord_ty = try self.synthExpr(arg_id);
+            if (raw_arg_id != arg_id) _ = self.recordNodeType(raw_arg_id, ord_ty);
+            if (ord_ty.isError() or self.pool.getFlags(ord_ty).has_type_vars) return;
+            const unwrapped = self.pool.unwrapUnderlyingType(ord_ty);
+            if (unwrapped == .untyped_int_ty or unwrapped.isIntegerPrimitive()) {
+                try self.emitDiagnosticSimple(
+                    .e0448_invalid_memory_order,
+                    arg_span,
+                    "raw integer atomic ordering arguments are retired (`ADR-26F`); pass `.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, or `.SeqCst`",
+                    "expected `MemoryOrder` variant instead of integer",
+                );
+                return;
+            }
+            if (self.pool.getTag(unwrapped) != .enum_ty) {
+                try self.emitDiagnosticSimple(
+                    .e0448_invalid_memory_order,
+                    arg_span,
+                    "atomic ordering operand must be `MemoryOrder` (`.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, or `.SeqCst`, `ADR-26F`)",
+                    "expected `MemoryOrder` enum value",
+                );
+                return;
+            }
+            const sym_idx = if (arg_id.asInt() < self.node_symbols.len)
+                self.unwrapAliasSymbolIdx(self.node_symbols[arg_id.asInt()])
+            else
+                SymbolIndex.none;
+            if (!sym_idx.isNone()) {
+                const sym = self.sym_table.getSymbol(sym_idx).*;
+                if (sym.kind == .enum_variant_sym) {
+                    if (std.mem.eql(u8, sym.name_text, "Consume")) {
+                        try self.emitDiagnosticSimple(
+                            .e0448_invalid_memory_order,
+                            arg_span,
+                            "`MemoryOrder.Consume` is retired per ISO C++26 `P3475R2` (`ADR-26F`); use `.Acquire`",
+                            "retired `.Consume` ordering",
+                        );
+                        return;
+                    }
+                    resolved_order = classifyMemoryOrderVariantName(sym.name_text);
+                } else if (sym.kind == .const_sym) {
+                    if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
+                        if (disc_val >= 0 and disc_val <= 4) {
+                            resolved_order = @enumFromInt(@as(u8, @intCast(disc_val)));
+                        }
+                    }
+                } else if (!sym.flags.is_comptime) {
+                    try self.emitDiagnosticSimple(
+                        .e0448_invalid_memory_order,
+                        arg_span,
+                        "atomic `MemoryOrder` operand must be a compile-time constant (`ADR-26F`)",
+                        "runtime variable ordering is not supported by `@atomic_*` intrinsics",
+                    );
+                    return;
+                }
+            } else if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
+                if (disc_val >= 0 and disc_val <= 4) {
+                    resolved_order = @enumFromInt(@as(u8, @intCast(disc_val)));
+                }
+            }
+        }
+
+        const ord = resolved_order orelse return;
+        const is_invalid_for_op = switch (atomic_op) {
+            .load => (ord == .release or ord == .acq_rel),
+            .store => (ord == .acquire or ord == .acq_rel),
+            .cmpxchg_fail => (ord == .release or ord == .acq_rel),
+            .fence => (ord == .relaxed),
+            .rmw, .cmpxchg_succ => false,
+        };
+        if (is_invalid_for_op) {
+            const err_msg: []const u8 = switch (atomic_op) {
+                .load => "`@atomic_load` cannot use `.Release` or `.AcqRel` ordering (`ADR-26F`); use `.Relaxed`, `.Acquire`, or `.SeqCst`",
+                .store => "`@atomic_store` cannot use `.Acquire` or `.AcqRel` ordering (`ADR-26F`); use `.Relaxed`, `.Release`, or `.SeqCst`",
+                .cmpxchg_fail => "`@atomic_cmpxchg` failure ordering cannot be `.Release` or `.AcqRel` " ++
+                    "(`ADR-26F`); use `.Relaxed`, `.Acquire`, or `.SeqCst`",
+                .fence => "`@atomic_fence` cannot use `.Relaxed` ordering (`ADR-26F`); use `.Acquire`, `.Release`, `.AcqRel`, or `.SeqCst`",
+                .rmw, .cmpxchg_succ => unreachable,
+            };
+            try self.emitDiagnosticSimple(
+                .e0448_invalid_memory_order,
+                arg_span,
+                err_msg,
+                "invalid `MemoryOrder` for this atomic operation",
+            );
+        }
+    }
+
+    /// Validates `[Lane; N]` for `@simd_{load,store}_unaligned` (`E0450`: `Lane: Scalar`, power-of-2 `N` in `2..=64`, `8..=64 B`).
+    fn validateSimdUnalignedVecType(self: *TypeChecker, vec_ty: TypeId, err_span: Span) !TypeId {
+        if (vec_ty.isError()) return .err_ty;
+        const unwrapped = self.pool.unwrapUnderlyingType(vec_ty);
+        if (self.pool.getFlags(unwrapped).has_type_vars) {
+            const v_node = self.pool.getNode(unwrapped);
+            if (v_node.tag == .array_ty) return TypeId.fromInt(v_node.lhs);
+            return .err_ty;
+        }
+        const vec_node = self.pool.getNode(unwrapped);
+        if (vec_node.tag != .array_ty or (vec_node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) != 0) {
+            try self.emitDiagnosticSimple(
+                .e0450_invalid_simd_unaligned_store,
+                err_span,
+                "SIMD unaligned load/store requires `[Lane; N]` with scalar `Lane`, power-of-2 `N` (`2..=64`), and `8..=64` byte size (`ADR-26F`)",
+                "expected fixed-width SIMD vector `[Lane; N]`",
+            );
+            return .err_ty;
+        }
+        const lane_count = vec_node.rhs;
+        const lane_ty = TypeId.fromInt(vec_node.lhs);
+        const lane_base = self.pool.unwrapUnderlyingType(lane_ty);
+        const is_valid_lane = (lane_base.isIntegerPrimitive() and lane_base != .i128_ty and lane_base != .u128_ty and
+            lane_base != .isize_ty and lane_base != .usize_ty) or
+            lane_base == .f32_ty or lane_base == .f64_ty;
+        const is_valid_count = lane_count >= 2 and lane_count <= 64 and std.math.isPowerOfTwo(lane_count);
+        const lane_bytes: u64 = if (is_valid_lane) self.computeTypeLayout(lane_base, self.target_layout).byte_size else 0;
+        const total_bytes: u64 = lane_bytes * @as(u64, lane_count);
+        if (!is_valid_lane or !is_valid_count or total_bytes < 8 or total_bytes > 64) {
+            try self.emitDiagnosticSimple(
+                .e0450_invalid_simd_unaligned_store,
+                err_span,
+                "SIMD unaligned load/store requires `Lane: Scalar`, power-of-2 lane count `2..=64`, and vector size `8..=64` bytes (`ADR-26F`)",
+                "unsupported SIMD vector lane type or byte width",
+            );
+            return .err_ty;
+        }
+        return lane_ty;
     }
 
     /// Validates a pointer/reference target for `@atomic_*` intrinsics and returns the pointee `TypeId`.
@@ -42904,6 +50110,11 @@ pub const TypeChecker = struct {
                 "type `{s}` byte size ({d}) does not match expected wire layout size ({d})",
                 .{ root_str, violation.byte_offset, violation.padding_bytes },
             ) catch "wire layout byte size mismatch",
+            .inaccessible_private_field => std.fmt.bufPrint(
+                &msg_buf,
+                "type `{s}` contains inaccessible non-ZST field `{s}` at byte offset {d} and cannot satisfy `{s}`",
+                .{ root_str, member_label, violation.byte_offset, contract_name },
+            ) catch "type contains inaccessible private or package-scoped field",
         };
 
         try self.emitDiagnosticSimple(
@@ -42979,7 +50190,7 @@ pub const TypeChecker = struct {
         for (raw_items[1..]) |raw_item| {
             const item_id = NodeIndex.fromInt(raw_item);
             if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-            if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+            if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
                 try type_arg_nodes.append(self.allocator, item_id);
                 continue;
             }
@@ -42987,6 +50198,170 @@ pub const TypeChecker = struct {
         }
         const explicit_type_args = type_arg_nodes.items;
         const args = arg_nodes.items;
+
+        var has_mcall_walrus = self.exprContainsConstructWalrus(recv_id, 0);
+        if (!has_mcall_walrus) {
+            for (args) |arg_id| {
+                if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(arg_id), 0)) {
+                    has_mcall_walrus = true;
+                    break;
+                }
+            }
+        }
+        const saved_mcall_scope = self.current_scope;
+        const mcall_walrus_scope = if (has_mcall_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_mcall_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_mcall_scope;
+        self.current_scope = mcall_walrus_scope;
+        defer self.current_scope = saved_mcall_scope;
+
+        const mcall_result_ty = try self.synthOrCheckMethodCallExprInner(
+            expr_id,
+            ast_node,
+            recv_id,
+            member_tok,
+            member_name,
+            member_span,
+            explicit_type_args,
+            args,
+            expected_ty,
+            incoming_ok_hint,
+            has_mcall_walrus,
+        );
+        if (has_mcall_walrus) {
+            try self.checkScopeUnusedAndMutBindings(mcall_walrus_scope);
+        }
+        return mcall_result_ty;
+    }
+
+    /// Upgrades an unparenthesized `arr[a..b]` receiver on mutable `var arr: [T; N]` to `&mut [T]` for `&mut self` methods.
+    fn tryUpgradeRangeSliceRecvToMut(
+        self: *TypeChecker,
+        recv_id: NodeIndex,
+        unwrapped_raw_recv: TypeId,
+    ) !bool {
+        if (self.pool.getTag(unwrapped_raw_recv) != .ref_ty) return false;
+        if (recv_id.isNone() or recv_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const recv_ast = self.ast_arena.getNode(recv_id);
+        if (recv_ast.tag != .index_expr or recv_ast.lhs.tag != .node or recv_ast.rhs.tag != .node) return false;
+        const idx_id = NodeIndex.fromInt(recv_ast.rhs.payload);
+        if (idx_id.isNone() or idx_id.asInt() >= self.ast_arena.countNodes()) return false;
+        if (self.ast_arena.getNode(idx_id).tag != .range_expr) return false;
+        const base_id = NodeIndex.fromInt(recv_ast.lhs.payload);
+        if (base_id.asInt() >= self.node_types.len) return false;
+        const base_raw_ty = self.pool.unwrapUnderlyingType(self.node_types[base_id.asInt()]);
+        const base_tag = self.pool.getTag(base_raw_ty);
+        if ((base_tag != .array_ty and base_tag != .soa_array_ty) or !self.isMutableAssignablePlace(base_id)) {
+            return false;
+        }
+        const inner_slice_ty = TypeId.fromInt(self.pool.getNode(unwrapped_raw_recv).lhs);
+        const mut_slice_ref = try self.pool.internRef(inner_slice_ty, true);
+        _ = self.recordNodeType(recv_id, mut_slice_ref);
+        return true;
+    }
+
+    /// Returns `true` without side effects when `recv_id` is a value expression whose static type has a data field `member_name`.
+    fn receiverHasDataFieldNamed(self: *TypeChecker, recv_id: NodeIndex, member_name: []const u8) !bool {
+        if (recv_id.isNone() or member_name.len == 0) return false;
+        switch (try self.classifyDotReceiver(recv_id)) {
+            .module_ns => |mod_scope| {
+                if (mod_scope.isNone()) return false;
+                const sym_id = self.interner.lookup(member_name) orelse return false;
+                const found_idx = self.sym_table.lookupInScopeDirect(mod_scope, sym_id, NamespaceMask.VALUE_ONLY);
+                if (found_idx.isNone()) return false;
+                return self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(found_idx)).kind != .fn_sym;
+            },
+            .type_ns => |static_ty| {
+                const unw = self.pool.unwrapUnderlyingType(static_ty);
+                const node = self.pool.getNode(unw);
+                if (node.tag == .struct_ty or node.tag == .enum_ty or node.tag == .union_ty or node.tag == .trait_ty) {
+                    const owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(node.rhs)).*;
+                    if (!owner_sym.target_scope.isNone()) {
+                        if (self.interner.lookup(member_name)) |sym_id| {
+                            const found_idx = self.sym_table.lookupInScopeDirect(
+                                owner_sym.target_scope,
+                                sym_id,
+                                NamespaceMask.VALUE_ONLY,
+                            );
+                            if (!found_idx.isNone()) {
+                                return self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(found_idx)).kind != .fn_sym;
+                            }
+                        }
+                    }
+                }
+                return false;
+            },
+            .value_expr => {
+                var recv_ty: TypeId = if (recv_id.asInt() < self.node_types.len)
+                    self.node_types[recv_id.asInt()]
+                else
+                    .err_ty;
+                if (recv_ty.isError()) {
+                    const sym_idx = self.unwrapAliasSymbolIdx(try self.lookupExprSymbolQuiet(recv_id));
+                    if (!sym_idx.isNone()) {
+                        recv_ty = self.sym_table.getSymbol(sym_idx).type_id;
+                    } else if (self.ast_arena.getNode(recv_id).tag == .self_val) {
+                        if (self.interner.lookup("self")) |self_id| {
+                            if (self.sym_table.lookupLexical(self.current_scope, self_id, NamespaceMask.VALUE_ONLY) == .found) {
+                                const self_idx = switch (self.sym_table.lookupLexical(self.current_scope, self_id, NamespaceMask.VALUE_ONLY)) {
+                                    .found => |idx| idx,
+                                    else => SymbolIndex.none,
+                                };
+                                if (!self_idx.isNone()) recv_ty = self.sym_table.getSymbol(self_idx).type_id;
+                            }
+                        }
+                    }
+                }
+                const unw = self.pool.unwrapUnderlyingType(self.unwrapRefType(recv_ty));
+                if (unw.isError()) return false;
+                const node = self.pool.getNode(unw);
+                if (node.tag == .tuple_ty) {
+                    return extractIntLiteralValue(member_name) != null;
+                }
+                if (node.tag == .struct_ty or node.tag == .union_ty or node.tag == .bit_field_ty) {
+                    const owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(node.rhs)).*;
+                    if (!owner_sym.target_scope.isNone()) {
+                        if (self.interner.lookup(member_name)) |sym_id| {
+                            const found_idx = self.sym_table.lookupInScopeDirect(
+                                owner_sym.target_scope,
+                                sym_id,
+                                NamespaceMask.VALUE_ONLY,
+                            );
+                            if (!found_idx.isNone()) {
+                                return self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(found_idx)).kind == .field_sym;
+                            }
+                        }
+                    }
+                }
+                return false;
+            },
+            .poisoned => return false,
+        }
+    }
+
+    /// Inner method-call dispatcher for `synthOrCheckMethodCallExpr` executing inside the call's `SW-035` child scope.
+    fn synthOrCheckMethodCallExprInner(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        ast_node: syntax_arenas.AstNode,
+        recv_id: NodeIndex,
+        member_tok: TokenIndex,
+        member_name: []const u8,
+        member_span: Span,
+        explicit_type_args: []const NodeIndex,
+        args: []const NodeIndex,
+        expected_ty: TypeId,
+        incoming_ok_hint: TypeId,
+        has_mcall_walrus: bool,
+    ) !TypeId {
+        _ = member_tok;
 
         switch (try self.classifyDotReceiver(recv_id)) {
             .poisoned => {
@@ -43175,6 +50550,29 @@ pub const TypeChecker = struct {
 
                 const unwrapped_static = self.pool.unwrapUnderlyingType(static_ty);
                 const static_node = self.pool.getNode(unwrapped_static);
+
+                // [A1] Provenance-preserving raw pointer constructor `(*T).from_addr(addr)` / `(*mut T).from_addr(addr)` (`ADR-31A`):
+                if (static_node.tag == .raw_ptr_ty and std.mem.eql(u8, member_name, "from_addr")) {
+                    const saved_walrus = self.is_dominating_walrus_pos;
+                    self.is_dominating_walrus_pos = has_mcall_walrus;
+                    defer self.is_dominating_walrus_pos = saved_walrus;
+                    if (explicit_type_args.len != 0 or args.len != 1) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(expr_id),
+                            "`(*T).from_addr` expects 0 type arguments and 1 `(addr: usize)` argument (`ADR-31A`)",
+                            "expected `(*T).from_addr(addr)`",
+                        );
+                        for (explicit_type_args) |t_id| {
+                            if (isTypeAstTag(self.ast_arena.getNode(t_id).tag)) _ = try self.resolveTypeAst(t_id);
+                        }
+                        for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                        return self.recordNodeType(expr_id, static_ty);
+                    }
+                    try self.rejectNamedArgsInNodeSlice(args);
+                    _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                    return self.recordNodeType(expr_id, static_ty);
+                }
 
                 // [A2] `#soa Vec[S]` constructors (`new`, `with_capacity`, `try_with_capacity`, `in_arena`):
                 const expected_unwrapped = if (!expected_ty.isError())
@@ -43619,12 +51017,23 @@ pub const TypeChecker = struct {
             .value_expr => {},
         }
 
-        const recv_ty = try self.synthExpr(recv_id);
+        const saved_recv_walrus = self.is_dominating_walrus_pos;
+        self.is_dominating_walrus_pos = has_mcall_walrus;
+        const recv_ty = blk_mcall_recv: {
+            defer self.is_dominating_walrus_pos = saved_recv_walrus;
+            break :blk_mcall_recv try self.synthExpr(recv_id);
+        };
         if (recv_ty.isError()) {
             const saved_walrus = self.is_dominating_walrus_pos;
-            self.is_dominating_walrus_pos = false;
+            self.is_dominating_walrus_pos = has_mcall_walrus;
             defer self.is_dominating_walrus_pos = saved_walrus;
-            for (explicit_type_args) |type_node_id| _ = try self.resolveTypeAst(type_node_id);
+            for (explicit_type_args) |type_node_id| {
+                if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                    _ = try self.resolveTypeAst(type_node_id);
+                } else {
+                    _ = try self.synthExpr(type_node_id);
+                }
+            }
             for (args) |arg_id| {
                 _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
             }
@@ -43633,11 +51042,64 @@ pub const TypeChecker = struct {
 
         const unwrapped_raw_recv = self.pool.unwrapUnderlyingType(recv_ty);
         if (self.pool.getTag(unwrapped_raw_recv) == .raw_ptr_ty) {
+            const saved_ptr_walrus = self.is_dominating_walrus_pos;
+            self.is_dominating_walrus_pos = has_mcall_walrus;
+            defer self.is_dominating_walrus_pos = saved_ptr_walrus;
+
             const raw_ptr_node = self.pool.getNode(unwrapped_raw_recv);
             const raw_pointee = TypeId.fromInt(raw_ptr_node.lhs);
+            if (std.mem.eql(u8, member_name, "cast")) {
+                if (explicit_type_args.len != 1 or args.len != 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(expr_id),
+                        "raw-pointer `.cast[U]()` expects 1 type argument `[U]` and 0 value arguments `()` (`ADR-31A`)",
+                        "expected `ptr.cast[U]()`",
+                    );
+                    for (explicit_type_args) |t_id| {
+                        if (isTypeAstTag(self.ast_arena.getNode(t_id).tag)) _ = try self.resolveTypeAst(t_id);
+                    }
+                    for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const saved_allow_op = self.is_allowing_opaque_type;
+                self.is_allowing_opaque_type = true;
+                const dst_pt_ty = resolve_cast_pt: {
+                    defer self.is_allowing_opaque_type = saved_allow_op;
+                    break :resolve_cast_pt try self.resolveTypeAst(explicit_type_args[0]);
+                };
+                if (!dst_pt_ty.isError()) {
+                    const inst_arr = [1]TypeId{dst_pt_ty};
+                    try self.recordCallInstantiation(expr_id, &inst_arr);
+                }
+                const casted_ptr_ty = try self.pool.internRawPtr(dst_pt_ty, raw_ptr_node.rhs != 0);
+                return self.recordNodeType(expr_id, casted_ptr_ty);
+            }
             if (explicit_type_args.len == 0) {
                 if (std.mem.eql(u8, member_name, "is_null") and args.len == 0) {
                     return self.recordNodeType(expr_id, .bool_ty);
+                }
+                if (std.mem.eql(u8, member_name, "addr") and args.len == 0) {
+                    return self.recordNodeType(expr_id, .usize_ty);
+                }
+                if (std.mem.eql(u8, member_name, "with_addr") and args.len == 1) {
+                    try self.rejectNamedArgsInNodeSlice(args);
+                    _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                    return self.recordNodeType(expr_id, recv_ty);
+                }
+                if (std.mem.eql(u8, member_name, "cast_const") and args.len == 0) {
+                    return self.recordNodeType(expr_id, try self.pool.internRawPtr(raw_pointee, false));
+                }
+                if (std.mem.eql(u8, member_name, "cast_mut") and args.len == 0) {
+                    if (self.unsafe_depth == 0 and self.pure_comptime_depth == 0) {
+                        try self.emitDiagnosticSimple(
+                            .e0324_package_capability_violation,
+                            self.getAstNodeSpan(expr_id),
+                            "raw-pointer `.cast_mut()` requires an `unsafe` block or `unsafe fn` (`ADR-31A`)",
+                            "casting `*T` to `*mut T` outside `unsafe` context",
+                        );
+                    }
+                    return self.recordNodeType(expr_id, try self.pool.internRawPtr(raw_pointee, true));
                 }
                 const is_add = std.mem.eql(u8, member_name, "add");
                 const is_sub = std.mem.eql(u8, member_name, "sub");
@@ -43753,7 +51215,64 @@ pub const TypeChecker = struct {
             return self.recordNodeType(expr_id, opt_proj_ty);
         }
 
-        // [0] Retired `Option.unwrap()` / `Option.unwrap_or(d)` migration autofix (`DR-21` `SE-03`):
+        // [0] Inherent `Option[T]` `.take()` & `.replace(own val)` (`ADR-26E` `SW-015`) + retired `.unwrap[_or]` autofix:
+        if (recv_node.tag == .optional_ty and explicit_type_args.len == 0 and
+            (std.mem.eql(u8, member_name, "take") or std.mem.eql(u8, member_name, "replace")))
+        {
+            const saved_opt_walrus = self.is_dominating_walrus_pos;
+            self.is_dominating_walrus_pos = has_mcall_walrus;
+            defer self.is_dominating_walrus_pos = saved_opt_walrus;
+
+            const is_replace = std.mem.eql(u8, member_name, "replace");
+            const inner_ty = TypeId.fromInt(recv_node.lhs);
+            const raw_outer_tag = self.pool.getTag(unwrapped_raw_recv);
+            if (raw_outer_tag != .ref_ty and raw_outer_tag != .mut_ref_ty) {
+                _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                try self.checkAlignedPlaceBorrow(recv_id, self.getAstNodeSpan(recv_id));
+            }
+            try self.checkGuardOrErrdeferMutationAllowed(recv_id, self.getAstNodeSpan(recv_id));
+            self.markRootPlaceMutated(recv_id);
+            const is_mut_opt = raw_outer_tag == .mut_ref_ty or
+                (raw_outer_tag != .ref_ty and self.isMutableAssignablePlace(recv_id));
+            if (!is_mut_opt) {
+                try self.emitDiagnosticSimple(
+                    .e0305_exclusivity_violation,
+                    member_span,
+                    if (is_replace)
+                        "`Option.replace` requires a mutable `&mut T?` or `var` receiver (`ADR-26E`)"
+                    else
+                        "`Option.take` requires a mutable `&mut T?` or `var` receiver (`ADR-26E`)",
+                    "receiver requires `var` or `&mut`",
+                );
+            }
+            if (!is_replace) {
+                if (args.len != 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(expr_id),
+                        "`Option.take()` takes 0 arguments",
+                        "unexpected argument to `take()`",
+                    );
+                    for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                }
+            } else {
+                try self.rejectNamedArgsInNodeSlice(args);
+                if (args.len != 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(expr_id),
+                        "`Option.replace(own val)` expects exactly 1 value argument",
+                        "expected `opt.replace(val)`",
+                    );
+                    for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                } else {
+                    const val_arg = self.unwrapCallArgExpr(args[0]);
+                    _ = try self.checkExpr(val_arg, inner_ty);
+                    try self.verifyCallSiteOwnArgument(val_arg, inner_ty);
+                }
+            }
+            return self.recordNodeType(expr_id, unwrapped_recv);
+        }
         if (recv_node.tag == .optional_ty and
             (std.mem.eql(u8, member_name, "unwrap") or std.mem.eql(u8, member_name, "unwrap_or")))
         {
@@ -44085,42 +51604,286 @@ pub const TypeChecker = struct {
         const is_slice_or_str = recv_node.tag == .slice_ty or recv_node.tag == .array_ty or
             recv_node.tag == .soa_slice_ty or recv_node.tag == .soa_array_ty or
             unwrapped_recv == .str_ty or union_caps.has_len_and_empty;
-        if ((recv_node.tag == .slice_ty or recv_node.tag == .array_ty) and explicit_type_args.len == 0) {
+        if (recv_node.tag == .slice_ty or recv_node.tag == .array_ty) {
+            const saved_sl_walrus = self.is_dominating_walrus_pos;
+            self.is_dominating_walrus_pos = has_mcall_walrus;
+            defer self.is_dominating_walrus_pos = saved_sl_walrus;
+
             const elem_ty = TypeId.fromInt(recv_node.lhs);
-            const is_mut_sl = self.pool.getTag(unwrapped_raw_recv) == .mut_ref_ty or
-                (self.pool.getTag(unwrapped_raw_recv) != .ref_ty and self.isMutableAssignablePlace(recv_id));
-            if (std.mem.eql(u8, member_name, "reverse") and args.len == 0) {
-                self.markRootPlaceMutated(recv_id);
-                if (!is_mut_sl) {
-                    try self.emitDiagnosticSimple(
-                        .e0305_exclusivity_violation,
-                        member_span,
-                        "cannot call `.reverse()` on an immutable slice or array",
-                        "receiver requires `&mut [T]` or mutable `var` binding",
-                    );
-                }
-                return .unit_ty;
-            }
-            if ((std.mem.eql(u8, member_name, "split_at") or std.mem.eql(u8, member_name, "split_at_mut")) and
-                args.len == 1)
+            const raw_recv_tag = self.pool.getTag(unwrapped_raw_recv);
+            const is_direct_arr_recv = (raw_recv_tag != .ref_ty and raw_recv_tag != .mut_ref_ty);
+            var is_mut_sl = raw_recv_tag == .mut_ref_ty or
+                (is_direct_arr_recv and self.isMutableAssignablePlace(recv_id));
+
+            // [1a-chunk] `[T]` fixed-chunk projections (`{first,last}_chunk[_mut][N]`, `chunk_at[_mut][N]`, `ADR-26F` `SW-009`):
+            const is_first_chunk = std.mem.eql(u8, member_name, "first_chunk");
+            const is_first_chunk_mut = std.mem.eql(u8, member_name, "first_chunk_mut");
+            const is_last_chunk = std.mem.eql(u8, member_name, "last_chunk");
+            const is_last_chunk_mut = std.mem.eql(u8, member_name, "last_chunk_mut");
+            const is_chunk_at = std.mem.eql(u8, member_name, "chunk_at");
+            const is_chunk_at_mut = std.mem.eql(u8, member_name, "chunk_at_mut");
+            if (is_first_chunk or is_first_chunk_mut or is_last_chunk or is_last_chunk_mut or
+                is_chunk_at or is_chunk_at_mut)
             {
-                const want_mut = std.mem.eql(u8, member_name, "split_at_mut");
-                if (want_mut) self.markRootPlaceMutated(recv_id);
-                if (want_mut and !is_mut_sl) {
-                    try self.emitDiagnosticSimple(
-                        .e0305_exclusivity_violation,
-                        member_span,
-                        "cannot call `.split_at_mut()` on an immutable slice or array",
-                        "receiver requires `&mut [T]` or mutable `var` binding",
-                    );
+                if (is_direct_arr_recv) {
+                    _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
                 }
-                _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
-                const sl_ty = try self.pool.internSlice(elem_ty, false);
-                const half_ref = try self.pool.internRef(sl_ty, want_mut);
-                return self.pool.internTuple(&.{ half_ref, half_ref });
+                const want_mut = is_first_chunk_mut or is_last_chunk_mut or is_chunk_at_mut;
+                const want_args: usize = if (is_chunk_at or is_chunk_at_mut) 1 else 0;
+                if (want_mut and !is_mut_sl) {
+                    is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                }
+                if (want_mut) {
+                    try self.checkGuardOrErrdeferMutationAllowed(recv_id, self.getAstNodeSpan(recv_id));
+                    self.markRootPlaceMutated(recv_id);
+                    if (!is_mut_sl) {
+                        try self.emitDiagnosticSimple(
+                            .e0305_exclusivity_violation,
+                            member_span,
+                            "cannot borrow mutable chunk `&mut [T; N]` from an immutable slice or array",
+                            "receiver requires `&mut [T]` or mutable `var` binding",
+                        );
+                    }
+                }
+                if (explicit_type_args.len != 1 or args.len != want_args) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        self.getAstNodeSpan(expr_id),
+                        if (want_args == 1)
+                            "slice chunk accessor expects 1 const length `[N]` and 1 `(off: usize)` argument (`ADR-26F`)"
+                        else
+                            "slice chunk accessor expects 1 const length `[N]` and 0 value arguments `()` (`ADR-26F`)",
+                        "expected `[const N: usize]` chunk size argument",
+                    );
+                    for (explicit_type_args) |t_id| _ = try self.evalBracketedConstArg(t_id);
+                    for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    return .err_ty;
+                }
+                const n_arg = try self.evalBracketedConstArg(explicit_type_args[0]);
+                if (want_args == 1) {
+                    try self.rejectNamedArgsInNodeSlice(args);
+                    _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                }
+                var chunk_arr_ty: TypeId = .err_ty;
+                if (n_arg.const_val) |n_val| {
+                    if (n_val < 0 or n_val > std.math.maxInt(u32)) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(explicit_type_args[0]),
+                            "slice chunk size `N` must be a non-negative `usize` constant",
+                            "invalid negative or overflowing chunk size",
+                        );
+                        return .err_ty;
+                    }
+                    chunk_arr_ty = try self.pool.internArray(elem_ty, @intCast(n_val), false);
+                    const inst_c = [1]TypeId{try self.pool.internConstIntArg(n_val)};
+                    try self.recordCallInstantiation(expr_id, &inst_c);
+                } else if (n_arg.sym_param_name) |sym_name| {
+                    chunk_arr_ty = try self.pool.internSymbolicArray(elem_ty, sym_name, false);
+                } else if (n_arg.has_comptime_var) {
+                    chunk_arr_ty = try self.pool.internArray(elem_ty, 0, false);
+                } else {
+                    return .err_ty;
+                }
+                const chunk_ref_ty = try self.pool.internRef(chunk_arr_ty, want_mut);
+                return self.recordNodeType(expr_id, try self.pool.internOptional(chunk_ref_ty));
+            }
+
+            if (explicit_type_args.len == 0) {
+                // [1a-idx] `@no_panic` `[T]` indexing & sub-slicing (`get`, `get_mut`, `get_copy`, `get_range[_mut]`, `ADR-26F` `SW-009`):
+                if (std.mem.eql(u8, member_name, "get") or
+                    std.mem.eql(u8, member_name, "get_mut") or
+                    std.mem.eql(u8, member_name, "get_copy"))
+                {
+                    if (is_direct_arr_recv) {
+                        _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                    }
+                    const is_get_mut = std.mem.eql(u8, member_name, "get_mut");
+                    const is_get_copy = std.mem.eql(u8, member_name, "get_copy");
+                    if (is_get_mut and !is_mut_sl) {
+                        is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                    }
+                    if (is_get_mut) {
+                        try self.checkGuardOrErrdeferMutationAllowed(recv_id, self.getAstNodeSpan(recv_id));
+                        self.markRootPlaceMutated(recv_id);
+                        if (!is_mut_sl) {
+                            try self.emitDiagnosticSimple(
+                                .e0305_exclusivity_violation,
+                                member_span,
+                                "cannot call `.get_mut(idx)` on an immutable slice or array (`ADR-26F`)",
+                                "receiver requires `&mut [T]` or mutable `var` binding",
+                            );
+                        }
+                    }
+                    if (is_get_copy and !elem_ty.isError() and
+                        checkGroupSatisfaction(
+                            self.pool,
+                            self.sym_table,
+                            self.target_layout,
+                            elem_ty,
+                            .group_copy,
+                        ) != .matched_exact)
+                    {
+                        try self.emitGroupConstraintError(member_span, elem_ty, .group_copy, false);
+                    }
+                    try self.rejectNamedArgsInNodeSlice(args);
+                    if (args.len != 1) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(expr_id),
+                            "slice element accessor expects 1 `(idx: usize)` argument",
+                            "expected 1 `usize` index argument",
+                        );
+                        for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    } else {
+                        _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                    }
+                    const payload_ty = if (is_get_copy)
+                        elem_ty
+                    else
+                        try self.pool.internRef(elem_ty, is_get_mut);
+                    return self.recordNodeType(expr_id, try self.pool.internOptional(payload_ty));
+                }
+                if (std.mem.eql(u8, member_name, "get_range") or std.mem.eql(u8, member_name, "get_range_mut")) {
+                    if (is_direct_arr_recv) {
+                        _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                    }
+                    const want_mut = std.mem.eql(u8, member_name, "get_range_mut");
+                    if (want_mut and !is_mut_sl) {
+                        is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                    }
+                    if (want_mut) {
+                        try self.checkGuardOrErrdeferMutationAllowed(recv_id, self.getAstNodeSpan(recv_id));
+                        self.markRootPlaceMutated(recv_id);
+                        if (!is_mut_sl) {
+                            try self.emitDiagnosticSimple(
+                                .e0305_exclusivity_violation,
+                                member_span,
+                                "cannot call `.get_range_mut(start, end)` on an immutable slice or array (`ADR-26F`)",
+                                "receiver requires `&mut [T]` or mutable `var` binding",
+                            );
+                        }
+                    }
+                    try self.rejectNamedArgsInNodeSlice(args);
+                    if (args.len != 2) {
+                        try self.emitDiagnosticSimple(
+                            .e0401_type_mismatch,
+                            self.getAstNodeSpan(expr_id),
+                            "`.get_range` / `.get_range_mut` expects 2 `(start: usize, end: usize)` arguments",
+                            "expected 2 `usize` range bounds",
+                        );
+                        for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                    } else {
+                        _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                        _ = try self.checkExpr(self.unwrapCallArgExpr(args[1]), .usize_ty);
+                    }
+                    const sl_ty = try self.pool.internSlice(elem_ty, false);
+                    const sl_ref_ty = try self.pool.internRef(sl_ty, want_mut);
+                    return self.recordNodeType(expr_id, try self.pool.internOptional(sl_ref_ty));
+                }
+
+                // [1a-endian] `[u8]` endian word readers & writers (`read_{le,be}_u*`, `write_{le,be}_u*`, `ADR-26F` `SW-017`):
+                if (self.pool.unwrapUnderlyingType(elem_ty) == .u8_ty) {
+                    if (classifyByteSliceEndianMethod(member_name)) |endian_spec| {
+                        if (is_direct_arr_recv) {
+                            _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                        }
+                        try self.rejectNamedArgsInNodeSlice(args);
+                        if (endian_spec.is_write) {
+                            if (!is_mut_sl) {
+                                is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                            }
+                            try self.checkGuardOrErrdeferMutationAllowed(recv_id, self.getAstNodeSpan(recv_id));
+                            self.markRootPlaceMutated(recv_id);
+                            if (!is_mut_sl) {
+                                try self.emitDiagnosticSimple(
+                                    .e0305_exclusivity_violation,
+                                    member_span,
+                                    "`[u8]` endian writer requires a mutable `&mut [u8]` or `var` byte array receiver (`ADR-26F`)",
+                                    "receiver requires `&mut [u8]` or mutable `var` binding",
+                                );
+                            }
+                            if (args.len != 2) {
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(expr_id),
+                                    "`[u8]` endian writer expects 2 positional arguments `(off: usize, val)`",
+                                    "expected `(off, val)`",
+                                );
+                                for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            } else {
+                                _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                                _ = try self.checkExpr(self.unwrapCallArgExpr(args[1]), endian_spec.word_ty);
+                            }
+                            return self.recordNodeType(expr_id, try self.pool.internOptional(.unit_ty));
+                        } else {
+                            if (args.len != 1) {
+                                try self.emitDiagnosticSimple(
+                                    .e0401_type_mismatch,
+                                    self.getAstNodeSpan(expr_id),
+                                    "`[u8]` endian reader expects 1 positional `(off: usize)` argument",
+                                    "expected `(off)`",
+                                );
+                                for (args) |arg_id| _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            } else {
+                                _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                            }
+                            return self.recordNodeType(expr_id, try self.pool.internOptional(endian_spec.word_ty));
+                        }
+                    }
+                }
+
+                if (std.mem.eql(u8, member_name, "reverse") and args.len == 0) {
+                    if (is_direct_arr_recv) {
+                        _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                    }
+                    if (!is_mut_sl) {
+                        is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                    }
+                    self.markRootPlaceMutated(recv_id);
+                    if (!is_mut_sl) {
+                        try self.emitDiagnosticSimple(
+                            .e0305_exclusivity_violation,
+                            member_span,
+                            "cannot call `.reverse()` on an immutable slice or array",
+                            "receiver requires `&mut [T]` or mutable `var` binding",
+                        );
+                    }
+                    return .unit_ty;
+                }
+                if ((std.mem.eql(u8, member_name, "split_at") or std.mem.eql(u8, member_name, "split_at_mut")) and
+                    args.len == 1)
+                {
+                    if (is_direct_arr_recv) {
+                        _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+                    }
+                    const want_mut = std.mem.eql(u8, member_name, "split_at_mut");
+                    if (want_mut and !is_mut_sl) {
+                        is_mut_sl = try self.tryUpgradeRangeSliceRecvToMut(recv_id, unwrapped_raw_recv);
+                    }
+                    if (want_mut) self.markRootPlaceMutated(recv_id);
+                    if (want_mut and !is_mut_sl) {
+                        try self.emitDiagnosticSimple(
+                            .e0305_exclusivity_violation,
+                            member_span,
+                            "cannot call `.split_at_mut()` on an immutable slice or array",
+                            "receiver requires `&mut [T]` or mutable `var` binding",
+                        );
+                    }
+                    _ = try self.checkExpr(self.unwrapCallArgExpr(args[0]), .usize_ty);
+                    const sl_ty = try self.pool.internSlice(elem_ty, false);
+                    const half_ref = try self.pool.internRef(sl_ty, want_mut);
+                    return self.pool.internTuple(&.{ half_ref, half_ref });
+                }
             }
         }
         if (is_slice_or_str and explicit_type_args.len == 0 and args.len == 0) {
+            if ((recv_node.tag == .array_ty or recv_node.tag == .soa_array_ty) and
+                self.pool.getTag(unwrapped_raw_recv) != .ref_ty and
+                self.pool.getTag(unwrapped_raw_recv) != .mut_ref_ty)
+            {
+                _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+            }
             if (std.mem.eql(u8, member_name, "len")) {
                 return .usize_ty;
             }
@@ -44304,14 +52067,69 @@ pub const TypeChecker = struct {
             return if (is_try_narrow) try self.pool.internOptional(dst_ty) else dst_ty;
         }
 
-        // [3] User or `impl` method lookup on nominal / trait-bounded receivers:
+        // [3] User or `impl` method lookup on nominal / `dyn` / trait-bounded receivers:
+        var eff_unwrapped_recv = unwrapped_recv;
         var lookup_owner_scope: ScopeId = .none;
         var owner_trait_ty: TypeId = .err_ty;
         if (recv_node.tag == .struct_ty or recv_node.tag == .enum_ty or
-            recv_node.tag == .union_ty or recv_node.tag == .trait_ty)
+            recv_node.tag == .union_ty or recv_node.tag == .bit_field_ty or recv_node.tag == .trait_ty)
         {
-            lookup_owner_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(recv_node.rhs)).target_scope;
+            const recv_owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(recv_node.rhs)).*;
+            lookup_owner_scope = recv_owner_sym.target_scope;
             if (recv_node.tag == .trait_ty) owner_trait_ty = unwrapped_recv;
+
+            // Auto-dereference `OwnPtr[dyn …]` when `member_name` is a trait method rather than an `OwnPtr` method:
+            const recv_owner_idx = SymbolIndex.fromInt(recv_node.rhs);
+            if (recv_node.tag == .struct_ty and std.mem.eql(u8, recv_owner_sym.name_text, "OwnPtr") and
+                self.sym_table.isStdCoreOrBuiltinSymbol(recv_owner_idx))
+            {
+                const own_gen_args = self.pool.getGenericTypeArgs(unwrapped_recv);
+                if (own_gen_args.len == 1) {
+                    const inner_own_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(own_gen_args[0]));
+                    if (!inner_own_ty.isError() and self.pool.getTag(inner_own_ty) == .dyn_trait_ty) {
+                        if (std.mem.eql(u8, member_name, "into_inner")) {
+                            try self.emitDiagnosticSimple(
+                                .e0454_invalid_dyn_existential,
+                                self.getAstNodeSpan(expr_id),
+                                "cannot move unsized `dyn` trait object out of `OwnPtr` by value via `.into_inner()` (`ADR-31B`)",
+                                "unsized `dyn` existential cannot be returned by value",
+                            );
+                            for (explicit_type_args) |type_node_id| {
+                                if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                                    _ = try self.resolveTypeAst(type_node_id);
+                                } else {
+                                    _ = try self.synthExpr(type_node_id);
+                                }
+                            }
+                            for (args) |arg_id| {
+                                _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                            }
+                            return .err_ty;
+                        }
+                        const m_lookup_id = try self.interner.intern(member_name);
+                        const has_own_member = !lookup_owner_scope.isNone() and
+                            !self.sym_table.lookupInScopeDirect(
+                                lookup_owner_scope,
+                                m_lookup_id,
+                                NamespaceMask.VALUE_ONLY,
+                            ).isNone();
+                        if (!has_own_member) {
+                            const dyn_bound = TypeId.fromInt(self.pool.getNode(inner_own_ty).lhs);
+                            const tb_match = self.findTraitBoundMemberScope(dyn_bound, m_lookup_id);
+                            if (!tb_match.scope.isNone()) {
+                                lookup_owner_scope = tb_match.scope;
+                                owner_trait_ty = tb_match.trait_ty;
+                                eff_unwrapped_recv = inner_own_ty;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (recv_node.tag == .dyn_trait_ty) {
+            const m_lookup_id = try self.interner.intern(member_name);
+            const tb_match = self.findTraitBoundMemberScope(TypeId.fromInt(recv_node.lhs), m_lookup_id);
+            lookup_owner_scope = tb_match.scope;
+            owner_trait_ty = tb_match.trait_ty;
         } else if (recv_node.tag == .type_param or recv_node.tag == .bind_once_group_var or
             recv_node.tag == .bind_many_any_var)
         {
@@ -44321,7 +52139,63 @@ pub const TypeChecker = struct {
             owner_trait_ty = tb_match.trait_ty;
         }
         if (lookup_owner_scope.isNone()) {
-            lookup_owner_scope = self.sym_table.getBuiltinTypeMemberScope(unwrapped_recv);
+            lookup_owner_scope = self.sym_table.getBuiltinTypeMemberScope(eff_unwrapped_recv);
+        }
+
+        // [3a] Consult active method/function inline `[Self: Bound]` / `[Self.Assoc: Bound]` / `[T.Assoc: Bound]` predicates (`ADR-31B`):
+        const method_lookup_id_opt = self.interner.lookup(member_name);
+        const has_direct_member_in_owner = !lookup_owner_scope.isNone() and
+            method_lookup_id_opt != null and
+            !self.sym_table.lookupInScopeDirect(lookup_owner_scope, method_lookup_id_opt.?, NamespaceMask.VALUE_ONLY).isNone();
+        if (!has_direct_member_in_owner and !self.current_checking_sym.isNone()) {
+            if (self.method_predicates.get(self.current_checking_sym.asInt())) |active_preds| {
+                const m_lookup_id = try self.interner.intern(member_name);
+                var lexical_self_ty: TypeId = self.impl_member_self_ty.get(self.current_checking_sym.asInt()) orelse .err_ty;
+                if (lexical_self_ty.isError()) {
+                    if (self.interner.lookup("Self")) |self_ty_id| {
+                        switch (self.sym_table.lookupLexical(self.current_scope, self_ty_id, NamespaceMask.TYPE_ONLY)) {
+                            .found => |self_sym_idx| lexical_self_ty = self.sym_table.getSymbol(self_sym_idx).type_id,
+                            else => {},
+                        }
+                    }
+                }
+                const recv_base_nom = self.pool.unwrapNominalInstantiationBase(eff_unwrapped_recv);
+                const self_base_nom = if (!lexical_self_ty.isError())
+                    self.pool.unwrapNominalInstantiationBase(self.pool.unwrapUnderlyingType(lexical_self_ty))
+                else
+                    .err_ty;
+                for (active_preds.items) |pred| {
+                    if (pred.is_equality or pred.bound_ty.isError()) continue;
+                    var is_pred_subject_match = false;
+                    if (pred.is_self_subject and pred.assoc_name.isNone()) {
+                        is_pred_subject_match = (!self_base_nom.isError() and recv_base_nom == self_base_nom) or
+                            (!lexical_self_ty.isError() and eff_unwrapped_recv == lexical_self_ty);
+                    } else if (!pred.assoc_name.isNone()) {
+                        if (recv_node.tag == .associated_ty and recv_node.rhs == pred.assoc_name.asInt()) {
+                            const assoc_lhs = TypeId.fromInt(recv_node.lhs);
+                            if (pred.is_self_subject) {
+                                is_pred_subject_match = (!self_base_nom.isError() and
+                                    self.pool.unwrapNominalInstantiationBase(assoc_lhs) == self_base_nom) or
+                                    (!lexical_self_ty.isError() and assoc_lhs == lexical_self_ty);
+                            } else if (!pred.subject_tp_name.isNone()) {
+                                is_pred_subject_match = self.pool.getTag(assoc_lhs) == .type_param and
+                                    self.pool.getNode(assoc_lhs).rhs == pred.subject_tp_name.asInt();
+                            }
+                        }
+                    } else if (!pred.subject_tp_name.isNone()) {
+                        is_pred_subject_match = recv_node.tag == .type_param and
+                            recv_node.rhs == pred.subject_tp_name.asInt();
+                    }
+                    if (is_pred_subject_match) {
+                        const tb_match = self.findTraitBoundMemberScope(pred.bound_ty, m_lookup_id);
+                        if (!tb_match.scope.isNone()) {
+                            lookup_owner_scope = tb_match.scope;
+                            owner_trait_ty = tb_match.trait_ty;
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         if (!lookup_owner_scope.isNone()) {
@@ -44339,7 +52213,7 @@ pub const TypeChecker = struct {
                             if (ov_set.members.items.len > 0) {
                                 return self.resolveAndCheckMemberOverloadCall(
                                     expr_id,
-                                    unwrapped_recv,
+                                    eff_unwrapped_recv,
                                     recv_id,
                                     ov_set.members.items,
                                     explicit_type_args,
@@ -44351,15 +52225,49 @@ pub const TypeChecker = struct {
                     self.sym_table.markTargetScopeSymbolUsed(self.current_scope, m_idx);
                     self.recordNodeSymbol(expr_id, m_idx);
                     try self.resolveFnSignatureSymbol(m_idx);
+                    if (self.pool.getTag(self.pool.unwrapUnderlyingType(eff_unwrapped_recv)) == .dyn_trait_ty and
+                        self.sym_table.getSymbol(m_idx).sym_extra_flags.is_dyn_opted_out_self_bound)
+                    {
+                        var opt_msg_buf: [240]u8 = undefined;
+                        const opt_msg = std.fmt.bufPrint(
+                            &opt_msg_buf,
+                            "trait method `{s}` declares `[Self: Sized]` or `[Self: Copy]` and cannot be dispatched " ++
+                                "dynamically on `dyn` (`ADR-31B`)",
+                            .{member_name},
+                        ) catch "opted-out `[Self: Sized]` / `[Self: Copy]` method cannot be called on `dyn`";
+                        try self.emitDiagnosticSimple(
+                            .e0454_invalid_dyn_existential,
+                            member_span,
+                            opt_msg,
+                            "method opted out of `dyn` vtable dispatch",
+                        );
+                        for (explicit_type_args) |type_node_id| {
+                            if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                                _ = try self.resolveTypeAst(type_node_id);
+                            } else {
+                                _ = try self.synthExpr(type_node_id);
+                            }
+                        }
+                        for (args) |arg_id| {
+                            _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
+                        }
+                        return .err_ty;
+                    }
                     const self_subst_sig = try self.replaceTraitSelfInType(
                         owner_trait_ty,
-                        unwrapped_recv,
+                        eff_unwrapped_recv,
                         self.sym_table.getSymbol(m_idx).type_id,
                         0,
                     );
-                    const m_ty = try self.substituteNominalMemberType(
-                        unwrapped_recv,
+                    const assoc_subst_sig = try self.substituteTraitAssocTypesForReceiver(
+                        owner_trait_ty,
+                        eff_unwrapped_recv,
                         self_subst_sig,
+                        0,
+                    );
+                    const m_ty = try self.substituteNominalMemberType(
+                        eff_unwrapped_recv,
+                        assoc_subst_sig,
                     );
                     const call_res_ty = try self.checkCallArgumentsAgainstFn(
                         expr_id,
@@ -44392,9 +52300,19 @@ pub const TypeChecker = struct {
 
         // [4] Built-in `.as_bytes()` wire projection on `IntoBytes` values / `&T` (`D-01`, `E0315`):
         if (std.mem.eql(u8, member_name, "as_bytes") and explicit_type_args.len == 0 and args.len == 0) {
+            if (self.pool.getTag(unwrapped_raw_recv) != .ref_ty and
+                self.pool.getTag(unwrapped_raw_recv) != .mut_ref_ty)
+            {
+                _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
+            }
             const mat_recv = self.materializeUntypedType(unwrapped_recv);
             if (!mat_recv.isError() and !self.pool.getFlags(mat_recv).has_type_vars) {
-                if (self.pool.explainIntoBytesViolation(mat_recv, self.sym_table, self.target_layout)) |viol| {
+                if (self.pool.explainIntoBytesViolationForFile(
+                    mat_recv,
+                    self.sym_table,
+                    self.target_layout,
+                    self.file_id,
+                )) |viol| {
                     try self.emitWireLayoutViolation(self.getAstNodeSpan(expr_id), mat_recv, "IntoBytes", viol);
                 }
             }
@@ -44424,14 +52342,264 @@ pub const TypeChecker = struct {
 
         {
             const saved_walrus = self.is_dominating_walrus_pos;
-            self.is_dominating_walrus_pos = false;
+            self.is_dominating_walrus_pos = has_mcall_walrus;
             defer self.is_dominating_walrus_pos = saved_walrus;
-            for (explicit_type_args) |type_node_id| _ = try self.resolveTypeAst(type_node_id);
+            for (explicit_type_args) |type_node_id| {
+                if (isTypeAstTag(self.ast_arena.getNode(type_node_id).tag)) {
+                    _ = try self.resolveTypeAst(type_node_id);
+                } else {
+                    _ = try self.synthExpr(type_node_id);
+                }
+            }
             for (args) |arg_id| {
                 _ = try self.synthExpr(self.unwrapCallArgExpr(arg_id));
             }
         }
         return .err_ty;
+    }
+
+    /// Descriptor for built-in `[u8]` endian word reader/writer methods (`ADR-26F` `SW-017`).
+    const ByteSliceEndianSpec = struct {
+        /// `true` for `write_{le,be}_u*`, `false` for `read_{le,be}_u*`.
+        is_write: bool,
+        /// Target unsigned integer word `TypeId` (`.u16_ty`, `.u32_ty`, `.u64_ty`, or `.u128_ty`).
+        word_ty: TypeId,
+    };
+
+    /// Classifies `read_{le,be}_u{16,32,64,128}` and `write_{le,be}_u{16,32,64,128}` on `[u8]` (`ADR-26F`).
+    fn classifyByteSliceEndianMethod(method_name: []const u8) ?ByteSliceEndianSpec {
+        const is_write = std.mem.startsWith(u8, method_name, "write_");
+        const is_read = !is_write and std.mem.startsWith(u8, method_name, "read_");
+        if (!is_write and !is_read) return null;
+        const rest = method_name[if (is_write) 6 else 5..];
+        const after_end = if (std.mem.startsWith(u8, rest, "le_u"))
+            rest[4..]
+        else if (std.mem.startsWith(u8, rest, "be_u"))
+            rest[4..]
+        else
+            return null;
+        const word_ty: TypeId = if (std.mem.eql(u8, after_end, "16"))
+            .u16_ty
+        else if (std.mem.eql(u8, after_end, "32"))
+            .u32_ty
+        else if (std.mem.eql(u8, after_end, "64"))
+            .u64_ty
+        else if (std.mem.eql(u8, after_end, "128"))
+            .u128_ty
+        else
+            return null;
+        return .{ .is_write = is_write, .word_ty = word_ty };
+    }
+
+    /// Projects `base_ty.<assoc_name>` across concrete nominals, `scope_assoc_bindings`, and trait-bounded `.type_param`s (`ADR-31B`).
+    fn resolveProjectedSubjectType(
+        self: *TypeChecker,
+        base_ty: TypeId,
+        assoc_name: SymbolId,
+    ) anyerror!TypeId {
+        if (assoc_name.isNone() or base_ty.isError()) return base_ty;
+        const unwrapped = self.pool.unwrapUnderlyingType(base_ty);
+        if (unwrapped.isError()) return .err_ty;
+        const base_node = self.pool.getNode(unwrapped);
+
+        if (base_node.tag == .struct_ty or base_node.tag == .enum_ty or
+            base_node.tag == .union_ty or base_node.tag == .bit_field_ty)
+        {
+            const nom_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(base_node.rhs)).target_scope;
+            if (!nom_scope.isNone()) {
+                const assoc_idx = self.sym_table.lookupInScopeDirect(nom_scope, assoc_name, NamespaceMask.TYPE_ONLY);
+                if (!assoc_idx.isNone()) {
+                    const raw_assoc = try self.ensureTypeSymbolResolved(assoc_idx);
+                    return self.substituteNominalMemberType(unwrapped, raw_assoc);
+                }
+            }
+            return .err_ty;
+        }
+        if ((base_node.tag == .slice_ty or base_node.tag == .array_ty) and
+            std.mem.eql(u8, self.interner.get(assoc_name), "Item"))
+        {
+            return TypeId.fromInt(base_node.lhs);
+        }
+        if (base_node.tag == .type_param) {
+            const tp_name_sym = SymbolId.fromInt(base_node.rhs);
+            var walk_sc = self.current_scope;
+            var steps: u32 = 0;
+            while (!walk_sc.isNone() and steps < 64) : (steps += 1) {
+                if (self.scope_assoc_bindings.get(.{
+                    .scope_id = walk_sc,
+                    .subject_name = tp_name_sym,
+                    .assoc_name = assoc_name,
+                })) |assoc_bind| {
+                    if (!assoc_bind.eq_ty.isError()) return assoc_bind.eq_ty;
+                    if (!assoc_bind.bound_ty.isError()) {
+                        var proj_buf: [128]u8 = undefined;
+                        const proj_str = std.fmt.bufPrint(
+                            &proj_buf,
+                            "{s}.{s}",
+                            .{ self.interner.get(tp_name_sym), self.interner.get(assoc_name) },
+                        ) catch self.interner.get(assoc_name);
+                        return self.pool.internTypeParam(assoc_bind.bound_ty, try self.interner.intern(proj_str));
+                    }
+                }
+                walk_sc = self.sym_table.scope_arena.getScope(walk_sc).parent;
+            }
+            const m_match = self.findTraitBoundTypeScope(TypeId.fromInt(base_node.lhs), assoc_name);
+            if (!m_match.scope.isNone()) {
+                const assoc_idx = self.sym_table.lookupInScopeDirect(m_match.scope, assoc_name, NamespaceMask.TYPE_ONLY);
+                if (!assoc_idx.isNone()) {
+                    const assoc_ty = try self.ensureTypeSymbolResolved(assoc_idx);
+                    if (!assoc_ty.isError() and self.pool.getTag(assoc_ty) == .type_param) {
+                        const assoc_bound = TypeId.fromInt(self.pool.getNode(assoc_ty).lhs);
+                        var proj_buf: [128]u8 = undefined;
+                        const proj_str = std.fmt.bufPrint(
+                            &proj_buf,
+                            "{s}.{s}",
+                            .{ self.interner.get(tp_name_sym), self.interner.get(assoc_name) },
+                        ) catch self.interner.get(assoc_name);
+                        return self.pool.internTypeParam(assoc_bound, try self.interner.intern(proj_str));
+                    }
+                    return assoc_ty;
+                }
+            }
+        }
+        return .err_ty;
+    }
+
+    /// Substitutes trait-level associated `.type_param`s (`type Item;`) inside `ty` with `recv_ty.<Assoc>` (`ADR-31B`).
+    fn substituteTraitAssocTypesForReceiver(
+        self: *TypeChecker,
+        owner_trait_ty: TypeId,
+        recv_ty: TypeId,
+        ty: TypeId,
+        depth: u32,
+    ) anyerror!TypeId {
+        if (owner_trait_ty.isError() or recv_ty.isError() or ty.isError() or depth >= MAX_TYPE_DEPTH) return ty;
+        if (!self.pool.getFlags(ty).has_type_vars) return ty;
+        const tr_node = self.pool.getNode(self.pool.unwrapUnderlyingType(owner_trait_ty));
+        if (tr_node.tag != .trait_ty) return ty;
+        const tr_scope = self.sym_table.getSymbol(SymbolIndex.fromInt(tr_node.rhs)).target_scope;
+        if (tr_scope.isNone()) return ty;
+
+        var assoc_subst = SubstitutionMap{};
+        defer assoc_subst.deinit(self.allocator);
+        var has_any = false;
+        for (self.sym_table.getScopeMembers(tr_scope)) |mem_idx| {
+            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .type_alias_sym) continue;
+            const assoc_tp = try self.ensureTypeSymbolResolved(mem_idx);
+            if (assoc_tp.isError() or self.pool.getTag(assoc_tp) != .type_param) continue;
+            const projected = try self.resolveProjectedSubjectType(recv_ty, mem_sym.name);
+            if (!projected.isError()) {
+                try assoc_subst.put(self.allocator, assoc_tp, projected, Span.ZERO);
+                has_any = true;
+            }
+        }
+        if (!has_any) return ty;
+        return assoc_subst.apply(self.pool, ty);
+    }
+
+    /// Resolves dotted `"Subj.Assoc"` `.type_param` projections inside `ty` after `subst` has bound `Subj` (`ADR-31B`).
+    fn resolveAssocProjectionsInType(
+        self: *TypeChecker,
+        ty: TypeId,
+        self_ty: TypeId,
+        declared_tps: []const TypeId,
+        subst: *const SubstitutionMap,
+        depth: u32,
+    ) anyerror!TypeId {
+        if (ty.isError() or depth >= MAX_TYPE_DEPTH or !self.pool.getFlags(ty).has_type_vars) return ty;
+        const node = self.pool.getNode(ty);
+        switch (node.tag) {
+            .type_param => {
+                const tp_name = self.interner.get(SymbolId.fromInt(node.rhs));
+                if (std.mem.indexOfScalar(u8, tp_name, '.')) |dot_pos| {
+                    const subj_str = tp_name[0..dot_pos];
+                    const assoc_str = tp_name[dot_pos + 1 ..];
+                    const assoc_sym_id = self.interner.lookup(assoc_str) orelse return ty;
+                    var conc_subj: TypeId = .err_ty;
+                    if (std.mem.eql(u8, subj_str, "Self")) {
+                        conc_subj = self_ty;
+                    } else if (self.interner.lookup(subj_str)) |subj_id| {
+                        for (declared_tps) |decl_tp| {
+                            if (self.pool.getNode(decl_tp).rhs == subj_id.asInt()) {
+                                conc_subj = try subst.apply(self.pool, decl_tp);
+                                break;
+                            }
+                        }
+                    }
+                    if (!conc_subj.isError()) {
+                        const projected = try self.resolveProjectedSubjectType(conc_subj, assoc_sym_id);
+                        if (!projected.isError()) return projected;
+                    }
+                }
+                return ty;
+            },
+            .optional_ty => return self.pool.internOptional(
+                try self.resolveAssocProjectionsInType(TypeId.fromInt(node.lhs), self_ty, declared_tps, subst, depth + 1),
+            ),
+            .result_ty => return self.pool.internResult(
+                try self.resolveAssocProjectionsInType(TypeId.fromInt(node.lhs), self_ty, declared_tps, subst, depth + 1),
+                try self.resolveAssocProjectionsInType(TypeId.fromInt(node.rhs), self_ty, declared_tps, subst, depth + 1),
+            ),
+            .ref_ty, .mut_ref_ty => {
+                const inner = try self.resolveAssocProjectionsInType(
+                    TypeId.fromInt(node.lhs),
+                    self_ty,
+                    declared_tps,
+                    subst,
+                    depth + 1,
+                );
+                if (node.tag == .mut_ref_ty and node.rhs == 2) return self.pool.internOutRef(inner);
+                return self.pool.internRef(inner, node.tag == .mut_ref_ty);
+            },
+            .raw_ptr_ty => return self.pool.internRawPtr(
+                try self.resolveAssocProjectionsInType(TypeId.fromInt(node.lhs), self_ty, declared_tps, subst, depth + 1),
+                node.rhs != 0,
+            ),
+            .slice_ty, .soa_slice_ty => return self.pool.internSlice(
+                try self.resolveAssocProjectionsInType(TypeId.fromInt(node.lhs), self_ty, declared_tps, subst, depth + 1),
+                node.tag == .soa_slice_ty,
+            ),
+            .array_ty, .soa_array_ty => {
+                if ((node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) != 0) return ty;
+                return self.pool.internArray(
+                    try self.resolveAssocProjectionsInType(TypeId.fromInt(node.lhs), self_ty, declared_tps, subst, depth + 1),
+                    node.rhs,
+                    node.tag == .soa_array_ty,
+                );
+            },
+            .tuple_ty => {
+                const elems = self.pool.getTupleElements(ty);
+                var new_elems: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer new_elems.deinit(self.allocator);
+                var did_change = false;
+                for (elems) |raw_e| {
+                    const orig_e = TypeId.fromInt(raw_e);
+                    const next_e = try self.resolveAssocProjectionsInType(orig_e, self_ty, declared_tps, subst, depth + 1);
+                    if (next_e != orig_e) did_change = true;
+                    try new_elems.append(self.allocator, next_e);
+                }
+                return if (did_change) self.pool.internTuple(new_elems.items) else ty;
+            },
+            .struct_ty, .enum_ty, .union_ty => {
+                const gen_args = self.pool.getGenericTypeArgs(ty);
+                if (gen_args.len == 0) return ty;
+                var new_args: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer new_args.deinit(self.allocator);
+                var did_change = false;
+                for (gen_args) |raw_g| {
+                    const orig_g = TypeId.fromInt(raw_g);
+                    const next_g = try self.resolveAssocProjectionsInType(orig_g, self_ty, declared_tps, subst, depth + 1);
+                    if (next_g != orig_g) did_change = true;
+                    try new_args.append(self.allocator, next_g);
+                }
+                return if (did_change)
+                    self.internNominalWithResolvedArgs(self.pool.unwrapNominalInstantiationBase(ty), new_args.items)
+                else
+                    ty;
+            },
+            else => return ty,
+        }
     }
 
     /// Resolves an `@overload` candidate set against `args`, emitting `E0400` on ambiguity (`DR-02` Section 1.2).
@@ -44462,8 +52630,15 @@ pub const TypeChecker = struct {
         explicit_type_args: []const NodeIndex,
         args: []const NodeIndex,
     ) !TypeId {
+        var has_arg_walrus = false;
+        for (args) |arg_node_id| {
+            if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(arg_node_id), 0)) {
+                has_arg_walrus = true;
+                break;
+            }
+        }
         const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
+        self.is_dominating_walrus_pos = has_arg_walrus;
         defer self.is_dominating_walrus_pos = saved_walrus;
 
         const explicit_tys = try self.allocator.alloc(TypeId, explicit_type_args.len);
@@ -44785,8 +52960,15 @@ pub const TypeChecker = struct {
         explicit_type_args: []const NodeIndex,
         raw_args: []const NodeIndex,
     ) !TypeId {
+        var has_arg_walrus = false;
+        for (raw_args) |raw_a| {
+            if (self.exprContainsConstructWalrus(self.unwrapCallArgExpr(raw_a), 0)) {
+                has_arg_walrus = true;
+                break;
+            }
+        }
         const saved_walrus = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
+        self.is_dominating_walrus_pos = has_arg_walrus;
         defer self.is_dominating_walrus_pos = saved_walrus;
 
         const trait_self_tp = self.pending_trait_self_tp;
@@ -44943,7 +53125,26 @@ pub const TypeChecker = struct {
         const resolved_explicit_tys = try self.allocator.alloc(TypeId, explicit_type_args.len);
         defer if (resolved_explicit_tys.len > 0) self.allocator.free(resolved_explicit_tys);
         const has_explicit_trait_self = !trait_self_tp.isError() and explicit_type_args.len == declared_tp_count + 1;
+        const callee_gen_specs = if (!callee_sym_idx.isNone())
+            self.sym_table.getGenericParamSpecs(self.unwrapAliasSymbolIdx(callee_sym_idx))
+        else
+            &.{};
+        var tp_slot_cursor: usize = 0;
         for (explicit_type_args, 0..) |type_node_id, i| {
+            const spec_idx = if (has_explicit_trait_self and i > 0) i - 1 else i;
+            const is_const_gen_slot = (!has_explicit_trait_self or i > 0) and
+                ((spec_idx < callee_gen_specs.len and callee_gen_specs[spec_idx].is_const) or
+                    !isTypeAstTag(self.ast_arena.getNode(type_node_id).tag));
+            if (is_const_gen_slot) {
+                const c_arg = try self.evalBracketedConstArg(type_node_id);
+                resolved_explicit_tys[i] = if (c_arg.const_val) |cv|
+                    try self.pool.internConstIntArg(cv)
+                else if (c_arg.sym_param_name) |sym_name|
+                    try self.pool.internSymbolicArray(.unit_ty, sym_name, false)
+                else
+                    .usize_ty;
+                continue;
+            }
             const resolved_ty = try self.resolveTypeAst(type_node_id);
             resolved_explicit_tys[i] = resolved_ty;
             if (has_explicit_trait_self and i == 0 and !resolved_ty.isError()) {
@@ -44956,7 +53157,8 @@ pub const TypeChecker = struct {
                 );
                 continue;
             }
-            const tp_slot = if (has_explicit_trait_self) i - 1 else i;
+            const tp_slot = tp_slot_cursor;
+            tp_slot_cursor += 1;
             if (tp_slot < declared_tp_count and !resolved_ty.isError()) {
                 const tp_id = declared_type_params.items[tp_slot];
                 const tp_node = self.pool.getNode(tp_id);
@@ -45152,6 +53354,7 @@ pub const TypeChecker = struct {
                         recv_outer_tag != .ref_ty and recv_outer_tag != .mut_ref_ty and
                         recv_outer_tag != .raw_ptr_ty)
                     {
+                        _ = try self.rejectExternVarSafeBorrow(recv_id, self.getAstNodeSpan(recv_id));
                         try self.checkAlignedPlaceBorrow(recv_id, self.getAstNodeSpan(recv_id));
                     }
                 }
@@ -45539,7 +53742,11 @@ pub const TypeChecker = struct {
             mapped_slots.items,
         );
 
-        // Pass 1: Synthesize non-contextual arguments and populate `SubstitutionMap`:
+        // Pass 1: Synthesize non-contextual arguments (plus concrete contextual/closure args under `SW-035`) and populate `SubstitutionMap`:
+        const was_checked_pass1 = try self.allocator.alloc(bool, mapped_slots.items.len);
+        defer if (was_checked_pass1.len > 0) self.allocator.free(was_checked_pass1);
+        @memset(was_checked_pass1, false);
+
         for (mapped_slots.items, 0..) |slot, slot_i| {
             const arg_id = slot.arg_ast_node;
             const wrapper_id = wrapper_nodes.items[slot_i];
@@ -45549,7 +53756,25 @@ pub const TypeChecker = struct {
             const param_mode = cur_sig_p1.getParamMode(param_idx);
             const arg_node = self.ast_arena.getNode(arg_id);
             const is_deferred_trailing_block = has_trailing_view_block and arg_id == args[args.len - 1];
-            if (arg_node.tag == .contextual_variant or arg_node.tag == .closure_expr or is_deferred_trailing_block) {
+            if (is_deferred_trailing_block) {
+                continue;
+            }
+            if (arg_node.tag == .contextual_variant or arg_node.tag == .closure_expr) {
+                if (!has_arg_walrus) continue;
+                const inst_p1_ty = try subst.apply(self.pool, param_ty);
+                if (self.pool.getFlags(inst_p1_ty).has_type_vars) continue;
+                was_checked_pass1[slot_i] = true;
+                const checked_ctx_ty = try self.checkExpr(arg_id, inst_p1_ty);
+                if (wrapper_id != arg_id) _ = self.recordNodeType(wrapper_id, checked_ctx_ty);
+                if (param_mode == .inout_mode or param_mode == .set_mode) {
+                    self.markRootPlaceMutated(arg_id);
+                }
+                if (param_mode == .sink_mode) {
+                    try self.verifyCallSiteOwnArgument(
+                        arg_id,
+                        if (!checked_ctx_ty.isError()) checked_ctx_ty else inst_p1_ty,
+                    );
+                }
                 continue;
             }
 
@@ -45685,6 +53910,7 @@ pub const TypeChecker = struct {
 
         // Pass 2: Check contextual variants, closures, and trailing `@builder` blocks against instantiated parameter types:
         for (mapped_slots.items, 0..) |slot, slot_i| {
+            if (was_checked_pass1[slot_i]) continue;
             const arg_id = slot.arg_ast_node;
             const wrapper_id = wrapper_nodes.items[slot_i];
             const arg_node = self.ast_arena.getNode(arg_id);
@@ -45921,9 +54147,459 @@ pub const TypeChecker = struct {
             return .err_ty;
         }
 
+        const concrete_self_ty: TypeId = if (optional_self_recv) |rid|
+            (if (rid.asInt() < self.node_types.len)
+                self.pool.unwrapUnderlyingType(self.unwrapRefType(self.node_types[rid.asInt()]))
+            else
+                .err_ty)
+        else if (!trait_self_tp.isError())
+            try subst.apply(self.pool, trait_self_tp)
+        else if (!enclosing_owner_sym_idx.isNone() and !self.sym_table.getSymbol(enclosing_owner_sym_idx).type_id.isError()) blk_own_inst: {
+            const owner_base = self.sym_table.getSymbol(enclosing_owner_sym_idx).type_id;
+            const owner_tp_len = self.sym_table.getGenericParamSpecs(enclosing_owner_sym_idx).len;
+            if (owner_tp_len > 0 and inst_tys.items.len >= owner_tp_len) {
+                break :blk_own_inst try self.internNominalWithResolvedArgs(owner_base, inst_tys.items[0..owner_tp_len]);
+            }
+            break :blk_own_inst owner_base;
+        } else .err_ty;
+
+        if (!callee_sym_idx.isNone()) {
+            const resolved_callee_idx = self.unwrapAliasSymbolIdx(callee_sym_idx);
+
+            // [A] Validate conditional inline `[Self: …]`, `[Self.Item: …]`, and `[I.Item: …]` predicates (`ADR-31B`, `E0402`):
+            if (self.method_predicates.get(resolved_callee_idx.asInt())) |preds| {
+                for (preds.items) |pred| {
+                    var base_subj: TypeId = .err_ty;
+                    if (pred.is_self_subject) {
+                        base_subj = concrete_self_ty;
+                    } else if (!pred.subject_tp_name.isNone()) {
+                        for (declared_type_params.items) |decl_tp| {
+                            if (self.pool.getNode(decl_tp).rhs == pred.subject_tp_name.asInt()) {
+                                base_subj = try subst.apply(self.pool, decl_tp);
+                                break;
+                            }
+                        }
+                    }
+                    if (base_subj.isError()) continue;
+                    const subj_ty = try self.resolveProjectedSubjectType(base_subj, pred.assoc_name);
+                    const raw_inst_bound = try subst.apply(self.pool, pred.bound_ty);
+                    const inst_bound = try self.resolveAssocProjectionsInType(
+                        raw_inst_bound,
+                        concrete_self_ty,
+                        declared_type_params.items,
+                        &subst,
+                        0,
+                    );
+                    if (subj_ty.isError() or inst_bound.isError()) continue;
+                    if (self.pool.getFlags(subj_ty).has_type_vars or self.pool.getFlags(inst_bound).has_type_vars) continue;
+                    if (pred.is_equality) {
+                        if (self.pool.unwrapUnderlyingType(subj_ty) != self.pool.unwrapUnderlyingType(inst_bound)) {
+                            var s_buf: [80]u8 = undefined;
+                            var b_buf: [80]u8 = undefined;
+                            const s_str = self.pool.formatType(subj_ty, self.sym_table, &s_buf);
+                            const b_str = self.pool.formatType(inst_bound, self.sym_table, &b_buf);
+                            var eq_msg_buf: [240]u8 = undefined;
+                            const eq_msg = std.fmt.bufPrint(
+                                &eq_msg_buf,
+                                "associated type `{s}` does not match required equality constraint `{s}` (`ADR-31B`)",
+                                .{ s_str, b_str },
+                            ) catch "associated type equality constraint is not satisfied";
+                            try self.emitDiagnosticSimple(
+                                .e0402_unsatisfied_trait_bound,
+                                self.getAstNodeSpan(call_id),
+                                eq_msg,
+                                "unsatisfied associated-type equality predicate",
+                            );
+                        }
+                    } else {
+                        if (!(try self.hasTraitImplementation(subj_ty, inst_bound, 0))) {
+                            try self.emitGroupConstraintError(
+                                self.getAstNodeSpan(call_id),
+                                subj_ty,
+                                inst_bound,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // [B] Re-verify deferred generic modal casts, `@bit_cast`, `@default_init`, and `@variant_*` on instantiation:
+            const callee_rec = self.sym_table.getSymbol(resolved_callee_idx).*;
+            const is_generic_callee = declared_type_params.items.len > 0 or
+                (!callee_rec.type_id.isError() and self.pool.getFlags(callee_rec.type_id).has_type_vars) or
+                (!concrete_self_ty.isError() and self.pool.getGenericTypeArgs(concrete_self_ty).len > 0);
+            if (is_generic_callee and !self.pool.checked_generic_fn_bodies.contains(resolved_callee_idx.asInt())) {
+                try self.ensureGenericCalleePendingChecksCollected(resolved_callee_idx);
+            }
+            const callee_key = resolved_callee_idx.asInt();
+
+            // [B.1] Deferred polymorphic modal casts (`as`, `as%`, `as|`, `as?`, `ADR-31A`):
+            const mc_len: usize = if (self.pending_modal_casts.get(callee_key)) |local_mcs|
+                local_mcs.items.len
+            else if (self.pool.pending_modal_casts.get(callee_key)) |pool_mcs|
+                pool_mcs.items.len
+            else
+                0;
+            var mc_i: usize = 0;
+            while (mc_i < mc_len) : (mc_i += 1) {
+                const mc = if (self.pending_modal_casts.get(callee_key)) |local_mcs|
+                    local_mcs.items[mc_i]
+                else
+                    self.pool.pending_modal_casts.get(callee_key).?.items[mc_i];
+                const nom_src = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, mc.src_ty)
+                else
+                    mc.src_ty;
+                const nom_dst = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, mc.dst_ty)
+                else
+                    mc.dst_ty;
+                const conc_src = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_src),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                const conc_dst = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_dst),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                if (conc_src.isError() or conc_dst.isError()) continue;
+                if (self.pool.getFlags(conc_src).has_type_vars or self.pool.getFlags(conc_dst).has_type_vars) {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingModalCast(self.current_checking_sym, .{
+                            .src_ty = conc_src,
+                            .dst_ty = conc_dst,
+                            .cast_mode = mc.cast_mode,
+                            .is_unsafe_site = mc.is_unsafe_site,
+                            .is_src_secret = mc.is_src_secret or self.pool.getFlags(conc_src).is_secret,
+                            .const_int_val = mc.const_int_val,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                } else {
+                    try self.validateInstantiatedModalCast(call_id, conc_src, conc_dst, mc);
+                }
+            }
+
+            // [B.2] Deferred generic `@bit_cast[Dst](src)` (`ADR-31A` / `ADR-26C`, `E0523` & `E0452`):
+            const bc_len: usize = if (self.pending_bit_casts.get(callee_key)) |local_bcs|
+                local_bcs.items.len
+            else if (self.pool.pending_bit_casts.get(callee_key)) |pool_bcs|
+                pool_bcs.items.len
+            else
+                0;
+            var bc_i: usize = 0;
+            while (bc_i < bc_len) : (bc_i += 1) {
+                const bc = if (self.pending_bit_casts.get(callee_key)) |local_bcs|
+                    local_bcs.items[bc_i]
+                else
+                    self.pool.pending_bit_casts.get(callee_key).?.items[bc_i];
+                const eff_src_fid = if (self.pool.getFlags(bc.src_ty).has_type_vars) self.file_id else bc.caller_file_id;
+                const eff_dst_fid = if (self.pool.getFlags(bc.dst_ty).has_type_vars) self.file_id else bc.dst_caller_file_id;
+                const nom_src = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, bc.src_ty)
+                else
+                    bc.src_ty;
+                const nom_dst = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, bc.dst_ty)
+                else
+                    bc.dst_ty;
+                const conc_src = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_src),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                const conc_dst = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_dst),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                if (conc_src.isError() or conc_dst.isError()) continue;
+                if (self.typeContainsCxMetaTypeId(conc_dst, 0)) {
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(call_id),
+                        "cannot `@bit_cast` arbitrary bits into `cx.meta.MetaTypeId` or an aggregate containing " ++
+                            "`MetaTypeId` (`ADR-26C` / `ADR-31A`)",
+                        "`MetaTypeId` cannot be forged via `@bit_cast`",
+                    );
+                    continue;
+                }
+                if (self.pool.getFlags(conc_src).has_type_vars or self.pool.getFlags(conc_dst).has_type_vars) {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingBitCast(self.current_checking_sym, .{
+                            .src_ty = conc_src,
+                            .dst_ty = conc_dst,
+                            .is_unsafe_site = bc.is_unsafe_site,
+                            .caller_file_id = eff_src_fid,
+                            .dst_caller_file_id = eff_dst_fid,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                    continue;
+                }
+                var has_bc_contract_err = false;
+                if (bc.is_unsafe_site) {
+                    if (classifyOwnershipTier(self.pool, self.sym_table, conc_src) != .copy_tier or
+                        classifyOwnershipTier(self.pool, self.sym_table, conc_dst) != .copy_tier)
+                    {
+                        has_bc_contract_err = true;
+                        try self.emitDiagnosticSimple(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.getAstNodeSpan(call_id),
+                            "`@bit_cast` cannot transmute non-`Copy` or `@linear` resource types even inside `unsafe` (`ADR-31A`)",
+                            "`AutoDrop` and `@linear` values cannot be bit-cast",
+                        );
+                    }
+                } else {
+                    if (self.pool.explainIntoBytesViolationForFile(
+                        conc_src,
+                        self.sym_table,
+                        self.target_layout,
+                        eff_src_fid,
+                    ) != null) {
+                        has_bc_contract_err = true;
+                        var s_buf: [80]u8 = undefined;
+                        const s_str = self.pool.formatType(conc_src, self.sym_table, &s_buf);
+                        var msg_buf: [240]u8 = undefined;
+                        const msg = std.fmt.bufPrint(
+                            &msg_buf,
+                            "safe `@bit_cast` requires source `{s}` to satisfy `IntoBytes` with all non-ZST fields visible (`ADR-31A`)",
+                            .{s_str},
+                        ) catch "safe `@bit_cast` requires source type to satisfy `IntoBytes`";
+                        try self.emitDiagnosticSimple(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.getAstNodeSpan(call_id),
+                            msg,
+                            "source type has inaccessible fields, padding, indirection, or non-`IntoBytes` invariants",
+                        );
+                    } else if (self.pool.explainFromBytesViolationForFile(
+                        conc_dst,
+                        self.sym_table,
+                        self.target_layout,
+                        eff_dst_fid,
+                    ) != null) {
+                        has_bc_contract_err = true;
+                        var d_buf: [80]u8 = undefined;
+                        const d_str = self.pool.formatType(conc_dst, self.sym_table, &d_buf);
+                        var msg_buf: [240]u8 = undefined;
+                        const msg = std.fmt.bufPrint(
+                            &msg_buf,
+                            "safe `@bit_cast` requires destination `{s}` to satisfy `FromBytes` with all non-ZST fields visible (`ADR-31A`)",
+                            .{d_str},
+                        ) catch "safe `@bit_cast` requires destination type to satisfy `FromBytes`";
+                        try self.emitDiagnosticSimple(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.getAstNodeSpan(call_id),
+                            msg,
+                            "destination type has inaccessible fields, invalid bit patterns, or indirection",
+                        );
+                    }
+                }
+                if (!has_bc_contract_err) {
+                    const src_sz = self.computeTypeLayout(conc_src, self.target_layout).byte_size;
+                    const dst_sz = self.computeTypeLayout(conc_dst, self.target_layout).byte_size;
+                    if (src_sz != dst_sz) {
+                        var s_buf: [64]u8 = undefined;
+                        var d_buf: [64]u8 = undefined;
+                        const s_str = self.pool.formatType(conc_src, self.sym_table, &s_buf);
+                        const d_str = self.pool.formatType(conc_dst, self.sym_table, &d_buf);
+                        var msg_buf: [240]u8 = undefined;
+                        const msg = std.fmt.bufPrint(
+                            &msg_buf,
+                            "instantiated `@bit_cast` size mismatch (`ADR-31A`): `{s}` is {d} byte(s) whereas `{s}` is {d} byte(s)",
+                            .{ s_str, src_sz, d_str, dst_sz },
+                        ) catch "instantiated `@bit_cast` source and destination byte sizes differ";
+                        try self.emitDiagnosticSimple(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.getAstNodeSpan(call_id),
+                            msg,
+                            "source and destination byte sizes must match upon generic instantiation",
+                        );
+                    }
+                }
+            }
+
+            // [B.3] Deferred generic `@default_init[T]()` zeroability verification (`E0401` / `E0406` / `E0523`):
+            const di_len: usize = if (self.pending_default_inits.get(callee_key)) |local_dis|
+                local_dis.items.len
+            else if (self.pool.pending_default_inits.get(callee_key)) |pool_dis|
+                pool_dis.items.len
+            else
+                0;
+            var di_i: usize = 0;
+            while (di_i < di_len) : (di_i += 1) {
+                const di = if (self.pending_default_inits.get(callee_key)) |local_dis|
+                    local_dis.items[di_i]
+                else
+                    self.pool.pending_default_inits.get(callee_key).?.items[di_i];
+                const nom_ty = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, di.target_ty)
+                else
+                    di.target_ty;
+                const conc_ty = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_ty),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                if (conc_ty.isError()) continue;
+                _ = try self.validateDefaultInitType(conc_ty, self.getAstNodeSpan(call_id), 0);
+            }
+
+            // [B.4] Deferred generic `@variant_tag` / `@variant_init` / `@variant_field` / `@variant_extract` (`ADR-26C`, `E0523`):
+            const vc_len: usize = if (self.pending_variant_checks.get(callee_key)) |local_vcs|
+                local_vcs.items.len
+            else if (self.pool.pending_variant_checks.get(callee_key)) |pool_vcs|
+                pool_vcs.items.len
+            else
+                0;
+            var vc_i: usize = 0;
+            while (vc_i < vc_len) : (vc_i += 1) {
+                const vc = if (self.pending_variant_checks.get(callee_key)) |local_vcs|
+                    local_vcs.items[vc_i]
+                else
+                    self.pool.pending_variant_checks.get(callee_key).?.items[vc_i];
+                const nom_enum = if (!concrete_self_ty.isError())
+                    try self.substituteNominalMemberType(concrete_self_ty, vc.enum_ty)
+                else
+                    vc.enum_ty;
+                const raw_conc_enum = try self.resolveAssocProjectionsInType(
+                    try subst.apply(self.pool, nom_enum),
+                    concrete_self_ty,
+                    declared_type_params.items,
+                    &subst,
+                    0,
+                );
+                const conc_enum = self.pool.unwrapUnderlyingType(raw_conc_enum);
+                if (conc_enum.isError()) continue;
+                const conc_tag = self.pool.getTag(conc_enum);
+                if (conc_tag == .type_param or conc_tag == .bind_once_group_var or conc_tag == .bind_many_any_var or
+                    (conc_tag == .enum_ty and vc.field_ord_opt != null and self.pool.getFlags(conc_enum).has_type_vars))
+                {
+                    if (!self.current_checking_sym.isNone() and self.comptime_branch_depth == 0) {
+                        try self.recordPendingVariantCheck(self.current_checking_sym, .{
+                            .enum_ty = conc_enum,
+                            .ord_opt = vc.ord_opt,
+                            .field_ord_opt = vc.field_ord_opt,
+                            .is_extract = vc.is_extract,
+                            .is_tag_only = vc.is_tag_only,
+                            .span = self.getAstNodeSpan(call_id),
+                        });
+                    }
+                    continue;
+                }
+                if (conc_tag != .enum_ty) {
+                    try self.emitDiagnosticSimple(
+                        .e0523_invalid_comptime_reflection,
+                        self.getAstNodeSpan(call_id),
+                        "instantiated `@variant_*` intrinsic requires a nominal `enum` type (`ADR-26C`)",
+                        "instantiated type argument is not a nominal `enum`",
+                    );
+                    continue;
+                }
+                if (!vc.is_tag_only) {
+                    var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                    defer variants.deinit(self.allocator);
+                    try self.collectOrderedEnumVariants(conc_enum, &variants);
+                    if (vc.ord_opt) |v_val| {
+                        if (v_val < 0 or v_val >= variants.items.len) {
+                            try self.emitVariantIndexOutOfBoundsE0523(
+                                self.getAstNodeSpan(call_id),
+                                conc_enum,
+                                v_val,
+                                variants.items.len,
+                            );
+                            continue;
+                        }
+                        if (vc.field_ord_opt) |f_val| {
+                            const var_sym_idx = variants.items[@intCast(v_val)];
+                            const field_count = self.countEnumVariantPayloadFields(var_sym_idx);
+                            if (f_val < 0 or f_val >= field_count) {
+                                var f_msg_buf: [224]u8 = undefined;
+                                const f_msg = std.fmt.bufPrint(
+                                    &f_msg_buf,
+                                    "`@variant_field` field index `{d}` is out of bounds for variant `.{s}` with {d} field(s) (`ADR-26C`)",
+                                    .{ f_val, self.sym_table.getSymbol(var_sym_idx).name_text, field_count },
+                                ) catch "`@variant_field` field index is out of bounds";
+                                try self.emitDiagnosticSimple(
+                                    .e0523_invalid_comptime_reflection,
+                                    self.getAstNodeSpan(call_id),
+                                    f_msg,
+                                    "variant field index out of bounds",
+                                );
+                            } else {
+                                const enum_sym_idx = SymbolIndex.fromInt(self.pool.getNode(conc_enum).rhs);
+                                const packed_cap = self.sym_table.getSymbol(enum_sym_idx).packedCapBytes();
+                                if (packed_cap > 0) {
+                                    const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+                                    const subst_pay_ty = try self.substituteNominalMemberType(conc_enum, var_sym.type_id);
+                                    const field_ty: TypeId = if (field_count == 1)
+                                        subst_pay_ty
+                                    else blk_pf: {
+                                        const tup_elems = self.pool.getTupleElements(
+                                            self.pool.unwrapUnderlyingType(subst_pay_ty),
+                                        );
+                                        break :blk_pf if (@as(usize, @intCast(f_val)) < tup_elems.len)
+                                            TypeId.fromInt(tup_elems[@intCast(f_val)])
+                                        else
+                                            .err_ty;
+                                    };
+                                    if (!field_ty.isError() and !self.pool.getFlags(field_ty).has_type_vars) {
+                                        const req_align = self.computeTypeLayout(field_ty, self.target_layout).align_bytes;
+                                        if (req_align > packed_cap) {
+                                            try self.emitDiagnosticSimple(
+                                                .e0441_unaligned_packed_field_borrow,
+                                                self.getAstNodeSpan(call_id),
+                                                "cannot borrow misaligned variant field from `@repr(packed)` enum via `@variant_field` (`ADR-26C`)",
+                                                "packed variant field is not aligned for a safe reference",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         const final_sig = self.pool.getFnSignatureView(fn_ty).?;
         const is_final_async = final_sig.is_async;
-        const inst_ret_ty = try subst.apply(self.pool, final_sig.ret_ty);
+        const raw_inst_ret_ty = try subst.apply(self.pool, final_sig.ret_ty);
+        const inst_ret_ty = try self.resolveAssocProjectionsInType(
+            raw_inst_ret_ty,
+            concrete_self_ty,
+            declared_type_params.items,
+            &subst,
+            0,
+        );
+        if (!callee_sym_idx.isNone() and !inst_ret_ty.isError()) {
+            const resolved_ret_callee = self.unwrapAliasSymbolIdx(callee_sym_idx);
+            if (std.mem.eql(u8, self.sym_table.getSymbol(resolved_ret_callee).name_text, "into_inner") and
+                self.sym_table.isStdCoreOrBuiltinSymbol(resolved_ret_callee) and
+                self.pool.getTag(self.pool.unwrapUnderlyingType(inst_ret_ty)) == .dyn_trait_ty)
+            {
+                try self.emitDiagnosticSimple(
+                    .e0454_invalid_dyn_existential,
+                    self.getAstNodeSpan(call_id),
+                    "cannot move unsized `dyn` trait object out of `OwnPtr` by value via `into_inner` (`ADR-31B`)",
+                    "unsized `dyn` existential cannot be returned by value",
+                );
+                return .err_ty;
+            }
+        }
         if (is_final_async) {
             const producer_id: u32 = if (!callee_sym_idx.isNone()) callee_sym_idx.asInt() else 0;
             return self.pool.internFuture(inst_ret_ty, producer_id);
@@ -46588,10 +55264,26 @@ pub const TypeChecker = struct {
     ) anyerror!TypeId {
         const ast_node = self.ast_arena.getNode(expr_id);
         const saved_walrus_pos = self.is_dominating_walrus_pos;
-        self.is_dominating_walrus_pos = false;
         defer self.is_dominating_walrus_pos = saved_walrus_pos;
 
         const scrutinee_id = if (ast_node.lhs.tag == .node) NodeIndex.fromInt(ast_node.lhs.payload) else .none;
+        const has_scrutinee_walrus = self.exprContainsConstructWalrus(scrutinee_id, 0);
+        const saved_match_outer_scope = self.current_scope;
+        const match_hdr_scope = if (has_scrutinee_walrus)
+            try self.sym_table.scope_arena.allocScope(
+                .condition_scope,
+                saved_match_outer_scope,
+                .NONE,
+                self.file_id,
+                .{},
+            )
+        else
+            saved_match_outer_scope;
+        self.current_scope = match_hdr_scope;
+        defer self.current_scope = saved_match_outer_scope;
+
+        self.is_dominating_walrus_pos = has_scrutinee_walrus;
+        var folded_ct_scrut: ?i128 = null;
         const scrutinee_ty = if (is_comptime_match) blk: {
             const prev_comptime_depth = self.pure_comptime_depth;
             const prev_boundary_depth = self.comptime_boundary_scope_depth;
@@ -46606,8 +55298,13 @@ pub const TypeChecker = struct {
                 self.pure_comptime_depth = prev_comptime_depth;
                 self.comptime_boundary_scope_depth = prev_boundary_depth;
             }
-            break :blk self.materializeUntypedType(try self.synthExpr(scrutinee_id));
+            const syn_scr = self.materializeUntypedType(try self.synthExpr(scrutinee_id));
+            if (!scrutinee_id.isNone()) {
+                folded_ct_scrut = try self.evalConstIntExpr(scrutinee_id, false);
+            }
+            break :blk syn_scr;
         } else self.materializeUntypedType(try self.synthExpr(scrutinee_id));
+        self.is_dominating_walrus_pos = false;
 
         const arm_entries = self.getNodeExtraSlice(expr_id, true);
         const arm_count = arm_entries.len / 2;
@@ -46799,6 +55496,30 @@ pub const TypeChecker = struct {
             const is_unguarded = guard_id.isNone();
 
             // [1] Check arm usefulness & update coverage (`W0401`, `DR-04` Section 1.5 / `DR-07` Section 2.5):
+            const was_ct_scrut_uncovered = if (is_comptime_match and folded_ct_scrut != null) blk_pre_ct: {
+                const ct_val = folded_ct_scrut.?;
+                if (has_wildcard_cover) break :blk_pre_ct false;
+                if (unwrapped_scr == .bool_ty) {
+                    const bit: u8 = if (ct_val != 0) 0b10 else 0b01;
+                    break :blk_pre_ct (bool_covered_mask & bit) == 0;
+                }
+                if (has_int_intervals) {
+                    const biased_val: i128 = if (unwrapped_scr == .u128_ty)
+                        @bitCast(@as(u128, @bitCast(ct_val)) ^ (@as(u128, 1) << 127))
+                    else
+                        ct_val;
+                    var is_in_uncovered = false;
+                    for (uncovered_intervals.items) |iv| {
+                        if (biased_val >= iv.min_val and biased_val <= iv.max_val) {
+                            is_in_uncovered = true;
+                            break;
+                        }
+                    }
+                    break :blk_pre_ct is_in_uncovered;
+                }
+                break :blk_pre_ct false;
+            } else false;
+
             const is_already_fully_covered = has_wildcard_cover or
                 (unwrapped_scr == .bool_ty and bool_covered_mask == 0b11) or
                 (total_variants > 0 and total_variants <= 64 and
@@ -46816,6 +55537,30 @@ pub const TypeChecker = struct {
                 &uncovered_intervals,
                 has_int_intervals,
             );
+
+            const is_known_live_ct_arm = if (was_ct_scrut_uncovered and is_unguarded) blk_post_ct: {
+                const ct_val = folded_ct_scrut.?;
+                if (has_wildcard_cover) break :blk_post_ct true;
+                if (unwrapped_scr == .bool_ty) {
+                    const bit: u8 = if (ct_val != 0) 0b10 else 0b01;
+                    break :blk_post_ct (bool_covered_mask & bit) != 0;
+                }
+                if (has_int_intervals) {
+                    const biased_val: i128 = if (unwrapped_scr == .u128_ty)
+                        @bitCast(@as(u128, @bitCast(ct_val)) ^ (@as(u128, 1) << 127))
+                    else
+                        ct_val;
+                    var is_still_uncovered = false;
+                    for (uncovered_intervals.items) |iv| {
+                        if (biased_val >= iv.min_val and biased_val <= iv.max_val) {
+                            is_still_uncovered = true;
+                            break;
+                        }
+                    }
+                    break :blk_post_ct !is_still_uncovered;
+                }
+                break :blk_post_ct false;
+            } else false;
 
             if (!unwrapped_scr.isError() and
                 (is_already_fully_covered or (!has_arm_added_coverage and is_unguarded)))
@@ -46907,10 +55652,17 @@ pub const TypeChecker = struct {
                 try self.checkConditionHeader(guard_id);
             }
 
-            const body_ty = if (!unified_body_ty.isError())
-                try self.checkExpr(body_id, unified_body_ty)
-            else
-                try self.synthExpr(body_id);
+            const guard_ct_match_arm = is_comptime_match and !is_known_live_ct_arm;
+            if (guard_ct_match_arm) self.comptime_branch_depth += 1;
+            defer if (guard_ct_match_arm) {
+                self.comptime_branch_depth -= 1;
+            };
+            const body_ty = if (!unified_body_ty.isError()) blk_arm_body: {
+                const saved_arm_never = self.preserve_top_never_in_check_expr;
+                self.preserve_top_never_in_check_expr = true;
+                defer self.preserve_top_never_in_check_expr = saved_arm_never;
+                break :blk_arm_body try self.checkExpr(body_id, unified_body_ty);
+            } else try self.synthExpr(body_id);
 
             if (!body_ty.isError() and body_ty != .never_ty) {
                 saw_non_never_arm = true;
@@ -47011,11 +55763,13 @@ pub const TypeChecker = struct {
                 }
             }
         }
-        const result_ty: TypeId = if (unified_body_ty.isError())
-            (if (pushed_match_frame and !saw_non_never_arm and !has_fsm_break and arm_count > 0)
-                .never_ty
-            else
-                .unit_ty)
+        if (has_scrutinee_walrus) {
+            try self.checkScopeUnusedAndMutBindings(match_hdr_scope);
+        }
+        const result_ty: TypeId = if (!saw_non_never_arm and !has_fsm_break and arm_count > 0)
+            .never_ty
+        else if (unified_body_ty.isError())
+            .unit_ty
         else
             unified_body_ty;
         return self.recordNodeType(expr_id, result_ty);
@@ -47221,11 +55975,25 @@ pub const TypeChecker = struct {
             },
             .variant_pat => {
                 const sub_pats = self.getNodeExtraSlice(pat_id, false);
+                const scr_node = self.pool.getNode(scrutinee_ty);
+                if (scr_node.tag == .struct_ty) {
+                    const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(scr_node.rhs)).*;
+                    if (st_sym.sym_extra_flags.is_tuple_struct) {
+                        for (sub_pats) |raw_sub| {
+                            if (!self.isPatternIrrefutable(NodeIndex.fromInt(raw_sub), 0)) return true;
+                        }
+                        const is_already_covered = has_wildcard_cover.*;
+                        if (is_unguarded) {
+                            has_wildcard_cover.* = true;
+                            uncovered_intervals.clearRetainingCapacity();
+                        }
+                        return !is_already_covered;
+                    }
+                }
                 for (sub_pats) |raw_sub| {
                     if (!self.isPatternIrrefutable(NodeIndex.fromInt(raw_sub), 0)) return true;
                 }
                 const var_name = self.extractVariantPatName(pat_id);
-                const scr_node = self.pool.getNode(scrutinee_ty);
                 var var_ordinal: ?u6 = null;
                 switch (scr_node.tag) {
                     .optional_ty => {
@@ -47439,6 +56207,33 @@ pub const TypeChecker = struct {
                     self.isPatternIrrefutableForType(NodeIndex.fromInt(pat_node.rhs.payload), scrutinee_ty, depth + 1);
                 break :blk is_lhs_irrefutable or is_rhs_irrefutable;
             },
+            .variant_pat => blk: {
+                const scr_node = self.pool.getNode(unwrapped);
+                if (scr_node.tag == .struct_ty) {
+                    const st_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(scr_node.rhs)).*;
+                    if (st_sym.sym_extra_flags.is_tuple_struct and !st_sym.target_scope.isNone()) {
+                        const sub_pats = self.getNodeExtraSlice(pat_id, false);
+                        var tuple_fields: [32]TypeId = undefined;
+                        var f_count: usize = 0;
+                        for (self.sym_table.getScopeMembers(st_sym.target_scope)) |m_idx| {
+                            const m_sym = self.sym_table.getSymbol(m_idx).*;
+                            if (m_sym.kind != .field_sym) continue;
+                            if (f_count < tuple_fields.len) {
+                                tuple_fields[f_count] = self.substituteNominalMemberType(unwrapped, m_sym.type_id) catch m_sym.type_id;
+                                f_count += 1;
+                            }
+                        }
+                        if (sub_pats.len != f_count) break :blk false;
+                        for (sub_pats, 0..) |raw_sub, s_i| {
+                            if (!self.isPatternIrrefutableForType(NodeIndex.fromInt(raw_sub), tuple_fields[s_i], depth + 1)) {
+                                break :blk false;
+                            }
+                        }
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            },
             else => false,
         };
     }
@@ -47473,6 +56268,23 @@ pub const TypeChecker = struct {
     }
 
     // ----------- Type Compatibility & Coercion Checking -----------
+
+    /// Returns `true` when `expr_id` is an unannotated empty slice borrow literal `&[]` or `&mut []` (`ADR-26F`).
+    fn isEmptyArrayBorrowExpr(self: *const TypeChecker, expr_id: NodeIndex) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const expr_node = self.ast_arena.getNode(expr_id);
+        if (expr_node.tag != .unary_expr or expr_node.main_token.isNone() or expr_node.lhs.tag != .node) {
+            return false;
+        }
+        if (self.token_buffer.getToken(expr_node.main_token).kind != .amp) return false;
+        if (self.classifyAmpUnaryModifier(self.ast_arena.getCstOrigin(expr_id)) != .normal_ref) return false;
+        const inner_id = NodeIndex.fromInt(expr_node.lhs.payload);
+        if (inner_id.isNone() or inner_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const inner_node = self.ast_arena.getNode(inner_id);
+        if (inner_node.tag != .array_lit) return false;
+        if (inner_node.lhs.tag == .node) return false; // `[val; count]` repeat form
+        return self.getNodeExtraSlice(inner_id, false).len == 0;
+    }
 
     /// Verifies whether `actual_ty` is assignable to `expected_ty` at `expr_id`, emitting diagnostics on failure.
     fn checkTypeCompatibility(
@@ -47686,10 +56498,30 @@ pub const TypeChecker = struct {
             if (is_mut_ok and (act_node.lhs == exp_node.lhs or TypeId.fromInt(exp_node.lhs) == .opaque_ty)) {
                 return true;
             }
+            const act_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(act_node.lhs));
+            const exp_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_node.lhs));
+            const act_pt_tag = self.pool.getTag(act_pt);
+            if (is_mut_ok and self.pool.getTag(exp_pt) == .dyn_trait_ty and
+                act_pt_tag != .dyn_trait_ty and act_pt_tag != .slice_ty and act_pt_tag != .soa_slice_ty and
+                act_pt != .str_ty and act_pt != .opaque_ty and
+                evalStaticImplements(self.pool, self.sym_table, self.target_layout, act_pt, exp_pt))
+            {
+                return true;
+            }
         }
         if ((act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty) and exp_node.tag == .raw_ptr_ty) {
             const is_mut_ok = act_node.tag == .mut_ref_ty or exp_node.rhs == 0;
             if (is_mut_ok and (act_node.lhs == exp_node.lhs or TypeId.fromInt(exp_node.lhs) == .opaque_ty)) {
+                return true;
+            }
+            const act_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(act_node.lhs));
+            const exp_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_node.lhs));
+            const act_pt_tag = self.pool.getTag(act_pt);
+            if (is_mut_ok and self.pool.getTag(exp_pt) == .dyn_trait_ty and
+                act_pt_tag != .dyn_trait_ty and act_pt_tag != .slice_ty and act_pt_tag != .soa_slice_ty and
+                act_pt != .str_ty and act_pt != .opaque_ty and
+                evalStaticImplements(self.pool, self.sym_table, self.target_layout, act_pt, exp_pt))
+            {
                 return true;
             }
         }
@@ -47702,8 +56534,11 @@ pub const TypeChecker = struct {
         if (exp_node.tag == .slice_ty) {
             if (act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty) {
                 const inner_act = self.pool.getNode(TypeId.fromInt(act_node.lhs));
+                const is_empty_borrow = inner_act.tag == .array_ty and
+                    inner_act.rhs == 0 and
+                    self.isEmptyArrayBorrowExpr(expr_id);
                 if ((inner_act.tag == .array_ty or inner_act.tag == .slice_ty) and
-                    inner_act.lhs == exp_node.lhs)
+                    (inner_act.lhs == exp_node.lhs or is_empty_borrow))
                 {
                     return true;
                 }
@@ -47724,10 +56559,25 @@ pub const TypeChecker = struct {
         {
             const inner_exp = self.pool.getNode(TypeId.fromInt(exp_node.lhs));
             const inner_act = self.pool.getNode(TypeId.fromInt(act_node.lhs));
-            if (inner_exp.tag == .slice_ty and inner_act.tag == .array_ty and inner_act.lhs == inner_exp.lhs) {
+            const is_empty_borrow = inner_act.tag == .array_ty and
+                inner_act.rhs == 0 and
+                self.isEmptyArrayBorrowExpr(expr_id);
+            if (inner_exp.tag == .slice_ty and inner_act.tag == .array_ty and
+                (inner_act.lhs == inner_exp.lhs or is_empty_borrow))
+            {
                 return true;
             }
             if (inner_exp.tag == .soa_slice_ty and inner_act.tag == .soa_array_ty and inner_act.lhs == inner_exp.lhs) {
+                return true;
+            }
+            const act_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(act_node.lhs));
+            const exp_pt = self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_node.lhs));
+            const act_pt_tag = self.pool.getTag(act_pt);
+            if (self.pool.getTag(exp_pt) == .dyn_trait_ty and
+                act_pt_tag != .dyn_trait_ty and act_pt_tag != .slice_ty and act_pt_tag != .soa_slice_ty and
+                act_pt != .str_ty and act_pt != .opaque_ty and
+                evalStaticImplements(self.pool, self.sym_table, self.target_layout, act_pt, exp_pt))
+            {
                 return true;
             }
         }
@@ -47778,6 +56628,22 @@ pub const TypeChecker = struct {
             const exp_args = self.pool.getGenericTypeArgs(expected_ty);
             if (act_args.len == 0 or exp_args.len == 0) {
                 return true;
+            }
+            if (act_node.tag == .struct_ty and act_args.len == 1 and exp_args.len == 1 and
+                act_node.rhs < self.sym_table.symbols.items.len and
+                std.mem.eql(u8, self.sym_table.getSymbol(SymbolIndex.fromInt(act_node.rhs)).name_text, "OwnPtr") and
+                self.sym_table.isStdCoreOrBuiltinSymbol(SymbolIndex.fromInt(act_node.rhs)))
+            {
+                const act_inner = self.pool.unwrapUnderlyingType(TypeId.fromInt(act_args[0]));
+                const exp_inner = self.pool.unwrapUnderlyingType(TypeId.fromInt(exp_args[0]));
+                const act_inner_tag = self.pool.getTag(act_inner);
+                if (self.pool.getTag(exp_inner) == .dyn_trait_ty and
+                    act_inner_tag != .dyn_trait_ty and act_inner_tag != .slice_ty and act_inner_tag != .soa_slice_ty and
+                    act_inner != .str_ty and act_inner != .opaque_ty and
+                    evalStaticImplements(self.pool, self.sym_table, self.target_layout, act_inner, exp_inner))
+                {
+                    return true;
+                }
             }
         }
 
@@ -47907,7 +56773,20 @@ pub const TypeChecker = struct {
             const recv_id = NodeIndex.fromInt(ast_node.lhs.payload);
             if (recv_id.asInt() < self.node_types.len) {
                 const recv_ty = self.unwrapRefType(self.node_types[recv_id.asInt()]);
-                const recv_node = self.pool.getNode(recv_ty);
+                const recv_node = self.pool.getNode(self.pool.unwrapUnderlyingType(recv_ty));
+                if (recv_node.tag == .slice_ty or recv_node.tag == .array_ty) {
+                    const raw_items = self.getNodeExtraSlice(expr_id, true);
+                    if (raw_items.len > 0) {
+                        const member_name = symbol_resolver.extractTokenSlice(
+                            self.source,
+                            self.token_buffer,
+                            TokenIndex.fromInt(raw_items[0]),
+                        );
+                        if (classifyByteSliceEndianMethod(member_name)) |endian_spec| {
+                            if (endian_spec.is_write) return true;
+                        }
+                    }
+                }
                 if (recv_node.tag == .struct_ty or recv_node.tag == .enum_ty or
                     recv_node.tag == .union_ty or recv_node.tag == .trait_ty)
                 {

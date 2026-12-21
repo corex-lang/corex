@@ -29,6 +29,7 @@ extern int SetConsoleCP(unsigned int wCodePageID);
 
 typedef void (*_cx_fn_slot_t)(void);
 typedef struct cx_str_s { uint8_t *ptr; uintptr_t len; } cx_str_t;
+typedef struct cx_dyn_s { uint8_t *data_ptr; const uintptr_t *vtable_ptr; } cx_dyn_t;
 typedef struct cx_source_loc_data_s {
     cx_str_t file;
     cx_str_t fn_name;
@@ -566,6 +567,34 @@ static inline cx_i128 _cx_f64_to_i128(double val) {
         return _cx_as_i128(_cx_u128_sub_wrap(_cx_u128_make(0ull, 0ull), mag_u));
     }
     return _cx_as_i128(_cx_f64_to_u128(tr_v));
+}
+static inline int64_t _cx_f64_to_i64_sat(
+    double val,
+    double min_pow2,
+    int64_t min_i,
+    double max_excl_pow2,
+    int64_t max_i
+) {
+    if (isnan(val)) return 0ll;
+    if (val <= min_pow2) return min_i;
+    if (val >= max_excl_pow2) return max_i;
+    return (int64_t)trunc(val);
+}
+static inline uint64_t _cx_f64_to_u64_sat(double val, double max_excl_pow2, uint64_t max_u) {
+    if (isnan(val) || val <= 0.0) return 0ull;
+    if (val >= max_excl_pow2) return max_u;
+    return (uint64_t)trunc(val);
+}
+static inline cx_u128 _cx_f64_to_u128_sat(double val) {
+    if (isnan(val) || val <= 0.0) return _cx_u128_make(0ull, 0ull);
+    if (val >= 0x1.0p128) return _cx_u128_make(0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull);
+    return _cx_f64_to_u128(val);
+}
+static inline cx_i128 _cx_f64_to_i128_sat(double val) {
+    if (isnan(val)) return _cx_i128_make(0ull, 0ull);
+    if (val <= -0x1.0p127) return _cx_i128_make(0ull, 0x8000000000000000ull);
+    if (val >= 0x1.0p127) return _cx_i128_make(0xFFFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull);
+    return _cx_f64_to_i128(val);
 }
 static size_t _cx_fmt_u128(char *out_buf, cx_u128 val) {
     if (_cx_u128_hi(val) == 0ull) {

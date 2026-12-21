@@ -102,7 +102,7 @@ const SYNTHETIC_PHASE7_PREAMBLE =
     "    if frame_in.opcode == 0 {\n" ++
     "        return .Err(0);\n" ++
     "    }\n" ++
-    "    return .Ok((frame_in.payload as i64) +% (frame_in.seq_id as i64));\n" ++
+    "    return .Ok((frame_in.payload as i64) +% (frame_in.seq_id as% i64));\n" ++
     "}\n\n" ++
     "pub fn unwrap_opt_delta(maybe_delta: i32?): i32 {\n" ++
     "    return match maybe_delta {\n" ++
@@ -138,7 +138,7 @@ const COMPUTE_KERNEL_CX_SOURCE =
     "}\n\n" ++
     "pub fn main(): i32 {\n" ++
     "    let digest: u64 = run_mix_rounds(4_000_000, 0x1234_5678_9ABC_DEF0);\n" ++
-    "    return ((digest ^ (digest >> 32)) & 127) as i32;\n" ++
+    "    return ((digest ^ (digest >> 32)) & 127) as% i32;\n" ++
     "}\n";
 
 /// Equivalent ISO C99 baseline kernel compiled with `zig cc -O3` for Case 6.
@@ -185,7 +185,7 @@ fn buildSyntheticPhase7Source(allocator: std.mem.Allocator) ![]u8 {
                 "    let bumped_u64: u64 = bump_counter(&mut local_cnt, {d});\n" ++
                 "    let simd_vec: [i32; 4] = @simd_add(@simd_splat[[i32; 4]](seed_val), [1, 2, 3, 4]);\n" ++
                 "    let simd_sum: i32 = @simd_reduce_add(simd_vec) +% unwrap_opt_delta(.Some({d}));\n" ++
-                "    return .Ok(mix_scalar(checked_sum, (bumped_u64 as i64) +% (simd_sum as i64)));\n" ++
+                "    return .Ok(mix_scalar(checked_sum, (bumped_u64 as% i64) +% (simd_sum as i64)));\n" ++
                 "}}\n\n",
             .{ fn_idx, @as(i32, @intCast(fn_idx & 31)), @as(u64, fn_idx + 1), @as(i32, @intCast(fn_idx & 15)) },
         );

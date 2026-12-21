@@ -774,7 +774,7 @@ pub extern "C" fn darwin_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i3
 /| Typed wrapper invoking variadic `openat` with `u32`-promoted `mode_bits` (safe on Apple Silicon).
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32): i32 {
-    darwin_openat(dir_fd, path_ptr, flags, mode_bits)
+    return darwin_openat(dir_fd, path_ptr, flags, mode_bits);
 }
 
 /| Darwin `libSystem` `read(file_desc, buf_ptr, byte_len)` C-ABI prototype.
@@ -830,13 +830,13 @@ pub extern "C" fn darwin_fcntl(file_desc: i32, cmd_code: i32, ...): i32;
 /| Typed wrapper invoking variadic `fcntl` with an integer `0` argument (`F_FULLFSYNC`, `F_BARRIERFSYNC`).
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_fcntl_int(file_desc: i32, cmd_code: i32, arg_int: i32): i32 {
-    darwin_fcntl(file_desc, cmd_code, arg_int)
+    return darwin_fcntl(file_desc, cmd_code, arg_int);
 }
 
 /| Typed wrapper invoking variadic `fcntl` with a buffer pointer (`F_GETPATH` → `1024B` buffer).
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8): i32 {
-    darwin_fcntl(file_desc, cmd_code, arg_ptr)
+    return darwin_fcntl(file_desc, cmd_code, arg_ptr);
 }
 
 /| Variadic Darwin `ioctl(file_desc, request_code, ...)` C-ABI prototype (`stack` varargs on ARM64!).
@@ -846,7 +846,7 @@ pub extern "C" fn darwin_ioctl(file_desc: i32, request_code: u64, ...): i32;
 /| Typed wrapper invoking variadic Darwin `ioctl` with a mutable data pointer argument (`TIOCGWINSZ`).
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque, /): i32 {
-    darwin_ioctl(file_desc, request_code, arg_ptr)
+    return darwin_ioctl(file_desc, request_code, arg_ptr);
 }
 
 /| Darwin `fsync(file_desc)` page-cache flush prototype.
@@ -1308,13 +1308,13 @@ pub extern "C" fn darwin_exit(status_code: i32): never;
 /| Safe wrapper writing `text` to Darwin `STDOUT_FILENO` (`1`).
 @inline @no_alloc
 pub fn write_stdout(text: str): isize {
-    @sys_write(STDOUT_FILENO, text)
+    return @sys_write(STDOUT_FILENO, text);
 }
 
 /| Safe wrapper writing `text` to Darwin `STDERR_FILENO` (`2`).
 @inline @no_alloc
 pub fn write_stderr(text: str): isize {
-    @sys_write(STDERR_FILENO, text)
+    return @sys_write(STDERR_FILENO, text);
 }
 
 /| Safe wrapper terminating the process with `status_code`.

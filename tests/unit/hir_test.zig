@@ -265,6 +265,28 @@ fn evalSourceFnI64(
         }
         _ = try vm_engine.registerBody(body_item, sym_idx);
     }
+    for (bundle.mir_bundle.bodies.items) |*raw_body| {
+        var is_registered = false;
+        for (opt_res.bodies.items) |*opt_body| {
+            if (opt_body.name == raw_body.name and opt_body.def_id == raw_body.def_id) {
+                is_registered = true;
+                break;
+            }
+        }
+        if (is_registered) continue;
+        var raw_sym_idx = bundle.hir_bundle.sym_table.def_to_symbol.get(
+            raw_body.def_id.asInt(),
+        ) orelse raw_body.symbol_index;
+        if (raw_sym_idx.isNone()) {
+            for (bundle.hir_bundle.hir_store.functions.items) |fn_meta| {
+                if (fn_meta.name == raw_body.name and !fn_meta.symbol_index.isNone()) {
+                    raw_sym_idx = fn_meta.symbol_index;
+                    break;
+                }
+            }
+        }
+        _ = try vm_engine.registerBody(raw_body, raw_sym_idx);
+    }
 
     const entry_body = opt_res.findBodyByName(
         &bundle.hir_bundle.interner,
@@ -659,9 +681,9 @@ test "test_hir_desugar_soa_projection_inversion_and_lsb_bitfield_rmw" {
         "    pub vy: i32,\n" ++
         "}\n" ++
         "pub bit_field PacketCtrl : u16 {\n" ++
-        "    pub is_valid: bool | 1,\n" ++
-        "    pub delta: i8 | 4,\n" ++
-        "    pub seq: u16 | 11,\n" ++
+        "    pub is_valid: bool,\n" ++
+        "    pub delta: i8[4],\n" ++
+        "    pub seq: u16[11],\n" ++
         "}\n" ++
         "pub fn read_elem_style(items: @soa [Particle; 4], idx: usize): i32 {\n" ++
         "    return items[idx].vy;\n" ++
@@ -683,7 +705,7 @@ test "test_hir_desugar_soa_projection_inversion_and_lsb_bitfield_rmw" {
         "    slots[0].seq = 10;\n" ++
         "    var order_log: i32 = 0;\n" ++
         "    slots[bump_trace(&mut order_log, 2, 0)].seq +=\n" ++
-        "        bump_trace(&mut order_log, 1, 7) as u16;\n" ++
+        "        bump_trace(&mut order_log, 1, 7) as% u16;\n" ++
         "    let signed_delta = slots[0].delta as i32;\n" ++
         "    let updated_seq = slots[0].seq as i32;\n" ++
         "    return order_log * 1000 + updated_seq * 10 + (signed_delta + 10);\n" ++
@@ -743,9 +765,9 @@ test "test_hir_desugar_soa_projection_inversion_and_lsb_bitfield_rmw" {
 test "test_hir_bit_field_literal_initialization_without_error_hole" {
     const bf_lit_src =
         "pub bit_field HeaderFlags : u16 {\n" ++
-        "    pub is_live: bool | 1,\n" ++
-        "    pub delta: i8 | 4,\n" ++
-        "    pub seq: u16 | 11,\n" ++
+        "    pub is_live: bool,\n" ++
+        "    pub delta: i8[4],\n" ++
+        "    pub seq: u16[11],\n" ++
         "}\n" ++
         "pub fn eval_bf_lit(): i32 {\n" ++
         "    let flags = HeaderFlags { seq: 14, delta: -5, is_live: true };\n" ++
@@ -1000,7 +1022,7 @@ test "test_hir_desugar_string_interpolation_and_hylo_post_arg_sequencing" {
         "    trace.* = trace.* * 10 + digit;\n" ++
         "    return AdderBox { bias: 0 };\n" ++
         "}\n" ++
-        "pub fn format_banner(label: str): str {\n" ++
+        "pub comptime fn format_banner(label: str): str {\n" ++
         "    return f\"hdr={label}:ok\";\n" ++
         "}\n" ++
         "pub fn run_hylo_order(): i32 {\n" ++
@@ -1011,7 +1033,7 @@ test "test_hir_desugar_string_interpolation_and_hylo_post_arg_sequencing" {
         "    );\n" ++
         "    var buf = IntBuf { len_count: 7, last_added: 0 };\n" ++
         "    buf.push_elem(buf.cur_len());\n" ++
-        "    let banner_len = format_banner(\"v5\").len() as i32;\n" ++
+        "    let banner_len = (comptime format_banner(\"v5\")).len() as% i32;\n" ++
         "    return trace * 100 + sum + buf.last_added + banner_len;\n" ++
         "}\n";
 
@@ -1302,7 +1324,7 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
         "    Done(i32),\n" ++
         "}\n" ++
         "pub fn caller_line(loc: SourceLoc = @caller_location()): i32 {\n" ++
-        "    return loc.line as i32;\n" ++
+        "    return loc.line as% i32;\n" ++
         "}\n" ++
         "pub fn eval_dr22_hir(): i32 {\n" ++
         "    let base_cfg = ConfigBox { port: 400, .. };\n" ++
@@ -1350,7 +1372,7 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
 
 test "test_hir_dr24_plain_vs_fmt_strings_fhash_quote_guard_and_inline_if" {
     const dr24_hir_src =
-        "pub fn make_win_path(name: str): str {\n" ++
+        "pub comptime fn make_win_path(name: str): str {\n" ++
         "    return f#\"C:\\\\dir\\\\\"{name}\"\\n\"#;\n" ++
         "}\n" ++
         "pub fn choose_scaled(opt_val: i32?, fallback: i32): i32 {\n" ++
@@ -1362,10 +1384,10 @@ test "test_hir_dr24_plain_vs_fmt_strings_fhash_quote_guard_and_inline_if" {
         "    let x: i32 = 99;\n" ++
         "    let plain_hole: str = \"{x}\";\n" ++
         "    let plain_braces: str = \"{{}}\";\n" ++
-        "    let win_len = make_win_path(\"alice\").len() as i32;\n" ++
+        "    let win_len = (comptime make_win_path(\"alice\")).len() as% i32;\n" ++
         "    let picked = choose_scaled(.Some(8), 3);\n" ++
         "    _ = x;\n" ++
-        "    return (plain_hole.len() as i32) * 1000 + (plain_braces.len() as i32) * 100 + win_len * 10 + picked;\n" ++
+        "    return (plain_hole.len() as% i32) * 1000 + (plain_braces.len() as% i32) * 100 + win_len * 10 + picked;\n" ++
         "}\n";
 
     var bundle = try hir.lowerSourceToHir(
@@ -1388,5 +1410,304 @@ test "test_hir_dr24_plain_vs_fmt_strings_fhash_quote_guard_and_inline_if" {
             &.{},
             20_000,
         ),
+    );
+}
+
+// ---- Phase 11.4b Modal Casts, bit_field, STD-08 & SW-035 -----
+
+test "test_hir_phase114b_modal_casts_float_bounds_and_full_range_enum_checked_cast" {
+    const modal_cast_src =
+        \\pub enum SignedCode: i8 {
+        \\    NegOne = -1,
+        \\    Seven = 7,
+        \\}
+        \\
+        \\pub fn eval_modal_casts(nan_val: f64, pos_inf: f64, neg_inf: f64): i64 {
+        \\    let sat_nan: i64 = nan_val as| i64;
+        \\    let sat_hi: u8 = pos_inf as| u8;
+        \\    let sat_lo: i8 = neg_inf as| i8;
+        \\    let wrap_neg: u8 = (-3_i32) as% u8;
+        \\
+        \\    // Critic Hazard 3B: `2^63` (`9223372036854775808.0`) rounds above `i64.MAX` -> `.None`,
+        \\    // whereas largest representable `f64 < 2^63` (`9223372036854774784.0`) -> `.Some`:
+        \\    let hi_oob: i64 = if (9223372036854775808.0_f64 as? i64) is .Some(_) => 1000 else 1;
+        \\    let hi_ok: i64 = if (9223372036854774784.0_f64 as? i64) is .Some(exact_v) and exact_v > 0 => 2 else 2000;
+        \\    let frac_oob: i64 = if (12.5_f64 as? i32) is .Some(_) => 3000 else 4;
+        \\
+        \\    // Critic Hazard 3C: `255_u32 as? SignedCode` MUST check mathematical `255` (NOT pre-truncated `-1_i8`!):
+        \\    let false_match: i64 = if (255_u32 as? SignedCode) is .Some(_) => 4000 else 8;
+        \\    let true_match: i64 = if ((-1_i32) as? SignedCode) is .Some(code) and (code as i32) == -1 => 16 else 5000;
+        \\    let char_gap: i64 = if (0xD800_u32 as? char) is .Some(_) => 6000 else 32;
+        \\    let char_ok: i64 = if (65_u32 as? char) is .Some(ch) and (ch as u32) == 65 => 64 else 7000;
+        \\
+        \\    return sat_nan + (sat_hi as i64) + (sat_lo as i64) + (wrap_neg as i64) +
+        \\        hi_oob + hi_ok + frac_oob + false_match + true_match + char_gap + char_ok;
+        \\}
+    ;
+
+    var bundle = try hir.lowerSourceToHir(
+        std.testing.allocator,
+        modal_cast_src,
+        TargetLayout.NATIVE_64,
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.diagnostics.hasErrors());
+
+    const nan_bits: u64 = @bitCast(std.math.nan(f64));
+    const pos_inf_bits: u64 = @bitCast(std.math.inf(f64));
+    const neg_inf_bits: u64 = @bitCast(-std.math.inf(f64));
+    // `0 + 255 + (-128) + 253 + (1 + 2 + 4 + 8 + 16 + 32 + 64) = 380 + 127 = 507`:
+    const actual_score = try evalSourceFnI64(
+        std.testing.allocator,
+        modal_cast_src,
+        TargetLayout.NATIVE_64,
+        "eval_modal_casts",
+        &[_]mir_vm.RegSlot{
+            .{ .scalar_u64 = nan_bits },
+            .{ .scalar_u64 = pos_inf_bits },
+            .{ .scalar_u64 = neg_inf_bits },
+        },
+        30_000,
+    );
+    try std.testing.expectEqual(@as(i64, 507), actual_score);
+}
+
+test "test_hir_phase114b_bitfield_fixed_wire_template_tuple_structs_std08_and_sw035_indirect_call" {
+    const phase114b_hir_src =
+        \\pub enum OpTag: u8[2] {
+        \\    Idle = 0,
+        \\    Ping = 1,
+        \\    Pong = 2,
+        \\    Reset = 3,
+        \\}
+        \\
+        \\pub bit_field FrameByte: u8 {
+        \\    pub fin: bool,
+        \\    _: 3 = 0b101,
+        \\    pub op: OpTag,
+        \\    pub hi: u8[2],
+        \\}
+        \\
+        \\@derive(Copy, Clone)
+        \\pub struct WatchId(pub i64, pub i64);
+        \\
+        \\@derive(Copy, Clone)
+        \\pub struct MaskFlag {
+        \\    pub bits: i64,
+        \\}
+        \\
+        \\impl MaskFlag {
+        \\    pub fn merge(&self, rhs: MaskFlag): MaskFlag {
+        \\        return MaskFlag { bits: self.bits | rhs.bits };
+        \\    }
+        \\}
+        \\
+        \\pub struct Scaler {
+        \\    pub factor: i64,
+        \\}
+        \\
+        \\impl Scaler {
+        \\    pub fn call(&self, input: i64): i64 {
+        \\        return input * self.factor;
+        \\    }
+        \\}
+        \\
+        \\pub fn step_mul_ten(arg_val: i64): i64 {
+        \\    return arg_val * 10;
+        \\}
+        \\
+        \\pub fn pick_callee(order_trace: &mut i64): fn(i64): i64 {
+        \\    order_trace.* = order_trace.* * 10 + 1;
+        \\    return step_mul_ten;
+        \\}
+        \\
+        \\pub fn use_bound_callee(callee_fn: fn(i64): i64, order_trace: &mut i64): i64 {
+        \\    order_trace.* = order_trace.* * 10 + 2;
+        \\    return callee_fn(3);
+        \\}
+        \\
+        \\pub fn eval_phase114b_hir(): i64 {
+        \\    // [1] `bit_field` `fixed_wire_template` (`0b101 << 1 == 10`) preserved across explicit & partial literals:
+        \\    let lit_frame = FrameByte { fin: true, op: .Pong, hi: 1 };
+        \\    let zero_fields_frame = FrameByte { fin: false, op: .Idle, hi: 0 };
+        \\    let lit_raw: u8 = lit_frame as u8;
+        \\    let def_raw: u8 = zero_fields_frame as u8;
+        \\
+        \\    // [2] Tuple struct constructor, `.0`/`.1` projection, and pattern destructuring:
+        \\    let watch = WatchId(40, 2);
+        \\    let WatchId(first_part, second_part) = watch;
+        \\    let tup_score: i64 = watch.0 + second_part + (first_part - watch.0);
+        \\
+        \\    // [3] `STD-08` nominal `callable(arg)` -> `.call` and `|` / `|=` -> `.merge`:
+        \\    let scaler = Scaler { factor: 5 };
+        \\    let scaled: i64 = scaler(6);
+        \\    var mask = MaskFlag { bits: 1 };
+        \\    mask |= MaskFlag { bits: 2 };
+        \\    let combined = mask | MaskFlag { bits: 4 };
+        \\
+        \\    // [4] `SW-035` indirect call `(fn_var := pick_callee(&mut trace))(use_bound_callee(fn_var, &mut trace))`
+        \\    // evaluates callee (`1`) BEFORE arguments (`2`), keeping `fn_var` live across argument lowering:
+        \\    var order_trace: i64 = 0;
+        \\    let indirect_out: i64 = if (fn_var := pick_callee(&mut order_trace))(
+        \\        use_bound_callee(fn_var, &mut order_trace),
+        \\    ) == 300 => 300 else 0;
+        \\
+        \\    return (lit_raw as i64) + (def_raw as i64) + tup_score + scaled + combined.bits +
+        \\        order_trace * 1000 + indirect_out;
+        \\}
+    ;
+
+    var bundle = try hir.lowerSourceToHir(
+        std.testing.allocator,
+        phase114b_hir_src,
+        TargetLayout.NATIVE_64,
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.diagnostics.hasErrors());
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        countTagInRange(&bundle.hir_store, 0, bundle.hir_store.countNodes(), .hir_error_hole),
+    );
+
+    // `lit_raw = 1 | (5 << 1) | (2 << 4) | (1 << 6) = 1 + 10 + 32 + 64 = 107`;
+    // `def_raw = (5 << 1) = 10`; `tup_score = 42`; `scaled = 30`; `combined.bits = 7`;
+    // `order_trace = 12` (`12000`); `indirect_out = 300` -> `107 + 10 + 42 + 30 + 7 + 12000 + 300 = 12496`:
+    try std.testing.expectEqual(
+        @as(i64, 12_496),
+        try evalSourceFnI64(
+            std.testing.allocator,
+            phase114b_hir_src,
+            TargetLayout.NATIVE_64,
+            "eval_phase114b_hir",
+            &.{},
+            30_000,
+        ),
+    );
+}
+
+test "test_hir_regression_cross_file_struct_field_ordinal_immune_to_caller_cfg_cst_collision" {
+    const allocator = std.testing.allocator;
+    var db = try corex.CompilerDb.init(allocator);
+    defer db.deinit();
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
+    try db.setPackageSourceRoot(.root, "src");
+
+    const defs_fid = FileId.fromInt(1);
+    const caller_fid = FileId.fromInt(0);
+    try db.setFilePackageId(defs_fid, .root);
+    try db.setFilePackageId(caller_fid, .root);
+    try db.setFilePath(defs_fid, "src/defs.cx");
+    try db.setFilePath(caller_fid, "src/main.cx");
+
+    const defs_src =
+        \\pub struct QuadVTable {
+        \\    pub slot_a: i64 = 0,
+        \\    pub slot_b: i64 = 0,
+        \\    pub slot_c: i64 = 0,
+        \\    pub slot_d: i64 = 0,
+        \\}
+    ;
+    // Place inactive `@cfg(target.os == "freestanding")` declarations across early CST indices in `src/main.cx`
+    // so they collide numerically with `QuadVTable.slot_a..slot_c`'s `CstNodeIndex` in `src/defs.cx`:
+    const caller_src =
+        \\use ./defs.QuadVTable;
+        \\
+        \\@cfg(target.os == "freestanding")
+        \\fn stub_zero(): i64 => 0;
+        \\@cfg(target.os == "freestanding")
+        \\fn stub_one(): i64 => 1;
+        \\@cfg(target.os == "freestanding")
+        \\fn stub_two(): i64 => 2;
+        \\@cfg(target.os == "freestanding")
+        \\fn stub_three(): i64 => 3;
+        \\@cfg(target.os == "freestanding")
+        \\fn stub_four(): i64 => 4;
+        \\
+        \\pub fn read_slot_d(vt: &QuadVTable): i64 {
+        \\    return vt.slot_d;
+        \\}
+        \\
+        \\pub fn main(): i64 {
+        \\    let tbl = QuadVTable { slot_a: 10, slot_b: 20, slot_d: 77, .. };
+        \\    return read_slot_d(&tbl);
+        \\}
+    ;
+    _ = try db.setInput(defs_fid, defs_src, .low);
+    _ = try db.setInput(caller_fid, caller_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{ caller_fid, defs_fid }, .{ .vfs_map = &vfs_map });
+
+    try std.testing.expectEqual(@as(u32, 0), (try db.resolveSignatures(defs_fid)).error_count);
+    try std.testing.expectEqual(@as(u32, 0), (try db.resolveSignatures(caller_fid)).error_count);
+
+    var found_read_d = false;
+    for ((try db.extractItemTree(caller_fid)).entries) |entry| {
+        try std.testing.expectEqual(@as(u32, 0), (try db.typecheckBody(entry.def_id)).error_count);
+        const hir_store = try db.lowerDefHir(entry.def_id);
+        if (std.mem.eql(u8, entry.name_text, "read_slot_d")) {
+            found_read_d = true;
+            var saw_ord_3 = false;
+            var node_i: u32 = 0;
+            while (node_i < hir_store.countNodes()) : (node_i += 1) {
+                const node = hir_store.getNode(HirIndex.fromInt(node_i));
+                if (node.tag == .hir_field_proj) {
+                    try std.testing.expectEqual(@as(u32, 3), node.data.rhs);
+                    saw_ord_3 = true;
+                }
+            }
+            try std.testing.expect(saw_ord_3);
+        }
+    }
+    try std.testing.expect(found_read_d);
+}
+
+test "test_hir_phase114b_slice_get_range_and_get_range_mut_two_arg_lowering" {
+    const get_range_src =
+        \\@no_alloc @no_panic
+        \\pub fn eval_get_range(): i64 {
+        \\    var buf: [u8; 6] = [b'C', b'X', 10, 20, 30, 40];
+        \\    {
+        \\        let mut_view: &mut [u8] = (&mut buf)[0..6];
+        \\        if mut_view.get_range_mut(2, 5) is .Some(sub_mut) {
+        \\            if sub_mut.get_mut(0) is .Some(b0) { b0.* +%= 5_u8; }
+        \\            if sub_mut.get_mut(2) is .Some(b2) { b2.* +%= 7_u8; }
+        \\        }
+        \\    }
+        \\    let ro_view: &[u8] = buf[0..6];
+        \\    let head_ok: bool = if ro_view.get_range(0, 2) is .Some(head) => head == b"CX" else false;
+        \\    let mid_sum: i64 = if ro_view.get_range(2, 5) is .Some(mid) {
+        \\        let m0 = (mid.get_copy(0) orelse 0_u8) as i64;
+        \\        let m1 = (mid.get_copy(1) orelse 0_u8) as i64;
+        \\        let m2 = (mid.get_copy(2) orelse 0_u8) as i64;
+        \\        (mid.len() as% i64) *% 100 +% m0 +% m1 +% m2
+        \\    } else {
+        \\        0
+        \\    };
+        \\    let empty_end_ok: bool = if ro_view.get_range(6, 6) is .Some(empty_tail) =>
+        \\        empty_tail.is_empty()
+        \\    else false;
+        \\    let inverted_none: bool = ro_view.get_range(4, 2) is .None;
+        \\    let oob_none: bool = ro_view.get_range(2, 7) is .None;
+        \\    let max_none: bool = ro_view.get_range(usize.MAX, usize.MAX) is .None;
+        \\    let arr_direct_ok: bool = if buf.get_range(0, 2) is .Some(arr_sub) =>
+        \\        arr_sub == b"CX"
+        \\    else false;
+        \\    if head_ok and empty_end_ok and inverted_none and oob_none and max_none and arr_direct_ok {
+        \\        return mid_sum;
+        \\    }
+        \\    return -1;
+        \\}
+    ;
+
+    var bundle = try hir.lowerSourceToHir(
+        std.testing.allocator,
+        get_range_src,
+        TargetLayout.NATIVE_64,
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.diagnostics.hasErrors());
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        countTagInRange(&bundle.hir_store, 0, bundle.hir_store.countNodes(), .hir_error_hole),
     );
 }

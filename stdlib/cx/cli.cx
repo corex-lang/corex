@@ -11,10 +11,11 @@ pub use ./cli/glyphs;
 
 use core/sys;
 use cx/meta.{
+    ComptimeStrBuilder,
     EnumInfo,
-    PrimKind,
     StructInfo,
     TypeInfo,
+    VariantKind,
 };
 
 use ./col.Vec;
@@ -65,15 +66,15 @@ pub enum AnsiColor: u8 {
 @derive(Copy, Equatable, Clone, Debug)
 pub bit_field StyleFlags: u8 {
     /| Bold / increased intensity (`SGR 1`).
-    pub bold: bool | 1,
+    pub bold: bool,
     /| Dim / faint intensity (`SGR 2`).
-    pub dim: bool | 1,
+    pub dim: bool,
     /| Single underline (`SGR 4`).
-    pub underline: bool | 1,
+    pub underline: bool,
     /| Video reverse / swap foreground and background (`SGR 7`).
-    pub reverse: bool | 1,
+    pub reverse: bool,
     /| Zero-initialized reserved upper nibble (`4` bits).
-    pub _reserved: u8 | 4,
+    pub _reserved: u8[4],
 }
 
 /| Compact `2 B` `Copy` monochrome + ANSI SGR terminal style descriptor (`W0413` value-passed).
@@ -131,12 +132,12 @@ pub struct CliCommandAttr {
 
 /| Declarative variant schema for `@cli_subcommand(…)` enum variants (`DR-05`).
 /|
-/| Struct payloads reflected via `MetaId` initialize fields to canonical `@default_init` zero/empty/`.None` defaults.
+/| Struct payloads reflected via `MetaTypeId` initialize fields to canonical `@default_init` zero/empty/`.None` defaults.
 @attribute_schema(targets: .EnumVariant) @derive(Copy, Equatable, Clone, Debug)
 pub struct CliSubcommandAttr {
     /| Canonical subcommand token matched on `argv` (e.g., `"build"`, `"check"`).
     pub name: str,
-    /| Optional short subcommand alias (e.g., `.Some("b")`).
+    /| Optional short subcommand alias (e.g., `"b"`).
     pub alias: str? = .None,
     /| Concise description shown in the `--help` subcommands table and shell completions.
     pub about: str = "",
@@ -147,7 +148,7 @@ pub struct CliSubcommandAttr {
 /| Declarative field schema for value-bearing `@arg(…)` options and positional arguments (`DR-05`).
 @attribute_schema(targets: .StructField) @derive(Copy, Equatable, Clone, Debug)
 pub struct ArgAttr {
-    /| Optional single-character short flag (e.g., `.Some('o')` for `-o <VAL>`).
+    /| Optional single-character short flag (e.g., `'o'` for `-o <VAL>`).
     pub short: char? = .None,
     /| Long option name without `--` prefix (must be empty when `positional: true`).
     pub long: str = "",
@@ -166,7 +167,7 @@ pub struct ArgAttr {
 /| Declarative field schema for boolean or countable `@flag(…)` switches (`DR-05`).
 @attribute_schema(targets: .StructField) @derive(Copy, Equatable, Clone, Debug)
 pub struct FlagAttr {
-    /| Optional single-character short switch (e.g., `.Some('v')` for `-v` / `-vvv`).
+    /| Optional single-character short switch (e.g., `'v'` for `-v` / `-vvv`).
     pub short: char? = .None,
     /| Long flag name without `--` prefix (e.g., `"verbose"` for `--verbose`).
     pub long: str,
@@ -567,9 +568,9 @@ fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] {
     if start >= end_idx or end_idx > bytes.len() {
         return &[];
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(bytes.as_ptr().add(start), end_idx - start)
-    }
+    };
 }
 
 /| Returns a zero-panic UTF-8 subslice `text[start..end_idx]` when `start` and `end_idx` are valid boundaries.
@@ -579,9 +580,9 @@ fn subslice_str(text: str, start: usize, end_idx: usize, /): str {
     if sub.is_empty() {
         return "";
     }
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(sub)
-    }
+    };
 }
 
 /| Returns a zero-panic `&[str]` subslice `items[start..end_idx]`.
@@ -590,9 +591,9 @@ fn subslice_strs(items: &[str], start: usize, end_idx: usize, /): &[str] {
     if start >= end_idx or end_idx > items.len() {
         return &[];
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(items.as_ptr().add(start), end_idx - start)
-    }
+    };
 }
 
 /| Compares `lhs` and `rhs` for ASCII case-insensitive equality (`A`–`Z` folded to `a`–`z`).
@@ -613,7 +614,7 @@ fn is_ascii_case_eq(lhs: str, rhs: str, /): bool {
         }
         i += 1_usize;
     }
-    true
+    return true;
 }
 
 /| Returns the encoded UTF-8 byte length (`1..=4`) of Unicode scalar `ch`.
@@ -626,18 +627,18 @@ fn utf8_scalar_len(ch: char, /): usize {
     } else if cp < 0x1_0000_u32 {
         return 3_usize;
     }
-    4_usize
+    return 4_usize;
 }
 
 /| Writes `text` directly as UTF-8 bytes into `out`.
 @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic])
 fn write_str(out: &mut Writer, text: str, /): unit!IoError {
-    out.write_all(text.as_bytes())
+    return out.write_all(text.as_bytes());
 }
 
 /| Maps `AnsiColor` to its SGR foreground code (`0` for `.Default`).
 fn ansi_fg_code(color: AnsiColor, /): u8 {
-    match color {
+    return match color {
         .Default => 0_u8,
         .Red => 31_u8,
         .Green => 32_u8,
@@ -646,7 +647,7 @@ fn ansi_fg_code(color: AnsiColor, /): u8 {
         .Magenta => 35_u8,
         .Cyan => 36_u8,
         .Gray => 90_u8,
-    }
+    };
 }
 
 /| Appends `val` (`0..99`) as ASCII decimal digits into `buf[pos..]`, returning the new cursor.
@@ -660,7 +661,7 @@ fn append_u8_dec(buf: &mut [u8; 24], var pos: usize, val: u8, /): usize {
     if pos < 24_usize {
         buf[pos] = b'0' +% (val % 10_u8);
     }
-    pos + 1_usize
+    return pos + 1_usize;
 }
 
 /| Appends `;` if `has_param` is already `true`, followed by decimal `code`, into `buf`.
@@ -678,7 +679,7 @@ fn append_sgr_param(
         pos += 1_usize;
     }
     has_param.* = true;
-    append_u8_dec(buf, pos, code)
+    return append_u8_dec(buf, pos, code);
 }
 
 /| Advances `idx` past an ANSI CSI/OSC/ECMA-48 escape sequence at `bytes[start_idx] == 0x1B` without splitting UTF-8 scalars.
@@ -726,7 +727,7 @@ fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /): usize {
         }
         return idx;
     }
-    start_idx + 2_usize
+    return start_idx + 2_usize;
 }
 
 /| Computes visible terminal column width of `text` after stripping ANSI CSI/OSC escape sequences.
@@ -749,7 +750,7 @@ fn ansi_stripped_display_width(text: str, /): usize {
     if seg_start < bytes.len() {
         width_sum += subslice_str(text, seg_start, bytes.len()).display_width();
     }
-    width_sum
+    return width_sum;
 }
 
 /| Writes `text` truncated to at most `max_cols` visible columns, appending `…` and resetting SGR if truncated.
@@ -787,7 +788,7 @@ fn write_truncated_cell(out: &mut Writer, text: str, max_cols: usize, /): usize!
         if chars_it.next() is .Some(ch) {
             let ch_bytes: usize = utf8_scalar_len(ch);
             let raw_w: i8 = str.char_width(ch);
-            let ch_cols: usize = if raw_w > 0 => raw_w as usize else 0_usize;
+            let ch_cols: usize = if raw_w > 0 => (raw_w as isize) as% usize else 0_usize;
             if used_cols + ch_cols > target_cols {
                 break;
             }
@@ -802,7 +803,7 @@ fn write_truncated_cell(out: &mut Writer, text: str, max_cols: usize, /): usize!
         write_str(&mut out.*, ANSI_RESET)?;
     }
     write_str(&mut out.*, glyphs.ELLIPSIS)?;
-    .Ok(used_cols + 1_usize)
+    return .Ok(used_cols + 1_usize);
 }
 
 /| Writes `glyph` repeated `count` times to `out`.
@@ -814,7 +815,7 @@ fn write_repeated_str(out: &mut Writer, glyph: str, count: usize, /): unit!IoErr
         out.write_all(raw)?;
         idx += 1_usize;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 // ---------------- OS Console Capability Probes ----------------
@@ -832,14 +833,14 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     }
     var winsize = sys.linux.PosixWinsize.default();
     let ioctl_rc: i32 = unsafe {
-        sys.linux.linux_ioctl_ptr(fd, sys.linux.TIOCGWINSZ, (&raw mut winsize) as *mut opaque)
+        sys.linux.linux_ioctl_ptr(fd, sys.linux.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
     };
     let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
-    OsConsoleProbe {
+    return OsConsoleProbe {
         is_tty: true,
         vt_enabled: true,
         width_cols: cols,
-    }
+    };
 }
 
 /| Probes `isatty(fd)` and `darwin_ioctl_ptr(fd, TIOCGWINSZ)` on macOS.
@@ -856,14 +857,14 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     }
     var winsize = sys.macos.PosixWinsize.default();
     let ioctl_rc: i32 = unsafe {
-        sys.macos.darwin_ioctl_ptr(fd, sys.macos.TIOCGWINSZ, (&raw mut winsize) as *mut opaque)
+        sys.macos.darwin_ioctl_ptr(fd, sys.macos.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
     };
     let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
-    OsConsoleProbe {
+    return OsConsoleProbe {
         is_tty: true,
         vt_enabled: true,
         width_cols: cols,
-    }
+    };
 }
 
 /| Probes Win32 console mode, enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, and reads `window` width.
@@ -878,7 +879,7 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     let handle = unsafe {
         sys.windows.win32_get_std_handle(std_id)
     };
-    if handle.is_null() or (handle as isize) == -1_isize {
+    if handle.is_null() or (handle.addr() as% isize) == -1_isize {
         return OsConsoleProbe { .. };
     }
     var mode = 0_u32;
@@ -904,32 +905,32 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     if csbi_ok != 0 {
         let span_cols: i32 = (csbi.window.right as i32) - (csbi.window.left as i32) + 1;
         if span_cols > 0 and span_cols <= 65_535 {
-            cols = span_cols as u16;
+            cols = span_cols as% u16;
         }
     }
-    OsConsoleProbe {
+    return OsConsoleProbe {
         is_tty: true,
         vt_enabled: vt_ok,
         width_cols: cols,
-    }
+    };
 }
 
 /| Non-TTY fallback probe for WASI and freestanding WebAssembly targets.
 @cfg(not (target.os == "linux" or target.os == "macos" or target.os == "windows"))
 fn probe_os_console(fd: i32, /): OsConsoleProbe {
     _ = fd;
-    OsConsoleProbe { .. }
+    return OsConsoleProbe { .. };
 }
 
 /| Returns `true` when `term_val` identifies a modern terminal supporting `DECSET 2026`.
 fn is_sync_2026_term_name(term_val: str, /): bool {
-    term_val.starts_with("xterm")
+    return term_val.starts_with("xterm")
         or term_val.contains("kitty")
         or term_val.contains("wezterm")
         or term_val.contains("ghostty")
         or term_val.contains("foot")
         or term_val.contains("alacritty")
-        or term_val.contains("tmux")
+        or term_val.contains("tmux");
 }
 
 // -------------- Diagnostic Line & Column Helpers --------------
@@ -951,7 +952,7 @@ fn extract_line_from_cursor(source: str, line_byte_start: usize, /): (str, usize
             trimmed_end = prev_idx;
         }
     }
-    (subslice_str(source, line_byte_start, trimmed_end), next_cursor)
+    return (subslice_str(source, line_byte_start, trimmed_end), next_cursor);
 }
 
 /| Returns the byte start offset of zero-based `target_line` inside `source` (`bytes.len()` if beyond EOF).
@@ -971,7 +972,7 @@ fn find_line_start_byte(source: str, target_line: u32, /): usize {
         }
         idx += 1_usize;
     }
-    bytes.len()
+    return bytes.len();
 }
 
 /| Clamps `offset` backwards to the nearest valid UTF-8 scalar boundary in `text`.
@@ -983,7 +984,7 @@ fn clamp_utf8_boundary(text: str, var offset: usize, /): usize {
     while offset > 0_usize and offset < bytes.len() and (bytes[offset] & 0xC0_u8) == 0x80_u8 {
         offset -= 1_usize;
     }
-    offset
+    return offset;
 }
 
 /| Computes `(col_offset, span_width)` in `wcwidth` display columns for `span` on `line_text` starting at `line_byte_start`.
@@ -1007,7 +1008,7 @@ fn compute_span_display_cols(
 
     let col_off: usize = subslice_str(line_text, 0_usize, clamped_start).display_width();
     let width_cols: usize = subslice_str(line_text, clamped_start, clamped_end).display_width();
-    (col_off, if width_cols == 0_usize => 1_usize else width_cols)
+    return (col_off, if width_cols == 0_usize => 1_usize else width_cols);
 }
 
 /| Returns the accent `Style` corresponding to `severity`.
@@ -1019,22 +1020,22 @@ fn severity_style(severity: DiagSeverity, /): Style {
         reverse: false,
         _reserved: 0,
     };
-    match severity {
+    return match severity {
         .Error => Style { fg: .Red, flags: bold_flags },
         .Warning => Style { fg: .Yellow, flags: bold_flags },
         .Note => Style { fg: .Cyan, flags: bold_flags },
         .Help => Style { fg: .Green, flags: bold_flags },
-    }
+    };
 }
 
 /| Returns the monochrome Unicode badge glyph corresponding to `severity`.
 fn severity_badge(severity: DiagSeverity, /): str {
-    match severity {
+    return match severity {
         .Error => glyphs.FAIL,
         .Warning => glyphs.WARN,
         .Note => glyphs.BULLET,
         .Help => glyphs.POINTER,
-    }
+    };
 }
 
 /| Returns the base-10 digit count (`1..=10`) required to format `val`.
@@ -1044,7 +1045,7 @@ fn decimal_digits_u32(var val: u32, /): usize {
         val /= 10_u32;
         digits +%= 1_usize;
     }
-    digits
+    return digits;
 }
 
 // ---------------- Myers Diff & Patcher Helpers ----------------
@@ -1057,7 +1058,7 @@ fn is_utf8_char_boundary(source: str, offset: usize, /): bool {
     if offset < bytes.len() {
         return (bytes[offset] & 0xC0_u8) != 0x80_u8;
     }
-    false
+    return false;
 }
 
 /| Validates that `edits` are non-inverted and strictly non-overlapping in ascending byte order.
@@ -1075,7 +1076,7 @@ fn validate_edit_order(edits: &[ByteTextEdit], /): unit!PatchError {
         prev_end = edit.end_byte;
         idx += 1_usize;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Splits `source` into logical line slices (stripping `\r\n` / `\n` without adding a phantom trailing line).
@@ -1109,7 +1110,7 @@ fn split_diff_lines(source: str, /): Vec[str] {
         }
         lines.push(subslice_str(source, line_start, tail_end));
     }
-    lines
+    return lines;
 }
 
 /| Appends anchored fallback `Delete` + `Insert` steps for `mid_old` and `mid_new` into `steps`.
@@ -1174,7 +1175,7 @@ fn compute_myers_middle_steps(
     }
     let max_d: usize = old_n + new_m;
     let v_len: usize = 2_usize * max_d + 1_usize;
-    let k_offset = max_d as isize;
+    let k_offset = max_d as% isize;
 
     var v_curr = Vec[i16].with_capacity(v_len);
     var idx_init = 0_usize;
@@ -1189,8 +1190,8 @@ fn compute_myers_middle_steps(
     var dist = 0_usize;
 
     ^search_loop while dist <= max_d {
-        let dist_i = dist as isize;
-        let slice_start = (k_offset - dist_i) as usize;
+        let dist_i = dist as% isize;
+        let slice_start = (k_offset - dist_i) as% usize;
         let slice_len: usize = 2_usize * dist + 1_usize;
         trace.reserve(slice_len);
         var snap_off = 0_usize;
@@ -1202,7 +1203,7 @@ fn compute_myers_middle_steps(
 
         var diag_k: isize = -dist_i;
         while diag_k <= dist_i {
-            let k_idx = (diag_k + k_offset) as usize;
+            let k_idx = (diag_k + k_offset) as% usize;
             var prev_v = 0_isize;
             if k_idx > 0_usize and (k_idx - 1_usize) < v_curr.len() {
                 prev_v = v_curr[k_idx - 1_usize] as isize;
@@ -1216,8 +1217,8 @@ fn compute_myers_middle_steps(
 
             var cur_y: isize = cur_x - diag_k;
             while cur_x >= 0_isize and cur_y >= 0_isize {
-                let cx_u = cur_x as usize;
-                let cy_u = cur_y as usize;
+                let cx_u = cur_x as% usize;
+                let cy_u = cur_y as% usize;
                 if cx_u < mid_old.len() and cy_u < mid_new.len() and mid_old[cx_u] == mid_new[cy_u] {
                     cur_x += 1_isize;
                     cur_y += 1_isize;
@@ -1226,9 +1227,9 @@ fn compute_myers_middle_steps(
                 }
             }
             if k_idx < v_curr.len() {
-                v_curr[k_idx] = cur_x as i16;
+                v_curr[k_idx] = cur_x as% i16;
             }
-            if cur_x >= (old_n as isize) and cur_y >= (new_m as isize) {
+            if cur_x >= (old_n as% isize) and cur_y >= (new_m as% isize) {
                 found_d = .Some(dist);
                 break ^search_loop;
             }
@@ -1240,12 +1241,12 @@ fn compute_myers_middle_steps(
     if found_d is .Some(final_d) {
         let base_len: usize = steps.len();
         steps.reserve((old_n + new_m) / 2_usize + final_d + 1_usize);
-        var back_x = old_n as isize;
-        var back_y = new_m as isize;
-        var step_d = final_d as isize;
+        var back_x = old_n as% isize;
+        var back_y = new_m as% isize;
+        var step_d = final_d as% isize;
 
         while step_d > 0_isize {
-            let step_u = step_d as usize;
+            let step_u = step_d as% usize;
             let row_base: usize = step_u * step_u;
             let diag_k: isize = back_x - back_y;
             let from_down: bool = if diag_k <= -step_d {
@@ -1253,8 +1254,8 @@ fn compute_myers_middle_steps(
             } else if diag_k >= step_d {
                 false
             } else {
-                let left_idx: usize = row_base + (((diag_k - 1_isize) + step_d) as usize);
-                let right_idx: usize = row_base + (((diag_k + 1_isize) + step_d) as usize);
+                let left_idx: usize = row_base + (((diag_k - 1_isize) + step_d) as% usize);
+                let right_idx: usize = row_base + (((diag_k + 1_isize) + step_d) as% usize);
                 let left_t: isize = if left_idx < trace.len() => trace[left_idx] as isize
                     else 0_isize;
                 let right_t: isize = if right_idx < trace.len() => trace[right_idx] as isize
@@ -1263,7 +1264,7 @@ fn compute_myers_middle_steps(
             };
             let prev_k: isize = if from_down => diag_k + 1_isize else diag_k - 1_isize;
             let prev_rel: isize = prev_k + step_d;
-            let prev_t_idx: usize = if prev_rel >= 0_isize => row_base + (prev_rel as usize)
+            let prev_t_idx: usize = if prev_rel >= 0_isize => row_base + (prev_rel as% usize)
                 else trace.len();
             let prev_x: isize = if prev_t_idx < trace.len() => trace[prev_t_idx] as isize
                 else 0_isize;
@@ -1272,8 +1273,8 @@ fn compute_myers_middle_steps(
             while back_x > prev_x and back_y > prev_y {
                 back_x -= 1_isize;
                 back_y -= 1_isize;
-                let bx = back_x as usize;
-                let by = back_y as usize;
+                let bx = back_x as% usize;
+                let by = back_y as% usize;
                 let eq_line: str = if bx < mid_old.len() => mid_old[bx] else "";
                 steps.push(
                     DiffStep {
@@ -1287,8 +1288,8 @@ fn compute_myers_middle_steps(
 
             if back_x == prev_x {
                 back_y -= 1_isize;
-                let bx = back_x as usize;
-                let by = back_y as usize;
+                let bx = back_x as% usize;
+                let by = back_y as% usize;
                 let ins_line: str = if by < mid_new.len() => mid_new[by] else "";
                 steps.push(
                     DiffStep {
@@ -1300,8 +1301,8 @@ fn compute_myers_middle_steps(
                 );
             } else {
                 back_x -= 1_isize;
-                let bx = back_x as usize;
-                let by = back_y as usize;
+                let bx = back_x as% usize;
+                let by = back_y as% usize;
                 let del_line: str = if bx < mid_old.len() => mid_old[bx] else "";
                 steps.push(
                     DiffStep {
@@ -1318,8 +1319,8 @@ fn compute_myers_middle_steps(
         while back_x > 0_isize and back_y > 0_isize {
             back_x -= 1_isize;
             back_y -= 1_isize;
-            let bx = back_x as usize;
-            let by = back_y as usize;
+            let bx = back_x as% usize;
+            let by = back_y as% usize;
             let eq_line: str = if bx < mid_old.len() => mid_old[bx] else "";
             steps.push(
                 DiffStep {
@@ -1362,7 +1363,7 @@ comptime fn is_ascii_lt(lhs: str, rhs: str, /): bool {
         }
         i += 1_usize;
     }
-    lhs_b.len() < rhs_b.len()
+    return lhs_b.len() < rhs_b.len();
 }
 
 /| Returns `count` ASCII spaces as a `.rodata`-interned `str` at `comptime`.
@@ -1370,14 +1371,14 @@ comptime fn ct_spaces(count: usize, /): str {
     if count < CT_SPACES_TABLE.len() {
         return CT_SPACES_TABLE[count];
     }
-    var acc: str = CT_SPACES_TABLE[32];
+    var sb = ComptimeStrBuilder.with_capacity(count);
+    sb.push_str(CT_SPACES_TABLE[32]);
     var i = 32_usize;
     while i < count {
-        let next_acc: str = f"{acc} ";
-        acc = next_acc;
+        sb.push_char(' ');
         i += 1_usize;
     }
-    acc
+    return sb.finish();
 }
 
 /| Sanitizes quote and bracket characters inside `text` for shell completion descriptions at `comptime`.
@@ -1396,17 +1397,15 @@ comptime fn ct_shell_escaped(text: str, /): str {
     if not has_special {
         return text;
     }
-    var acc = "";
+    var sb = ComptimeStrBuilder.with_capacity(bytes.len());
     for ch in text.chars() {
         if ch == '\'' or ch == '[' or ch == ']' or ch == '\\' {
-            let next_sp: str = f"{acc} ";
-            acc = next_sp;
+            sb.push_char(' ');
         } else {
-            let next_ch: str = f"{acc}{ch}";
-            acc = next_ch;
+            sb.push_char(ch);
         }
     }
-    acc
+    return sb.finish();
 }
 
 /| Sanitizes command `name` into a valid shell function identifier (`-` → `_`) at `comptime`.
@@ -1429,7 +1428,7 @@ comptime fn ct_ident_sanitized(name: str, /): str {
     if not has_non_ident {
         return name;
     }
-    var acc = "";
+    var sb = ComptimeStrBuilder.with_capacity(bytes.len());
     var i = 0_usize;
     while i < bytes.len() {
         let byte: u8 = bytes[i];
@@ -1437,17 +1436,10 @@ comptime fn ct_ident_sanitized(name: str, /): str {
             or (byte >= b'A' and byte <= b'Z')
             or (byte >= b'0' and byte <= b'9')
             or byte == b'_';
-        if is_ident {
-            let ch = byte as char;
-            let next_ch: str = f"{acc}{ch}";
-            acc = next_ch;
-        } else {
-            let next_us: str = f"{acc}_";
-            acc = next_us;
-        }
+        sb.push_char(if is_ident => byte as char else '_');
         i += 1_usize;
     }
-    acc
+    return sb.finish();
 }
 
 /| Returns `true` when `prefixed` equals `f"no-{base}"` using pure byte comparison at `comptime`.
@@ -1468,30 +1460,17 @@ comptime fn is_no_prefixed_match(prefixed: str, base: str, /): bool {
         }
         i += 1_usize;
     }
-    true
+    return true;
 }
 
 /| Returns `true` when `ty_name` is a valid `@flag` target (`bool`, `u8`, `u16`, `u32`, `usize`, or `i32`).
 comptime fn is_valid_flag_type_name(ty_name: str, /): bool {
-    ty_name == "bool"
+    return ty_name == "bool"
         or ty_name == "u8"
         or ty_name == "u16"
         or ty_name == "u32"
         or ty_name == "usize"
-        or ty_name == "i32"
-}
-
-/| Returns the byte width of an `EnumInfo.tag_ty` primitive integer at `comptime`.
-comptime fn prim_tag_byte_size(tag_kind: PrimKind, /): usize {
-    match tag_kind {
-        .Bool | .I8 | .U8 => 1_usize,
-        .I16 | .U16 => 2_usize,
-        .I32 | .U32 => 4_usize,
-        .I64 | .U64 => 8_usize,
-        .I128 | .U128 => 16_usize,
-        .Isize | .Usize => @size_of[usize](),
-        _ => 4_usize,
-    }
+        or ty_name == "i32";
 }
 
 /| Validates all `@arg` and `@flag` invariants on extracted struct field descriptors (`0..field_count`).
@@ -1636,7 +1615,7 @@ impl CliFlagTarget for bool {
     /| Parses a CLI boolean literal into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = bool.parse_cli_str(raw)?;
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -1649,7 +1628,7 @@ impl CliFlagTarget for u8 {
     /| Parses an explicit unsigned count into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = u8.parse_cli_str(raw)?;
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -1662,7 +1641,7 @@ impl CliFlagTarget for u16 {
     /| Parses an explicit unsigned count into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = u16.parse_cli_str(raw)?;
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -1675,7 +1654,7 @@ impl CliFlagTarget for u32 {
     /| Parses an explicit unsigned count into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = u32.parse_cli_str(raw)?;
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -1688,7 +1667,7 @@ impl CliFlagTarget for usize {
     /| Parses an explicit unsigned count into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = usize.parse_cli_str(raw)?;
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -1701,34 +1680,13 @@ impl CliFlagTarget for i32 {
     /| Parses an explicit integer count into `self`.
     fn parse_cli_flag(&mut self, raw: str, /): unit!str {
         self.* = i32.parse_cli_str(raw)?;
-        .Ok(())
-    }
-}
-
-/| Constructs a fieldless `enum` variant value of `E` (`<= 512 B`, `<= 16 B`-aligned) from `(tag_bytes, disc)`.
-@std_cap_boundary(clears: [unsafe_op])
-fn make_fieldless_enum_from_disc[E](tag_bytes: usize, disc: i128, /): E {
-    comptime {
-        @compile_assert(
-            @size_of[E]() <= 512_usize,
-            "CLI subcommand enum exceeds 512 B stack envelope",
-        );
-        @compile_assert(
-            @align_of[E]() <= @align_of[u128](),
-            "CLI subcommand enum alignment exceeds 16 B stack envelope",
-        );
-    }
-    var raw_words: [u128; 32] = [0_u128; 32];
-    let base_ptr = (&raw mut raw_words) as *mut u8;
-    write_enum_tag_raw(base_ptr, tag_bytes, disc);
-    unsafe {
-        @ptr_read(base_ptr as *E)
+        return .Ok(());
     }
 }
 
 /| Maps a non-`NotPresent` `env.VarError` to `.InvalidValue` without borrowing stack `env_buf` (`E0306` safe).
 fn classify_cli_env_error(env_key: str, var_err: env.VarError, /): CliError? {
-    match var_err {
+    return match var_err {
         .NotPresent => .None,
         .BufferTooSmall => .Some(
             .InvalidValue {
@@ -1751,7 +1709,7 @@ fn classify_cli_env_error(env_key: str, var_err: env.VarError, /): CliError? {
                 reason: "invalid environment variable name",
             },
         ),
-    }
+    };
 }
 
 /| Parses `raw` into `slot` via `FromCliStr`, masking stack `env_buf` slices on error (`E0306` safe).
@@ -1763,7 +1721,7 @@ fn parse_into_cli_slot[F: FromCliStr](
     /,
 ): unit!CliError {
     let parse_res: F!str = FromCliStr.parse_cli_str(raw);
-    match parse_res {
+    return match parse_res {
         .Ok(val) => {
             slot.* = val;
             .Ok(())
@@ -1786,192 +1744,7 @@ fn parse_into_cli_slot[F: FromCliStr](
                 },
             )
         },
-    }
-}
-
-/| Writes a Little-Endian enum tag discriminant into raw sum-type storage at `base_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_enum_tag_raw(base_ptr: *mut u8, tag_bytes: usize, disc: i128, /) {
-    unsafe {
-        match tag_bytes {
-            1_usize => @ptr_write(base_ptr, disc as u8),
-            2_usize => @ptr_write(base_ptr as *mut u16, disc as u16),
-            4_usize => @ptr_write(base_ptr as *mut u32, disc as u32),
-            8_usize => @ptr_write(base_ptr as *mut u64, disc as u64),
-            16_usize => @ptr_write(base_ptr as *mut u128, disc as u128),
-            _ => {},
-        }
-    }
-}
-
-/| Toggles a reflected `@flag` field inside a subcommand payload struct at `field_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
-fn toggle_reflected_flag(field_ptr: *mut u8, ty_name: str, enable: bool, /) {
-    unsafe {
-        match ty_name {
-            "bool" => @ptr_write(field_ptr as *mut bool, enable),
-            "u8" => {
-                let prev: u8 = @ptr_read(field_ptr as *u8);
-                @ptr_write(field_ptr as *mut u8, if enable => prev +| 1_u8 else 0_u8);
-            },
-            "u16" => {
-                let prev: u16 = @ptr_read(field_ptr as *u16);
-                @ptr_write(field_ptr as *mut u16, if enable => prev +| 1_u16 else 0_u16);
-            },
-            "u32" => {
-                let prev: u32 = @ptr_read(field_ptr as *u32);
-                @ptr_write(field_ptr as *mut u32, if enable => prev +| 1_u32 else 0_u32);
-            },
-            "usize" => {
-                let prev: usize = @ptr_read(field_ptr as *usize);
-                @ptr_write(field_ptr as *mut usize, if enable => prev +| 1_usize else 0_usize);
-            },
-            "i32" => {
-                let prev: i32 = @ptr_read(field_ptr as *i32);
-                @ptr_write(field_ptr as *mut i32, if enable => prev +| 1_i32 else 0_i32);
-            },
-            _ => {},
-        }
-    }
-}
-
-/| Projects non-null `field_ptr` as `&mut F` and parses `raw` into it (`0` `E0303`).
-@std_cap_boundary(clears: [unsafe_op])
-fn parse_raw_ptr_slot[F: FromCliStr](
-    field_ptr: *mut u8,
-    raw: str,
-    flag_label: str,
-    is_from_stack_env: bool,
-    /,
-): unit!CliError {
-    let typed_ptr = field_ptr as *mut F;
-    if not typed_ptr.is_null() {
-        return unsafe {
-            parse_into_cli_slot(&mut typed_ptr.*, raw, flag_label, is_from_stack_env)
-        };
-    }
-    .Ok(())
-}
-
-/| Parses `raw` into a reflected boolean or countable-integer `@flag` field at `field_ptr`.
-fn parse_prim_field_from_cli_str(
-    field_ptr: *mut u8,
-    ty_name: str,
-    raw: str,
-    flag_label: str,
-    is_from_stack_env: bool,
-    /,
-): unit!CliError {
-    match ty_name {
-        "bool" => parse_raw_ptr_slot[bool](field_ptr, raw, flag_label, is_from_stack_env),
-        "u8" => parse_raw_ptr_slot[u8](field_ptr, raw, flag_label, is_from_stack_env),
-        "u16" => parse_raw_ptr_slot[u16](field_ptr, raw, flag_label, is_from_stack_env),
-        "u32" => parse_raw_ptr_slot[u32](field_ptr, raw, flag_label, is_from_stack_env),
-        "usize" => parse_raw_ptr_slot[usize](field_ptr, raw, flag_label, is_from_stack_env),
-        "i32" => parse_raw_ptr_slot[i32](field_ptr, raw, flag_label, is_from_stack_env),
-        _ => .Err(
-            .InvalidValue {
-                flag: flag_label,
-                raw: if is_from_stack_env => "<env>" else raw,
-                reason: "unsupported subcommand @flag field",
-            },
-        ),
-    }
-}
-
-/| Parses `raw` into a reflected `@arg` field at `field_ptr` inside a subcommand payload struct.
-fn parse_reflected_arg_field(
-    field_ptr: *mut u8,
-    ty_name: str,
-    inner_opt_name: str,
-    raw: str,
-    flag_label: str,
-    is_from_stack_env: bool,
-    /,
-): unit!CliError {
-    if not inner_opt_name.is_empty() {
-        return match inner_opt_name {
-            "str" => parse_raw_ptr_slot[str?](field_ptr, raw, flag_label, is_from_stack_env),
-            "bool" => parse_raw_ptr_slot[bool?](field_ptr, raw, flag_label, is_from_stack_env),
-            "char" => parse_raw_ptr_slot[char?](field_ptr, raw, flag_label, is_from_stack_env),
-            "i8" => parse_raw_ptr_slot[i8?](field_ptr, raw, flag_label, is_from_stack_env),
-            "i16" => parse_raw_ptr_slot[i16?](field_ptr, raw, flag_label, is_from_stack_env),
-            "i32" => parse_raw_ptr_slot[i32?](field_ptr, raw, flag_label, is_from_stack_env),
-            "i64" => parse_raw_ptr_slot[i64?](field_ptr, raw, flag_label, is_from_stack_env),
-            "i128" => parse_raw_ptr_slot[i128?](field_ptr, raw, flag_label, is_from_stack_env),
-            "isize" => parse_raw_ptr_slot[isize?](field_ptr, raw, flag_label, is_from_stack_env),
-            "u8" => parse_raw_ptr_slot[u8?](field_ptr, raw, flag_label, is_from_stack_env),
-            "u16" => parse_raw_ptr_slot[u16?](field_ptr, raw, flag_label, is_from_stack_env),
-            "u32" => parse_raw_ptr_slot[u32?](field_ptr, raw, flag_label, is_from_stack_env),
-            "u64" => parse_raw_ptr_slot[u64?](field_ptr, raw, flag_label, is_from_stack_env),
-            "u128" => parse_raw_ptr_slot[u128?](field_ptr, raw, flag_label, is_from_stack_env),
-            "usize" => parse_raw_ptr_slot[usize?](field_ptr, raw, flag_label, is_from_stack_env),
-            "f32" => parse_raw_ptr_slot[f32?](field_ptr, raw, flag_label, is_from_stack_env),
-            "f64" => parse_raw_ptr_slot[f64?](field_ptr, raw, flag_label, is_from_stack_env),
-            "Path" => parse_raw_ptr_slot[Path?](field_ptr, raw, flag_label, is_from_stack_env),
-            "SocketAddr" => parse_raw_ptr_slot[SocketAddr?](
-                field_ptr,
-                raw,
-                flag_label,
-                is_from_stack_env,
-            ),
-            "ColorChoice" => parse_raw_ptr_slot[ColorChoice?](
-                field_ptr,
-                raw,
-                flag_label,
-                is_from_stack_env,
-            ),
-            "ShellKind" => parse_raw_ptr_slot[ShellKind?](
-                field_ptr,
-                raw,
-                flag_label,
-                is_from_stack_env,
-            ),
-            _ => .Err(
-                .InvalidValue {
-                    flag: flag_label,
-                    raw: if is_from_stack_env => "<env>" else raw,
-                    reason: "unsupported optional payload field",
-                },
-            ),
-        };
-    }
-
-    match ty_name {
-        "str" => parse_raw_ptr_slot[str](field_ptr, raw, flag_label, is_from_stack_env),
-        "bool" => parse_raw_ptr_slot[bool](field_ptr, raw, flag_label, is_from_stack_env),
-        "char" => parse_raw_ptr_slot[char](field_ptr, raw, flag_label, is_from_stack_env),
-        "i8" => parse_raw_ptr_slot[i8](field_ptr, raw, flag_label, is_from_stack_env),
-        "i16" => parse_raw_ptr_slot[i16](field_ptr, raw, flag_label, is_from_stack_env),
-        "i32" => parse_raw_ptr_slot[i32](field_ptr, raw, flag_label, is_from_stack_env),
-        "i64" => parse_raw_ptr_slot[i64](field_ptr, raw, flag_label, is_from_stack_env),
-        "i128" => parse_raw_ptr_slot[i128](field_ptr, raw, flag_label, is_from_stack_env),
-        "isize" => parse_raw_ptr_slot[isize](field_ptr, raw, flag_label, is_from_stack_env),
-        "u8" => parse_raw_ptr_slot[u8](field_ptr, raw, flag_label, is_from_stack_env),
-        "u16" => parse_raw_ptr_slot[u16](field_ptr, raw, flag_label, is_from_stack_env),
-        "u32" => parse_raw_ptr_slot[u32](field_ptr, raw, flag_label, is_from_stack_env),
-        "u64" => parse_raw_ptr_slot[u64](field_ptr, raw, flag_label, is_from_stack_env),
-        "u128" => parse_raw_ptr_slot[u128](field_ptr, raw, flag_label, is_from_stack_env),
-        "usize" => parse_raw_ptr_slot[usize](field_ptr, raw, flag_label, is_from_stack_env),
-        "f32" => parse_raw_ptr_slot[f32](field_ptr, raw, flag_label, is_from_stack_env),
-        "f64" => parse_raw_ptr_slot[f64](field_ptr, raw, flag_label, is_from_stack_env),
-        "Path" => parse_raw_ptr_slot[Path](field_ptr, raw, flag_label, is_from_stack_env),
-        "SocketAddr" => parse_raw_ptr_slot[SocketAddr](field_ptr, raw, flag_label, is_from_stack_env),
-        "ColorChoice" => parse_raw_ptr_slot[ColorChoice](
-            field_ptr,
-            raw,
-            flag_label,
-            is_from_stack_env,
-        ),
-        "ShellKind" => parse_raw_ptr_slot[ShellKind](field_ptr, raw, flag_label, is_from_stack_env),
-        _ => .Err(
-            .InvalidValue {
-                flag: flag_label,
-                raw: if is_from_stack_env => "<env>" else raw,
-                reason: "unsupported subcommand payload field",
-            },
-        ),
-    }
+    };
 }
 
 /| Resolves `--completions` / `--completions=<SHELL>` on hosted targets, returning `CliError.CompletionsRequested`.
@@ -2001,11 +1774,11 @@ fn resolve_completions_request[T](raw_args: &[str], idx: usize, tok: str, /): Cl
         };
         return .CompletionsRequested { shell: shell_kind, script };
     }
-    .InvalidValue {
+    return .InvalidValue {
         flag: "--completions",
         raw: shell_raw,
         reason: "expected shell name: bash, zsh, fish, or pwsh",
-    }
+    };
 }
 
 /| Stubs `--completions` on freestanding targets so `.rodata` shell scripts are never retained (`< 4 KB` `.wasm`).
@@ -2013,25 +1786,25 @@ fn resolve_completions_request[T](raw_args: &[str], idx: usize, tok: str, /): Cl
 fn resolve_completions_request[T](raw_args: &[str], idx: usize, tok: str, /): CliError {
     _ = raw_args;
     _ = idx;
-    .InvalidValue {
+    return .InvalidValue {
         flag: "--completions",
         raw: tok,
         reason: "shell completions are unavailable on freestanding targets",
-    }
+    };
 }
 
 /| Maps `cx.str.ParseIntError` to a concise human-readable static `str` message.
 fn map_parse_int_reason(err: str.ParseIntError, /): str {
-    match err {
+    return match err {
         .Empty => "integer value cannot be empty",
         .InvalidDigit => "invalid digit in integer literal",
         .Overflow => "integer literal overflows target type bounds",
-    }
+    };
 }
 
 /| Parses base-10 or `0x`/`0o`/`0b`-prefixed CLI integer literals via `cx.str.parse_int`.
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn parse_cli_int[I: Integer + Copy](raw: str, /): I!str {
+fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
     let bytes: &[u8] = raw.as_bytes();
     if bytes.len() >= 2_usize and bytes[0] == b'0' {
         let prefix: u8 = bytes[1] | 0x20_u8;
@@ -2076,10 +1849,10 @@ fn parse_cli_int[I: Integer + Copy](raw: str, /): I!str {
             };
         }
     }
-    match str.parse_int[I](raw) {
+    return match str.parse_int[I](raw) {
         .Ok(val) => .Ok(val),
         .Err(err) => .Err(map_parse_int_reason(err)),
-    }
+    };
 }
 
 /| Queries `key` into `arena` and detaches the lexical `Arena` borrow so subsequent `arena` bumps do not overlap (`V4`).
@@ -2095,9 +1868,9 @@ fn read_arena_env_detached(arena: &mut Arena, key: str, /): str {
     if len == 0_usize {
         return "";
     }
-    unsafe {
+    return unsafe {
         @str_from_utf8_unchecked(@slice_from_raw_parts(ptr, len))
-    }
+    };
 }
 
 /| Formats `--<long_name>=<env_val>` inside `arena` as a detached UTF-8 `str`.
@@ -2106,12 +1879,12 @@ fn format_arena_long_eq_arg(arena: &mut Arena, long_name: str, env_val: str, /):
     let long_b: &[u8] = long_name.as_bytes();
     let val_b: &[u8] = env_val.as_bytes();
     let total_len: usize = 2_usize + long_b.len() + 1_usize + val_b.len();
-    var buf_ptr = 0_usize as *mut u8;
+    var buf_ptr: *mut u8 = .null;
     {
         let buf: &mut [u8] = arena.alloc_slice[u8](total_len, zeroed: false);
         buf_ptr = buf.as_mut_ptr();
     }
-    unsafe {
+    return unsafe {
         buf_ptr.add(0_usize).write(b'-');
         buf_ptr.add(1_usize).write(b'-');
         var i = 0_usize;
@@ -2125,8 +1898,8 @@ fn format_arena_long_eq_arg(arena: &mut Arena, long_name: str, env_val: str, /):
             buf_ptr.add(3_usize + long_b.len() + j).write(val_b[j]);
             j += 1_usize;
         }
-        @str_from_utf8_unchecked(@slice_from_raw_parts(buf_ptr as *u8, total_len))
-    }
+        @str_from_utf8_unchecked(@slice_from_raw_parts(buf_ptr.cast_const(), total_len))
+    };
 }
 
 /| Scans `base_args[arg_start_idx..]` and returns a non-empty `Vec[str].in_arena` iff unseen `env` fallbacks apply.
@@ -2370,7 +2143,7 @@ fn materialize_arena_argv(
         }
     }
 
-    out_argv
+    return out_argv;
 }
 
 /| Extracts `(data_addr, len)` from an `Arena`-backed `Vec[str]` whose `AutoDrop` preserves slab storage.
@@ -2378,7 +2151,417 @@ fn detach_arena_vec_span(argv: own Vec[str], /): (usize, usize) {
     if argv.is_empty() {
         return (1_usize, 0_usize);
     }
-    (argv.as_slice().as_ptr() as usize, argv.len())
+    return (argv.as_slice().as_ptr().addr(), argv.len());
+}
+
+/| Builds the `CliEnvFieldSpec` table (`0..spec_count`) for reflected struct `S`.
+fn collect_cli_env_specs[S](): ([CliEnvFieldSpec; MAX_SCHEMA_FIELDS], usize) {
+    const ST_INFO: StructInfo = @type_info[S]().as_struct();
+    var specs = @default_init[[CliEnvFieldSpec; MAX_SCHEMA_FIELDS]]();
+    var spec_count = 0_usize;
+    comptime for fld in ST_INFO.fields {
+        const F_ORD = fld.index as usize;
+        const F_TI: TypeInfo = @type_info_id(fld.ty_id);
+        var inner_name = "";
+        comptime if F_TI.kind is .Option(inner_id) {
+            const INNER_TI: TypeInfo = @type_info_id(inner_id);
+            inner_name = INNER_TI.name;
+        }
+        let is_borrowed_ty: bool = F_TI.name == "str"
+            or F_TI.name == "Path"
+            or inner_name == "str"
+            or inner_name == "Path";
+        var short_ch = '\0';
+        var long_name = "";
+        var env_key = "";
+        var takes_value = false;
+        var is_pos = false;
+        var is_neg = false;
+        comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
+            long_name = fl.long;
+            is_neg = fl.negatable;
+            comptime if fl.short is .Some(sc) {
+                short_ch = sc;
+            }
+            comptime if fl.env is .Some(ek) {
+                env_key = ek;
+            }
+        }
+        comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
+            long_name = ar.long;
+            takes_value = true;
+            is_pos = ar.positional;
+            comptime if ar.short is .Some(sc) {
+                short_ch = sc;
+            }
+            comptime if ar.env is .Some(ek) {
+                env_key = ek;
+            }
+        }
+        if F_ORD < MAX_SCHEMA_FIELDS {
+            specs[F_ORD] = CliEnvFieldSpec {
+                short_ch,
+                long_name,
+                env_key,
+                takes_value,
+                is_positional: is_pos,
+                is_negatable: is_neg,
+                needs_arena_env: takes_value and is_borrowed_ty,
+            };
+            spec_count = F_ORD + 1_usize;
+        }
+    }
+    return (specs, spec_count);
+}
+
+/| Zero-allocation single-pass `argv` DFA parsing `@flag`/`@arg` tokens (`raw_args[1..]`) into struct `S`.
+@std_cap_boundary(emits: [env], clears: [ffi, indirect_opaque, alloc, may_panic]) @no_alloc
+fn parse_cli_struct_tokens[S, RootT](
+    raw_args: &[str],
+    help_str: str,
+    cmd_ver: str,
+    override_help: bool,
+    missing_help_hint: str,
+    /,
+): S!CliError {
+    const ST_INFO: StructInfo = @type_info[S]().as_struct();
+
+    var out = @default_init[S]();
+    var seen_fields: [bool; MAX_SCHEMA_FIELDS] = [false; MAX_SCHEMA_FIELDS];
+    var pos_cursor = 0_usize;
+    var idx: usize = if raw_args.is_empty() => 0_usize else 1_usize;
+    var passthrough_pos = false;
+
+    while idx < raw_args.len() {
+        let tok: str = raw_args[idx];
+        let bytes: &[u8] = tok.as_bytes();
+
+        if not passthrough_pos and tok == "--" {
+            passthrough_pos = true;
+            idx += 1_usize;
+            continue;
+        }
+        if not passthrough_pos and (tok == "-h" or tok == "--help") and not override_help {
+            return .Err(.HelpRequested(help_str));
+        }
+        if not passthrough_pos and (tok == "-V" or tok == "--version") {
+            return .Err(.VersionRequested(cmd_ver));
+        }
+        if not passthrough_pos and (tok == "--completions" or tok.starts_with("--completions=")) {
+            return .Err(resolve_completions_request[RootT](raw_args, idx, tok));
+        }
+
+        // [1] Long options & switches (`--long`, `--long=val`, `--no-<long>`):
+        if not passthrough_pos and tok.starts_with("--") {
+            let body: str = subslice_str(tok, 2_usize, tok.len());
+            var flag_name: str = body;
+            var inline_val: str? = .None;
+            if body.split_once("=") is .Some((key_part, val_part)) {
+                flag_name = key_part;
+                inline_val = .Some(val_part);
+            }
+
+            var matched = false;
+            comptime for fld in ST_INFO.fields {
+                const F_ORD = fld.index as usize;
+                comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
+                    if flag_name == fl.long {
+                        if inline_val is .Some(raw_inline) {
+                            if CliFlagTarget.parse_cli_flag(
+                                &mut @field(out, fld),
+                                raw_inline,
+                            ) is .Err(reason) {
+                                return .Err(
+                                    .InvalidValue {
+                                        flag: tok,
+                                        raw: raw_inline,
+                                        reason,
+                                    },
+                                );
+                            }
+                        } else {
+                            CliFlagTarget.apply_cli_flag(&mut @field(out, fld), true);
+                        }
+                        if F_ORD < MAX_SCHEMA_FIELDS {
+                            seen_fields[F_ORD] = true;
+                        }
+                        matched = true;
+                    } else if fl.negatable
+                        and flag_name.starts_with("no-")
+                        and subslice_str(flag_name, 3_usize, flag_name.len()) == fl.long {
+                        if inline_val is .Some(raw_inline) {
+                            return .Err(
+                                .InvalidValue {
+                                    flag: tok,
+                                    raw: raw_inline,
+                                    reason: "negated flag does not accept an inline value",
+                                },
+                            );
+                        }
+                        CliFlagTarget.apply_cli_flag(&mut @field(out, fld), false);
+                        if F_ORD < MAX_SCHEMA_FIELDS {
+                            seen_fields[F_ORD] = true;
+                        }
+                        matched = true;
+                    }
+                }
+                comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
+                    if flag_name == ar.long {
+                        var val_str = "";
+                        if inline_val is .Some(v_part) {
+                            val_str = v_part;
+                        } else {
+                            idx += 1_usize;
+                            if idx >= raw_args.len() {
+                                return .Err(
+                                    .MissingFlagValue {
+                                        flag: tok,
+                                        value_name: ar.value_name,
+                                    },
+                                );
+                            }
+                            val_str = raw_args[idx];
+                        }
+                        parse_into_cli_slot(&mut @field(out, fld), val_str, tok, false)?;
+                        if F_ORD < MAX_SCHEMA_FIELDS {
+                            seen_fields[F_ORD] = true;
+                        }
+                        matched = true;
+                    }
+                }
+            }
+
+            if not matched {
+                var stripped: str = flag_name;
+                if flag_name.starts_with("no-") {
+                    stripped = subslice_str(flag_name, 3_usize, flag_name.len());
+                }
+                let eff_max: u8 = if stripped.len() <= 3_usize => 1_u8 else MAX_TYPO_DIST;
+                var best_dist: u8 = eff_max +| 1_u8;
+                var best_sug: str? = .None;
+                if not stripped.is_empty() and stripped.len() <= MAX_FLAG_LEN {
+                    comptime for fld in ST_INFO.fields {
+                        comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
+                            let dist: u8 = damerau_levenshtein_osa(
+                                stripped,
+                                fl.long,
+                                max_dist: eff_max,
+                            );
+                            if dist < best_dist {
+                                best_dist = dist;
+                                best_sug = .Some(fl.long);
+                            }
+                        }
+                        comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
+                            let dist: u8 = damerau_levenshtein_osa(
+                                stripped,
+                                ar.long,
+                                max_dist: eff_max,
+                            );
+                            if dist < best_dist {
+                                best_dist = dist;
+                                best_sug = .Some(ar.long);
+                            }
+                        }
+                    }
+                }
+                return .Err(.UnknownFlag { token: tok, suggestion: best_sug });
+            }
+            idx += 1_usize;
+            continue;
+        }
+
+        // [2] Short switch clusters & attached values (`-abc`, `-o val`, `-oval`, `-o=val`):
+        if not passthrough_pos and bytes.len() >= 2_usize and bytes[0] == b'-' {
+            var cluster_i = 1_usize;
+            while cluster_i < bytes.len() {
+                if bytes[cluster_i] >= 0x80_u8 {
+                    return .Err(.UnknownFlag { token: tok, suggestion: .None });
+                }
+                let ch = bytes[cluster_i] as char;
+                if ch == 'h' and not override_help {
+                    return .Err(.HelpRequested(help_str));
+                }
+                if ch == 'V' {
+                    return .Err(.VersionRequested(cmd_ver));
+                }
+
+                var short_matched = false;
+                comptime for fld in ST_INFO.fields {
+                    const F_ORD = fld.index as usize;
+                    comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
+                        comptime if fl.short is .Some(sc) {
+                            if ch == sc {
+                                CliFlagTarget.apply_cli_flag(&mut @field(out, fld), true);
+                                if F_ORD < MAX_SCHEMA_FIELDS {
+                                    seen_fields[F_ORD] = true;
+                                }
+                                short_matched = true;
+                            }
+                        }
+                    }
+                    comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
+                        comptime if ar.short is .Some(sc) {
+                            if ch == sc {
+                                let rest: str = subslice_str(tok, cluster_i + 1_usize, tok.len());
+                                var val_str = "";
+                                if not rest.is_empty() {
+                                    val_str = rest;
+                                    if rest.starts_with("=") {
+                                        val_str = subslice_str(rest, 1_usize, rest.len());
+                                    }
+                                } else {
+                                    idx += 1_usize;
+                                    if idx < raw_args.len() {
+                                        val_str = raw_args[idx];
+                                    } else {
+                                        return .Err(
+                                            .MissingFlagValue {
+                                                flag: tok,
+                                                value_name: ar.value_name,
+                                            },
+                                        );
+                                    }
+                                }
+                                parse_into_cli_slot(&mut @field(out, fld), val_str, tok, false)?;
+                                if F_ORD < MAX_SCHEMA_FIELDS {
+                                    seen_fields[F_ORD] = true;
+                                }
+                                short_matched = true;
+                                cluster_i = bytes.len();
+                            }
+                        }
+                    }
+                }
+
+                if not short_matched {
+                    return .Err(.UnknownFlag { token: tok, suggestion: .None });
+                }
+                cluster_i += 1_usize;
+            }
+            idx += 1_usize;
+            continue;
+        }
+
+        // [3] Positional argument token:
+        var pos_matched = false;
+        var cur_pos_slot = 0_usize;
+        comptime for fld in ST_INFO.fields {
+            const F_ORD = fld.index as usize;
+            comptime if fld.get_attr[ArgAttr]() is .Some(ar) and ar.positional {
+                if cur_pos_slot == pos_cursor {
+                    parse_into_cli_slot(&mut @field(out, fld), tok, ar.value_name, false)?;
+                    if F_ORD < MAX_SCHEMA_FIELDS {
+                        seen_fields[F_ORD] = true;
+                    }
+                    pos_matched = true;
+                }
+                cur_pos_slot += 1_usize;
+            }
+        }
+        if not pos_matched {
+            return .Err(.UnexpectedPositional { token: tok });
+        }
+        pos_cursor += 1_usize;
+        idx += 1_usize;
+    }
+
+    // [4] `@no_alloc` environment variable fallback (`cx.env.get_var_buf`) & `required` check:
+    var env_buf: [u8; 256] = [0; 256];
+    comptime for fld in ST_INFO.fields {
+        const F_ORD = fld.index as usize;
+        comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
+            comptime if fl.env is .Some(env_key) {
+                var raw_env = "";
+                let is_flag_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
+                    else false;
+                if not is_flag_seen {
+                    match env.get_var_buf(env_key, &mut env_buf) {
+                        .Ok(val) => {
+                            raw_env = val;
+                        },
+                        .Err(var_err) => {
+                            if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
+                                return .Err(cli_err);
+                            }
+                        },
+                    }
+                }
+                if not raw_env.is_empty() {
+                    if CliFlagTarget.parse_cli_flag(&mut @field(out, fld), raw_env) is .Err(_) {
+                        return .Err(
+                            .InvalidValue {
+                                flag: env_key,
+                                raw: "<env>",
+                                reason: "invalid environment variable flag value",
+                            },
+                        );
+                    }
+                    if F_ORD < MAX_SCHEMA_FIELDS {
+                        seen_fields[F_ORD] = true;
+                    }
+                }
+            }
+        }
+        comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
+            comptime if ar.env is .Some(env_key) {
+                const ENV_F_TI: TypeInfo = @type_info_id(fld.ty_id);
+                const ENV_F_NAME: str = ENV_F_TI.name;
+                var env_inner_name = "";
+                comptime if ENV_F_TI.kind is .Option(env_inner_id) {
+                    const ENV_INNER_TI: TypeInfo = @type_info_id(env_inner_id);
+                    env_inner_name = ENV_INNER_TI.name;
+                }
+                let is_borrowed_env: bool = ENV_F_NAME == "str"
+                    or ENV_F_NAME == "Path"
+                    or env_inner_name == "str"
+                    or env_inner_name == "Path";
+                let is_arg_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
+                    else false;
+                var raw_env = "";
+                if not is_borrowed_env and not is_arg_seen {
+                    match env.get_var_buf(env_key, &mut env_buf) {
+                        .Ok(val) => {
+                            raw_env = val;
+                        },
+                        .Err(var_err) => {
+                            if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
+                                return .Err(cli_err);
+                            }
+                        },
+                    }
+                }
+                if not raw_env.is_empty() {
+                    if parse_into_cli_slot(&mut @field(out, fld), raw_env, env_key, true) is .Err(
+                        _,
+                    ) {
+                        return .Err(
+                            .InvalidValue {
+                                flag: env_key,
+                                raw: "<env>",
+                                reason: "invalid environment variable argument value",
+                            },
+                        );
+                    }
+                    if F_ORD < MAX_SCHEMA_FIELDS {
+                        seen_fields[F_ORD] = true;
+                    }
+                }
+            }
+            comptime if ar.required {
+                let is_req_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD] else true;
+                if not is_req_seen {
+                    return .Err(
+                        .MissingRequiredArg {
+                            flag_or_pos: if ar.positional => ar.value_name else ar.long,
+                            help_hint: missing_help_hint,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    return .Ok(own out);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -2436,7 +2619,7 @@ impl Style {
             buf[pos] = b'm';
         }
         pos += 1_usize;
-        out.write_all(subslice_bytes(&buf, 0_usize, pos))
+        return out.write_all(subslice_bytes(&buf, 0_usize, pos));
     }
 
     /| Writes `\x1B[0m` when `caps.color_enabled` and `not self.is_plain()`.
@@ -2456,7 +2639,7 @@ impl Style {
         if not caps.color_enabled or self.is_plain() {
             return .Ok(());
         }
-        write_str(&mut out.*, ANSI_RESET)
+        return write_str(&mut out.*, ANSI_RESET);
     }
 
     /| Writes `text` bracketed by `self.write_prefix` and `self.write_reset` when `caps.color_enabled`.
@@ -2479,7 +2662,7 @@ impl Style {
         }
         self.write_prefix(&mut out.*, caps: caps)?;
         write_str(&mut out.*, text)?;
-        self.write_reset(&mut out.*, caps: caps)
+        return self.write_reset(&mut out.*, caps: caps);
     }
 }
 
@@ -2532,12 +2715,12 @@ impl TermCaps {
             and not is_ci
             and (has_sync_term or has_colorterm);
 
-        TermCaps {
+        return TermCaps {
             color_enabled,
             is_tty: probe.is_tty,
             sync_output_2026,
             width_cols,
-        }
+        };
     }
 }
 
@@ -2555,18 +2738,18 @@ impl ShellKind {
         } else if is_ascii_case_eq(raw, "pwsh") or is_ascii_case_eq(raw, "powershell") {
             return .Some(.Pwsh);
         }
-        .None
+        return .None;
     }
 
     /| Returns the canonical lowercase CLI token (`"bash"`, `"zsh"`, `"fish"`, `"pwsh"`).
     @no_alloc @no_panic
     pub fn as_str(self): str {
-        match self {
+        return match self {
             .Bash => "bash",
             .Zsh => "zsh",
             .Fish => "fish",
             .Pwsh => "pwsh",
-        }
+        };
     }
 }
 
@@ -2592,7 +2775,7 @@ impl FromCliStr for bool {
             or is_ascii_case_eq(raw, "off") {
             return .Ok(false);
         }
-        .Err("expected boolean (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`)")
+        return .Err("expected boolean (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`)");
     }
 }
 
@@ -2609,7 +2792,7 @@ impl FromCliStr for char {
             },
             .None => {},
         }
-        .Err("expected a single Unicode character")
+        return .Err("expected a single Unicode character");
     }
 }
 
@@ -2698,10 +2881,10 @@ impl FromCliStr for f32 {
             or is_ascii_case_eq(raw, "-infinity") {
             return .Err("non-finite floating-point literal is not permitted");
         }
-        match str.parse_float[f32](raw) {
+        return match str.parse_float[f32](raw) {
             .Ok(val) => .Ok(val),
             .Err(_) => .Err("invalid 32-bit floating-point literal"),
-        }
+        };
     }
 }
 
@@ -2718,10 +2901,10 @@ impl FromCliStr for f64 {
             or is_ascii_case_eq(raw, "-infinity") {
             return .Err("non-finite floating-point literal is not permitted");
         }
-        match str.parse_float[f64](raw) {
+        return match str.parse_float[f64](raw) {
             .Ok(val) => .Ok(val),
             .Err(_) => .Err("invalid 64-bit floating-point literal"),
-        }
+        };
     }
 }
 
@@ -2732,7 +2915,7 @@ impl FromCliStr for Path {
         if raw.is_empty() {
             return .Err("expected non-empty filesystem path");
         }
-        .Ok(Path.new(raw))
+        return .Ok(Path.new(raw));
     }
 }
 
@@ -2740,10 +2923,10 @@ impl FromCliStr for SocketAddr {
     /| Parses an IPv4 or bracketed IPv6 `host:port` socket address via `SocketAddr.parse`.
     @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): SocketAddr!str {
-        match SocketAddr.parse(raw) {
+        return match SocketAddr.parse(raw) {
             .Ok(addr) => .Ok(addr),
             .Err(_) => .Err("expected socket address (`IPv4:port` or `[IPv6]:port`)"),
-        }
+        };
     }
 }
 
@@ -2758,7 +2941,7 @@ impl FromCliStr for ColorChoice {
         } else if is_ascii_case_eq(raw, "never") {
             return .Ok(.Never);
         }
-        .Err("expected color policy: `auto`, `always`, or `never`")
+        return .Err("expected color policy: `auto`, `always`, or `never`");
     }
 }
 
@@ -2769,7 +2952,7 @@ impl FromCliStr for ShellKind {
         if ShellKind.parse(raw) is .Some(kind) {
             return .Ok(kind);
         }
-        .Err("expected shell name: `bash`, `zsh`, `fish`, or `pwsh`")
+        return .Err("expected shell name: `bash`, `zsh`, `fish`, or `pwsh`");
     }
 }
 
@@ -2777,7 +2960,7 @@ impl[T: FromCliStr] FromCliStr for T? {
     /| Wraps a parsed `T` value inside `.Some(…)` when an optional CLI argument is present.
     pub fn parse_cli_str(raw: str, /): T?!str {
         let parsed: T = FromCliStr.parse_cli_str(raw)?;
-        .Ok(.Some(parsed))
+        return .Ok(.Some(parsed));
     }
 }
 
@@ -2805,17 +2988,17 @@ pub fn damerau_levenshtein_osa(
         return cap_exceeded;
     }
     if len_lhs == 0_usize {
-        return len_rhs as u8;
+        return len_rhs as% u8;
     }
     if len_rhs == 0_usize {
-        return len_lhs as u8;
+        return len_lhs as% u8;
     }
 
     var rows: [u8; 195] = [0; 195];
 
     var init_j = 0_usize;
     while init_j <= len_rhs and init_j < 65_usize {
-        rows[init_j] = init_j as u8;
+        rows[init_j] = init_j as% u8;
         init_j += 1_usize;
     }
 
@@ -2826,9 +3009,9 @@ pub fn damerau_levenshtein_osa(
         let prev2_base: usize = ((i + 1_usize) % 3_usize) * 65_usize;
 
         if curr_base < 195_usize {
-            rows[curr_base] = i as u8;
+            rows[curr_base] = i as% u8;
         }
-        var row_min = i as u8;
+        var row_min = i as% u8;
         let lhs_cur: u8 = lhs_b[i - 1_usize];
 
         var j = 1_usize;
@@ -2876,7 +3059,7 @@ pub fn damerau_levenshtein_osa(
         i += 1_usize;
     }
     let final_idx: usize = ((len_lhs % 3_usize) * 65_usize) + len_rhs;
-    if final_idx < 195_usize => rows[final_idx] else cap_exceeded
+    return if final_idx < 195_usize => rows[final_idx] else cap_exceeded;
 }
 
 /| Returns the closest candidate in `candidates` within `max_dist` (`1` for `<= 3`-byte tokens) using `damerau_levenshtein_osa`.
@@ -2909,7 +3092,7 @@ pub fn suggest_closest_token(
         }
         idx += 1_usize;
     }
-    best_cand
+    return best_cand;
 }
 
 /| Validates `@cli_command`, `@cli_subcommand`, `@arg`, and `@flag` uniqueness, reserved flags, and alphabetical order in `MirVm`.
@@ -3003,8 +3186,14 @@ pub comptime fn validate_cli_schema[T]() {
                     );
                 }
 
-                comptime if var_i.payload_ty_id is .Some(pay_id) {
-                    const PAY_INFO: TypeInfo = @type_info_id(pay_id);
+                comptime if not var_i.is_unit() {
+                    let is_single_tuple_pay: bool = var_i.kind == VariantKind.Tuple
+                        and var_i.fields.len() == 1_usize;
+                    @compile_assert(
+                        is_single_tuple_pay,
+                        "@cli_subcommand variant payload must be a single tuple struct argument",
+                    );
+                    const PAY_INFO: TypeInfo = @type_info_id(var_i.payload_ty_id);
                     var is_pay_struct = false;
                     comptime if PAY_INFO.kind is .Struct(_) {
                         is_pay_struct = true;
@@ -3133,43 +3322,35 @@ pub comptime fn render_help_text[T](): str {
     @compile_assert(is_valid_help_ty, "@cli_command schema requires a `struct` or subcommand `enum`");
 
     // [1] Header bar; `╭─ ▸ <name> <version> │ <about>`:
-    var out: str = f"{tl}{hz} {ptr_g} {cmd_name}";
+    var sb = ComptimeStrBuilder.with_capacity(512);
+    sb.print(f"{tl}{hz} {ptr_g} {cmd_name}");
     if not cmd_ver.is_empty() {
-        let next_s: str = f"{out} {cmd_ver}";
-        out = next_s;
+        sb.print(f" {cmd_ver}");
     }
     if not cmd_about.is_empty() {
-        let next_s: str = f"{out} {vt} {cmd_about}";
-        out = next_s;
+        sb.print(f" {vt} {cmd_about}");
     }
-    {
-        let next_s: str = f"{out}\n";
-        out = next_s;
-    }
+    sb.push_char('\n');
 
     comptime if INFO.kind is .Struct(_) {
         const ST: StructInfo = INFO.as_struct();
-        var usage_line: str = f"{vt}  Usage: {cmd_name} [OPTIONS]";
+        sb.print(f"{vt}  Usage: {cmd_name} [OPTIONS]");
         var has_positionals = false;
         comptime for fld_p in ST.fields {
             comptime if fld_p.get_attr[ArgAttr]() is .Some(ar) and ar.positional {
                 has_positionals = true;
                 let vname: str = ar.value_name;
-                let pos_tok: str = if ar.required => f" <{vname}>" else f" [{vname}]";
-                let next_u: str = f"{usage_line}{pos_tok}";
-                usage_line = next_u;
+                if ar.required {
+                    sb.print(f" <{vname}>");
+                } else {
+                    sb.print(f" [{vname}]");
+                }
             }
         }
-        {
-            let next_s: str = f"{out}{usage_line}\n";
-            out = next_s;
-        }
+        sb.push_char('\n');
 
         if has_positionals {
-            {
-                let next_s: str = f"{out}{tr_tee}{hz} Arguments:\n";
-                out = next_s;
-            }
+            sb.print(f"{tr_tee}{hz} Arguments:\n");
             comptime for fld_i in ST.fields {
                 comptime if fld_i.get_attr[ArgAttr]() is .Some(ar) and ar.positional {
                     let vname: str = ar.value_name;
@@ -3178,31 +3359,24 @@ pub comptime fn render_help_text[T](): str {
                         if sig_len < 24_usize => 24_usize - sig_len else 2_usize,
                     );
                     let help_s: str = ar.help;
-                    var line_s: str = f"{vt}    <{vname}>{pad}{help_s}";
+                    sb.print(f"{vt}    <{vname}>{pad}{help_s}");
                     comptime if ar.env is .Some(env_key) {
-                        let next_l: str = f"{line_s} [env: {env_key}]";
-                        line_s = next_l;
+                        sb.print(f" [env: {env_key}]");
                     }
                     if ar.required {
-                        let next_l: str = f"{line_s} [required]";
-                        line_s = next_l;
+                        sb.push_str(" [required]");
                     }
-                    let next_out: str = f"{out}{line_s}\n";
-                    out = next_out;
+                    sb.push_char('\n');
                 }
             }
         }
 
-        {
-            let next_s: str = f"{out}{tr_tee}{hz} Options:\n";
-            out = next_s;
-        }
+        sb.print(f"{tr_tee}{hz} Options:\n");
         comptime for fld in ST.fields {
             comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
                 var short_part = "    ";
                 comptime if fl.short is .Some(sc) {
-                    let sp: str = f"-{sc}, ";
-                    short_part = sp;
+                    short_part = f"-{sc}, ";
                 }
                 let neg_part: str = if fl.negatable => "--[no-]" else "--";
                 let neg_len: usize = if fl.negatable => 7_usize else 2_usize;
@@ -3212,19 +3386,16 @@ pub comptime fn render_help_text[T](): str {
                     if col_used < 26_usize => 26_usize - col_used else 2_usize,
                 );
                 let help_s: str = fl.help;
-                var line_s: str = f"{vt}    {short_part}{neg_part}{lname}{pad}{help_s}";
+                sb.print(f"{vt}    {short_part}{neg_part}{lname}{pad}{help_s}");
                 comptime if fl.env is .Some(env_key) {
-                    let next_l: str = f"{line_s} [env: {env_key}]";
-                    line_s = next_l;
+                    sb.print(f" [env: {env_key}]");
                 }
-                let next_out: str = f"{out}{line_s}\n";
-                out = next_out;
+                sb.push_char('\n');
             }
             comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
                 var short_part = "    ";
                 comptime if ar.short is .Some(sc) {
-                    let sp: str = f"-{sc}, ";
-                    short_part = sp;
+                    short_part = f"-{sc}, ";
                 }
                 let lname: str = ar.long;
                 let vname: str = ar.value_name;
@@ -3233,26 +3404,20 @@ pub comptime fn render_help_text[T](): str {
                     if col_used < 26_usize => 26_usize - col_used else 2_usize,
                 );
                 let help_s: str = ar.help;
-                var line_s: str = f"{vt}    {short_part}--{lname} <{vname}>{pad}{help_s}";
+                sb.print(f"{vt}    {short_part}--{lname} <{vname}>{pad}{help_s}");
                 comptime if ar.env is .Some(env_key) {
-                    let next_l: str = f"{line_s} [env: {env_key}]";
-                    line_s = next_l;
+                    sb.print(f" [env: {env_key}]");
                 }
                 if ar.required {
-                    let next_l: str = f"{line_s} [required]";
-                    line_s = next_l;
+                    sb.push_str(" [required]");
                 }
-                let next_out: str = f"{out}{line_s}\n";
-                out = next_out;
+                sb.push_char('\n');
             }
         }
     }
     comptime if INFO.kind is .Enum(_) {
         const EN: EnumInfo = INFO.as_enum();
-        {
-            let next_s: str = f"{out}{vt}  Usage: {cmd_name} <SUBCOMMAND> [ARGS…]\n{tr_tee}{hz} Subcommands:\n";
-            out = next_s;
-        }
+        sb.print(f"{vt}  Usage: {cmd_name} <SUBCOMMAND> [ARGS…]\n{tr_tee}{hz} Subcommands:\n");
 
         comptime for var_v in EN.variants {
             comptime if var_v.get_attr[CliSubcommandAttr]() is .Some(sub) and not sub.hidden {
@@ -3260,30 +3425,28 @@ pub comptime fn render_help_text[T](): str {
                 var sig: str = sname;
                 var col_used: usize = sname.len();
                 comptime if sub.alias is .Some(al) {
-                    let al_sig: str = f"{sname}, {al}";
-                    sig = al_sig;
+                    sig = f"{sname}, {al}";
                     col_used += 2_usize + al.len();
                 }
                 let pad: str = ct_spaces(
                     if col_used < 24_usize => 24_usize - col_used else 2_usize,
                 );
                 let about_s: str = sub.about;
-                let next_out: str = f"{out}{vt}    {sig}{pad}{about_s}\n";
-                out = next_out;
+                sb.print(f"{vt}    {sig}{pad}{about_s}\n");
             }
         }
-        let next_hdr: str = f"{out}{tr_tee}{hz} Options:\n";
-        out = next_hdr;
+        sb.print(f"{tr_tee}{hz} Options:\n");
     }
 
     if not override_help {
-        let next_h: str = f"{out}{vt}    -h, --help                Print help information\n";
-        out = next_h;
+        sb.print(f"{vt}    -h, --help                Print help information\n");
     }
-    let ver_line: str = f"{vt}    -V, --version             Print version information\n";
-    let comp_line: str = f"{vt}        --completions <SHELL> Generate shell completions (bash, zsh, fish, pwsh)\n";
-    let final_card: str = f"{out}{ver_line}{comp_line}{bl}{hz}{hz}\n";
-    final_card
+    sb.print(f"{vt}    -V, --version             Print version information\n");
+    sb.print(
+        f"{vt}        --completions <SHELL> Generate shell completions (bash, zsh, fish, pwsh)\n",
+    );
+    sb.print(f"{bl}{hz}{hz}\n");
+    return sb.finish();
 }
 
 /| Synthesizes and freezes a complete `bash`, `zsh`, `fish`, or `pwsh` completion script for `T` into `.rodata`.
@@ -3302,35 +3465,31 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
     let fn_ident: str = ct_ident_sanitized(cmd_name);
 
     comptime if shell == .Bash {
-        var words: str = if not override_help => "-h --help -V --version --completions"
-            else "-V --version --completions";
+        var words_sb = ComptimeStrBuilder.with_capacity(256);
+        words_sb.push_str(
+            if not override_help => "-h --help -V --version --completions"
+                else "-V --version --completions",
+        );
 
         comptime if INFO.kind is .Struct(_) {
             const ST: StructInfo = INFO.as_struct();
             comptime for fld in ST.fields {
                 comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
                     comptime if fl.short is .Some(sc) {
-                        let nw: str = f"{words} -{sc}";
-                        words = nw;
+                        words_sb.print(f" -{sc}");
                     }
                     let lname: str = fl.long;
-                    {
-                        let nw: str = f"{words} --{lname}";
-                        words = nw;
-                    }
+                    words_sb.print(f" --{lname}");
                     if fl.negatable {
-                        let nw: str = f"{words} --no-{lname}";
-                        words = nw;
+                        words_sb.print(f" --no-{lname}");
                     }
                 }
                 comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
                     comptime if ar.short is .Some(sc) {
-                        let nw: str = f"{words} -{sc}";
-                        words = nw;
+                        words_sb.print(f" -{sc}");
                     }
                     let lname: str = ar.long;
-                    let nw: str = f"{words} --{lname}";
-                    words = nw;
+                    words_sb.print(f" --{lname}");
                 }
             }
         }
@@ -3339,46 +3498,38 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
             comptime for var_i in EN.variants {
                 comptime if var_i.get_attr[CliSubcommandAttr]() is .Some(sub) and not sub.hidden {
                     let sname: str = sub.name;
-                    {
-                        let nw: str = f"{words} {sname}";
-                        words = nw;
-                    }
+                    words_sb.print(f" {sname}");
                     comptime if sub.alias is .Some(al) {
-                        let nw: str = f"{words} {al}";
-                        words = nw;
+                        words_sb.print(f" {al}");
                     }
                 }
             }
         }
+        let words: str = words_sb.finish();
         let cur_expr = "${COMP_WORDS[COMP_CWORD]}";
         let compgen_line = "COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )";
-        let body_lines: str = f"    local cur=\"{cur_expr}\"\n    local opts=\"{words}\"\n    {compgen_line}\n";
-        let res: str = f"_{fn_ident}_completions() {{\n{body_lines}}}\ncomplete -F _{fn_ident}_completions {cmd_name}\n";
-        return res;
+        var sb = ComptimeStrBuilder.with_capacity(words.len() + 192);
+        sb.print(f"_{fn_ident}_completions() {{\n    local cur=\"{cur_expr}\"\n");
+        sb.print(f"    local opts=\"{words}\"\n    {compgen_line}\n}}\n");
+        sb.print(f"complete -F _{fn_ident}_completions {cmd_name}\n");
+        return sb.finish();
     }
     comptime if shell == .Zsh {
-        var out: str = f"#compdef {cmd_name}\n_{fn_ident}() {{\n";
+        var sb = ComptimeStrBuilder.with_capacity(512);
+        sb.print(f"#compdef {cmd_name}\n_{fn_ident}() {{\n");
         comptime if INFO.kind is .Struct(_) {
             const ST: StructInfo = INFO.as_struct();
-            {
-                let ns: str = f"{out}    _arguments \\\n";
-                out = ns;
-            }
+            sb.push_str("    _arguments \\\n");
             comptime for fld in ST.fields {
                 comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
                     let desc: str = ct_shell_escaped(fl.help);
                     let lname: str = fl.long;
                     comptime if fl.short is .Some(sc) {
-                        let ns: str = f"{out}        '-{sc}[{desc}]' \\\n";
-                        out = ns;
+                        sb.print(f"        '-{sc}[{desc}]' \\\n");
                     }
-                    {
-                        let ns: str = f"{out}        '--{lname}[{desc}]' \\\n";
-                        out = ns;
-                    }
+                    sb.print(f"        '--{lname}[{desc}]' \\\n");
                     if fl.negatable {
-                        let ns: str = f"{out}        '--no-{lname}[Disable {lname}]' \\\n";
-                        out = ns;
+                        sb.print(f"        '--no-{lname}[Disable {lname}]' \\\n");
                     }
                 }
                 comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
@@ -3386,54 +3537,43 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                     let lname: str = ar.long;
                     let vname: str = ar.value_name;
                     comptime if ar.short is .Some(sc) {
-                        let ns: str = f"{out}        '-{sc}[{desc}]:{vname}:' \\\n";
-                        out = ns;
+                        sb.print(f"        '-{sc}[{desc}]:{vname}:' \\\n");
                     }
-                    let ns: str = f"{out}        '--{lname}=[{desc}]:{vname}:' \\\n";
-                    out = ns;
+                    sb.print(f"        '--{lname}=[{desc}]:{vname}:' \\\n");
                 }
             }
             if not override_help {
-                let ns: str = f"{out}        '(-h --help)'{{-h,--help}}'[Print help information]' \\\n";
-                out = ns;
+                sb.push_str("        '(-h --help)'{-h,--help}'[Print help information]' \\\n");
             }
-            let zsh_ver = "        '(-V --version)'{-V,--version}'[Print version information]' \\\n";
-            let zsh_comp = "        '--completions=[Generate shell completions]:SHELL:(bash zsh fish pwsh)'\n";
-            let ns_tail: str = f"{out}{zsh_ver}{zsh_comp}";
-            out = ns_tail;
+            sb.push_str("        '(-V --version)'{-V,--version}'[Print version information]' \\\n");
+            sb.push_str(
+                "        '--completions=[Generate shell completions]:SHELL:(bash zsh fish pwsh)'\n",
+            );
         }
         comptime if INFO.kind is .Enum(_) {
             const EN: EnumInfo = INFO.as_enum();
-            {
-                let ns: str = f"{out}    local -a subcmds=(\n";
-                out = ns;
-            }
+            sb.push_str("    local -a subcmds=(\n");
             comptime for var_i in EN.variants {
                 comptime if var_i.get_attr[CliSubcommandAttr]() is .Some(sub) and not sub.hidden {
                     let sname: str = sub.name;
                     let desc: str = ct_shell_escaped(sub.about);
-                    let ns: str = f"{out}        '{sname}:{desc}'\n";
-                    out = ns;
+                    sb.print(f"        '{sname}:{desc}'\n");
                 }
             }
-            let ns_end: str = f"{out}    )\n    _describe 'subcommand' subcmds\n";
-            out = ns_end;
+            sb.push_str("    )\n    _describe 'subcommand' subcmds\n");
         }
-        let final_zsh: str = f"{out}}}\n_{fn_ident} \"$@\"\n";
-        return final_zsh;
+        sb.print(f"}}\n_{fn_ident} \"$@\"\n");
+        return sb.finish();
     }
     comptime if shell == .Fish {
-        var out = "";
+        var sb = ComptimeStrBuilder.with_capacity(512);
         if not override_help {
-            let hl: str = f"{out}complete -c {cmd_name} -s h -l help -d 'Print help information'\n";
-            out = hl;
+            sb.print(f"complete -c {cmd_name} -s h -l help -d 'Print help information'\n");
         }
-        {
-            let v_line: str = f"complete -c {cmd_name} -s V -l version -d 'Print version information'\n";
-            let c_line: str = f"complete -c {cmd_name} -l completions -r -a 'bash zsh fish pwsh' -d 'Generate shell completions'\n";
-            let vl: str = f"{out}{v_line}{c_line}";
-            out = vl;
-        }
+        sb.print(f"complete -c {cmd_name} -s V -l version -d 'Print version information'\n");
+        sb.print(
+            f"complete -c {cmd_name} -l completions -r -a 'bash zsh fish pwsh' -d 'Generate shell completions'\n",
+        );
 
         comptime if INFO.kind is .Struct(_) {
             const ST: StructInfo = INFO.as_struct();
@@ -3441,30 +3581,25 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                 comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
                     var short_s = "";
                     comptime if fl.short is .Some(sc) {
-                        let ss: str = f" -s {sc}";
-                        short_s = ss;
+                        short_s = f" -s {sc}";
                     }
                     let lname: str = fl.long;
                     let desc: str = ct_shell_escaped(fl.help);
-                    {
-                        let fl_line: str = f"{out}complete -c {cmd_name}{short_s} -l {lname} -d '{desc}'\n";
-                        out = fl_line;
-                    }
+                    sb.print(f"complete -c {cmd_name}{short_s} -l {lname} -d '{desc}'\n");
                     if fl.negatable {
-                        let nl_line: str = f"{out}complete -c {cmd_name} -l no-{lname} -d 'Disable {lname}'\n";
-                        out = nl_line;
+                        sb.print(
+                            f"complete -c {cmd_name} -l no-{lname} -d 'Disable {lname}'\n",
+                        );
                     }
                 }
                 comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
                     var short_s = "";
                     comptime if ar.short is .Some(sc) {
-                        let ss: str = f" -s {sc}";
-                        short_s = ss;
+                        short_s = f" -s {sc}";
                     }
                     let lname: str = ar.long;
                     let desc: str = ct_shell_escaped(ar.help);
-                    let ar_line: str = f"{out}complete -c {cmd_name}{short_s} -l {lname} -r -d '{desc}'\n";
-                    out = ar_line;
+                    sb.print(f"complete -c {cmd_name}{short_s} -l {lname} -r -d '{desc}'\n");
                 }
             }
         }
@@ -3474,44 +3609,39 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                 comptime if var_i.get_attr[CliSubcommandAttr]() is .Some(sub) and not sub.hidden {
                     let sname: str = sub.name;
                     let desc: str = ct_shell_escaped(sub.about);
-                    let sl_line: str = f"{out}complete -c {cmd_name} -f -n '__fish_use_subcommand' -a '{sname}' -d '{desc}'\n";
-                    out = sl_line;
+                    sb.print(
+                        f"complete -c {cmd_name} -f -n '__fish_use_subcommand' -a '{sname}' -d '{desc}'\n",
+                    );
                 }
             }
         }
-        return out;
+        return sb.finish();
     }
 
-    var items: str = if not override_help => "        '--help', '-h',\n        '--version', '-V', '--completions'"
-        else "        '--version', '-V', '--completions'";
+    var items_sb = ComptimeStrBuilder.with_capacity(256);
+    items_sb.push_str(
+        if not override_help => "        '--help', '-h',\n        '--version', '-V', '--completions'"
+            else "        '--version', '-V', '--completions'",
+    );
 
     comptime if INFO.kind is .Struct(_) {
         const ST: StructInfo = INFO.as_struct();
         comptime for fld in ST.fields {
             comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
                 let lname: str = fl.long;
-                {
-                    let l_item: str = f"{items},\n        '--{lname}'";
-                    items = l_item;
-                }
+                items_sb.print(f",\n        '--{lname}'");
                 comptime if fl.short is .Some(sc) {
-                    let s_item: str = f"{items}, '-{sc}'";
-                    items = s_item;
+                    items_sb.print(f", '-{sc}'");
                 }
                 if fl.negatable {
-                    let n_item: str = f"{items}, '--no-{lname}'";
-                    items = n_item;
+                    items_sb.print(f", '--no-{lname}'");
                 }
             }
             comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
                 let lname: str = ar.long;
-                {
-                    let l_item: str = f"{items},\n        '--{lname}'";
-                    items = l_item;
-                }
+                items_sb.print(f",\n        '--{lname}'");
                 comptime if ar.short is .Some(sc) {
-                    let s_item: str = f"{items}, '-{sc}'";
-                    items = s_item;
+                    items_sb.print(f", '-{sc}'");
                 }
             }
         }
@@ -3521,23 +3651,23 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
         comptime for var_i in EN.variants {
             comptime if var_i.get_attr[CliSubcommandAttr]() is .Some(sub) and not sub.hidden {
                 let sname: str = sub.name;
-                {
-                    let s_item: str = f"{items},\n        '{sname}'";
-                    items = s_item;
-                }
+                items_sb.print(f",\n        '{sname}'");
                 comptime if sub.alias is .Some(al) {
-                    let a_item: str = f"{items}, '{al}'";
-                    items = a_item;
+                    items_sb.print(f", '{al}'");
                 }
             }
         }
     }
-    let reg_hdr: str = f"Register-ArgumentCompleter -Native -CommandName '{cmd_name}' -ScriptBlock {{\n";
-    let param_line = "    param($wordToComplete, $commandAst, $cursorPosition)\n";
+    let items: str = items_sb.finish();
     let filter_line = "$items | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {";
     let result_line = "[System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)";
-    let pwsh_res: str = f"{reg_hdr}{param_line}    $items = @(\n{items}\n    )\n    {filter_line}\n        {result_line}\n    }}\n}}\n";
-    pwsh_res
+    var sb = ComptimeStrBuilder.with_capacity(items.len() + 288);
+    sb.print(f"Register-ArgumentCompleter -Native -CommandName '{cmd_name}' -ScriptBlock {{\n");
+    sb.push_str("    param($wordToComplete, $commandAst, $cursorPosition)\n");
+    sb.print(
+        f"    $items = @(\n{items}\n    )\n    {filter_line}\n        {result_line}\n    }}\n}}\n",
+    );
+    return sb.finish();
 }
 
 /| Streams the `.rodata`-precomputed completion script for `T` and `shell` directly to `out` (`0` allocations).
@@ -3556,13 +3686,12 @@ pub fn write_completions[T](out: &mut Writer, shell: ShellKind, /): unit!IoError
         .Fish => FISH_SCRIPT,
         .Pwsh => PWSH_SCRIPT,
     };
-    write_str(&mut out.*, script)
+    return write_str(&mut out.*, script);
 }
 
 // ------------- Zero-Alloc CLI Parser & Error I/O --------------
 /| Zero-allocation single-pass `argv` DFA (`raw_args[0]` = binary name, `raw_args[1..]` = CLI tokens).
-@std_cap_boundary(emits: [env], clears: [ffi, unsafe_op, indirect_opaque, alloc, may_panic])
-@no_alloc
+@std_cap_boundary(emits: [env], clears: [ffi, indirect_opaque, alloc, may_panic]) @no_alloc
 pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
     comptime {
         validate_cli_schema[T]();
@@ -3577,379 +3706,15 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
     }
 
     comptime if INFO.kind is .Struct(_) {
-        const ST_INFO: StructInfo = INFO.as_struct();
-
-        var out = @default_init[T]();
-        var seen_fields: [bool; MAX_SCHEMA_FIELDS] = [false; MAX_SCHEMA_FIELDS];
-        var pos_cursor = 0_usize;
-        var idx: usize = if raw_args.is_empty() => 0_usize else 1_usize;
-        var passthrough_pos = false;
-
-        while idx < raw_args.len() {
-            let tok: str = raw_args[idx];
-            let bytes: &[u8] = tok.as_bytes();
-
-            if not passthrough_pos and tok == "--" {
-                passthrough_pos = true;
-                idx += 1_usize;
-                continue;
-            }
-            if not passthrough_pos and (tok == "-h" or tok == "--help") and not override_help {
-                return .Err(.HelpRequested(HELP_STR));
-            }
-            if not passthrough_pos and (tok == "-V" or tok == "--version") {
-                return .Err(.VersionRequested(cmd_ver));
-            }
-            if not passthrough_pos and (tok == "--completions" or tok.starts_with("--completions=")) {
-                return .Err(resolve_completions_request[T](raw_args, idx, tok));
-            }
-
-            // [1] Long options & switches (`--long`, `--long=val`, `--no-<long>`):
-            if not passthrough_pos and tok.starts_with("--") {
-                let body: str = subslice_str(tok, 2_usize, tok.len());
-                var flag_name: str = body;
-                var inline_val: str? = .None;
-                if body.split_once("=") is .Some((key_part, val_part)) {
-                    flag_name = key_part;
-                    inline_val = .Some(val_part);
-                }
-
-                var matched = false;
-                comptime for fld in ST_INFO.fields {
-                    const F_ORD = fld.index as usize;
-                    comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                        if flag_name == fl.long {
-                            if inline_val is .Some(raw_inline) {
-                                if CliFlagTarget.parse_cli_flag(
-                                    &mut @field(out, fld),
-                                    raw_inline,
-                                ) is .Err(reason) {
-                                    return .Err(
-                                        .InvalidValue {
-                                            flag: tok,
-                                            raw: raw_inline,
-                                            reason,
-                                        },
-                                    );
-                                }
-                            } else {
-                                CliFlagTarget.apply_cli_flag(&mut @field(out, fld), true);
-                            }
-                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                seen_fields[F_ORD] = true;
-                            }
-                            matched = true;
-                        } else if fl.negatable
-                            and flag_name.starts_with("no-")
-                            and subslice_str(flag_name, 3_usize, flag_name.len()) == fl.long {
-                            if inline_val is .Some(raw_inline) {
-                                return .Err(
-                                    .InvalidValue {
-                                        flag: tok,
-                                        raw: raw_inline,
-                                        reason: "negated flag does not accept an inline value",
-                                    },
-                                );
-                            }
-                            CliFlagTarget.apply_cli_flag(&mut @field(out, fld), false);
-                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                seen_fields[F_ORD] = true;
-                            }
-                            matched = true;
-                        }
-                    }
-                    comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
-                        if flag_name == ar.long {
-                            var val_str = "";
-                            if inline_val is .Some(v_part) {
-                                val_str = v_part;
-                            } else {
-                                idx += 1_usize;
-                                if idx >= raw_args.len() {
-                                    return .Err(
-                                        .MissingFlagValue {
-                                            flag: tok,
-                                            value_name: ar.value_name,
-                                        },
-                                    );
-                                }
-                                val_str = raw_args[idx];
-                            }
-                            parse_into_cli_slot(&mut @field(out, fld), val_str, tok, false)?;
-                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                seen_fields[F_ORD] = true;
-                            }
-                            matched = true;
-                        }
-                    }
-                }
-
-                if not matched {
-                    var stripped: str = flag_name;
-                    if flag_name.starts_with("no-") {
-                        stripped = subslice_str(flag_name, 3_usize, flag_name.len());
-                    }
-                    let eff_max: u8 = if stripped.len() <= 3_usize => 1_u8 else MAX_TYPO_DIST;
-                    var best_dist: u8 = eff_max +| 1_u8;
-                    var best_sug: str? = .None;
-                    if not stripped.is_empty() and stripped.len() <= MAX_FLAG_LEN {
-                        comptime for fld in ST_INFO.fields {
-                            comptime if fld.get_attr[FlagAttr]() is .Some(fl) and not fl.hidden {
-                                let dist: u8 = damerau_levenshtein_osa(
-                                    stripped,
-                                    fl.long,
-                                    max_dist: eff_max,
-                                );
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best_sug = .Some(fl.long);
-                                }
-                            }
-                            comptime if fld.get_attr[ArgAttr]() is .Some(ar) and not ar.positional {
-                                let dist: u8 = damerau_levenshtein_osa(
-                                    stripped,
-                                    ar.long,
-                                    max_dist: eff_max,
-                                );
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best_sug = .Some(ar.long);
-                                }
-                            }
-                        }
-                    }
-                    return .Err(.UnknownFlag { token: tok, suggestion: best_sug });
-                }
-                idx += 1_usize;
-                continue;
-            }
-
-            // [2] Short switch clusters & attached values (`-abc`, `-o val`, `-oval`, `-o=val`):
-            if not passthrough_pos and bytes.len() >= 2_usize and bytes[0] == b'-' {
-                var cluster_i = 1_usize;
-                while cluster_i < bytes.len() {
-                    if bytes[cluster_i] >= 0x80_u8 {
-                        return .Err(.UnknownFlag { token: tok, suggestion: .None });
-                    }
-                    let ch = bytes[cluster_i] as char;
-                    if ch == 'h' and not override_help {
-                        return .Err(.HelpRequested(HELP_STR));
-                    }
-                    if ch == 'V' {
-                        return .Err(.VersionRequested(cmd_ver));
-                    }
-
-                    var short_matched = false;
-                    comptime for fld in ST_INFO.fields {
-                        const F_ORD = fld.index as usize;
-                        comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                            comptime if fl.short is .Some(sc) {
-                                if ch == sc {
-                                    CliFlagTarget.apply_cli_flag(&mut @field(out, fld), true);
-                                    if F_ORD < MAX_SCHEMA_FIELDS {
-                                        seen_fields[F_ORD] = true;
-                                    }
-                                    short_matched = true;
-                                }
-                            }
-                        }
-                        comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                            comptime if ar.short is .Some(sc) {
-                                if ch == sc {
-                                    let rest: str = subslice_str(tok, cluster_i + 1_usize, tok.len());
-                                    var val_str = "";
-                                    if not rest.is_empty() {
-                                        val_str = rest;
-                                        if rest.starts_with("=") {
-                                            val_str = subslice_str(rest, 1_usize, rest.len());
-                                        }
-                                    } else {
-                                        idx += 1_usize;
-                                        if idx < raw_args.len() {
-                                            val_str = raw_args[idx];
-                                        } else {
-                                            return .Err(
-                                                .MissingFlagValue {
-                                                    flag: tok,
-                                                    value_name: ar.value_name,
-                                                },
-                                            );
-                                        }
-                                    }
-                                    parse_into_cli_slot(
-                                        &mut @field(out, fld),
-                                        val_str,
-                                        tok,
-                                        false,
-                                    )?;
-                                    if F_ORD < MAX_SCHEMA_FIELDS {
-                                        seen_fields[F_ORD] = true;
-                                    }
-                                    short_matched = true;
-                                    cluster_i = bytes.len();
-                                }
-                            }
-                        }
-                    }
-
-                    if not short_matched {
-                        return .Err(.UnknownFlag { token: tok, suggestion: .None });
-                    }
-                    cluster_i += 1_usize;
-                }
-                idx += 1_usize;
-                continue;
-            }
-
-            // [3] Positional argument token:
-            var pos_matched = false;
-            var cur_pos_slot = 0_usize;
-            comptime for fld in ST_INFO.fields {
-                const F_ORD = fld.index as usize;
-                comptime if fld.get_attr[ArgAttr]() is .Some(ar) and ar.positional {
-                    if cur_pos_slot == pos_cursor {
-                        parse_into_cli_slot(&mut @field(out, fld), tok, ar.value_name, false)?;
-                        if F_ORD < MAX_SCHEMA_FIELDS {
-                            seen_fields[F_ORD] = true;
-                        }
-                        pos_matched = true;
-                    }
-                    cur_pos_slot += 1_usize;
-                }
-            }
-            if not pos_matched {
-                return .Err(.UnexpectedPositional { token: tok });
-            }
-            pos_cursor += 1_usize;
-            idx += 1_usize;
-        }
-
-        // [4] `@no_alloc` environment variable fallback (`cx.env.get_var_buf`) & `required` check:
-        var env_buf: [u8; 256] = [0; 256];
-        comptime for fld in ST_INFO.fields {
-            const F_ORD = fld.index as usize;
-            comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                comptime if fl.env is .Some(env_key) {
-                    var raw_env = "";
-                    let is_flag_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
-                        else false;
-                    if not is_flag_seen {
-                        match env.get_var_buf(env_key, &mut env_buf) {
-                            .Ok(val) => {
-                                raw_env = val;
-                            },
-                            .Err(var_err) => {
-                                if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
-                                    return .Err(cli_err);
-                                }
-                            },
-                        }
-                    }
-                    if not raw_env.is_empty() {
-                        if CliFlagTarget.parse_cli_flag(&mut @field(out, fld), raw_env) is .Err(
-                            _,
-                        ) {
-                            return .Err(
-                                .InvalidValue {
-                                    flag: env_key,
-                                    raw: "<env>",
-                                    reason: "invalid environment variable flag value",
-                                },
-                            );
-                        }
-                        if F_ORD < MAX_SCHEMA_FIELDS {
-                            seen_fields[F_ORD] = true;
-                        }
-                    }
-                }
-            }
-            comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                comptime if ar.env is .Some(env_key) {
-                    const ENV_F_TI: TypeInfo = @type_info_id(fld.ty_id);
-                    const ENV_F_NAME: str = ENV_F_TI.name;
-                    var env_inner_name = "";
-                    comptime if ENV_F_TI.kind is .Option(env_inner_id) {
-                        const ENV_INNER_TI: TypeInfo = @type_info_id(env_inner_id);
-                        env_inner_name = ENV_INNER_TI.name;
-                    }
-                    let is_borrowed_env: bool = ENV_F_NAME == "str"
-                        or ENV_F_NAME == "Path"
-                        or env_inner_name == "str"
-                        or env_inner_name == "Path";
-                    let is_arg_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
-                        else false;
-                    var raw_env = "";
-                    if not is_borrowed_env and not is_arg_seen {
-                        match env.get_var_buf(env_key, &mut env_buf) {
-                            .Ok(val) => {
-                                raw_env = val;
-                            },
-                            .Err(var_err) => {
-                                if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
-                                    return .Err(cli_err);
-                                }
-                            },
-                        }
-                    }
-                    if not raw_env.is_empty() {
-                        let f_raw_ptr: *mut u8 = unsafe {
-                            (&raw mut @field(out, fld)) as *mut u8
-                        };
-                        if parse_reflected_arg_field(
-                            f_raw_ptr,
-                            ENV_F_NAME,
-                            env_inner_name,
-                            raw_env,
-                            env_key,
-                            true,
-                        ) is .Err(_) {
-                            return .Err(
-                                .InvalidValue {
-                                    flag: env_key,
-                                    raw: "<env>",
-                                    reason: "invalid environment variable argument value",
-                                },
-                            );
-                        }
-                        if F_ORD < MAX_SCHEMA_FIELDS {
-                            seen_fields[F_ORD] = true;
-                        }
-                    }
-                }
-                comptime if ar.required {
-                    let is_req_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
-                        else true;
-                    if not is_req_seen {
-                        return .Err(
-                            .MissingRequiredArg {
-                                flag_or_pos: if ar.positional => ar.value_name else ar.long,
-                                help_hint: "pass --help for usage details",
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        return .Ok(out);
+        return parse_cli_struct_tokens[T, T](
+            raw_args,
+            HELP_STR,
+            cmd_ver,
+            override_help,
+            "pass --help for usage details",
+        );
     } else {
         const EN_INFO: EnumInfo = INFO.as_enum();
-        const ENUM_TAG_BYTES: usize = prim_tag_byte_size(EN_INFO.tag_ty);
-        var max_pay_align = 1_usize;
-        var has_payload = false;
-        comptime for var_item in EN_INFO.variants {
-            comptime if var_item.payload_ty_id is .Some(pay_id_l) {
-                has_payload = true;
-                const PAY_TI_L: TypeInfo = @type_info_id(pay_id_l);
-                let pay_align: usize = PAY_TI_L.alignment;
-                if pay_align > max_pay_align {
-                    max_pay_align = pay_align;
-                }
-            }
-        }
-        let layout_tag_bytes: usize = if not has_payload => INFO.size else ENUM_TAG_BYTES;
-        let layout_pay_off: usize = if not has_payload => INFO.size
-            else (layout_tag_bytes + max_pay_align - 1_usize) & ~(max_pay_align - 1_usize);
-
         if raw_args.len() <= 1_usize {
             return .Err(
                 .MissingRequiredArg {
@@ -3980,492 +3745,23 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
                     is_alias_match = tok == al_tok;
                 }
                 if tok == sub_attr.name or is_alias_match {
-                    comptime if var_info.payload_ty_id is .Some(pay_id) {
-                        comptime {
-                            @compile_assert(
-                                @size_of[T]() <= 512_usize,
-                                "CLI subcommand enum exceeds 512 B stack envelope",
-                            );
-                            @compile_assert(
-                                @align_of[T]() <= @align_of[u128](),
-                                "CLI subcommand enum alignment exceeds 16 B stack envelope",
-                            );
-                        }
-                        var raw_words: [u128; 32] = [0_u128; 32];
-                        let base_ptr = (&raw mut raw_words) as *mut u8;
-                        write_enum_tag_raw(base_ptr, layout_tag_bytes, var_info.discriminant);
-                        let pay_base: *mut u8 = unsafe {
-                            base_ptr.add(layout_pay_off)
-                        };
-                        const PAY_TI: TypeInfo = @type_info_id(pay_id);
-                        comptime if PAY_TI.kind is .Struct(_) {
-                            const PAY_ST: StructInfo = PAY_TI.as_struct();
-                            var sub_override_help: bool = override_help;
-                            comptime if PAY_TI.get_attr[CliCommandAttr]() is .Some(pay_ca) {
-                                if pay_ca.override_builtin_help {
-                                    sub_override_help = true;
-                                }
-                            }
-                            unsafe {
-                                @default_init(pay_base, pay_id);
-                            }
-
-                            let sub_args: &[str] = subslice_strs(raw_args, 1_usize, raw_args.len());
-                            var seen_fields: [bool; MAX_SCHEMA_FIELDS] = [false; MAX_SCHEMA_FIELDS];
-                            var pos_cursor = 0_usize;
-                            var sub_idx: usize = if sub_args.is_empty() => 0_usize else 1_usize;
-                            var passthrough_pos = false;
-
-                            while sub_idx < sub_args.len() {
-                                let sub_tok: str = sub_args[sub_idx];
-                                let sub_bytes: &[u8] = sub_tok.as_bytes();
-
-                                if not passthrough_pos and sub_tok == "--" {
-                                    passthrough_pos = true;
-                                    sub_idx += 1_usize;
-                                    continue;
-                                }
-                                if not passthrough_pos
-                                    and (sub_tok == "-h" or sub_tok == "--help")
-                                    and not sub_override_help {
-                                    return .Err(.HelpRequested(HELP_STR));
-                                }
-                                if not passthrough_pos
-                                    and (sub_tok == "-V" or sub_tok == "--version") {
-                                    return .Err(.VersionRequested(cmd_ver));
-                                }
-                                if not passthrough_pos
-                                    and (
-                                        sub_tok == "--completions"
-                                            or sub_tok.starts_with("--completions=")
-                                    ) {
-                                    return .Err(
-                                        resolve_completions_request[T](sub_args, sub_idx, sub_tok),
-                                    );
-                                }
-
-                                if not passthrough_pos and sub_tok.starts_with("--") {
-                                    let body: str = subslice_str(sub_tok, 2_usize, sub_tok.len());
-                                    var flag_name: str = body;
-                                    var inline_val: str? = .None;
-                                    if body.split_once("=") is .Some((key_part, val_part)) {
-                                        flag_name = key_part;
-                                        inline_val = .Some(val_part);
-                                    }
-
-                                    var matched = false;
-                                    comptime for fld in PAY_ST.fields {
-                                        const F_INFO: TypeInfo = @type_info_id(fld.ty_id);
-                                        const F_NAME: str = F_INFO.name;
-                                        var inner_name = "";
-                                        comptime if F_INFO.kind is .Option(inner_id) {
-                                            const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                                            inner_name = INNER_TI.name;
-                                        }
-                                        const F_ORD = fld.index as usize;
-                                        comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                                            let field_ptr: *mut u8 = unsafe {
-                                                pay_base.add(fld.byte_offset)
-                                            };
-                                            if flag_name == fl.long {
-                                                if inline_val is .Some(raw_inline) {
-                                                    parse_prim_field_from_cli_str(
-                                                        field_ptr,
-                                                        F_NAME,
-                                                        raw_inline,
-                                                        sub_tok,
-                                                        false,
-                                                    )?;
-                                                } else {
-                                                    toggle_reflected_flag(field_ptr, F_NAME, true);
-                                                }
-                                                if F_ORD < MAX_SCHEMA_FIELDS {
-                                                    seen_fields[F_ORD] = true;
-                                                }
-                                                matched = true;
-                                            } else if fl.negatable
-                                                and flag_name.starts_with("no-")
-                                                and subslice_str(flag_name, 3_usize, flag_name.len())
-                                                    == fl.long {
-                                                if inline_val is .Some(raw_inline) {
-                                                    return .Err(
-                                                        .InvalidValue {
-                                                            flag: sub_tok,
-                                                            raw: raw_inline,
-                                                            reason: "negated flag does not accept an inline value",
-                                                        },
-                                                    );
-                                                }
-                                                toggle_reflected_flag(field_ptr, F_NAME, false);
-                                                if F_ORD < MAX_SCHEMA_FIELDS {
-                                                    seen_fields[F_ORD] = true;
-                                                }
-                                                matched = true;
-                                            }
-                                        }
-                                        comptime if fld.get_attr[ArgAttr]() is .Some(ar)
-                                            and not ar.positional {
-                                            let arg_ptr: *mut u8 = unsafe {
-                                                pay_base.add(fld.byte_offset)
-                                            };
-                                            if flag_name == ar.long {
-                                                var val_str = "";
-                                                if inline_val is .Some(v_part) {
-                                                    val_str = v_part;
-                                                } else {
-                                                    sub_idx += 1_usize;
-                                                    if sub_idx < sub_args.len() {
-                                                        val_str = sub_args[sub_idx];
-                                                    } else {
-                                                        return .Err(
-                                                            .MissingFlagValue {
-                                                                flag: sub_tok,
-                                                                value_name: ar.value_name,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                                parse_reflected_arg_field(
-                                                    arg_ptr,
-                                                    F_NAME,
-                                                    inner_name,
-                                                    val_str,
-                                                    sub_tok,
-                                                    false,
-                                                )?;
-                                                if F_ORD < MAX_SCHEMA_FIELDS {
-                                                    seen_fields[F_ORD] = true;
-                                                }
-                                                matched = true;
-                                            }
-                                        }
-                                    }
-                                    if not matched {
-                                        var stripped: str = flag_name;
-                                        if flag_name.starts_with("no-") {
-                                            stripped = subslice_str(
-                                                flag_name,
-                                                3_usize,
-                                                flag_name.len(),
-                                            );
-                                        }
-                                        let eff_max: u8 = if stripped.len() <= 3_usize => 1_u8
-                                            else MAX_TYPO_DIST;
-                                        var best_dist: u8 = eff_max +| 1_u8;
-                                        var best_sug: str? = .None;
-                                        if not stripped.is_empty()
-                                            and stripped.len() <= MAX_FLAG_LEN {
-                                            comptime for fld in PAY_ST.fields {
-                                                comptime if fld.get_attr[FlagAttr]() is .Some(fl)
-                                                    and not fl.hidden {
-                                                    let dist: u8 = damerau_levenshtein_osa(
-                                                        stripped,
-                                                        fl.long,
-                                                        max_dist: eff_max,
-                                                    );
-                                                    if dist < best_dist {
-                                                        best_dist = dist;
-                                                        best_sug = .Some(fl.long);
-                                                    }
-                                                }
-                                                comptime if fld.get_attr[ArgAttr]() is .Some(ar)
-                                                    and not ar.positional {
-                                                    let dist: u8 = damerau_levenshtein_osa(
-                                                        stripped,
-                                                        ar.long,
-                                                        max_dist: eff_max,
-                                                    );
-                                                    if dist < best_dist {
-                                                        best_dist = dist;
-                                                        best_sug = .Some(ar.long);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        return .Err(
-                                            .UnknownFlag { token: sub_tok, suggestion: best_sug },
-                                        );
-                                    }
-                                    sub_idx += 1_usize;
-                                    continue;
-                                }
-
-                                if not passthrough_pos
-                                    and sub_bytes.len() >= 2_usize
-                                    and sub_bytes[0] == b'-' {
-                                    var cluster_i = 1_usize;
-                                    while cluster_i < sub_bytes.len() {
-                                        if sub_bytes[cluster_i] >= 0x80_u8 {
-                                            return .Err(
-                                                .UnknownFlag { token: sub_tok, suggestion: .None },
-                                            );
-                                        }
-                                        let ch = sub_bytes[cluster_i] as char;
-                                        if ch == 'h' and not sub_override_help {
-                                            return .Err(.HelpRequested(HELP_STR));
-                                        }
-                                        if ch == 'V' {
-                                            return .Err(.VersionRequested(cmd_ver));
-                                        }
-
-                                        var short_matched = false;
-                                        comptime for fld in PAY_ST.fields {
-                                            const F_INFO: TypeInfo = @type_info_id(fld.ty_id);
-                                            const F_NAME: str = F_INFO.name;
-                                            var inner_name = "";
-                                            comptime if F_INFO.kind is .Option(inner_id) {
-                                                const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                                                inner_name = INNER_TI.name;
-                                            }
-                                            const F_ORD = fld.index as usize;
-                                            comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                                                comptime if fl.short is .Some(sc) {
-                                                    if ch == sc {
-                                                        let f_ptr: *mut u8 = unsafe {
-                                                            pay_base.add(fld.byte_offset)
-                                                        };
-                                                        toggle_reflected_flag(f_ptr, F_NAME, true);
-                                                        if F_ORD < MAX_SCHEMA_FIELDS {
-                                                            seen_fields[F_ORD] = true;
-                                                        }
-                                                        short_matched = true;
-                                                    }
-                                                }
-                                            }
-                                            comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                                                comptime if ar.short is .Some(sc) {
-                                                    if ch == sc {
-                                                        let a_ptr: *mut u8 = unsafe {
-                                                            pay_base.add(fld.byte_offset)
-                                                        };
-                                                        let rest: str = subslice_str(
-                                                            sub_tok,
-                                                            cluster_i + 1_usize,
-                                                            sub_tok.len(),
-                                                        );
-                                                        var val_str = "";
-                                                        if not rest.is_empty() {
-                                                            val_str = rest;
-                                                            if rest.starts_with("=") {
-                                                                val_str = subslice_str(
-                                                                    rest,
-                                                                    1_usize,
-                                                                    rest.len(),
-                                                                );
-                                                            }
-                                                        } else {
-                                                            sub_idx += 1_usize;
-                                                            if sub_idx < sub_args.len() {
-                                                                val_str = sub_args[sub_idx];
-                                                            } else {
-                                                                return .Err(
-                                                                    .MissingFlagValue {
-                                                                        flag: sub_tok,
-                                                                        value_name: ar.value_name,
-                                                                    },
-                                                                );
-                                                            }
-                                                        }
-                                                        parse_reflected_arg_field(
-                                                            a_ptr,
-                                                            F_NAME,
-                                                            inner_name,
-                                                            val_str,
-                                                            sub_tok,
-                                                            false,
-                                                        )?;
-                                                        if F_ORD < MAX_SCHEMA_FIELDS {
-                                                            seen_fields[F_ORD] = true;
-                                                        }
-                                                        short_matched = true;
-                                                        cluster_i = sub_bytes.len();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if not short_matched {
-                                            return .Err(
-                                                .UnknownFlag { token: sub_tok, suggestion: .None },
-                                            );
-                                        }
-                                        cluster_i += 1_usize;
-                                    }
-                                    sub_idx += 1_usize;
-                                    continue;
-                                }
-
-                                var pos_matched = false;
-                                var cur_pos_slot = 0_usize;
-                                comptime for fld in PAY_ST.fields {
-                                    const F_INFO: TypeInfo = @type_info_id(fld.ty_id);
-                                    const F_NAME: str = F_INFO.name;
-                                    var inner_name = "";
-                                    comptime if F_INFO.kind is .Option(inner_id) {
-                                        const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                                        inner_name = INNER_TI.name;
-                                    }
-                                    const F_ORD = fld.index as usize;
-                                    comptime if fld.get_attr[ArgAttr]() is .Some(ar)
-                                        and ar.positional {
-                                        if cur_pos_slot == pos_cursor {
-                                            let p_ptr: *mut u8 = unsafe {
-                                                pay_base.add(fld.byte_offset)
-                                            };
-                                            parse_reflected_arg_field(
-                                                p_ptr,
-                                                F_NAME,
-                                                inner_name,
-                                                sub_tok,
-                                                ar.value_name,
-                                                false,
-                                            )?;
-                                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                                seen_fields[F_ORD] = true;
-                                            }
-                                            pos_matched = true;
-                                        }
-                                        cur_pos_slot += 1_usize;
-                                    }
-                                }
-                                if not pos_matched {
-                                    return .Err(.UnexpectedPositional { token: sub_tok });
-                                }
-                                pos_cursor += 1_usize;
-                                sub_idx += 1_usize;
-                            }
-
-                            var sub_env_buf: [u8; 256] = [0; 256];
-                            comptime for fld in PAY_ST.fields {
-                                const F_INFO: TypeInfo = @type_info_id(fld.ty_id);
-                                const F_NAME: str = F_INFO.name;
-                                var inner_name = "";
-                                comptime if F_INFO.kind is .Option(inner_id) {
-                                    const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                                    inner_name = INNER_TI.name;
-                                }
-                                const F_ORD = fld.index as usize;
-                                comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                                    comptime if fl.env is .Some(env_key) {
-                                        let is_flag_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS {
-                                            seen_fields[F_ORD]
-                                        } else {
-                                            false
-                                        };
-                                        var raw_env = "";
-                                        if not is_flag_seen {
-                                            match env.get_var_buf(env_key, &mut sub_env_buf) {
-                                                .Ok(val) => {
-                                                    raw_env = val;
-                                                },
-                                                .Err(var_err) => {
-                                                    if classify_cli_env_error(env_key, var_err) is .Some(
-                                                        cli_err,
-                                                    ) {
-                                                        return .Err(cli_err);
-                                                    }
-                                                },
-                                            }
-                                        }
-                                        if not raw_env.is_empty() {
-                                            let fl_ptr: *mut u8 = unsafe {
-                                                pay_base.add(fld.byte_offset)
-                                            };
-                                            if parse_prim_field_from_cli_str(
-                                                fl_ptr,
-                                                F_NAME,
-                                                raw_env,
-                                                env_key,
-                                                true,
-                                            ) is .Err(_) {
-                                                return .Err(
-                                                    .InvalidValue {
-                                                        flag: env_key,
-                                                        raw: "<env>",
-                                                        reason: "invalid environment variable flag value",
-                                                    },
-                                                );
-                                            }
-                                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                                seen_fields[F_ORD] = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                                    comptime if ar.env is .Some(env_key) {
-                                        let is_borrowed_env: bool = F_NAME == "str"
-                                            or F_NAME == "Path"
-                                            or inner_name == "str"
-                                            or inner_name == "Path";
-                                        let is_arg_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS {
-                                            seen_fields[F_ORD]
-                                        } else {
-                                            false
-                                        };
-                                        var raw_env = "";
-                                        if not is_borrowed_env and not is_arg_seen {
-                                            match env.get_var_buf(env_key, &mut sub_env_buf) {
-                                                .Ok(val) => {
-                                                    raw_env = val;
-                                                },
-                                                .Err(var_err) => {
-                                                    if classify_cli_env_error(env_key, var_err) is .Some(
-                                                        cli_err,
-                                                    ) {
-                                                        return .Err(cli_err);
-                                                    }
-                                                },
-                                            }
-                                        }
-                                        if not raw_env.is_empty() {
-                                            let ar_ptr: *mut u8 = unsafe {
-                                                pay_base.add(fld.byte_offset)
-                                            };
-                                            if parse_reflected_arg_field(
-                                                ar_ptr,
-                                                F_NAME,
-                                                inner_name,
-                                                raw_env,
-                                                env_key,
-                                                true,
-                                            ) is .Err(_) {
-                                                return .Err(
-                                                    .InvalidValue {
-                                                        flag: env_key,
-                                                        raw: "<env>",
-                                                        reason: "invalid environment variable argument value",
-                                                    },
-                                                );
-                                            }
-                                            if F_ORD < MAX_SCHEMA_FIELDS {
-                                                seen_fields[F_ORD] = true;
-                                            }
-                                        }
-                                    }
-                                    comptime if ar.required {
-                                        let was_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS {
-                                            seen_fields[F_ORD]
-                                        } else {
-                                            true
-                                        };
-                                        if not was_seen {
-                                            return .Err(
-                                                .MissingRequiredArg {
-                                                    flag_or_pos: if ar.positional => ar.value_name
-                                                        else ar.long,
-                                                    help_hint: "pass --help for subcommand usage details",
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
+                    comptime if not var_info.is_unit() {
+                        const PAY_TI: TypeInfo = @type_info_id(var_info.payload_ty_id);
+                        var sub_override_help: bool = override_help;
+                        comptime if PAY_TI.get_attr[CliCommandAttr]() is .Some(pay_ca) {
+                            if pay_ca.override_builtin_help {
+                                sub_override_help = true;
                             }
                         }
-                        return .Ok(
-                            unsafe {
-                                @ptr_read(base_ptr as *T)
-                            },
-                        );
+                        type PayTy = @Type(var_info.payload_ty_id);
+                        let pay: PayTy = parse_cli_struct_tokens[PayTy, T](
+                            subslice_strs(raw_args, 1_usize, raw_args.len()),
+                            HELP_STR,
+                            cmd_ver,
+                            sub_override_help,
+                            "pass --help for subcommand usage details",
+                        )?;
+                        return .Ok(@variant_init[T, var_info.index](own pay));
                     } else {
                         if 2_usize < raw_args.len() {
                             let extra_tok: str = raw_args[2_usize];
@@ -4486,9 +3782,7 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
                             }
                             return .Err(.UnexpectedPositional { token: extra_tok });
                         }
-                        return .Ok(
-                            make_fieldless_enum_from_disc[T](layout_tag_bytes, var_info.discriminant),
-                        );
+                        return .Ok(@variant_init[T, var_info.index]());
                     }
                 }
             }
@@ -4527,11 +3821,11 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
     var os_len = 0_usize;
     {
         let raw_os_args: &[str] = env.args_in(&mut arena.*);
-        os_addr = raw_os_args.as_ptr() as usize;
+        os_addr = raw_os_args.as_ptr().addr();
         os_len = raw_os_args.len();
     }
     let os_args: &[str] = unsafe {
-        @slice_from_raw_parts(os_addr as *str, os_len)
+        @slice_from_raw_parts((*str).from_addr(os_addr), os_len)
     };
     const ARGS_TI: TypeInfo = @type_info[T]();
     var override_help = false;
@@ -4540,74 +3834,25 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
     }
 
     comptime if ARGS_TI.kind is .Struct(_) {
-        const ARGS_ST: StructInfo = ARGS_TI.as_struct();
-        var specs = @default_init[[CliEnvFieldSpec; MAX_SCHEMA_FIELDS]]();
-        var spec_count = 0_usize;
-        comptime for fld in ARGS_ST.fields {
-            const F_ORD = fld.index as usize;
-            const F_TI: TypeInfo = @type_info_id(fld.ty_id);
-            var inner_name = "";
-            comptime if F_TI.kind is .Option(inner_id) {
-                const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                inner_name = INNER_TI.name;
-            }
-            let is_borrowed_ty: bool = F_TI.name == "str"
-                or F_TI.name == "Path"
-                or inner_name == "str"
-                or inner_name == "Path";
-            var short_ch = '\0';
-            var long_name = "";
-            var env_key = "";
-            var takes_value = false;
-            var is_pos = false;
-            var is_neg = false;
-            comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                long_name = fl.long;
-                is_neg = fl.negatable;
-                comptime if fl.short is .Some(sc) {
-                    short_ch = sc;
-                }
-                comptime if fl.env is .Some(ek) {
-                    env_key = ek;
-                }
-            }
-            comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                long_name = ar.long;
-                takes_value = true;
-                is_pos = ar.positional;
-                comptime if ar.short is .Some(sc) {
-                    short_ch = sc;
-                }
-                comptime if ar.env is .Some(ek) {
-                    env_key = ek;
-                }
-            }
-            if F_ORD < MAX_SCHEMA_FIELDS {
-                specs[F_ORD] = CliEnvFieldSpec {
-                    short_ch,
-                    long_name,
-                    env_key,
-                    takes_value,
-                    is_positional: is_pos,
-                    is_negatable: is_neg,
-                    needs_arena_env: takes_value and is_borrowed_ty,
-                };
-                spec_count = F_ORD + 1_usize;
-            }
-        }
+        let (specs, spec_count) = collect_cli_env_specs[T]();
+        let spec_slice: &[CliEnvFieldSpec] = if spec_count <= specs.len() {
+            specs[0_usize..spec_count]
+        } else {
+            &specs
+        };
         let (mat_addr, mat_len) = detach_arena_vec_span(
             own materialize_arena_argv(
                 &mut arena.*,
                 os_args,
                 1_usize,
-                specs[0_usize..spec_count],
+                spec_slice,
                 override_help,
             ),
         );
         if mat_len > 0_usize {
             return parse_from_slice[T](
                 unsafe {
-                    @slice_from_raw_parts(mat_addr as *str, mat_len)
+                    @slice_from_raw_parts((*str).from_addr(mat_addr), mat_len)
                 },
             );
         }
@@ -4623,83 +3868,38 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
                         is_alias = sub_tok == al_tok;
                     }
                     if sub_tok == sub_attr.name or is_alias {
-                        comptime if var_info.payload_ty_id is .Some(pay_id) {
-                            const PAY_TI: TypeInfo = @type_info_id(pay_id);
+                        comptime if not var_info.is_unit() {
+                            const PAY_TI: TypeInfo = @type_info_id(var_info.payload_ty_id);
                             comptime if PAY_TI.kind is .Struct(_) {
-                                const PAY_ST: StructInfo = PAY_TI.as_struct();
                                 var sub_override: bool = override_help;
                                 comptime if PAY_TI.get_attr[CliCommandAttr]() is .Some(pay_ca) {
                                     if pay_ca.override_builtin_help {
                                         sub_override = true;
                                     }
                                 }
-                                var specs = @default_init[[CliEnvFieldSpec; MAX_SCHEMA_FIELDS]]();
-                                var spec_count = 0_usize;
-                                comptime for fld in PAY_ST.fields {
-                                    const F_ORD = fld.index as usize;
-                                    const F_TI: TypeInfo = @type_info_id(fld.ty_id);
-                                    var inner_name = "";
-                                    comptime if F_TI.kind is .Option(inner_id) {
-                                        const INNER_TI: TypeInfo = @type_info_id(inner_id);
-                                        inner_name = INNER_TI.name;
-                                    }
-                                    let is_borrowed_ty: bool = F_TI.name == "str"
-                                        or F_TI.name == "Path"
-                                        or inner_name == "str"
-                                        or inner_name == "Path";
-                                    var short_ch = '\0';
-                                    var long_name = "";
-                                    var env_key = "";
-                                    var takes_value = false;
-                                    var is_pos = false;
-                                    var is_neg = false;
-                                    comptime if fld.get_attr[FlagAttr]() is .Some(fl) {
-                                        long_name = fl.long;
-                                        is_neg = fl.negatable;
-                                        comptime if fl.short is .Some(sc) {
-                                            short_ch = sc;
-                                        }
-                                        comptime if fl.env is .Some(ek) {
-                                            env_key = ek;
-                                        }
-                                    }
-                                    comptime if fld.get_attr[ArgAttr]() is .Some(ar) {
-                                        long_name = ar.long;
-                                        takes_value = true;
-                                        is_pos = ar.positional;
-                                        comptime if ar.short is .Some(sc) {
-                                            short_ch = sc;
-                                        }
-                                        comptime if ar.env is .Some(ek) {
-                                            env_key = ek;
-                                        }
-                                    }
-                                    if F_ORD < MAX_SCHEMA_FIELDS {
-                                        specs[F_ORD] = CliEnvFieldSpec {
-                                            short_ch,
-                                            long_name,
-                                            env_key,
-                                            takes_value,
-                                            is_positional: is_pos,
-                                            is_negatable: is_neg,
-                                            needs_arena_env: takes_value and is_borrowed_ty,
-                                        };
-                                        spec_count = F_ORD + 1_usize;
-                                    }
-                                }
+                                type PayTy = @Type(var_info.payload_ty_id);
+                                let (specs, spec_count) = collect_cli_env_specs[PayTy]();
+                                let spec_slice: &[CliEnvFieldSpec] = if spec_count <= specs.len() {
+                                    specs[0_usize..spec_count]
+                                } else {
+                                    &specs
+                                };
                                 let (sub_mat_addr, sub_mat_len) = detach_arena_vec_span(
                                     own materialize_arena_argv(
                                         &mut arena.*,
                                         os_args,
                                         2_usize,
-                                        specs[0_usize..spec_count],
+                                        spec_slice,
                                         sub_override,
                                     ),
                                 );
                                 if sub_mat_len > 0_usize {
                                     return parse_from_slice[T](
                                         unsafe {
-                                            @slice_from_raw_parts(sub_mat_addr as *str, sub_mat_len)
+                                            @slice_from_raw_parts(
+                                                (*str).from_addr(sub_mat_addr),
+                                                sub_mat_len,
+                                            )
                                         },
                                     );
                                 }
@@ -4812,7 +4012,7 @@ pub fn write_cli_error(
             out.print(f" help: {reason}\n")?;
         },
     }
-    .Ok(())
+    return .Ok(());
 }
 
 // -------- Unified Diff, Patcher, Table, Diag & Spinner --------
@@ -5021,16 +4221,16 @@ pub fn render_unified_diff(
     border_style.write_styled(&mut out.*, glyphs.CORNER_BL, caps: caps)?;
     border_style.write_styled(&mut out.*, glyphs.HORIZ, caps: caps)?;
     border_style.write_styled(&mut out.*, glyphs.HORIZ, caps: caps)?;
-    out.write_byte(b'\n')
+    return out.write_byte(b'\n');
 }
 
 impl TransactionalPatcher {
     /| Creates an empty `TransactionalPatcher` backed by `arena`.
     pub fn new(arena: &mut Arena, /): Self {
-        Self {
+        return Self {
             arena_ptr: &raw mut arena.*,
             staged: Vec[StagedFileEdits].new(),
-        }
+        };
     }
 
     /| Validates that `edits` are sorted and non-overlapping, then stages a deep arena copy for `file_path`.
@@ -5100,7 +4300,7 @@ impl TransactionalPatcher {
                 edits: copied_edits,
             },
         );
-        .Ok(())
+        return .Ok(());
     }
 
     /| Applies sorted, non-overlapping `edits` to `source` in a single `arena` allocation, verifying UTF-8 boundaries.
@@ -5125,7 +4325,7 @@ impl TransactionalPatcher {
                 return .Err(
                     .OutOfBoundsEdit {
                         end_byte: edit.end_byte,
-                        source_len: src_len as u32,
+                        source_len: src_len as| u32,
                     },
                 );
             }
@@ -5136,12 +4336,12 @@ impl TransactionalPatcher {
                 return .Err(.InvalidUtf8Boundary { offset: edit.end_byte });
             }
             let shrunk_len: usize = total_out -| (end_u -| start_u);
-            if shrunk_len > (isize.MAX as usize)
-                or edit.replacement.len() > (isize.MAX as usize) -| shrunk_len {
+            if shrunk_len > (isize.MAX as% usize)
+                or edit.replacement.len() > (isize.MAX as% usize) -| shrunk_len {
                 return .Err(
                     .OutOfBoundsEdit {
                         end_byte: edit.end_byte,
-                        source_len: if src_len > (u32.MAX as usize) => u32.MAX else src_len as u32,
+                        source_len: src_len as| u32,
                     },
                 );
             }
@@ -5189,11 +4389,11 @@ impl TransactionalPatcher {
             src_cursor += 1_usize;
         }
 
-        .Ok(
+        return .Ok(
             unsafe {
                 @str_from_utf8_unchecked(out_buf)
             },
-        )
+        );
     }
 
     /| Previews a monochrome unified diff between `old_src` and `new_src` by delegating to `render_unified_diff`.
@@ -5214,14 +4414,14 @@ impl TransactionalPatcher {
         },
     ): unit!IoError {
         _ = self;
-        render_unified_diff(
+        return render_unified_diff(
             &mut out.*,
             file_path,
             old_src,
             new_src,
             context_lines: context_lines,
             caps: caps,
-        )
+        );
     }
 
     /| Validates and materializes all staged patches in memory before publishing each file via `cx.fs.write_atomic`.
@@ -5253,7 +4453,7 @@ impl TransactionalPatcher {
             fs.write_atomic(Path.new(target_path), content.as_bytes())?;
             wi += 1_usize;
         }
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -5458,7 +4658,7 @@ pub fn render_box_table(
         bi += 1_usize;
     }
     write_str(&mut out.*, glyphs.CORNER_BR)?;
-    out.write_byte(b'\n')
+    return out.write_byte(b'\n');
 }
 
 /| Streams a multi-span monochrome diagnostic with `8`-lane non-crossing vertical bridges and `0` heap allocations.
@@ -5572,7 +4772,7 @@ pub fn render_diagnostic(
             if labeled.span.end_line > labeled.span.start_line and used_lanes < MAX_MULTILINE_LANES {
                 lanes[used_lanes] = BridgeLane {
                     is_active: true,
-                    span_idx: sp_i as u16,
+                    span_idx: sp_i as% u16,
                     end_line: labeled.span.end_line,
                     is_primary: labeled.is_primary,
                 };
@@ -5751,7 +4951,7 @@ pub fn render_diagnostic(
         out.print(f" {bullet_glyph} note: {notes[note_i]}\n")?;
         note_i += 1_usize;
     }
-    if report.help is .Some(help_text) {
+    return if report.help is .Some(help_text) {
         let help_style: Style = severity_style(.Help);
         gutter_style.write_styled(&mut out.*, glyphs.CORNER_BL, caps: caps)?;
         gutter_style.write_styled(&mut out.*, glyphs.HORIZ, caps: caps)?;
@@ -5763,7 +4963,7 @@ pub fn render_diagnostic(
         gutter_style.write_styled(&mut out.*, glyphs.HORIZ, caps: caps)?;
         gutter_style.write_styled(&mut out.*, glyphs.HORIZ, caps: caps)?;
         out.write_byte(b'\n')
-    }
+    };
 }
 
 impl ProgressSpinner {
@@ -5771,14 +4971,14 @@ impl ProgressSpinner {
     @no_alloc @no_panic
     pub fn start(caps: TermCaps, /): Self {
         let now = Instant.now();
-        Self {
+        return Self {
             caps,
             frame_idx: 0_u8,
             started_at: now,
             last_draw: now,
             has_drawn: false,
             is_active: true,
-        }
+        };
     }
 
     /| Advances the Braille spinner on interactive TTYs at `>= 80 ms` cadence inside `DECSET 2026`.
@@ -5842,7 +5042,7 @@ impl ProgressSpinner {
         self.frame_idx = (self.frame_idx +% 1_u8) % 10_u8;
         self.last_draw = now;
         self.has_drawn = true;
-        .Ok(())
+        return .Ok(());
     }
 
     /| Clears any transient TTY spinner frame and emits the final `✓`/`✗` summary line.
@@ -5888,7 +5088,7 @@ impl ProgressSpinner {
             badge_style.write_styled(&mut out.*, badge, caps: self.caps)?;
             out.print(f" {summary}\n")?;
         }
-        out.flush()
+        return out.flush();
     }
 }
 
@@ -5898,22 +5098,20 @@ impl ProgressSpinner {
 @cli_command(name: "corex-demo", version: "0.2.0", about: "Demo zero-alloc CLI")
 struct DemoBuildOpts {
     /| Toggleable ANSI color switch (`--[no-]color`, `-c`).
-    @flag(short: .Some('c'), long: "color", help: "Enable ANSI colors", negatable: true)
+    @flag(short: 'c', long: "color", help: "Enable ANSI colors", negatable: true)
     color: bool = true,
     /| Worker thread count (`-j`, `--jobs`, `COREX_TEST_JOBS`).
-    @arg(short: .Some('j'), long: "jobs", value_name: "N", help: "Worker count", env: .Some(
-        "COREX_TEST_JOBS",
-    ))
+    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker count", env: "COREX_TEST_JOBS")
     jobs: u16 = 4,
     /| Optional output path (`-o`, `--output`).
-    @arg(short: .Some('o'), long: "output", value_name: "PATH", help: "Output artifact path")
+    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output artifact path")
     output: Path? = .None,
     /| Quiet mode switch (`-q`, `--quiet`).
-    @flag(short: .Some('q'), long: "quiet", help: "Suppress non-error output")
+    @flag(short: 'q', long: "quiet", help: "Suppress non-error output")
     quiet: bool = false,
     /| Countable verbosity level (`-v`, `--verbose`).
-    @flag(short: .Some('v'), long: "verbose", help: "Verbosity count")
-    verbose: u8 = 0 as u8,
+    @flag(short: 'v', long: "verbose", help: "Verbosity count")
+    verbose: u8 = 0,
     /| Required positional entry file (`<INPUT>`).
     @arg(value_name: "INPUT", help: "Entry source file", positional: true, required: true)
     input: str = "",
@@ -5924,16 +5122,16 @@ struct DemoBuildOpts {
 @cli_command(name: "corex-sub", version: "0.2.0", about: "Subcommand router demo")
 enum DemoSubCmd: u8 {
     /| Statistical benchmark subcommand (`bench`, `b`).
-    @cli_subcommand(name: "bench", alias: .Some("b"), about: "Run MAD benchmarks")
+    @cli_subcommand(name: "bench", alias: "b", about: "Run MAD benchmarks")
     Bench = 0,
     /| Workspace build subcommand (`build`).
     @cli_subcommand(name: "build", about: "Compile workspace")
     Build = 1,
     /| Fast check subcommand (`check`, `c`).
-    @cli_subcommand(name: "check", alias: .Some("c"), about: "Type-check and SAST verify")
+    @cli_subcommand(name: "check", alias: "c", about: "Type-check and SAST verify")
     Check = 2,
     /| Test runner subcommand (`test`, `t`).
-    @cli_subcommand(name: "test", alias: .Some("t"), about: "Execute test suite")
+    @cli_subcommand(name: "test", alias: "t", about: "Execute test suite")
     Test = 3,
 }
 
@@ -5941,21 +5139,17 @@ enum DemoSubCmd: u8 {
 @derive(Copy, Equatable, Clone, Debug)
 struct DemoRunPayload {
     /| Release optimization flag (`-r`, `--release`, `COREX_TEST_RUN_REL`).
-    @flag(short: .Some('r'), long: "release", help: "Optimize binary", env: .Some(
-        "COREX_TEST_RUN_REL",
-    ), negatable: true,)
+    @flag(short: 'r', long: "release", help: "Optimize binary", env: "COREX_TEST_RUN_REL", negatable: true,)
     release: bool = false,
     /| 128-bit execution trace seed (`-s`, `--seed128`) exercising `16 B`-aligned payload storage.
-    @arg(short: .Some('s'), long: "seed128", value_name: "SEED", help: "128-bit seed")
+    @arg(short: 's', long: "seed128", value_name: "SEED", help: "128-bit seed")
     seed128: u128 = 0,
     /| Execution thread limit (`-t`, `--threads`, `COREX_TEST_RUN_THREADS`).
-    @arg(short: .Some('t'), long: "threads", value_name: "N", help: "Worker threads", env: .Some(
-        "COREX_TEST_RUN_THREADS",
-    ),)
+    @arg(short: 't', long: "threads", value_name: "N", help: "Worker threads", env: "COREX_TEST_RUN_THREADS",)
     threads: u32 = 0,
     /| Countable verbosity switch (`-v`, `--verbose`) supporting `--verbose=<N>`.
-    @flag(short: .Some('v'), long: "verbose", help: "Verbosity count")
-    verbose: u8 = 0 as u8,
+    @flag(short: 'v', long: "verbose", help: "Verbosity count")
+    verbose: u8 = 0,
     /| Required positional script target (`<SCRIPT>`).
     @arg(value_name: "SCRIPT", help: "Target script", positional: true, required: true)
     script: str = "",
@@ -5966,12 +5160,10 @@ struct DemoRunPayload {
 @cli_command(name: "corex-env", version: "0.4.0", about: "Arena env fallback demo")
 struct DemoEnvArgsOpts {
     /| Optional output path (`-o`, `--output`, `COREX_TEST_OUT_PATH`).
-    @arg(short: .Some('o'), long: "output", value_name: "PATH", help: "Output path", env: .Some(
-        "COREX_TEST_OUT_PATH",
-    ),)
+    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output path", env: "COREX_TEST_OUT_PATH",)
     output: Path? = .None,
     /| Required positional input (`<INPUT>`, `COREX_TEST_POS_INPUT`).
-    @arg(value_name: "INPUT", help: "Entry source", env: .Some("COREX_TEST_POS_INPUT"), positional: true, required: true,)
+    @arg(value_name: "INPUT", help: "Entry source", env: "COREX_TEST_POS_INPUT", positional: true, required: true,)
     input: str = "",
 }
 
@@ -5983,7 +5175,7 @@ enum DemoRichCmd {
     @cli_subcommand(name: "clean", about: "Remove build directory")
     Clean,
     /| Compile and execute script (`run`, `r`).
-    @cli_subcommand(name: "run", alias: .Some("r"), about: "Execute script")
+    @cli_subcommand(name: "run", alias: "r", about: "Execute script")
     Run(DemoRunPayload),
 }
 
@@ -6066,6 +5258,7 @@ test "cli subcommands payload_variants help version completions and cli_error io
     let args_alias: [str; 2] = ["corex-sub", "c"];
     if parse_from_slice[DemoSubCmd](&args_alias) is .Ok(cmd) {
         assert(cmd == .Check);
+        assert(@variant_tag(&cmd) == 2_u32);
     } else {
         assert(false);
     }
@@ -6086,15 +5279,20 @@ test "cli subcommands payload_variants help version completions and cli_error io
         "hello.cx",
     ];
     if parse_from_slice[DemoRichCmd](&rich_args) is .Ok(rich_cmd) {
-        match rich_cmd {
-            .Run(payload) => {
-                assert(payload.release);
-                assert(payload.seed128 == ((1_u128 << 80_u128) | 1_u128));
-                assert(payload.threads == 12_u32);
-                assert(payload.verbose == 3_u8);
-                assert(payload.script == "hello.cx");
-            },
-            .Clean => assert(false),
+        assert(@variant_tag(&rich_cmd) == 1_u32);
+        if @variant_field[1, 0](&rich_cmd) is .Some(pay_ref) {
+            assert(pay_ref.threads == 12_u32);
+        } else {
+            assert(false);
+        }
+        if @variant_extract[1](own rich_cmd) is .Ok(payload) {
+            assert(payload.release);
+            assert(payload.seed128 == ((1_u128 << 80_u128) | 1_u128));
+            assert(payload.threads == 12_u32);
+            assert(payload.verbose == 3_u8);
+            assert(payload.script == "hello.cx");
+        } else {
+            assert(false);
         }
     } else {
         assert(false);

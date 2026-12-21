@@ -1961,13 +1961,13 @@ pub extern "C" fn win32_cert_close_store(cert_store: *mut opaque, flags: u32): i
 /| Safe wrapper writing `text` to standard output in binary mode (`fd = 1`).
 @inline @no_alloc
 pub fn write_stdout(text: str): isize {
-    @sys_write(STDOUT_FD, text)
+    return @sys_write(STDOUT_FD, text);
 }
 
 /| Safe wrapper writing `text` to standard error in binary mode (`fd = 2`).
 @inline @no_alloc
 pub fn write_stderr(text: str): isize {
-    @sys_write(STDERR_FD, text)
+    return @sys_write(STDERR_FD, text);
 }
 
 /| Safe wrapper terminating the process with `status_code`.

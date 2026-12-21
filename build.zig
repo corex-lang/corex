@@ -469,16 +469,22 @@ pub fn build(builder: *std.Build) void {
         "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 16 heavy fuzzers)",
     ).dependOn(&builder.addRunArtifact(fast_tests).step);
 
-    // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`, stripped of `.pdb` bloat):
+    // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`; omit COFF `-fstrip` on Windows):
     const bench_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
-    const bench_corex_mod = builder.createModule(.{
-        .root_source_file = builder.path("stage0/src/root.zig"),
-        .target = target,
-        .optimize = bench_optimize,
-        .strip = true,
-    });
-    bench_corex_mod.addOptions("build_options", build_options);
-    configureLlvmBridgeForModule(builder, bench_corex_mod, llvm_prefix_opt);
+    const is_windows_target = target.result.os.tag == .windows;
+    const bench_corex_mod = if (bench_optimize == optimize and is_windows_target)
+        corex_mod
+    else blk_bench: {
+        const created_bench_mod = builder.createModule(.{
+            .root_source_file = builder.path("stage0/src/root.zig"),
+            .target = target,
+            .optimize = bench_optimize,
+            .strip = !is_windows_target,
+        });
+        created_bench_mod.addOptions("build_options", build_options);
+        configureLlvmBridgeForModule(builder, created_bench_mod, llvm_prefix_opt);
+        break :blk_bench created_bench_mod;
+    };
     const bench0_exe_mod = builder.createModule(.{
         .root_source_file = builder.path("bench/suites/phase0_bench.zig"),
         .target = target,

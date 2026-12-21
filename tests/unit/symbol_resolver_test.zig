@@ -691,12 +691,12 @@ test "test_phase111c_w0402_exempts_positional_trait_impl_params_and_flags_locals
         \\impl CustomFmt for Metric {
         \\    pub fn render(&self, spec: FmtSpec): u32 {
         \\        let unused_local = 7_u32;
-        \\        self.count
+        \\        return self.count;
         \\    }
         \\}
         \\impl Metric {
         \\    pub fn inherent_render(&self, unused_param: FmtSpec): u32 {
-        \\        self.count
+        \\        return self.count;
         \\    }
         \\}
     ;
@@ -732,7 +732,7 @@ test "test_phase111c_w0402_exempts_positional_trait_impl_params_and_flags_locals
                 \\use ./traits;
                 \\pub fn hash_once[D: traits.Digest](state: &mut D, value: u64): u64 {
                 \\    state.write_word(value);
-                \\    state.finish()
+                \\    return state.finish();
                 \\}
                 ,
             },
@@ -743,7 +743,7 @@ test "test_phase111c_w0402_exempts_positional_trait_impl_params_and_flags_locals
                 \\pub trait Digest {
                 \\    fn write_word(&mut self, word: u64);
                 \\    fn finish(&self): u64 {
-                \\        0_u64
+                \\        return 0_u64;
                 \\    }
                 \\}
                 ,
@@ -769,7 +769,7 @@ test "test_symbol_resolver_forward_const_array_length_and_braced_use_w0404" {
         \\const BIN_COUNT: usize = 12_usize;
         \\
         \\pub fn tls_state_bytes(): usize {
-        \\    @size_of[TlsBinState]()
+        \\    return @size_of[TlsBinState]();
         \\}
     ;
     var fwd_res = try runResolveAndTypecheck(std.testing.allocator, forward_const_src);
@@ -805,7 +805,7 @@ test "test_symbol_resolver_forward_const_array_length_and_braced_use_w0404" {
             .source =
             \\use ./extra.{BONUS};
             \\pub fn compute_bonus(seed: i32): i32 {
-            \\    seed + BONUS
+            \\    return seed + BONUS;
             \\}
             ,
         },
@@ -818,4 +818,155 @@ test "test_symbol_resolver_forward_const_array_length_and_braced_use_w0404" {
     const proj_sink = try db.projectFileDiagnostics(FileId.fromInt(77));
     try std.testing.expect(!hasDiagnosticCode(proj_sink, .w0404_unused_import));
     try std.testing.expect(!proj_sink.hasErrors());
+}
+
+// ------- Phase 11.4b Tuple Structs, bit_field & cx.meta -------
+
+test "test_phase114b_tuple_struct_ctor_visibility_bit_field_padding_and_cx_meta_stubs" {
+    const phase114b_sym_src =
+        \\use cx/meta.{MetaTypeId, VariantKind, ComptimeStrBuilder};
+        \\
+        \\@repr(transparent)
+        \\pub struct PublicId(pub u64);
+        \\
+        \\pub struct MixedPair(pub u32, pub(pkg) u16);
+        \\
+        \\@repr(transparent)
+        \\pub struct LockedId(u64);
+        \\
+        \\pub bit_field WireHdr: u8 {
+        \\    pub fin: bool,
+        \\    _: 3 = 0b101,
+        \\    pub(pkg) opcode: u8[4],
+        \\}
+        \\
+        \\pub comptime fn use_meta_imports(id_val: MetaTypeId, kind_val: VariantKind, bld_ref: &ComptimeStrBuilder): usize {
+        \\    _ = (id_val, kind_val);
+        \\    return bld_ref.len();
+        \\}
+    ;
+    var check_res = try runResolveAndTypecheck(std.testing.allocator, phase114b_sym_src);
+    defer check_res.deinit();
+    try std.testing.expect(!check_res.diagnostics.hasErrors());
+    try std.testing.expect(!hasDiagnosticCode(&check_res.diagnostics, .w0404_unused_import));
+
+    const root_scope = check_res.symbol_table.file_module_scopes.get(FileId.fromInt(1).asInt()).?;
+
+    // [1] `PublicId(pub u64)` -> constructor visibility is `.public`:
+    const pub_id_idx = check_res.symbol_table.lookupInScopeDirect(
+        root_scope,
+        try check_res.interner.intern("PublicId"),
+        NamespaceMask.TYPE_ONLY,
+    );
+    const pub_id_sym = check_res.symbol_table.getSymbol(pub_id_idx).*;
+    try std.testing.expect(pub_id_sym.sym_extra_flags.is_tuple_struct);
+    const pub_id_ctor = check_res.symbol_table.lookupInScopeDirect(
+        pub_id_sym.target_scope,
+        try check_res.interner.intern("PublicId"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    try std.testing.expect(!pub_id_ctor.isNone());
+    try std.testing.expect(check_res.symbol_table.getSymbol(pub_id_ctor).extra_flags.is_constructor);
+    try std.testing.expect(check_res.symbol_table.getSymbol(pub_id_ctor).sym_extra_flags.is_tuple_struct_ctor);
+    try std.testing.expectEqual(Visibility.public, check_res.symbol_table.getSymbol(pub_id_ctor).visibility);
+
+    // [2] `MixedPair(pub u32, pub(pkg) u16)` -> constructor visibility clamps to `.pub_pkg`, fields `"0"` & `"1"` registered:
+    const mixed_idx = check_res.symbol_table.lookupInScopeDirect(
+        root_scope,
+        try check_res.interner.intern("MixedPair"),
+        NamespaceMask.TYPE_ONLY,
+    );
+    const mixed_scope = check_res.symbol_table.getSymbol(mixed_idx).target_scope;
+    const mixed_f0 = check_res.symbol_table.lookupInScopeDirect(
+        mixed_scope,
+        try check_res.interner.intern("0"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    const mixed_f1 = check_res.symbol_table.lookupInScopeDirect(
+        mixed_scope,
+        try check_res.interner.intern("1"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    const mixed_ctor = check_res.symbol_table.lookupInScopeDirect(
+        mixed_scope,
+        try check_res.interner.intern("MixedPair"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    try std.testing.expectEqual(Visibility.public, check_res.symbol_table.getSymbol(mixed_f0).visibility);
+    try std.testing.expectEqual(Visibility.pub_pkg, check_res.symbol_table.getSymbol(mixed_f1).visibility);
+    try std.testing.expectEqual(Visibility.pub_pkg, check_res.symbol_table.getSymbol(mixed_ctor).visibility);
+
+    // [3] `LockedId(u64)` -> omitted field visibility defaults to `.private`, clamping constructor to `.private`:
+    const locked_idx = check_res.symbol_table.lookupInScopeDirect(
+        root_scope,
+        try check_res.interner.intern("LockedId"),
+        NamespaceMask.TYPE_ONLY,
+    );
+    const locked_ctor = check_res.symbol_table.lookupInScopeDirect(
+        check_res.symbol_table.getSymbol(locked_idx).target_scope,
+        try check_res.interner.intern("LockedId"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    try std.testing.expectEqual(Visibility.private, check_res.symbol_table.getSymbol(locked_ctor).visibility);
+
+    // [4] `WireHdr` `bit_field` skips `_` in `member_scope` while recording `fin` and `opcode`:
+    const wire_idx = check_res.symbol_table.lookupInScopeDirect(
+        root_scope,
+        try check_res.interner.intern("WireHdr"),
+        NamespaceMask.TYPE_ONLY,
+    );
+    const wire_scope = check_res.symbol_table.getSymbol(wire_idx).target_scope;
+    try std.testing.expect(
+        check_res.symbol_table.lookupInScopeDirect(
+            wire_scope,
+            try check_res.interner.intern("_"),
+            NamespaceMask.VALUE_ONLY,
+        ).isNone(),
+    );
+    const opcode_idx = check_res.symbol_table.lookupInScopeDirect(
+        wire_scope,
+        try check_res.interner.intern("opcode"),
+        NamespaceMask.VALUE_ONLY,
+    );
+    try std.testing.expect(!opcode_idx.isNone());
+    try std.testing.expectEqual(Visibility.pub_pkg, check_res.symbol_table.getSymbol(opcode_idx).visibility);
+
+    // [5] Cross-module multi-trait `dyn (tr.ReadTrait & tr.WriteTrait)` marks both imported traits used (`0` `W0404`),
+    // while calling `tr.SecretId(9)` from outside `tr` emits `E0433`:
+    var db = try CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+    var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
+    try mountVfsPackageFiles(&db, &vfs_map, &.{
+        .{
+            .file_id = FileId.fromInt(90),
+            .path = "src/lib.cx",
+            .source =
+            \\use ./tr.{ReadTrait, WriteTrait, SecretId};
+            \\pub fn use_dyn(handle: &(dyn (ReadTrait & WriteTrait))): u32 {
+            \\    _ = SecretId(9_u64);
+            \\    return handle.read_u32();
+            \\}
+            ,
+        },
+        .{
+            .file_id = FileId.fromInt(91),
+            .path = "src/tr.cx",
+            .source =
+            \\pub trait ReadTrait {
+            \\    fn read_u32(&self): u32;
+            \\}
+            \\pub trait WriteTrait {
+            \\    fn write_u32(&mut self, val: u32);
+            \\}
+            \\pub struct SecretId(u64);
+            ,
+        },
+    });
+    const cross_sink = try db.projectFileDiagnostics(FileId.fromInt(90));
+    try std.testing.expect(!hasDiagnosticCode(cross_sink, .w0404_unused_import));
+    try std.testing.expect(
+        hasDiagnosticCode(cross_sink, .e0433_inaccessible_field_or_visibility) or
+            hasDiagnosticCode(cross_sink, .e0409_private_symbol_access),
+    );
 }

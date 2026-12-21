@@ -275,14 +275,16 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\pub const LIMIT: usize = 256;
         \\const UNTYPED_CONST = 42;
         \\pub type ByteSlice = &[u8];
-        \\pub type NonZeroPort = u16 is 1..=65535;
+        \\@repr(transparent)
+        \\pub struct NonZeroPort(pub u16);
         \\pub bit_field RegFlags: u32 {
-        \\    pub enabled: bool | 1,
-        \\    mode: u8 | 3,
+        \\    pub enabled: bool,
+        \\    mode: u8[3],
+        \\    _: 28,
         \\}
         \\@derive(Clone, Debug)
         \\@repr(C, align: 16)
-        \\pub struct Packet[T: Copy, const CAP: usize = 64] where T: Sized {
+        \\pub struct Packet[T: Copy & Sized, const CAP: usize = 64] {
         \\    @field_attr(id: 1)
         \\    pub header: u32 = 0,
         \\    payload: [T; CAP],
@@ -290,10 +292,11 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\struct UnitMarker;
         \\pub bit_field StatusRegister: u32 {
         \\    @bit(0)
-        \\    pub is_ready: bool | 1,
-        \\    channel: u8 | 7,
+        \\    pub is_ready: bool,
+        \\    channel: u8[7],
+        \\    _: 24 = 0,
         \\}
-        \\pub enum FrameKind[T] where T: Copy {
+        \\pub enum FrameKind[T: Copy] {
         \\    @cold
         \\    Ping = 0,
         \\    Payload(T, u32),
@@ -305,7 +308,7 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\    pub int_bits: i64,
         \\    float_bits: f64,
         \\}
-        \\pub trait Container[Elem]: Sized + Clone where Elem: Copy {
+        \\pub trait Container[Elem: Copy, Self.Item: Copy]: Sized & Clone {
         \\    type Item: Copy = Elem;
         \\    const MAX_LEN: usize = 1024;
         \\    fn count(&self): usize;
@@ -321,12 +324,12 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\    pub fn mutate_self(var own self, self_typed: i32 = 10): i32 { return self_typed; }
         \\    pub fn explicit_self(self: &Self, val: &mut i32, out_slot: &out i32, owned: own i32) {}
         \\    pub subscript(idx: usize): u32 {
-        \\        let {
+        \\        & {
         \\            yield self.header;
         \\        }
         \\    }
         \\}
-        \\impl[T: Copy, const CAP: usize] Container[T] for Packet[T, const CAP] where T: Sized {
+        \\impl[T: Copy & Sized, const CAP: usize] Container[T] for Packet[T, const CAP] {
         \\    fn count(&self): usize => CAP;
         \\}
         \\extern "C" fn c_puts(msg: *u8): i32;
@@ -353,14 +356,14 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
     try std.testing.expect(hasAstTag(&ast_arena, .impl_decl));
     try std.testing.expect(hasAstTag(&ast_arena, .fn_decl));
     try std.testing.expect(hasCstKind(&cst_arena, .attribute));
-    try std.testing.expect(hasCstKind(&cst_arena, .where_clause));
+    try std.testing.expect(hasCstKind(&cst_arena, .tuple_struct_field));
 }
 
 // ------------------ Generics & Primary Types ------------------
 
 test "test_parser_all_11_primary_types_and_postfix_optional_chains" {
     const types_source =
-        \\pub struct TypeShowcase[T: Clone + Send = i32, const N: usize = 16] {
+        \\pub struct TypeShowcase[T: Clone & Send = i32, const N: usize = 16] {
         \\    pub f_prim: i32,
         \\    pub f_opaque: *opaque,
         \\    pub f_self: Self,
@@ -1449,9 +1452,10 @@ test "test_regression_is_type_start_contextual_any_dyn_distinct_index_and_linear
     var interner = try StringInterner.init(std.testing.allocator);
     defer interner.deinit();
 
-    // [1] Contextual `any`, `dyn`, and `distinct` identifiers in index expressions vs `TypeArgs` / `type`:
+    // [1] Contextual `any`, `dyn`, and `distinct` identifiers in index expressions vs `TypeArgs`:
     const contextual_disambig_src =
-        \\pub type UserId = distinct u32;
+        \\@repr(transparent)
+        \\pub struct UserId(pub u32);
         \\
         \\fn check_contextual_brackets(arr: &[i32]): i32 {
         \\    let idx_a = arr[any()];
@@ -1462,7 +1466,7 @@ test "test_regression_is_type_start_contextual_any_dyn_distinct_index_and_linear
         \\    let idx_f = arr[any.offset];
         \\    let gen_a = wrap[dyn Reader](idx_a);
         \\    let gen_b = wrap[&dyn io.Reader[u8]](idx_b);
-        \\    let gen_c = wrap[any Number](idx_c);
+        \\    let gen_c = wrap[&mut dyn (Read & Write)](idx_c);
         \\    return idx_d + idx_e + idx_f + gen_a + gen_b + gen_c;
         \\}
     ;
@@ -1528,8 +1532,8 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
         \\    Acquire = 2,
         \\}
         \\pub(super) bit_field RegBits: u32 {
-        \\    pub(pkg) is_on: bool | 1,
-        \\    rest_bits: u32 | 31,
+        \\    pub(pkg) is_on: bool,
+        \\    rest_bits: u32[31],
         \\}
         \\pub struct Grid[T: Copy | Send = f32, const N: usize = 4] {
         \\    pub(pkg) cells: [T; N],
@@ -1547,10 +1551,10 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
         \\        }
         \\    }
         \\    pub subscript(row: usize, col: usize): &T {
-        \\        let {
+        \\        & {
         \\            yield &self.cells[row + col];
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.cells[row + col];
         \\        }
         \\    }
@@ -1660,9 +1664,9 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         \\/| Packed hardware bitfield declaration.
         \\pub bit_field CtrlWord: u16 {
         \\    /| Active enable bit.
-        \\    pub enabled: bool | 1,
+        \\    pub enabled: bool,
         \\    /| Remaining payload bits.
-        \\    pub rest: u16 | 15,
+        \\    pub rest: u16[15],
         \\}
         \\/| Raw C-compatible union declaration.
         \\pub union WordBits {
@@ -1689,8 +1693,8 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         \\    pub fn sum(&self): u32 => self.first_lane + self.second_lane;
         \\    /| Projects lane by index.
         \\    pub subscript(idx: usize): u32 {
-        \\        let { yield self.first_lane; }
-        \\        inout { yield &mut self.first_lane; }
+        \\        & { yield self.first_lane; }
+        \\        &mut { yield &mut self.first_lane; }
         \\    }
         \\}
         \\/| Standalone function exercising canonical `_ =` and partial destructuring.
@@ -2122,5 +2126,224 @@ test "test_parser_dr24_parenthesized_vs_unparenthesized_nested_if_and_incrementa
         try std.testing.expect(!inc_stats.is_fast_splice);
         try std.testing.expectEqual(@as(u32, 1), inc_sink.warning_count);
         try std.testing.expectEqual(DiagnosticCode.w0119_useless_format_string, inc_sink.asSlice()[0].code);
+    }
+}
+
+// -------- Phase 11.4b (DR-31 / SW-035) Grammar & Fixes --------
+
+test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript_extern_and_sw035" {
+    const allocator = std.testing.allocator;
+    var interner = try StringInterner.init(allocator);
+    defer interner.deinit();
+    var tok_buf = TokenBuffer.init(allocator);
+    defer tok_buf.deinit();
+    var cst = LosslessCstArena.init(allocator);
+    defer cst.deinit();
+    var ast = AstArena.init(allocator);
+    defer ast.deinit();
+    var sink = DiagnosticSink.init(allocator);
+    defer sink.deinit();
+
+    // [1] Canonical `Phase 11.4b` grammar productions parse with `0` errors and `0` warnings:
+    const canonical_src =
+        \\@repr(transparent)
+        \\pub struct FileDescriptor(pub(pkg) i32);
+        \\
+        \\pub struct ZeroSizedTag();
+        \\
+        \\pub enum WireOp: u8[4] {
+        \\    Ping = 0,
+        \\    Pong = 1,
+        \\}
+        \\
+        \\pub bit_field WireHeader: u16 {
+        \\    pub is_fin: bool,
+        \\    pub op: WireOp,
+        \\    pub length: u8[7],
+        \\    _: 4 = 0b0101,
+        \\}
+        \\
+        \\pub extern "C" {
+        \\    @trusted pub let c_page_size: usize;
+        \\    pub var c_last_error: i32;
+        \\}
+        \\
+        \\pub trait AsyncSource[Self.Chunk: Copy & Send] {
+        \\    type Chunk;
+        \\    fn next_chunk[Self: Sized](&mut self): Self.Chunk?;
+        \\}
+        \\
+        \\pub struct Vec4 {
+        \\    pub lanes: [f32; 4],
+        \\}
+        \\
+        \\impl Vec4 {
+        \\    pub subscript(lane: usize): &f32 {
+        \\        & => &self.lanes[lane],
+        \\        &mut => &mut self.lanes[lane],
+        \\    }
+        \\}
+        \\
+        \\pub fn run_11_4b[
+        \\    Key: Equatable & Hash,
+        \\    Src: Iterator[Item = Key, Cursor: Copy | Clone],
+        \\    Src.Item: Display,
+        \\](
+        \\    sink_out: &mut dyn (Write & Flush),
+        \\    src_in: &dyn Read,
+        \\    val: i64,
+        \\    comptime tid: MetaTypeId,
+        \\): u16? {
+        \\    type DynamicSlot = @Type(tid);
+        \\    let wide = 7_u8 as u32;
+        \\    let mod_cast = val as% u32;
+        \\    let sat_cast = val as| u16;
+        \\    let chk_cast = (val as? u16)?;
+        \\    let null_p: *mut u8 = .null;
+        \\    let typed_null = (*mut u8).null;
+        \\    let addr_p = (*u8).from_addr(wide as usize);
+        \\    let dyn_init = (@Type(tid)).new();
+        \\    let ok_chain = (cur := val + 1) > 0 and (next_v := cur * 2) < 100 and next_v > cur;
+        \\    let call_val = combine((left := 3), left + 4);
+        \\    let tup_val = ((seed := 9), seed - 1);
+        \\    let arr_val = [(head := 5), head * 3];
+        \\    let matched = match (scrut := val) {
+        \\        item where (scaled := item * 2) > 0 => scaled + scrut,
+        \\        _ => 0,
+        \\    };
+        \\    let text = f"{prefix: str := "a}b"}:{var label: str := "x:y":>6}:{(num := 2) + num}";
+        \\    _ = (sink_out, src_in, mod_cast, sat_cast, null_p, typed_null, addr_p, dyn_init);
+        \\    _ = (ok_chain, call_val, tup_val, arr_val, matched, text);
+        \\    return .Some(chk_cast);
+        \\}
+    ;
+
+    _ = try corex.parseSource(canonical_src, FileId.fromInt(0), &tok_buf, &cst, &ast, &sink, &interner);
+    try std.testing.expectEqual(@as(u32, 0), sink.error_count);
+    try std.testing.expectEqual(@as(u32, 0), sink.warning_count);
+    try expectValidCstAndAstInvariants(canonical_src, &tok_buf, &cst, &ast);
+
+    try std.testing.expect(hasAstTag(&ast, .assoc_type_arg));
+    try std.testing.expect(hasAstTag(&ast, .reified_type));
+    try std.testing.expect(hasAstTag(&ast, .bit_field_subwidth_type));
+    try std.testing.expect(hasCstKind(&cst, .assoc_type_arg));
+    try std.testing.expect(hasCstKind(&cst, .reified_type));
+    try std.testing.expect(hasCstKind(&cst, .bit_field_subwidth_type));
+    try std.testing.expect(hasCstKind(&cst, .tuple_struct_field));
+
+    // Verify locked `Phase 11.4b` arena & catalog invariants and `AstArena` helpers:
+    try std.testing.expectEqual(@as(usize, 123), @typeInfo(TokenKind).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 158), @typeInfo(CstNodeKind).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 100), @typeInfo(AstTag).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(syntax.AstNode));
+    try std.testing.expectEqual(@as(usize, 235), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 54), corex.diagnostic.RuleId.COUNT);
+    try std.testing.expectEqual(@as(u64, 0xFE00_7FFF_FFFF_FFFF), corex.diagnostic.ALL_RULES_MASK);
+
+    var saw_modes: [4]bool = @splat(false);
+    var saw_tuple_struct_decl = false;
+    var saw_bf_padding = false;
+    for (0..ast.countNodes()) |node_i| {
+        const nid = NodeIndex.fromInt(@intCast(node_i));
+        const node = ast.getNode(nid);
+        if (node.tag == .cast_expr) {
+            saw_modes[@intFromEnum(ast.getCastMode(&tok_buf, nid))] = true;
+            try std.testing.expectEqual(TokenKind.kw_as, tok_buf.getToken(ast.getCastAsToken(&tok_buf, nid)).kind);
+        } else if (node.tag == .struct_decl) {
+            if (ast.isTupleStructDecl(nid)) saw_tuple_struct_decl = true;
+            if (!node.main_token.isNone() and tok_buf.getToken(node.main_token).kind == .kw_bit_field) {
+                try std.testing.expectEqual(@as(usize, 4), ast.getBitFieldMemberCount(nid));
+                if (ast.getBitFieldMember(nid, 3).isPadding(&tok_buf)) saw_bf_padding = true;
+            }
+        }
+    }
+    for (saw_modes) |seen_m| try std.testing.expect(seen_m);
+    try std.testing.expect(saw_tuple_struct_decl);
+    try std.testing.expect(saw_bf_padding);
+
+    // Verify `Parser.parseFmtHoleExpr` and `__cx_interp__` wrapper on bare top-level `[var] x: T := expr`:
+    const hole_src = "var tag: str := \"a}b\"";
+    tok_buf.tokens.shrinkRetainingCapacity(0);
+    tok_buf.trivia.clearRetainingCapacity();
+    cst.nodes.shrinkRetainingCapacity(0);
+    cst.parse_stack.clearRetainingCapacity();
+    cst.has_parse_errors = false;
+    ast.nodes.shrinkRetainingCapacity(0);
+    ast.extra_data.clearRetainingCapacity();
+    ast.ast_to_cst.clearRetainingCapacity();
+    sink.resetRetainingCapacity();
+    try corex.tokenize(hole_src, FileId.fromInt(99), &tok_buf, &sink, &interner);
+    var hole_parser = Parser.init(hole_src, FileId.fromInt(99), &tok_buf, &cst, &ast, &sink, &interner);
+    const hole_root = try hole_parser.parseFmtHoleExpr();
+    try std.testing.expectEqual(@as(u32, 0), sink.error_count);
+    try std.testing.expectEqual(AstTag.walrus_expr, ast.getNode(hole_root).tag);
+
+    // [2] Verify `MachineApplicable` quick-fixes on spaced modal cast (`E0255`), `+` bound (`E0256`),
+    // `bit_field` `|` (`E0257`), and `extern` `static` (`E0259`):
+    const fixable_11_4b_src =
+        "bit_field Flags: u8 { ready: bool | 1, mode: u8 | 3, full: u8 | 8 }\n" ++
+        "extern \"C\" { pub static mut c_errno: i32; static C_VER: i32; }\n" ++
+        "fn demo[T: Copy + Clone](val: i32): u16? {\n" ++
+        "    let wrapped = val as % u8;\n" ++
+        "    _ = wrapped;\n" ++
+        "    return val as? u16?;\n" ++
+        "}\n";
+    sink.resetRetainingCapacity();
+    _ = try corex.parseSource(fixable_11_4b_src, FileId.fromInt(1), &tok_buf, &cst, &ast, &sink, &interner);
+    try expectValidCstAndAstInvariants(fixable_11_4b_src, &tok_buf, &cst, &ast);
+
+    var fixes: std.ArrayList(SuggestedFix) = .empty;
+    defer fixes.deinit(allocator);
+    for (sink.asSlice()) |diag_item| {
+        try std.testing.expect(diag_item.suggestions.len >= 1);
+        try fixes.append(allocator, diag_item.suggestions[0]);
+    }
+    const patched = try TransactionalPatcher.apply(
+        allocator,
+        fixable_11_4b_src,
+        FileId.fromInt(1),
+        fixes.items,
+        &interner,
+    );
+    defer allocator.free(patched.patched_source);
+    try std.testing.expectEqualStrings(
+        "bit_field Flags: u8 { ready: bool, mode: u8[3], full: u8 }\n" ++
+            "extern \"C\" { pub var c_errno: i32; let C_VER: i32; }\n" ++
+            "fn demo[T: Copy & Clone](val: i32): u16? {\n" ++
+            "    let wrapped = val as% u8;\n" ++
+            "    _ = wrapped;\n" ++
+            "    return (val as? u16)?;\n" ++
+            "}\n",
+        patched.patched_source,
+    );
+    try expectCleanParse(patched.patched_source, &ast, &cst);
+
+    // [3] Verify all negative `Phase 11.4b` diagnostics (`E0255`–`E0259`, `E0454`, `SW-035` `E0215`):
+    const negative_cases = [_]struct { src: []const u8, expected: DiagnosticCode }{
+        .{ .src = "fn bad_bang(x_in: i32): u8 => x_in as! u8;\n", .expected = .e0255_invalid_modal_cast_syntax },
+        .{ .src = "fn bad_where[T](x_in: T) where T: Copy { _ = x_in; }\n", .expected = .e0256_retired_bound_or_where_syntax },
+        .{ .src = "type Refined = i32 is 0..=10;\n", .expected = .e0256_retired_bound_or_where_syntax },
+        .{ .src = "type Id = distinct u32;\n", .expected = .e0258_retired_distinct_or_tilde_syntax },
+        .{ .src = "fn bad_tilde[T: ~u32](x_in: T) { _ = x_in; }\n", .expected = .e0258_retired_distinct_or_tilde_syntax },
+        .{
+            .src = "struct S { d: [i32; 1] }\nimpl S { pub subscript(i: usize): &i32 { inout { yield &mut self.d[i]; } } }\n",
+            .expected = .e0259_retired_subscript_or_extern_static,
+        },
+        .{ .src = "static BAD_GLOBAL: i32 = 1;\n", .expected = .e0259_retired_subscript_or_extern_static },
+        .{ .src = "fn bad_any(p_in: &any Printable) { _ = p_in; }\n", .expected = .e0454_invalid_dyn_existential },
+        .{ .src = "fn bad_or(flag: bool): bool => flag or (tmp := 1) > 0;\n", .expected = .e0215_invalid_walrus_position },
+        .{ .src = "fn bad_tail_and(flag: bool): bool => flag and (tmp := 1) > 0;\n", .expected = .e0215_invalid_walrus_position },
+        .{ .src = "fn bad_is_not(opt: i32?): bool => (tmp := opt) is not .Some(_);\n", .expected = .e0215_invalid_walrus_position },
+        .{ .src = "fn bad_repeat() { let arr = [(tmp := 1); 4]; _ = arr; }\n", .expected = .e0215_invalid_walrus_position },
+    };
+    for (negative_cases, 0..) |tc, idx| {
+        sink.resetRetainingCapacity();
+        _ = try corex.parseSource(tc.src, FileId.fromInt(@intCast(10 + idx)), &tok_buf, &cst, &ast, &sink, &interner);
+        try expectValidCstAndAstInvariants(tc.src, &tok_buf, &cst, &ast);
+        var found = false;
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == tc.expected) found = true;
+        }
+        try std.testing.expect(found);
     }
 }

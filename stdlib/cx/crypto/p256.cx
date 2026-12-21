@@ -82,7 +82,7 @@ pub(super) fn inv_neg_u64(m0: u64, /): u64 {
         inv *%= (2_u64 -% (m0 *% inv));
         step +%= 1;
     }
-    0_u64 -% inv
+    return 0_u64 -% inv;
 }
 
 /| Parses a strict minimal ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` into two fixed big-endian buffers.
@@ -172,7 +172,7 @@ pub(super) fn parse_ecdsa_der_pair(
     if cursor != sig_der.len() {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Decodes 32 big-endian bytes into 4 little-endian `u64` limbs.
@@ -202,7 +202,7 @@ fn u256_from_be(raw: &[u8; 32], /): U256 {
         }
         i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Encodes 4 little-endian `u64` limbs into 32 big-endian bytes.
@@ -225,30 +225,30 @@ fn u256_to_be(val: &U256, /): [u8; 32] {
         }
         i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Branchless constant-time select between two `U256` values (`choice in {0, 1}`).
 fn u256_select(choice: u64, when_zero: &U256, when_one: &U256, /): U256 {
     let mask: u64 = 0_u64 -% (choice & 1_u64);
-    [
+    return [
         when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
         when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
         when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
         when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
-    ]
+    ];
 }
 
 /| Returns `1` in constant time iff `val == 0`, else `0`.
 fn u256_is_zero_ct(val: &U256, /): u64 {
     let folded: u64 = val[0] | val[1] | val[2] | val[3];
-    ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64
+    return ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64;
 }
 
 /| Returns `1` in constant time iff `lhs == rhs`, else `0`.
 fn u256_eq_ct(lhs: &U256, rhs: &U256, /): u64 {
     let diff: U256 = [lhs[0] ^ rhs[0], lhs[1] ^ rhs[1], lhs[2] ^ rhs[2], lhs[3] ^ rhs[3]];
-    u256_is_zero_ct(&diff)
+    return u256_is_zero_ct(&diff);
 }
 
 /| Returns `1` in constant time iff `lhs < rhs`, else `0`.
@@ -260,7 +260,7 @@ fn u256_lt_ct(lhs: &U256, rhs: &U256, /): u64 {
         borrow = next_b;
         i +%= 1;
     }
-    borrow
+    return borrow;
 }
 
 /| Constant-time modular addition `(lhs + rhs) mod mod_m`.
@@ -284,7 +284,7 @@ fn u256_add_mod(lhs: &U256, rhs: &U256, mod_m: &U256, /): U256 {
         i +%= 1;
     }
     let need_sub: u64 = carry | (1_u64 -% borrow);
-    u256_select(need_sub, &sum, &diff)
+    return u256_select(need_sub, &sum, &diff);
 }
 
 /| Constant-time modular subtraction `(lhs - rhs) mod mod_m`.
@@ -307,7 +307,7 @@ fn u256_sub_mod(lhs: &U256, rhs: &U256, mod_m: &U256, /): U256 {
         carry = next_c;
         i +%= 1;
     }
-    u256_select(borrow, &diff, &corrected)
+    return u256_select(borrow, &diff, &corrected);
 }
 
 /| Constant-time CIOS word-by-word Montgomery multiplication `lhs * rhs * R^(-1) mod mod_m`.
@@ -358,7 +358,7 @@ fn u256_mont_mul(lhs: &U256, rhs: &U256, mod_m: &U256, neg_inv: u64, /): U256 {
         m_i +%= 1;
     }
     let need_sub: u64 = (if acc[4] != 0_u64 => 1_u64 else 0_u64) | (1_u64 -% borrow);
-    u256_select(need_sub, &res_lo, &diff)
+    return u256_select(need_sub, &res_lo, &diff);
 }
 
 /| Computes `R^2 = 2^512 mod mod_m` for converting standard `U256` integers into Montgomery form.
@@ -369,7 +369,7 @@ fn u256_compute_r2(mod_m: &U256, /): U256 {
         cur = u256_add_mod(&cur, &cur, mod_m);
         step +%= 1;
     }
-    cur
+    return cur;
 }
 
 /| Constant-time Fermat inversion `val^(mod_m - 2)` in Montgomery domain.
@@ -391,25 +391,25 @@ fn u256_mont_inv(val_mont: &U256, mod_m: &U256, neg_inv: u64, r2: &U256, /): U25
         let bit: u64 = if limb_idx < 4 => (exp_m2[limb_idx] >> bit_shift) & 1_u64 else 0_u64;
         acc = u256_select(bit, &acc, &prod);
     }
-    acc
+    return acc;
 }
 
 /| Jacobian point at infinity `(1 : 1 : 0)` in Montgomery domain.
 fn jac256_infinity(mont_one: &U256, /): JacPoint256 {
-    JacPoint256 {
+    return JacPoint256 {
         x: mont_one.*,
         y: mont_one.*,
         z: U256_ZERO,
-    }
+    };
 }
 
 /| Branchless constant-time Jacobian point selector.
 fn jac256_select(choice: u64, when_zero: &JacPoint256, when_one: &JacPoint256, /): JacPoint256 {
-    JacPoint256 {
+    return JacPoint256 {
         x: u256_select(choice, &when_zero.x, &when_one.x),
         y: u256_select(choice, &when_zero.y, &when_one.y),
         z: u256_select(choice, &when_zero.z, &when_one.z),
-    }
+    };
 }
 
 /| Jacobian point doubling (`dbl-2001-b`, `a = -3`) in Montgomery domain over `P256_MOD`.
@@ -444,7 +444,7 @@ fn jac256_double(pt: &JacPoint256, neg_inv: u64, /): JacPoint256 {
         neg_inv,
     );
     let y3: U256 = u256_sub_mod(&y3_lhs, &eight_g2, &P256_MOD);
-    JacPoint256 { x: x3, y: y3, z: z3 }
+    return JacPoint256 { x: x3, y: y3, z: z3 };
 }
 
 /| Complete constant-time Jacobian point addition handling `O + Q`, `P + O`, `P + P`, and `P + (-P)`.
@@ -516,7 +516,7 @@ fn jac256_add_ct(
     out = jac256_select(u_eq & s_eq, &out, &dbl_p);
     out = jac256_select(q_is_inf, &out, pt_p);
     out = jac256_select(p_is_inf, &out, pt_q);
-    out
+    return out;
 }
 
 /| Constant-time 4-bit fixed-window Jacobian scalar multiplication `[scalar] * base_pt`.
@@ -561,7 +561,7 @@ fn jac256_scalar_mul_ct(
         }
         acc = jac256_add_ct(&acc, &chosen, neg_inv, mont_one);
     }
-    acc
+    return acc;
 }
 
 /| Validates a 65-byte uncompressed SEC1 P-256 public key `0x04 || X || Y` and converts to `JacPoint256`.
@@ -606,7 +606,7 @@ fn decode_sec1_p256(
     if u256_eq_ct(&y2_m, &rhs_m) == 0_u64 {
         return .Err(.InvalidPublicKey);
     }
-    .Ok(JacPoint256 { x: x_m, y: y_m, z: mont_one_p.* })
+    return .Ok(JacPoint256 { x: x_m, y: y_m, z: mont_one_p.* });
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -661,7 +661,7 @@ pub fn public_from_secret(secret: &[u8; 32], /): [u8; 65]!CryptoError {
         }
         i +%= 1;
     }
-    .Ok(out)
+    return .Ok(out);
 }
 
 /| Computes constant-time P-256 ECDH with `peer_sec1_65`, returning big-endian affine `X`.
@@ -694,7 +694,7 @@ pub fn diffie_hellman(secret: &[u8; 32], peer_sec1_65: &[u8; 65], /): [u8; 32]!C
         &P256_MOD,
         neg_inv_p,
     );
-    .Ok(u256_to_be(&aff_x))
+    return .Ok(u256_to_be(&aff_x));
 }
 
 /| Strictly verifies an ASN.1 DER ECDSA-P256 signature over prehashed 32-byte `digest32`.
@@ -773,12 +773,12 @@ pub fn verify_prehashed_der(
     if not constant_time_eq(&rx_be, &r_be) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Hashes `msg` with SHA-256 and verifies strict ASN.1 DER ECDSA-P256 `sig_der` under `pub_sec1_65`.
 @no_alloc @no_panic @no_block
 pub fn verify_sha256_der(pub_sec1_65: &[u8], msg: &[u8], sig_der: &[u8], /): unit!CryptoError {
     let digest: [u8; 32] = sha256.hash(msg);
-    verify_prehashed_der(pub_sec1_65, &digest, sig_der)
+    return verify_prehashed_der(pub_sec1_65, &digest, sig_der);
 }

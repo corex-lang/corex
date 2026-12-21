@@ -25,7 +25,7 @@ pub fn wait(addr: &AtomicU32, expected: u32, /) {
 @std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op])
 @no_alloc @no_panic
 pub fn wait_timeout(addr: &AtomicU32, expected: u32, timeout: Duration, /): bool {
-    futex_wait_timeout_impl(addr, expected, timeout)
+    return futex_wait_timeout_impl(addr, expected, timeout);
 }
 
 /| Wakes up to one thread parked in `futex.wait` / `futex.wait_timeout` on `addr`.

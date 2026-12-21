@@ -275,22 +275,8 @@ struct PooledConn {
 /| Zero-heap 8-slot `@linear` keep-alive connection table (`STD-03` §2.5).
 @linear
 struct PoolSlots8 {
-    /| Pool slot `0`.
-    slot0: PooledConn?,
-    /| Pool slot `1`.
-    slot1: PooledConn?,
-    /| Pool slot `2`.
-    slot2: PooledConn?,
-    /| Pool slot `3`.
-    slot3: PooledConn?,
-    /| Pool slot `4`.
-    slot4: PooledConn?,
-    /| Pool slot `5`.
-    slot5: PooledConn?,
-    /| Pool slot `6`.
-    slot6: PooledConn?,
-    /| Pool slot `7`.
-    slot7: PooledConn?,
+    /| Bounded 8-slot array of idle keep-alive connections.
+    slots: [PooledConn?; 8],
     /| Monotonic sequence counter stamping insertions for oldest-first eviction.
     next_seq: u64,
 }
@@ -408,42 +394,21 @@ comptime {
 /| Returns a canonical static zero-length `&[(str, str)]` slice with zero frame provenance.
 @std_cap_boundary(clears: [unsafe_op])
 fn empty_extra_headers(): &[(str, str)] {
-    unsafe {
-        @slice_from_raw_parts(8_usize as *(str, str), 0_usize)
-    }
+    return unsafe {
+        @slice_from_raw_parts((*(str, str)).from_addr(8_usize), 0_usize)
+    };
 }
 
 /| Returns a canonical static zero-length `&[u8]` slice with zero frame provenance.
 @std_cap_boundary(clears: [unsafe_op])
 fn empty_body_bytes(): &[u8] {
-    unsafe {
-        @slice_from_raw_parts(1_usize as *u8, 0_usize)
-    }
+    return unsafe {
+        @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
+    };
 }
 
 /| Returns the numeric base address of `bytes` as an opaque `usize` handle.
-fn slice_addr(bytes: &[u8], /): usize => bytes.as_ptr() as usize;
-
-/| Reconstructs `HttpError` as a fresh region-free value so borrow provenance never taints `.Err` returns.
-fn clone_http_err(err: HttpError, /): HttpError => match err {
-    .InvalidUrl => .InvalidUrl,
-    .UnsupportedScheme => .UnsupportedScheme,
-    .HeaderTooLarge => .HeaderTooLarge,
-    .TooManyHeaders => .TooManyHeaders,
-    .MalformedStatusLine => .MalformedStatusLine,
-    .MalformedHeaderLine => .MalformedHeaderLine,
-    .ConflictingFramingHeaders => .ConflictingFramingHeaders,
-    .InvalidChunkEncoding => .InvalidChunkEncoding,
-    .RedirectLimitExceeded => .RedirectLimitExceeded,
-    .HttpsDowngradeBlocked => .HttpsDowngradeBlocked,
-    .BodyLimitExceeded => .BodyLimitExceeded,
-    .TimeoutElapsed => .TimeoutElapsed,
-    .Blake3Mismatch => .Blake3Mismatch,
-    .BaoVerifyFailed(crypto_err) => .BaoVerifyFailed(crypto_err),
-    .UnexpectedStatus(code) => .UnexpectedStatus(code),
-    .Io(io_err) => .Io(io_err),
-    .Tls(tls_err) => .Tls(tls_err),
-};
+fn slice_addr(bytes: &[u8], /): usize => bytes.as_ptr().addr();
 
 /| Copies `src` into `dst_ptr[0..src.len()]` when `dst_ptr` is non-null and `src` is non-empty.
 @std_cap_boundary(clears: [unsafe_op])
@@ -467,12 +432,12 @@ fn raw_subslice_const(
 ): &[u8] {
     if base_ptr.is_null() or start >= end_idx or end_idx > total_len {
         return unsafe {
-            @slice_from_raw_parts(1_usize as *u8, 0_usize)
+            @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
         };
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(base_ptr.add(start), end_idx -% start)
-    }
+    };
 }
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
@@ -480,12 +445,12 @@ fn raw_subslice_const(
 fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] {
     if start >= end_idx or end_idx > bytes.len() {
         return unsafe {
-            @slice_from_raw_parts(1_usize as *u8, 0_usize)
+            @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
         };
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(bytes.as_ptr().add(start), end_idx -% start)
-    }
+    };
 }
 
 /| Safe mutable byte-slice projection from `(base_ptr, total_len)` without moving a `&mut [u8]` binding.
@@ -499,12 +464,12 @@ fn raw_subslice_mut(
 ): &mut [u8] {
     if base_ptr.is_null() or start >= end_idx or end_idx > total_len {
         return unsafe {
-            @slice_from_raw_parts_mut(1_usize as *mut u8, 0_usize)
+            @slice_from_raw_parts_mut((*mut u8).from_addr(1_usize), 0_usize)
         };
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts_mut(base_ptr.add(start), end_idx -% start)
-    }
+    };
 }
 
 /| Returns `true` when `byte_val` is an RFC 9110 §5.6.2 token character (`tchar`).
@@ -531,7 +496,7 @@ fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
         }
         i += 1;
     }
-    true
+    return true;
 }
 
 /| Returns `true` when `byte_val` is valid inside an HTTP header field value (`HTAB` / `0x20..0x7E` / `obs-text`).
@@ -559,7 +524,7 @@ fn validate_outgoing_header(name: str, val: str, /): unit!HttpError {
         }
         j += 1;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Parses non-empty pure ASCII decimal digits into `u64`, rejecting signs, whitespace, and overflow.
@@ -581,7 +546,7 @@ fn parse_decimal_u64(digits: &[u8], /): u64? {
         acc = (acc *% 10_u64) +% digit;
         i += 1;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Parses `1..=5` ASCII decimal digits into a non-zero TCP port `1..=65,535`.
@@ -590,10 +555,10 @@ fn parse_port_u16(digits: &[u8], /): u16? {
         return .None;
     }
     let parsed_u64: u64 = parse_decimal_u64(digits) orelse return .None;
-    if parsed_u64 == 0_u64 or parsed_u64 > 65_535_u64 {
+    if parsed_u64 == 0_u64 {
         return .None;
     }
-    .Some(parsed_u64 as u16)
+    return parsed_u64 as? u16;
 }
 
 /| Locates the next strict `\r\n` inside `buf[start..end]`, returning `.None` on bare `\r` or bare `\n`.
@@ -614,7 +579,7 @@ fn find_strict_crlf(buf: &[u8], start: usize, end_idx: usize, /): usize? {
         }
         i +%= 1_usize;
     }
-    .None
+    return .None;
 }
 
 /| Checks whether comma-separated `Connection` value `val_slice` contains ASCII token `token_lower`.
@@ -647,7 +612,7 @@ fn has_connection_token(val_slice: &[u8], token_lower: &[u8], /): bool {
         }
         pos = seg_end +% 1_usize;
     }
-    false
+    return false;
 }
 
 // -------------------- URL & Origin Helpers --------------------
@@ -675,7 +640,7 @@ fn is_valid_scheme_syntax(scheme_bytes: &[u8], /): bool {
         }
         i += 1;
     }
-    true
+    return true;
 }
 
 /| Validates an unbracketed DNS hostname or IPv4 literal (`1..=253` ASCII hostname characters).
@@ -697,7 +662,7 @@ fn is_valid_reg_host(host_bytes: &[u8], /): bool {
         }
         i += 1;
     }
-    true
+    return true;
 }
 
 /| Validates the inner characters of a bracketed `[ipv6]` URL host literal.
@@ -722,7 +687,7 @@ fn is_valid_ipv6_host_chars(ipv6_bytes: &[u8], /): bool {
         }
         i += 1;
     }
-    has_colon
+    return has_colon;
 }
 
 /| Formats `val_u64` right-aligned into `digits_out`, returning the start index in `0..20`.
@@ -736,11 +701,11 @@ fn encode_u64_decimal_tail(val_u64: u64, digits_out: &mut [u8; 20], /): usize {
     while cur > 0_u64 and write_pos > 0_usize {
         write_pos -= 1;
         if write_pos < 20_usize {
-            digits_out[write_pos] = b'0' +% ((cur % 10_u64) as u8);
+            digits_out[write_pos] = b'0' +% ((cur % 10_u64) as% u8);
         }
         cur /= 10_u64;
     }
-    write_pos
+    return write_pos;
 }
 
 /| Appends decimal ASCII digits for `val_u64` into `out_bytes` in a single slice write.
@@ -760,7 +725,7 @@ fn push_u16_decimal_str(out_str: &mut String, port: u16, /) {
         return;
     }
     while cur > 0_u32 and count < digits_buf.len() {
-        digits_buf[count] = b'0' +% ((cur % 10_u32) as u8);
+        digits_buf[count] = b'0' +% ((cur % 10_u32) as% u8);
         cur /= 10_u32;
         count += 1;
     }
@@ -822,7 +787,7 @@ fn compute_origin_hash(parsed: &ParsedUrl, /): u64 {
         hash_acc = wyhash_bytes(subslice_bytes(&lower_block, 0_usize, chunk_n), hash_acc);
         offset += chunk_n;
     }
-    hash_acc
+    return hash_acc;
 }
 
 // --------------- Transport & Framing Internals ----------------
@@ -838,7 +803,7 @@ fn duration_to_nonzero_ms_u32(dur: Duration, /): u32 {
     if ms_u64 > (u32.MAX as u64) {
         return u32.MAX;
     }
-    ms_u64 as u32
+    return ms_u64 as% u32;
 }
 
 /| Grows `buf` with `0_u8` padding until `buf.len() >= target_len`.
@@ -887,7 +852,7 @@ impl ActiveConn {
 
     /| Reads up to `dst.len()` decrypted/cleartext bytes (`0` on clean EOF).
     async fn read(&mut self, dst: &mut [u8], /): usize!HttpError {
-        match self {
+        return match self {
             .Plain(&mut tcp_mut) => {
                 let n: usize = tcp_mut.read(dst).await catch |io_err| return .Err(.Io(io_err));
                 .Ok(n)
@@ -897,7 +862,7 @@ impl ActiveConn {
                     catch |tls_err| return .Err(.Tls(tls_err));
                 .Ok(n)
             },
-        }
+        };
     }
 
     /| Reads up to `dst.len()` bytes bounded by `timeout` (`Duration.ZERO` disables timeout).
@@ -908,12 +873,12 @@ impl ActiveConn {
         let outcome: usize!HttpError = with_timeout(timeout, self.read(dst)).await catch {
             return .Err(.TimeoutElapsed);
         };
-        outcome
+        return outcome;
     }
 
     /| Writes all bytes of `data` to the underlying TCP or TLS stream.
     async fn write_all(&mut self, data: &[u8], /): unit!HttpError {
-        match self {
+        return match self {
             .Plain(&mut tcp_mut) => {
                 tcp_mut.write_all(data).await catch |io_err| return .Err(.Io(io_err));
                 .Ok(())
@@ -923,7 +888,7 @@ impl ActiveConn {
                     catch |tls_err| return .Err(.Tls(tls_err));
                 .Ok(())
             },
-        }
+        };
     }
 
     /| Writes all bytes of `data` bounded by `timeout` (`Duration.ZERO` disables timeout).
@@ -934,7 +899,7 @@ impl ActiveConn {
         let outcome: unit!HttpError = with_timeout(timeout, self.write_all(data)).await catch {
             return .Err(.TimeoutElapsed);
         };
-        outcome
+        return outcome;
     }
 
     /| Synchronously closes/aborts the underlying `@linear` TCP or TLS socket handle.
@@ -949,17 +914,12 @@ impl ActiveConn {
 impl PooledConn {
     /| Synchronously closes the underlying pooled transport stream.
     fn close(own self) {
-        let PooledConn {
-            origin_hash: _origin,
-            idle_since: _since,
-            insert_seq: _seq,
-            stream,
-        } = self;
+        let PooledConn { stream, .. } = self;
         stream.close();
     }
 }
 
-/| Closes `*slot` if occupied and stale, resetting `*slot` to `.None` via MVS swap.
+/| Closes `*slot` if occupied and stale, resetting `*slot` to `.None` via `.take()`.
 fn close_slot_if_stale(slot: &mut PooledConn?, now_inst: Instant, /) {
     let should_evict: bool = if slot is .Some(&entry_ref) {
         entry_ref.stream.is_peer_closed()
@@ -967,39 +927,16 @@ fn close_slot_if_stale(slot: &mut PooledConn?, now_inst: Instant, /) {
     } else {
         false
     };
-    if should_evict {
-        var evicted_opt: PooledConn? = .None;
-        (slot.*, evicted_opt) = (evicted_opt, slot.*);
-        if evicted_opt is .Some(stale_conn) {
-            stale_conn.close();
-        }
+    if should_evict and slot.take() is .Some(stale_conn) {
+        stale_conn.close();
     }
 }
 
 impl PoolSlots8 {
     /| Constructs an empty 8-slot pool.
     fn new(): Self => Self {
-        slot0: .None,
-        slot1: .None,
-        slot2: .None,
-        slot3: .None,
-        slot4: .None,
-        slot5: .None,
-        slot6: .None,
-        slot7: .None,
+        slots: [.None; 8],
         next_seq: 1_u64,
-    };
-
-    /| Borrows pool slot `idx` (`0..7`) mutably, defaulting to `slot7`.
-    fn slot_mut(&mut self, idx: usize, /): &mut PooledConn? => match idx {
-        0_usize => &mut self.slot0,
-        1_usize => &mut self.slot1,
-        2_usize => &mut self.slot2,
-        3_usize => &mut self.slot3,
-        4_usize => &mut self.slot4,
-        5_usize => &mut self.slot5,
-        6_usize => &mut self.slot6,
-        _ => &mut self.slot7,
     };
 
     /| Evicts closed or `> 60 s` idle entries across all 8 slots.
@@ -1007,7 +944,7 @@ impl PoolSlots8 {
         let now_inst = Instant.now();
         var idx: usize = 0;
         while idx < MAX_POOL_CAPACITY {
-            close_slot_if_stale(self.slot_mut(idx), now_inst);
+            close_slot_if_stale(&mut self.slots[idx], now_inst);
             idx += 1;
         }
     }
@@ -1019,7 +956,7 @@ impl PoolSlots8 {
         var best_seq: u64 = 0;
         var idx: usize = 0;
         while idx < MAX_POOL_CAPACITY {
-            if self.slot_mut(idx).* is .Some(&entry_ref)
+            if self.slots[idx] is .Some(&entry_ref)
                 and entry_ref.origin_hash == origin_hash
                 and entry_ref.insert_seq >= best_seq {
                 best_seq = entry_ref.insert_seq;
@@ -1027,21 +964,11 @@ impl PoolSlots8 {
             }
             idx += 1;
         }
-        if best_idx < MAX_POOL_CAPACITY {
-            var taken_opt: PooledConn? = .None;
-            let best_slot: &mut PooledConn? = self.slot_mut(best_idx);
-            (best_slot.*, taken_opt) = (taken_opt, best_slot.*);
-            if taken_opt is .Some(entry) {
-                let PooledConn {
-                    origin_hash: _hash,
-                    idle_since: _since,
-                    insert_seq: _seq,
-                    stream,
-                } = entry;
-                return .Some(own stream);
-            }
+        if best_idx < MAX_POOL_CAPACITY and self.slots[best_idx].take() is .Some(entry) {
+            let PooledConn { stream, .. } = entry;
+            return .Some(own stream);
         }
-        .None
+        return .None;
     }
 
     /| Inserts `conn` into a free or oldest slot within `0..pool_cap` (closing evicted socket).
@@ -1055,8 +982,8 @@ impl PoolSlots8 {
         var oldest_idx: usize = 0;
         var oldest_seq: u64 = u64.MAX;
         var idx: usize = 0;
-        while idx < eff_cap {
-            if self.slot_mut(idx).* is .Some(&entry_ref) {
+        while idx < eff_cap and idx < MAX_POOL_CAPACITY {
+            if self.slots[idx] is .Some(&entry_ref) {
                 if entry_ref.insert_seq < oldest_seq {
                     oldest_seq = entry_ref.insert_seq;
                     oldest_idx = idx;
@@ -1067,67 +994,31 @@ impl PoolSlots8 {
             idx += 1;
         }
         let chosen_idx: usize = if target_idx < eff_cap => target_idx else oldest_idx;
+        if chosen_idx >= MAX_POOL_CAPACITY {
+            conn.close();
+            return;
+        }
         let seq_val: u64 = self.next_seq;
         self.next_seq +%= 1_u64;
-        var replacement: PooledConn? = .Some(
+        if self.slots[chosen_idx].replace(
             PooledConn {
                 origin_hash,
                 idle_since: Instant.now(),
                 insert_seq: seq_val,
                 stream: own conn,
             },
-        );
-        let slot_ref: &mut PooledConn? = self.slot_mut(chosen_idx);
-        (slot_ref.*, replacement) = (replacement, slot_ref.*);
-        if replacement is .Some(evicted) {
+        ) is .Some(evicted) {
             evicted.close();
         }
     }
 
     /| Closes all populated slots and consumes `self`.
     fn close_all(own self) {
-        let PoolSlots8 {
-            slot0,
-            slot1,
-            slot2,
-            slot3,
-            slot4,
-            slot5,
-            slot6,
-            slot7,
-            next_seq: _seq,
-        } = self;
-        match slot0 {
-            .Some(rem0) => rem0.close(),
-            .None => {},
-        }
-        match slot1 {
-            .Some(rem1) => rem1.close(),
-            .None => {},
-        }
-        match slot2 {
-            .Some(rem2) => rem2.close(),
-            .None => {},
-        }
-        match slot3 {
-            .Some(rem3) => rem3.close(),
-            .None => {},
-        }
-        match slot4 {
-            .Some(rem4) => rem4.close(),
-            .None => {},
-        }
-        match slot5 {
-            .Some(rem5) => rem5.close(),
-            .None => {},
-        }
-        match slot6 {
-            .Some(rem6) => rem6.close(),
-            .None => {},
-        }
-        match slot7 {
-            .Some(rem7) => rem7.close(),
-            .None => {},
+        let PoolSlots8 { slots, .. } = self;
+        for slot in own slots {
+            if slot is .Some(rem_conn) {
+                rem_conn.close();
+            }
         }
     }
 }
@@ -1213,7 +1104,7 @@ fn build_http11_request_bytes(
     if not body.is_empty() {
         out_req.extend_from_slice(body);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Allocates a `blake3.BaoVerifier` on the heap (`24 B` `Vec` handle) to keep async frames `< 16 KiB`.
@@ -1222,7 +1113,7 @@ fn new_boxed_bao(obao: &[u8], expected_root: Digest256, /): Vec[blake3.BaoVerifi
         catch |err| return .Err(.BaoVerifyFailed(err));
     var box_vec = Vec[blake3.BaoVerifier].with_capacity(1);
     box_vec.push(verifier);
-    .Ok(own box_vec)
+    return .Ok(own box_vec);
 }
 
 /| Verifies one `<= 1,024 B` Bao leaf in `chunk_wire[0..chunk_len]` and writes authenticated bytes to `out_sink`.
@@ -1254,7 +1145,7 @@ fn verify_and_write_bao_chunk(
             .write_all(subslice_bytes(&out_stack, 0_usize, plain_n))
             catch |io_err| return .Err(.Io(io_err));
     }
-    .Ok(plain_n)
+    return .Ok(plain_n);
 }
 
 /| Finalizes the heap-boxed `blake3.BaoVerifier` in `box_vec[0]`.
@@ -1265,7 +1156,7 @@ fn finish_boxed_bao(box_vec: &mut Vec[blake3.BaoVerifier], obao: &[u8], /): u64!
     }
     let total_verified: u64 = ver_slice[0].finish(obao)
         catch |fin_err| return .Err(.BaoVerifyFailed(fin_err));
-    .Ok(total_verified)
+    return .Ok(total_verified);
 }
 
 /| Synchronously inspects `raw_buf` (`0` = incomplete, `1` = stripped `1xx` interim, `2` = final head ready).
@@ -1288,7 +1179,7 @@ fn inspect_buffered_head(
         vec_consume_prefix(raw_buf, parsed_head.header_bytes_len as usize);
         return .Ok(1_u8);
     }
-    .Ok(2_u8)
+    return .Ok(2_u8);
 }
 
 /| Synchronously materializes `@linear Response` from a validated `raw_buf` without pinning `ResponseHead` in async frames.
@@ -1305,7 +1196,7 @@ fn build_response_from_raw(
         .Ok(ok_ready) => ok_ready,
         .Err(head_err) => {
             final_conn.close();
-            return .Err(clone_http_err(head_err));
+            return .Err(head_err);
         },
     };
     if not ready {
@@ -1341,7 +1232,7 @@ fn build_response_from_raw(
         },
     }
     let buf_total: usize = raw_buf.len();
-    .Ok(
+    return .Ok(
         Response {
             conn: own final_conn,
             raw_head_buf: own raw_buf,
@@ -1352,7 +1243,7 @@ fn build_response_from_raw(
             status: parsed_head.status_raw,
             header_bytes_len: parsed_head.header_bytes_len,
             preread_off: parsed_head.header_bytes_len,
-            preread_end: if buf_total > 65_535_usize => 65_535_u16 else buf_total as u16,
+            preread_end: buf_total as| u16,
             chunk_aux_bytes: 0_u16,
             framing_kind: f_kind,
             chunk_phase: .ReadSizeHex,
@@ -1360,7 +1251,7 @@ fn build_response_from_raw(
             keep_alive: parsed_head.keep_alive,
             body_done: init_done,
         },
-    )
+    );
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -1380,7 +1271,7 @@ impl Display for Method {
     /| Formats `self` as its uppercase HTTP/1.1 method token.
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
-        out.write_padded(self.*.as_str().as_bytes(), spec)
+        return out.write_padded(self.*.as_str().as_bytes(), spec);
     }
 }
 
@@ -1426,7 +1317,7 @@ impl Display for HttpError {
             .Io(_) => b"I/O failure",
             .Tls(_) => b"TLS 1.3 transport failure",
         };
-        out.write_padded(msg, spec)
+        return out.write_padded(msg, spec);
     }
 }
 
@@ -1461,7 +1352,7 @@ impl ResponseHead {
             }
             i += 1;
         }
-        .None
+        return .None;
     }
 }
 
@@ -1564,7 +1455,7 @@ pub fn parse_response_head(
     }
     let reason_span = Span16 {
         off: 13_u16,
-        len: (line0_end -% 13_usize) as u16,
+        len: (line0_end -% 13_usize) as% u16,
     };
 
     var parsed_headers: [HeaderSpan; 64] = [HeaderSpan { .. }; 64];
@@ -1667,12 +1558,12 @@ pub fn parse_response_head(
         if hdr_count < 64_usize {
             parsed_headers[hdr_count] = HeaderSpan {
                 name: Span16 {
-                    off: pos as u16,
-                    len: (colon_pos -% pos) as u16,
+                    off: pos as% u16,
+                    len: (colon_pos -% pos) as% u16,
                 },
                 value: Span16 {
-                    off: val_start as u16,
-                    len: (val_end -% val_start) as u16,
+                    off: val_start as% u16,
+                    len: (val_end -% val_start) as% u16,
                 },
             };
         }
@@ -1715,12 +1606,12 @@ pub fn parse_response_head(
         status_raw: status_num,
         reason_span,
         headers: parsed_headers,
-        header_count: hdr_count as u16,
-        header_bytes_len: hdr_end as u16,
+        header_count: hdr_count as% u16,
+        header_bytes_len: hdr_end as% u16,
         keep_alive,
         framing: resolved_framing,
     };
-    .Ok(true)
+    return .Ok(true);
 }
 
 // ------------ Labeled `fsm: match` Chunked Decoder ------------
@@ -1741,7 +1632,7 @@ pub fn decode_chunked_step(
     var src_idx: usize = 0;
     var dst_idx: usize = 0;
 
-    ^fsm match decoder.phase {
+    return ^fsm match decoder.phase {
         .ReadSizeHex => {
             if src_idx >= src.len() {
                 decoder.phase = .ReadSizeHex;
@@ -1819,7 +1710,7 @@ pub fn decode_chunked_step(
             let avail_dst: usize = dst.len() -% dst_idx;
             var n: usize = if avail_src < avail_dst => avail_src else avail_dst;
             if (n as u64) > decoder.rem_in_chunk {
-                n = decoder.rem_in_chunk as usize;
+                n = decoder.rem_in_chunk as% usize;
             }
             var k: usize = 0;
             while k < n {
@@ -1929,7 +1820,7 @@ pub fn decode_chunked_step(
             decoder.phase = .Done;
             .Ok((src_idx, dst_idx, true))
         },
-    }
+    };
 }
 
 // ------------- URL Parser & Redirect Sanitization -------------
@@ -2114,7 +2005,7 @@ pub fn parse_url(url: str, /): ParsedUrl!HttpError {
     }
 
     let host_str: str = from_utf8(host_slice) catch return .Err(.InvalidUrl);
-    .Ok(
+    return .Ok(
         ParsedUrl {
             scheme: parsed_scheme,
             host: host_str,
@@ -2123,7 +2014,7 @@ pub fn parse_url(url: str, /): ParsedUrl!HttpError {
             port: resolved_port,
             is_ipv6,
         },
-    )
+    );
 }
 
 /| Returns `true` when `lhs` and `rhs` share identical `(scheme, ascii_lower(host), port)` origin.
@@ -2138,9 +2029,9 @@ pub fn is_same_origin(lhs: &ParsedUrl, rhs: &ParsedUrl, /): bool =>
 @no_alloc @no_panic @no_block
 pub fn is_sensitive_redirect_header(name: str, /): bool {
     let raw: &[u8] = name.as_bytes();
-    is_ascii_eq_ignore_case(raw, b"authorization")
+    return is_ascii_eq_ignore_case(raw, b"authorization")
         or is_ascii_eq_ignore_case(raw, b"cookie")
-        or is_ascii_eq_ignore_case(raw, b"proxy-authorization")
+        or is_ascii_eq_ignore_case(raw, b"proxy-authorization");
 }
 
 /| Resolves a `3xx` `Location` header against `base` into `out_buf`, blocking `https → http` downgrades.
@@ -2227,7 +2118,7 @@ pub fn resolve_redirect_url(
         resolved_rel.push_str(location);
     }
     out_buf.* = own resolved_rel;
-    parse_url(out_buf.as_str())
+    return parse_url(out_buf.as_str());
 }
 
 // ---------------- `@linear Response` Streaming ----------------
@@ -2260,7 +2151,7 @@ impl Response {
             }
             i +%= 1_usize;
         }
-        .None
+        return .None;
     }
 
     /| Reads the next decoded response body chunk into `dst`, returning `0` on clean protocol EOF.
@@ -2290,7 +2181,7 @@ impl Response {
                     let avail_pre: usize = pre_end -% pre_off;
                     var copy_n: usize = if avail_pre < dst_len => avail_pre else dst_len;
                     if (copy_n as u64) > self.body_rem {
-                        copy_n = self.body_rem as usize;
+                        copy_n = self.body_rem as% usize;
                     }
                     let dst_view: &mut [u8] = raw_subslice_mut(dst_ptr, dst_len, 0_usize, copy_n);
                     var i: usize = 0;
@@ -2301,7 +2192,7 @@ impl Response {
                         }
                         i += 1;
                     }
-                    self.preread_off = (pre_off +% copy_n) as u16;
+                    self.preread_off = (pre_off +% copy_n) as% u16;
                     self.body_rem -= copy_n as u64;
                     if self.body_rem == 0_u64 {
                         self.body_done = true;
@@ -2309,7 +2200,7 @@ impl Response {
                     return .Ok(copy_n);
                 }
             }
-            let cap_len: usize = if (dst_len as u64) > self.body_rem => self.body_rem as usize
+            let cap_len: usize = if (dst_len as u64) > self.body_rem => self.body_rem as% usize
                 else dst_len;
             let read_n: usize = self
                 .conn
@@ -2342,7 +2233,7 @@ impl Response {
                         }
                         i += 1;
                     }
-                    self.preread_off = (pre_off +% copy_n) as u16;
+                    self.preread_off = (pre_off +% copy_n) as% u16;
                     return .Ok(copy_n);
                 }
             }
@@ -2382,7 +2273,7 @@ impl Response {
                     self.keep_alive = false;
                     return .Err(chunk_err);
                 };
-                self.preread_off = (pre_off +% consumed) as u16;
+                self.preread_off = (pre_off +% consumed) as% u16;
                 self.body_rem = dec.rem_in_chunk;
                 self.chunk_phase = dec.phase;
                 self.chunk_hex_digits = dec.hex_digits;
@@ -2409,8 +2300,8 @@ impl Response {
                 self.keep_alive = false;
                 return .Err(.InvalidChunkEncoding);
             }
-            self.preread_off = scratch_base as u16;
-            self.preread_end = (scratch_base +% read_n) as u16;
+            self.preread_off = scratch_base as% u16;
+            self.preread_end = (scratch_base +% read_n) as% u16;
         }
     }
 
@@ -2432,7 +2323,7 @@ impl Response {
             if resp.body_rem > (max_bytes as u64) {
                 return .Err(.BodyLimitExceeded);
             }
-            let exact_len = resp.body_rem as usize;
+            let exact_len = resp.body_rem as% usize;
             if exact_len == 0_usize {
                 resp.body_done = true;
                 return .Ok(b"");
@@ -2493,7 +2384,7 @@ impl Response {
         )
             .as_mut_ptr();
         copy_into_raw_bytes(out_ptr, accum.as_slice());
-        .Ok(raw_subslice_const(out_ptr as *u8, total_len, 0_usize, total_len))
+        return .Ok(raw_subslice_const(out_ptr as *u8, total_len, 0_usize, total_len));
     }
 
     /| Returns `self`'s transport socket to `client`'s 8-slot keep-alive pool if clean, else closes it.
@@ -2580,7 +2471,7 @@ impl Client {
             ).await
             catch |io_err| return .Err(.Io(io_err));
 
-        match scheme {
+        return match scheme {
             .Http => .Ok(.Plain(own tcp_conn)),
             .Https => {
                 let tls_cfg = TlsClientConfig {
@@ -2592,7 +2483,7 @@ impl Client {
                     catch |tls_err| return .Err(.Tls(tls_err));
                 .Ok(.Tls(OwnPtr.new(own tls_conn)))
             },
-        }
+        };
     }
 
     /| Sends `wire_req` and reads the response head under a single cumulative Slowloris deadline (`H-08`).
@@ -2608,8 +2499,18 @@ impl Client {
         wire_len: usize,
         /,
     ): Response!HttpError {
-        let wire_req: &[u8] = raw_subslice_const(wire_addr as *u8, wire_len, 0_usize, wire_len);
-        let host_bytes: &[u8] = raw_subslice_const(host_addr as *u8, host_len, 0_usize, host_len);
+        let wire_req: &[u8] = raw_subslice_const(
+            (*u8).from_addr(wire_addr),
+            wire_len,
+            0_usize,
+            wire_len,
+        );
+        let host_bytes: &[u8] = raw_subslice_const(
+            (*u8).from_addr(host_addr),
+            host_len,
+            0_usize,
+            host_len,
+        );
         let dial_host_str: str = from_utf8(host_bytes) catch return .Err(.InvalidUrl);
         let idempotent: bool = method == .Get or method == .Head;
         var retried_stale = false;
@@ -2623,13 +2524,13 @@ impl Client {
                 } else {
                     match self.dial_origin(scheme, dial_host_str, port).await {
                         .Ok(fresh_conn) => own fresh_conn,
-                        .Err(dial_err) => return .Err(clone_http_err(dial_err)),
+                        .Err(dial_err) => return .Err(dial_err),
                     }
                 }
             } else {
                 match self.dial_origin(scheme, dial_host_str, port).await {
                     .Ok(fresh_conn) => own fresh_conn,
-                    .Err(dial_err) => return .Err(clone_http_err(dial_err)),
+                    .Err(dial_err) => return .Err(dial_err),
                 }
             };
 
@@ -2661,7 +2562,7 @@ impl Client {
                     retried_stale = true;
                     continue;
                 }
-                return .Err(clone_http_err(write_err));
+                return .Err(write_err);
             }
 
             var raw_buf = Vec[u8].with_capacity(4_096);
@@ -2675,7 +2576,7 @@ impl Client {
                     &mut interim_count,
                 ) {
                     .Ok(tag) => tag,
-                    .Err(head_err) => return .Err(clone_http_err(head_err)),
+                    .Err(head_err) => return .Err(head_err),
                 };
                 if state_tag == 1_u8 {
                     continue ^interim_loop;
@@ -2729,7 +2630,7 @@ impl Client {
                             retry_on_fresh = true;
                             break ^interim_loop;
                         }
-                        return .Err(clone_http_err(read_err));
+                        return .Err(read_err);
                     },
                 }
             }
@@ -2758,13 +2659,13 @@ impl Client {
     /| Initializes a `Client` loading native OS root CA certificates via `CertBundle.load_system()`.
     pub fn init(config: ClientConfig = ClientConfig { .. }, /): Self!IoError {
         let sys_roots: CertBundle = CertBundle.load_system()?;
-        .Ok(
+        return .Ok(
             Self {
                 roots: own sys_roots,
                 config,
                 pool: OwnPtr.new(PoolSlots8.new()),
             },
-        )
+        );
     }
 
     /| Initializes a `Client` with an explicit `CertBundle` (for custom PKI or hermetic loopback tests).
@@ -2790,7 +2691,7 @@ impl Client {
     ): Response!HttpError {
         let initial_parsed_res: ParsedUrl!HttpError = parse_url(url);
         if initial_parsed_res is .Err(url_err) {
-            return .Err(clone_http_err(url_err));
+            return .Err(url_err);
         }
         var cur_url = ParsedUrl {
             scheme: .Http,
@@ -2820,7 +2721,7 @@ impl Client {
                 strip_sensitive_auth,
                 cur_body,
             ) is .Err(req_err) {
-                return .Err(clone_http_err(req_err));
+                return .Err(req_err);
             }
 
             let origin_hash: u64 = compute_origin_hash(&cur_url);
@@ -2842,7 +2743,7 @@ impl Client {
                     wire_len,
                 ).await {
                 .Ok(ok_resp) => own ok_resp,
-                .Err(send_err) => return .Err(clone_http_err(send_err)),
+                .Err(send_err) => return .Err(send_err),
             };
 
             let code: u16 = got_resp.status;
@@ -2907,7 +2808,7 @@ impl Client {
                 &mut next_url_buf,
             );
             if redir_res is .Err(redir_err) {
-                return .Err(clone_http_err(redir_err));
+                return .Err(redir_err);
             }
             if redir_res is .Ok(next_url) and not is_same_origin(&cur_url, &next_url) {
                 strip_sensitive_auth = true;
@@ -2922,7 +2823,7 @@ impl Client {
             redirect_url_buf = own next_url_buf;
             let reparse_res: ParsedUrl!HttpError = parse_url(redirect_url_buf.as_str());
             if reparse_res is .Err(reparse_err) {
-                return .Err(clone_http_err(reparse_err));
+                return .Err(reparse_err);
             }
             if reparse_res is .Ok(reparsed) {
                 cur_url = reparsed;
@@ -2939,7 +2840,7 @@ impl Client {
         *,
         extra_headers: &[(str, str)] = empty_extra_headers(),
     ): Response!HttpError {
-        self.request(.Get, url, extra_headers: extra_headers, body: empty_body_bytes()).await
+        return self.request(.Get, url, extra_headers: extra_headers, body: empty_body_bytes()).await;
     }
 
     /| Buffers `GET url` (`<= max_bytes`), verifies `expected_blake3`, and writes to `out_sink` only on match.
@@ -2967,7 +2868,10 @@ impl Client {
                 return .Err(.UnexpectedStatus(status_code));
             }
             if resp_ref.framing_kind == FRAMING_CONTENT_LENGTH
-                and (resp_ref.body_rem > max_bytes or resp_ref.body_rem > (isize.MAX as u64)) {
+                and (
+                    resp_ref.body_rem > max_bytes
+                        or resp_ref.body_rem > ((isize.MAX as i64) as% u64)
+                ) {
                 return .Err(.BodyLimitExceeded);
             }
         }
@@ -2987,7 +2891,7 @@ impl Client {
             }
             if (got_n as u64) > max_bytes
                 or total_bytes > max_bytes -% (got_n as u64)
-                or staged.len() > (isize.MAX as usize) -% got_n {
+                or staged.len() > (isize.MAX as% usize) -% got_n {
                 return .Err(.BodyLimitExceeded);
             }
             staged.extend_from_slice(subslice_bytes(chunk_buf.as_slice(), 0_usize, got_n));
@@ -3010,7 +2914,7 @@ impl Client {
             .Some(done_resp) => done_resp.finish_into_pool(&mut self.*).await,
             .None => {},
         }
-        .Ok(total_bytes)
+        return .Ok(total_bytes);
     }
 
     /| Streams `GET url` through 1 KiB `.obao` `BaoVerifier`, writing to `out_sink` ONLY after authentication.
@@ -3117,7 +3021,7 @@ impl Client {
             .Some(done_resp) => done_resp.finish_into_pool(&mut self.*).await,
             .None => {},
         }
-        .Ok(verified_len)
+        return .Ok(verified_len);
     }
 
     /| Closes all idle connections in `self.pool` and consumes `self`.

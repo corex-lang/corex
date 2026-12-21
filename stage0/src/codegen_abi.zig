@@ -1279,7 +1279,7 @@ fn isSingleNonNullPointerType(pool: *const InternPool, raw_ty: TypeId) bool {
     const unwrapped = pool.unwrapUnderlyingType(raw_ty);
     if (unwrapped == .source_loc_ty) return true;
     if (unwrapped.isPrimitiveOrSentinel() or isBuiltInRuntimeType(pool, unwrapped)) return false;
-    if (pool.isSliceRefType(unwrapped)) return false;
+    if (pool.isSliceRefType(unwrapped) or pool.isDynTraitPointee(unwrapped)) return false;
     const tag = pool.getNode(unwrapped).tag;
     return tag == .ref_ty or tag == .mut_ref_ty or tag == .fn_ty;
 }
@@ -1536,8 +1536,9 @@ fn unwrapWasmCSingleScalar(resolver: *TypeLayoutResolver, raw_ty: TypeId, depth:
     }
     if (unwrapped.isPrimitive()) return unwrapped;
     switch (resolver.pool.getNode(unwrapped).tag) {
-        .ref_ty, .mut_ref_ty => return if (resolver.pool.isSliceRefType(unwrapped)) null else unwrapped,
-        .raw_ptr_ty, .fn_ty => return unwrapped,
+        .ref_ty, .mut_ref_ty, .raw_ptr_ty => return if (resolver.pool.isSliceRefType(unwrapped) or
+            resolver.pool.isDynTraitPointee(unwrapped)) null else unwrapped,
+        .fn_ty => return unwrapped,
         .enum_ty => {
             if (resolver.pool.getEnumBackingIntType(unwrapped)) |backing_int_ty| {
                 return unwrapWasmCSingleScalar(resolver, backing_int_ty, depth + 1);
@@ -1579,6 +1580,8 @@ fn unwrapWasmCSingleScalar(resolver: *TypeLayoutResolver, raw_ty: TypeId, depth:
 fn computeProcessNonceTag() u32 {
     if (builtin.os.tag == .linux) {
         return @bitCast(std.os.linux.getpid());
+    } else if (builtin.os.tag == .windows) {
+        return @truncate(@intFromPtr(std.os.windows.teb().ClientId.UniqueProcess));
     }
     return @truncate((@intFromPtr(&atomic_write_seq) >> 4) ^ 0xC0AE_7001);
 }
@@ -3081,6 +3084,11 @@ pub fn prepareDeterministicDriverEnvWithCacheDir(
         return .{ .owned_map = host_map };
     }
     return .{};
+}
+
+/// Returns a process-unique `u32` nonce tag (OS PID on Linux/Windows) for concurrent scratch-directory isolation.
+pub fn currentProcessNonceTag() u32 {
+    return computeProcessNonceTag();
 }
 
 /// Allocates a unique ephemeral `.zig-cache/cx_zcc_tmp_*` path so `zig cc` never leaks objects into `.zig-cache/o/`.

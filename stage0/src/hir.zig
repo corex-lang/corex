@@ -363,6 +363,22 @@ pub const HirInternalIntrinsic = enum(u8) {
     refl_as_struct = 39,
     /// Dynamic `TypeInfo.as_enum(&self) -> EnumInfo` in `MirVm` (`extra = [0, 1, ref_hir]`).
     refl_as_enum = 40,
+    /// Atomic `mem.replace` on `*self` (`T?.take` / `T?.replace`, `extra = [0, 2, dst_place_hir, new_val_hir]`).
+    place_replace = 41,
+    /// Provenance-exposing raw pointer address read `ptr.addr() -> usize` (`extra = [0, 1, ptr_hir]`).
+    ptr_addr = 42,
+    /// Raw pointer construction `(*[mut] T).from_addr(addr)` (`extra = [1, 1, dst_ptr_ty, addr_hir]`).
+    ptr_from_addr = 43,
+    /// Provenance-preserving `ptr.with_addr(addr)` (`extra = [0, 2, ptr_hir, addr_hir]`).
+    ptr_with_addr = 44,
+    /// Pre-validated `@no_panic` slice pointer offset (`extra = [0, 2, slice_ref_hir, elem_idx_hir]`).
+    slice_unchecked_ptr_at = 45,
+    /// Existential fat-pointer coercion (`extra = [2, 1, concrete_ty, dyn_inner_ty, src_ptr_hir]`).
+    dyn_coerce = 46,
+    /// Existential vtable method dispatch (`extra = [0, 2 + N, fat_ptr_hir, vtable_word_idx_const, args…]`).
+    dyn_call = 47,
+    /// `cx.meta.ComptimeStrBuilder` intrinsic operation (`extra = [0, 1 + N, op_code_const, args…]`).
+    comptime_str_builder_op = 48,
 };
 
 /// Canonical binary operators in `HIR` (short-circuiting `and`/`or` remain explicit until `MIR` CFG lowering).
@@ -439,6 +455,8 @@ pub const HirCastKind = enum(u8) {
     array_to_slice = 8,
     /// Identity or range-refinement widening (`T is low..=high -> T`).
     noop = 9,
+    /// Non-trapping IEEE-754 float-to-integer saturating conversion (`as|`).
+    float_to_int_sat = 10,
 };
 
 /// Aggregate construction flavor encoded in the low byte of `hir_construct.lhs`.
@@ -598,20 +616,22 @@ pub const ComptimeValue = union(enum) {
         /// Owning nominal `DefId` (`MetaId`).
         owner_def_id: DefId,
     },
-    /// Compile-time reflection `FieldInfo` mirror yielded when iterating `@type_info[T]().fields`.
+    /// Compile-time reflection `FieldInfo` mirror yielded when iterating `@type_info[T]().fields` or `VariantInfo.fields`.
     field_info_mirror: struct {
-        /// Enclosing nominal `TypeId`.
+        /// Enclosing nominal `TypeId` (`.err_ty` for synthetic tuple-variant fields).
         owner_ty: TypeId,
         /// Enclosing nominal `DefId`.
         owner_def_id: DefId,
         /// Zero-based field declaration ordinal.
         field_ordinal: u32,
-        /// Interned field name.
+        /// Interned field name (`"0"`, `"1"`, … for tuple-variant fields).
         field_name: SymbolId,
         /// Concrete field `TypeId`.
         field_ty: TypeId,
-        /// Byte offset of this field in AoS layout.
+        /// Byte offset of this field in AoS / payload layout.
         byte_offset: u64,
+        /// Originating struct-variant `SymbolIndex` when reflecting `VariantInfo.fields` (`.none` otherwise).
+        variant_sym_idx: SymbolIndex = .none,
     },
     /// Compile-time reflection `VariantInfo` mirror yielded when iterating `@type_info[T]().variants`.
     variant_info_mirror: struct {
@@ -1099,6 +1119,14 @@ const ShadowComptimeRestore = struct {
     prev_val: ?ComptimeValue,
 };
 
+/// Undo-log entry restoring an outer body-local `type` alias binding (`type FieldTy = @Type(…);`) on scope exit.
+const ShadowTypeAliasRestore = struct {
+    /// Interned `type` alias identifier.
+    name_id: u32,
+    /// Previous `TypeId` mapped to `name_id` (`null` if previously unbound).
+    prev_ty: ?TypeId,
+};
+
 /// Unrolled loop control-flow state for `break` / `continue` inside `comptime for`.
 const ComptimeLoopState = enum(u8) {
     /// Normal sequential statement execution.
@@ -1241,6 +1269,10 @@ const HirLowerer = struct {
     active_comptime_vals: std.AutoHashMapUnmanaged(u32, ComptimeValue) = .empty,
     /// Scoped undo log for `active_comptime_vals`.
     comptime_shadow_log: std.ArrayListUnmanaged(ShadowComptimeRestore) = .empty,
+    /// $O(1)$ map from interned `SymbolId` to active body-local `type` alias `TypeId` (`type Alias = @Type(…);`).
+    active_type_aliases: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
+    /// Scoped undo log for `active_type_aliases`.
+    type_alias_shadow_log: std.ArrayListUnmanaged(ShadowTypeAliasRestore) = .empty,
     /// $O(1)$ map from interned `SymbolId` to active `VirtualZipBinding` (`soa_zip`).
     active_zip_bindings: std.AutoHashMapUnmanaged(u32, VirtualZipBinding) = .empty,
     /// Scoped undo log for `active_zip_bindings`.
@@ -1275,6 +1307,8 @@ const HirLowerer = struct {
     is_in_cond_scope: bool = false,
     /// `true` while lowering the direct target place of an assignment, `&mut`, or `inout` / `set` receiver (`SE-04`).
     is_mut_lvalue_ctx: bool = false,
+    /// `true` while lowering the shared borrowed base place of `&expr` or `arr[a..b]` so small `const` aggregates borrow `.rodata`.
+    is_imm_borrow_place_ctx: bool = false,
     /// Optional concrete generic substitution applied during `lowerDefToHirSpecialized` (`STD-04` Trap 1D).
     generic_subst: ?*const type_system.SubstitutionMap = null,
     /// Optional target `SymbolIndex` filter restricting `impl` lowering to a single specialized method.
@@ -1313,6 +1347,8 @@ const HirLowerer = struct {
     is_lowering_splice_helper: bool = false,
     /// Recursion depth guard for `emitDefaultInitValue` on structs with `= default_expr` fields.
     default_init_depth: u32 = 0,
+    /// Monotonic counter of non-condition `x := expr` bindings emitted in the active bounded construct (`SW-035`).
+    walrus_decl_count: u32 = 0,
 
     /// Initializes a `HirLowerer` with precomputed $O(1)$ AST/CST auxiliary index maps.
     fn init(
@@ -1437,6 +1473,8 @@ const HirLowerer = struct {
         self.local_shadow_log.deinit(self.allocator);
         self.active_comptime_vals.deinit(self.allocator);
         self.comptime_shadow_log.deinit(self.allocator);
+        self.active_type_aliases.deinit(self.allocator);
+        self.type_alias_shadow_log.deinit(self.allocator);
         self.active_zip_bindings.deinit(self.allocator);
         self.zip_shadow_log.deinit(self.allocator);
         self.loop_stack.deinit(self.allocator);
@@ -1493,6 +1531,29 @@ const HirLowerer = struct {
                 self.active_comptime_vals.putAssumeCapacity(entry.name_id, prev_val);
             } else {
                 _ = self.active_comptime_vals.remove(entry.name_id);
+            }
+        }
+    }
+
+    /// Binds body-local `type name_id = ty;` in `active_type_aliases` with scoped undo logging.
+    fn pushLocalTypeAlias(self: *HirLowerer, name_id: SymbolId, ty: TypeId) !void {
+        if (name_id == .empty or ty.isError()) return;
+        const prev = self.active_type_aliases.get(name_id.asInt());
+        try self.type_alias_shadow_log.append(self.allocator, .{
+            .name_id = name_id.asInt(),
+            .prev_ty = prev,
+        });
+        try self.active_type_aliases.put(self.allocator, name_id.asInt(), ty);
+    }
+
+    /// Rewinds `active_type_aliases` back to `checkpoint` in LIFO order.
+    fn popLocalTypeAliasesTo(self: *HirLowerer, checkpoint: usize) void {
+        while (self.type_alias_shadow_log.items.len > checkpoint) {
+            const entry = self.type_alias_shadow_log.pop().?;
+            if (entry.prev_ty) |prev_ty| {
+                self.active_type_aliases.putAssumeCapacity(entry.name_id, prev_ty);
+            } else {
+                _ = self.active_type_aliases.remove(entry.name_id);
             }
         }
     }
@@ -1611,14 +1672,35 @@ const HirLowerer = struct {
         return if (member_count > 0) common_elem else null;
     }
 
+    /// Returns `true` when `ty` still carries uninstantiated type parameters inside a concrete/specialized lowering pass.
+    inline fn hasUnresolvedTypeVars(self: *const HirLowerer, ty: TypeId) bool {
+        if (self.is_in_unspecialized_generic_fn or ty.isError()) return false;
+        return self.pool.getFlags(self.concreteType(ty)).has_type_vars;
+    }
+
     /// Queries `side_tables` for the resolved `TypeId` of `node_id`, falling back to lexical/literal types.
     fn nodeType(self: *const HirLowerer, node_id: NodeIndex) TypeId {
         if (node_id.isNone() or node_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
+        const ast_node = self.ast_arena.getNode(node_id);
+        if (self.is_in_comptime_for and (ast_node.tag == .ident_expr or ast_node.tag == .self_val)) {
+            const ident_lex = if (ast_node.tag == .self_val)
+                "self"
+            else
+                symbol_resolver.extractTokenSlice(self.source, self.tokens, ast_node.main_token);
+            if (self.interner.lookup(ident_lex)) |name_id| {
+                if (self.active_name_to_local.get(name_id.asInt())) |local_id| {
+                    const loc_ty = self.store.locals.items[local_id].type_id;
+                    if (!loc_ty.isError() and !self.hasUnresolvedTypeVars(loc_ty)) return loc_ty;
+                }
+            }
+        }
         if (self.side_tables) |tables| {
             const recorded = tables.getNodeType(node_id);
-            if (!recorded.isError()) return self.concreteType(recorded);
+            if (!recorded.isError() and !self.pool.getFlags(recorded).has_error) {
+                const conc = self.concreteType(recorded);
+                if (!self.hasUnresolvedTypeVars(conc)) return conc;
+            }
         }
-        const ast_node = self.ast_arena.getNode(node_id);
         return switch (ast_node.tag) {
             .bool_lit => .bool_ty,
             .char_lit => .char_ty,
@@ -1650,7 +1732,10 @@ const HirLowerer = struct {
                         break :blk self.inferComptimeValType(ct_val);
                     }
                     switch (self.sym_table.lookupLexical(self.current_scope, name_id, NamespaceMask.ALL)) {
-                        .found => |sym_idx| break :blk self.concreteType(self.sym_table.getSymbol(sym_idx).type_id),
+                        .found => |sym_idx| {
+                            const sym_ty = self.concreteType(self.sym_table.getSymbol(sym_idx).type_id);
+                            if (!self.hasUnresolvedTypeVars(sym_ty)) break :blk sym_ty;
+                        },
                         else => {},
                     }
                 }
@@ -1671,6 +1756,14 @@ const HirLowerer = struct {
                             break :blk self.pool.internRawPtr(.opaque_ty, true) catch .err_ty;
                         }
                         if (std.mem.eql(u8, f_name, "batch_iters")) break :blk .usize_ty;
+                    }
+                    if (self.pool.getTag(recv_ty) == .tuple_ty) {
+                        if (extractIntValue(f_name)) |elem_ord| {
+                            const tup_elems = self.pool.getTupleElements(recv_ty);
+                            if (elem_ord >= 0 and elem_ord < tup_elems.len) {
+                                break :blk self.concreteType(TypeId.fromInt(tup_elems[@intCast(elem_ord)]));
+                            }
+                        }
                     }
                     if (self.findStructFieldInfo(recv_ty, f_name)) |f_info| {
                         break :blk self.concreteType(f_info.field_ty);
@@ -1800,7 +1893,7 @@ const HirLowerer = struct {
             const ty_node = self.pool.getNode(self.pool.unwrapUnderlyingType(concrete_ty));
             if (ty_node.tag == .struct_ty) {
                 const s_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs));
-                if (std.mem.eql(u8, s_sym.name_text, "MetaId")) {
+                if (std.mem.eql(u8, s_sym.name_text, "MetaTypeId") or std.mem.eql(u8, s_sym.name_text, "MetaId")) {
                     const inner_idx = try self.store.appendConst(val);
                     const elem_start: u32 = @intCast(self.store.const_elements.items.len);
                     try self.store.const_elements.append(self.allocator, inner_idx);
@@ -2425,6 +2518,9 @@ const HirLowerer = struct {
         sub_sym_idx: SymbolIndex,
     ) ?NodeIndex {
         const sub_sym = self.sym_table.getSymbol(sub_sym_idx).*;
+        if (!sub_sym.decl_span.file_id.isNone() and sub_sym.decl_span.file_id != self.active_lexical_file_id) {
+            return null;
+        }
         if (!sub_sym.ast_node.isNone() and sub_sym.ast_node.asInt() < self.ast_arena.countNodes() and
             self.ast_arena.getNode(sub_sym.ast_node).tag == .subscript_decl)
         {
@@ -2858,6 +2954,7 @@ const HirLowerer = struct {
         const saved_in_nursery = self.is_in_nursery_body;
         const saved_unspec_gen = self.is_in_unspecialized_generic_fn;
         const saved_refl_ct = self.active_fn_has_reflective_comptime;
+        const saved_walrus_count = self.walrus_decl_count;
         const saved_closure_frames = self.closure_frame_stack;
         self.closure_frame_stack = .empty;
         const builder_floor = self.builder_scope_stack.items.len;
@@ -2884,10 +2981,12 @@ const HirLowerer = struct {
             self.is_in_nursery_body = saved_in_nursery;
             self.is_in_unspecialized_generic_fn = saved_unspec_gen;
             self.active_fn_has_reflective_comptime = saved_refl_ct;
+            self.walrus_decl_count = saved_walrus_count;
         }
         self.is_in_nursery_body = false;
         self.is_in_unspecialized_generic_fn = (self.generic_subst == null and self.fnSymbolHasGenericParams(fn_sym_idx));
         self.active_fn_has_reflective_comptime = false;
+        self.walrus_decl_count = 0;
 
         self.is_in_unsafe = if (self.sym_table.getFfiContract(fn_sym_idx)) |fc| fc.is_unsafe_extern else false;
         self.current_scope = if (!fn_sym.target_scope.isNone()) fn_sym.target_scope else fn_sym.scope_id;
@@ -2923,6 +3022,10 @@ const HirLowerer = struct {
         const param_syms = try self.allocator.alloc(SymbolIndex, sig_view.paramCount());
         defer if (param_syms.len > 0) self.allocator.free(param_syms);
         @memset(param_syms, .none);
+        if (self.generic_subst != null) {
+            try self.bindSpecializedConstParamsInScope(fn_sym.scope_id);
+            try self.bindSpecializedConstParamsInScope(fn_sym.target_scope);
+        }
         if (!fn_sym.target_scope.isNone()) {
             for (self.sym_table.getScopeMembers(fn_sym.target_scope)) |mem_idx| {
                 const mem_sym = self.sym_table.getSymbol(mem_idx).*;
@@ -3054,6 +3157,21 @@ const HirLowerer = struct {
         return decl_hir;
     }
 
+    /// Binds concrete `[const N: T]` arguments from `self.generic_subst` (`[unit; N]`) into `active_comptime_vals`.
+    fn bindSpecializedConstParamsInScope(self: *HirLowerer, scope_id: ScopeId) !void {
+        if (scope_id.isNone()) return;
+        for (self.sym_table.getScopeMembers(scope_id)) |mem_idx| {
+            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .const_param_sym or mem_sym.name == .empty) continue;
+            const sym_arr_ty = try self.pool.internSymbolicArray(.unit_ty, mem_sym.name, false);
+            const subst_ty = self.concreteType(sym_arr_ty);
+            const subst_node = self.pool.getNode(subst_ty);
+            if (subst_node.tag == .array_ty and (subst_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0) {
+                try self.pushComptimeBinding(mem_sym.name, .{ .int_val = @as(i128, subst_node.rhs) });
+            }
+        }
+    }
+
     /// Returns `true` if `cst_id` carries a direct leading `@<target_attr>` attribute.
     fn hasAttrNamedInCst(self: *const HirLowerer, cst_id: CstNodeIndex, target_attr: []const u8) bool {
         if (cst_id.isNone() or cst_id.asInt() >= self.cst_arena.countNodes()) return false;
@@ -3131,6 +3249,10 @@ const HirLowerer = struct {
         const param_syms = try self.allocator.alloc(SymbolIndex, sig_view.paramCount());
         defer if (param_syms.len > 0) self.allocator.free(param_syms);
         @memset(param_syms, .none);
+        if (self.generic_subst != null) {
+            try self.bindSpecializedConstParamsInScope(fn_sym.scope_id);
+            try self.bindSpecializedConstParamsInScope(fn_sym.target_scope);
+        }
         if (!fn_sym.target_scope.isNone()) {
             for (self.sym_table.getScopeMembers(fn_sym.target_scope)) |mem_idx| {
                 const mem_sym = self.sym_table.getSymbol(mem_idx).*;
@@ -3148,6 +3270,7 @@ const HirLowerer = struct {
         const saved_fn_name = self.active_fn_name;
         const saved_caller_loc = self.active_caller_loc_local;
         const saved_in_sub_inout = self.is_in_subscript_inout_arm;
+        const saved_unspec_gen = self.is_in_unspecialized_generic_fn;
         defer {
             self.current_scope = saved_scope;
             self.current_fn_ret_ty = saved_ret_ty;
@@ -3157,7 +3280,10 @@ const HirLowerer = struct {
             self.active_fn_name = saved_fn_name;
             self.active_caller_loc_local = saved_caller_loc;
             self.is_in_subscript_inout_arm = saved_in_sub_inout;
+            self.is_in_unspecialized_generic_fn = saved_unspec_gen;
         }
+        self.is_in_unspecialized_generic_fn = (self.generic_subst == null and
+            self.fnSymbolHasGenericParams(fn_sym_idx));
 
         if (!fn_sym.def_id.isNone()) {
             self.active_owner_def_id = fn_sym.def_id;
@@ -3534,6 +3660,10 @@ const HirLowerer = struct {
         const param_syms = try self.allocator.alloc(SymbolIndex, sig_view.paramCount());
         defer if (param_syms.len > 0) self.allocator.free(param_syms);
         @memset(param_syms, .none);
+        if (self.generic_subst != null) {
+            try self.bindSpecializedConstParamsInScope(fn_sym.scope_id);
+            try self.bindSpecializedConstParamsInScope(fn_sym.target_scope);
+        }
         if (!fn_sym.target_scope.isNone()) {
             for (self.sym_table.getScopeMembers(fn_sym.target_scope)) |mem_idx| {
                 const mem_sym = self.sym_table.getSymbol(mem_idx).*;
@@ -3612,6 +3742,7 @@ const HirLowerer = struct {
     /// Checks whether `fn_sym_idx` carries a `@contextless` attribute in CST.
     fn hasContextlessAttr(self: *const HirLowerer, fn_sym_idx: SymbolIndex) bool {
         const sym = self.sym_table.getSymbol(fn_sym_idx).*;
+        if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.active_lexical_file_id) return false;
         return self.hasAttrNamedInCst(sym.cst_node, "contextless");
     }
 
@@ -3619,7 +3750,18 @@ const HirLowerer = struct {
     fn isSymbolCfgEnabled(self: *const HirLowerer, sym_idx: SymbolIndex) bool {
         if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.symbols.items.len) return false;
         const sym = self.sym_table.getSymbol(sym_idx).*;
+        if (sym.flags.is_cfg_disabled) return false;
         if (sym.flags.is_builtin or sym.flags.is_imported) return true;
+        if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.active_lexical_file_id) {
+            if (!sym.has_cfg_attr) return true;
+            if (!sym.scope_id.isNone()) {
+                const scoped_key: u64 = (@as(u64, sym.name.asInt()) << 32) |
+                    (@as(u64, @backingInt(sym.namespace)) << 30) |
+                    @as(u64, sym.scope_id.asInt() & 0x3FFF_FFFF);
+                return self.sym_table.scoped_map.contains(scoped_key);
+            }
+            return true;
+        }
         if (!self.hasAttrNamedInCst(sym.cst_node, "cfg")) return true;
         if (!sym.scope_id.isNone()) {
             const scoped_key: u64 = (@as(u64, sym.name.asInt()) << 32) |
@@ -6127,17 +6269,21 @@ const HirLowerer = struct {
 
         const saved_unsafe = self.is_in_unsafe;
         const was_in_cond_scope = self.is_in_cond_scope;
+        const saved_walrus = self.walrus_decl_count;
         self.is_in_cond_scope = false;
         if (self.hasKeywordInCst(self.ast_arena.getCstOrigin(block_id), .kw_unsafe)) {
             self.is_in_unsafe = true;
         }
         const local_checkpoint = self.local_shadow_log.items.len;
         const ct_checkpoint = self.comptime_shadow_log.items.len;
+        const ta_checkpoint = self.type_alias_shadow_log.items.len;
         const zip_checkpoint = self.zip_shadow_log.items.len;
         defer {
             self.popZipBindingsTo(zip_checkpoint);
+            self.popLocalTypeAliasesTo(ta_checkpoint);
             self.popComptimeBindingsTo(ct_checkpoint);
             self.popLexicalLocalsTo(local_checkpoint);
+            self.walrus_decl_count = saved_walrus;
             self.is_in_cond_scope = was_in_cond_scope;
             self.is_in_unsafe = saved_unsafe;
         }
@@ -6211,7 +6357,7 @@ const HirLowerer = struct {
         }, block_id);
     }
 
-    /// Classifies `val_hir` for `defer` vs. `errdefer` cleanup routing.
+    /// Classifies `val_hir` for `defer` vs. `errdefer` cleanup routing (`ADR-26E` split-edge `errdefer`).
     fn classifyReturnExpr(self: *const HirLowerer, val_hir: HirIndex, fn_ret_ty: TypeId) ReturnErrorKind {
         if (val_hir.isNone()) return .normal;
         const ret_ty_node = self.pool.getNode(self.pool.unwrapUnderlyingType(fn_ret_ty));
@@ -6221,9 +6367,8 @@ const HirLowerer = struct {
         if (val_node.tag == .hir_construct) {
             const construct_kind: HirConstructKind = @fromBackingInt(@intCast(@as(u8, @truncate(val_node.data.lhs))));
             return switch (construct_kind) {
-                .result_ok, .optional_some => .normal,
                 .result_err, .optional_none => .explicit_err,
-                else => .dynamic_fallible,
+                else => .normal,
             };
         }
         if (val_node.tag == .hir_const_val and val_node.data.lhs < self.store.const_pool.items.len) {
@@ -6235,7 +6380,7 @@ const HirLowerer = struct {
                 return if (const_val.variant.tag_ordinal == 1) .normal else .explicit_err;
             }
         }
-        return .dynamic_fallible;
+        return .normal;
     }
 
     /// Lowers a single statement inside a lexical block, appending 0, 1, or more `HirIndex` items to `out_stmts`.
@@ -6267,13 +6412,49 @@ const HirLowerer = struct {
                     _ = try self.lowerFnDeclSymbolWithAstOverride(nested_sym, stmt_id);
                 }
             },
+            .type_alias_decl => {
+                if (stmt_node.lhs.tag == .node) {
+                    var alias_name_id: SymbolId = .empty;
+                    const sym_idx = self.nodeSymbol(stmt_id);
+                    if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        alias_name_id = self.sym_table.getSymbol(sym_idx).name;
+                    } else {
+                        const decl_cst = self.ast_arena.getCstOrigin(stmt_id);
+                        if (!decl_cst.isNone() and decl_cst.asInt() < self.cst_arena.countNodes()) {
+                            const start_idx: usize = decl_cst.asInt();
+                            const end_idx = @min(
+                                start_idx + @max(@as(usize, self.cst_arena.getNode(decl_cst).subtree_size), 1),
+                                self.cst_arena.countNodes(),
+                            );
+                            var cur = start_idx + 1;
+                            while (cur < end_idx) : (cur += 1) {
+                                const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                                if (sub.subtree_size > 1 or sub.token.isNone() or
+                                    sub.token.asInt() >= self.tokens.countTokens()) continue;
+                                const tk = self.tokens.getToken(sub.token).kind;
+                                if (tk == .eq or tk == .lbracket) break;
+                                if (symbol_resolver.isIdentifierToken(tk)) {
+                                    const lex = symbol_resolver.extractTokenSlice(self.source, self.tokens, sub.token);
+                                    alias_name_id = self.interner.lookup(lex) orelse .empty;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (alias_name_id != .empty) {
+                        const alias_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(stmt_node.lhs.payload));
+                        if (!alias_ty.isError()) {
+                            try self.pushLocalTypeAlias(alias_name_id, alias_ty);
+                        }
+                    }
+                }
+            },
             .subscript_decl,
             .test_decl,
             .bench_decl,
             .struct_decl,
             .enum_decl,
             .union_decl,
-            .type_alias_decl,
             .trait_decl,
             .impl_decl,
             .use_decl,
@@ -6433,16 +6614,24 @@ const HirLowerer = struct {
         }
 
         var pat_ty = self.nodeType(pat_id);
-        if (pat_ty.isError() and !type_annot_ast.isNone()) {
-            pat_ty = self.resolveSimpleTypeAstFallback(type_annot_ast);
+        if (!type_annot_ast.isNone() and
+            (pat_ty.isError() or self.pool.getFlags(pat_ty).has_error or
+                self.is_in_comptime_for or
+                (!self.is_in_unspecialized_generic_fn and self.pool.getFlags(pat_ty).has_type_vars)))
+        {
+            const resolved_annot = self.resolveSimpleTypeAstFallback(type_annot_ast);
+            if (!resolved_annot.isError()) pat_ty = resolved_annot;
         }
         const init_ty = if (!init_expr_ast.isNone()) self.nodeType(init_expr_ast) else .err_ty;
-        const resolved_ty = if (!pat_ty.isError())
+        const init_expect_ty = if (!pat_ty.isError() and !self.pool.getFlags(pat_ty).has_error and
+            !self.hasUnresolvedTypeVars(pat_ty))
             pat_ty
-        else if (!init_ty.isError())
+        else if (!init_ty.isError() and !self.pool.getFlags(init_ty).has_error and
+            !self.hasUnresolvedTypeVars(init_ty))
             init_ty
         else
-            .unit_ty;
+            .err_ty;
+        const resolved_ty = if (!init_expect_ty.isError()) init_expect_ty else .unit_ty;
 
         // [1] Simple `let x = init;` or uninitialized `var x: T;`:
         if (!pat_id.isNone() and self.ast_arena.getNode(pat_id).tag == .bind_pat) {
@@ -6454,16 +6643,16 @@ const HirLowerer = struct {
             var actual_ty: TypeId = resolved_ty;
             if (!init_expr_ast.isNone()) {
                 if (is_ref_pat) {
-                    const pointee_expect = if (self.pool.getTag(resolved_ty) == .ref_ty or
-                        self.pool.getTag(resolved_ty) == .mut_ref_ty)
-                        TypeId.fromInt(self.pool.getNode(resolved_ty).lhs)
+                    const pointee_expect = if (self.pool.getTag(init_expect_ty) == .ref_ty or
+                        self.pool.getTag(init_expect_ty) == .mut_ref_ty)
+                        TypeId.fromInt(self.pool.getNode(init_expect_ty).lhs)
                     else
-                        resolved_ty;
+                        init_expect_ty;
                     const raw_init = try self.lowerExpr(init_expr_ast, pointee_expect);
                     const raw_ty = self.store.getNode(raw_init).type_id;
-                    actual_ty = if (self.pool.getTag(resolved_ty) == .ref_ty or
-                        self.pool.getTag(resolved_ty) == .mut_ref_ty)
-                        resolved_ty
+                    actual_ty = if (!init_expect_ty.isError() and (self.pool.getTag(init_expect_ty) == .ref_ty or
+                        self.pool.getTag(init_expect_ty) == .mut_ref_ty))
+                        init_expect_ty
                     else
                         try self.pool.internRef(raw_ty, is_ref_mut);
                     init_hir = try self.emitSyntheticAddrOf(
@@ -6473,9 +6662,14 @@ const HirLowerer = struct {
                         decl_node.main_token,
                     );
                 } else {
-                    init_hir = try self.lowerExpr(init_expr_ast, resolved_ty);
-                    if (resolved_ty.isError() or resolved_ty == .unit_ty) {
-                        actual_ty = self.store.getNode(init_hir).type_id;
+                    init_hir = try self.lowerExpr(init_expr_ast, init_expect_ty);
+                    if (init_expect_ty.isError() or
+                        (type_annot_ast.isNone() and (self.is_in_comptime_for or self.hasUnresolvedTypeVars(actual_ty))))
+                    {
+                        const lowered_init_ty = self.store.getNode(init_hir).type_id;
+                        if (!lowered_init_ty.isError() and !self.hasUnresolvedTypeVars(lowered_init_ty)) {
+                            actual_ty = lowered_init_ty;
+                        }
                     }
                     if (!init_hir.isNone() and self.store.getNode(init_hir).tag == .hir_closure and
                         self.hasAttrNamedInCst(decl_cst, "local"))
@@ -6604,10 +6798,16 @@ const HirLowerer = struct {
         else
             SymbolId.empty;
         const sym_idx = self.nodeSymbol(pat_id);
-        const concrete_ty = self.concreteType(if (!sym_idx.isNone())
-            self.sym_table.getSymbol(sym_idx).type_id
+        const sym_ty = if (!sym_idx.isNone())
+            self.concreteType(self.sym_table.getSymbol(sym_idx).type_id)
         else
-            slot_ty);
+            .err_ty;
+        const use_slot_ty = (self.is_in_comptime_for and !slot_ty.isError() and
+            !self.pool.getFlags(slot_ty).has_error and !self.hasUnresolvedTypeVars(slot_ty)) or
+            sym_ty.isError() or
+            self.pool.getFlags(sym_ty).has_error or
+            self.hasUnresolvedTypeVars(sym_ty);
+        const concrete_ty = self.concreteType(if (use_slot_ty) slot_ty else sym_ty);
         const slot_id = try self.store.appendLocal(.{
             .name = name_id,
             .type_id = concrete_ty,
@@ -7175,7 +7375,11 @@ const HirLowerer = struct {
 
         for (elements.items, 0..) |elem_val, iter_i| {
             const ct_checkpoint = self.comptime_shadow_log.items.len;
-            defer self.popComptimeBindingsTo(ct_checkpoint);
+            const ta_checkpoint = self.type_alias_shadow_log.items.len;
+            defer {
+                self.popLocalTypeAliasesTo(ta_checkpoint);
+                self.popComptimeBindingsTo(ct_checkpoint);
+            }
             try self.pushComptimeBinding(pat_name_id, elem_val);
             if (idx_name_id != .empty) {
                 try self.pushComptimeBinding(idx_name_id, .{ .int_val = @intCast(iter_i) });
@@ -7258,18 +7462,20 @@ const HirLowerer = struct {
             const member_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, member_tok);
             if (try self.tryEvalAstComptime(base_id, .err_ty)) |base_val| {
                 if (base_val == .type_info_mirror) {
-                    const target_ty = self.unwrapRefType(base_val.type_info_mirror.reflected_ty);
+                    const target_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(base_val.type_info_mirror.reflected_ty));
                     const ty_rec = self.pool.getNode(target_ty);
                     if (std.mem.eql(u8, member_name, "fields") and
                         (ty_rec.tag == .struct_ty or ty_rec.tag == .union_ty or ty_rec.tag == .bit_field_ty))
                     {
                         const nom_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_rec.rhs)).*;
                         if (!nom_sym.target_scope.isNone()) {
+                            const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_ty);
                             var ord: u32 = 0;
                             for (self.sym_table.getScopeMembers(nom_sym.target_scope)) |m_idx| {
                                 const m_sym = self.sym_table.getSymbol(m_idx).*;
                                 if (m_sym.kind != .field_sym or !self.isSymbolCfgEnabled(m_idx)) continue;
                                 if (out_elems.items.len >= MAX_UNROLL) return true;
+                                const field_ty = try nom_subst.applyMut(self.allocator, self.pool, m_sym.type_id);
                                 const field_offset = if (ty_rec.tag == .struct_ty)
                                     type_system.computeStructFieldOffset(
                                         self.pool,
@@ -7286,7 +7492,7 @@ const HirLowerer = struct {
                                         .owner_def_id = nom_sym.def_id,
                                         .field_ordinal = ord,
                                         .field_name = m_sym.name,
-                                        .field_ty = m_sym.type_id,
+                                        .field_ty = field_ty,
                                         .byte_offset = field_offset,
                                     },
                                 });
@@ -7298,24 +7504,39 @@ const HirLowerer = struct {
                     if (std.mem.eql(u8, member_name, "variants") and ty_rec.tag == .enum_ty) {
                         const nom_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_rec.rhs)).*;
                         if (!nom_sym.target_scope.isNone()) {
+                            const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_ty);
                             var ord: u32 = 0;
                             for (self.sym_table.getScopeMembers(nom_sym.target_scope)) |m_idx| {
                                 const m_sym = self.sym_table.getSymbol(m_idx).*;
                                 if (m_sym.kind != .enum_variant_sym or !self.isSymbolCfgEnabled(m_idx)) continue;
                                 if (out_elems.items.len >= MAX_UNROLL) return true;
+                                const payload_ty = try nom_subst.applyMut(self.allocator, self.pool, m_sym.type_id);
                                 try out_elems.append(self.allocator, .{
                                     .variant_info_mirror = .{
                                         .owner_ty = target_ty,
                                         .owner_def_id = nom_sym.def_id,
                                         .variant_ordinal = ord,
                                         .variant_name = m_sym.name,
-                                        .payload_ty = m_sym.type_id,
+                                        .payload_ty = payload_ty,
                                     },
                                 });
                                 ord += 1;
                             }
                         }
                         return false;
+                    }
+                } else if (base_val == .variant_info_mirror and std.mem.eql(u8, member_name, "fields")) {
+                    const vi = base_val.variant_info_mirror;
+                    if (try self.buildVariantFieldsMirrorAggregate(vi.owner_ty, vi.variant_ordinal, vi.payload_ty)) |agg_val| {
+                        if (agg_val == .aggregate) {
+                            if (agg_val.aggregate.elem_len > MAX_UNROLL) return true;
+                            const start = agg_val.aggregate.elem_start;
+                            const end = start + agg_val.aggregate.elem_len;
+                            for (self.store.const_elements.items[start..end]) |c_idx| {
+                                try out_elems.append(self.allocator, self.store.const_pool.items[c_idx]);
+                            }
+                            return false;
+                        }
                     }
                 }
             }
@@ -7447,15 +7668,15 @@ const HirLowerer = struct {
         defer _ = self.loop_stack.pop();
 
         const saved_loop_id = self.current_loop_id;
-        const saved_in_ct_for = self.is_in_comptime_for;
+        const was_in_ct_for = self.is_in_comptime_for;
         self.current_loop_id = loop_id;
-        self.is_in_comptime_for = false;
+        if (was_in_ct_for) self.comptime_runtime_cond_depth += 1;
         const local_checkpoint = self.local_shadow_log.items.len;
         const zip_checkpoint = self.zip_shadow_log.items.len;
         defer {
             self.popZipBindingsTo(zip_checkpoint);
             self.popLexicalLocalsTo(local_checkpoint);
-            self.is_in_comptime_for = saved_in_ct_for;
+            if (was_in_ct_for) self.comptime_runtime_cond_depth -= 1;
             self.current_loop_id = saved_loop_id;
         }
 
@@ -8297,7 +8518,7 @@ const HirLowerer = struct {
                         });
                         const drain_field_proj = try self.emitNode(.{
                             .tag = .hir_soa_field_ptr,
-                            .flags = .{ .category = .place_mut, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                            .flags = .{ .category = .place_mut, .is_synthetic = true, .is_unsafe = true },
                             .type_id = field_entry.field_ty,
                             .origin_token = tok,
                             .data = .{
@@ -8308,7 +8529,7 @@ const HirLowerer = struct {
                         const mut_field_ptr_ty = try self.pool.internRawPtr(field_entry.field_ty, true);
                         const drain_raw_ptr = try self.emitNode(.{
                             .tag = .hir_unary_op,
-                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                             .type_id = mut_field_ptr_ty,
                             .origin_token = tok,
                             .data = .{
@@ -8324,7 +8545,7 @@ const HirLowerer = struct {
                         });
                         const drop_field_call = try self.emitNode(.{
                             .tag = .hir_intrinsic_call,
-                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                             .type_id = .unit_ty,
                             .origin_token = tok,
                             .data = .{
@@ -8337,7 +8558,7 @@ const HirLowerer = struct {
                 } else {
                     const drain_elem_proj = try self.emitNode(.{
                         .tag = .hir_index_proj,
-                        .flags = .{ .category = .place_mut, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .place_mut, .is_synthetic = true, .is_unsafe = true },
                         .type_id = concrete_elem_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8348,7 +8569,7 @@ const HirLowerer = struct {
                     const mut_elem_ptr_ty = try self.pool.internRawPtr(concrete_elem_ty, true);
                     const drain_raw_ptr = try self.emitNode(.{
                         .tag = .hir_unary_op,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = mut_elem_ptr_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8364,7 +8585,7 @@ const HirLowerer = struct {
                     });
                     const drop_call = try self.emitNode(.{
                         .tag = .hir_intrinsic_call,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = .unit_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8378,7 +8599,7 @@ const HirLowerer = struct {
                 const drain_blk = try self.emitSyntheticBlock(drain_loop_stmts.items, .none, .unit_ty, tok);
                 const drain_loop = try self.emitNode(.{
                     .tag = .hir_loop,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = .unit_ty,
                     .origin_token = tok,
                     .data = .{ .lhs = drain_blk.asInt(), .rhs = drain_loop_id },
@@ -8394,7 +8615,7 @@ const HirLowerer = struct {
                     });
                     const forget_call = try self.emitNode(.{
                         .tag = .hir_intrinsic_call,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = .unit_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8411,7 +8632,7 @@ const HirLowerer = struct {
                     const mut_u32_ptr_ty = try self.pool.internRawPtr(.u32_ty, true);
                     const seq_raw_ptr = try self.emitNode(.{
                         .tag = .hir_unary_op,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = mut_seq_ptr_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8421,7 +8642,7 @@ const HirLowerer = struct {
                     }, .none);
                     const seq_u8_ptr = try self.emitNode(.{
                         .tag = .hir_cast,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = mut_u8_ptr_ty,
                         .origin_token = tok,
                         .data = .{ .lhs = seq_raw_ptr.asInt(), .rhs = @backingInt(HirCastKind.ptr_cast) },
@@ -8447,7 +8668,7 @@ const HirLowerer = struct {
                     });
                     const len_u8_ptr = try self.emitNode(.{
                         .tag = .hir_intrinsic_call,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = mut_u8_ptr_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8457,7 +8678,7 @@ const HirLowerer = struct {
                     }, .none);
                     const len_u32_ptr = try self.emitNode(.{
                         .tag = .hir_cast,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = mut_u32_ptr_ty,
                         .origin_token = tok,
                         .data = .{ .lhs = len_u8_ptr.asInt(), .rhs = @backingInt(HirCastKind.ptr_cast) },
@@ -8472,7 +8693,7 @@ const HirLowerer = struct {
                     });
                     const write_len_call = try self.emitNode(.{
                         .tag = .hir_intrinsic_call,
-                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                        .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                         .type_id = .unit_ty,
                         .origin_token = tok,
                         .data = .{
@@ -8489,7 +8710,7 @@ const HirLowerer = struct {
                 const mut_container_ptr_ty = try self.pool.internRawPtr(concrete_container_ty, true);
                 const container_raw_ptr = try self.emitNode(.{
                     .tag = .hir_unary_op,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = mut_container_ptr_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8505,7 +8726,7 @@ const HirLowerer = struct {
                 });
                 const drop_container_call = try self.emitNode(.{
                     .tag = .hir_intrinsic_call,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = .unit_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8523,7 +8744,7 @@ const HirLowerer = struct {
                 });
                 const forget_container_call = try self.emitNode(.{
                     .tag = .hir_intrinsic_call,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = .unit_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8537,7 +8758,7 @@ const HirLowerer = struct {
             const defer_blk = try self.emitSyntheticBlock(defer_stmts.items, .none, .unit_ty, tok);
             const defer_node = try self.emitNode(.{
                 .tag = .hir_defer,
-                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                 .type_id = .unit_ty,
                 .origin_token = tok,
                 .data = .{ .lhs = 0, .rhs = defer_blk.asInt() },
@@ -8571,7 +8792,7 @@ const HirLowerer = struct {
             });
             const forget_call = try self.emitNode(.{
                 .tag = .hir_intrinsic_call,
-                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                 .type_id = .unit_ty,
                 .origin_token = tok,
                 .data = .{
@@ -8641,7 +8862,7 @@ const HirLowerer = struct {
                 });
                 const soa_field_proj = try self.emitNode(.{
                     .tag = .hir_soa_field_ptr,
-                    .flags = .{ .category = .place_imm, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .place_imm, .is_synthetic = true, .is_unsafe = true },
                     .type_id = field_entry.field_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8652,7 +8873,7 @@ const HirLowerer = struct {
                 const const_field_ptr_ty = try self.pool.internRawPtr(field_entry.field_ty, false);
                 const field_raw_ptr = try self.emitNode(.{
                     .tag = .hir_unary_op,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = const_field_ptr_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8668,7 +8889,7 @@ const HirLowerer = struct {
                 });
                 const field_val = try self.emitNode(.{
                     .tag = .hir_intrinsic_call,
-                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                     .type_id = field_entry.field_ty,
                     .origin_token = tok,
                     .data = .{
@@ -8701,7 +8922,7 @@ const HirLowerer = struct {
             const const_elem_ptr_ty = try self.pool.internRawPtr(concrete_elem_ty, false);
             const elem_raw_ptr = try self.emitNode(.{
                 .tag = .hir_unary_op,
-                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                 .type_id = const_elem_ptr_ty,
                 .origin_token = tok,
                 .data = .{
@@ -8717,7 +8938,7 @@ const HirLowerer = struct {
             });
             break :blk_aos_elem try self.emitNode(.{
                 .tag = .hir_intrinsic_call,
-                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
                 .type_id = concrete_elem_ty,
                 .origin_token = tok,
                 .data = .{
@@ -8983,13 +9204,13 @@ const HirLowerer = struct {
         defer _ = self.loop_stack.pop();
 
         const saved_loop_id = self.current_loop_id;
-        const saved_in_ct_for = self.is_in_comptime_for;
+        const was_in_ct_for = self.is_in_comptime_for;
         self.current_loop_id = loop_id;
-        self.is_in_comptime_for = false;
+        if (was_in_ct_for) self.comptime_runtime_cond_depth += 1;
         const local_checkpoint = self.local_shadow_log.items.len;
         defer {
             self.popLexicalLocalsTo(local_checkpoint);
-            self.is_in_comptime_for = saved_in_ct_for;
+            if (was_in_ct_for) self.comptime_runtime_cond_depth -= 1;
             self.current_loop_id = saved_loop_id;
         }
 
@@ -9152,7 +9373,13 @@ const HirLowerer = struct {
             }, stmt_id);
         }
 
-        // [2] Compound assignment (`+=`, `-=`, `+%=`, `+|=` etc.): evaluate `rhs` BEFORE `&mut lhs` (`DR-02` §2.2):
+        // [2] Nominal `STD-08` `lhs |= rhs` (`merge` method seam) & compound assignment (`+=`, `-=`, `+%=`, `+|=`):
+        if (op_kind == .pipe_eq) {
+            const merge_sym = self.nodeSymbol(stmt_id);
+            if (!merge_sym.isNone() and self.sym_table.getSymbol(merge_sym).kind == .fn_sym) {
+                return self.lowerNominalPipeEqStmt(lhs_id, rhs_id, merge_sym, tok);
+            }
+        }
         const bin_op: HirBinaryOp = switch (op_kind) {
             .plus_eq => .add,
             .minus_eq => .sub,
@@ -9254,6 +9481,58 @@ const HirLowerer = struct {
             return self.emitSyntheticBlock(&[2]u32{ decl_rhs.asInt(), assign_hir.asInt() }, .none, .unit_ty, tok);
         }
 
+        if (lhs_node.tag == .hir_field_proj) {
+            const base_hir = HirIndex.fromInt(lhs_node.data.lhs);
+            const base_node = self.store.getNode(base_hir);
+            const base_unwrapped = self.pool.unwrapUnderlyingType(base_node.type_id);
+            const base_ty_node = self.pool.getNode(base_unwrapped);
+            if ((base_ty_node.tag == .struct_ty or base_ty_node.tag == .union_ty) and
+                self.sym_table.getSymbol(SymbolIndex.fromInt(base_ty_node.rhs)).packedCapBytes() != 0)
+            {
+                const ptr_ty = try self.pool.internRef(base_node.type_id, true);
+                const addr_hir = try self.emitSyntheticAddrOf(base_hir, ptr_ty, true, tok);
+                const ptr_local = try self.allocTempLocal(ptr_ty, tok, false);
+                const decl_ptr = try self.emitLocalDeclNode(ptr_local, addr_hir, tok);
+                const deref_read_base = try self.emitSyntheticDeref(
+                    try self.emitVarRef(ptr_local, tok, .none),
+                    base_node.type_id,
+                    tok,
+                );
+                const field_read = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = lhs_node.type_id,
+                    .origin_token = tok,
+                    .data = .{ .lhs = deref_read_base.asInt(), .rhs = lhs_node.data.rhs },
+                }, .none);
+                const updated_val = try self.emitSyntheticBinOp(bin_op, field_read, rhs_ref, lhs_node.type_id, tok);
+                const deref_write_base = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{ .category = .place_mut, .is_synthetic = true },
+                    .type_id = base_node.type_id,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = @backingInt(HirUnaryOp.deref),
+                        .rhs = (try self.emitVarRef(ptr_local, tok, .none)).asInt(),
+                    },
+                }, .none);
+                const field_write = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .place_mut, .is_synthetic = true },
+                    .type_id = lhs_node.type_id,
+                    .origin_token = tok,
+                    .data = .{ .lhs = deref_write_base.asInt(), .rhs = lhs_node.data.rhs },
+                }, .none);
+                const assign_hir = try self.emitSyntheticAssign(field_write, updated_val, tok);
+                return self.emitSyntheticBlock(
+                    &[3]u32{ decl_rhs.asInt(), decl_ptr.asInt(), assign_hir.asInt() },
+                    .none,
+                    .unit_ty,
+                    tok,
+                );
+            }
+        }
+
         const ptr_ty = try self.pool.internRef(lhs_node.type_id, true);
         const addr_hir = try self.emitSyntheticAddrOf(lhs_hir, ptr_ty, true, tok);
         const ptr_local = try self.allocTempLocal(ptr_ty, tok, false);
@@ -9275,6 +9554,89 @@ const HirLowerer = struct {
             },
         }, .none);
         const assign_hir = try self.emitSyntheticAssign(deref_write, updated_val, tok);
+        return self.emitSyntheticBlock(
+            &[3]u32{ decl_rhs.asInt(), decl_ptr.asInt(), assign_hir.asInt() },
+            .none,
+            .unit_ty,
+            tok,
+        );
+    }
+
+    /// Lowers nominal `lhs |= rhs` (`STD-08` `.pipe_eq` -> `merge`), evaluating `rhs` before `lhs`.
+    fn lowerNominalPipeEqStmt(
+        self: *HirLowerer,
+        lhs_id: NodeIndex,
+        rhs_id: NodeIndex,
+        merge_sym_idx: SymbolIndex,
+        tok: TokenIndex,
+    ) anyerror!HirIndex {
+        const merge_sym = self.sym_table.getSymbol(merge_sym_idx).*;
+        const sig_view = self.pool.getFnSignatureView(merge_sym.type_id);
+        const rhs_param_ty = if (sig_view) |sv|
+            (if (sv.paramCount() >= 2) self.concreteType(sv.getParamType(1)) else .err_ty)
+        else
+            .err_ty;
+        const raw_rhs_hir = try self.lowerPlaceWithMutCtx(rhs_id, rhs_param_ty, false);
+        const rhs_local = try self.allocTempLocal(self.store.getNode(raw_rhs_hir).type_id, tok, false);
+        const decl_rhs = try self.emitLocalDeclNode(rhs_local, raw_rhs_hir, tok);
+        const rhs_ref = try self.emitVarRef(rhs_local, tok, .none);
+
+        const is_in_place_merge = if (sig_view) |sv|
+            sv.paramCount() >= 1 and (sv.getParamMode(0) == .inout_mode or sv.getParamMode(0) == .set_mode or
+                self.pool.getTag(sv.getParamType(0)) == .mut_ref_ty)
+        else
+            false;
+
+        const lhs_hir = try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, true);
+        const lhs_node = self.store.getNode(lhs_hir);
+        if (is_in_place_merge) {
+            const merge_call = try self.emitDirectSymbolCall(
+                merge_sym_idx,
+                &[2]HirIndex{ lhs_hir, rhs_ref },
+                .unit_ty,
+                tok,
+            );
+            return self.emitSyntheticBlock(&[2]u32{ decl_rhs.asInt(), merge_call.asInt() }, .none, .unit_ty, tok);
+        }
+
+        if (lhs_node.tag == .hir_var_ref) {
+            const read_ref = try self.emitVarRef(lhs_node.data.lhs, tok, .none);
+            const merged_val = try self.emitDirectSymbolCall(
+                merge_sym_idx,
+                &[2]HirIndex{ read_ref, rhs_ref },
+                lhs_node.type_id,
+                tok,
+            );
+            const assign_hir = try self.emitSyntheticAssign(lhs_hir, merged_val, tok);
+            return self.emitSyntheticBlock(&[2]u32{ decl_rhs.asInt(), assign_hir.asInt() }, .none, .unit_ty, tok);
+        }
+
+        const ptr_ty = try self.pool.internRef(lhs_node.type_id, true);
+        const addr_hir = try self.emitSyntheticAddrOf(lhs_hir, ptr_ty, true, tok);
+        const ptr_local = try self.allocTempLocal(ptr_ty, tok, false);
+        const decl_ptr = try self.emitLocalDeclNode(ptr_local, addr_hir, tok);
+        const deref_read = try self.emitSyntheticDeref(
+            try self.emitVarRef(ptr_local, tok, .none),
+            lhs_node.type_id,
+            tok,
+        );
+        const merged_val = try self.emitDirectSymbolCall(
+            merge_sym_idx,
+            &[2]HirIndex{ deref_read, rhs_ref },
+            lhs_node.type_id,
+            tok,
+        );
+        const deref_write = try self.emitNode(.{
+            .tag = .hir_unary_op,
+            .flags = .{ .category = .place_mut, .is_synthetic = true },
+            .type_id = lhs_node.type_id,
+            .origin_token = tok,
+            .data = .{
+                .lhs = @backingInt(HirUnaryOp.deref),
+                .rhs = (try self.emitVarRef(ptr_local, tok, .none)).asInt(),
+            },
+        }, .none);
+        const assign_hir = try self.emitSyntheticAssign(deref_write, merged_val, tok);
         return self.emitSyntheticBlock(
             &[3]u32{ decl_rhs.asInt(), decl_ptr.asInt(), assign_hir.asInt() },
             .none,
@@ -10045,6 +10407,24 @@ const HirLowerer = struct {
                 .err_ty;
         };
 
+        const is_bounded_walrus_construct = switch (ast_node.tag) {
+            .fmt_string_lit,
+            .contextual_variant,
+            .tuple_lit,
+            .array_lit,
+            .struct_lit,
+            .pipe_expr,
+            .call_expr,
+            .generic_call,
+            .incomplete_call,
+            .method_call,
+            => true,
+            else => false,
+        };
+        const construct_local_checkpoint = self.local_shadow_log.items.len;
+        defer if (is_bounded_walrus_construct) self.popLexicalLocalsTo(construct_local_checkpoint);
+        const saved_walrus_count = self.walrus_decl_count;
+
         const raw_hir: HirIndex = switch (ast_node.tag) {
             .expr_hole, .type_hole, .item_hole, .stmt_hole, .pattern_hole, .incomplete_member_access => {
                 return self.emitErrorHole(ast_node.main_token, expr_id, target_ty);
@@ -10188,7 +10568,13 @@ const HirLowerer = struct {
         };
 
         const coerce_ty = if (!expected_ty.isError()) expected_ty else target_ty;
-        return self.applyImplicitCoercionIfNeeded(raw_hir, coerce_ty, ast_node.main_token);
+        const coerced_hir = try self.applyImplicitCoercionIfNeeded(raw_hir, coerce_ty, ast_node.main_token);
+        const is_fmt_args_lit = ast_node.tag == .fmt_string_lit and !coerced_hir.isNone() and
+            self.pool.unwrapUnderlyingType(self.store.getNode(coerced_hir).type_id) == .fmt_args_ty;
+        if (is_bounded_walrus_construct and !is_fmt_args_lit) {
+            return self.wrapBoundedWalrusBlock(coerced_hir, saved_walrus_count, ast_node.main_token);
+        }
+        return coerced_hir;
     }
 
     /// Unwraps `.named_arg` (`label = expr`) to its inner value `NodeIndex`, leaving positional args unchanged.
@@ -10231,12 +10617,25 @@ const HirLowerer = struct {
         const init_id = if (extra.len >= 3) NodeIndex.fromInt(extra[2]) else .none;
 
         const sym_idx = self.nodeSymbol(expr_id);
-        const expected_init_ty = if (!sym_idx.isNone())
+        const raw_sym_ty = if (!sym_idx.isNone())
             self.concreteType(self.sym_table.getSymbol(sym_idx).type_id)
+        else
+            .err_ty;
+        const sym_ty_usable = !self.is_in_comptime_for and
+            !raw_sym_ty.isError() and
+            !self.pool.getFlags(raw_sym_ty).has_error and
+            !self.hasUnresolvedTypeVars(raw_sym_ty);
+        const expected_init_ty = if (sym_ty_usable)
+            raw_sym_ty
         else if (!type_node.isNone()) blk_wt: {
+            const fb_wt = if (self.is_in_comptime_for) self.resolveSimpleTypeAstFallback(type_node) else .err_ty;
+            if (!fb_wt.isError()) break :blk_wt self.concreteType(fb_wt);
             const nt = self.concreteType(self.nodeType(type_node));
-            break :blk_wt if (!nt.isError()) nt else self.concreteType(self.resolveSimpleTypeAstFallback(type_node));
-        } else if (!expected_ty.isError() and expected_ty != .unit_ty)
+            break :blk_wt if (!nt.isError() and !self.hasUnresolvedTypeVars(nt))
+                nt
+            else
+                self.concreteType(self.resolveSimpleTypeAstFallback(type_node));
+        } else if (!expected_ty.isError() and expected_ty != .unit_ty and !self.hasUnresolvedTypeVars(expected_ty))
             self.concreteType(expected_ty)
         else
             self.nodeType(expr_id);
@@ -10280,6 +10679,9 @@ const HirLowerer = struct {
             try self.symbol_to_local.put(self.allocator, sym_idx.asInt(), slot_id);
         }
         try self.pushLexicalLocal(name_id, slot_id);
+        if (!self.is_in_cond_scope) {
+            self.walrus_decl_count += 1;
+        }
 
         const decl_hir = try self.emitNode(.{
             .tag = .hir_local_decl,
@@ -10303,6 +10705,26 @@ const HirLowerer = struct {
         );
         self.store.nodes.items(.flags)[blk_hir.asInt()].category = self.store.getNode(ref_hir).flags.category;
         return blk_hir;
+    }
+
+    /// Wraps `inner_hir` in a non-synthetic `hir_block` when `x := expr` bindings were emitted inside it (`SW-035`).
+    fn wrapBoundedWalrusBlock(
+        self: *HirLowerer,
+        inner_hir: HirIndex,
+        saved_walrus_count: u32,
+        tok: TokenIndex,
+    ) !HirIndex {
+        if (self.walrus_decl_count <= saved_walrus_count or inner_hir.isNone()) return inner_hir;
+        self.walrus_decl_count = saved_walrus_count;
+        const inner_node = self.store.getNode(inner_hir);
+        const empty_extra = try self.store.appendLenPrefixedExtra(&.{});
+        return self.emitNode(.{
+            .tag = .hir_block,
+            .flags = .{ .category = inner_node.flags.category, .is_unsafe = self.is_in_unsafe },
+            .type_id = inner_node.type_id,
+            .origin_token = tok,
+            .data = .{ .lhs = empty_extra, .rhs = inner_hir.asInt() },
+        }, .none);
     }
 
     /// Lowers standalone `expr is Pattern` and `expr is not Pattern` into a two-arm boolean `hir_match` (`SE-02`).
@@ -10867,6 +11289,100 @@ const HirLowerer = struct {
                 }, .none);
             }
         }
+        if (self.pool.getDynTraitInner(concrete_exp)) |exp_dyn_inner| {
+            if (self.pool.getDynTraitInner(actual_ty)) |act_dyn_inner| {
+                if (act_dyn_inner == exp_dyn_inner) {
+                    const cast_kind: HirCastKind = if (act_node.tag == .mut_ref_ty and exp_node.tag == .ref_ty)
+                        .ref_coerce
+                    else if (act_node.tag == .raw_ptr_ty and exp_node.tag == .raw_ptr_ty)
+                        .ptr_cast
+                    else
+                        .noop;
+                    return self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = concrete_exp,
+                        .origin_token = tok,
+                        .data = .{ .lhs = hir_id.asInt(), .rhs = @backingInt(cast_kind) },
+                    }, .none);
+                }
+            } else if (act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty or act_node.tag == .raw_ptr_ty) {
+                const concrete_ty = self.concreteType(TypeId.fromInt(act_node.lhs));
+                return self.emitDynCoerceIntrinsic(hir_id, concrete_ty, exp_dyn_inner, concrete_exp, tok);
+            }
+        }
+        if (act_node.tag == .struct_ty and exp_node.tag == .struct_ty) {
+            const act_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(act_node.rhs));
+            const exp_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(exp_node.rhs));
+            if (type_system.isStdCoreOrBuiltinSymbol(self.sym_table, act_sym.*) and
+                type_system.isStdCoreOrBuiltinSymbol(self.sym_table, exp_sym.*) and
+                std.mem.eql(u8, act_sym.name_text, "OwnPtr") and
+                std.mem.eql(u8, exp_sym.name_text, "OwnPtr"))
+            {
+                if (self.findStructFieldInfo(concrete_exp, "ptr")) |exp_ptr_info| {
+                    if (self.pool.getDynTraitInner(exp_ptr_info.field_ty)) |exp_dyn_inner| {
+                        if (self.findStructFieldInfo(actual_ty, "ptr")) |act_ptr_info| {
+                            if (!self.pool.isDynTraitPointee(act_ptr_info.field_ty)) {
+                                const concrete_ty = self.concreteType(
+                                    TypeId.fromInt(self.pool.getNode(self.pool.unwrapUnderlyingType(act_ptr_info.field_ty)).lhs),
+                                );
+                                const own_tmp = try self.allocTempLocal(actual_ty, tok, false);
+                                const decl_own = try self.emitLocalDeclNode(own_tmp, hir_id, tok);
+                                const raw_ptr_proj = try self.emitNode(.{
+                                    .tag = .hir_field_proj,
+                                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                                    .type_id = self.concreteType(act_ptr_info.field_ty),
+                                    .origin_token = tok,
+                                    .data = .{
+                                        .lhs = (try self.emitVarRef(own_tmp, tok, .none)).asInt(),
+                                        .rhs = exp_ptr_info.ordinal,
+                                    },
+                                }, .none);
+                                const raw_ptr_tmp = try self.allocTempLocal(self.concreteType(act_ptr_info.field_ty), tok, false);
+                                const decl_ptr = try self.emitLocalDeclNode(raw_ptr_tmp, raw_ptr_proj, tok);
+                                const forget_extra = try self.store.appendExtraSlice(&[4]u32{
+                                    1,
+                                    1,
+                                    actual_ty.toU32(),
+                                    (try self.emitVarRef(own_tmp, tok, .none)).asInt(),
+                                });
+                                const forget_call = try self.emitNode(.{
+                                    .tag = .hir_intrinsic_call,
+                                    .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = true },
+                                    .type_id = .unit_ty,
+                                    .origin_token = tok,
+                                    .data = .{
+                                        .lhs = @backingInt(type_system.IntrinsicKind.forget),
+                                        .rhs = forget_extra,
+                                    },
+                                }, .none);
+                                const fat_ptr = try self.emitDynCoerceIntrinsic(
+                                    try self.emitVarRef(raw_ptr_tmp, tok, .none),
+                                    concrete_ty,
+                                    exp_dyn_inner,
+                                    self.concreteType(exp_ptr_info.field_ty),
+                                    tok,
+                                );
+                                const init_extra = try self.store.appendLenPrefixedExtra(&[1]u32{fat_ptr.asInt()});
+                                const dyn_own = try self.emitNode(.{
+                                    .tag = .hir_construct,
+                                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                                    .type_id = concrete_exp,
+                                    .origin_token = tok,
+                                    .data = .{ .lhs = @backingInt(HirConstructKind.struct_init), .rhs = init_extra },
+                                }, .none);
+                                return self.emitSyntheticBlock(
+                                    &[3]u32{ decl_own.asInt(), decl_ptr.asInt(), forget_call.asInt() },
+                                    dyn_own,
+                                    concrete_exp,
+                                    tok,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (self.pool.unwrapRefinementBase(actual_ty) == self.pool.unwrapRefinementBase(concrete_exp)) {
             return self.emitNode(.{
                 .tag = .hir_cast,
@@ -10959,8 +11475,8 @@ const HirLowerer = struct {
         else
             .str_ty;
         const interp_meta_opt = if (self.side_tables) |tables| tables.getStringInterp(expr_id) else null;
-        const is_fmt_args_mode = (if (interp_meta_opt) |meta| meta.is_fmt_args_mode else false) or
-            resolved_ty == .fmt_args_ty;
+        const is_fmt_args_mode = resolved_ty != .str_ty and
+            ((if (interp_meta_opt) |meta| meta.is_fmt_args_mode else false) or resolved_ty == .fmt_args_ty);
 
         const body_view = symbol_resolver.extractDr24StringBodyView(raw_lex);
         const body_slice = if (body_view) |view|
@@ -11662,7 +12178,26 @@ const HirLowerer = struct {
                     },
                 }, expr_id);
             },
-            else => return self.emitErrorHole(expr_node.main_token, expr_id, target_ty),
+            .raw_ptr_ty => {
+                if (std.mem.eql(u8, var_name, "null")) {
+                    return self.emitConstVal(.{ .int_val = 0 }, target_ty, expr_node.main_token, expr_id, false);
+                }
+                return self.emitErrorHole(expr_node.main_token, expr_id, target_ty);
+            },
+            else => {
+                if (target_ty.isIntegerPrimitive()) {
+                    if (parseMemoryOrderContextualName(var_name)) |order_code| {
+                        return self.emitConstVal(
+                            .{ .int_val = order_code },
+                            target_ty,
+                            expr_node.main_token,
+                            expr_id,
+                            false,
+                        );
+                    }
+                }
+                return self.emitErrorHole(expr_node.main_token, expr_id, target_ty);
+            },
         }
     }
 
@@ -11684,11 +12219,27 @@ const HirLowerer = struct {
             const elem_hir = try self.lowerExpr(NodeIndex.fromInt(raw_elem), elem_ty);
             try lowered_elems.append(self.allocator, elem_hir.asInt());
         }
+        var out_tup_ty = self.concreteType(target_ty);
+        if ((out_tup_ty.isError() or self.hasUnresolvedTypeVars(out_tup_ty)) and lowered_elems.items.len <= 32) {
+            var elem_tys_buf: [32]TypeId = undefined;
+            var all_elems_ok = true;
+            for (lowered_elems.items, 0..) |el_hir_raw, ei| {
+                const el_t = self.store.getNode(HirIndex.fromInt(el_hir_raw)).type_id;
+                if (el_t.isError()) {
+                    all_elems_ok = false;
+                    break;
+                }
+                elem_tys_buf[ei] = el_t;
+            }
+            if (all_elems_ok) {
+                out_tup_ty = try self.pool.internTuple(elem_tys_buf[0..lowered_elems.items.len]);
+            }
+        }
         const extra_idx = try self.store.appendLenPrefixedExtra(lowered_elems.items);
         return self.emitNode(.{
             .tag = .hir_construct,
             .flags = .{ .category = .rvalue },
-            .type_id = self.concreteType(target_ty),
+            .type_id = out_tup_ty,
             .origin_token = ast_node.main_token,
             .data = .{ .lhs = @backingInt(HirConstructKind.tuple_init), .rhs = extra_idx },
         }, expr_id);
@@ -11710,13 +12261,34 @@ const HirLowerer = struct {
             self.tokens,
             self.ast_arena.getCstOrigin(expr_id),
         )) {
-            const val_hir = try self.lowerExpr(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
             const repeat_count: u32 = if (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty)
                 (ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG)
             else if (try self.tryEvalAstComptime(NodeIndex.fromInt(elem_nodes[1]), .usize_ty)) |cnt_val|
                 (if (cnt_val == .int_val and cnt_val.int_val >= 0) @intCast(cnt_val.int_val) else 0)
             else
                 0;
+            if (!elem_ty.isError() and
+                type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .copy_tier and
+                repeat_count <= 256)
+            {
+                var unrolled_elems: std.ArrayListUnmanaged(u32) = .empty;
+                defer unrolled_elems.deinit(self.allocator);
+                try unrolled_elems.ensureTotalCapacity(self.allocator, repeat_count);
+                var rep_idx: u32 = 0;
+                while (rep_idx < repeat_count) : (rep_idx += 1) {
+                    const elem_hir = try self.lowerExpr(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
+                    unrolled_elems.appendAssumeCapacity(elem_hir.asInt());
+                }
+                const extra_idx = try self.store.appendLenPrefixedExtra(unrolled_elems.items);
+                return self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue },
+                    .type_id = self.concreteType(target_ty),
+                    .origin_token = ast_node.main_token,
+                    .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = extra_idx },
+                }, expr_id);
+            }
+            const val_hir = try self.lowerExpr(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
             const extra_idx = try self.store.appendExtraSlice(&[2]u32{ repeat_count, val_hir.asInt() });
             return self.emitNode(.{
                 .tag = .hir_construct,
@@ -12504,8 +13076,8 @@ const HirLowerer = struct {
         const has_out = self.hasModifierInCst(expr_cst, .ident, "out");
         const is_mut_borrow_op = op_kind == .amp and
             (has_mut or has_out or (!has_raw and self.pool.getTag(target_ty) == .mut_ref_ty));
-        // Promote immutable 0-element `&[]` slice/array literals to static `.rodata` (`DEPTH_STATIC`, `STD-04` Trap 1C):
-        if (op_kind == .amp and !has_raw and !is_mut_borrow_op and
+        // Promote 0-element `&[]` to `.rodata` and lower `&mut []` via a mutable 0-length stack array (`ADR-26F`):
+        if (op_kind == .amp and !has_raw and
             self.ast_arena.getNode(inner_id).tag == .array_lit and
             self.getAstExtraSlice(inner_id, false).len == 0)
         {
@@ -12515,14 +13087,54 @@ const HirLowerer = struct {
             else if (!recorded_ty.isError())
                 self.concreteType(recorded_ty)
             else
-                try self.pool.internRef(try self.pool.internArray(.u8_ty, 0, false), false);
-            return self.emitConstVal(.{ .bytes_val = .empty }, empty_ref_ty, tok, expr_id, true);
+                try self.pool.internRef(try self.pool.internArray(.u8_ty, 0, false), is_mut_borrow_op);
+            if (!is_mut_borrow_op) {
+                return self.emitConstVal(.{ .bytes_val = .empty }, empty_ref_ty, tok, expr_id, true);
+            }
+            const pointee_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(empty_ref_ty));
+            const pointee_node = self.pool.getNode(pointee_ty);
+            const elem_ty = if (pointee_node.tag == .slice_ty or pointee_node.tag == .array_ty)
+                TypeId.fromInt(pointee_node.lhs)
+            else
+                .u8_ty;
+            const zero_arr_ty = try self.pool.internArray(elem_ty, 0, false);
+            const empty_extra = try self.store.appendLenPrefixedExtra(&.{});
+            const zero_arr_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = zero_arr_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = empty_extra },
+            }, .none);
+            const tmp_arr_local = try self.allocTempLocal(zero_arr_ty, tok, true);
+            const decl_arr = try self.emitLocalDeclNode(tmp_arr_local, zero_arr_hir, tok);
+            const mut_arr_ref_ty = try self.pool.internRef(zero_arr_ty, true);
+            const borrow_arr = try self.emitSyntheticAddrOf(
+                try self.emitVarRef(tmp_arr_local, tok, .none),
+                mut_arr_ref_ty,
+                true,
+                tok,
+            );
+            const coerced_borrow = try self.applyImplicitCoercionIfNeeded(borrow_arr, empty_ref_ty, tok);
+            return self.emitSyntheticBlock(
+                &[1]u32{decl_arr.asInt()},
+                coerced_borrow,
+                self.store.getNode(coerced_borrow).type_id,
+                tok,
+            );
         }
         const inner_expected_ty: TypeId = if (op_kind == .minus or op_kind == .tilde or op_kind == .bang)
             target_ty
         else
             .err_ty;
-        const inner_hir = try self.lowerPlaceWithMutCtx(inner_id, inner_expected_ty, is_mut_borrow_op);
+        const saved_imm_borrow = self.is_imm_borrow_place_ctx;
+        if (op_kind == .amp and !is_mut_borrow_op) {
+            self.is_imm_borrow_place_ctx = true;
+        }
+        const inner_hir = blk_inner_place: {
+            defer self.is_imm_borrow_place_ctx = saved_imm_borrow;
+            break :blk_inner_place try self.lowerPlaceWithMutCtx(inner_id, inner_expected_ty, is_mut_borrow_op);
+        };
         const inner_node = self.store.getNode(inner_hir);
 
         switch (op_kind) {
@@ -12561,8 +13173,11 @@ const HirLowerer = struct {
                 }, expr_id);
             },
             .amp => {
+                const needs_dyn_coercion = !target_ty.isError() and
+                    self.pool.isDynTraitPointee(target_ty) and
+                    self.pool.getTag(self.pool.unwrapUnderlyingType(inner_node.type_id)) != .dyn_trait_ty;
                 if (has_raw) {
-                    const raw_ptr_ty = if (!target_ty.isError())
+                    const raw_ptr_ty = if (!target_ty.isError() and !needs_dyn_coercion)
                         target_ty
                     else
                         try self.pool.internRawPtr(inner_node.type_id, has_mut);
@@ -12575,7 +13190,7 @@ const HirLowerer = struct {
                         .data = .{ .lhs = @backingInt(raw_op), .rhs = inner_hir.asInt() },
                     }, expr_id);
                 }
-                const ref_ty = if (!target_ty.isError())
+                const ref_ty = if (!target_ty.isError() and !needs_dyn_coercion)
                     target_ty
                 else if (has_out)
                     try self.pool.internOutRef(inner_node.type_id)
@@ -12696,18 +13311,182 @@ const HirLowerer = struct {
         return .{};
     }
 
-    /// Lowers `src as TargetType` into `hir_cast` with exact `HirCastKind` (`ADR-22C`).
+    /// Scalar integer bit-width and mathematical bound metadata for modal cast lowering (`ADR-31A`).
+    const ScalarIntBoundInfo = struct {
+        /// Canonical primitive integer `TypeId` backing the scalar (`u32` for `char`, `u8` for `bool`, backing int for `enum`/`bit_field`).
+        prim_ty: TypeId,
+        /// Target-concrete bit width (`1..128`).
+        bits: u16,
+        /// `true` when `prim_ty` is signed (`i8..i128`, `isize`).
+        is_signed: bool,
+        /// Exact minimum value (`0` for unsigned).
+        min_signed: i128,
+        /// Exact maximum value (`0..u128.MAX`).
+        max_unsigned: u128,
+    };
+
+    /// Computes `ScalarIntBoundInfo` for integer primitives, `bool`, `char`, backed enums, and scalar `bit_field`s.
+    fn getScalarIntBoundInfo(self: *const HirLowerer, raw_ty: TypeId) ?ScalarIntBoundInfo {
+        const base_ty = self.pool.unwrapUnderlyingType(self.pool.unwrapRefinementBase(raw_ty));
+        if (base_ty.isError()) return null;
+        if (base_ty == .bool_ty) {
+            return .{ .prim_ty = .u8_ty, .bits = 1, .is_signed = false, .min_signed = 0, .max_unsigned = 1 };
+        }
+        if (base_ty == .char_ty) {
+            return .{
+                .prim_ty = .u32_ty,
+                .bits = 32,
+                .is_signed = false,
+                .min_signed = 0,
+                .max_unsigned = std.math.maxInt(u32),
+            };
+        }
+        var prim_ty = base_ty;
+        const tag = self.pool.getTag(base_ty);
+        if (tag == .enum_ty) {
+            prim_ty = self.pool.unwrapUnderlyingType(
+                self.pool.unwrapRefinementBase(self.pool.getEnumBackingIntType(base_ty) orelse return null),
+            );
+        } else if (tag == .bit_field_ty) {
+            prim_ty = self.pool.unwrapUnderlyingType(
+                self.pool.unwrapRefinementBase(TypeId.fromInt(self.pool.getNode(base_ty).lhs)),
+            );
+        }
+        const bits = type_system.getTargetPrimitiveIntBits(prim_ty, self.store.target_layout) orelse return null;
+        const is_signed = switch (prim_ty) {
+            .i8_ty, .i16_ty, .i32_ty, .i64_ty, .i128_ty, .isize_ty => true,
+            else => false,
+        };
+        const min_signed: i128 = if (!is_signed)
+            0
+        else if (bits >= 128)
+            std.math.minInt(i128)
+        else
+            -(@as(i128, 1) << @intCast(bits - 1));
+        const max_unsigned: u128 = if (is_signed)
+            (if (bits >= 128) @as(u128, std.math.maxInt(i128)) else (@as(u128, 1) << @intCast(bits - 1)) - 1)
+        else
+            (if (bits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(bits)) - 1);
+        return .{
+            .prim_ty = prim_ty,
+            .bits = bits,
+            .is_signed = is_signed,
+            .min_signed = min_signed,
+            .max_unsigned = max_unsigned,
+        };
+    }
+
+    /// Emits `hir_if` (`if cond_hir then_hir else else_hir`) returning `res_ty`.
+    fn emitSyntheticIfElse(
+        self: *HirLowerer,
+        cond_hir: HirIndex,
+        then_hir: HirIndex,
+        else_hir: HirIndex,
+        res_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const if_extra = try self.store.appendExtraSlice(&[2]u32{ then_hir.asInt(), else_hir.asInt() });
+        return self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+            .type_id = res_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_hir.asInt(), .rhs = if_extra },
+        }, .none);
+    }
+
+    /// Emits `.Some(payload_hir)` of `opt_ty`.
+    fn emitOptionalSomeConstruct(
+        self: *HirLowerer,
+        payload_hir: HirIndex,
+        opt_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const extra_idx = try self.store.appendLenPrefixedExtra(&[1]u32{payload_hir.asInt()});
+        return self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = opt_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8), .rhs = extra_idx },
+        }, .none);
+    }
+
+    /// Builds a non-truncating `bool` HIR predicate verifying `src_prim_ref` (`src_info`) fits in `dst_info`.
+    fn buildIntFitsBoundsPredicate(
+        self: *HirLowerer,
+        src_prim_ref: HirIndex,
+        src_info: ScalarIntBoundInfo,
+        dst_info: ScalarIntBoundInfo,
+        tok: TokenIndex,
+    ) !?HirIndex {
+        if (src_info.is_signed and dst_info.is_signed) {
+            if (src_info.bits <= dst_info.bits) return null;
+            const min_c = try self.emitConstVal(.{ .int_val = dst_info.min_signed }, src_info.prim_ty, tok, .none, true);
+            const max_c = try self.emitConstVal(
+                .{ .int_val = @intCast(dst_info.max_unsigned) },
+                src_info.prim_ty,
+                tok,
+                .none,
+                true,
+            );
+            const ge_min = try self.emitSyntheticBinOp(.ge, src_prim_ref, min_c, .bool_ty, tok);
+            const le_max = try self.emitSyntheticBinOp(.le, src_prim_ref, max_c, .bool_ty, tok);
+            return try self.emitSyntheticBinOp(.logical_and, ge_min, le_max, .bool_ty, tok);
+        } else if (!src_info.is_signed and !dst_info.is_signed) {
+            if (src_info.bits <= dst_info.bits) return null;
+            const max_c = try self.emitConstVal(
+                .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                src_info.prim_ty,
+                tok,
+                .none,
+                true,
+            );
+            return try self.emitSyntheticBinOp(.le, src_prim_ref, max_c, .bool_ty, tok);
+        } else if (src_info.is_signed and !dst_info.is_signed) {
+            const zero_c = try self.emitConstVal(.{ .int_val = 0 }, src_info.prim_ty, tok, .none, true);
+            const ge_zero = try self.emitSyntheticBinOp(.ge, src_prim_ref, zero_c, .bool_ty, tok);
+            if (src_info.bits <= dst_info.bits + 1) return ge_zero;
+            const max_c = try self.emitConstVal(
+                .{ .int_val = @intCast(dst_info.max_unsigned) },
+                src_info.prim_ty,
+                tok,
+                .none,
+                true,
+            );
+            const le_max = try self.emitSyntheticBinOp(.le, src_prim_ref, max_c, .bool_ty, tok);
+            return try self.emitSyntheticBinOp(.logical_and, ge_zero, le_max, .bool_ty, tok);
+        } else {
+            if (src_info.bits < dst_info.bits) return null;
+            const max_c = try self.emitConstVal(
+                .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                src_info.prim_ty,
+                tok,
+                .none,
+                true,
+            );
+            return try self.emitSyntheticBinOp(.le, src_prim_ref, max_c, .bool_ty, tok);
+        }
+    }
+
+    /// Lowers modal casts (`as`, `as%`, `as|`, `as?`, `ADR-31A`) with exact non-trapping 128-bit & IEEE-754 bounds.
     fn lowerCastExpr(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
+        const tok = ast_node.main_token;
         if (ast_node.lhs.tag != .node) {
-            return self.emitErrorHole(ast_node.main_token, expr_id, target_ty);
+            return self.emitErrorHole(tok, expr_id, target_ty);
         }
+        const cast_mode = self.ast_arena.getCastMode(self.tokens, expr_id);
         const lhs_id = NodeIndex.fromInt(ast_node.lhs.payload);
         var resolved_dst_ty = self.concreteType(if (!target_ty.isError()) target_ty else self.nodeType(expr_id));
         if (resolved_dst_ty.isError() and ast_node.rhs.tag == .node) {
-            resolved_dst_ty = self.concreteType(
+            const raw_rhs_ty = self.concreteType(
                 self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(ast_node.rhs.payload)),
             );
+            resolved_dst_ty = if (cast_mode == .checked and !raw_rhs_ty.isError())
+                try self.pool.internOptional(raw_rhs_ty)
+            else
+                raw_rhs_ty;
         }
         const lhs_hint_ty = if (!resolved_dst_ty.isError() and
             self.ast_arena.getNode(lhs_id).tag == .contextual_variant)
@@ -12718,19 +13497,689 @@ const HirLowerer = struct {
 
         const src_ty = self.store.getNode(src_hir).type_id;
         const dst_ty = if (!resolved_dst_ty.isError()) resolved_dst_ty else src_ty;
-        const base_src_ty = self.pool.unwrapRefinementBase(src_ty);
-        const base_dst_ty = self.pool.unwrapRefinementBase(dst_ty);
-        const src_tag = self.pool.getTag(base_src_ty);
-        const dst_tag = self.pool.getTag(base_dst_ty);
+        if (!self.is_in_unspecialized_generic_fn and (self.generic_subst != null or self.side_tables == null) and
+            !src_ty.isError() and !dst_ty.isError() and
+            !self.pool.getFlags(src_ty).has_type_vars and !self.pool.getFlags(dst_ty).has_type_vars)
+        {
+            var inner_lit_id = lhs_id;
+            if (!inner_lit_id.isNone() and inner_lit_id.asInt() < self.ast_arena.countNodes()) {
+                const maybe_un = self.ast_arena.getNode(inner_lit_id);
+                if (maybe_un.tag == .unary_expr and !maybe_un.main_token.isNone() and
+                    self.tokens.getToken(maybe_un.main_token).kind == .minus and maybe_un.lhs.tag == .node)
+                {
+                    inner_lit_id = NodeIndex.fromInt(maybe_un.lhs.payload);
+                }
+            }
+            var eff_check_src = src_ty;
+            var const_int_val: ?i128 = null;
+            if (!inner_lit_id.isNone() and inner_lit_id.asInt() < self.ast_arena.countNodes()) {
+                const lit_node = self.ast_arena.getNode(inner_lit_id);
+                if (lit_node.tag == .int_lit) {
+                    const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, lit_node.main_token);
+                    const has_suffix = if (lexer.extractNumericSuffix(lexeme)) |pn| pn.suffix_type != null else |_| false;
+                    if (!has_suffix) {
+                        eff_check_src = .untyped_int_ty;
+                        if (self.tryEvalAstComptime(lhs_id, .err_ty) catch null) |cv| {
+                            if (cv == .int_val) const_int_val = cv.int_val;
+                        }
+                    }
+                } else if (lit_node.tag == .float_lit) {
+                    const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, lit_node.main_token);
+                    const has_suffix = if (lexer.extractNumericSuffix(lexeme)) |pn| pn.suffix_type != null else |_| false;
+                    if (!has_suffix) eff_check_src = .untyped_float_ty;
+                }
+            }
+            const unw_dst = self.pool.unwrapUnderlyingType(dst_ty);
+            const inner_check_dst = if (cast_mode == .checked and self.pool.getTag(unw_dst) == .optional_ty)
+                TypeId.fromInt(self.pool.getNode(unw_dst).lhs)
+            else
+                dst_ty;
+            if (type_system.checkConcreteModalCastWithPool(
+                self.pool,
+                self.sym_table,
+                self.store.target_layout,
+                cast_mode,
+                eff_check_src,
+                inner_check_dst,
+                const_int_val,
+            )) |cast_fail| {
+                try self.emitDiagnostic(cast_fail.code, self.astSpan(expr_id), cast_fail.message, cast_fail.label);
+                return self.emitErrorHole(tok, expr_id, dst_ty);
+            }
+        }
+        const base_src_ty = self.pool.unwrapUnderlyingType(self.pool.unwrapRefinementBase(src_ty));
+        const base_dst_ty = self.pool.unwrapUnderlyingType(self.pool.unwrapRefinementBase(dst_ty));
+
+        // [1] Saturating cast `src as| Dst` (`ADR-31A`):
+        if (cast_mode == .saturate) {
+            if (base_src_ty.isFloatPrimitive() and self.getScalarIntBoundInfo(base_dst_ty) != null) {
+                return self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_unsafe = self.is_in_unsafe },
+                    .type_id = dst_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.float_to_int_sat) },
+                }, expr_id);
+            }
+            if (base_src_ty == .f64_ty and base_dst_ty == .f32_ty) {
+                const flt_local = try self.allocTempLocal(src_ty, tok, false);
+                const decl_flt = try self.emitLocalDeclNode(flt_local, src_hir, tok);
+                const max_f32_in_f64: f64 = @floatCast(std.math.floatMax(f32));
+                const pos_inf_c = try self.emitConstVal(.{ .float_val = std.math.inf(f64) }, .f64_ty, tok, .none, true);
+                const neg_inf_c = try self.emitConstVal(.{ .float_val = -std.math.inf(f64) }, .f64_ty, tok, .none, true);
+                const max_f64_c = try self.emitConstVal(.{ .float_val = max_f32_in_f64 }, .f64_ty, tok, .none, true);
+                const min_f64_c = try self.emitConstVal(.{ .float_val = -max_f32_in_f64 }, .f64_ty, tok, .none, true);
+
+                const not_pos_inf = try self.emitSyntheticBinOp(
+                    .ne,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    pos_inf_c,
+                    .bool_ty,
+                    tok,
+                );
+                const gt_max = try self.emitSyntheticBinOp(
+                    .gt,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    max_f64_c,
+                    .bool_ty,
+                    tok,
+                );
+                const is_hi_ovf = try self.emitSyntheticBinOp(.logical_and, not_pos_inf, gt_max, .bool_ty, tok);
+
+                const not_neg_inf = try self.emitSyntheticBinOp(
+                    .ne,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    neg_inf_c,
+                    .bool_ty,
+                    tok,
+                );
+                const lt_min = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    min_f64_c,
+                    .bool_ty,
+                    tok,
+                );
+                const is_lo_ovf = try self.emitSyntheticBinOp(.logical_and, not_neg_inf, lt_min, .bool_ty, tok);
+
+                const max_f32_c = try self.emitConstVal(.{ .float_val = max_f32_in_f64 }, dst_ty, tok, .none, true);
+                const min_f32_c = try self.emitConstVal(.{ .float_val = -max_f32_in_f64 }, dst_ty, tok, .none, true);
+                const round_f32 = try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = dst_ty,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = (try self.emitVarRef(flt_local, tok, .none)).asInt(),
+                        .rhs = @backingInt(HirCastKind.float_to_float),
+                    },
+                }, .none);
+                const lo_branch = try self.emitSyntheticIfElse(is_lo_ovf, min_f32_c, round_f32, dst_ty, tok);
+                const clamp_hir = try self.emitSyntheticIfElse(is_hi_ovf, max_f32_c, lo_branch, dst_ty, tok);
+                return self.emitSyntheticBlock(&[1]u32{decl_flt.asInt()}, clamp_hir, dst_ty, tok);
+            }
+            if (self.getScalarIntBoundInfo(base_src_ty)) |src_info| {
+                if (self.getScalarIntBoundInfo(base_dst_ty)) |dst_info| {
+                    var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                    defer stmts.deinit(self.allocator);
+                    const prim_src_hir = if (src_ty == src_info.prim_ty)
+                        src_hir
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = src_info.prim_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                        }, .none);
+                    const val_local = try self.allocTempLocal(src_info.prim_ty, tok, false);
+                    try stmts.append(
+                        self.allocator,
+                        (try self.emitLocalDeclNode(val_local, prim_src_hir, tok)).asInt(),
+                    );
+                    const trunc_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = dst_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(val_local, tok, .none)).asInt(),
+                            .rhs = @backingInt(HirCastKind.int_to_int),
+                        },
+                    }, .none);
+                    var tail_hir = trunc_hir;
+                    if (src_info.is_signed and dst_info.is_signed) {
+                        if (src_info.bits > dst_info.bits) {
+                            const min_src_c = try self.emitConstVal(
+                                .{ .int_val = dst_info.min_signed },
+                                src_info.prim_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const max_src_c = try self.emitConstVal(
+                                .{ .int_val = @intCast(dst_info.max_unsigned) },
+                                src_info.prim_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const min_dst_c = try self.emitConstVal(
+                                .{ .int_val = dst_info.min_signed },
+                                dst_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const max_dst_c = try self.emitConstVal(
+                                .{ .int_val = @intCast(dst_info.max_unsigned) },
+                                dst_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const lt_min = try self.emitSyntheticBinOp(
+                                .lt,
+                                try self.emitVarRef(val_local, tok, .none),
+                                min_src_c,
+                                .bool_ty,
+                                tok,
+                            );
+                            const gt_max = try self.emitSyntheticBinOp(
+                                .gt,
+                                try self.emitVarRef(val_local, tok, .none),
+                                max_src_c,
+                                .bool_ty,
+                                tok,
+                            );
+                            const hi_if = try self.emitSyntheticIfElse(gt_max, max_dst_c, trunc_hir, dst_ty, tok);
+                            tail_hir = try self.emitSyntheticIfElse(lt_min, min_dst_c, hi_if, dst_ty, tok);
+                        }
+                    } else if (!src_info.is_signed and !dst_info.is_signed) {
+                        if (src_info.bits > dst_info.bits) {
+                            const max_src_c = try self.emitConstVal(
+                                .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                                src_info.prim_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const max_dst_c = try self.emitConstVal(
+                                .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                                dst_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const gt_max = try self.emitSyntheticBinOp(
+                                .gt,
+                                try self.emitVarRef(val_local, tok, .none),
+                                max_src_c,
+                                .bool_ty,
+                                tok,
+                            );
+                            tail_hir = try self.emitSyntheticIfElse(gt_max, max_dst_c, trunc_hir, dst_ty, tok);
+                        }
+                    } else if (src_info.is_signed and !dst_info.is_signed) {
+                        const zero_src_c = try self.emitConstVal(.{ .int_val = 0 }, src_info.prim_ty, tok, .none, true);
+                        const zero_dst_c = try self.emitConstVal(.{ .int_val = 0 }, dst_ty, tok, .none, true);
+                        const lt_zero = try self.emitSyntheticBinOp(
+                            .lt,
+                            try self.emitVarRef(val_local, tok, .none),
+                            zero_src_c,
+                            .bool_ty,
+                            tok,
+                        );
+                        var non_neg_hir = trunc_hir;
+                        if (src_info.bits > dst_info.bits + 1) {
+                            const max_src_c = try self.emitConstVal(
+                                .{ .int_val = @intCast(dst_info.max_unsigned) },
+                                src_info.prim_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const max_dst_c = try self.emitConstVal(
+                                .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                                dst_ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                            const gt_max = try self.emitSyntheticBinOp(
+                                .gt,
+                                try self.emitVarRef(val_local, tok, .none),
+                                max_src_c,
+                                .bool_ty,
+                                tok,
+                            );
+                            non_neg_hir = try self.emitSyntheticIfElse(gt_max, max_dst_c, trunc_hir, dst_ty, tok);
+                        }
+                        tail_hir = try self.emitSyntheticIfElse(lt_zero, zero_dst_c, non_neg_hir, dst_ty, tok);
+                    } else if (src_info.bits >= dst_info.bits) {
+                        const max_src_c = try self.emitConstVal(
+                            .{ .int_val = @bitCast(dst_info.max_unsigned) },
+                            src_info.prim_ty,
+                            tok,
+                            .none,
+                            true,
+                        );
+                        const max_dst_c = try self.emitConstVal(
+                            .{ .int_val = @intCast(dst_info.max_unsigned) },
+                            dst_ty,
+                            tok,
+                            .none,
+                            true,
+                        );
+                        const gt_max = try self.emitSyntheticBinOp(
+                            .gt,
+                            try self.emitVarRef(val_local, tok, .none),
+                            max_src_c,
+                            .bool_ty,
+                            tok,
+                        );
+                        tail_hir = try self.emitSyntheticIfElse(gt_max, max_dst_c, trunc_hir, dst_ty, tok);
+                    }
+                    return self.emitSyntheticBlock(stmts.items, tail_hir, dst_ty, tok);
+                }
+            }
+        }
+
+        // [2] Checked fallible cast `src as? InnerDst -> InnerDst?` (`ADR-31A`):
+        if (cast_mode == .checked and self.pool.getTag(base_dst_ty) == .optional_ty) {
+            const inner_dst_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(base_dst_ty).lhs));
+            const base_inner_dst = self.pool.unwrapUnderlyingType(self.pool.unwrapRefinementBase(inner_dst_ty));
+            const none_hir = try self.emitOptionalNoneConstruct(dst_ty, tok);
+
+            // [2a] `f64 as? f32`:
+            if (base_src_ty == .f64_ty and base_inner_dst == .f32_ty) {
+                const flt_local = try self.allocTempLocal(src_ty, tok, false);
+                const decl_flt = try self.emitLocalDeclNode(flt_local, src_hir, tok);
+                const max_f32_in_f64: f64 = @floatCast(std.math.floatMax(f32));
+                const lo_c = try self.emitConstVal(.{ .float_val = -max_f32_in_f64 }, .f64_ty, tok, .none, true);
+                const hi_c = try self.emitConstVal(.{ .float_val = max_f32_in_f64 }, .f64_ty, tok, .none, true);
+                const ge_lo = try self.emitSyntheticBinOp(
+                    .ge,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    lo_c,
+                    .bool_ty,
+                    tok,
+                );
+                const le_hi = try self.emitSyntheticBinOp(
+                    .le,
+                    try self.emitVarRef(flt_local, tok, .none),
+                    hi_c,
+                    .bool_ty,
+                    tok,
+                );
+                const in_bounds = try self.emitSyntheticBinOp(.logical_and, ge_lo, le_hi, .bool_ty, tok);
+                const as_f32 = try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = inner_dst_ty,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = (try self.emitVarRef(flt_local, tok, .none)).asInt(),
+                        .rhs = @backingInt(HirCastKind.float_to_float),
+                    },
+                }, .none);
+                const some_f32 = try self.emitOptionalSomeConstruct(as_f32, dst_ty, tok);
+                const if_hir = try self.emitSyntheticIfElse(in_bounds, some_f32, none_hir, dst_ty, tok);
+                return self.emitSyntheticBlock(&[1]u32{decl_flt.asInt()}, if_hir, dst_ty, tok);
+            }
+
+            // [2b] `Float as? Int` (exact IEEE-754 power-of-two upper bound + lossless roundtrip check):
+            if (base_src_ty.isFloatPrimitive() and base_inner_dst.isIntegerPrimitive()) {
+                if (self.getScalarIntBoundInfo(base_inner_dst)) |dst_info| {
+                    const flt_local = try self.allocTempLocal(base_src_ty, tok, false);
+                    const src_as_base = if (src_ty == base_src_ty)
+                        src_hir
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = base_src_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+                        }, .none);
+                    const decl_flt = try self.emitLocalDeclNode(flt_local, src_as_base, tok);
+
+                    // Widen `f32 -> f64` when checking 128-bit bounds (`2^127` / `2^128` overflow `f32` to `+Inf`!):
+                    const cmp_flt_ty: TypeId = if (base_src_ty == .f32_ty and dst_info.bits < 128) .f32_ty else .f64_ty;
+                    const cmp_ref = if (cmp_flt_ty == base_src_ty)
+                        try self.emitVarRef(flt_local, tok, .none)
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = .f64_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = (try self.emitVarRef(flt_local, tok, .none)).asInt(),
+                                .rhs = @backingInt(HirCastKind.float_to_float),
+                            },
+                        }, .none);
+                    const cmp_ref_2 = if (cmp_flt_ty == base_src_ty)
+                        try self.emitVarRef(flt_local, tok, .none)
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = .f64_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = (try self.emitVarRef(flt_local, tok, .none)).asInt(),
+                                .rhs = @backingInt(HirCastKind.float_to_float),
+                            },
+                        }, .none);
+                    const lower_f64: f64 = if (dst_info.is_signed)
+                        -std.math.ldexp(@as(f64, 1.0), @as(i32, dst_info.bits) - 1)
+                    else
+                        0.0;
+                    const upper_pow2_f64: f64 = std.math.ldexp(
+                        @as(f64, 1.0),
+                        if (dst_info.is_signed) @as(i32, dst_info.bits) - 1 else @as(i32, dst_info.bits),
+                    );
+                    const lo_c = try self.emitConstVal(.{ .float_val = lower_f64 }, cmp_flt_ty, tok, .none, true);
+                    const hi_c = try self.emitConstVal(.{ .float_val = upper_pow2_f64 }, cmp_flt_ty, tok, .none, true);
+                    const ge_lo = try self.emitSyntheticBinOp(.ge, cmp_ref, lo_c, .bool_ty, tok);
+                    const lt_hi = try self.emitSyntheticBinOp(.lt, cmp_ref_2, hi_c, .bool_ty, tok);
+                    const in_range = try self.emitSyntheticBinOp(.logical_and, ge_lo, lt_hi, .bool_ty, tok);
+
+                    const sat_int = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = inner_dst_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(flt_local, tok, .none)).asInt(),
+                            .rhs = @backingInt(HirCastKind.float_to_int_sat),
+                        },
+                    }, .none);
+                    const int_local = try self.allocTempLocal(inner_dst_ty, tok, false);
+                    const decl_int = try self.emitLocalDeclNode(int_local, sat_int, tok);
+                    const back_flt = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = base_src_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(int_local, tok, .none)).asInt(),
+                            .rhs = @backingInt(HirCastKind.int_to_float),
+                        },
+                    }, .none);
+                    const is_exact = try self.emitSyntheticBinOp(
+                        .eq,
+                        back_flt,
+                        try self.emitVarRef(flt_local, tok, .none),
+                        .bool_ty,
+                        tok,
+                    );
+                    const some_int = try self.emitOptionalSomeConstruct(
+                        try self.emitVarRef(int_local, tok, .none),
+                        dst_ty,
+                        tok,
+                    );
+                    const none_inner = try self.emitOptionalNoneConstruct(dst_ty, tok);
+                    const exact_if = try self.emitSyntheticIfElse(is_exact, some_int, none_inner, dst_ty, tok);
+                    const then_blk = try self.emitSyntheticBlock(&[1]u32{decl_int.asInt()}, exact_if, dst_ty, tok);
+                    const outer_if = try self.emitSyntheticIfElse(in_range, then_blk, none_hir, dst_ty, tok);
+                    return self.emitSyntheticBlock(&[1]u32{decl_flt.asInt()}, outer_if, dst_ty, tok);
+                }
+            }
+
+            // [2c] `Int as? char` (`0..=0x10FFFF` excluding UTF-16 surrogates `0xD800..=0xDFFF`):
+            if (base_inner_dst == .char_ty) {
+                if (self.getScalarIntBoundInfo(base_src_ty)) |src_info| {
+                    const prim_src = if (src_ty == src_info.prim_ty)
+                        src_hir
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = src_info.prim_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                        }, .none);
+                    const val_local = try self.allocTempLocal(src_info.prim_ty, tok, false);
+                    const decl_val = try self.emitLocalDeclNode(val_local, prim_src, tok);
+                    var cond_opt: ?HirIndex = null;
+                    if (src_info.is_signed) {
+                        const zero_c = try self.emitConstVal(.{ .int_val = 0 }, src_info.prim_ty, tok, .none, true);
+                        cond_opt = try self.emitSyntheticBinOp(
+                            .ge,
+                            try self.emitVarRef(val_local, tok, .none),
+                            zero_c,
+                            .bool_ty,
+                            tok,
+                        );
+                    }
+                    if (src_info.max_unsigned > 0x10FFFF) {
+                        const max_cp_c = try self.emitConstVal(
+                            .{ .int_val = 0x10FFFF },
+                            src_info.prim_ty,
+                            tok,
+                            .none,
+                            true,
+                        );
+                        const le_max = try self.emitSyntheticBinOp(
+                            .le,
+                            try self.emitVarRef(val_local, tok, .none),
+                            max_cp_c,
+                            .bool_ty,
+                            tok,
+                        );
+                        cond_opt = if (cond_opt) |prev_c|
+                            try self.emitSyntheticBinOp(.logical_and, prev_c, le_max, .bool_ty, tok)
+                        else
+                            le_max;
+                    }
+                    if (src_info.max_unsigned >= 0xD800) {
+                        const surr_lo_c = try self.emitConstVal(
+                            .{ .int_val = 0xD800 },
+                            src_info.prim_ty,
+                            tok,
+                            .none,
+                            true,
+                        );
+                        const surr_hi_c = try self.emitConstVal(
+                            .{ .int_val = 0xDFFF },
+                            src_info.prim_ty,
+                            tok,
+                            .none,
+                            true,
+                        );
+                        const lt_surr = try self.emitSyntheticBinOp(
+                            .lt,
+                            try self.emitVarRef(val_local, tok, .none),
+                            surr_lo_c,
+                            .bool_ty,
+                            tok,
+                        );
+                        const gt_surr = try self.emitSyntheticBinOp(
+                            .gt,
+                            try self.emitVarRef(val_local, tok, .none),
+                            surr_hi_c,
+                            .bool_ty,
+                            tok,
+                        );
+                        const not_surr = try self.emitSyntheticBinOp(.logical_or, lt_surr, gt_surr, .bool_ty, tok);
+                        cond_opt = if (cond_opt) |prev_c|
+                            try self.emitSyntheticBinOp(.logical_and, prev_c, not_surr, .bool_ty, tok)
+                        else
+                            not_surr;
+                    }
+                    const as_char = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = inner_dst_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(val_local, tok, .none)).asInt(),
+                            .rhs = @backingInt(HirCastKind.int_to_int),
+                        },
+                    }, .none);
+                    const some_char = try self.emitOptionalSomeConstruct(as_char, dst_ty, tok);
+                    const tail_hir = if (cond_opt) |valid_cond|
+                        try self.emitSyntheticIfElse(valid_cond, some_char, none_hir, dst_ty, tok)
+                    else
+                        some_char;
+                    return self.emitSyntheticBlock(&[1]u32{decl_val.asInt()}, tail_hir, dst_ty, tok);
+                }
+            }
+
+            // [2d] `Int as? enum E: Backing` (mathematical bounds check BEFORE narrowing + discriminant match):
+            if (self.pool.getTag(base_inner_dst) == .enum_ty and self.pool.getEnumBackingIntType(base_inner_dst) != null) {
+                if (self.getScalarIntBoundInfo(base_src_ty)) |src_info| {
+                    if (self.getScalarIntBoundInfo(base_inner_dst)) |backing_info| {
+                        const prim_src = if (src_ty == src_info.prim_ty)
+                            src_hir
+                        else
+                            try self.emitNode(.{
+                                .tag = .hir_cast,
+                                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                                .type_id = src_info.prim_ty,
+                                .origin_token = tok,
+                                .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                            }, .none);
+                        const val_local = try self.allocTempLocal(src_info.prim_ty, tok, false);
+                        const decl_val = try self.emitLocalDeclNode(val_local, prim_src, tok);
+                        const fits_opt = try self.buildIntFitsBoundsPredicate(
+                            try self.emitVarRef(val_local, tok, .none),
+                            src_info,
+                            backing_info,
+                            tok,
+                        );
+                        const as_backing = try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = backing_info.prim_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = (try self.emitVarRef(val_local, tok, .none)).asInt(),
+                                .rhs = @backingInt(HirCastKind.int_to_int),
+                            },
+                        }, .none);
+                        const back_local = try self.allocTempLocal(backing_info.prim_ty, tok, false);
+                        const decl_back = try self.emitLocalDeclNode(back_local, as_backing, tok);
+
+                        var match_chain = try self.emitOptionalNoneConstruct(dst_ty, tok);
+                        const enum_sym = self.sym_table.getSymbol(
+                            SymbolIndex.fromInt(self.pool.getNode(base_inner_dst).rhs),
+                        ).*;
+                        if (!enum_sym.target_scope.isNone()) {
+                            var variant_ords: std.ArrayListUnmanaged(u32) = .empty;
+                            defer variant_ords.deinit(self.allocator);
+                            var cur_ord: u32 = 0;
+                            for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                                if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                                if (self.sym_table.getSymbol(mem_idx).kind != .enum_variant_sym) continue;
+                                try variant_ords.append(self.allocator, cur_ord);
+                                cur_ord += 1;
+                            }
+                            var rev_i = variant_ords.items.len;
+                            while (rev_i > 0) {
+                                rev_i -= 1;
+                                const v_ord = variant_ords.items[rev_i];
+                                const disc_val = self.pool.getEnumVariantDiscriminant(base_inner_dst, v_ord) orelse
+                                    @as(i128, v_ord);
+                                const disc_c = try self.emitConstVal(
+                                    .{ .int_val = disc_val },
+                                    backing_info.prim_ty,
+                                    tok,
+                                    .none,
+                                    true,
+                                );
+                                const eq_disc = try self.emitSyntheticBinOp(
+                                    .eq,
+                                    try self.emitVarRef(back_local, tok, .none),
+                                    disc_c,
+                                    .bool_ty,
+                                    tok,
+                                );
+                                const empty_pay = try self.store.appendLenPrefixedExtra(&.{});
+                                const var_hir = try self.emitNode(.{
+                                    .tag = .hir_construct,
+                                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                                    .type_id = inner_dst_ty,
+                                    .origin_token = tok,
+                                    .data = .{
+                                        .lhs = @as(u32, @backingInt(HirConstructKind.enum_variant)) | (v_ord << 8),
+                                        .rhs = empty_pay,
+                                    },
+                                }, .none);
+                                const some_var = try self.emitOptionalSomeConstruct(var_hir, dst_ty, tok);
+                                match_chain = try self.emitSyntheticIfElse(eq_disc, some_var, match_chain, dst_ty, tok);
+                            }
+                        }
+                        const in_bounds_blk = try self.emitSyntheticBlock(
+                            &[1]u32{decl_back.asInt()},
+                            match_chain,
+                            dst_ty,
+                            tok,
+                        );
+                        const tail_hir = if (fits_opt) |fits_cond|
+                            try self.emitSyntheticIfElse(fits_cond, in_bounds_blk, none_hir, dst_ty, tok)
+                        else
+                            in_bounds_blk;
+                        return self.emitSyntheticBlock(&[1]u32{decl_val.asInt()}, tail_hir, dst_ty, tok);
+                    }
+                }
+            }
+
+            // [2e] `Int as? Int`:
+            if (self.getScalarIntBoundInfo(base_src_ty)) |src_info| {
+                if (self.getScalarIntBoundInfo(base_inner_dst)) |dst_info| {
+                    const prim_src = if (src_ty == src_info.prim_ty)
+                        src_hir
+                    else
+                        try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = src_info.prim_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                        }, .none);
+                    const val_local = try self.allocTempLocal(src_info.prim_ty, tok, false);
+                    const decl_val = try self.emitLocalDeclNode(val_local, prim_src, tok);
+                    const fits_opt = try self.buildIntFitsBoundsPredicate(
+                        try self.emitVarRef(val_local, tok, .none),
+                        src_info,
+                        dst_info,
+                        tok,
+                    );
+                    const as_dst = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = inner_dst_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(val_local, tok, .none)).asInt(),
+                            .rhs = @backingInt(HirCastKind.int_to_int),
+                        },
+                    }, .none);
+                    const some_dst = try self.emitOptionalSomeConstruct(as_dst, dst_ty, tok);
+                    const tail_hir = if (fits_opt) |fits_cond|
+                        try self.emitSyntheticIfElse(fits_cond, some_dst, none_hir, dst_ty, tok)
+                    else
+                        some_dst;
+                    return self.emitSyntheticBlock(&[1]u32{decl_val.asInt()}, tail_hir, dst_ty, tok);
+                }
+            }
+        }
+
+        // [3] Lossless `as` and truncating/wrapping `as%` (`ADR-31A`):
+        const src_tag = self.pool.getTag(self.pool.unwrapRefinementBase(src_ty));
+        const dst_tag = self.pool.getTag(self.pool.unwrapRefinementBase(dst_ty));
         const src_var_num = self.classifyTypeVarNumericInfo(base_src_ty);
         const dst_var_num = self.classifyTypeVarNumericInfo(base_dst_ty);
         const is_src_scalar_bf = src_tag == .bit_field_ty and
             self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(
-                self.pool.getNode(self.pool.unwrapUnderlyingType(base_src_ty)).lhs,
+                self.pool.getNode(base_src_ty).lhs,
             ))) != .array_ty;
         const is_dst_scalar_bf = dst_tag == .bit_field_ty and
             self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(
-                self.pool.getNode(self.pool.unwrapUnderlyingType(base_dst_ty)).lhs,
+                self.pool.getNode(base_dst_ty).lhs,
             ))) != .array_ty;
         const is_src_int_like = base_src_ty.isIntegerPrimitive() or base_src_ty == .bool_ty or base_src_ty == .char_ty or
             is_src_scalar_bf or self.pool.getEnumBackingIntType(base_src_ty) != null or src_var_num.has_int;
@@ -12762,7 +14211,7 @@ const HirLowerer = struct {
             .tag = .hir_cast,
             .flags = .{ .category = .rvalue, .is_unsafe = self.is_in_unsafe },
             .type_id = dst_ty,
-            .origin_token = ast_node.main_token,
+            .origin_token = tok,
             .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(cast_kind) },
         }, expr_id);
     }
@@ -12883,15 +14332,27 @@ const HirLowerer = struct {
             return null;
         }
 
-        if (recv_node.tag == .mode_type or recv_node.tag == .refined_type or
+        if (recv_node.tag == .mode_type or recv_node.tag == .ptr_type or recv_node.tag == .reified_type or
             recv_node.tag == .prim_type or recv_node.tag == .generic_type or recv_node.tag == .named_type)
         {
             const resolved_ty = self.nodeType(recv_id);
-            const builtin_sc = if (!resolved_ty.isError())
-                self.sym_table.getBuiltinTypeMemberScope(self.pool.unwrapUnderlyingType(resolved_ty))
+            const unwrapped_ty = if (!resolved_ty.isError())
+                self.pool.unwrapUnderlyingType(resolved_ty)
             else
-                .none;
-            return .{ .kind = .type_ns, .scope_id = builtin_sc };
+                TypeId.err_ty;
+            const resolved_sc: ScopeId = if (!unwrapped_ty.isError()) blk_type_sc: {
+                const ty_node = self.pool.getNode(unwrapped_ty);
+                if (ty_node.tag == .struct_ty or ty_node.tag == .enum_ty or ty_node.tag == .union_ty or
+                    ty_node.tag == .bit_field_ty or ty_node.tag == .trait_ty)
+                {
+                    const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+                    if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.countSymbols()) {
+                        break :blk_type_sc self.sym_table.getSymbol(sym_idx).target_scope;
+                    }
+                }
+                break :blk_type_sc self.sym_table.getBuiltinTypeMemberScope(unwrapped_ty);
+            } else .none;
+            return .{ .kind = .type_ns, .scope_id = resolved_sc };
         }
 
         if (recv_node.tag == .field_access and recv_node.lhs.tag == .node and recv_node.rhs.tag == .token) {
@@ -12926,6 +14387,34 @@ const HirLowerer = struct {
     fn resolveStaticDotTargetAst(self: *const HirLowerer, recv_id: NodeIndex) StaticDotKind {
         if (self.resolveStaticNamespaceAst(recv_id, 0)) |target| return target.kind;
         return .none;
+    }
+
+    /// Returns `true` if `child_id`'s CST origin lies inside `call_id`'s `.type_args` (`[…]`) CST list.
+    fn isAstItemInsideCallTypeArgs(self: *const HirLowerer, call_id: NodeIndex, child_id: NodeIndex) bool {
+        if (child_id.isNone() or child_id.asInt() >= self.ast_arena.countNodes()) return false;
+        if (isTypeAstTag(self.ast_arena.getNode(child_id).tag)) return true;
+        if (call_id.isNone()) return false;
+        const call_cst = self.ast_arena.getCstOrigin(call_id);
+        const child_origin = self.ast_arena.getCstOrigin(child_id);
+        if (call_cst.isNone() or child_origin.isNone() or call_cst.asInt() >= self.cst_arena.countNodes()) {
+            return false;
+        }
+        const call_rec = self.cst_arena.getNode(call_cst);
+        const call_end: usize = @min(
+            @as(usize, call_cst.asInt()) + @max(@as(usize, call_rec.subtree_size), 1),
+            self.cst_arena.countNodes(),
+        );
+        var cur: usize = @as(usize, call_cst.asInt()) + 1;
+        while (cur < call_end) {
+            const sub_rec = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            const sub_len = @max(@as(usize, sub_rec.subtree_size), 1);
+            if (sub_rec.kind == .type_args) {
+                const orig_idx: usize = child_origin.asInt();
+                if (orig_idx >= cur and orig_idx < cur + sub_len) return true;
+            }
+            cur += sub_len;
+        }
+        return false;
     }
 
     /// Maps an unshadowed primitive type identifier lexeme (`u32`, `f64`, etc.) to its canonical `TypeId`.
@@ -13140,7 +14629,7 @@ const HirLowerer = struct {
             for (raw_items[1..]) |raw_item| {
                 const item_id = NodeIndex.fromInt(raw_item);
                 if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-                if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+                if (self.isAstItemInsideCallTypeArgs(rhs_id, item_id)) {
                     try type_arg_nodes.append(self.allocator, item_id);
                 } else {
                     try pipe_val_args.append(self.allocator, item_id);
@@ -13279,7 +14768,7 @@ const HirLowerer = struct {
         for (raw_call_items) |raw_item| {
             const item_id = NodeIndex.fromInt(raw_item);
             if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-            if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+            if (self.isAstItemInsideCallTypeArgs(rhs_id, item_id)) {
                 try pipe_type_args.append(self.allocator, item_id);
             } else {
                 try pipe_val_args.append(self.allocator, item_id);
@@ -13429,6 +14918,75 @@ const HirLowerer = struct {
             return self.emitSyntheticBlock(seq_stmts.items, call_hir, ret_ty, tok);
         }
         return call_hir;
+    }
+
+    /// Lowers positional `TupleStruct(a, b, …)` constructor calls into `hir_construct(.struct_init)` (`ADR-31D`).
+    fn lowerTupleStructCtorCall(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        ctor_sym_idx: SymbolIndex,
+        val_args: []const NodeIndex,
+        target_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const ctor_sym = self.sym_table.getSymbol(ctor_sym_idx).*;
+        const sig_view = self.pool.getFnSignatureView(ctor_sym.type_id);
+        const checked_ty = self.nodeType(expr_id);
+        const out_struct_ty = self.concreteType(if (!target_ty.isError())
+            target_ty
+        else if (!checked_ty.isError())
+            checked_ty
+        else if (sig_view) |sv|
+            sv.ret_ty
+        else
+            .unit_ty);
+        const unwrapped_struct = self.pool.unwrapUnderlyingType(out_struct_ty);
+        var field_tys: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer field_tys.deinit(self.allocator);
+        if (!unwrapped_struct.isError() and self.pool.getTag(unwrapped_struct) == .struct_ty) {
+            const struct_sym = self.sym_table.getSymbol(
+                SymbolIndex.fromInt(self.pool.getNode(unwrapped_struct).rhs),
+            ).*;
+            if (!struct_sym.target_scope.isNone()) {
+                const st_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped_struct);
+                for (self.sym_table.getScopeMembers(struct_sym.target_scope)) |mem_idx| {
+                    if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .field_sym) continue;
+                    try field_tys.append(
+                        self.allocator,
+                        self.concreteType(try st_subst.applyMut(self.allocator, self.pool, mem_sym.type_id)),
+                    );
+                }
+            }
+        }
+        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer stmts.deinit(self.allocator);
+        var elem_hirs: std.ArrayListUnmanaged(u32) = .empty;
+        defer elem_hirs.deinit(self.allocator);
+        for (val_args, 0..) |arg_id, i| {
+            const f_ty = if (i < field_tys.items.len) field_tys.items[i] else .err_ty;
+            const val_hir = try self.lowerExpr(self.unwrapCallArgAst(arg_id), f_ty);
+            const tmp_slot = try self.allocTempLocal(self.store.getNode(val_hir).type_id, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(tmp_slot, val_hir, tok)).asInt());
+            try elem_hirs.append(self.allocator, (try self.emitVarRef(tmp_slot, tok, .none)).asInt());
+        }
+        while (elem_hirs.items.len < field_tys.items.len) {
+            const missing_ty = field_tys.items[elem_hirs.items.len];
+            try elem_hirs.append(self.allocator, (try self.emitErrorHole(tok, .none, missing_ty)).asInt());
+        }
+        const extra_idx = try self.store.appendLenPrefixedExtra(elem_hirs.items);
+        const init_hir = try self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue },
+            .type_id = out_struct_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(HirConstructKind.struct_init), .rhs = extra_idx },
+        }, expr_id);
+        if (stmts.items.len > 0) {
+            return self.emitSyntheticBlock(stmts.items, init_hir, out_struct_ty, tok);
+        }
+        return init_hir;
     }
 
     /// Returns `true` when `ty` contains an uninstantiated `.trait_ty` (`Self`) or generic type variable.
@@ -13889,7 +15447,45 @@ const HirLowerer = struct {
             }, expr_id);
         }
 
-        // [2] Resolved operator trait call (`side_tables` or nominal `Equatable.eq` for `==` / `!=`):
+        // [1b] Standalone conjunctive `ConditionScope` (`(x := foo()) and use(x)`, `SW-035`):
+        if (op_kind == .kw_and and !self.is_in_cond_scope and self.hasConditionScope(expr_id)) {
+            const local_checkpoint = self.local_shadow_log.items.len;
+            defer self.popLexicalLocalsTo(local_checkpoint);
+            const saved_walrus_count = self.walrus_decl_count;
+
+            var clauses: std.ArrayListUnmanaged(NodeIndex) = .empty;
+            defer clauses.deinit(self.allocator);
+            var has_unused_is = false;
+            try self.collectConjunctiveClauses(expr_id, &clauses, &has_unused_is);
+
+            var extra_words: std.ArrayListUnmanaged(u32) = .empty;
+            defer extra_words.deinit(self.allocator);
+            try extra_words.append(self.allocator, @intCast(clauses.items.len));
+
+            const was_in_cond = self.is_in_cond_scope;
+            self.is_in_cond_scope = true;
+            {
+                errdefer self.is_in_cond_scope = was_in_cond;
+                try self.lowerCondClauseList(clauses.items, &extra_words);
+            }
+            self.is_in_cond_scope = was_in_cond;
+
+            const true_hir = try self.emitConstVal(.{ .bool_val = true }, .bool_ty, tok, .none, true);
+            const false_hir = try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true);
+            try extra_words.append(self.allocator, true_hir.asInt());
+            try extra_words.append(self.allocator, false_hir.asInt());
+            const cond_extra_idx = try self.store.appendExtraSlice(extra_words.items);
+            const cond_if_hir = try self.emitNode(.{
+                .tag = .hir_cond_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                .type_id = .bool_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_extra_idx, .rhs = 1 },
+            }, expr_id);
+            return self.wrapBoundedWalrusBlock(cond_if_hir, saved_walrus_count, tok);
+        }
+
+        // [2] Resolved operator trait call (`side_tables` or nominal `Equatable.eq` for `==` / `!=` or `STD-08` `merge` for `|`):
         const op_sym_idx = self.nodeSymbol(expr_id);
         if (!op_sym_idx.isNone() and self.sym_table.getSymbol(op_sym_idx).kind == .fn_sym) {
             const lhs_hir = try self.lowerExpr(lhs_id, .err_ty);
@@ -13918,34 +15514,8 @@ const HirLowerer = struct {
         const rhs_hir = try self.lowerExpr(rhs_id, rhs_expected);
 
         if (op_kind == .eqeq or op_kind == .bang_eq) {
-            const unref_lhs = self.unwrapRefType(lhs_ty);
-            const lhs_tag = self.pool.getTag(unref_lhs);
-            if (self.is_in_unspecialized_generic_fn and
-                (lhs_tag == .type_param or lhs_tag == .bind_once_group_var or lhs_tag == .bind_many_any_var))
-            {
-                self.active_fn_has_reflective_comptime = true;
-            }
-            if (lhs_tag == .struct_ty or lhs_tag == .enum_ty or lhs_tag == .union_ty or
-                lhs_tag == .bit_field_ty or lhs_tag == .distinct_ty)
-            {
-                if (try self.lookupMethodOnType(unref_lhs, "eq")) |eq_sym_idx| {
-                    const eq_call = try self.emitDirectSymbolCall(
-                        eq_sym_idx,
-                        &[2]HirIndex{ lhs_hir, rhs_hir },
-                        .bool_ty,
-                        tok,
-                    );
-                    if (op_kind == .bang_eq) {
-                        return self.emitNode(.{
-                            .tag = .hir_unary_op,
-                            .flags = .{ .category = .rvalue, .is_synthetic = true },
-                            .type_id = .bool_ty,
-                            .origin_token = tok,
-                            .data = .{ .lhs = @backingInt(HirUnaryOp.logical_not), .rhs = eq_call.asInt() },
-                        }, expr_id);
-                    }
-                    return eq_call;
-                }
+            if (try self.tryEmitStructuralEquality(lhs_hir, rhs_hir, op_kind == .bang_eq, tok, expr_id, 0)) |eq_hir| {
+                return eq_hir;
             }
         }
 
@@ -14070,6 +15640,375 @@ const HirLowerer = struct {
             .origin_token = tok,
             .data = .{ .lhs = extra_idx, .rhs = @backingInt(bin_op) },
         }, expr_id);
+    }
+
+    /// Maps a contextual 5-variant `MemoryOrder` name (`ADR-26F`) to its canonical `0..4` discriminant.
+    fn parseMemoryOrderContextualName(var_name: []const u8) ?i128 {
+        if (std.mem.eql(u8, var_name, "Relaxed")) return 0;
+        if (std.mem.eql(u8, var_name, "Acquire")) return 1;
+        if (std.mem.eql(u8, var_name, "Release")) return 2;
+        if (std.mem.eql(u8, var_name, "AcqRel")) return 3;
+        if (std.mem.eql(u8, var_name, "SeqCst")) return 4;
+        return null;
+    }
+
+    /// Extracts the element `TypeId` if `raw_ty` is `[T; N]`, `[T]`, `&[mut] [T; N]`, or `&[mut] [T]`.
+    fn extractPlainSeqElemType(self: *const HirLowerer, raw_ty: TypeId) ?TypeId {
+        if (raw_ty.isError()) return null;
+        const unref_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(raw_ty));
+        if (unref_ty.isError() or unref_ty == .str_ty) return null;
+        const node = self.pool.getNode(unref_ty);
+        if (node.tag == .slice_ty or node.tag == .array_ty) {
+            return self.concreteType(TypeId.fromInt(node.lhs));
+        }
+        return null;
+    }
+
+    /// Normalizes a `[T; N]`, `[T]`, `&[mut] [T; N]`, or `&[mut] [T]` operand into an immutable `&[T]` HIR value.
+    fn emitAsImmSliceRef(
+        self: *HirLowerer,
+        seq_hir: HirIndex,
+        elem_ty: TypeId,
+        tok: TokenIndex,
+        out_stmts: *std.ArrayListUnmanaged(u32),
+    ) !HirIndex {
+        const imm_sl_ref_ty = try self.pool.internRef(try self.pool.internSlice(elem_ty, false), false);
+        const seq_ty = self.pool.unwrapUnderlyingType(self.store.getNode(seq_hir).type_id);
+        if (seq_ty == imm_sl_ref_ty) return seq_hir;
+        const seq_node = self.pool.getNode(seq_ty);
+        if (seq_node.tag == .mut_ref_ty and self.pool.getTag(TypeId.fromInt(seq_node.lhs)) == .slice_ty) {
+            return self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = imm_sl_ref_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = seq_hir.asInt(), .rhs = @backingInt(HirCastKind.ref_coerce) },
+            }, .none);
+        }
+        if ((seq_node.tag == .ref_ty or seq_node.tag == .mut_ref_ty) and
+            self.pool.getTag(TypeId.fromInt(seq_node.lhs)) == .array_ty)
+        {
+            return self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = imm_sl_ref_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = seq_hir.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
+            }, .none);
+        }
+        var place_hir = seq_hir;
+        if (self.store.getNode(place_hir).flags.category == .rvalue) {
+            const tmp_arr = try self.allocTempLocal(self.store.getNode(place_hir).type_id, tok, false);
+            try out_stmts.append(self.allocator, (try self.emitLocalDeclNode(tmp_arr, place_hir, tok)).asInt());
+            place_hir = try self.emitVarRef(tmp_arr, tok, .none);
+        }
+        if (seq_node.tag == .slice_ty) {
+            return self.emitSyntheticAddrOf(place_hir, imm_sl_ref_ty, false, tok);
+        }
+        const arr_ref_ty = try self.pool.internRef(self.store.getNode(place_hir).type_id, false);
+        const arr_ref = try self.emitSyntheticAddrOf(place_hir, arr_ref_ty, false, tok);
+        return self.emitNode(.{
+            .tag = .hir_cast,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = imm_sl_ref_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = arr_ref.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
+        }, .none);
+    }
+
+    /// Lowers nominal `Equatable.eq`, sequence/`b"…"` equality, tuple equality, and pointee `&T == &T` (`ADR-26F`).
+    fn tryEmitStructuralEquality(
+        self: *HirLowerer,
+        lhs_hir: HirIndex,
+        rhs_hir: HirIndex,
+        is_ne: bool,
+        tok: TokenIndex,
+        ast_origin: NodeIndex,
+        depth: u8,
+    ) anyerror!?HirIndex {
+        if (depth >= 8) return null;
+        const lhs_ty = self.store.getNode(lhs_hir).type_id;
+        const rhs_ty = self.store.getNode(rhs_hir).type_id;
+        if (lhs_ty.isError() or rhs_ty.isError()) return null;
+
+        const base_lhs_ty = self.pool.unwrapUnderlyingType(lhs_ty);
+        const base_rhs_ty = self.pool.unwrapUnderlyingType(rhs_ty);
+        const lhs_outer_tag = self.pool.getTag(base_lhs_ty);
+        const rhs_outer_tag = self.pool.getTag(base_rhs_ty);
+
+        // [1] Byte-string `b"…"`, array `[T; N]`, and slice `&[T]` element-wise `@no_panic` equality:
+        if (self.extractPlainSeqElemType(base_lhs_ty)) |elem_ty_a| {
+            if (self.extractPlainSeqElemType(base_rhs_ty)) |elem_ty_b| {
+                if (self.pool.unwrapUnderlyingType(elem_ty_a) == self.pool.unwrapUnderlyingType(elem_ty_b)) {
+                    var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                    defer stmts.deinit(self.allocator);
+                    const sl_a_init = try self.emitAsImmSliceRef(lhs_hir, elem_ty_a, tok, &stmts);
+                    const sl_b_init = try self.emitAsImmSliceRef(rhs_hir, elem_ty_a, tok, &stmts);
+                    const imm_sl_ty = self.store.getNode(sl_a_init).type_id;
+                    const sl_a_local = try self.allocTempLocal(imm_sl_ty, tok, false);
+                    const sl_b_local = try self.allocTempLocal(imm_sl_ty, tok, false);
+                    try stmts.append(self.allocator, (try self.emitLocalDeclNode(sl_a_local, sl_a_init, tok)).asInt());
+                    try stmts.append(self.allocator, (try self.emitLocalDeclNode(sl_b_local, sl_b_init, tok)).asInt());
+
+                    const len_a = try self.emitSequenceLen(try self.emitVarRef(sl_a_local, tok, .none), imm_sl_ty, tok);
+                    const len_b = try self.emitSequenceLen(try self.emitVarRef(sl_b_local, tok, .none), imm_sl_ty, tok);
+                    const len_local = try self.allocTempLocal(.usize_ty, tok, false);
+                    try stmts.append(self.allocator, (try self.emitLocalDeclNode(len_local, len_a, tok)).asInt());
+                    const len_eq = try self.emitSyntheticBinOp(
+                        .eq,
+                        try self.emitVarRef(len_local, tok, .none),
+                        len_b,
+                        .bool_ty,
+                        tok,
+                    );
+                    const res_local = try self.allocTempLocal(.bool_ty, tok, true);
+                    try stmts.append(self.allocator, (try self.emitLocalDeclNode(res_local, len_eq, tok)).asInt());
+
+                    const idx_local = try self.allocTempLocal(.usize_ty, tok, true);
+                    const zero_usize = try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
+                    const decl_idx = try self.emitLocalDeclNode(idx_local, zero_usize, tok);
+
+                    const loop_id = self.next_loop_id;
+                    self.next_loop_id += 1;
+                    var loop_stmts: std.ArrayListUnmanaged(u32) = .empty;
+                    defer loop_stmts.deinit(self.allocator);
+                    const lt_len = try self.emitSyntheticBinOp(
+                        .lt,
+                        try self.emitVarRef(idx_local, tok, .none),
+                        try self.emitVarRef(len_local, tok, .none),
+                        .bool_ty,
+                        tok,
+                    );
+                    try loop_stmts.append(
+                        self.allocator,
+                        (try self.emitLoopBreakIfFalse(lt_len, loop_id, tok)).asInt(),
+                    );
+
+                    const elem_ref_ty = try self.pool.internRef(elem_ty_a, false);
+                    const ptr_a_ex = try self.store.appendExtraSlice(&[4]u32{
+                        0,
+                        2,
+                        (try self.emitVarRef(sl_a_local, tok, .none)).asInt(),
+                        (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+                    });
+                    const ptr_a = try self.emitNode(.{
+                        .tag = .hir_intrinsic_call,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = elem_ref_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                            .rhs = ptr_a_ex,
+                        },
+                    }, .none);
+                    const ptr_b_ex = try self.store.appendExtraSlice(&[4]u32{
+                        0,
+                        2,
+                        (try self.emitVarRef(sl_b_local, tok, .none)).asInt(),
+                        (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+                    });
+                    const ptr_b = try self.emitNode(.{
+                        .tag = .hir_intrinsic_call,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = elem_ref_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                            .rhs = ptr_b_ex,
+                        },
+                    }, .none);
+                    const elem_a = try self.emitSyntheticDeref(ptr_a, elem_ty_a, tok);
+                    const elem_b = try self.emitSyntheticDeref(ptr_b, elem_ty_a, tok);
+                    const elem_neq = (try self.tryEmitStructuralEquality(elem_a, elem_b, true, tok, .none, depth + 1)) orelse
+                        try self.emitSyntheticBinOp(.ne, elem_a, elem_b, .bool_ty, tok);
+
+                    const false_c = try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true);
+                    const set_false = try self.emitSyntheticAssign(
+                        try self.emitVarRef(res_local, tok, .none),
+                        false_c,
+                        tok,
+                    );
+                    const brk_mismatch = try self.emitNode(.{
+                        .tag = .hir_break,
+                        .flags = .{ .category = .diverging, .is_synthetic = true },
+                        .type_id = .never_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = loop_id, .rhs = NONE_U32 },
+                    }, .none);
+                    const mismatch_blk = try self.emitSyntheticBlock(
+                        &[2]u32{ set_false.asInt(), brk_mismatch.asInt() },
+                        .none,
+                        .never_ty,
+                        tok,
+                    );
+                    const mismatch_if_ex = try self.store.appendExtraSlice(&[2]u32{ mismatch_blk.asInt(), NONE_U32 });
+                    const mismatch_if = try self.emitNode(.{
+                        .tag = .hir_if,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = .unit_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = elem_neq.asInt(), .rhs = mismatch_if_ex },
+                    }, .none);
+                    try loop_stmts.append(self.allocator, mismatch_if.asInt());
+
+                    const one_usize = try self.emitConstVal(.{ .int_val = 1 }, .usize_ty, tok, .none, true);
+                    const next_idx = try self.emitSyntheticBinOp(
+                        .wrap_add,
+                        try self.emitVarRef(idx_local, tok, .none),
+                        one_usize,
+                        .usize_ty,
+                        tok,
+                    );
+                    try loop_stmts.append(
+                        self.allocator,
+                        (try self.emitSyntheticAssign(try self.emitVarRef(idx_local, tok, .none), next_idx, tok)).asInt(),
+                    );
+
+                    const loop_blk = try self.emitSyntheticBlock(loop_stmts.items, .none, .unit_ty, tok);
+                    const loop_node = try self.emitNode(.{
+                        .tag = .hir_loop,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = .unit_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = loop_blk.asInt(), .rhs = loop_id },
+                    }, .none);
+                    const then_cmp_blk = try self.emitSyntheticBlock(
+                        &[2]u32{ decl_idx.asInt(), loop_node.asInt() },
+                        .none,
+                        .unit_ty,
+                        tok,
+                    );
+                    const outer_if_ex = try self.store.appendExtraSlice(&[2]u32{ then_cmp_blk.asInt(), NONE_U32 });
+                    const outer_if = try self.emitNode(.{
+                        .tag = .hir_if,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = .unit_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = (try self.emitVarRef(res_local, tok, .none)).asInt(),
+                            .rhs = outer_if_ex,
+                        },
+                    }, .none);
+                    try stmts.append(self.allocator, outer_if.asInt());
+
+                    var final_tail = try self.emitVarRef(res_local, tok, ast_origin);
+                    if (is_ne) {
+                        final_tail = try self.emitNode(.{
+                            .tag = .hir_unary_op,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = .bool_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = @backingInt(HirUnaryOp.logical_not), .rhs = final_tail.asInt() },
+                        }, ast_origin);
+                    }
+                    return try self.emitSyntheticBlock(stmts.items, final_tail, .bool_ty, tok);
+                }
+            }
+        }
+
+        // [2] Nominal `Equatable.eq` lookup (works for both values and `&T` / `&mut T`):
+        const unref_lhs = self.unwrapRefType(lhs_ty);
+        const lhs_tag = self.pool.getTag(unref_lhs);
+        if (self.is_in_unspecialized_generic_fn and
+            (lhs_tag == .type_param or lhs_tag == .bind_once_group_var or lhs_tag == .bind_many_any_var))
+        {
+            self.active_fn_has_reflective_comptime = true;
+        }
+        if (lhs_tag == .struct_ty or lhs_tag == .enum_ty or lhs_tag == .union_ty or
+            lhs_tag == .bit_field_ty or lhs_tag == .distinct_ty)
+        {
+            if (try self.lookupMethodOnType(unref_lhs, "eq")) |eq_sym_idx| {
+                const eq_call = try self.emitDirectSymbolCall(
+                    eq_sym_idx,
+                    &[2]HirIndex{ lhs_hir, rhs_hir },
+                    .bool_ty,
+                    tok,
+                );
+                if (is_ne) {
+                    return try self.emitNode(.{
+                        .tag = .hir_unary_op,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = .bool_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = @backingInt(HirUnaryOp.logical_not), .rhs = eq_call.asInt() },
+                    }, ast_origin);
+                }
+                return eq_call;
+            }
+        }
+
+        // [3] Tuple element-by-element equality `(a, b) == (c, d)`:
+        const un_lhs_base = self.pool.unwrapUnderlyingType(unref_lhs);
+        if (self.pool.getTag(un_lhs_base) == .tuple_ty and
+            self.pool.unwrapUnderlyingType(self.unwrapRefType(rhs_ty)) == un_lhs_base)
+        {
+            const elems = self.pool.getTupleElements(un_lhs_base);
+            if (elems.len == 0) {
+                return try self.emitConstVal(.{ .bool_val = !is_ne }, .bool_ty, tok, ast_origin, true);
+            }
+            var stmts: std.ArrayListUnmanaged(u32) = .empty;
+            defer stmts.deinit(self.allocator);
+            const deref_a = try self.autoDerefPlace(lhs_hir, tok);
+            const deref_b = try self.autoDerefPlace(rhs_hir, tok);
+            const tup_a = try self.allocTempLocal(un_lhs_base, tok, false);
+            const tup_b = try self.allocTempLocal(un_lhs_base, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(tup_a, deref_a, tok)).asInt());
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(tup_b, deref_b, tok)).asInt());
+            var acc_eq: ?HirIndex = null;
+            for (elems, 0..) |raw_el_ty, idx| {
+                const el_ty = self.concreteType(TypeId.fromInt(raw_el_ty));
+                const proj_a = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .place_imm, .is_synthetic = true },
+                    .type_id = el_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = (try self.emitVarRef(tup_a, tok, .none)).asInt(), .rhs = @intCast(idx) },
+                }, .none);
+                const proj_b = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .place_imm, .is_synthetic = true },
+                    .type_id = el_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = (try self.emitVarRef(tup_b, tok, .none)).asInt(), .rhs = @intCast(idx) },
+                }, .none);
+                const part_eq = (try self.tryEmitStructuralEquality(proj_a, proj_b, false, tok, .none, depth + 1)) orelse
+                    try self.emitSyntheticBinOp(.eq, proj_a, proj_b, .bool_ty, tok);
+                acc_eq = if (acc_eq) |prev_eq|
+                    try self.emitSyntheticBinOp(.logical_and, prev_eq, part_eq, .bool_ty, tok)
+                else
+                    part_eq;
+            }
+            var tail_eq = acc_eq.?;
+            if (is_ne) {
+                tail_eq = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = .bool_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = @backingInt(HirUnaryOp.logical_not), .rhs = tail_eq.asInt() },
+                }, ast_origin);
+            }
+            return try self.emitSyntheticBlock(stmts.items, tail_eq, .bool_ty, tok);
+        }
+
+        // [4] Structural pointee `&T == &T` / `&T != &T` (dereference references instead of comparing addresses!):
+        if ((lhs_outer_tag == .ref_ty or lhs_outer_tag == .mut_ref_ty) and
+            (rhs_outer_tag == .ref_ty or rhs_outer_tag == .mut_ref_ty) and
+            !self.pool.isDynTraitPointee(base_lhs_ty) and
+            !self.pool.isDynTraitPointee(base_rhs_ty))
+        {
+            const pointee_lhs = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(base_lhs_ty).lhs));
+            const pt_tag = self.pool.getTag(pointee_lhs);
+            if (pt_tag != .slice_ty and pt_tag != .soa_slice_ty) {
+                const deref_lhs = try self.autoDerefPlace(lhs_hir, tok);
+                const deref_rhs = try self.autoDerefPlace(rhs_hir, tok);
+                if (try self.tryEmitStructuralEquality(deref_lhs, deref_rhs, is_ne, tok, ast_origin, depth + 1)) |sub_eq| {
+                    return sub_eq;
+                }
+                return try self.emitSyntheticBinOp(if (is_ne) .ne else .eq, deref_lhs, deref_rhs, .bool_ty, tok);
+            }
+        }
+        return null;
     }
 
     /// Lowers short-circuiting `opt_expr orelse fallback_expr` into `hir_orelse` (`SE-03`).
@@ -14419,6 +16358,20 @@ const HirLowerer = struct {
                 return self.emitOptionalNoneConstruct(target_ty, tok);
             }
         }
+        if (static_kind == .type_ns and std.mem.eql(u8, member_lexeme, "null")) {
+            const recv_static_ty = self.concreteType(self.nodeType(recv_id));
+            const ptr_out_ty = if (!recv_static_ty.isError() and
+                self.pool.getTag(self.pool.unwrapUnderlyingType(recv_static_ty)) == .raw_ptr_ty)
+                recv_static_ty
+            else if (!target_ty.isError() and
+                self.pool.getTag(self.pool.unwrapUnderlyingType(target_ty)) == .raw_ptr_ty)
+                self.concreteType(target_ty)
+            else
+                .err_ty;
+            if (!ptr_out_ty.isError()) {
+                return self.emitConstVal(.{ .int_val = 0 }, ptr_out_ty, tok, expr_id, false);
+            }
+        }
 
         // [2] Virtual zero-temporary `soa_zip` projection (`v.0` or `v.pos`, `DR-13` §2.2 Rule 5):
         if (recv_ast.tag == .ident_expr) {
@@ -14501,10 +16454,27 @@ const HirLowerer = struct {
             const ord: u32 = @intCast(@max(extractIntValue(member_lexeme) orelse 0, 0));
             const deref_base = try self.autoDerefPlace(raw_recv_hir, tok);
             const base_cat = self.store.getNode(deref_base).flags.category;
+            const resolved_proj_ty = if (!target_ty.isError())
+                target_ty
+            else blk_proj_ty: {
+                const deref_ty = self.pool.unwrapUnderlyingType(self.store.getNode(deref_base).type_id);
+                if (!deref_ty.isError()) {
+                    const deref_tag = self.pool.getTag(deref_ty);
+                    if (deref_tag == .tuple_ty) {
+                        const elems = self.pool.getTupleElements(deref_ty);
+                        if (ord < elems.len) break :blk_proj_ty self.concreteType(TypeId.fromInt(elems[ord]));
+                    } else if (deref_tag == .struct_ty) {
+                        if (self.findStructFieldInfo(deref_ty, member_lexeme)) |f_info| {
+                            break :blk_proj_ty self.concreteType(f_info.field_ty);
+                        }
+                    }
+                }
+                break :blk_proj_ty .unit_ty;
+            };
             return self.emitNode(.{
                 .tag = .hir_field_proj,
                 .flags = .{ .category = if (base_cat == .place_mut) .place_mut else .place_imm },
-                .type_id = if (!target_ty.isError()) target_ty else .unit_ty,
+                .type_id = resolved_proj_ty,
                 .origin_token = tok,
                 .data = .{ .lhs = deref_base.asInt(), .rhs = ord },
             }, expr_id);
@@ -15032,8 +17002,13 @@ const HirLowerer = struct {
     /// Lowers `base[index]`, `base[i, j, …]` (`SE-21`), and `base[start..end]` (`SE-04`, `SE-09`).
     fn lowerIndexExpr(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const outer_mut_ctx = self.is_mut_lvalue_ctx;
+        const outer_imm_borrow_ctx = self.is_imm_borrow_place_ctx;
         self.is_mut_lvalue_ctx = false;
-        defer self.is_mut_lvalue_ctx = outer_mut_ctx;
+        self.is_imm_borrow_place_ctx = false;
+        defer {
+            self.is_mut_lvalue_ctx = outer_mut_ctx;
+            self.is_imm_borrow_place_ctx = outer_imm_borrow_ctx;
+        }
 
         const ast_node = self.ast_arena.getNode(expr_id);
         const tok = ast_node.main_token;
@@ -15173,15 +17148,26 @@ const HirLowerer = struct {
             var seq_stmts: std.ArrayListUnmanaged(u32) = .empty;
             defer seq_stmts.deinit(self.allocator);
 
+            const checked_slice_ty = self.concreteType(self.nodeType(expr_id));
+            const eff_slice_target = if (!target_ty.isError()) self.concreteType(target_ty) else checked_slice_ty;
             const is_mut_slice_needed = outer_mut_ctx or
-                (!target_ty.isError() and self.pool.getTag(self.concreteType(target_ty)) == .mut_ref_ty);
+                (!eff_slice_target.isError() and self.pool.getTag(eff_slice_target) == .mut_ref_ty);
             const has_dollar = self.hasDollarAst(range_info.start_id) or
                 self.hasDollarAst(range_info.end_id);
             var deref_base: HirIndex = .none;
             var start_hir: HirIndex = .none;
             var end_hir: HirIndex = .none;
             if (has_dollar) {
-                const bound = try self.bindIndexReceiverForDollar(base_ast_id, is_mut_slice_needed, tok, &seq_stmts);
+                const bound = blk_dollar_base: {
+                    self.is_imm_borrow_place_ctx = !is_mut_slice_needed;
+                    defer self.is_imm_borrow_place_ctx = false;
+                    break :blk_dollar_base try self.bindIndexReceiverForDollar(
+                        base_ast_id,
+                        is_mut_slice_needed,
+                        tok,
+                        &seq_stmts,
+                    );
+                };
                 deref_base = try self.autoDerefPlace(bound.base_hir, tok);
                 try self.dollar_len_stack.append(self.allocator, bound.len_slot);
                 defer _ = self.dollar_len_stack.pop();
@@ -15192,7 +17178,11 @@ const HirLowerer = struct {
                     end_hir = try self.lowerExpr(range_info.end_id, .usize_ty);
                 }
             } else {
-                const raw_base_hir = try self.lowerPlaceWithMutCtx(base_ast_id, .err_ty, is_mut_slice_needed);
+                const raw_base_hir = blk_range_base: {
+                    self.is_imm_borrow_place_ctx = !is_mut_slice_needed;
+                    defer self.is_imm_borrow_place_ctx = false;
+                    break :blk_range_base try self.lowerPlaceWithMutCtx(base_ast_id, .err_ty, is_mut_slice_needed);
+                };
                 deref_base = try self.autoDerefPlace(raw_base_hir, tok);
                 if (!range_info.start_id.isNone()) {
                     start_hir = try self.lowerExpr(range_info.start_id, .usize_ty);
@@ -15205,7 +17195,16 @@ const HirLowerer = struct {
             var seq_base = deref_base;
             var base_node = self.store.getNode(seq_base);
             var base_ty_node = self.pool.getNode(base_node.type_id);
-            const is_mut_seq = base_node.flags.category == .place_mut;
+            if ((base_ty_node.tag == .array_ty or base_ty_node.tag == .soa_array_ty) and
+                base_node.flags.category == .rvalue)
+            {
+                const arr_tmp = try self.allocTempLocal(base_node.type_id, tok, is_mut_slice_needed);
+                try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(arr_tmp, seq_base, tok)).asInt());
+                seq_base = try self.emitVarRef(arr_tmp, tok, .none);
+                base_node = self.store.getNode(seq_base);
+                base_ty_node = self.pool.getNode(base_node.type_id);
+            }
+            const is_mut_seq = base_node.flags.category == .place_mut and is_mut_slice_needed;
             if (base_ty_node.tag == .struct_ty) {
                 const method_name = if (try self.lookupMethodOnType(base_node.type_id, "as_str") != null)
                     "as_str"
@@ -15247,18 +17246,18 @@ const HirLowerer = struct {
                     base_ty_node = self.pool.getNode(base_node.type_id);
                 }
             }
-            const slice_res_ty = if (!target_ty.isError())
-                self.concreteType(target_ty)
+            const slice_res_ty = if (!eff_slice_target.isError())
+                eff_slice_target
             else if (base_node.type_id == .str_ty or self.unionSliceElemType(base_node.type_id) != null)
                 base_node.type_id
             else switch (base_ty_node.tag) {
                 .slice_ty, .array_ty => try self.pool.internRef(
                     try self.pool.internSlice(TypeId.fromInt(base_ty_node.lhs), false),
-                    base_node.flags.category == .place_mut,
+                    is_mut_seq,
                 ),
                 .soa_slice_ty, .soa_array_ty => try self.pool.internRef(
                     try self.pool.internSlice(TypeId.fromInt(base_ty_node.lhs), true),
-                    base_node.flags.category == .place_mut,
+                    is_mut_seq,
                 ),
                 else => .str_ty,
             };
@@ -15788,6 +17787,7 @@ const HirLowerer = struct {
         const saved_loop_floor = self.closure_loop_stack_floor;
         const saved_in_ct_for = self.is_in_comptime_for;
         const was_in_cond_scope = self.is_in_cond_scope;
+        const saved_in_unsafe = self.is_in_unsafe;
         const saved_ceil = self.closure_outer_local_ceil;
         const saved_caller_loc = self.active_caller_loc_local;
         const saved_captures_len = self.active_closure_captures.items.len;
@@ -15797,6 +17797,7 @@ const HirLowerer = struct {
             self.active_closure_captures.shrinkRetainingCapacity(saved_captures_len);
             self.active_caller_loc_local = saved_caller_loc;
             self.closure_outer_local_ceil = saved_ceil;
+            self.is_in_unsafe = saved_in_unsafe;
             self.is_in_cond_scope = was_in_cond_scope;
             self.is_in_comptime_for = saved_in_ct_for;
             self.closure_loop_stack_floor = saved_loop_floor;
@@ -16486,26 +18487,109 @@ const HirLowerer = struct {
         return null;
     }
 
-    /// Lowers direct, generic, `@overload`, `subscript`, and `@intrinsic` calls (`DR-02` §2.2, `DR-05` §3.3 & `SE-07`).
+    /// Lowers direct, generic, `@overload`, `subscript`, nominal `.call`, and `@intrinsic` calls (`DR-02` §2.2, `SE-07`, `STD-08`).
     fn lowerCallExpr(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
         const tok = ast_node.main_token;
         if (ast_node.lhs.tag != .node) return self.emitErrorHole(tok, expr_id, target_ty);
-        const callee_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
-        const callee_ast = self.ast_arena.getNode(callee_ast_id);
+        var callee_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+        var callee_ast = self.ast_arena.getNode(callee_ast_id);
 
         const raw_items = self.getAstExtraSlice(expr_id, true);
         var type_arg_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer type_arg_nodes.deinit(self.allocator);
         var val_arg_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer val_arg_nodes.deinit(self.allocator);
+
+        // [0a] Unwrap `call_expr(generic_call)` (`foo[T](args)`):
+        if (callee_ast.tag == .generic_call and ast_node.tag != .generic_call and callee_ast.lhs.tag == .node) {
+            const inner_gen_id = callee_ast_id;
+            callee_ast_id = NodeIndex.fromInt(callee_ast.lhs.payload);
+            callee_ast = self.ast_arena.getNode(callee_ast_id);
+            for (self.getAstExtraSlice(inner_gen_id, true)) |raw_gen_item| {
+                const gen_item_id = NodeIndex.fromInt(raw_gen_item);
+                if (gen_item_id.asInt() < self.ast_arena.countNodes()) {
+                    try type_arg_nodes.append(self.allocator, gen_item_id);
+                }
+            }
+        }
+
+        // [0b] Unwrap `call_expr(index_expr)` (`@variant_extract[0](e)`, `foo[4](x)`, or `slice.chunk_at[4](i)`):
+        if (callee_ast.tag == .index_expr and callee_ast.lhs.tag == .node) {
+            const idx_expr_id = callee_ast_id;
+            const idx_base_id = NodeIndex.fromInt(callee_ast.lhs.payload);
+            const idx_base_ast = self.ast_arena.getNode(idx_base_id);
+            var idx_arg_list: std.ArrayListUnmanaged(NodeIndex) = .empty;
+            defer idx_arg_list.deinit(self.allocator);
+            if (callee_ast.rhs.tag == .node) {
+                try idx_arg_list.append(self.allocator, NodeIndex.fromInt(callee_ast.rhs.payload));
+            } else {
+                for (self.getAstExtraSlice(idx_expr_id, false)) |raw_idx_item| {
+                    const idx_item = NodeIndex.fromInt(raw_idx_item);
+                    if (idx_item.asInt() < self.ast_arena.countNodes()) {
+                        try idx_arg_list.append(self.allocator, idx_item);
+                    }
+                }
+            }
+            if (idx_base_ast.tag == .field_access and
+                idx_base_ast.lhs.tag == .node and idx_base_ast.rhs.tag == .token)
+            {
+                const recv_id = NodeIndex.fromInt(idx_base_ast.lhs.payload);
+                const member_tok = TokenIndex.fromInt(idx_base_ast.rhs.payload);
+                const member_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, member_tok);
+                const is_static_recv = self.resolveStaticDotTargetAst(recv_id) != .none;
+                const recv_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(self.nodeType(recv_id)));
+                const has_data_field = !is_static_recv and !recv_ty.isError() and
+                    self.findStructFieldInfo(recv_ty, member_name) != null;
+                if (!has_data_field) {
+                    if (ast_node.rhs.tag == .node) {
+                        try val_arg_nodes.append(self.allocator, NodeIndex.fromInt(ast_node.rhs.payload));
+                    } else {
+                        for (raw_items) |raw_item| {
+                            const item_id = NodeIndex.fromInt(raw_item);
+                            if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
+                            if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
+                                try idx_arg_list.append(self.allocator, item_id);
+                            } else {
+                                try val_arg_nodes.append(self.allocator, item_id);
+                            }
+                        }
+                    }
+                    return self.lowerMethodCallWithExplicitParts(
+                        expr_id,
+                        ast_node.tag == .incomplete_call,
+                        recv_id,
+                        member_tok,
+                        idx_arg_list.items,
+                        val_arg_nodes.items,
+                        target_ty,
+                        tok,
+                    );
+                }
+            }
+            const is_intrinsic_idx = idx_base_ast.tag == .ident_expr and
+                !idx_base_ast.main_token.isNone() and
+                self.tokens.getToken(idx_base_ast.main_token).kind == .at;
+            const call_sym_probe = self.nodeSymbol(expr_id);
+            const base_sym_probe = if (!call_sym_probe.isNone()) call_sym_probe else self.nodeSymbol(idx_base_id);
+            const is_generic_sym_idx = !base_sym_probe.isNone() and blk_gs: {
+                const sk = self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(base_sym_probe)).kind;
+                break :blk_gs sk == .fn_sym or sk == .struct_sym or sk == .enum_variant_sym or sk == .distinct_type_sym;
+            };
+            if (is_intrinsic_idx or is_generic_sym_idx) {
+                callee_ast_id = idx_base_id;
+                callee_ast = idx_base_ast;
+                try type_arg_nodes.appendSlice(self.allocator, idx_arg_list.items);
+            }
+        }
+
         if (ast_node.rhs.tag == .node) {
             try val_arg_nodes.append(self.allocator, NodeIndex.fromInt(ast_node.rhs.payload));
         } else {
             for (raw_items) |raw_item| {
                 const item_id = NodeIndex.fromInt(raw_item);
                 if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-                if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+                if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
                     try type_arg_nodes.append(self.allocator, item_id);
                 } else {
                     try val_arg_nodes.append(self.allocator, item_id);
@@ -16581,6 +18665,29 @@ const HirLowerer = struct {
             if (static_kind != .none) {
                 resolved_sym_idx = self.lookupStaticMemberSymbolFallback(recv_id, member_name);
                 if (resolved_sym_idx.isNone() and static_kind == .type_ns) {
+                    const recv_static_ty = self.concreteType(self.nodeType(recv_id));
+                    if (!recv_static_ty.isError() and
+                        self.pool.getTag(self.pool.unwrapUnderlyingType(recv_static_ty)) == .raw_ptr_ty and
+                        std.mem.eql(u8, member_name, "from_addr") and val_args.len == 1)
+                    {
+                        const addr_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                        const ex = try self.store.appendExtraSlice(&[4]u32{
+                            1,
+                            1,
+                            recv_static_ty.toU32(),
+                            addr_hir.asInt(),
+                        });
+                        return self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                            .type_id = recv_static_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.ptr_from_addr),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                    }
                     if (self.resolveBuiltinPrimitiveAst(recv_id)) |prim_ty| {
                         if (try self.tryLowerPrimitiveEndianHelper(
                             expr_id,
@@ -16604,6 +18711,9 @@ const HirLowerer = struct {
         }
         if (!resolved_sym_idx.isNone()) {
             const sym = self.sym_table.getSymbol(resolved_sym_idx).*;
+            if (sym.kind == .fn_sym and sym.sym_extra_flags.is_tuple_struct_ctor) {
+                return self.lowerTupleStructCtorCall(expr_id, resolved_sym_idx, val_args, target_ty, tok);
+            }
             if (sym.kind == .enum_variant_sym) {
                 const out_enum_ty = self.concreteType(if (!target_ty.isError()) target_ty else self.nodeType(expr_id));
                 const enum_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, out_enum_ty);
@@ -16671,37 +18781,124 @@ const HirLowerer = struct {
         )) |async_entry_hir| return async_entry_hir;
 
         // [3] Resolve concrete `@overload`, named/default `fn_sym` call (`SE-07`), or indirect closure/fn-ptr call:
+        var resolved_call_targs: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer resolved_call_targs.deinit(self.allocator);
+        try self.resolveConcreteCallTypeArgs(expr_id, type_arg_nodes.items, &resolved_call_targs);
+
         const is_direct_sym = !resolved_sym_idx.isNone() and
             self.sym_table.getSymbol(resolved_sym_idx).kind == .fn_sym;
-        const callee_sig_ty = if (is_direct_sym)
+        var callee_sig_ty = if (is_direct_sym)
             self.sym_table.getSymbol(resolved_sym_idx).type_id
         else
             self.nodeType(callee_ast_id);
+        var did_instantiate_call_targs = false;
+        if (is_direct_sym and resolved_call_targs.items.len > 0 and
+            !callee_sig_ty.isError() and self.pool.getFlags(callee_sig_ty).has_type_vars)
+        {
+            callee_sig_ty = try self.instantiateFnSignatureWithTypeArgs(
+                resolved_sym_idx,
+                callee_sig_ty,
+                resolved_call_targs.items,
+            );
+            did_instantiate_call_targs = true;
+        }
         const sig_view = self.pool.getFnSignatureView(callee_sig_ty);
 
         var seq_stmts: std.ArrayListUnmanaged(u32) = .empty;
         defer seq_stmts.deinit(self.allocator);
         var wrapped_args: std.ArrayListUnmanaged(u32) = .empty;
         defer wrapped_args.deinit(self.allocator);
+        var prelowered_indirect_callee: HirIndex = .none;
 
         if (is_direct_sym) {
-            const has_implicit_builder = if (self.side_tables) |tables|
+            const direct_fn_sym = self.sym_table.getSymbol(resolved_sym_idx).*;
+            const is_nominal_call_op = std.mem.eql(u8, direct_fn_sym.name_text, "call") and
+                self.nodeSymbol(callee_ast_id) != resolved_sym_idx and
+                self.resolveStaticDotTargetAst(callee_ast_id) == .none and blk_nom_call: {
+                const raw_c_ty = self.nodeType(callee_ast_id);
+                if (raw_c_ty.isError()) break :blk_nom_call false;
+                const un_c_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(self.unwrapRefType(raw_c_ty)));
+                break :blk_nom_call un_c_tag == .struct_ty or un_c_tag == .enum_ty or
+                    un_c_tag == .union_ty or un_c_tag == .distinct_ty;
+            };
+            const has_implicit_builder = !is_nominal_call_op and (if (self.side_tables) |tables|
                 tables.getImplicitBuilderParamIndex(expr_id) != null
             else
-                false;
+                false);
+            var nominal_self_hir: HirIndex = .none;
+            if (is_nominal_call_op) {
+                const self_mode = if (sig_view) |sv|
+                    (if (sv.paramCount() > 0) sv.getParamMode(0) else .let_mode)
+                else
+                    .let_mode;
+                const sig_self_ty = if (sig_view) |sv|
+                    (if (sv.paramCount() > 0) sv.getParamType(0) else .err_ty)
+                else
+                    .err_ty;
+                const is_mut_self = self_mode == .inout_mode or self_mode == .set_mode or
+                    (!sig_self_ty.isError() and self.pool.getTag(sig_self_ty) == .mut_ref_ty);
+                const raw_self = try self.lowerPlaceWithMutCtx(callee_ast_id, .err_ty, is_mut_self);
+                if (is_mut_self) {
+                    if (self.store.getNode(raw_self).tag == .hir_var_ref) {
+                        nominal_self_hir = raw_self;
+                    } else {
+                        const self_place_ty = self.store.getNode(raw_self).type_id;
+                        const ptr_ty = try self.pool.internRef(self_place_ty, true);
+                        const addr_hir = try self.emitSyntheticAddrOf(raw_self, ptr_ty, true, tok);
+                        const ptr_tmp = try self.allocTempLocal(ptr_ty, tok, false);
+                        try seq_stmts.append(
+                            self.allocator,
+                            (try self.emitLocalDeclNode(ptr_tmp, addr_hir, tok)).asInt(),
+                        );
+                        nominal_self_hir = try self.emitNode(.{
+                            .tag = .hir_unary_op,
+                            .flags = .{ .category = .place_mut, .is_synthetic = true },
+                            .type_id = self_place_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = @backingInt(HirUnaryOp.deref),
+                                .rhs = (try self.emitVarRef(ptr_tmp, tok, .none)).asInt(),
+                            },
+                        }, .none);
+                    }
+                } else {
+                    const self_tmp = try self.allocTempLocal(self.store.getNode(raw_self).type_id, tok, false);
+                    try seq_stmts.append(
+                        self.allocator,
+                        (try self.emitLocalDeclNode(self_tmp, raw_self, tok)).asInt(),
+                    );
+                    nominal_self_hir = try self.emitVarRef(self_tmp, tok, .none);
+                }
+            }
+
+            const has_leading_self = is_nominal_call_op or has_implicit_builder;
             var ordered_args: std.ArrayListUnmanaged(HirIndex) = .empty;
             defer ordered_args.deinit(self.allocator);
             try self.lowerMappedDirectArgs(
                 expr_id,
                 resolved_sym_idx,
                 callee_sig_ty,
-                has_implicit_builder,
+                has_leading_self,
                 val_args,
                 tok,
                 &seq_stmts,
                 &ordered_args,
             );
-            if (has_implicit_builder) {
+            if (is_nominal_call_op) {
+                const self_mode = if (sig_view) |sv|
+                    (if (sv.paramCount() > 0) sv.getParamMode(0) else .let_mode)
+                else
+                    .let_mode;
+                const sig_self_ty = if (sig_view) |sv|
+                    (if (sv.paramCount() > 0) sv.getParamType(0) else self.store.getNode(nominal_self_hir).type_id)
+                else
+                    self.store.getNode(nominal_self_hir).type_id;
+                const adj_self = try self.adjustReceiverForParam(nominal_self_hir, sig_self_ty, tok);
+                try wrapped_args.append(
+                    self.allocator,
+                    (try self.wrapArgProjection(adj_self, self_mode, tok)).asInt(),
+                );
+            } else if (has_implicit_builder) {
                 const self_mode = if (sig_view) |sv|
                     (if (sv.paramCount() > 0) sv.getParamMode(0) else .let_mode)
                 else
@@ -16721,7 +18918,7 @@ const HirLowerer = struct {
                     (try self.wrapArgProjection(adj_builder, self_mode, tok)).asInt(),
                 );
             }
-            const param_offset: usize = if (has_implicit_builder) 1 else 0;
+            const param_offset: usize = if (has_leading_self) 1 else 0;
             for (ordered_args.items, 0..) |arg_hir, i| {
                 const param_idx = param_offset + i;
                 const p_mode = if (sig_view) |sv|
@@ -16731,6 +18928,15 @@ const HirLowerer = struct {
                 try wrapped_args.append(self.allocator, (try self.wrapArgProjection(arg_hir, p_mode, tok)).asInt());
             }
         } else {
+            // Evaluate indirect callee FIRST so `(f := get_fn())(use(f))` binds `f` left-to-right (`SW-035`):
+            const raw_callee = try self.lowerExpr(callee_ast_id, .err_ty);
+            const callee_tmp = try self.allocTempLocal(self.store.getNode(raw_callee).type_id, tok, false);
+            try seq_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(callee_tmp, raw_callee, tok)).asInt(),
+            );
+            prelowered_indirect_callee = try self.emitVarRef(callee_tmp, tok, .none);
+
             const fixed_arity: usize = if (sig_view) |sv| sv.paramCount() else 0;
             const is_c_variadic = if (sig_view) |sv| sv.is_variadic else false;
             const builder_state_ty = if (self.side_tables) |tables|
@@ -16788,31 +18994,85 @@ const HirLowerer = struct {
             }
         }
 
-        const callee_hir = if (is_direct_sym) blk: {
-            const fn_sym = self.sym_table.getSymbol(resolved_sym_idx).*;
-            break :blk try self.emitNode(.{
-                .tag = .hir_global_ref,
-                .flags = .{ .category = .rvalue },
-                .type_id = fn_sym.type_id,
-                .origin_token = tok,
-                .data = .{ .lhs = fn_sym.def_id.asInt(), .rhs = resolved_sym_idx.asInt() },
-            }, callee_ast_id);
-        } else try self.lowerExpr(callee_ast_id, .err_ty);
-
         const is_async_call = if (sig_view) |sv| sv.is_async else false;
-        const ret_ty = if (!target_ty.isError())
-            target_ty
+        const checked_call_ty = self.nodeType(expr_id);
+        const sig_concrete_ret: TypeId = if (sig_view) |sv| blk_sig_ret: {
+            const inner_ret = self.concreteType(sv.ret_ty);
+            if (inner_ret.isError() or self.pool.getFlags(inner_ret).has_type_vars or
+                typeContainsBareTraitOrAssoc(self.pool, inner_ret, 0))
+            {
+                break :blk_sig_ret .err_ty;
+            }
+            if (sv.is_async) {
+                const prod_id = if (is_direct_sym) resolved_sym_idx.asInt() else 0;
+                break :blk_sig_ret try self.pool.internFuture(inner_ret, prod_id);
+            }
+            break :blk_sig_ret inner_ret;
+        } else .err_ty;
+        const ret_ty = if (did_instantiate_call_targs and !sig_concrete_ret.isError())
+            sig_concrete_ret
+        else if (!checked_call_ty.isError() and !self.pool.getFlags(checked_call_ty).has_error and
+            !self.hasUnresolvedTypeVars(checked_call_ty))
+            self.concreteType(checked_call_ty)
+        else if (!target_ty.isError() and !self.pool.getFlags(target_ty).has_error and
+            !self.hasUnresolvedTypeVars(target_ty) and
+            (target_ty != .unit_ty or checked_call_ty == .unit_ty))
+            self.concreteType(target_ty)
+        else if (!sig_concrete_ret.isError())
+            sig_concrete_ret
         else if (sig_view) |sv| blk_async_ret: {
             const inner_ret = self.concreteType(sv.ret_ty);
+            if (typeContainsBareTraitOrAssoc(self.pool, inner_ret, 0)) break :blk_async_ret .unit_ty;
             if (sv.is_async) {
                 const prod_id = if (is_direct_sym) resolved_sym_idx.asInt() else 0;
                 break :blk_async_ret try self.pool.internFuture(inner_ret, prod_id);
             }
             break :blk_async_ret inner_ret;
         } else .unit_ty;
+
+        var effective_sym_idx = resolved_sym_idx;
+        var effective_def_id = if (is_direct_sym) self.sym_table.getSymbol(resolved_sym_idx).def_id else DefId.NONE;
+        var effective_fn_ty = if (is_direct_sym) callee_sig_ty else .err_ty;
+        if (is_direct_sym and wrapped_args.items.len <= 16) {
+            var call_arg_tys: [16]TypeId = @splat(.err_ty);
+            for (wrapped_args.items, 0..) |proj_raw, ai| {
+                call_arg_tys[ai] = self.store.getNode(HirIndex.fromInt(proj_raw)).type_id;
+            }
+            var resolved_impl_type_args: [16]TypeId = @splat(.err_ty);
+            if (type_system.resolveConcreteTraitMethodImpl(
+                self.pool,
+                self.sym_table,
+                resolved_sym_idx,
+                call_arg_tys[0..wrapped_args.items.len],
+                ret_ty,
+                &resolved_impl_type_args,
+            )) |resolved_impl| {
+                effective_sym_idx = resolved_impl.impl_sym_idx;
+                effective_def_id = resolved_impl.impl_def_id;
+                effective_fn_ty = self.concreteType(self.sym_table.getSymbol(effective_sym_idx).type_id);
+                if (resolved_impl.type_args_len > 0) {
+                    try resolved_call_targs.insertSlice(
+                        self.allocator,
+                        0,
+                        resolved_impl_type_args[0..resolved_impl.type_args_len],
+                    );
+                }
+            }
+        }
+        const callee_hir = if (is_direct_sym)
+            try self.emitNode(.{
+                .tag = .hir_global_ref,
+                .flags = .{ .category = .rvalue },
+                .type_id = effective_fn_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = effective_def_id.asInt(), .rhs = effective_sym_idx.asInt() },
+            }, callee_ast_id)
+        else
+            prelowered_indirect_callee;
+
         const call_hir = if (is_async_call) blk_fut_call: {
-            const prod_def = if (is_direct_sym) self.sym_table.getSymbol(resolved_sym_idx).def_id else DefId.NONE;
-            const prod_sym = if (is_direct_sym) resolved_sym_idx else SymbolIndex.none;
+            const prod_def = if (is_direct_sym) effective_def_id else DefId.NONE;
+            const prod_sym = if (is_direct_sym) effective_sym_idx else SymbolIndex.none;
             break :blk_fut_call try self.emitAsyncFutureMake(
                 prod_def,
                 prod_sym,
@@ -16835,8 +19095,15 @@ const HirLowerer = struct {
                 .origin_token = tok,
                 .data = .{ .lhs = callee_hir.asInt(), .rhs = extra_idx },
             }, expr_id);
-            if (!is_sub) {
-                try self.recordCallTypeArgs(expr_id, emitted_call, type_arg_nodes.items);
+            if (!is_sub and resolved_call_targs.items.len > 0) {
+                const start_idx: u32 = @intCast(self.store.extra_data.items.len);
+                for (resolved_call_targs.items) |arg_ty| {
+                    try self.store.extra_data.append(self.allocator, self.concreteType(arg_ty).toU32());
+                }
+                try self.store.call_type_args.put(self.allocator, emitted_call.asInt(), .{
+                    .start = start_idx,
+                    .len = @intCast(resolved_call_targs.items.len),
+                });
             }
             break :blk_sync_call emitted_call;
         };
@@ -16847,6 +19114,138 @@ const HirLowerer = struct {
         return call_hir;
     }
 
+    /// Resolves concrete generic type arguments for `call_ast_id`, re-evaluating `@Type(…)` / local `type`
+    /// aliases when `side_tables` recorded `.err_ty`.
+    fn resolveConcreteCallTypeArgs(
+        self: *HirLowerer,
+        call_ast_id: NodeIndex,
+        type_arg_nodes: []const NodeIndex,
+        out_args: *std.ArrayListUnmanaged(TypeId),
+    ) !void {
+        const inst_slice: []const TypeId = if (self.side_tables) |tables|
+            (tables.getCallInstantiation(call_ast_id) orelse &.{})
+        else
+            &.{};
+        const total_len = @max(inst_slice.len, type_arg_nodes.len);
+        if (total_len == 0) return;
+        try out_args.ensureTotalCapacity(self.allocator, total_len);
+        const force_comptime_ast_eval = self.is_in_comptime_for and
+            (self.active_comptime_vals.count() > 0 or self.active_type_aliases.count() > 0);
+        for (0..total_len) |i| {
+            var resolved_ty: TypeId = if (i < inst_slice.len) self.concreteType(inst_slice[i]) else .err_ty;
+            const has_stale_vars = !self.is_in_unspecialized_generic_fn and
+                !resolved_ty.isError() and self.pool.getFlags(resolved_ty).has_type_vars;
+            const needs_ast_eval = i < type_arg_nodes.len and
+                (resolved_ty.isError() or resolved_ty == .unit_ty or
+                    self.pool.getFlags(resolved_ty).has_error or has_stale_vars or force_comptime_ast_eval);
+            if (needs_ast_eval) {
+                const t_node_id = type_arg_nodes[i];
+                var ast_eval_ty: TypeId = .err_ty;
+                if (!isTypeAstTag(self.ast_arena.getNode(t_node_id).tag)) {
+                    if (try self.tryEvalAstComptime(t_node_id, .usize_ty)) |ct_arg| {
+                        if (ct_arg == .int_val and ct_arg.int_val >= 0) {
+                            ast_eval_ty = try self.pool.internConstIntArg(ct_arg.int_val);
+                        }
+                    }
+                }
+                if (ast_eval_ty.isError()) {
+                    const fallback_ty = self.resolveSimpleTypeAstFallback(t_node_id);
+                    if (!fallback_ty.isError()) {
+                        ast_eval_ty = self.concreteType(fallback_ty);
+                    }
+                }
+                if (ast_eval_ty.isError() and !force_comptime_ast_eval) {
+                    const node_ty = self.nodeType(t_node_id);
+                    if (!node_ty.isError() and !self.pool.getFlags(node_ty).has_error) {
+                        const conc_node_ty = self.concreteType(node_ty);
+                        if (self.is_in_unspecialized_generic_fn or !self.pool.getFlags(conc_node_ty).has_type_vars) {
+                            ast_eval_ty = conc_node_ty;
+                        }
+                    }
+                }
+                if (ast_eval_ty.isError()) {
+                    if (try self.tryEvalAstComptime(t_node_id, .usize_ty)) |ct_arg| {
+                        if (ct_arg == .int_val and ct_arg.int_val >= 0) {
+                            ast_eval_ty = try self.pool.internConstIntArg(ct_arg.int_val);
+                        }
+                    }
+                }
+                if (!ast_eval_ty.isError()) {
+                    resolved_ty = ast_eval_ty;
+                } else if (has_stale_vars) {
+                    resolved_ty = .err_ty;
+                }
+            }
+            if (resolved_ty.isError() or self.pool.getFlags(resolved_ty).has_error or
+                (!self.is_in_unspecialized_generic_fn and self.pool.getFlags(resolved_ty).has_type_vars))
+            {
+                if (self.is_in_unspecialized_generic_fn) {
+                    self.active_fn_has_reflective_comptime = true;
+                }
+                out_args.clearRetainingCapacity();
+                return;
+            }
+            out_args.appendAssumeCapacity(self.concreteType(resolved_ty));
+        }
+    }
+
+    /// Substitutes `fn_sym_idx`'s generic parameters with `call_type_args` onto `raw_fn_ty`.
+    fn instantiateFnSignatureWithTypeArgs(
+        self: *HirLowerer,
+        fn_sym_idx: SymbolIndex,
+        raw_fn_ty: TypeId,
+        call_type_args: []const TypeId,
+    ) !TypeId {
+        if (fn_sym_idx.isNone() or fn_sym_idx.asInt() >= self.sym_table.symbols.items.len) {
+            return self.concreteType(raw_fn_ty);
+        }
+        const fn_sym = self.sym_table.getSymbol(fn_sym_idx).*;
+        var subst: type_system.NominalTypeSubst = .{};
+        if (!fn_sym.owner_def_id.isNone()) {
+            if (self.sym_table.def_to_symbol.get(fn_sym.owner_def_id.asInt())) |owner_idx| {
+                const owner_sym = self.sym_table.getSymbol(owner_idx).*;
+                if (!owner_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(owner_sym.target_scope)) |m_idx| {
+                        if (subst.len >= call_type_args.len or
+                            subst.len >= type_system.NominalTypeSubst.MAX_PARAMS) break;
+                        const m_sym = self.sym_table.getSymbol(m_idx).*;
+                        if (m_sym.kind == .type_param_sym and !m_sym.type_id.isError()) {
+                            subst.keys[subst.len] = m_sym.type_id;
+                            subst.const_syms[subst.len] = .empty;
+                            subst.vals[subst.len] = call_type_args[subst.len];
+                            subst.len += 1;
+                        } else if (m_sym.kind == .const_param_sym) {
+                            subst.keys[subst.len] = .err_ty;
+                            subst.const_syms[subst.len] = m_sym.name;
+                            subst.vals[subst.len] = call_type_args[subst.len];
+                            subst.len += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (!fn_sym.target_scope.isNone()) {
+            for (self.sym_table.getScopeMembers(fn_sym.target_scope)) |m_idx| {
+                if (subst.len >= call_type_args.len or
+                    subst.len >= type_system.NominalTypeSubst.MAX_PARAMS) break;
+                const m_sym = self.sym_table.getSymbol(m_idx).*;
+                if (m_sym.kind == .type_param_sym and !m_sym.type_id.isError()) {
+                    subst.keys[subst.len] = m_sym.type_id;
+                    subst.const_syms[subst.len] = .empty;
+                    subst.vals[subst.len] = call_type_args[subst.len];
+                    subst.len += 1;
+                } else if (m_sym.kind == .const_param_sym) {
+                    subst.keys[subst.len] = .err_ty;
+                    subst.const_syms[subst.len] = m_sym.name;
+                    subst.vals[subst.len] = call_type_args[subst.len];
+                    subst.len += 1;
+                }
+            }
+        }
+        if (subst.len == 0) return self.concreteType(raw_fn_ty);
+        return self.concreteType(try subst.applyMut(self.allocator, self.pool, raw_fn_ty));
+    }
+
     /// Persists explicit or `TypeChecker`-instantiated generic type arguments for `call_hir` in `store.call_type_args`.
     fn recordCallTypeArgs(
         self: *HirLowerer,
@@ -16855,36 +19254,17 @@ const HirLowerer = struct {
         type_arg_nodes: []const NodeIndex,
     ) !void {
         if (call_hir.isNone()) return;
-        if (self.side_tables) |tables| {
-            if (tables.getCallInstantiation(call_ast_id)) |inst_slice| {
-                if (inst_slice.len > 0) {
-                    const start_idx: u32 = @intCast(self.store.extra_data.items.len);
-                    for (inst_slice) |inst_ty| {
-                        try self.store.extra_data.append(self.allocator, self.concreteType(inst_ty).toU32());
-                    }
-                    try self.store.call_type_args.put(self.allocator, call_hir.asInt(), .{
-                        .start = start_idx,
-                        .len = @intCast(inst_slice.len),
-                    });
-                    return;
-                }
-            }
-        }
-        if (type_arg_nodes.len == 0) return;
+        var resolved_args: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer resolved_args.deinit(self.allocator);
+        try self.resolveConcreteCallTypeArgs(call_ast_id, type_arg_nodes, &resolved_args);
+        if (resolved_args.items.len == 0) return;
         const start_idx: u32 = @intCast(self.store.extra_data.items.len);
-        for (type_arg_nodes) |t_node_id| {
-            const node_ty = self.nodeType(t_node_id);
-            const resolved_ty = if (!node_ty.isError())
-                node_ty
-            else blk: {
-                const fallback_ty = self.resolveSimpleTypeAstFallback(t_node_id);
-                break :blk if (!fallback_ty.isError()) fallback_ty else TypeId.unit_ty;
-            };
-            try self.store.extra_data.append(self.allocator, self.concreteType(resolved_ty).toU32());
+        for (resolved_args.items) |arg_ty| {
+            try self.store.extra_data.append(self.allocator, self.concreteType(arg_ty).toU32());
         }
         try self.store.call_type_args.put(self.allocator, call_hir.asInt(), .{
             .start = start_idx,
-            .len = @intCast(type_arg_nodes.len),
+            .len = @intCast(resolved_args.items.len),
         });
     }
 
@@ -16906,25 +19286,49 @@ const HirLowerer = struct {
         const intr_kind = parseIntrinsicName(intr_name) orelse
             return self.emitErrorHole(intr_tok, call_id, target_ty);
 
-        const t_cap = @max(type_arg_nodes.len, 1);
+        const inst_slice_opt = if (self.side_tables) |tables| tables.getCallInstantiation(call_id) else null;
+        const t_cap = @max(type_arg_nodes.len, @max(if (inst_slice_opt) |sl| sl.len else 0, 1));
         var type_args = try self.allocator.alloc(TypeId, t_cap);
         defer self.allocator.free(type_args);
         @memset(type_args, .unit_ty);
-        if (self.side_tables) |tables| {
-            if (tables.getCallInstantiation(call_id)) |inst_slice| {
-                for (inst_slice[0..@min(inst_slice.len, type_args.len)], 0..) |inst_ty, i| {
-                    type_args[i] = self.concreteType(inst_ty);
-                }
+        if (inst_slice_opt) |inst_slice| {
+            for (inst_slice[0..@min(inst_slice.len, type_args.len)], 0..) |inst_ty, i| {
+                type_args[i] = self.concreteType(inst_ty);
             }
         }
+        const force_comptime_ast_eval = self.is_in_comptime_for and
+            (self.active_comptime_vals.count() > 0 or self.active_type_aliases.count() > 0);
         for (type_arg_nodes, 0..) |t_node_id, i| {
-            if (type_args[i] == .unit_ty) {
-                const n_ty = self.nodeType(t_node_id);
-                if (!n_ty.isError()) {
-                    type_args[i] = self.concreteType(n_ty);
-                } else {
-                    const fb_ty = self.resolveSimpleTypeAstFallback(t_node_id);
-                    if (!fb_ty.isError()) type_args[i] = self.concreteType(fb_ty);
+            const has_stale_vars = !self.is_in_unspecialized_generic_fn and
+                !type_args[i].isError() and self.pool.getFlags(type_args[i]).has_type_vars;
+            if (type_args[i] == .unit_ty or type_args[i].isError() or
+                self.pool.getFlags(type_args[i]).has_error or has_stale_vars or force_comptime_ast_eval)
+            {
+                if (!isTypeAstTag(self.ast_arena.getNode(t_node_id).tag)) {
+                    if (try self.tryEvalAstComptime(t_node_id, .usize_ty)) |ct_arg| {
+                        if (ct_arg == .int_val and ct_arg.int_val >= 0) {
+                            type_args[i] = try self.pool.internConstIntArg(ct_arg.int_val);
+                            continue;
+                        }
+                    }
+                }
+                const fb_ty = self.resolveSimpleTypeAstFallback(t_node_id);
+                if (!fb_ty.isError()) {
+                    type_args[i] = self.concreteType(fb_ty);
+                    continue;
+                }
+                const n_ty = if (!force_comptime_ast_eval) self.nodeType(t_node_id) else .err_ty;
+                if (!n_ty.isError() and !self.pool.getFlags(n_ty).has_error) {
+                    const conc_n_ty = self.concreteType(n_ty);
+                    if (self.is_in_unspecialized_generic_fn or !self.pool.getFlags(conc_n_ty).has_type_vars) {
+                        type_args[i] = conc_n_ty;
+                        continue;
+                    }
+                }
+                if (try self.tryEvalAstComptime(t_node_id, .usize_ty)) |ct_arg| {
+                    if (ct_arg == .int_val and ct_arg.int_val >= 0) {
+                        type_args[i] = try self.pool.internConstIntArg(ct_arg.int_val);
+                    }
                 }
             }
         }
@@ -16966,6 +19370,23 @@ const HirLowerer = struct {
             if (try self.tryEvalAstComptime(self.unwrapCallArgAst(val_args[1]), .err_ty)) |spec_val| {
                 const deref_ty = self.store.getNode(base_hir).type_id;
                 if (!deref_ty.isError() and !self.pool.getFlags(deref_ty).has_type_vars) {
+                    if (spec_val == .int_val and spec_val.int_val >= 0) {
+                        const un_deref = self.pool.unwrapUnderlyingType(deref_ty);
+                        if (self.pool.getTag(un_deref) == .tuple_ty) {
+                            const tup_elems = self.pool.getTupleElements(un_deref);
+                            const ord: u32 = @intCast(spec_val.int_val);
+                            if (ord < tup_elems.len) {
+                                const base_cat = self.store.getNode(base_hir).flags.category;
+                                return self.emitNode(.{
+                                    .tag = .hir_field_proj,
+                                    .flags = .{ .category = if (base_cat == .place_mut) .place_mut else .place_imm },
+                                    .type_id = self.concreteType(TypeId.fromInt(tup_elems[ord])),
+                                    .origin_token = intr_tok,
+                                    .data = .{ .lhs = base_hir.asInt(), .rhs = ord },
+                                }, call_id);
+                            }
+                        }
+                    }
                     if (spec_val == .str_val) {
                         return self.projectNamedMember(base_hir, self.interner.get(spec_val.str_val), intr_tok, call_id);
                     }
@@ -16988,11 +19409,34 @@ const HirLowerer = struct {
             }
         }
 
+        // [1b] Phase 11.4b Enum Reflection Intrinsics (`@variant_tag`, `@variant_init`, `@variant_field`, `@variant_extract`, `ADR-26C`):
+        if (intr_kind == .variant_tag or intr_kind == .variant_init or
+            intr_kind == .variant_field or intr_kind == .variant_extract)
+        {
+            return self.lowerVariantReflectionIntrinsic(
+                call_id,
+                intr_kind,
+                type_args,
+                type_arg_nodes,
+                val_args,
+                target_ty,
+                intr_tok,
+            );
+        }
+
         // [2] `@default_init[T]()` -> canonical zero/default aggregate value (or stdlib `@default_init(dst_ptr, meta_id)`):
         if (intr_kind == .default_init and type_arg_nodes.len >= 1) {
             const init_ty = if (!target_ty.isError()) target_ty else type_args[0];
             if (self.is_in_unspecialized_generic_fn and self.pool.getFlags(init_ty).has_type_vars) {
                 self.active_fn_has_reflective_comptime = true;
+            } else if (!init_ty.isError() and !self.pool.getFlags(init_ty).has_type_vars) {
+                const was_deferred_in_sema = self.generic_subst != null or
+                    self.pool.getFlags(self.nodeType(type_arg_nodes[0])).has_type_vars;
+                if (was_deferred_in_sema) {
+                    if (!(try self.validateConcreteDefaultInitType(init_ty, self.astSpan(type_arg_nodes[0]), 0))) {
+                        return self.emitErrorHole(intr_tok, call_id, init_ty);
+                    }
+                }
             }
             return self.emitDefaultInitValue(init_ty, intr_tok);
         }
@@ -17019,6 +19463,13 @@ const HirLowerer = struct {
                 }
                 if (raw_tid) |tid_u32| {
                     const pay_ty = TypeId.fromInt(tid_u32);
+                    if (!self.is_in_unspecialized_generic_fn and !pay_ty.isError() and
+                        !self.pool.getFlags(pay_ty).has_type_vars)
+                    {
+                        if (!(try self.validateConcreteDefaultInitType(pay_ty, self.astSpan(call_id), 0))) {
+                            return self.emitErrorHole(intr_tok, call_id, .unit_ty);
+                        }
+                    }
                     const raw_u8_ptr_ty = try self.pool.internRawPtr(.u8_ty, true);
                     const raw_pay_ptr_ty = try self.pool.internRawPtr(pay_ty, true);
                     const dst_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), raw_u8_ptr_ty);
@@ -17139,6 +19590,90 @@ const HirLowerer = struct {
                 .err_ty;
             try payload_words.append(self.allocator, (try self.lowerExpr(unwrapped_v, expected_arg_ty)).asInt());
         }
+        // [5c] Re-assert concrete `@bit_cast[Dst](src)` safety, `MetaTypeId`, `Copy`, & size contracts after specialization:
+        if (!self.is_in_unspecialized_generic_fn and (self.generic_subst != null or self.side_tables == null) and
+            intr_kind == .bit_cast and payload_words.items.len > 2 + type_arg_nodes.len)
+        {
+            const dst_bc_ty = self.concreteType(if (!target_ty.isError()) target_ty else type_args[0]);
+            const src_bc_hir = HirIndex.fromInt(payload_words.items[2 + type_arg_nodes.len]);
+            const src_bc_ty = self.concreteType(self.store.getNode(src_bc_hir).type_id);
+            if (!src_bc_ty.isError() and !dst_bc_ty.isError() and
+                !self.pool.getFlags(src_bc_ty).has_type_vars and
+                !self.pool.getFlags(dst_bc_ty).has_type_vars)
+            {
+                if (type_system.poolContainsCxMetaTypeId(self.pool, self.sym_table, dst_bc_ty, 0)) {
+                    try self.emitDiagnostic(
+                        .e0523_invalid_comptime_reflection,
+                        self.astSpan(call_id),
+                        "cannot forge `cx.meta.MetaTypeId` via `@bit_cast` (`ADR-26C`)",
+                        "`MetaTypeId` handles can only be produced by `@type_info[T]().id`",
+                    );
+                    return self.emitErrorHole(intr_tok, call_id, dst_bc_ty);
+                }
+                if (type_system.classifyOwnershipTier(self.pool, self.sym_table, src_bc_ty) != .copy_tier or
+                    type_system.classifyOwnershipTier(self.pool, self.sym_table, dst_bc_ty) != .copy_tier)
+                {
+                    try self.emitDiagnostic(
+                        .e0452_invalid_ptr_or_bit_cast,
+                        self.astSpan(call_id),
+                        "`@bit_cast` requires `Copy` source and destination types (`ADR-31A`)",
+                        "`@linear` or `AutoDrop` values cannot be transmuted via `@bit_cast`",
+                    );
+                    return self.emitErrorHole(intr_tok, call_id, dst_bc_ty);
+                }
+                if (!self.is_in_unsafe) {
+                    if (self.pool.explainIntoBytesViolationForFile(
+                        src_bc_ty,
+                        self.sym_table,
+                        self.store.target_layout,
+                        self.store.file_id,
+                    ) != null) {
+                        try self.emitDiagnostic(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.astSpan(call_id),
+                            "safe `@bit_cast` requires source type to satisfy `IntoBytes` with all non-ZST fields visible (`ADR-31A`)",
+                            "source type has inaccessible fields, uninitialized padding, or pointers",
+                        );
+                        return self.emitErrorHole(intr_tok, call_id, dst_bc_ty);
+                    }
+                    if (self.pool.explainFromBytesViolationForFile(
+                        dst_bc_ty,
+                        self.sym_table,
+                        self.store.target_layout,
+                        self.store.file_id,
+                    ) != null) {
+                        try self.emitDiagnostic(
+                            .e0452_invalid_ptr_or_bit_cast,
+                            self.astSpan(call_id),
+                            "safe `@bit_cast` requires destination type to satisfy `FromBytes` with all non-ZST fields visible (`ADR-31A`)",
+                            "destination type has inaccessible fields, invalid bit patterns, or indirection",
+                        );
+                        return self.emitErrorHole(intr_tok, call_id, dst_bc_ty);
+                    }
+                }
+                const src_lay = type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    src_bc_ty,
+                    self.store.target_layout,
+                );
+                const dst_lay = type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    dst_bc_ty,
+                    self.store.target_layout,
+                );
+                if (src_lay.byte_size != dst_lay.byte_size) {
+                    try self.emitDiagnostic(
+                        .e0452_invalid_ptr_or_bit_cast,
+                        self.astSpan(call_id),
+                        "`@bit_cast` requires source and destination types with identical byte size",
+                        "mismatched `@bit_cast` size here",
+                    );
+                    return self.emitErrorHole(intr_tok, call_id, dst_bc_ty);
+                }
+            }
+        }
         const extra_idx = try self.store.appendExtraSlice(payload_words.items);
         const callee_uncoerced_ty = self.nodeType(callee_id);
         const res_ty = if (!callee_uncoerced_ty.isError())
@@ -17157,7 +19692,8 @@ const HirLowerer = struct {
             .as_bytes, .embed_bytes => try self.pool.internRef(try self.pool.internSlice(.u8_ty, false), false),
             .type_name => .str_ty,
             .size_of, .align_of => .usize_ty,
-            .has_field, .implements, .poll_reload => .bool_ty,
+            .has_field, .implements, .poll_reload, .ptr_eq => .bool_ty,
+            .simd_store_unaligned => .unit_ty,
             .compile_error, .panic, .trap, .sys_exit => .never_ty,
             .sys_write => .isize_ty,
             .atomic_load, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg => if (type_arg_nodes.len >= 1)
@@ -17238,7 +19774,10 @@ const HirLowerer = struct {
         };
         const intr_hir = try self.emitNode(.{
             .tag = .hir_intrinsic_call,
-            .flags = .{ .category = if (res_ty == .never_ty) .diverging else .rvalue },
+            .flags = .{
+                .category = if (res_ty == .never_ty) .diverging else .rvalue,
+                .is_unsafe = self.is_in_unsafe,
+            },
             .type_id = self.concreteType(res_ty),
             .origin_token = intr_tok,
             .data = .{ .lhs = @backingInt(intr_kind), .rhs = extra_idx },
@@ -17247,6 +19786,830 @@ const HirLowerer = struct {
             try self.store.embed_origin_files.put(self.allocator, intr_hir.asInt(), self.active_lexical_file_id);
         }
         return intr_hir;
+    }
+
+    /// Extracts a `u32` const-generic integer from `type_args[arg_idx]` (`[unit; K]`) or `type_arg_nodes[node_idx]`.
+    fn extractConstU32BracketArg(
+        self: *HirLowerer,
+        type_args: []const TypeId,
+        arg_idx: usize,
+        type_arg_nodes: []const NodeIndex,
+        node_idx: usize,
+    ) !?u32 {
+        if (arg_idx < type_args.len) {
+            const cand_ty = type_args[arg_idx];
+            if (!cand_ty.isError() and !cand_ty.isPrimitive()) {
+                const cand_node = self.pool.getNode(cand_ty);
+                if (cand_node.tag == .array_ty and TypeId.fromInt(cand_node.lhs) == .unit_ty and
+                    (cand_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                {
+                    return cand_node.rhs;
+                }
+            }
+        }
+        if (node_idx < type_arg_nodes.len) {
+            if (try self.tryEvalAstComptime(type_arg_nodes[node_idx], .u32_ty)) |ct_val| {
+                if (ct_val == .int_val and ct_val.int_val >= 0 and ct_val.int_val <= std.math.maxInt(u32)) {
+                    return @intCast(ct_val.int_val);
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Counts payload fields of `var_sym_idx` (`0` for unit, `1` for single-field/1-tuple-field, `>= 2` for multi-field).
+    fn countVariantPayloadFieldArity(self: *const HirLowerer, var_sym_idx: SymbolIndex) usize {
+        const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+        if (var_sym.type_id == .unit_ty) return 0;
+        if (!var_sym.target_scope.isNone()) {
+            var named_fields: usize = 0;
+            for (self.sym_table.getScopeMembers(var_sym.target_scope)) |mem_idx| {
+                if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                if (self.sym_table.getSymbol(mem_idx).kind == .field_sym) named_fields += 1;
+            }
+            if (named_fields > 0) return named_fields;
+        }
+        const decl_fid = var_sym.decl_span.file_id;
+        if (decl_fid.isNone() or decl_fid == self.store.file_id) {
+            if (!var_sym.ast_node.isNone() and var_sym.ast_node.asInt() < self.ast_arena.countNodes()) {
+                const var_ast = self.ast_arena.getNode(var_sym.ast_node);
+                if (var_ast.lhs.tag == .node) return 1;
+                if (var_ast.lhs.tag == .extra) {
+                    const slice = self.getAstExtraSlice(var_sym.ast_node, false);
+                    if (slice.len > 0) return slice.len;
+                }
+            }
+        } else if (self.eval_hook.compiler_db) |db| {
+            if (db.parsed_artifacts.getPtr(decl_fid.asInt())) |ext_parsed| {
+                if (!var_sym.ast_node.isNone() and var_sym.ast_node.asInt() < ext_parsed.ast_arena.countNodes()) {
+                    const var_ast = ext_parsed.ast_arena.getNode(var_sym.ast_node);
+                    if (var_ast.lhs.tag == .node) return 1;
+                    if (var_ast.lhs.tag == .extra and var_ast.rhs.tag == .extra) {
+                        const slice = ext_parsed.ast_arena.getExtraSlice(
+                            ExtraIndex.fromInt(var_ast.lhs.payload),
+                            var_ast.rhs.payload,
+                        );
+                        if (slice.len > 0) return slice.len;
+                    }
+                }
+            }
+        }
+        const pay_under = self.pool.unwrapUnderlyingType(var_sym.type_id);
+        if (self.pool.getTag(pay_under) == .tuple_ty) {
+            return self.pool.getTupleElements(pay_under).len;
+        }
+        return 1;
+    }
+
+    /// Collects all `@cfg`-enabled `.enum_variant_sym` members of `enum_ty` in declaration order.
+    fn collectCfgOrderedEnumVariants(
+        self: *const HirLowerer,
+        enum_ty: TypeId,
+        out_variants: *std.ArrayListUnmanaged(SymbolIndex),
+    ) !void {
+        const unwrapped = self.pool.unwrapUnderlyingType(enum_ty);
+        if (unwrapped.isError() or self.pool.getTag(unwrapped) != .enum_ty) return;
+        const enum_sym_idx = SymbolIndex.fromInt(self.pool.getNode(unwrapped).rhs);
+        if (enum_sym_idx.isNone() or enum_sym_idx.asInt() >= self.sym_table.symbols.items.len) return;
+        const enum_sym = self.sym_table.getSymbol(enum_sym_idx).*;
+        if (enum_sym.target_scope.isNone()) return;
+        for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+            if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+            if (self.sym_table.getSymbol(mem_idx).kind == .enum_variant_sym) {
+                try out_variants.append(self.allocator, mem_idx);
+            }
+        }
+    }
+
+    /// Lowers `@variant_tag`, `@variant_init`, `@variant_field`, and `@variant_extract` (`ADR-26C`, Critic Hazard 13).
+    fn lowerVariantReflectionIntrinsic(
+        self: *HirLowerer,
+        call_id: NodeIndex,
+        intr_kind: IntrinsicKind,
+        type_args: []const TypeId,
+        type_arg_nodes: []const NodeIndex,
+        val_args: []const NodeIndex,
+        target_ty: TypeId,
+        intr_tok: TokenIndex,
+    ) !HirIndex {
+        const checked_call_ty = self.concreteType(self.nodeType(call_id));
+        const fallback_out_ty: TypeId = if (!target_ty.isError())
+            self.concreteType(target_ty)
+        else if (!checked_call_ty.isError())
+            checked_call_ty
+        else if (intr_kind == .variant_tag)
+            .u32_ty
+        else
+            .unit_ty;
+        if (self.is_in_unspecialized_generic_fn) {
+            self.active_fn_has_reflective_comptime = true;
+            return self.emitDefaultInitValue(fallback_out_ty, intr_tok);
+        }
+
+        switch (intr_kind) {
+            .variant_tag => {
+                if (val_args.len == 0) return self.emitErrorHole(intr_tok, call_id, .u32_ty);
+                var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                defer stmts.deinit(self.allocator);
+
+                const raw_val_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .err_ty);
+                const raw_val_ty = self.concreteType(self.store.getNode(raw_val_hir).type_id);
+                const raw_under = self.pool.unwrapUnderlyingType(raw_val_ty);
+                const raw_tag = self.pool.getTag(raw_under);
+
+                var enum_ty = raw_val_ty;
+                var scrut_hir: HirIndex = .none;
+                if (raw_tag == .ref_ty or raw_tag == .mut_ref_ty) {
+                    const ptr_local = try self.allocTempLocal(raw_val_ty, intr_tok, false);
+                    try stmts.append(
+                        self.allocator,
+                        (try self.emitLocalDeclNode(ptr_local, raw_val_hir, intr_tok)).asInt(),
+                    );
+                    enum_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(raw_under).lhs));
+                    scrut_hir = try self.emitSyntheticDeref(
+                        try self.emitVarRef(ptr_local, intr_tok, .none),
+                        enum_ty,
+                        intr_tok,
+                    );
+                } else {
+                    var place_hir = raw_val_hir;
+                    if (self.store.getNode(place_hir).flags.category == .rvalue) {
+                        const val_local = try self.allocTempLocal(raw_val_ty, intr_tok, false);
+                        try stmts.append(
+                            self.allocator,
+                            (try self.emitLocalDeclNode(val_local, place_hir, intr_tok)).asInt(),
+                        );
+                        place_hir = try self.emitVarRef(val_local, intr_tok, .none);
+                    }
+                    const ref_ty = try self.pool.internRef(raw_val_ty, false);
+                    const ref_hir = try self.emitSyntheticAddrOf(place_hir, ref_ty, false, intr_tok);
+                    const ptr_local = try self.allocTempLocal(ref_ty, intr_tok, false);
+                    try stmts.append(
+                        self.allocator,
+                        (try self.emitLocalDeclNode(ptr_local, ref_hir, intr_tok)).asInt(),
+                    );
+                    scrut_hir = try self.emitSyntheticDeref(
+                        try self.emitVarRef(ptr_local, intr_tok, .none),
+                        raw_val_ty,
+                        intr_tok,
+                    );
+                }
+                const unwrapped_enum = self.pool.unwrapUnderlyingType(enum_ty);
+                if (unwrapped_enum != enum_ty) {
+                    scrut_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .place_imm, .is_synthetic = true },
+                        .type_id = unwrapped_enum,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = scrut_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+                    }, .none);
+                }
+
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(unwrapped_enum, &variants);
+                if (variants.items.len == 0) {
+                    if (!unwrapped_enum.isError() and (self.generic_subst != null or self.side_tables == null)) {
+                        try self.emitDiagnostic(
+                            .e0523_invalid_comptime_reflection,
+                            self.astSpan(call_id),
+                            "`@variant_tag` requires a nominal inhabited `enum` type (`ADR-26C`)",
+                            "instantiated operand is not a valid nominal `enum`",
+                        );
+                    }
+                    return self.emitErrorHole(intr_tok, call_id, .u32_ty);
+                }
+
+                const enum_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped_enum);
+                var arms: std.ArrayListUnmanaged(HirMatchArm) = .empty;
+                defer arms.deinit(self.allocator);
+                for (variants.items, 0..) |var_sym_idx, ord_idx| {
+                    const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+                    const subst_pay_ty = self.concreteType(
+                        try enum_subst.applyMut(self.allocator, self.pool, var_sym.type_id),
+                    );
+                    const field_arity = self.countVariantPayloadFieldArity(var_sym_idx);
+                    var sub_start: u32 = 0;
+                    var sub_len: u32 = 0;
+                    if (field_arity == 1) {
+                        const wild_pat = try self.store.appendPat(.{
+                            .type_id = subst_pay_ty,
+                            .origin_token = intr_tok,
+                            .kind = .wildcard,
+                        });
+                        sub_start = try self.store.appendExtraSlice(&[1]u32{wild_pat});
+                        sub_len = 1;
+                    } else if (field_arity >= 2) {
+                        const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                        var sub_pats = try self.allocator.alloc(u32, field_arity);
+                        defer self.allocator.free(sub_pats);
+                        for (0..field_arity) |fi| {
+                            const f_ty = if (fi < tup_elems.len)
+                                self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                            else
+                                .unit_ty;
+                            sub_pats[fi] = try self.store.appendPat(.{
+                                .type_id = f_ty,
+                                .origin_token = intr_tok,
+                                .kind = .wildcard,
+                            });
+                        }
+                        sub_start = try self.store.appendExtraSlice(sub_pats);
+                        sub_len = @intCast(field_arity);
+                    }
+                    const arm_pat = try self.store.appendPat(.{
+                        .type_id = unwrapped_enum,
+                        .origin_token = intr_tok,
+                        .kind = .{
+                            .variant = .{
+                                .tag_ordinal = @intCast(ord_idx),
+                                .payload_ty = subst_pay_ty,
+                                .sub_start = sub_start,
+                                .sub_len = sub_len,
+                            },
+                        },
+                    });
+                    const ord_const = try self.emitConstVal(
+                        .{ .int_val = @intCast(ord_idx) },
+                        .u32_ty,
+                        intr_tok,
+                        .none,
+                        true,
+                    );
+                    try arms.append(self.allocator, .{
+                        .pat_idx = arm_pat,
+                        .guard_hir = .none,
+                        .body_hir = ord_const,
+                        .origin_token = intr_tok,
+                    });
+                }
+                const arm_start: u32 = @intCast(self.store.match_arms.items.len);
+                try self.store.match_arms.appendSlice(self.allocator, arms.items);
+                const match_extra = try self.store.appendExtraSlice(&[2]u32{ arm_start, @intCast(arms.items.len) });
+                const match_hir = try self.emitNode(.{
+                    .tag = .hir_match,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = .u32_ty,
+                    .origin_token = intr_tok,
+                    .data = .{ .lhs = scrut_hir.asInt(), .rhs = match_extra },
+                }, call_id);
+                if (stmts.items.len > 0) {
+                    return self.emitSyntheticBlock(stmts.items, match_hir, .u32_ty, intr_tok);
+                }
+                return match_hir;
+            },
+            .variant_init => {
+                const raw_enum_ty = if (type_args.len >= 1 and !type_args[0].isError() and type_args[0] != .unit_ty)
+                    self.concreteType(type_args[0])
+                else
+                    fallback_out_ty;
+                const unwrapped_enum = self.pool.unwrapUnderlyingType(raw_enum_ty);
+                const v_idx = (try self.extractConstU32BracketArg(
+                    type_args,
+                    if (type_args.len >= 2) 1 else 0,
+                    type_arg_nodes,
+                    if (type_arg_nodes.len >= 2) 1 else 0,
+                )) orelse return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(unwrapped_enum, &variants);
+                if (self.pool.getTag(unwrapped_enum) != .enum_ty or v_idx >= variants.items.len) {
+                    if (!unwrapped_enum.isError() and (self.generic_subst != null or self.side_tables == null)) {
+                        try self.emitDiagnostic(
+                            .e0523_invalid_comptime_reflection,
+                            self.astSpan(call_id),
+                            "`@variant_init` target must be a nominal `enum` with an in-bounds variant index (`ADR-26C`)",
+                            "invalid `@variant_init` enum or variant index",
+                        );
+                    }
+                    return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                }
+
+                const var_sym_idx = variants.items[v_idx];
+                const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+                const enum_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped_enum);
+                const subst_pay_ty = self.concreteType(
+                    try enum_subst.applyMut(self.allocator, self.pool, var_sym.type_id),
+                );
+                const field_arity = self.countVariantPayloadFieldArity(var_sym_idx);
+
+                var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                defer stmts.deinit(self.allocator);
+                var arg_hirs: std.ArrayListUnmanaged(u32) = .empty;
+                defer arg_hirs.deinit(self.allocator);
+
+                if (field_arity == 0) {
+                    if (val_args.len >= 1) {
+                        const unit_arg = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .unit_ty);
+                        const tmp_u = try self.allocTempLocal(.unit_ty, intr_tok, false);
+                        try stmts.append(
+                            self.allocator,
+                            (try self.emitLocalDeclNode(tmp_u, unit_arg, intr_tok)).asInt(),
+                        );
+                    }
+                } else if (field_arity == 1) {
+                    if (val_args.len >= 1) {
+                        const pay_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), subst_pay_ty);
+                        try arg_hirs.append(self.allocator, pay_hir.asInt());
+                    } else {
+                        try arg_hirs.append(
+                            self.allocator,
+                            (try self.emitErrorHole(intr_tok, .none, subst_pay_ty)).asInt(),
+                        );
+                    }
+                } else {
+                    const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                    if (val_args.len == 1) {
+                        const tup_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), subst_pay_ty);
+                        const tup_local = try self.allocTempLocal(subst_pay_ty, intr_tok, false);
+                        try stmts.append(
+                            self.allocator,
+                            (try self.emitLocalDeclNode(tup_local, tup_hir, intr_tok)).asInt(),
+                        );
+                        for (0..field_arity) |fi| {
+                            const f_ty = if (fi < tup_elems.len)
+                                self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                            else
+                                .unit_ty;
+                            const proj_hir = try self.emitNode(.{
+                                .tag = .hir_field_proj,
+                                .flags = .{ .category = .place_imm, .is_synthetic = true },
+                                .type_id = f_ty,
+                                .origin_token = intr_tok,
+                                .data = .{
+                                    .lhs = (try self.emitVarRef(tup_local, intr_tok, .none)).asInt(),
+                                    .rhs = @intCast(fi),
+                                },
+                            }, .none);
+                            try arg_hirs.append(self.allocator, proj_hir.asInt());
+                        }
+                    } else {
+                        for (0..field_arity) |fi| {
+                            const f_ty = if (fi < tup_elems.len)
+                                self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                            else
+                                .unit_ty;
+                            if (fi < val_args.len) {
+                                const f_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[fi]), f_ty);
+                                try arg_hirs.append(self.allocator, f_hir.asInt());
+                            } else {
+                                try arg_hirs.append(
+                                    self.allocator,
+                                    (try self.emitErrorHole(intr_tok, .none, f_ty)).asInt(),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                const extra_idx = try self.store.appendLenPrefixedExtra(arg_hirs.items);
+                var init_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue },
+                    .type_id = unwrapped_enum,
+                    .origin_token = intr_tok,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.enum_variant)) | (@as(u32, v_idx) << 8),
+                        .rhs = extra_idx,
+                    },
+                }, call_id);
+                if (unwrapped_enum != raw_enum_ty) {
+                    init_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = raw_enum_ty,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = init_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                if (stmts.items.len > 0) {
+                    return self.emitSyntheticBlock(stmts.items, init_hir, raw_enum_ty, intr_tok);
+                }
+                return init_hir;
+            },
+            .variant_field => {
+                if (val_args.len == 0 or type_args.len < 2) {
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+                const v_idx = (try self.extractConstU32BracketArg(
+                    type_args,
+                    type_args.len - 2,
+                    type_arg_nodes,
+                    if (type_arg_nodes.len >= 2) type_arg_nodes.len - 2 else 0,
+                )) orelse return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                const f_idx = (try self.extractConstU32BracketArg(
+                    type_args,
+                    type_args.len - 1,
+                    type_arg_nodes,
+                    if (type_arg_nodes.len >= 1) type_arg_nodes.len - 1 else 0,
+                )) orelse return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+
+                const target_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .err_ty);
+                const target_ref_ty = self.concreteType(self.store.getNode(target_hir).type_id);
+                const target_ref_under = self.pool.unwrapUnderlyingType(target_ref_ty);
+                const target_ref_node = self.pool.getNode(target_ref_under);
+                if (target_ref_node.tag != .ref_ty and target_ref_node.tag != .mut_ref_ty) {
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+                const is_mut_ref = (target_ref_node.tag == .mut_ref_ty);
+                const raw_enum_ty = self.concreteType(TypeId.fromInt(target_ref_node.lhs));
+                const unwrapped_enum = self.pool.unwrapUnderlyingType(raw_enum_ty);
+
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(unwrapped_enum, &variants);
+                if (self.pool.getTag(unwrapped_enum) != .enum_ty or v_idx >= variants.items.len) {
+                    if (!unwrapped_enum.isError() and (self.generic_subst != null or self.side_tables == null)) {
+                        try self.emitDiagnostic(
+                            .e0523_invalid_comptime_reflection,
+                            self.astSpan(call_id),
+                            "`@variant_field` target must be a nominal `enum` with an in-bounds variant index (`ADR-26C`)",
+                            "invalid `@variant_field` enum or variant index",
+                        );
+                    }
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+
+                const var_sym_idx = variants.items[v_idx];
+                const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+                const field_arity = self.countVariantPayloadFieldArity(var_sym_idx);
+                if (f_idx >= field_arity) {
+                    if (self.generic_subst != null or self.side_tables == null) {
+                        try self.emitDiagnostic(
+                            .e0523_invalid_comptime_reflection,
+                            self.astSpan(call_id),
+                            "`@variant_field` field index is out of bounds for variant (`ADR-26C`)",
+                            "variant field index out of bounds",
+                        );
+                    }
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+
+                const enum_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped_enum);
+                const subst_pay_ty = self.concreteType(
+                    try enum_subst.applyMut(self.allocator, self.pool, var_sym.type_id),
+                );
+                const tup_elems = if (field_arity >= 2)
+                    self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty))
+                else
+                    &[_]u32{};
+                const field_ty = if (field_arity == 1)
+                    subst_pay_ty
+                else if (f_idx < tup_elems.len)
+                    self.concreteType(TypeId.fromInt(tup_elems[f_idx]))
+                else
+                    .unit_ty;
+                if ((self.generic_subst != null or self.side_tables == null) and
+                    !field_ty.isError() and !self.pool.getFlags(field_ty).has_type_vars)
+                {
+                    const enum_sym_idx = SymbolIndex.fromInt(self.pool.getNode(unwrapped_enum).rhs);
+                    const packed_cap = self.sym_table.getSymbol(enum_sym_idx).packedCapBytes();
+                    if (packed_cap > 0) {
+                        const field_lay = type_system.computeTypeLayoutWithPool(
+                            self.pool,
+                            self.sym_table,
+                            field_ty,
+                            self.store.target_layout,
+                        );
+                        if (field_lay.align_bytes > packed_cap) {
+                            try self.emitDiagnostic(
+                                .e0441_unaligned_packed_field_borrow,
+                                self.astSpan(call_id),
+                                "cannot borrow misaligned variant field from `@repr(packed)` enum via `@variant_field` (`ADR-26C`)",
+                                "packed variant field is not aligned for a safe reference",
+                            );
+                            return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                        }
+                    }
+                }
+                const field_ref_ty = try self.pool.internRef(field_ty, is_mut_ref);
+                const opt_ref_ty = if (!fallback_out_ty.isError() and fallback_out_ty != .unit_ty)
+                    fallback_out_ty
+                else
+                    try self.pool.internOptional(field_ref_ty);
+
+                // Lower on `*ptr_local` place directly (Critic Hazard 13: NEVER copy `*target` to a value temp!):
+                const ptr_local = try self.allocTempLocal(target_ref_ty, intr_tok, false);
+                const decl_ptr = try self.emitLocalDeclNode(ptr_local, target_hir, intr_tok);
+                var deref_place = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{
+                        .category = if (is_mut_ref) .place_mut else .place_imm,
+                        .is_synthetic = true,
+                    },
+                    .type_id = raw_enum_ty,
+                    .origin_token = intr_tok,
+                    .data = .{
+                        .lhs = @backingInt(HirUnaryOp.deref),
+                        .rhs = (try self.emitVarRef(ptr_local, intr_tok, .none)).asInt(),
+                    },
+                }, .none);
+                if (unwrapped_enum != raw_enum_ty) {
+                    deref_place = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{
+                            .category = if (is_mut_ref) .place_mut else .place_imm,
+                            .is_synthetic = true,
+                        },
+                        .type_id = unwrapped_enum,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = deref_place.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+                    }, .none);
+                }
+
+                const bound_ref_local = try self.allocTempLocal(field_ref_ty, intr_tok, false);
+                var sub_pats = try self.allocator.alloc(u32, field_arity);
+                defer self.allocator.free(sub_pats);
+                for (0..field_arity) |fi| {
+                    const elem_ty = if (field_arity == 1)
+                        subst_pay_ty
+                    else if (fi < tup_elems.len)
+                        self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                    else
+                        .unit_ty;
+                    if (fi == f_idx) {
+                        sub_pats[fi] = try self.store.appendPat(.{
+                            .type_id = elem_ty,
+                            .origin_token = intr_tok,
+                            .kind = .{
+                                .bind = .{
+                                    .local_id = bound_ref_local,
+                                    .is_mut = is_mut_ref,
+                                    .is_ref = true,
+                                },
+                            },
+                        });
+                    } else {
+                        sub_pats[fi] = try self.store.appendPat(.{
+                            .type_id = elem_ty,
+                            .origin_token = intr_tok,
+                            .kind = .wildcard,
+                        });
+                    }
+                }
+                const sub_start = try self.store.appendExtraSlice(sub_pats);
+                const hit_pat = try self.store.appendPat(.{
+                    .type_id = unwrapped_enum,
+                    .origin_token = intr_tok,
+                    .kind = .{
+                        .variant = .{
+                            .tag_ordinal = v_idx,
+                            .payload_ty = subst_pay_ty,
+                            .sub_start = sub_start,
+                            .sub_len = @intCast(field_arity),
+                        },
+                    },
+                });
+                const miss_pat = try self.store.appendPat(.{
+                    .type_id = unwrapped_enum,
+                    .origin_token = intr_tok,
+                    .kind = .wildcard,
+                });
+
+                const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ref_ty);
+                const some_extra = try self.store.appendLenPrefixedExtra(
+                    &[1]u32{(try self.emitVarRef(bound_ref_local, intr_tok, .none)).asInt()},
+                );
+                const some_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_opt,
+                    .origin_token = intr_tok,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                        .rhs = some_extra,
+                    },
+                }, .none);
+                const none_extra = try self.store.appendLenPrefixedExtra(&.{});
+                const none_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_opt,
+                    .origin_token = intr_tok,
+                    .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_extra },
+                }, .none);
+
+                const arm_start: u32 = @intCast(self.store.match_arms.items.len);
+                try self.store.match_arms.append(self.allocator, .{
+                    .pat_idx = hit_pat,
+                    .guard_hir = .none,
+                    .body_hir = some_hir,
+                    .origin_token = intr_tok,
+                });
+                try self.store.match_arms.append(self.allocator, .{
+                    .pat_idx = miss_pat,
+                    .guard_hir = .none,
+                    .body_hir = none_hir,
+                    .origin_token = intr_tok,
+                });
+                const match_extra = try self.store.appendExtraSlice(&[2]u32{ arm_start, 2 });
+                var match_hir = try self.emitNode(.{
+                    .tag = .hir_match,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_opt,
+                    .origin_token = intr_tok,
+                    .data = .{ .lhs = deref_place.asInt(), .rhs = match_extra },
+                }, call_id);
+                if (unwrapped_opt != opt_ref_ty) {
+                    match_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = opt_ref_ty,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = match_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                return self.emitSyntheticBlock(&[1]u32{decl_ptr.asInt()}, match_hir, opt_ref_ty, intr_tok);
+            },
+            .variant_extract => {
+                if (val_args.len == 0 or type_args.len == 0) {
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+                const v_idx = (try self.extractConstU32BracketArg(
+                    type_args,
+                    type_args.len - 1,
+                    type_arg_nodes,
+                    if (type_arg_nodes.len >= 1) type_arg_nodes.len - 1 else 0,
+                )) orelse return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+
+                const val_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .err_ty);
+                const raw_enum_ty = self.concreteType(self.store.getNode(val_hir).type_id);
+                const unwrapped_enum = self.pool.unwrapUnderlyingType(raw_enum_ty);
+
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(unwrapped_enum, &variants);
+                if (self.pool.getTag(unwrapped_enum) != .enum_ty or v_idx >= variants.items.len) {
+                    if (!unwrapped_enum.isError() and (self.generic_subst != null or self.side_tables == null)) {
+                        try self.emitDiagnostic(
+                            .e0523_invalid_comptime_reflection,
+                            self.astSpan(call_id),
+                            "`@variant_extract` target must be a nominal `enum` with an in-bounds variant index (`ADR-26C`)",
+                            "invalid `@variant_extract` enum or variant index",
+                        );
+                    }
+                    return self.emitErrorHole(intr_tok, call_id, fallback_out_ty);
+                }
+
+                const var_sym_idx = variants.items[v_idx];
+                const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+                const field_arity = self.countVariantPayloadFieldArity(var_sym_idx);
+                const enum_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped_enum);
+                const subst_pay_ty = self.concreteType(
+                    try enum_subst.applyMut(self.allocator, self.pool, var_sym.type_id),
+                );
+                const res_ty = if (!fallback_out_ty.isError() and fallback_out_ty != .unit_ty)
+                    fallback_out_ty
+                else
+                    try self.pool.internResult(subst_pay_ty, raw_enum_ty);
+                const unwrapped_res = self.pool.unwrapUnderlyingType(res_ty);
+
+                const val_local = try self.allocTempLocal(unwrapped_enum, intr_tok, false);
+                const init_val = if (unwrapped_enum != raw_enum_ty)
+                    try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = unwrapped_enum,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = val_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+                    }, .none)
+                else
+                    val_hir;
+                const decl_val = try self.emitLocalDeclNode(val_local, init_val, intr_tok);
+
+                var hit_sub_start: u32 = 0;
+                var hit_sub_len: u32 = 0;
+                var ok_payload_hir: HirIndex = .none;
+                if (field_arity == 0) {
+                    ok_payload_hir = try self.emitUnitConst(intr_tok, .none);
+                } else if (field_arity == 1) {
+                    const f0_local = try self.allocTempLocal(subst_pay_ty, intr_tok, false);
+                    const f0_pat = try self.store.appendPat(.{
+                        .type_id = subst_pay_ty,
+                        .origin_token = intr_tok,
+                        .kind = .{ .bind = .{ .local_id = f0_local, .is_mut = false, .is_ref = false } },
+                    });
+                    hit_sub_start = try self.store.appendExtraSlice(&[1]u32{f0_pat});
+                    hit_sub_len = 1;
+                    ok_payload_hir = try self.emitVarRef(f0_local, intr_tok, .none);
+                } else {
+                    const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                    var sub_pats = try self.allocator.alloc(u32, field_arity);
+                    defer self.allocator.free(sub_pats);
+                    var tup_arg_hirs = try self.allocator.alloc(u32, field_arity);
+                    defer self.allocator.free(tup_arg_hirs);
+                    for (0..field_arity) |fi| {
+                        const f_ty = if (fi < tup_elems.len)
+                            self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                        else
+                            .unit_ty;
+                        const fi_local = try self.allocTempLocal(f_ty, intr_tok, false);
+                        sub_pats[fi] = try self.store.appendPat(.{
+                            .type_id = f_ty,
+                            .origin_token = intr_tok,
+                            .kind = .{ .bind = .{ .local_id = fi_local, .is_mut = false, .is_ref = false } },
+                        });
+                        tup_arg_hirs[fi] = (try self.emitVarRef(fi_local, intr_tok, .none)).asInt();
+                    }
+                    hit_sub_start = try self.store.appendExtraSlice(sub_pats);
+                    hit_sub_len = @intCast(field_arity);
+                    const tup_extra = try self.store.appendLenPrefixedExtra(tup_arg_hirs);
+                    ok_payload_hir = try self.emitNode(.{
+                        .tag = .hir_construct,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = subst_pay_ty,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = @backingInt(HirConstructKind.tuple_init), .rhs = tup_extra },
+                    }, .none);
+                }
+
+                const hit_pat = try self.store.appendPat(.{
+                    .type_id = unwrapped_enum,
+                    .origin_token = intr_tok,
+                    .kind = .{
+                        .variant = .{
+                            .tag_ordinal = v_idx,
+                            .payload_ty = subst_pay_ty,
+                            .sub_start = hit_sub_start,
+                            .sub_len = hit_sub_len,
+                        },
+                    },
+                });
+                const ok_extra = try self.store.appendLenPrefixedExtra(&[1]u32{ok_payload_hir.asInt()});
+                const ok_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_res,
+                    .origin_token = intr_tok,
+                    .data = .{ .lhs = @backingInt(HirConstructKind.result_ok), .rhs = ok_extra },
+                }, .none);
+
+                const miss_local = try self.allocTempLocal(unwrapped_enum, intr_tok, false);
+                const miss_pat = try self.store.appendPat(.{
+                    .type_id = unwrapped_enum,
+                    .origin_token = intr_tok,
+                    .kind = .{ .bind = .{ .local_id = miss_local, .is_mut = false, .is_ref = false } },
+                });
+                var err_payload_hir = try self.emitVarRef(miss_local, intr_tok, .none);
+                if (unwrapped_enum != raw_enum_ty) {
+                    err_payload_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = raw_enum_ty,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = err_payload_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                const err_extra = try self.store.appendLenPrefixedExtra(&[1]u32{err_payload_hir.asInt()});
+                const err_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_res,
+                    .origin_token = intr_tok,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.result_err)) | (1 << 8),
+                        .rhs = err_extra,
+                    },
+                }, .none);
+
+                const arm_start: u32 = @intCast(self.store.match_arms.items.len);
+                try self.store.match_arms.append(self.allocator, .{
+                    .pat_idx = hit_pat,
+                    .guard_hir = .none,
+                    .body_hir = ok_hir,
+                    .origin_token = intr_tok,
+                });
+                try self.store.match_arms.append(self.allocator, .{
+                    .pat_idx = miss_pat,
+                    .guard_hir = .none,
+                    .body_hir = err_hir,
+                    .origin_token = intr_tok,
+                });
+                const match_extra = try self.store.appendExtraSlice(&[2]u32{ arm_start, 2 });
+                var match_hir = try self.emitNode(.{
+                    .tag = .hir_match,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_res,
+                    .origin_token = intr_tok,
+                    .data = .{
+                        .lhs = (try self.emitVarRef(val_local, intr_tok, .none)).asInt(),
+                        .rhs = match_extra,
+                    },
+                }, call_id);
+                if (unwrapped_res != res_ty) {
+                    match_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = res_ty,
+                        .origin_token = intr_tok,
+                        .data = .{ .lhs = match_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                return self.emitSyntheticBlock(&[1]u32{decl_val.asInt()}, match_hir, res_ty, intr_tok);
+            },
+            else => return self.emitErrorHole(intr_tok, call_id, fallback_out_ty),
+        }
     }
 
     /// Lowers `receiver.method(…)` and Unified `.` static calls `mod.fn(…)` / `Type.assoc_fn(…)` (`DR-02` §2.2 & `SE-07`).
@@ -17259,10 +20622,6 @@ const HirLowerer = struct {
         if (raw_items.len == 0) return self.emitErrorHole(tok, expr_id, target_ty);
 
         const member_tok = TokenIndex.fromInt(raw_items[0]);
-        const member_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, member_tok);
-        const static_kind = self.resolveStaticDotTargetAst(recv_id);
-        const is_static_dot_call = static_kind != .none;
-
         var type_arg_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer type_arg_nodes.deinit(self.allocator);
         var val_arg_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
@@ -17270,7 +20629,7 @@ const HirLowerer = struct {
         for (raw_items[1..]) |raw_item| {
             const item_id = NodeIndex.fromInt(raw_item);
             if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-            if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+            if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
                 try type_arg_nodes.append(self.allocator, item_id);
                 continue;
             }
@@ -17288,14 +20647,40 @@ const HirLowerer = struct {
                 }
             }
         }
-        const val_args = val_arg_nodes.items;
+        return self.lowerMethodCallWithExplicitParts(
+            expr_id,
+            ast_node.tag == .incomplete_call,
+            recv_id,
+            member_tok,
+            type_arg_nodes.items,
+            val_arg_nodes.items,
+            target_ty,
+            tok,
+        );
+    }
+
+    /// Lowers a method or Unified `.` static call given pre-extracted `recv_id`, `member_tok`, `type_arg_nodes`, and `val_args`.
+    fn lowerMethodCallWithExplicitParts(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        is_incomplete_call: bool,
+        recv_id: NodeIndex,
+        member_tok: TokenIndex,
+        type_arg_nodes: []const NodeIndex,
+        val_args: []const NodeIndex,
+        target_ty: TypeId,
+        tok: TokenIndex,
+    ) anyerror!HirIndex {
+        const member_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, member_tok);
+        const static_kind = self.resolveStaticDotTargetAst(recv_id);
+        const is_static_dot_call = static_kind != .none;
 
         // Built-in `.len()`, `.is_empty()`, `.as_ptr()`, and `.as_mut_ptr()` methods on slices, arrays, `#soa`, `str`, and `SE-09` bounds:
         if (!is_static_dot_call and val_args.len == 0) {
             const raw_recv_ty = self.nodeType(recv_id);
             const unwrapped_recv = self.pool.unwrapUnderlyingType(self.unwrapRefType(raw_recv_ty));
             const recv_tag = self.pool.getTag(unwrapped_recv);
-            if (recv_tag == .result_ty and type_arg_nodes.items.len == 0 and
+            if (recv_tag == .result_ty and type_arg_nodes.len == 0 and
                 (std.mem.eql(u8, member_name, "ok") or std.mem.eql(u8, member_name, "err")))
             {
                 const is_ok_proj = std.mem.eql(u8, member_name, "ok");
@@ -17553,6 +20938,29 @@ const HirLowerer = struct {
             )) |nursery_method_hir| return nursery_method_hir;
         }
 
+        // Static `Mod.TupleStruct(args)` positional constructor (`ADR-31D`):
+        if (!method_sym_idx.isNone()) {
+            const unwrapped_msym = self.unwrapAliasSymbolIdx(method_sym_idx);
+            const msym_rec = self.sym_table.getSymbol(unwrapped_msym).*;
+            if (msym_rec.kind == .fn_sym and msym_rec.sym_extra_flags.is_tuple_struct_ctor) {
+                return self.lowerTupleStructCtorCall(expr_id, unwrapped_msym, val_args, target_ty, tok);
+            }
+            if (msym_rec.kind == .struct_sym and msym_rec.sym_extra_flags.is_tuple_struct and !msym_rec.target_scope.isNone()) {
+                const ctor_found: ?SymbolIndex = blk_ctor: {
+                    for (self.sym_table.getScopeMembers(msym_rec.target_scope)) |mem_idx| {
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind == .fn_sym and mem_sym.sym_extra_flags.is_tuple_struct_ctor) {
+                            break :blk_ctor mem_idx;
+                        }
+                    }
+                    break :blk_ctor null;
+                };
+                if (ctor_found) |ctor_idx| {
+                    return self.lowerTupleStructCtorCall(expr_id, ctor_idx, val_args, target_ty, tok);
+                }
+            }
+        }
+
         // Static `Enum.Variant(args)` constructor resolved via `nodeSymbol` or `target_scope`:
         if (!method_sym_idx.isNone() and self.sym_table.getSymbol(method_sym_idx).kind == .enum_variant_sym) {
             const v_sym = self.sym_table.getSymbol(method_sym_idx).*;
@@ -17562,7 +20970,7 @@ const HirLowerer = struct {
             var arg_hirs: std.ArrayListUnmanaged(u32) = .empty;
             defer arg_hirs.deinit(self.allocator);
             if (self.pool.getTag(subst_var_ty) == .tuple_ty and
-                (val_args.len > 1 or ast_node.tag == .incomplete_call))
+                (val_args.len > 1 or is_incomplete_call))
             {
                 const tup_elems = self.pool.getTupleElements(subst_var_ty);
                 for (val_args, 0..) |arg_id, i| {
@@ -17570,7 +20978,7 @@ const HirLowerer = struct {
                     const unwrapped_arg = self.unwrapCallArgAst(arg_id);
                     try arg_hirs.append(self.allocator, (try self.lowerExpr(unwrapped_arg, sub_ty)).asInt());
                 }
-                if (ast_node.tag == .incomplete_call and val_args.len < tup_elems.len) {
+                if (is_incomplete_call and val_args.len < tup_elems.len) {
                     for (tup_elems[val_args.len..]) |raw_missing_ty| {
                         const missing_ty = self.concreteType(TypeId.fromInt(raw_missing_ty));
                         try arg_hirs.append(
@@ -17582,7 +20990,7 @@ const HirLowerer = struct {
             } else if (val_args.len == 1) {
                 const a0 = self.unwrapCallArgAst(val_args[0]);
                 try arg_hirs.append(self.allocator, (try self.lowerExpr(a0, subst_var_ty)).asInt());
-            } else if (ast_node.tag == .incomplete_call and val_args.len == 0 and subst_var_ty != .unit_ty) {
+            } else if (is_incomplete_call and val_args.len == 0 and subst_var_ty != .unit_ty) {
                 try arg_hirs.append(
                     self.allocator,
                     (try self.emitErrorHole(tok, .none, self.concreteType(subst_var_ty))).asInt(),
@@ -17801,11 +21209,29 @@ const HirLowerer = struct {
                     target_ty,
                     tok,
                 )) |ctor_hir| return ctor_hir;
+                // Static `(*T).from_addr(addr)` / `(*mut T).from_addr(addr)` (`ADR-31B`, Critic Hazard 2B):
+                if (std.mem.eql(u8, member_name, "from_addr") and val_args.len == 1 and
+                    !expr_unwrapped.isError() and self.pool.getTag(expr_unwrapped) == .raw_ptr_ty)
+                {
+                    const addr_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                    const ex = try self.store.appendExtraSlice(&[3]u32{ 0, 1, addr_hir.asInt() });
+                    return self.emitNode(.{
+                        .tag = .hir_intrinsic_call,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = expr_res_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.ptr_from_addr),
+                            .rhs = ex,
+                        },
+                    }, expr_id);
+                }
             }
             if (!is_static_dot_call) {
                 const raw_recv_ty_m = self.nodeType(recv_id);
                 const unwrapped_raw_m = self.pool.unwrapUnderlyingType(raw_recv_ty_m);
-                // [M1] Raw-pointer `.is_null()`, `.add(n)`, `.sub(n)`, `.offset(d)`:
+                // [M1] Raw-pointer `.is_null()`, `.add(n)`, `.sub(n)`, `.offset(d)`, `.cast[U]()`,
+                // `.cast_mut()`, `.cast_const()`, `.addr()`, `.with_addr(u)`:
                 if (!unwrapped_raw_m.isError() and self.pool.getTag(unwrapped_raw_m) == .raw_ptr_ty) {
                     const ptr_hir = try self.lowerExpr(recv_id, .err_ty);
                     if (std.mem.eql(u8, member_name, "is_null") and val_args.len == 0) {
@@ -17817,6 +21243,77 @@ const HirLowerer = struct {
                             .origin_token = tok,
                             .data = .{
                                 .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.ptr_is_null),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                    }
+                    if (std.mem.eql(u8, member_name, "cast") and val_args.len == 0) {
+                        const is_mut_ptr = self.pool.getNode(unwrapped_raw_m).rhs != 0;
+                        const dst_ptr_ty = if (!expr_res_ty.isError() and
+                            self.pool.getTag(self.pool.unwrapUnderlyingType(expr_res_ty)) == .raw_ptr_ty)
+                            expr_res_ty
+                        else if (type_arg_nodes.len >= 1) blk_cast_ty: {
+                            const arg_ty = self.nodeType(type_arg_nodes[0]);
+                            const pointee_ty = if (!arg_ty.isError())
+                                self.concreteType(arg_ty)
+                            else
+                                self.concreteType(self.resolveSimpleTypeAstFallback(type_arg_nodes[0]));
+                            break :blk_cast_ty try self.pool.internRawPtr(pointee_ty, is_mut_ptr);
+                        } else self.store.getNode(ptr_hir).type_id;
+                        return self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = dst_ptr_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = ptr_hir.asInt(), .rhs = @backingInt(HirCastKind.ptr_cast) },
+                        }, expr_id);
+                    }
+                    if ((std.mem.eql(u8, member_name, "cast_mut") or std.mem.eql(u8, member_name, "cast_const")) and
+                        val_args.len == 0)
+                    {
+                        const want_mut = std.mem.eql(u8, member_name, "cast_mut");
+                        const pointee_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(unwrapped_raw_m).lhs));
+                        const dst_ptr_ty = if (!expr_res_ty.isError() and
+                            self.pool.getTag(self.pool.unwrapUnderlyingType(expr_res_ty)) == .raw_ptr_ty)
+                            expr_res_ty
+                        else
+                            try self.pool.internRawPtr(pointee_ty, want_mut);
+                        return self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+                            .type_id = dst_ptr_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = ptr_hir.asInt(), .rhs = @backingInt(HirCastKind.ptr_cast) },
+                        }, expr_id);
+                    }
+                    if (std.mem.eql(u8, member_name, "addr") and val_args.len == 0) {
+                        const ex = try self.store.appendExtraSlice(&[3]u32{ 0, 1, ptr_hir.asInt() });
+                        return self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = .usize_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.ptr_addr),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                    }
+                    if (std.mem.eql(u8, member_name, "with_addr") and val_args.len == 1) {
+                        const addr_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                        const ex = try self.store.appendExtraSlice(&[4]u32{
+                            0,
+                            2,
+                            ptr_hir.asInt(),
+                            addr_hir.asInt(),
+                        });
+                        return self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = self.store.getNode(ptr_hir).type_id,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.ptr_with_addr),
                                 .rhs = ex,
                             },
                         }, expr_id);
@@ -17890,6 +21387,79 @@ const HirLowerer = struct {
                     self.pool.getNode(recv_prim_ty)
                 else
                     type_system.TypeNode{ .tag = .primitive, .flags = .{}, .lhs = 0, .rhs = 0 };
+
+                // [M1b] `T?.take(&mut self)` & `T?.replace(&mut self, own val)` atomic place swap (`ADR-26E`):
+                if (recv_prim_node.tag == .optional_ty and
+                    ((std.mem.eql(u8, member_name, "take") and val_args.len == 0) or
+                        (std.mem.eql(u8, member_name, "replace") and val_args.len == 1)))
+                {
+                    const inner_ty = self.concreteType(TypeId.fromInt(recv_prim_node.lhs));
+                    var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                    defer stmts.deinit(self.allocator);
+
+                    const replacement_opt: HirIndex = if (val_args.len == 1) blk_some_rep: {
+                        const new_inner = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), inner_ty);
+                        const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{new_inner.asInt()});
+                        const some_hir = try self.emitNode(.{
+                            .tag = .hir_construct,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = recv_prim_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                                .rhs = some_ex,
+                            },
+                        }, .none);
+                        const rep_slot = try self.allocTempLocal(recv_prim_ty, tok, false);
+                        try stmts.append(
+                            self.allocator,
+                            (try self.emitLocalDeclNode(rep_slot, some_hir, tok)).asInt(),
+                        );
+                        break :blk_some_rep try self.emitVarRef(rep_slot, tok, .none);
+                    } else blk_none_rep: {
+                        const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+                        break :blk_none_rep try self.emitNode(.{
+                            .tag = .hir_construct,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = recv_prim_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+                        }, .none);
+                    };
+
+                    const raw_dst_place = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, true);
+                    var dst_place = try self.autoDerefPlace(raw_dst_place, tok);
+                    const dst_place_ty = self.store.getNode(dst_place).type_id;
+                    if (self.pool.unwrapUnderlyingType(dst_place_ty) != dst_place_ty) {
+                        dst_place = try self.emitNode(.{
+                            .tag = .hir_cast,
+                            .flags = .{ .category = .place_mut, .is_synthetic = true },
+                            .type_id = recv_prim_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = dst_place.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+                        }, .none);
+                    }
+                    const ex = try self.store.appendExtraSlice(&[4]u32{
+                        0,
+                        2,
+                        dst_place.asInt(),
+                        replacement_opt.asInt(),
+                    });
+                    const replace_hir = try self.emitNode(.{
+                        .tag = .hir_intrinsic_call,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = recv_prim_ty,
+                        .origin_token = tok,
+                        .data = .{
+                            .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.place_replace),
+                            .rhs = ex,
+                        },
+                    }, expr_id);
+                    if (stmts.items.len > 0) {
+                        return self.emitSyntheticBlock(stmts.items, replace_hir, recv_prim_ty, tok);
+                    }
+                    return replace_hir;
+                }
 
                 // [M2] `#soa Vec[S]` instance methods:
                 if (recv_prim_node.tag == .soa_vec_ty) {
@@ -18142,6 +21712,17 @@ const HirLowerer = struct {
                             },
                         }, expr_id);
                     }
+                    if (try self.tryLowerCheckedSliceOrByteMethod(
+                        expr_id,
+                        recv_id,
+                        recv_prim_node,
+                        elem_ty,
+                        member_name,
+                        type_arg_nodes,
+                        val_args,
+                        expr_res_ty,
+                        tok,
+                    )) |checked_sl_hir| return checked_sl_hir;
                 }
 
                 if (try self.tryLowerPrimitiveEndianHelper(
@@ -18368,8 +21949,135 @@ const HirLowerer = struct {
             return self.emitErrorHole(tok, expr_id, target_ty);
         }
 
-        // Built-in `cx.meta` reflection mirror methods (`MetaId.type_info`, `as_struct`, `as_enum`, `get_attr[A]`):
+        // Built-in `cx.meta` reflection mirror methods & `ComptimeStrBuilder` (`ADR-26C`–`26D`):
         const initial_method_sym = self.sym_table.getSymbol(method_sym_idx).*;
+        if (initial_method_sym.flags.is_builtin and initial_method_sym.flags.is_prototype_only) {
+            const sb_ty = self.lookupCxMetaMirrorType("ComptimeStrBuilder");
+            if (is_static_dot_call) {
+                if (!sb_ty.isError() and sb_ty != .usize_ty and
+                    (std.mem.eql(u8, member_name, "new") or std.mem.eql(u8, member_name, "with_capacity")))
+                {
+                    if (self.is_in_unspecialized_generic_fn) {
+                        self.active_fn_has_reflective_comptime = true;
+                    }
+                    const op_code: i128 = if (std.mem.eql(u8, member_name, "new")) 0 else 1;
+                    const op_c = try self.emitConstVal(.{ .int_val = op_code }, .u32_ty, tok, .none, true);
+                    if (op_code == 0) {
+                        const ex = try self.store.appendExtraSlice(&[3]u32{ 0, 1, op_c.asInt() });
+                        return self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = sb_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG |
+                                    @backingInt(HirInternalIntrinsic.comptime_str_builder_op),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                    }
+                    if (val_args.len >= 1) {
+                        const cap_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                        const ex = try self.store.appendExtraSlice(&[4]u32{ 0, 2, op_c.asInt(), cap_hir.asInt() });
+                        return self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = sb_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG |
+                                    @backingInt(HirInternalIntrinsic.comptime_str_builder_op),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                    }
+                }
+            } else {
+                const recv_unwrapped_mirror = self.pool.unwrapUnderlyingType(self.unwrapRefType(self.nodeType(recv_id)));
+                if (!sb_ty.isError() and sb_ty != .usize_ty and recv_unwrapped_mirror == sb_ty) {
+                    if (self.is_in_unspecialized_generic_fn) {
+                        self.active_fn_has_reflective_comptime = true;
+                    }
+                    const sb_op_opt: ?struct { code: i128, is_mut: bool, is_consume: bool, out_ty: TypeId } =
+                        if (std.mem.eql(u8, member_name, "push_str") and val_args.len == 1)
+                            .{ .code = 2, .is_mut = true, .is_consume = false, .out_ty = .unit_ty }
+                        else if (std.mem.eql(u8, member_name, "push_char") and val_args.len == 1)
+                            .{ .code = 3, .is_mut = true, .is_consume = false, .out_ty = .unit_ty }
+                        else if (std.mem.eql(u8, member_name, "print") and val_args.len == 1)
+                            .{ .code = 4, .is_mut = true, .is_consume = false, .out_ty = .unit_ty }
+                        else if (std.mem.eql(u8, member_name, "len") and val_args.len == 0)
+                            .{ .code = 5, .is_mut = false, .is_consume = false, .out_ty = .usize_ty }
+                        else if (std.mem.eql(u8, member_name, "is_empty") and val_args.len == 0)
+                            .{ .code = 6, .is_mut = false, .is_consume = false, .out_ty = .bool_ty }
+                        else if (std.mem.eql(u8, member_name, "as_str") and val_args.len == 0)
+                            .{ .code = 7, .is_mut = false, .is_consume = false, .out_ty = .str_ty }
+                        else if (std.mem.eql(u8, member_name, "finish") and val_args.len == 0)
+                            .{ .code = 8, .is_mut = false, .is_consume = true, .out_ty = .str_ty }
+                        else
+                            null;
+                    if (sb_op_opt) |sb_op| {
+                        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+                        defer stmts.deinit(self.allocator);
+                        var extra_words: std.ArrayListUnmanaged(u32) = .empty;
+                        defer extra_words.deinit(self.allocator);
+
+                        var arg0_hir: HirIndex = .none;
+                        if (val_args.len == 1) {
+                            const expect_arg_ty: TypeId = if (sb_op.code == 2)
+                                .str_ty
+                            else if (sb_op.code == 3)
+                                .char_ty
+                            else
+                                .fmt_args_ty;
+                            const raw_arg = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), expect_arg_ty);
+                            const arg_slot = try self.allocTempLocal(self.store.getNode(raw_arg).type_id, tok, false);
+                            try stmts.append(
+                                self.allocator,
+                                (try self.emitLocalDeclNode(arg_slot, raw_arg, tok)).asInt(),
+                            );
+                            arg0_hir = try self.emitVarRef(arg_slot, tok, .none);
+                        }
+
+                        const recv_hir = if (sb_op.is_consume)
+                            try self.autoDerefPlace(try self.lowerExpr(recv_id, sb_ty), tok)
+                        else blk_sb_ref: {
+                            const raw_sb = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, sb_op.is_mut);
+                            const deref_sb = try self.autoDerefPlace(raw_sb, tok);
+                            break :blk_sb_ref try self.emitSyntheticAddrOf(
+                                deref_sb,
+                                try self.pool.internRef(sb_ty, sb_op.is_mut),
+                                sb_op.is_mut,
+                                tok,
+                            );
+                        };
+                        const op_c = try self.emitConstVal(.{ .int_val = sb_op.code }, .u32_ty, tok, .none, true);
+                        try extra_words.append(self.allocator, 0);
+                        try extra_words.append(self.allocator, if (!arg0_hir.isNone()) 3 else 2);
+                        try extra_words.append(self.allocator, op_c.asInt());
+                        try extra_words.append(self.allocator, recv_hir.asInt());
+                        if (!arg0_hir.isNone()) {
+                            try extra_words.append(self.allocator, arg0_hir.asInt());
+                        }
+                        const ex = try self.store.appendExtraSlice(extra_words.items);
+                        const sb_call = try self.emitNode(.{
+                            .tag = .hir_intrinsic_call,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = sb_op.out_ty,
+                            .origin_token = tok,
+                            .data = .{
+                                .lhs = HIR_INTERNAL_INTRINSIC_FLAG |
+                                    @backingInt(HirInternalIntrinsic.comptime_str_builder_op),
+                                .rhs = ex,
+                            },
+                        }, expr_id);
+                        if (stmts.items.len > 0) {
+                            return self.emitSyntheticBlock(stmts.items, sb_call, sb_op.out_ty, tok);
+                        }
+                        return sb_call;
+                    }
+                }
+            }
+        }
         if (!is_static_dot_call and initial_method_sym.flags.is_builtin and initial_method_sym.flags.is_prototype_only) {
             if (self.is_in_unspecialized_generic_fn) {
                 self.active_fn_has_reflective_comptime = true;
@@ -18385,6 +22093,27 @@ const HirLowerer = struct {
                         self.inferComptimeValType(folded_mirror_call);
                     return self.emitConstVal(folded_mirror_call, mirror_res_ty, tok, expr_id, true);
                 }
+            }
+            if (std.mem.eql(u8, member_name, "is_unit") and val_args.len == 0) {
+                const deref_vi = try self.autoDerefPlace(try self.lowerPlaceWithMutCtx(recv_id, .err_ty, false), tok);
+                const kind_ty = self.lookupCxMetaMirrorType("VariantKind");
+                const eff_kind_ty = if (!kind_ty.isError() and kind_ty != .usize_ty) kind_ty else .u8_ty;
+                const kind_proj = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = eff_kind_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = deref_vi.asInt(), .rhs = 3 },
+                }, .none);
+                const kind_u8 = try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = .u8_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = kind_proj.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                }, .none);
+                const zero_u8 = try self.emitConstVal(.{ .int_val = 0 }, .u8_ty, tok, .none, true);
+                return self.emitSyntheticBinOp(.eq, kind_u8, zero_u8, .bool_ty, tok);
             }
             if (std.mem.eql(u8, member_name, "type_info") and val_args.len == 0) {
                 const raw_id_hir = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
@@ -18431,12 +22160,12 @@ const HirLowerer = struct {
                         if (inst_slice.len >= 1) schema_ty = self.concreteType(inst_slice[0]);
                     }
                 }
-                if (schema_ty.isError() and type_arg_nodes.items.len >= 1) {
-                    const n_ty = self.nodeType(type_arg_nodes.items[0]);
+                if (schema_ty.isError() and type_arg_nodes.len >= 1) {
+                    const n_ty = self.nodeType(type_arg_nodes[0]);
                     schema_ty = if (!n_ty.isError())
                         self.concreteType(n_ty)
                     else
-                        self.concreteType(self.resolveSimpleTypeAstFallback(type_arg_nodes.items[0]));
+                        self.concreteType(self.resolveSimpleTypeAstFallback(type_arg_nodes[0]));
                 }
                 if (!schema_ty.isError()) {
                     const raw_recv_m = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, false);
@@ -18482,7 +22211,24 @@ const HirLowerer = struct {
         }
 
         const method_sym = self.sym_table.getSymbol(method_sym_idx).*;
-        const sig_view = self.pool.getFnSignatureView(method_sym.type_id);
+        var resolved_method_targs: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer resolved_method_targs.deinit(self.allocator);
+        if (type_arg_nodes.len > 0) {
+            try self.resolveConcreteCallTypeArgs(expr_id, type_arg_nodes, &resolved_method_targs);
+        }
+        var method_sig_ty = method_sym.type_id;
+        var did_instantiate_method_targs = false;
+        if (resolved_method_targs.items.len > 0 and
+            !method_sig_ty.isError() and self.pool.getFlags(method_sig_ty).has_type_vars)
+        {
+            method_sig_ty = try self.instantiateFnSignatureWithTypeArgs(
+                method_sym_idx,
+                method_sig_ty,
+                resolved_method_targs.items,
+            );
+            did_instantiate_method_targs = true;
+        }
+        const sig_view = self.pool.getFnSignatureView(method_sig_ty);
         const has_self_receiver = !is_static_dot_call;
 
         var seq_stmts: std.ArrayListUnmanaged(u32) = .empty;
@@ -18494,7 +22240,7 @@ const HirLowerer = struct {
         try self.lowerMappedDirectArgs(
             expr_id,
             method_sym_idx,
-            method_sym.type_id,
+            method_sig_ty,
             has_self_receiver,
             val_args,
             tok,
@@ -18504,6 +22250,55 @@ const HirLowerer = struct {
 
         var wrapped_args: std.ArrayListUnmanaged(u32) = .empty;
         defer wrapped_args.deinit(self.allocator);
+
+        const checked_expr_ty = self.nodeType(expr_id);
+        const method_sig_concrete_ret: TypeId = if (sig_view) |sv| blk_m_sig_ret: {
+            const inner_ret = self.concreteType(sv.ret_ty);
+            if (inner_ret.isError() or self.pool.getFlags(inner_ret).has_type_vars or
+                typeContainsBareTraitOrAssoc(self.pool, inner_ret, 0))
+            {
+                break :blk_m_sig_ret .err_ty;
+            }
+            if (sv.is_async) {
+                break :blk_m_sig_ret try self.pool.internFuture(inner_ret, method_sym_idx.asInt());
+            }
+            break :blk_m_sig_ret inner_ret;
+        } else .err_ty;
+        const ret_ty = if (did_instantiate_method_targs and !method_sig_concrete_ret.isError())
+            method_sig_concrete_ret
+        else if (!target_ty.isError() and !self.pool.getFlags(target_ty).has_error and
+            !self.hasUnresolvedTypeVars(target_ty) and
+            (target_ty != .unit_ty or checked_expr_ty == .unit_ty))
+            self.concreteType(target_ty)
+        else if (!checked_expr_ty.isError() and !self.pool.getFlags(checked_expr_ty).has_error and
+            !self.hasUnresolvedTypeVars(checked_expr_ty))
+            self.concreteType(checked_expr_ty)
+        else if (!method_sig_concrete_ret.isError())
+            method_sig_concrete_ret
+        else if (sig_view) |sv| blk_method_ret: {
+            const inner_ret = self.concreteType(sv.ret_ty);
+            if (typeContainsBareTraitOrAssoc(self.pool, inner_ret, 0)) break :blk_method_ret .unit_ty;
+            if (sv.is_async) {
+                break :blk_method_ret try self.pool.internFuture(inner_ret, method_sym_idx.asInt());
+            }
+            break :blk_method_ret inner_ret;
+        } else .unit_ty;
+
+        // [2a] Dynamic existential vtable dispatch (`&[mut] dyn B`, `*[mut] dyn B`, `OwnPtr[dyn B]`, `ADR-31C`, Critic Hazard 5):
+        if (has_self_receiver) {
+            const raw_recv_ty_dyn = self.concreteType(self.nodeType(recv_id));
+            if (try self.tryLowerDynTraitMethodCall(
+                expr_id,
+                recv_id,
+                raw_recv_ty_dyn,
+                method_sym_idx,
+                sig_view,
+                ordered_args.items,
+                ret_ty,
+                tok,
+                &seq_stmts,
+            )) |dyn_call_hir| return dyn_call_hir;
+        }
 
         // [2] Evaluate and project `receiver` ONLY for instance method calls (never for Unified `.` static calls):
         if (has_self_receiver) {
@@ -18538,19 +22333,6 @@ const HirLowerer = struct {
                 .let_mode;
             try wrapped_args.append(self.allocator, (try self.wrapArgProjection(arg_hir, p_mode, tok)).asInt());
         }
-
-        const checked_expr_ty = self.nodeType(expr_id);
-        const ret_ty = if (!target_ty.isError())
-            self.concreteType(target_ty)
-        else if (!checked_expr_ty.isError())
-            self.concreteType(checked_expr_ty)
-        else if (sig_view) |sv| blk_method_ret: {
-            const inner_ret = self.concreteType(sv.ret_ty);
-            if (sv.is_async) {
-                break :blk_method_ret try self.pool.internFuture(inner_ret, method_sym_idx.asInt());
-            }
-            break :blk_method_ret inner_ret;
-        } else .unit_ty;
 
         // Unify trait prototype `Self` across ALL parameters AND `ret_ty` (`STD-04` Trap 1B):
         var effective_sym_idx = method_sym_idx;
@@ -18645,7 +22427,7 @@ const HirLowerer = struct {
                 .data = .{ .lhs = callee_hir.asInt(), .rhs = extra_idx },
             }, expr_id);
             if (!is_sub_method) {
-                if (resolved_impl_type_args_len > 0 and type_arg_nodes.items.len == 0) {
+                if (resolved_impl_type_args_len > 0 and type_arg_nodes.len == 0) {
                     const start_idx: u32 = @intCast(self.store.extra_data.items.len);
                     for (resolved_impl_type_args[0..resolved_impl_type_args_len]) |impl_ty| {
                         try self.store.extra_data.append(self.allocator, self.concreteType(impl_ty).toU32());
@@ -18655,7 +22437,7 @@ const HirLowerer = struct {
                         .len = resolved_impl_type_args_len,
                     });
                 } else {
-                    try self.recordCallTypeArgs(expr_id, emitted_mcall, type_arg_nodes.items);
+                    try self.recordCallTypeArgs(expr_id, emitted_mcall, type_arg_nodes);
                 }
             }
             break :blk_sync_mcall emitted_mcall;
@@ -18665,6 +22447,1104 @@ const HirLowerer = struct {
             return self.emitSyntheticBlock(seq_stmts.items, call_hir, ret_ty, tok);
         }
         return call_hir;
+    }
+
+    /// Lowers `[T]` / `[T; M]` inherent `@no_panic` checked indexing, chunking, and `[u8]` endian methods (`ADR-26F`).
+    fn tryLowerCheckedSliceOrByteMethod(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        recv_prim_node: type_system.TypeNode,
+        elem_ty: TypeId,
+        member_name: []const u8,
+        type_arg_nodes: []const NodeIndex,
+        val_args: []const NodeIndex,
+        expr_res_ty: TypeId,
+        tok: TokenIndex,
+    ) anyerror!?HirIndex {
+        const is_get = std.mem.eql(u8, member_name, "get");
+        const is_get_mut = std.mem.eql(u8, member_name, "get_mut");
+        const is_get_copy = std.mem.eql(u8, member_name, "get_copy");
+        const is_get_range = std.mem.eql(u8, member_name, "get_range");
+        const is_get_range_mut = std.mem.eql(u8, member_name, "get_range_mut");
+        const is_first_chunk = std.mem.eql(u8, member_name, "first_chunk");
+        const is_first_chunk_mut = std.mem.eql(u8, member_name, "first_chunk_mut");
+        const is_last_chunk = std.mem.eql(u8, member_name, "last_chunk");
+        const is_last_chunk_mut = std.mem.eql(u8, member_name, "last_chunk_mut");
+        const is_chunk_at = std.mem.eql(u8, member_name, "chunk_at");
+        const is_chunk_at_mut = std.mem.eql(u8, member_name, "chunk_at_mut");
+
+        const is_byte_read_le = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "read_le_u");
+        const is_byte_read_be = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "read_be_u");
+        const is_byte_write_le = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "write_le_u");
+        const is_byte_write_be = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "write_be_u");
+        const is_byte_op = is_byte_read_le or is_byte_read_be or is_byte_write_le or is_byte_write_be;
+
+        if (!is_get and !is_get_mut and !is_get_copy and !is_get_range and !is_get_range_mut and
+            !is_first_chunk and !is_first_chunk_mut and !is_last_chunk and !is_last_chunk_mut and
+            !is_chunk_at and !is_chunk_at_mut and !is_byte_op)
+        {
+            return null;
+        }
+
+        var byte_int_ty: TypeId = .err_ty;
+        var byte_width: u32 = 0;
+        if (is_byte_op) {
+            const suffix = member_name[if (is_byte_read_le or is_byte_read_be) "read_le_u".len else "write_le_u".len..];
+            if (std.mem.eql(u8, suffix, "16")) {
+                byte_int_ty = .u16_ty;
+                byte_width = 2;
+            } else if (std.mem.eql(u8, suffix, "32")) {
+                byte_int_ty = .u32_ty;
+                byte_width = 4;
+            } else if (std.mem.eql(u8, suffix, "64")) {
+                byte_int_ty = .u64_ty;
+                byte_width = 8;
+            } else if (std.mem.eql(u8, suffix, "128")) {
+                byte_int_ty = .u128_ty;
+                byte_width = 16;
+            } else {
+                return null;
+            }
+            const expect_arity: usize = if (is_byte_read_le or is_byte_read_be) 1 else 2;
+            if (val_args.len != expect_arity) return null;
+        }
+
+        const want_mut = is_get_mut or is_get_range_mut or is_first_chunk_mut or
+            is_last_chunk_mut or is_chunk_at_mut or is_byte_write_le or is_byte_write_be;
+
+        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        // [1] Evaluate explicit arguments BEFORE borrowing receiver (`DR-02` §2.2):
+        var idx_local: u32 = NONE_U32;
+        var range_start_local: u32 = NONE_U32;
+        var range_end_local: u32 = NONE_U32;
+        var write_val_local: u32 = NONE_U32;
+
+        if (is_get or is_get_mut or is_get_copy or is_chunk_at or is_chunk_at_mut or is_byte_op) {
+            if (val_args.len < 1) return null;
+            const idx_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+            idx_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_local, idx_hir, tok)).asInt());
+            if (is_byte_write_le or is_byte_write_be) {
+                const val_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[1]), byte_int_ty);
+                write_val_local = try self.allocTempLocal(byte_int_ty, tok, false);
+                try stmts.append(
+                    self.allocator,
+                    (try self.emitLocalDeclNode(write_val_local, val_hir, tok)).asInt(),
+                );
+            }
+        } else if (is_get_range or is_get_range_mut) {
+            if (val_args.len != 2) return null;
+            const start_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+            range_start_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(range_start_local, start_hir, tok)).asInt(),
+            );
+            const end_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[1]), .usize_ty);
+            range_end_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(range_end_local, end_hir, tok)).asInt(),
+            );
+        } else if (val_args.len != 0) {
+            return null;
+        }
+
+        // [2] Normalize `[T; M]` / `[T]` / `&[mut] [T; M]` / `&[mut] [T]` receiver into `&[mut] [T]`:
+        const sl_ty = try self.pool.internSlice(elem_ty, false);
+        const sl_ref_ty = try self.pool.internRef(sl_ty, want_mut);
+        const raw_sl = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, want_mut);
+        var deref_sl = try self.autoDerefPlace(raw_sl, tok);
+        if (recv_prim_node.tag == .array_ty and self.store.getNode(deref_sl).flags.category == .rvalue) {
+            const arr_tmp = try self.allocTempLocal(self.store.getNode(deref_sl).type_id, tok, want_mut);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(arr_tmp, deref_sl, tok)).asInt());
+            deref_sl = try self.emitVarRef(arr_tmp, tok, .none);
+        }
+        const sl_ref_init = if (recv_prim_node.tag == .array_ty) blk_arr_ref: {
+            const ref_arr = try self.emitSyntheticAddrOf(
+                deref_sl,
+                try self.pool.internRef(self.store.getNode(deref_sl).type_id, want_mut),
+                want_mut,
+                tok,
+            );
+            break :blk_arr_ref try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = sl_ref_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = ref_arr.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
+            }, .none);
+        } else try self.emitSyntheticAddrOf(deref_sl, sl_ref_ty, want_mut, tok);
+
+        const sl_local = try self.allocTempLocal(sl_ref_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(sl_local, sl_ref_init, tok)).asInt());
+        const len_init = try self.emitSequenceLen(try self.emitVarRef(sl_local, tok, .none), sl_ref_ty, tok);
+        const len_local = try self.allocTempLocal(.usize_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(len_local, len_init, tok)).asInt());
+
+        // [3] Branch cleanly with `@no_panic` wrapping arithmetic (`-%` / `+%`) and `slice_unchecked_ptr_at`:
+        if (is_get or is_get_mut or is_get_copy) {
+            const elem_ref_ty = try self.pool.internRef(elem_ty, want_mut);
+            const opt_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(if (is_get_copy) elem_ty else elem_ref_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+            const cond_hir = try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitVarRef(idx_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+                0,
+                2,
+                (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+            });
+            const ptr_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = elem_ref_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                    .rhs = ptr_ex,
+                },
+            }, .none);
+            const payload_hir = if (is_get_copy)
+                try self.emitSyntheticDeref(ptr_hir, elem_ty, tok)
+            else
+                ptr_hir;
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{payload_hir.asInt()});
+            const some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        if (is_get_range or is_get_range_mut) {
+            const opt_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(sl_ref_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+            const start_le_end = try self.emitSyntheticBinOp(
+                .le,
+                try self.emitVarRef(range_start_local, tok, .none),
+                try self.emitVarRef(range_end_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const end_le_len = try self.emitSyntheticBinOp(
+                .le,
+                try self.emitVarRef(range_end_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const cond_hir = try self.emitSyntheticBinOp(
+                .logical_and,
+                start_le_end,
+                end_le_len,
+                .bool_ty,
+                tok,
+            );
+            const sub_len_hir = try self.emitSyntheticBinOp(
+                .wrap_sub,
+                try self.emitVarRef(range_end_local, tok, .none),
+                try self.emitVarRef(range_start_local, tok, .none),
+                .usize_ty,
+                tok,
+            );
+            const sub_ex = try self.store.appendExtraSlice(&[5]u32{
+                0,
+                3,
+                (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                (try self.emitVarRef(range_start_local, tok, .none)).asInt(),
+                sub_len_hir.asInt(),
+            });
+            const sub_sl_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = sl_ref_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                    .rhs = sub_ex,
+                },
+            }, .none);
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{sub_sl_hir.asInt()});
+            const some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        if (is_first_chunk or is_first_chunk_mut or is_last_chunk or is_last_chunk_mut or
+            is_chunk_at or is_chunk_at_mut)
+        {
+            var chunk_n: ?u32 = null;
+            const unwrapped_res = self.pool.unwrapUnderlyingType(expr_res_ty);
+            if (!unwrapped_res.isError() and self.pool.getTag(unwrapped_res) == .optional_ty) {
+                const inner_ref = self.pool.unwrapUnderlyingType(
+                    TypeId.fromInt(self.pool.getNode(unwrapped_res).lhs),
+                );
+                if (self.pool.getTag(inner_ref) == .ref_ty or self.pool.getTag(inner_ref) == .mut_ref_ty) {
+                    const inner_arr = self.pool.unwrapUnderlyingType(
+                        TypeId.fromInt(self.pool.getNode(inner_ref).lhs),
+                    );
+                    if (self.pool.getTag(inner_arr) == .array_ty and
+                        (self.pool.getNode(inner_arr).rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                    {
+                        chunk_n = self.pool.getNode(inner_arr).rhs;
+                    }
+                }
+            }
+            if (chunk_n == null and type_arg_nodes.len >= 1) {
+                if (try self.tryEvalAstComptime(type_arg_nodes[0], .usize_ty)) |ct_n| {
+                    if (ct_n == .int_val and ct_n.int_val >= 0 and ct_n.int_val <= std.math.maxInt(u32)) {
+                        chunk_n = @intCast(ct_n.int_val);
+                    }
+                }
+            }
+            const resolved_n = chunk_n orelse return null;
+            const chunk_arr_ty = try self.pool.internArray(elem_ty, resolved_n, false);
+            const chunk_ref_ty = try self.pool.internRef(chunk_arr_ty, want_mut);
+            const opt_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(chunk_ref_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+            const n_const = try self.emitConstVal(.{ .int_val = resolved_n }, .usize_ty, tok, .none, true);
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+
+            if (is_chunk_at or is_chunk_at_mut) {
+                const off_le_len = try self.emitSyntheticBinOp(
+                    .le,
+                    try self.emitVarRef(idx_local, tok, .none),
+                    try self.emitVarRef(len_local, tok, .none),
+                    .bool_ty,
+                    tok,
+                );
+                const rem_len = try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(len_local, tok, .none),
+                    try self.emitVarRef(idx_local, tok, .none),
+                    .usize_ty,
+                    tok,
+                );
+                const rem_ge_n = try self.emitSyntheticBinOp(.ge, rem_len, n_const, .bool_ty, tok);
+                const cond_hir = try self.emitSyntheticBinOp(
+                    .logical_and,
+                    off_le_len,
+                    rem_ge_n,
+                    .bool_ty,
+                    tok,
+                );
+                const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+                    0,
+                    2,
+                    (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                    (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+                });
+                const ptr_hir = try self.emitNode(.{
+                    .tag = .hir_intrinsic_call,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = chunk_ref_ty,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                        .rhs = ptr_ex,
+                    },
+                }, .none);
+                const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{ptr_hir.asInt()});
+                const some_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_opt,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                        .rhs = some_ex,
+                    },
+                }, .none);
+                const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+                const if_hir = try self.emitNode(.{
+                    .tag = .hir_if,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = unwrapped_opt,
+                    .origin_token = tok,
+                    .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+                }, expr_id);
+                return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+            }
+
+            const len_ge_n = try self.emitSyntheticBinOp(
+                .ge,
+                try self.emitVarRef(len_local, tok, .none),
+                n_const,
+                .bool_ty,
+                tok,
+            );
+            const off_hir = if (is_first_chunk or is_first_chunk_mut)
+                try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true)
+            else
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(len_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = resolved_n }, .usize_ty, tok, .none, true),
+                    .usize_ty,
+                    tok,
+                );
+            const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+                0,
+                2,
+                (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                off_hir.asInt(),
+            });
+            const ptr_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = chunk_ref_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                    .rhs = ptr_ex,
+                },
+            }, .none);
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{ptr_hir.asInt()});
+            const some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = len_ge_n.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        // [4] `[u8].{read,write}_{le,be}_u{16,32,64,128}` (`@no_panic`, overflow-free bounds check):
+        const byte_arr_ty = try self.pool.internArray(.u8_ty, byte_width, false);
+        const byte_chunk_ref_ty = try self.pool.internRef(byte_arr_ty, want_mut);
+        const off_le_len = try self.emitSyntheticBinOp(
+            .le,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const rem_bytes = try self.emitSyntheticBinOp(
+            .wrap_sub,
+            try self.emitVarRef(len_local, tok, .none),
+            try self.emitVarRef(idx_local, tok, .none),
+            .usize_ty,
+            tok,
+        );
+        const rem_ge_w = try self.emitSyntheticBinOp(
+            .ge,
+            rem_bytes,
+            try self.emitConstVal(.{ .int_val = byte_width }, .usize_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const cond_hir = try self.emitSyntheticBinOp(.logical_and, off_le_len, rem_ge_w, .bool_ty, tok);
+        const chunk_ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+            0,
+            2,
+            (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+            (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+        });
+        const chunk_ptr_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = byte_chunk_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = chunk_ptr_ex,
+            },
+        }, .none);
+
+        if (is_byte_read_le or is_byte_read_be) {
+            const opt_int_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(byte_int_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_int_ty);
+            var read_stmts: std.ArrayListUnmanaged(u32) = .empty;
+            defer read_stmts.deinit(self.allocator);
+            var bytes_hir = try self.emitSyntheticDeref(chunk_ptr_hir, byte_arr_ty, tok);
+            if (is_byte_read_be) {
+                bytes_hir = try self.reverseByteArrayHir(bytes_hir, byte_arr_ty, byte_width, tok, &read_stmts);
+            }
+            const bc_ex = try self.store.appendExtraSlice(&[4]u32{
+                1,
+                1,
+                byte_int_ty.toU32(),
+                bytes_hir.asInt(),
+            });
+            const int_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = byte_int_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(IntrinsicKind.bit_cast), .rhs = bc_ex },
+            }, .none);
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{int_hir.asInt()});
+            var some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            if (read_stmts.items.len > 0) {
+                some_hir = try self.emitSyntheticBlock(read_stmts.items, some_hir, unwrapped_opt, tok);
+            }
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        const opt_unit_ty = if (!expr_res_ty.isError())
+            expr_res_ty
+        else
+            try self.pool.internOptional(.unit_ty);
+        const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_unit_ty);
+        var write_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer write_stmts.deinit(self.allocator);
+        const bc_ex = try self.store.appendExtraSlice(&[4]u32{
+            1,
+            1,
+            byte_arr_ty.toU32(),
+            (try self.emitVarRef(write_val_local, tok, .none)).asInt(),
+        });
+        var out_bytes_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = byte_arr_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(IntrinsicKind.bit_cast), .rhs = bc_ex },
+        }, .none);
+        if (is_byte_write_be) {
+            out_bytes_hir = try self.reverseByteArrayHir(out_bytes_hir, byte_arr_ty, byte_width, tok, &write_stmts);
+        }
+        const deref_dst = try self.emitNode(.{
+            .tag = .hir_unary_op,
+            .flags = .{ .category = .place_mut, .is_synthetic = true },
+            .type_id = byte_arr_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(HirUnaryOp.deref), .rhs = chunk_ptr_hir.asInt() },
+        }, .none);
+        try write_stmts.append(
+            self.allocator,
+            (try self.emitSyntheticAssign(deref_dst, out_bytes_hir, tok)).asInt(),
+        );
+        const unit_hir = try self.emitUnitConst(tok, .none);
+        const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{unit_hir.asInt()});
+        const some_raw = try self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{
+                .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                .rhs = some_ex,
+            },
+        }, .none);
+        const some_hir = try self.emitSyntheticBlock(write_stmts.items, some_raw, unwrapped_opt, tok);
+        const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+        const none_hir = try self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+        }, .none);
+        const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+        const if_hir = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+        }, expr_id);
+        return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+    }
+
+    /// Recursively collects deduplicated trait `SymbolIndex`es from `raw_bound_ty` (`dyn_trait_ty`, `trait_ty`, or `.user_group`).
+    fn collectDynTraitSymbolsBounded(
+        self: *const HirLowerer,
+        raw_bound_ty: TypeId,
+        out_syms: *std.ArrayListUnmanaged(SymbolIndex),
+        depth: u32,
+    ) !void {
+        if (depth >= 12 or raw_bound_ty.isError()) return;
+        var inner_ty = self.pool.unwrapUnderlyingType(raw_bound_ty);
+        if (inner_ty.isError()) return;
+        var inner_node = self.pool.getNode(inner_ty);
+        if (inner_node.tag == .dyn_trait_ty) {
+            inner_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(inner_node.lhs));
+            if (inner_ty.isError()) return;
+            inner_node = self.pool.getNode(inner_ty);
+        }
+        if (inner_node.tag == .trait_ty) {
+            const trait_sym = SymbolIndex.fromInt(inner_node.rhs);
+            if (trait_sym.isNone()) return;
+            for (out_syms.items) |existing_sym| {
+                if (existing_sym == trait_sym) return;
+            }
+            try out_syms.append(self.allocator, trait_sym);
+            return;
+        }
+        if (inner_node.tag == .user_group) {
+            if (self.pool.getUserGroupView(inner_ty)) |group_view| {
+                const member_lists = [2][]const u32{ group_view.exact_members, group_view.tilde_members };
+                for (member_lists) |member_list| {
+                    for (member_list) |raw_member| {
+                        try self.collectDynTraitSymbolsBounded(TypeId.fromInt(raw_member), out_syms, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects and canonically sorts all trait `SymbolIndex`es in `dyn_inner_ty` (`Trait` or `TraitA & TraitB`, `ADR-31C`).
+    fn collectSortedDynTraitSymbols(
+        self: *const HirLowerer,
+        dyn_inner_ty: TypeId,
+        out_syms: *std.ArrayListUnmanaged(SymbolIndex),
+    ) !void {
+        try self.collectDynTraitSymbolsBounded(dyn_inner_ty, out_syms, 0);
+        if (out_syms.items.len > 1) {
+            var idx_a: usize = 1;
+            while (idx_a < out_syms.items.len) : (idx_a += 1) {
+                const cur_sym = out_syms.items[idx_a];
+                const cur_name = self.sym_table.getSymbol(cur_sym).name_text;
+                var idx_b: usize = idx_a;
+                while (idx_b > 0) {
+                    const prev_sym = out_syms.items[idx_b - 1];
+                    const prev_name = self.sym_table.getSymbol(prev_sym).name_text;
+                    const ord = std.mem.order(u8, prev_name, cur_name);
+                    const should_shift = (ord == .gt) or (ord == .eq and prev_sym.asInt() > cur_sym.asInt());
+                    if (!should_shift) break;
+                    out_syms.items[idx_b] = prev_sym;
+                    idx_b -= 1;
+                }
+                out_syms.items[idx_b] = cur_sym;
+            }
+        }
+    }
+
+    /// Returns `true` when `ty` mentions `trait_self_ty` (`Self`) within `depth < 12`.
+    fn mentionsTraitSelfType(
+        self: *const HirLowerer,
+        trait_self_ty: TypeId,
+        ty: TypeId,
+        depth: u32,
+    ) bool {
+        if (depth >= 12 or ty.isError() or ty.isPrimitiveOrSentinel()) return false;
+        const unwrapped = self.pool.unwrapUnderlyingType(ty);
+        if (unwrapped == trait_self_ty) return true;
+        const node = self.pool.getNode(unwrapped);
+        return switch (node.tag) {
+            .ref_ty, .mut_ref_ty, .raw_ptr_ty, .slice_ty, .optional_ty, .array_ty => self.mentionsTraitSelfType(
+                trait_self_ty,
+                TypeId.fromInt(node.lhs),
+                depth + 1,
+            ),
+            .result_ty => self.mentionsTraitSelfType(trait_self_ty, TypeId.fromInt(node.lhs), depth + 1) or
+                self.mentionsTraitSelfType(trait_self_ty, TypeId.fromInt(node.rhs), depth + 1),
+            .tuple_ty => blk_tup: {
+                for (self.pool.getTupleElements(unwrapped)) |raw_el| {
+                    if (self.mentionsTraitSelfType(trait_self_ty, TypeId.fromInt(raw_el), depth + 1)) {
+                        break :blk_tup true;
+                    }
+                }
+                break :blk_tup false;
+            },
+            .struct_ty, .enum_ty, .union_ty => blk_nom: {
+                for (self.pool.getGenericTypeArgs(unwrapped)) |raw_arg| {
+                    if (self.mentionsTraitSelfType(trait_self_ty, TypeId.fromInt(raw_arg), depth + 1)) {
+                        break :blk_nom true;
+                    }
+                }
+                break :blk_nom false;
+            },
+            else => false,
+        };
+    }
+
+    /// Returns `true` when trait method `proto_idx` participates in `dyn` vtable dispatch (`ADR-31B`, `ADR-31C`).
+    fn isDynVtableMethodSymbol(
+        self: *const HirLowerer,
+        trait_ty: TypeId,
+        proto_idx: SymbolIndex,
+    ) bool {
+        const proto_sym = self.sym_table.getSymbol(proto_idx).*;
+        if (proto_sym.kind != .fn_sym) return false;
+        if (proto_sym.sym_extra_flags.is_dyn_opted_out_self_bound) return false;
+        if (self.sym_table.getGenericParamSpecs(proto_idx).len > 0) return false;
+        const trait_self_ty = self.pool.unwrapUnderlyingType(trait_ty);
+        const sig_view = self.pool.getFnSignatureView(proto_sym.type_id) orelse return false;
+        if (sig_view.paramCount() == 0) return false;
+        const param_zero = self.pool.unwrapUnderlyingType(sig_view.getParamType(0));
+        if (param_zero.isError()) return false;
+        const param_zero_node = self.pool.getNode(param_zero);
+        var has_indirected_self = false;
+        if ((param_zero_node.tag == .ref_ty or param_zero_node.tag == .mut_ref_ty or param_zero_node.tag == .raw_ptr_ty) and
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(param_zero_node.lhs)) == trait_self_ty)
+        {
+            has_indirected_self = true;
+        } else if (param_zero_node.tag == .struct_ty) {
+            const owner_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(param_zero_node.rhs)).*;
+            const gen_args = self.pool.getGenericTypeArgs(param_zero);
+            if (type_system.isStdCoreOrBuiltinSymbol(self.sym_table, owner_sym) and
+                std.mem.eql(u8, owner_sym.name_text, "OwnPtr") and gen_args.len == 1 and
+                self.pool.unwrapUnderlyingType(TypeId.fromInt(gen_args[0])) == trait_self_ty)
+            {
+                has_indirected_self = true;
+            }
+        }
+        if (!has_indirected_self) return false;
+        if (self.mentionsTraitSelfType(trait_self_ty, sig_view.ret_ty, 0)) return false;
+        var param_ord: usize = 1;
+        while (param_ord < sig_view.paramCount()) : (param_ord += 1) {
+            if (self.mentionsTraitSelfType(trait_self_ty, sig_view.getParamType(param_ord), 0)) return false;
+        }
+
+        if (proto_sym.decl_span.file_id == self.store.file_id and !proto_sym.cst_node.isNone() and
+            proto_sym.cst_node.asInt() < self.cst_arena.nodes.len)
+        {
+            const start_cst: usize = proto_sym.cst_node.asInt();
+            const fn_cst = self.cst_arena.getNode(proto_sym.cst_node);
+            const end_cst: usize = @min(
+                @min(self.cst_arena.nodes.len, self.cst_to_ast.len),
+                start_cst + fn_cst.subtree_size,
+            );
+            var scan_idx: usize = start_cst + 1;
+            while (scan_idx < end_cst) : (scan_idx += 1) {
+                const cur_cst = self.cst_arena.nodes.get(scan_idx);
+                if (cur_cst.kind == .param_list_start) break;
+                const mapped_ast = self.cst_to_ast[scan_idx];
+                if (mapped_ast.isNone()) continue;
+                const mapped_node = self.ast_arena.getNode(mapped_ast);
+                if (mapped_node.tag != .assoc_type_arg or
+                    mapped_node.lhs.tag != .node or mapped_node.rhs.tag != .node)
+                {
+                    continue;
+                }
+                const subj_node = self.ast_arena.getNode(NodeIndex.fromInt(mapped_node.lhs.payload));
+                if (subj_node.main_token.isNone() or !subj_node.lhs.isNone()) continue;
+                if (self.tokens.getToken(subj_node.main_token).kind != .kw_self_type) continue;
+                const bound_node = self.ast_arena.getNode(NodeIndex.fromInt(mapped_node.rhs.payload));
+                const bound_lex = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.tokens,
+                    bound_node.main_token,
+                );
+                if (std.mem.eql(u8, bound_lex, "Sized") or std.mem.eql(u8, bound_lex, "Copy")) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Emits `dyn_coerce` (`[src_ptr, size, align, drop_ty_or_0, method_0_fn, …]`) for existential fat-pointer coercion (`ADR-31B`).
+    fn emitDynCoerceIntrinsic(
+        self: *HirLowerer,
+        src_ptr_hir: HirIndex,
+        concrete_ty: TypeId,
+        exp_dyn_inner: TypeId,
+        out_dyn_ptr_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        if (self.is_in_unspecialized_generic_fn or self.pool.getFlags(concrete_ty).has_type_vars) {
+            self.active_fn_has_reflective_comptime = true;
+        }
+        const unwrapped_concrete = self.pool.unwrapUnderlyingType(concrete_ty);
+        const concrete_layout = if (!unwrapped_concrete.isError() and !self.pool.getFlags(unwrapped_concrete).has_type_vars)
+            type_system.computeTypeLayoutWithPool(
+                self.pool,
+                self.sym_table,
+                unwrapped_concrete,
+                self.store.target_layout,
+            )
+        else
+            type_system.TypeLayout{ .byte_size = 0, .align_bytes = 1, .align_log2 = 0 };
+        const size_hir = try self.emitConstVal(
+            .{ .int_val = @intCast(concrete_layout.byte_size) },
+            .usize_ty,
+            tok,
+            .none,
+            true,
+        );
+        const align_hir = try self.emitConstVal(
+            .{ .int_val = @intCast(concrete_layout.align_bytes) },
+            .usize_ty,
+            tok,
+            .none,
+            true,
+        );
+
+        const drop_ty_raw: i128 = if (!unwrapped_concrete.isError() and
+            !self.pool.getFlags(unwrapped_concrete).has_type_vars and
+            type_system.classifyOwnershipTier(self.pool, self.sym_table, unwrapped_concrete) != .copy_tier)
+            @as(i128, unwrapped_concrete.toU32())
+        else
+            0;
+        const drop_hir = try self.emitConstVal(.{ .int_val = drop_ty_raw }, .usize_ty, tok, .none, true);
+
+        var trait_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+        defer trait_syms.deinit(self.allocator);
+        try self.collectSortedDynTraitSymbols(exp_dyn_inner, &trait_syms);
+
+        var extra_words: std.ArrayListUnmanaged(u32) = .empty;
+        defer extra_words.deinit(self.allocator);
+        try extra_words.appendSlice(self.allocator, &[8]u32{
+            2,
+            0, // Patched below to total value operand count (`4 + vtable_methods`).
+            concrete_ty.toU32(),
+            exp_dyn_inner.toU32(),
+            src_ptr_hir.asInt(),
+            size_hir.asInt(),
+            align_hir.asInt(),
+            drop_hir.asInt(),
+        });
+
+        const ref_self_ty = if (!unwrapped_concrete.isError())
+            try self.pool.internRef(concrete_ty, false)
+        else
+            .err_ty;
+        const mut_ref_self_ty = if (!unwrapped_concrete.isError())
+            try self.pool.internRef(concrete_ty, true)
+        else
+            .err_ty;
+        for (trait_syms.items) |trait_sym_idx| {
+            const trait_sym = self.sym_table.getSymbol(trait_sym_idx).*;
+            if (trait_sym.target_scope.isNone()) continue;
+            for (self.sym_table.getScopeMembers(trait_sym.target_scope)) |proto_idx| {
+                const proto_sym = self.sym_table.getSymbol(proto_idx).*;
+                if (!self.isDynVtableMethodSymbol(trait_sym.type_id, proto_idx)) continue;
+
+                var impl_sym_idx = SymbolIndex.none;
+                var impl_def_id = DefId.NONE;
+                if (!unwrapped_concrete.isError() and !self.pool.getFlags(unwrapped_concrete).has_type_vars) {
+                    const proto_sig = self.pool.getFnSignatureView(proto_sym.type_id);
+                    const is_mut_proto = if (proto_sig) |sig_v|
+                        sig_v.paramCount() > 0 and (sig_v.getParamMode(0) == .inout_mode or
+                            sig_v.getParamMode(0) == .set_mode or
+                            self.pool.getTag(sig_v.getParamType(0)) == .mut_ref_ty)
+                    else
+                        false;
+                    const probe_self_ty = if (is_mut_proto) mut_ref_self_ty else ref_self_ty;
+                    var dummy_type_args: [16]TypeId = @splat(.err_ty);
+                    if (type_system.resolveConcreteTraitMethodImpl(
+                        self.pool,
+                        self.sym_table,
+                        proto_idx,
+                        &[1]TypeId{probe_self_ty},
+                        .err_ty,
+                        &dummy_type_args,
+                    )) |resolved_impl| {
+                        impl_sym_idx = resolved_impl.impl_sym_idx;
+                        impl_def_id = resolved_impl.impl_def_id;
+                    }
+                }
+                const method_hir = if (!impl_sym_idx.isNone()) blk_fn_ref: {
+                    const impl_sym = self.sym_table.getSymbol(impl_sym_idx).*;
+                    break :blk_fn_ref try self.emitNode(.{
+                        .tag = .hir_global_ref,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = self.concreteType(impl_sym.type_id),
+                        .origin_token = tok,
+                        .data = .{ .lhs = impl_def_id.asInt(), .rhs = impl_sym_idx.asInt() },
+                    }, .none);
+                } else try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
+                try extra_words.append(self.allocator, method_hir.asInt());
+            }
+        }
+        extra_words.items[1] = @intCast(extra_words.items.len - 4);
+        const dyn_extra = try self.store.appendExtraSlice(extra_words.items);
+        return self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true, .is_unsafe = self.is_in_unsafe },
+            .type_id = out_dyn_ptr_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.dyn_coerce),
+                .rhs = dyn_extra,
+            },
+        }, .none);
+    }
+
+    /// Resolves `method_sym_idx`'s canonical vtable word offset (`3 + method_ord`) on `dyn_inner_ty` (`ADR-31C`).
+    fn resolveCanonicalDynMethodWordIdx(
+        self: *const HirLowerer,
+        dyn_inner_ty: TypeId,
+        method_sym_idx: SymbolIndex,
+    ) !?u32 {
+        var trait_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+        defer trait_syms.deinit(self.allocator);
+        try self.collectSortedDynTraitSymbols(dyn_inner_ty, &trait_syms);
+        const unwrapped_method = self.unwrapAliasSymbolIdx(method_sym_idx);
+        const target_name = self.sym_table.getSymbol(unwrapped_method).name;
+        var word_idx: u32 = 3;
+        for (trait_syms.items) |t_sym_idx| {
+            const t_sym = self.sym_table.getSymbol(t_sym_idx).*;
+            if (t_sym.target_scope.isNone()) continue;
+            for (self.sym_table.getScopeMembers(t_sym.target_scope)) |m_idx| {
+                const m_sym = self.sym_table.getSymbol(m_idx).*;
+                if (!self.isDynVtableMethodSymbol(t_sym.type_id, m_idx)) continue;
+                if (m_idx == unwrapped_method or m_sym.name == target_name) {
+                    return word_idx;
+                }
+                word_idx += 1;
+            }
+        }
+        return null;
+    }
+
+    /// Lowers vtable method calls on `&[mut] dyn B`, `*[mut] dyn B`, and `OwnPtr[dyn B]` via `dyn_call` (`ADR-31C`).
+    fn tryLowerDynTraitMethodCall(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        raw_recv_ty: TypeId,
+        method_sym_idx: SymbolIndex,
+        sig_view: ?type_system.FnSignatureView,
+        ordered_args: []const HirIndex,
+        ret_ty: TypeId,
+        tok: TokenIndex,
+        out_seq_stmts: *std.ArrayListUnmanaged(u32),
+    ) !?HirIndex {
+        if (raw_recv_ty.isError()) return null;
+        var cur_ty = self.pool.unwrapUnderlyingType(raw_recv_ty);
+        var deref_layers: u32 = 0;
+        var dyn_inner_opt: ?TypeId = null;
+        var is_own_ptr_wrapper = false;
+
+        while (deref_layers < 8) {
+            const cur_node = self.pool.getNode(cur_ty);
+            if (cur_node.tag == .ref_ty or cur_node.tag == .mut_ref_ty or cur_node.tag == .raw_ptr_ty) {
+                const pointee_ty = TypeId.fromInt(cur_node.lhs);
+                if (self.pool.getDynTraitInner(cur_ty)) |dyn_inner| {
+                    dyn_inner_opt = dyn_inner;
+                    break;
+                }
+                if (cur_node.tag == .raw_ptr_ty) break;
+                cur_ty = self.pool.unwrapUnderlyingType(pointee_ty);
+                deref_layers += 1;
+                continue;
+            }
+            if (cur_node.tag == .struct_ty) {
+                const s_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(cur_node.rhs)).*;
+                if (type_system.isStdCoreOrBuiltinSymbol(self.sym_table, s_sym) and
+                    std.mem.eql(u8, s_sym.name_text, "OwnPtr"))
+                {
+                    if (self.findStructFieldInfo(cur_ty, "ptr")) |ptr_f| {
+                        const ptr_under = self.pool.unwrapUnderlyingType(ptr_f.field_ty);
+                        if (self.pool.getTag(ptr_under) == .raw_ptr_ty) {
+                            if (self.pool.getDynTraitInner(ptr_under)) |dyn_inner| {
+                                dyn_inner_opt = dyn_inner;
+                                is_own_ptr_wrapper = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        const dyn_inner = dyn_inner_opt orelse return null;
+        const word_idx = (try self.resolveCanonicalDynMethodWordIdx(dyn_inner, method_sym_idx)) orelse return null;
+
+        const self_mode = if (sig_view) |sv|
+            (if (sv.paramCount() > 0) sv.getParamMode(0) else .let_mode)
+        else
+            .let_mode;
+        const sig_self_ty = if (sig_view) |sv|
+            (if (sv.paramCount() > 0) sv.getParamType(0) else .err_ty)
+        else
+            .err_ty;
+        const is_mut_self = self_mode == .inout_mode or self_mode == .set_mode or
+            (!sig_self_ty.isError() and self.pool.getTag(sig_self_ty) == .mut_ref_ty);
+
+        var fat_ptr_hir = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self);
+        var step_i: u32 = 0;
+        while (step_i < deref_layers) : (step_i += 1) {
+            const fp_ty = self.pool.unwrapUnderlyingType(self.store.getNode(fat_ptr_hir).type_id);
+            const fp_node = self.pool.getNode(fp_ty);
+            if (fp_node.tag != .ref_ty and fp_node.tag != .mut_ref_ty) break;
+            fat_ptr_hir = try self.emitNode(.{
+                .tag = .hir_unary_op,
+                .flags = .{
+                    .category = if (fp_node.tag == .mut_ref_ty) .place_mut else .place_imm,
+                    .is_synthetic = true,
+                },
+                .type_id = self.concreteType(TypeId.fromInt(fp_node.lhs)),
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirUnaryOp.deref), .rhs = fat_ptr_hir.asInt() },
+            }, .none);
+        }
+        if (is_own_ptr_wrapper) {
+            const own_ty = self.pool.unwrapUnderlyingType(self.store.getNode(fat_ptr_hir).type_id);
+            if (self.findStructFieldInfo(own_ty, "ptr")) |ptr_f| {
+                fat_ptr_hir = try self.emitNode(.{
+                    .tag = .hir_field_proj,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = self.concreteType(ptr_f.field_ty),
+                    .origin_token = tok,
+                    .data = .{ .lhs = fat_ptr_hir.asInt(), .rhs = ptr_f.ordinal },
+                }, .none);
+            }
+        } else {
+            const fp_node_rec = self.store.getNode(fat_ptr_hir);
+            const fp_under_ty = self.pool.unwrapUnderlyingType(fp_node_rec.type_id);
+            if ((fp_node_rec.flags.category == .place_mut or fp_node_rec.flags.category == .place_imm) and
+                self.pool.getTag(fp_under_ty) == .mut_ref_ty)
+            {
+                const deref_dyn = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{
+                        .category = if (is_mut_self) .place_mut else .place_imm,
+                        .is_synthetic = true,
+                    },
+                    .type_id = self.concreteType(dyn_inner),
+                    .origin_token = tok,
+                    .data = .{ .lhs = @backingInt(HirUnaryOp.deref), .rhs = fat_ptr_hir.asInt() },
+                }, .none);
+                fat_ptr_hir = try self.emitSyntheticAddrOf(
+                    deref_dyn,
+                    try self.pool.internRef(dyn_inner, is_mut_self),
+                    is_mut_self,
+                    tok,
+                );
+            }
+        }
+
+        var extra_words: std.ArrayListUnmanaged(u32) = .empty;
+        defer extra_words.deinit(self.allocator);
+        const word_const = try self.emitConstVal(.{ .int_val = word_idx }, .u32_ty, tok, .none, true);
+        try extra_words.append(self.allocator, 0);
+        try extra_words.append(self.allocator, @intCast(2 + ordered_args.len));
+        try extra_words.append(self.allocator, fat_ptr_hir.asInt());
+        try extra_words.append(self.allocator, word_const.asInt());
+        for (ordered_args, 0..) |arg_hir, i| {
+            const param_idx = 1 + i;
+            const p_mode = if (sig_view) |sv|
+                (if (param_idx < sv.paramCount()) sv.getParamMode(param_idx) else .let_mode)
+            else
+                .let_mode;
+            try extra_words.append(self.allocator, (try self.wrapArgProjection(arg_hir, p_mode, tok)).asInt());
+        }
+        const ex = try self.store.appendExtraSlice(extra_words.items);
+        const dyn_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{
+                .category = if (ret_ty == .never_ty) .diverging else .rvalue,
+                .is_synthetic = true,
+                .is_unsafe = self.is_in_unsafe,
+            },
+            .type_id = ret_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.dyn_call),
+                .rhs = ex,
+            },
+        }, expr_id);
+        if (out_seq_stmts.items.len > 0) {
+            return try self.emitSyntheticBlock(out_seq_stmts.items, dyn_hir, ret_ty, tok);
+        }
+        return dyn_hir;
     }
 
     /// Lowers `if` / `else` and `comptime if`, pruning untaken branches statically when `is_comptime_if` is set.
@@ -19041,7 +23921,7 @@ const HirLowerer = struct {
 
         if (is_comptime_match and !scrutinee_id.isNone()) {
             if (try self.tryEvalAstComptime(scrutinee_id, .err_ty)) |scrut_val| {
-                const ct_scrut_ty = self.nodeType(scrutinee_id);
+                const ct_scrut_ty = self.unwrapRefType(self.nodeType(scrutinee_id));
                 for (0..arm_count) |arm_i| {
                     const pat_ast_id = NodeIndex.fromInt(arm_entries[arm_i * 2]);
                     const body_ast_id = NodeIndex.fromInt(arm_entries[arm_i * 2 + 1]);
@@ -19070,8 +23950,18 @@ const HirLowerer = struct {
             }
         }
 
+        // `SW-035`: bound any `:=` bindings inside `match (x := expr)` to the entire `match` expression:
+        const match_local_checkpoint = self.local_shadow_log.items.len;
+        const saved_match_walrus = self.walrus_decl_count;
+        self.walrus_decl_count = 0;
+        defer {
+            self.popLexicalLocalsTo(match_local_checkpoint);
+            self.walrus_decl_count = saved_match_walrus;
+        }
+
         const raw_scrut_hir = try self.lowerExpr(scrutinee_id, .err_ty);
-        const scrut_ty = self.store.getNode(raw_scrut_hir).type_id;
+        const raw_scrut_ty = self.store.getNode(raw_scrut_hir).type_id;
+        const scrutinee_walrus_decls = self.walrus_decl_count;
         const side_match_ty = self.nodeType(expr_id);
         const res_ty = if (!target_ty.isError())
             target_ty
@@ -19086,6 +23976,9 @@ const HirLowerer = struct {
         var fsm_id: u32 = 0;
         var scrut_local: u32 = NONE_U32;
         var decl_hir: HirIndex = .none;
+        var ref_deref_decl_hir: HirIndex = .none;
+        var scrut_ty = raw_scrut_ty;
+
         const scrut_hir = if (is_labeled_fsm) blk_fsm_scrut: {
             const raw_fsm_id = self.next_fsm_id;
             self.next_fsm_id += 1;
@@ -19101,7 +23994,39 @@ const HirLowerer = struct {
                 .result_ty = concrete_res_ty,
             });
             break :blk_fsm_scrut try self.emitVarRef(scrut_local, tok, .none);
-        } else raw_scrut_hir;
+        } else blk_plain_scrut: {
+            // Transparent `match &Enum` / `match &mut Enum` place dereference (`ADR-26E`):
+            const raw_under = self.pool.unwrapUnderlyingType(raw_scrut_ty);
+            if (!raw_under.isError()) {
+                const raw_node = self.pool.getNode(raw_under);
+                if (raw_node.tag == .ref_ty or raw_node.tag == .mut_ref_ty) {
+                    const pt_ty = self.concreteType(TypeId.fromInt(raw_node.lhs));
+                    const pt_under = self.pool.unwrapUnderlyingType(pt_ty);
+                    const pt_tag = self.pool.getTag(pt_under);
+                    if (pt_tag == .enum_ty or pt_tag == .optional_ty or pt_tag == .result_ty) {
+                        const is_mut_ref = (raw_node.tag == .mut_ref_ty);
+                        var ptr_oper = raw_scrut_hir;
+                        if (self.store.getNode(raw_scrut_hir).flags.category == .rvalue) {
+                            const ref_tmp = try self.allocTempLocal(raw_scrut_ty, tok, false);
+                            ref_deref_decl_hir = try self.emitLocalDeclNode(ref_tmp, raw_scrut_hir, tok);
+                            ptr_oper = try self.emitVarRef(ref_tmp, tok, .none);
+                        }
+                        scrut_ty = pt_ty;
+                        break :blk_plain_scrut try self.emitNode(.{
+                            .tag = .hir_unary_op,
+                            .flags = .{
+                                .category = if (is_mut_ref) .place_mut else .place_imm,
+                                .is_synthetic = true,
+                            },
+                            .type_id = pt_ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = @backingInt(HirUnaryOp.deref), .rhs = ptr_oper.asInt() },
+                        }, .none);
+                    }
+                }
+            }
+            break :blk_plain_scrut raw_scrut_hir;
+        };
         defer if (is_labeled_fsm) {
             _ = self.labeled_match_stack.pop();
         };
@@ -19158,11 +24083,17 @@ const HirLowerer = struct {
                 }
                 break :blk_guard try self.lowerExpr(guard_ast, .bool_ty);
             } else HirIndex.none;
-            const body_hir = try self.lowerExpr(body_ast_id, res_ty);
             const arm_tok = if (!pat_ast_id.isNone())
                 self.ast_arena.getNode(pat_ast_id).main_token
             else
                 tok;
+            const arm_body_checkpoint = self.local_shadow_log.items.len;
+            self.walrus_decl_count = 0;
+            const raw_body_hir = try self.lowerExpr(body_ast_id, res_ty);
+            const body_hir = if (self.walrus_decl_count > 0) blk_arm_w: {
+                self.popLexicalLocalsTo(arm_body_checkpoint);
+                break :blk_arm_w try self.wrapBoundedWalrusBlock(raw_body_hir, 0, arm_tok);
+            } else raw_body_hir;
             try temp_arms.append(self.allocator, .{
                 .pat_idx = pat_idx,
                 .guard_hir = guard_hir,
@@ -19174,7 +24105,7 @@ const HirLowerer = struct {
         const arm_start: u32 = @intCast(self.store.match_arms.items.len);
         try self.store.match_arms.appendSlice(self.allocator, temp_arms.items);
         const match_extra = try self.store.appendExtraSlice(&[2]u32{ arm_start, @intCast(temp_arms.items.len) });
-        const match_hir = try self.emitNode(.{
+        var match_hir = try self.emitNode(.{
             .tag = .hir_match,
             .flags = .{
                 .category = if (concrete_res_ty == .never_ty) .diverging else .rvalue,
@@ -19189,7 +24120,18 @@ const HirLowerer = struct {
                 .fsm_id = fsm_id,
                 .scrutinee_local = scrut_local,
             });
-            return self.emitSyntheticBlock(&[1]u32{decl_hir.asInt()}, match_hir, concrete_res_ty, tok);
+            match_hir = try self.emitSyntheticBlock(&[1]u32{decl_hir.asInt()}, match_hir, concrete_res_ty, tok);
+        } else if (!ref_deref_decl_hir.isNone()) {
+            match_hir = try self.emitSyntheticBlock(
+                &[1]u32{ref_deref_decl_hir.asInt()},
+                match_hir,
+                concrete_res_ty,
+                tok,
+            );
+        }
+        if (scrutinee_walrus_decls > 0) {
+            self.walrus_decl_count = scrutinee_walrus_decls;
+            return self.wrapBoundedWalrusBlock(match_hir, 0, tok);
         }
         return match_hir;
     }
@@ -19258,15 +24200,18 @@ const HirLowerer = struct {
         const saved_loop_floor = self.closure_loop_stack_floor;
         const saved_in_ct_for = self.is_in_comptime_for;
         const was_in_cond_scope = self.is_in_cond_scope;
+        const saved_in_unsafe = self.is_in_unsafe;
         const saved_ceil = self.closure_outer_local_ceil;
         const saved_caller_loc = self.active_caller_loc_local;
         const saved_captures_len = self.active_closure_captures.items.len;
         const local_checkpoint = self.local_shadow_log.items.len;
+        self.is_in_unsafe = false;
         defer {
             self.popLexicalLocalsTo(local_checkpoint);
             self.active_closure_captures.shrinkRetainingCapacity(saved_captures_len);
             self.active_caller_loc_local = saved_caller_loc;
             self.closure_outer_local_ceil = saved_ceil;
+            self.is_in_unsafe = saved_in_unsafe;
             self.is_in_cond_scope = was_in_cond_scope;
             self.is_in_comptime_for = saved_in_ct_for;
             self.closure_loop_stack_floor = saved_loop_floor;
@@ -20603,6 +25548,16 @@ const HirLowerer = struct {
                         const val_len = self.store.extra_data.items[cur_node.data.rhs + 1];
                         const val_start = cur_node.data.rhs + 2 + type_len;
                         if (val_start + val_len <= self.store.extra_data.items.len) {
+                            if ((cur_node.data.lhs & HIR_INTERNAL_INTRINSIC_FLAG) != 0 and
+                                (cur_node.data.lhs & ~HIR_INTERNAL_INTRINSIC_FLAG) ==
+                                    @backingInt(HirInternalIntrinsic.place_replace) and
+                                val_len >= 1)
+                            {
+                                const dst_raw = self.store.extra_data.items[val_start];
+                                if (self.extractRootHirSlot(HirIndex.fromInt(dst_raw)) == target_slot) {
+                                    return true;
+                                }
+                            }
                             for (self.store.extra_data.items[val_start .. val_start + val_len]) |arg_raw| {
                                 visit_stack.append(self.allocator, arg_raw) catch {};
                             }
@@ -21083,6 +26038,8 @@ const HirLowerer = struct {
         const sym_idx = SymbolIndex.fromInt(callee_node.data.rhs);
         if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.symbols.items.len) return false;
         const sym = self.sym_table.getSymbol(sym_idx).*;
+        if (sym.extra_flags.is_subscript) return true;
+        if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.active_lexical_file_id) return false;
         if (sym.ast_node.isNone() or sym.ast_node.asInt() >= self.ast_arena.countNodes()) return false;
         const main_tok = self.ast_arena.getNode(sym.ast_node).main_token;
         if (main_tok.isNone() or main_tok.asInt() >= self.tokens.countTokens()) return false;
@@ -21127,7 +26084,9 @@ const HirLowerer = struct {
             const mem_sym = self.sym_table.getSymbol(mem_idx).*;
             if (mem_sym.kind != .field_sym) continue;
             if (std.mem.eql(u8, mem_sym.name_text, field_name)) {
-                return .{ .ordinal = ord, .field_ty = nom_subst.resolve(mem_sym.type_id) };
+                const sub_ty = nom_subst.applyMut(self.allocator, self.pool, mem_sym.type_id) catch
+                    nom_subst.lookupExisting(self.pool, mem_sym.type_id);
+                return .{ .ordinal = ord, .field_ty = sub_ty };
             }
             ord += 1;
         }
@@ -21154,27 +26113,42 @@ const HirLowerer = struct {
         const bf_sym = self.sym_table.getSymbol(sym_idx).*;
         if (bf_sym.target_scope.isNone()) return null;
 
+        const has_bf_info = self.pool.getBitFieldInfo(unwrapped_bf_ty) != null;
         var running_offset: u16 = 0;
         for (self.sym_table.getScopeMembers(bf_sym.target_scope)) |mem_idx| {
             if (!self.isSymbolCfgEnabled(mem_idx)) continue;
             const mem_sym = self.sym_table.getSymbol(mem_idx).*;
             if (mem_sym.kind != .field_sym) continue;
-            const base_field_ty = self.pool.unwrapUnderlyingType(mem_sym.type_id);
+            const base_field_ty = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(mem_sym.type_id));
             const width: u16 = if (mem_sym.bit_width > 0)
                 mem_sym.bit_width
             else if (base_field_ty == .bool_ty)
                 1
+            else if (self.pool.getEnumSubwidthBits(base_field_ty)) |sub_w|
+                sub_w
+            else if (self.pool.getEnumBackingIntType(base_field_ty)) |enum_back|
+                (type_system.getTargetPrimitiveIntBits(
+                    self.pool.unwrapUnderlyingType(enum_back),
+                    self.store.target_layout,
+                ) orelse 1)
+            else if (self.pool.getBitFieldInfo(base_field_ty)) |sub_bf|
+                sub_bf.total_bits
             else if (type_system.getTargetPrimitiveIntBits(base_field_ty, self.store.target_layout)) |f_bits|
                 f_bits
             else
                 1;
 
+            const field_offset: u16 = if (has_bf_info) mem_sym.bit_offset else running_offset;
             if (std.mem.eql(u8, mem_sym.name_text, field_name)) {
-                const is_signed = switch (base_field_ty) {
+                const eff_sign_ty = if (self.pool.getEnumBackingIntType(base_field_ty)) |eb_ty|
+                    self.pool.unwrapUnderlyingType(eb_ty)
+                else
+                    base_field_ty;
+                const is_signed = switch (eff_sign_ty) {
                     .i8_ty, .i16_ty, .i32_ty, .i64_ty, .i128_ty, .isize_ty => true,
                     else => false,
                 };
-                const capped_off: u15 = @intCast(@min(running_offset, 32767));
+                const capped_off: u15 = @intCast(@min(field_offset, 32767));
                 return .{
                     .spec = .{
                         .bit_offset = @truncate(capped_off),
@@ -21189,6 +26163,287 @@ const HirLowerer = struct {
             running_offset +|= width;
         }
         return null;
+    }
+
+    /// Sign-extends `raw_template` according to `bit_field_ty`'s backing integer width and signedness (`ADR-31A`).
+    fn signExtendBitFieldTemplate(
+        self: *const HirLowerer,
+        bit_field_ty: TypeId,
+        raw_template: u128,
+    ) i128 {
+        const unwrapped_bf = self.pool.unwrapUnderlyingType(bit_field_ty);
+        const bf_node = self.pool.getNode(unwrapped_bf);
+        const backing_ty = self.pool.unwrapRefinementBase(
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(bf_node.lhs)),
+        );
+        const backing_bits: u16 = type_system.getTargetPrimitiveIntBits(
+            backing_ty,
+            self.store.target_layout,
+        ) orelse 64;
+        const backing_mask: u128 = if (backing_bits >= 128)
+            std.math.maxInt(u128)
+        else
+            (@as(u128, 1) << @intCast(backing_bits)) - 1;
+        var final_u128: u128 = raw_template & backing_mask;
+        const is_signed = switch (backing_ty) {
+            .i8_ty, .i16_ty, .i32_ty, .i64_ty, .i128_ty, .isize_ty => true,
+            else => false,
+        };
+        if (is_signed and backing_bits > 0 and backing_bits < 128) {
+            const sign_bit: u128 = @as(u128, 1) << @intCast(backing_bits - 1);
+            if ((final_u128 & sign_bit) != 0) {
+                final_u128 |= ~backing_mask;
+            }
+        }
+        return @bitCast(final_u128);
+    }
+
+    /// Validates that concrete `raw_ty` is safely zero/default-initializable when specializing `@default_init` (`RT-Bug 11b`).
+    fn validateConcreteDefaultInitType(
+        self: *HirLowerer,
+        raw_ty: TypeId,
+        span: Span,
+        depth: u32,
+    ) anyerror!bool {
+        const target_ty = self.concreteType(raw_ty);
+        if (target_ty.isError() or depth >= 64 or self.pool.getFlags(target_ty).has_type_vars) return true;
+        if (target_ty == .opaque_ty or self.pool.unwrapUnderlyingType(target_ty) == .opaque_ty) {
+            try self.emitDiagnostic(
+                .e0425_invalid_opaque_type_usage,
+                span,
+                "cannot instantiate unsized `opaque` type with `@default_init`",
+                "`opaque` cannot be instantiated by value",
+            );
+            return false;
+        }
+
+        const ty_node = self.pool.getNode(target_ty);
+        if (ty_node.tag == .optional_ty) return true;
+
+        if (self.pool.isCxMetaTypeId(target_ty, self.sym_table)) {
+            try self.emitDiagnostic(
+                .e0523_invalid_comptime_reflection,
+                span,
+                "cannot zero-initialize `cx.meta.MetaTypeId` via `@default_init` (`ADR-26C`); obtain handles via `@type_info[T]().id`",
+                "`MetaTypeId` cannot be forged with zeroed bits",
+            );
+            return false;
+        }
+        const is_direct_secret = switch (ty_node.tag) {
+            .struct_ty, .enum_ty, .union_ty => blk_sec: {
+                const nom_idx = SymbolIndex.fromInt(ty_node.rhs);
+                break :blk_sec !nom_idx.isNone() and
+                    nom_idx.asInt() < self.sym_table.symbols.items.len and
+                    self.sym_table.getSymbol(nom_idx).contract_flags.is_secret;
+            },
+            .tuple_ty, .array_ty, .soa_array_ty, .result_ty => false,
+            else => self.pool.getFlags(target_ty).is_secret,
+        };
+        if (is_direct_secret) {
+            try self.emitDiagnostic(
+                .e0401_type_mismatch,
+                span,
+                "cannot synthesize `@secret` value via `@default_init`",
+                "`@secret` types require explicit construction",
+            );
+            return false;
+        }
+        if (type_system.classifyOwnershipTier(self.pool, self.sym_table, target_ty) == .linear_tier) {
+            try self.emitDiagnostic(
+                .e0401_type_mismatch,
+                span,
+                "cannot synthesize `@linear` resource via `@default_init`",
+                "`@linear` obligation types cannot be zero-initialized",
+            );
+            return false;
+        }
+        if (self.pool.getRefinementBounds(target_ty)) |bounds| {
+            if (0 < bounds.min_val or 0 > bounds.max_val) {
+                try self.emitDiagnostic(
+                    .e0406_range_refinement_violation,
+                    span,
+                    "cannot zero-initialize range-refined type via `@default_init` because `0` is outside its valid range",
+                    "`0` violates range refinement bounds",
+                );
+                return false;
+            }
+            return self.validateConcreteDefaultInitType(self.pool.unwrapRefinementBase(target_ty), span, depth + 1);
+        }
+        if (target_ty == .source_loc_ty or
+            target_ty == .fmt_args_ty or
+            target_ty == .fmt_spec_ty or
+            target_ty == .never_ty or
+            target_ty == .bencher_ty or
+            self.pool.isTaskGroupType(target_ty) or
+            self.pool.isTaskHandleType(target_ty))
+        {
+            try self.emitDiagnostic(
+                .e0401_type_mismatch,
+                span,
+                "cannot zero-initialize compiler-managed runtime handle or `never` type via `@default_init`",
+                "type has non-zeroable safety invariants",
+            );
+            return false;
+        }
+
+        switch (ty_node.tag) {
+            .type_param, .bind_once_group_var, .bind_many_any_var, .raw_ptr_ty => return true,
+            .ref_ty,
+            .mut_ref_ty,
+            .slice_ty,
+            .soa_slice_ty,
+            .fn_ty,
+            .closure_ty,
+            .trait_ty,
+            .dyn_trait_ty,
+            .result_ty,
+            .future_ty,
+            => {
+                try self.emitDiagnostic(
+                    .e0401_type_mismatch,
+                    span,
+                    "cannot zero-initialize safe reference, callable, slice, or trait object via `@default_init`",
+                    "type has non-zeroable safety invariants",
+                );
+                return false;
+            },
+            .distinct_ty => {
+                return self.validateConcreteDefaultInitType(TypeId.fromInt(ty_node.lhs), span, depth + 1);
+            },
+            .tuple_ty => {
+                for (self.pool.getTupleElements(target_ty)) |raw_elem| {
+                    if (!(try self.validateConcreteDefaultInitType(TypeId.fromInt(raw_elem), span, depth + 1))) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .array_ty, .soa_array_ty => {
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0 and ty_node.rhs == 0) return true;
+                return self.validateConcreteDefaultInitType(TypeId.fromInt(ty_node.lhs), span, depth + 1);
+            },
+            .struct_ty => {
+                const struct_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                if (!struct_sym.target_scope.isNone()) {
+                    const st_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_ty);
+                    for (self.sym_table.getScopeMembers(struct_sym.target_scope)) |mem_idx| {
+                        if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind != .field_sym or mem_sym.sym_extra_flags.has_field_default) continue;
+                        if (mem_sym.extra_flags.is_non_null) {
+                            try self.emitDiagnostic(
+                                .e0401_type_mismatch,
+                                span,
+                                "cannot zero-initialize `@non_null` pointer field via `@default_init`",
+                                "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                            );
+                            return false;
+                        }
+                        const subst_f_ty = try st_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                        if (!(try self.validateConcreteDefaultInitType(subst_f_ty, span, depth + 1))) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            },
+            .enum_ty => {
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(target_ty, &variants);
+                if (variants.items.len == 0) {
+                    try self.emitDiagnostic(
+                        .e0401_type_mismatch,
+                        span,
+                        "cannot zero-initialize uninhabited `enum` with zero variants via `@default_init`",
+                        "uninhabited `enum` cannot be instantiated",
+                    );
+                    return false;
+                }
+                const var0_idx = variants.items[0];
+                const var0_sym = self.sym_table.getSymbol(var0_idx).*;
+                const en_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_ty);
+                if (!var0_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(var0_sym.target_scope)) |mem_idx| {
+                        if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind != .field_sym or mem_sym.sym_extra_flags.has_field_default) continue;
+                        if (mem_sym.extra_flags.is_non_null) {
+                            try self.emitDiagnostic(
+                                .e0401_type_mismatch,
+                                span,
+                                "cannot zero-initialize `@non_null` pointer field via `@default_init`",
+                                "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                            );
+                            return false;
+                        }
+                        const subst_f_ty = try en_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                        if (!(try self.validateConcreteDefaultInitType(subst_f_ty, span, depth + 1))) {
+                            return false;
+                        }
+                    }
+                } else if (var0_sym.type_id != .unit_ty and !var0_sym.type_id.isError()) {
+                    const subst_pay_ty = try en_subst.applyMut(self.allocator, self.pool, var0_sym.type_id);
+                    const field_arity = self.countVariantPayloadFieldArity(var0_idx);
+                    if (field_arity > 1) {
+                        const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                        for (tup_elems) |raw_elem| {
+                            if (!(try self.validateConcreteDefaultInitType(TypeId.fromInt(raw_elem), span, depth + 1))) {
+                                return false;
+                            }
+                        }
+                    } else if (!(try self.validateConcreteDefaultInitType(subst_pay_ty, span, depth + 1))) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .union_ty => {
+                const union_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                if (!union_sym.target_scope.isNone()) {
+                    const un_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_ty);
+                    for (self.sym_table.getScopeMembers(union_sym.target_scope)) |mem_idx| {
+                        if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind != .field_sym) continue;
+                        if (mem_sym.sym_extra_flags.has_field_default) return true;
+                        if (mem_sym.extra_flags.is_non_null) {
+                            try self.emitDiagnostic(
+                                .e0401_type_mismatch,
+                                span,
+                                "cannot zero-initialize `@non_null` pointer field via `@default_init`",
+                                "`Option` layout niche reserves `0x0` on `@non_null` pointer fields",
+                            );
+                            return false;
+                        }
+                        const subst_f_ty = try un_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                        return self.validateConcreteDefaultInitType(subst_f_ty, span, depth + 1);
+                    }
+                }
+                try self.emitDiagnostic(
+                    .e0401_type_mismatch,
+                    span,
+                    "cannot zero-initialize empty `union` with zero fields via `@default_init`",
+                    "empty `union` cannot be instantiated",
+                );
+                return false;
+            },
+            .bit_field_ty => {
+                if (self.pool.getBitFieldInfo(target_ty)) |bf_info| {
+                    if (bf_info.fixed_wire_template != 0 or bf_info.has_nonzero_wire_template) {
+                        try self.emitDiagnostic(
+                            .e0401_type_mismatch,
+                            span,
+                            "cannot zero-initialize `bit_field` with non-zero reserved `_: W = Val` wire template via `@default_init` (`ADR-31C`)",
+                            "all-zero bits violate the `bit_field` wire template invariant",
+                        );
+                        return false;
+                    }
+                }
+                return true;
+            },
+            else => return true,
+        }
     }
 
     /// Synthesizes canonical recursive default initialization for `@default_init[T]()` and struct spread holes.
@@ -21232,6 +26487,22 @@ const HirLowerer = struct {
                 }, .none);
             },
             .bit_field_ty => {
+                const backing_ty = self.pool.unwrapRefinementBase(
+                    self.pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs)),
+                );
+                if (self.pool.getTag(backing_ty) != .array_ty) {
+                    if (self.pool.getBitFieldInfo(ty)) |bf_info| {
+                        if (bf_info.fixed_wire_template != 0) {
+                            return self.emitConstVal(
+                                .{ .int_val = self.signExtendBitFieldTemplate(ty, bf_info.fixed_wire_template) },
+                                ty,
+                                tok,
+                                .none,
+                                true,
+                            );
+                        }
+                    }
+                }
                 return self.emitNode(.{
                     .tag = .hir_construct,
                     .flags = .{ .category = .rvalue, .is_synthetic = true },
@@ -21302,6 +26573,107 @@ const HirLowerer = struct {
                     .origin_token = tok,
                     .data = .{ .lhs = @backingInt(HirConstructKind.struct_init), .rhs = extra_idx },
                 }, .none);
+            },
+            .enum_ty => {
+                var variants: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                defer variants.deinit(self.allocator);
+                try self.collectCfgOrderedEnumVariants(ty, &variants);
+                if (variants.items.len == 0) {
+                    return self.emitErrorHole(tok, .none, ty);
+                }
+                const var0_idx = variants.items[0];
+                const var0_sym = self.sym_table.getSymbol(var0_idx).*;
+                const en_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, ty);
+                var pay_hirs: std.ArrayListUnmanaged(u32) = .empty;
+                defer pay_hirs.deinit(self.allocator);
+                if (!var0_sym.target_scope.isNone()) {
+                    for (self.sym_table.getScopeMembers(var0_sym.target_scope)) |mem_idx| {
+                        if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind != .field_sym) continue;
+                        const subst_f_ty = try en_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                        const f_init_hir = if (mem_sym.sym_extra_flags.has_field_default and self.default_init_depth < 16) blk_vdef: {
+                            self.default_init_depth += 1;
+                            defer self.default_init_depth -= 1;
+                            break :blk_vdef try self.lowerStructFieldDefaultExpr(
+                                var0_sym.target_scope,
+                                mem_idx,
+                                subst_f_ty,
+                                tok,
+                            );
+                        } else try self.emitDefaultInitValue(subst_f_ty, tok);
+                        try pay_hirs.append(self.allocator, f_init_hir.asInt());
+                    }
+                } else {
+                    const field_arity = self.countVariantPayloadFieldArity(var0_idx);
+                    if (field_arity == 1) {
+                        const subst_pay_ty = self.concreteType(
+                            try en_subst.applyMut(self.allocator, self.pool, var0_sym.type_id),
+                        );
+                        try pay_hirs.append(
+                            self.allocator,
+                            (try self.emitDefaultInitValue(subst_pay_ty, tok)).asInt(),
+                        );
+                    } else if (field_arity > 1) {
+                        const subst_pay_ty = self.concreteType(
+                            try en_subst.applyMut(self.allocator, self.pool, var0_sym.type_id),
+                        );
+                        const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                        for (0..field_arity) |fi| {
+                            const f_ty = if (fi < tup_elems.len)
+                                self.concreteType(TypeId.fromInt(tup_elems[fi]))
+                            else
+                                .unit_ty;
+                            try pay_hirs.append(
+                                self.allocator,
+                                (try self.emitDefaultInitValue(f_ty, tok)).asInt(),
+                            );
+                        }
+                    }
+                }
+                const extra_idx = try self.store.appendLenPrefixedExtra(pay_hirs.items);
+                return self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = ty,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.enum_variant)) |
+                            (@as(u32, var0_sym.member_ordinal) << 8),
+                        .rhs = extra_idx,
+                    },
+                }, .none);
+            },
+            .union_ty => {
+                const union_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                if (!union_sym.target_scope.isNone()) {
+                    const un_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, ty);
+                    for (self.sym_table.getScopeMembers(union_sym.target_scope)) |mem_idx| {
+                        if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind != .field_sym) continue;
+                        const subst_f_ty = try un_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                        const f0_hir = if (mem_sym.sym_extra_flags.has_field_default and self.default_init_depth < 16) blk_udef: {
+                            self.default_init_depth += 1;
+                            defer self.default_init_depth -= 1;
+                            break :blk_udef try self.lowerStructFieldDefaultExpr(
+                                union_sym.target_scope,
+                                mem_idx,
+                                subst_f_ty,
+                                tok,
+                            );
+                        } else try self.emitDefaultInitValue(subst_f_ty, tok);
+                        const extra_idx = try self.store.appendLenPrefixedExtra(&[1]u32{f0_hir.asInt()});
+                        return self.emitNode(.{
+                            .tag = .hir_construct,
+                            .flags = .{ .category = .rvalue, .is_synthetic = true },
+                            .type_id = ty,
+                            .origin_token = tok,
+                            .data = .{ .lhs = @backingInt(HirConstructKind.struct_init), .rhs = extra_idx },
+                        }, .none);
+                    }
+                }
+                return self.emitErrorHole(tok, .none, ty);
             },
             else => return self.emitConstVal(.{ .int_val = 0 }, ty, tok, .none, true),
         }
@@ -21629,6 +27001,53 @@ const HirLowerer = struct {
                             }
                         }
                     },
+                    .struct_ty => {
+                        // Tuple-struct positional destructuring `WatchId(id)` (`ADR-31D`):
+                        const struct_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(scr_ty_node.rhs)).*;
+                        var field_tys: std.ArrayListUnmanaged(TypeId) = .empty;
+                        defer field_tys.deinit(self.allocator);
+                        if (!struct_sym.target_scope.isNone()) {
+                            const st_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped);
+                            for (self.sym_table.getScopeMembers(struct_sym.target_scope)) |m_idx| {
+                                if (!self.isSymbolCfgEnabled(m_idx)) continue;
+                                const m_sym = self.sym_table.getSymbol(m_idx).*;
+                                if (m_sym.kind != .field_sym) continue;
+                                try field_tys.append(
+                                    self.allocator,
+                                    try st_subst.applyMut(self.allocator, self.pool, m_sym.type_id),
+                                );
+                            }
+                        }
+                        var pairs: std.ArrayListUnmanaged(u32) = .empty;
+                        defer pairs.deinit(self.allocator);
+                        for (sub_nodes, 0..) |raw_sub, i| {
+                            const sub_id = NodeIndex.fromInt(raw_sub);
+                            if (i >= field_tys.items.len and !sub_id.isNone() and
+                                sub_id.asInt() < self.ast_arena.countNodes() and
+                                self.ast_arena.getNode(sub_id).tag == .wildcard_pat)
+                            {
+                                continue;
+                            }
+                            const f_ty = if (i < field_tys.items.len) field_tys.items[i] else .unit_ty;
+                            const sub_pat_idx = try self.lowerPattern(sub_id, f_ty, is_decl_mut);
+                            try pairs.append(self.allocator, @intCast(i));
+                            try pairs.append(self.allocator, sub_pat_idx);
+                        }
+                        const field_start = if (pairs.items.len > 0)
+                            try self.store.appendExtraSlice(pairs.items)
+                        else
+                            0;
+                        return self.store.appendPat(.{
+                            .type_id = concrete_scrut,
+                            .origin_token = tok,
+                            .kind = .{
+                                .struct_pat = .{
+                                    .field_start = field_start,
+                                    .field_len = @intCast(pairs.items.len / 2),
+                                },
+                            },
+                        });
+                    },
                     else => {},
                 }
 
@@ -21871,6 +27290,9 @@ const HirLowerer = struct {
                 if (self.getAstExtraSlice(pat_id, false).len > 0) return null;
                 const unwrapped = self.pool.unwrapUnderlyingType(self.unwrapRefType(concrete_scrut));
                 const scr_tag = self.pool.getTag(unwrapped);
+                if (scr_tag == .raw_ptr_ty and std.mem.eql(u8, self.extractVariantPatName(pat_id), "null")) {
+                    return .{ .int_val = 0 };
+                }
                 if (scr_tag == .optional_ty or scr_tag == .result_ty or scr_tag == .enum_ty) return null;
                 return self.tryEvalVariantPatPathConst(pat_id);
             },
@@ -22331,6 +27753,54 @@ const HirLowerer = struct {
                         return self.isMatchingConstPatternVal(scrut_val, const_val);
                     }
                 }
+                if (scrut_val == .aggregate) {
+                    const agg_unwrapped = self.pool.unwrapUnderlyingType(scrut_val.aggregate.type_id);
+                    if (self.pool.getTag(agg_unwrapped) == .struct_ty) {
+                        const struct_sym = self.sym_table.getSymbol(
+                            SymbolIndex.fromInt(self.pool.getNode(agg_unwrapped).rhs),
+                        ).*;
+                        var field_tys: std.ArrayListUnmanaged(TypeId) = .empty;
+                        defer field_tys.deinit(self.allocator);
+                        if (!struct_sym.target_scope.isNone()) {
+                            const st_subst = type_system.NominalTypeSubst.init(
+                                self.pool,
+                                self.sym_table,
+                                agg_unwrapped,
+                            );
+                            for (self.sym_table.getScopeMembers(struct_sym.target_scope)) |m_idx| {
+                                if (!self.isSymbolCfgEnabled(m_idx)) continue;
+                                const m_sym = self.sym_table.getSymbol(m_idx).*;
+                                if (m_sym.kind != .field_sym) continue;
+                                try field_tys.append(
+                                    self.allocator,
+                                    try st_subst.applyMut(self.allocator, self.pool, m_sym.type_id),
+                                );
+                            }
+                        }
+                        const sub_nodes = self.getAstExtraSlice(pat_id, false);
+                        const checkpoint = self.comptime_shadow_log.items.len;
+                        for (sub_nodes, 0..) |raw_sub, i| {
+                            const sub_id = NodeIndex.fromInt(raw_sub);
+                            if (i >= scrut_val.aggregate.elem_len) {
+                                if (!sub_id.isNone() and sub_id.asInt() < self.ast_arena.countNodes() and
+                                    self.ast_arena.getNode(sub_id).tag == .wildcard_pat)
+                                {
+                                    continue;
+                                }
+                                self.popComptimeBindingsTo(checkpoint);
+                                return false;
+                            }
+                            const elem_const_idx = self.store.const_elements.items[scrut_val.aggregate.elem_start + i];
+                            const elem_val = self.store.const_pool.items[elem_const_idx];
+                            const f_ty = if (i < field_tys.items.len) field_tys.items[i] else .err_ty;
+                            if (!try self.matchComptimePattern(sub_id, elem_val, f_ty)) {
+                                self.popComptimeBindingsTo(checkpoint);
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
                 if (scrut_val != .variant) return false;
                 const var_name = self.extractVariantPatName(pat_id);
                 const scr_ty_node = self.pool.getNode(scrut_val.variant.type_id);
@@ -22567,8 +28037,22 @@ const HirLowerer = struct {
         const unwrapped = self.pool.unwrapUnderlyingType(resolved_ty);
         if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return false;
         const ty_node = self.pool.getNode(unwrapped);
-        if (ty_node.tag != .array_ty and ty_node.tag != .struct_ty and ty_node.tag != .tuple_ty) return false;
-        if (!isRelocationFreeValueType(self.pool, self.sym_table, unwrapped, 0)) return false;
+        if (ty_node.tag == .ref_ty) {
+            const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs));
+            if (!pointee.isError() and !pointee.isPrimitiveOrSentinel()) {
+                const p_node = self.pool.getNode(pointee);
+                if (p_node.tag == .slice_ty and self.pool.unwrapUnderlyingType(TypeId.fromInt(p_node.lhs)) == .u8_ty) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (ty_node.tag == .raw_ptr_ty or ty_node.tag == .fn_ty) return true;
+        if (ty_node.tag != .array_ty and ty_node.tag != .struct_ty and
+            ty_node.tag != .tuple_ty and ty_node.tag != .enum_ty)
+        {
+            return false;
+        }
 
         const lay = type_system.computeTypeLayoutWithPool(
             self.pool,
@@ -22577,6 +28061,8 @@ const HirLowerer = struct {
             self.store.target_layout,
         );
         if (lay.byte_size == 0) return false;
+        if (!isRelocationFreeValueType(self.pool, self.sym_table, unwrapped, 0)) return true;
+        if (self.is_imm_borrow_place_ctx) return true;
         const has_many_elems = ty_node.tag == .array_ty and
             (ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG) > 8;
         return has_many_elems or lay.byte_size > 64;
@@ -22842,12 +28328,244 @@ const HirLowerer = struct {
         return folded_same;
     }
 
+    /// Evaluates modal `cast_expr` (`as`, `as%`, `as|`, `as?`) inside Tier-1 compile-time AST evaluation.
+    fn tryEvalAstComptimeCast(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        ast_node: syntax_arenas.AstNode,
+        expected_ty: TypeId,
+    ) anyerror!?ComptimeValue {
+        if (ast_node.lhs.tag != .node) return null;
+        const cast_mode = self.ast_arena.getCastMode(self.tokens, expr_id);
+        const src_ast = NodeIndex.fromInt(ast_node.lhs.payload);
+        const src_ty = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(self.nodeType(src_ast)));
+        const raw_dst_ty = self.concreteType(
+            if (cast_mode != .checked and !expected_ty.isError()) expected_ty else self.nodeType(expr_id),
+        );
+        if (raw_dst_ty.isError()) return null;
+        const dst_unwrapped = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(raw_dst_ty));
+        const dst_ty = if (cast_mode == .checked and self.pool.getTag(dst_unwrapped) == .optional_ty)
+            self.pool.unwrapRefinementBase(
+                self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(dst_unwrapped).lhs)),
+            )
+        else
+            dst_unwrapped;
+        const src_val = (try self.tryEvalAstComptime(src_ast, .err_ty)) orelse return null;
+
+        const makeCheckedOpt = struct {
+            fn build(
+                lowerer: *HirLowerer,
+                opt_ty: TypeId,
+                some_val: ?ComptimeValue,
+            ) !ComptimeValue {
+                if (some_val) |sv| {
+                    return .{
+                        .variant = .{
+                            .type_id = opt_ty,
+                            .tag_ordinal = 1,
+                            .payload_const_idx = try lowerer.store.appendConst(sv),
+                        },
+                    };
+                }
+                return .{
+                    .variant = .{
+                        .type_id = opt_ty,
+                        .tag_ordinal = 0,
+                        .payload_const_idx = NONE_U32,
+                    },
+                };
+            }
+        }.build;
+
+        const src_int_opt: ?i128 = switch (src_val) {
+            .int_val => |iv| iv,
+            .bool_val => |bv| if (bv) 1 else 0,
+            .char_val => |cv| @as(i128, cv),
+            .variant => |vv| self.pool.getEnumVariantDiscriminant(vv.type_id, vv.tag_ordinal) orelse
+                @as(i128, vv.tag_ordinal),
+            else => null,
+        };
+        const src_is_u128 = (src_ty == .u128_ty);
+
+        if (dst_ty == .char_ty and src_int_opt != null) {
+            const iv = src_int_opt.?;
+            const is_valid_char = !src_is_u128 and iv >= 0 and iv <= 0x10FFFF and
+                (iv < 0xD800 or iv > 0xDFFF);
+            const u128_valid = src_is_u128 and @as(u128, @bitCast(iv)) <= 0x10FFFF and
+                (@as(u128, @bitCast(iv)) < 0xD800 or @as(u128, @bitCast(iv)) > 0xDFFF);
+            if (cast_mode == .checked) {
+                const hit: ?ComptimeValue = if (is_valid_char or u128_valid)
+                    .{ .char_val = @intCast(@as(u128, @bitCast(iv)) & 0x1FFFFF) }
+                else
+                    null;
+                return try makeCheckedOpt(self, raw_dst_ty, hit);
+            }
+            if (is_valid_char or u128_valid) {
+                return .{ .char_val = @intCast(@as(u128, @bitCast(iv)) & 0x1FFFFF) };
+            }
+            return null;
+        }
+
+        if (self.pool.getTag(dst_ty) == .enum_ty and cast_mode == .checked and src_int_opt != null) {
+            const iv = src_int_opt.?;
+            var matched_var: ?ComptimeValue = null;
+            const enum_sym = self.sym_table.getSymbol(
+                SymbolIndex.fromInt(self.pool.getNode(dst_ty).rhs),
+            ).*;
+            if (!enum_sym.target_scope.isNone()) {
+                var ord: u32 = 0;
+                for (self.sym_table.getScopeMembers(enum_sym.target_scope)) |m_idx| {
+                    if (!self.isSymbolCfgEnabled(m_idx)) continue;
+                    const m_sym = self.sym_table.getSymbol(m_idx).*;
+                    if (m_sym.kind != .enum_variant_sym) continue;
+                    const disc = self.pool.getEnumVariantDiscriminant(dst_ty, ord) orelse @as(i128, ord);
+                    const is_eq = if (src_is_u128)
+                        (disc >= 0 and @as(u128, @bitCast(iv)) == @as(u128, @intCast(disc)))
+                    else
+                        (iv == disc);
+                    if (is_eq) {
+                        matched_var = .{
+                            .variant = .{
+                                .type_id = dst_ty,
+                                .tag_ordinal = ord,
+                                .payload_const_idx = NONE_U32,
+                            },
+                        };
+                        break;
+                    }
+                    ord += 1;
+                }
+            }
+            return try makeCheckedOpt(self, raw_dst_ty, matched_var);
+        }
+
+        if (self.getScalarIntBoundInfo(dst_ty)) |dst_b| {
+            const dst_signed_max: i128 = if (dst_b.is_signed) @intCast(dst_b.max_unsigned) else 0;
+            if (src_int_opt) |iv| {
+                const mask_u128: u128 = if (dst_b.bits >= 128)
+                    std.math.maxInt(u128)
+                else
+                    (@as(u128, 1) << @intCast(dst_b.bits)) - 1;
+                var trunc_u: u128 = @as(u128, @bitCast(iv)) & mask_u128;
+                if (dst_b.is_signed and dst_b.bits < 128) {
+                    const sign_b: u128 = @as(u128, 1) << @intCast(dst_b.bits - 1);
+                    if ((trunc_u & sign_b) != 0) trunc_u |= ~mask_u128;
+                }
+                const trunc_i: i128 = @bitCast(trunc_u);
+                const fits: bool = if (src_is_u128) blk_fits_u: {
+                    const sv_u: u128 = @bitCast(iv);
+                    break :blk_fits_u sv_u <= dst_b.max_unsigned;
+                } else blk_fits_s: {
+                    if (dst_b.is_signed) {
+                        break :blk_fits_s iv >= dst_b.min_signed and iv <= dst_signed_max;
+                    }
+                    break :blk_fits_s iv >= 0 and @as(u128, @intCast(iv)) <= dst_b.max_unsigned;
+                };
+                return switch (cast_mode) {
+                    .lossless, .trunc_wrap => .{ .int_val = trunc_i },
+                    .saturate => if (fits)
+                        .{ .int_val = trunc_i }
+                    else if (src_is_u128)
+                        .{ .int_val = if (dst_b.is_signed) dst_signed_max else @bitCast(dst_b.max_unsigned) }
+                    else if (dst_b.is_signed)
+                        .{ .int_val = if (iv < dst_b.min_signed) dst_b.min_signed else dst_signed_max }
+                    else
+                        .{ .int_val = if (iv < 0) 0 else @bitCast(dst_b.max_unsigned) },
+                    .checked => try makeCheckedOpt(
+                        self,
+                        raw_dst_ty,
+                        if (fits) .{ .int_val = trunc_i } else null,
+                    ),
+                };
+            }
+            if (src_val == .float_val) {
+                const fv = src_val.float_val;
+                const upper_excl: f64 = if (dst_b.is_signed)
+                    std.math.ldexp(@as(f64, 1.0), @as(i32, dst_b.bits) - 1)
+                else
+                    std.math.ldexp(@as(f64, 1.0), @as(i32, dst_b.bits));
+                const lower_incl: f64 = if (dst_b.is_signed)
+                    -std.math.ldexp(@as(f64, 1.0), @as(i32, dst_b.bits) - 1)
+                else
+                    0.0;
+                if (cast_mode == .saturate) {
+                    if (std.math.isNan(fv)) return .{ .int_val = 0 };
+                    if (fv >= upper_excl) {
+                        return .{
+                            .int_val = if (dst_b.is_signed)
+                                dst_signed_max
+                            else
+                                @bitCast(dst_b.max_unsigned),
+                        };
+                    }
+                    if (fv <= lower_incl) {
+                        return .{ .int_val = if (dst_b.is_signed) dst_b.min_signed else 0 };
+                    }
+                    return .{
+                        .int_val = if (dst_b.is_signed)
+                            @as(i128, @intFromFloat(@trunc(fv)))
+                        else
+                            @bitCast(@as(u128, @intFromFloat(@trunc(fv)))),
+                    };
+                }
+                if (cast_mode == .checked) {
+                    const is_exact = std.math.isFinite(fv) and @trunc(fv) == fv and
+                        fv >= lower_incl and fv < upper_excl;
+                    const hit: ?ComptimeValue = if (is_exact)
+                        .{
+                            .int_val = if (dst_b.is_signed)
+                                @as(i128, @intFromFloat(fv))
+                            else
+                                @bitCast(@as(u128, @intFromFloat(fv))),
+                        }
+                    else
+                        null;
+                    return try makeCheckedOpt(self, raw_dst_ty, hit);
+                }
+            }
+        }
+        if (dst_ty.isFloatPrimitive()) {
+            if (src_int_opt) |iv| {
+                const raw_f64: f64 = if (src_is_u128)
+                    @floatFromInt(@as(u128, @bitCast(iv)))
+                else
+                    @floatFromInt(iv);
+                const out_f64: f64 = if (dst_ty == .f32_ty) @as(f64, @as(f32, @floatCast(raw_f64))) else raw_f64;
+                return .{ .float_val = out_f64 };
+            }
+            if (src_val == .float_val) {
+                const fv = src_val.float_val;
+                if (dst_ty == .f64_ty) return .{ .float_val = fv };
+                const f32_max: f64 = @as(f64, std.math.floatMax(f32));
+                return switch (cast_mode) {
+                    .lossless, .trunc_wrap => .{ .float_val = @as(f64, @as(f32, @floatCast(fv))) },
+                    .saturate => if (std.math.isFinite(fv) and fv > f32_max)
+                        .{ .float_val = f32_max }
+                    else if (std.math.isFinite(fv) and fv < -f32_max)
+                        .{ .float_val = -f32_max }
+                    else
+                        .{ .float_val = @as(f64, @as(f32, @floatCast(fv))) },
+                    .checked => try makeCheckedOpt(
+                        self,
+                        raw_dst_ty,
+                        if (std.math.isFinite(fv) and @abs(fv) <= f32_max)
+                            .{ .float_val = @as(f64, @as(f32, @floatCast(fv))) }
+                        else
+                            null,
+                    ),
+                };
+            }
+        }
+        return null;
+    }
+
     /// Evaluates Tier-1 compile-time AST expressions (`const`, `comptime`, reflection intrinsics, and `@field_attr_lookup`).
     fn tryEvalAstComptime(
         self: *HirLowerer,
         expr_id: NodeIndex,
         expected_ty: TypeId,
     ) anyerror!?ComptimeValue {
+        @setEvalBranchQuota(16_384);
         if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return null;
         if (!try self.enterDepth(expr_id)) return null;
         defer self.leaveDepth();
@@ -22990,9 +28708,11 @@ const HirLowerer = struct {
                         if (self.active_comptime_vals.get(name_id.asInt())) |ct_val| return ct_val;
                         if (self.active_name_to_local.get(name_id.asInt())) |local_id| {
                             if (local_id < self.store.locals.items.len and !self.store.locals.items[local_id].is_mut) {
+                                const is_ct_local = self.store.locals.items[local_id].is_comptime;
                                 if (self.local_init_ast.get(local_id)) |init_ast_id| {
                                     if (try self.tryEvalAstComptime(init_ast_id, .err_ty)) |mirror_val| {
-                                        if (mirror_val == .type_info_mirror or
+                                        if (is_ct_local or
+                                            mirror_val == .type_info_mirror or
                                             mirror_val == .field_info_mirror or
                                             mirror_val == .variant_info_mirror)
                                         {
@@ -23132,10 +28852,22 @@ const HirLowerer = struct {
                             }
                         }
                     },
-                    else => {},
+                    .raw_ptr_ty => {
+                        if (args.len == 0 and std.mem.eql(u8, var_name, "null")) {
+                            return .{ .int_val = 0 };
+                        }
+                    },
+                    else => {
+                        if (args.len == 0 and unwrapped_res.isIntegerPrimitive()) {
+                            if (parseMemoryOrderContextualName(var_name)) |ord| {
+                                return .{ .int_val = ord };
+                            }
+                        }
+                    },
                 }
                 return null;
             },
+            .cast_expr => return self.tryEvalAstComptimeCast(expr_id, ast_node, expected_ty),
             .unary_expr => {
                 if (ast_node.lhs.tag != .node) return null;
                 const inner_id = NodeIndex.fromInt(ast_node.lhs.payload);
@@ -23196,7 +28928,10 @@ const HirLowerer = struct {
                     if (!is_matched) self.popComptimeBindingsTo(checkpoint);
                     return .{ .bool_val = is_matched };
                 }
-                const rhs_val = (try self.tryEvalAstComptime(NodeIndex.fromInt(ast_node.rhs.payload), .err_ty)) orelse
+                const rhs_val = (try self.tryEvalAstComptime(
+                    NodeIndex.fromInt(ast_node.rhs.payload),
+                    self.nodeType(lhs_id),
+                )) orelse
                     return null;
                 if (lhs_val == .int_val and rhs_val == .int_val) {
                     const lv = lhs_val.int_val;
@@ -23241,6 +28976,17 @@ const HirLowerer = struct {
                         else => null,
                     };
                 }
+                if (lhs_val == .variant and rhs_val == .variant and
+                    lhs_val.variant.payload_const_idx == NONE_U32 and
+                    rhs_val.variant.payload_const_idx == NONE_U32)
+                {
+                    const same_var = lhs_val.variant.tag_ordinal == rhs_val.variant.tag_ordinal;
+                    return switch (op_kind) {
+                        .eqeq => .{ .bool_val = same_var },
+                        .bang_eq => .{ .bool_val = !same_var },
+                        else => null,
+                    };
+                }
                 return null;
             },
             .field_access => {
@@ -23274,6 +29020,16 @@ const HirLowerer = struct {
                                 .payload_const_idx = NONE_U32,
                             },
                         };
+                    }
+                }
+                if (std.mem.eql(u8, member_name, "null") and self.resolveStaticDotTargetAst(lhs_id) == .type_ns) {
+                    const ptr_ty = self.concreteType(if (!expected_ty.isError())
+                        expected_ty
+                    else
+                        self.nodeType(expr_id));
+                    const unwrapped_ptr = self.pool.unwrapUnderlyingType(ptr_ty);
+                    if (!unwrapped_ptr.isError() and self.pool.getTag(unwrapped_ptr) == .raw_ptr_ty) {
+                        return .{ .int_val = 0 };
                     }
                 }
                 if (std.mem.eql(u8, member_name, "None") and self.resolveStaticDotTargetAst(lhs_id) == .type_ns) {
@@ -23389,15 +29145,28 @@ const HirLowerer = struct {
                             return .{ .int_val = @as(i128, fi.field_ty.toU32()) };
                         }
                         if (std.mem.eql(u8, member_name, "owner_id") or std.mem.eql(u8, member_name, "__owner_id")) {
+                            if (!fi.variant_sym_idx.isNone()) {
+                                return .{ .int_val = @as(i128, 0x8000_0000 | fi.variant_sym_idx.asInt()) };
+                            }
+                            if (fi.owner_ty.isError()) return .{ .int_val = 0 };
                             return .{ .int_val = @as(i128, fi.owner_ty.toU32()) };
                         }
                         if (std.mem.eql(u8, member_name, "is_pub") or std.mem.eql(u8, member_name, "has_default")) {
-                            if (self.lookupMemberSymByOrdinal(fi.owner_ty, fi.field_ordinal, .field_sym)) |f_sym_idx| {
+                            const f_sym_opt: ?SymbolIndex = if (!fi.variant_sym_idx.isNone())
+                                self.lookupVariantFieldSymByOrdinal(fi.variant_sym_idx, fi.field_ordinal)
+                            else if (fi.owner_ty.isError())
+                                null
+                            else
+                                self.lookupMemberSymByOrdinal(fi.owner_ty, fi.field_ordinal, .field_sym);
+                            if (f_sym_opt) |f_sym_idx| {
                                 const f_sym = self.sym_table.getSymbol(f_sym_idx).*;
                                 if (std.mem.eql(u8, member_name, "is_pub")) {
-                                    return .{ .bool_val = f_sym.visibility == .public };
+                                    return .{ .bool_val = f_sym.flags.is_pub or f_sym.visibility == .public };
                                 }
                                 return .{ .bool_val = f_sym.sym_extra_flags.has_field_default };
+                            }
+                            if (fi.owner_ty.isError() and std.mem.eql(u8, member_name, "is_pub")) {
+                                return .{ .bool_val = true };
                             }
                             return .{ .bool_val = false };
                         }
@@ -23407,34 +29176,31 @@ const HirLowerer = struct {
                         if (std.mem.eql(u8, member_name, "index") or std.mem.eql(u8, member_name, "ordinal")) {
                             return .{ .int_val = @as(i128, vi.variant_ordinal) };
                         }
-                        if (std.mem.eql(u8, member_name, "payload_ty_id")) {
-                            const meta_id_ty = self.lookupCxMetaMirrorType("MetaId");
-                            const inner_meta_ty = if (!meta_id_ty.isError()) meta_id_ty else .u32_ty;
-                            const opt_meta_ty = try self.pool.internOptional(inner_meta_ty);
-                            if (vi.payload_ty == .unit_ty) {
-                                return .{
-                                    .variant = .{
-                                        .type_id = opt_meta_ty,
-                                        .tag_ordinal = 0,
-                                        .payload_const_idx = NONE_U32,
-                                    },
-                                };
+                        if (std.mem.eql(u8, member_name, "kind")) {
+                            var kind_ord: u32 = if (vi.payload_ty == .unit_ty) 0 else 1;
+                            if (self.lookupMemberSymByOrdinal(vi.owner_ty, vi.variant_ordinal, .enum_variant_sym)) |v_idx| {
+                                const v_sym = self.sym_table.getSymbol(v_idx).*;
+                                if (!v_sym.target_scope.isNone()) kind_ord = 2;
                             }
-                            const raw_c = try self.store.appendConst(.{ .int_val = @as(i128, vi.payload_ty.toU32()) });
-                            const pay_c = if (self.pool.getTag(inner_meta_ty) == .struct_ty) blk_meta_agg: {
-                                const el_start: u32 = @intCast(self.store.const_elements.items.len);
-                                try self.store.const_elements.append(self.allocator, raw_c);
-                                break :blk_meta_agg try self.store.appendConst(.{
-                                    .aggregate = .{ .type_id = inner_meta_ty, .elem_start = el_start, .elem_len = 1 },
-                                });
-                            } else raw_c;
                             return .{
                                 .variant = .{
-                                    .type_id = opt_meta_ty,
-                                    .tag_ordinal = 1,
-                                    .payload_const_idx = pay_c,
+                                    .type_id = self.lookupCxMetaMirrorType("VariantKind"),
+                                    .tag_ordinal = kind_ord,
+                                    .payload_const_idx = NONE_U32,
                                 },
                             };
+                        }
+                        if (std.mem.eql(u8, member_name, "payload_ty_id")) {
+                            return .{ .int_val = @as(i128, vi.payload_ty.toU32()) };
+                        }
+                        if (std.mem.eql(u8, member_name, "payload_offset")) {
+                            const sum_lay = type_system.computeSumMemoryLayout(
+                                self.pool,
+                                self.sym_table,
+                                self.pool.unwrapUnderlyingType(vi.owner_ty),
+                                self.store.target_layout,
+                            );
+                            return .{ .int_val = @as(i128, sum_lay.payload_offset) };
                         }
                         if (std.mem.eql(u8, member_name, "discriminant")) {
                             const disc_val = self.pool.getEnumVariantDiscriminant(vi.owner_ty, vi.variant_ordinal) orelse
@@ -23442,17 +29208,11 @@ const HirLowerer = struct {
                             return .{ .int_val = disc_val };
                         }
                         if (std.mem.eql(u8, member_name, "fields")) {
-                            const empty_slice_ty = try self.pool.internSlice(
-                                self.lookupCxMetaMirrorType("FieldInfo"),
-                                false,
+                            return try self.buildVariantFieldsMirrorAggregate(
+                                vi.owner_ty,
+                                vi.variant_ordinal,
+                                vi.payload_ty,
                             );
-                            return .{
-                                .aggregate = .{
-                                    .type_id = empty_slice_ty,
-                                    .elem_start = @intCast(self.store.const_elements.items.len),
-                                    .elem_len = 0,
-                                },
-                            };
                         }
                         if (std.mem.eql(u8, member_name, "owner_id") or std.mem.eql(u8, member_name, "__owner_id")) {
                             return .{ .int_val = @as(i128, vi.owner_ty.toU32()) };
@@ -23489,12 +29249,49 @@ const HirLowerer = struct {
                                 return self.store.const_pool.items[c_idx];
                             }
                         }
+                        const member_tok = TokenIndex.fromInt(ast_node.rhs.payload);
+                        if (self.tokens.getToken(member_tok).kind == .int_lit) {
+                            const ord: u32 = @intCast(@max(extractIntValue(member_name) orelse 0, 0));
+                            if (ord < agg.elem_len) {
+                                const c_idx = self.store.const_elements.items[agg.elem_start + ord];
+                                return self.store.const_pool.items[c_idx];
+                            }
+                        }
                         const ty_rec = self.pool.getNode(agg.type_id);
                         if (ty_rec.tag == .struct_ty) {
                             if (self.findStructFieldInfo(agg.type_id, member_name)) |f_info| {
                                 if (f_info.ordinal < agg.elem_len) {
                                     const c_idx = self.store.const_elements.items[agg.elem_start + f_info.ordinal];
                                     return self.store.const_pool.items[c_idx];
+                                }
+                            }
+                        } else if (ty_rec.tag == .bit_field_ty) {
+                            if (self.computeBitFieldSpec(agg.type_id, member_name)) |bf_spec| {
+                                if (bf_spec.spec.bit_width > 0 and bf_spec.spec.bit_width <= 128) {
+                                    var raw_u128: u128 = 0;
+                                    var bit_i: u16 = 0;
+                                    while (bit_i < bf_spec.spec.bit_width) : (bit_i += 1) {
+                                        const src_bit: usize = @as(usize, bf_spec.spec.bit_offset) + @as(usize, bit_i);
+                                        const byte_idx: usize = src_bit >> 3;
+                                        if (byte_idx >= agg.elem_len) break;
+                                        const c_idx = self.store.const_elements.items[agg.elem_start + byte_idx];
+                                        const c_item = self.store.const_pool.items[c_idx];
+                                        if (c_item != .int_val) return null;
+                                        const byte_val: u8 = @truncate(@as(u128, @bitCast(c_item.int_val)));
+                                        const bit_in_byte: u3 = @intCast(src_bit & 7);
+                                        if (((byte_val >> bit_in_byte) & 1) != 0) {
+                                            raw_u128 |= (@as(u128, 1) << @intCast(bit_i));
+                                        }
+                                    }
+                                    if (bf_spec.field_ty == .bool_ty) {
+                                        return .{ .bool_val = (raw_u128 & 1) != 0 };
+                                    }
+                                    if (bf_spec.spec.is_signed and bf_spec.spec.bit_width < 128) {
+                                        const sign_bit: u128 = @as(u128, 1) << @intCast(bf_spec.spec.bit_width - 1);
+                                        const w_mask: u128 = (@as(u128, 1) << @intCast(bf_spec.spec.bit_width)) - 1;
+                                        if ((raw_u128 & sign_bit) != 0) raw_u128 |= ~w_mask;
+                                    }
+                                    return .{ .int_val = @bitCast(raw_u128) };
                                 }
                             }
                         }
@@ -23571,7 +29368,32 @@ const HirLowerer = struct {
                     var call_sym = self.nodeSymbol(expr_id);
                     if (call_sym.isNone()) call_sym = self.lookupStaticMemberSymbolFallback(recv_id, method_name);
                     if (!call_sym.isNone()) {
-                        const var_sym = self.sym_table.getSymbol(call_sym).*;
+                        const var_sym = self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(call_sym)).*;
+                        if ((var_sym.kind == .fn_sym and var_sym.sym_extra_flags.is_tuple_struct_ctor) or
+                            (var_sym.kind == .struct_sym and var_sym.sym_extra_flags.is_tuple_struct))
+                        {
+                            var elem_indices: std.ArrayListUnmanaged(u32) = .empty;
+                            defer elem_indices.deinit(self.allocator);
+                            for (raw_items[1..]) |raw_item| {
+                                const item_id = NodeIndex.fromInt(raw_item);
+                                if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
+                                if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) continue;
+                                const arg_val = (try self.tryEvalAstComptime(
+                                    self.unwrapCallArgAst(item_id),
+                                    .err_ty,
+                                )) orelse return null;
+                                try elem_indices.append(self.allocator, try self.store.appendConst(arg_val));
+                            }
+                            const elem_start: u32 = @intCast(self.store.const_elements.items.len);
+                            try self.store.const_elements.appendSlice(self.allocator, elem_indices.items);
+                            return .{
+                                .aggregate = .{
+                                    .type_id = res_ty,
+                                    .elem_start = elem_start,
+                                    .elem_len = @intCast(elem_indices.items.len),
+                                },
+                            };
+                        }
                         if (var_sym.kind == .enum_variant_sym) {
                             if (val_arg_count > 1) return null;
                             const payload_idx = if (first_val_arg.isNone() or var_sym.type_id == .unit_ty)
@@ -23642,6 +29464,9 @@ const HirLowerer = struct {
                 {
                     return recv_val;
                 }
+                if (recv_val == .variant_info_mirror and std.mem.eql(u8, method_name, "is_unit")) {
+                    return .{ .bool_val = recv_val.variant_info_mirror.payload_ty == .unit_ty };
+                }
                 if ((recv_val == .type_info_mirror or recv_val == .field_info_mirror or
                     recv_val == .variant_info_mirror) and std.mem.eql(u8, method_name, "get_attr"))
                 {
@@ -23655,7 +29480,7 @@ const HirLowerer = struct {
                         for (raw_items[1..]) |raw_item| {
                             const item_id = NodeIndex.fromInt(raw_item);
                             if (item_id.asInt() < self.ast_arena.countNodes() and
-                                isTypeAstTag(self.ast_arena.getNode(item_id).tag))
+                                self.isAstItemInsideCallTypeArgs(expr_id, item_id))
                             {
                                 schema_ty = self.concreteType(self.resolveSimpleTypeAstFallback(item_id));
                                 break;
@@ -23663,6 +29488,15 @@ const HirLowerer = struct {
                         }
                     }
                     if (!schema_ty.isError() and !self.pool.getFlags(schema_ty).has_type_vars) {
+                        if (recv_val == .field_info_mirror and !recv_val.field_info_mirror.variant_sym_idx.isNone()) {
+                            return self.evalFieldAttrLookupWithVariantSym(
+                                schema_ty,
+                                recv_val.field_info_mirror.owner_ty,
+                                recv_val.field_info_mirror.variant_sym_idx,
+                                recv_val.field_info_mirror.field_ordinal,
+                                expected_ty,
+                            );
+                        }
                         const target_nom_ty: TypeId = switch (recv_val) {
                             .type_info_mirror => |ti| ti.reflected_ty,
                             .field_info_mirror => |fi| fi.owner_ty,
@@ -23709,11 +29543,76 @@ const HirLowerer = struct {
             },
             .call_expr, .generic_call => {
                 if (ast_node.lhs.tag != .node) return null;
-                const callee_id = NodeIndex.fromInt(ast_node.lhs.payload);
-                const callee_ast = self.ast_arena.getNode(callee_id);
+                var callee_id = NodeIndex.fromInt(ast_node.lhs.payload);
+                var callee_ast = self.ast_arena.getNode(callee_id);
+                var unwrapped_type_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                defer unwrapped_type_nodes.deinit(self.allocator);
+                if (callee_ast.tag == .generic_call and ast_node.tag != .generic_call and callee_ast.lhs.tag == .node) {
+                    const inner_gen = callee_id;
+                    callee_id = NodeIndex.fromInt(callee_ast.lhs.payload);
+                    callee_ast = self.ast_arena.getNode(callee_id);
+                    for (self.getAstExtraSlice(inner_gen, true)) |raw_g| {
+                        const g_id = NodeIndex.fromInt(raw_g);
+                        if (g_id.asInt() < self.ast_arena.countNodes()) {
+                            try unwrapped_type_nodes.append(self.allocator, g_id);
+                        }
+                    }
+                } else if (callee_ast.tag == .index_expr and callee_ast.lhs.tag == .node) {
+                    const idx_base = NodeIndex.fromInt(callee_ast.lhs.payload);
+                    const idx_base_ast = self.ast_arena.getNode(idx_base);
+                    if (idx_base_ast.tag == .ident_expr and !idx_base_ast.main_token.isNone() and
+                        self.tokens.getToken(idx_base_ast.main_token).kind == .at)
+                    {
+                        if (callee_ast.rhs.tag == .node) {
+                            try unwrapped_type_nodes.append(self.allocator, NodeIndex.fromInt(callee_ast.rhs.payload));
+                        } else {
+                            for (self.getAstExtraSlice(callee_id, false)) |raw_ix| {
+                                const ix_id = NodeIndex.fromInt(raw_ix);
+                                if (ix_id.asInt() < self.ast_arena.countNodes()) {
+                                    try unwrapped_type_nodes.append(self.allocator, ix_id);
+                                }
+                            }
+                        }
+                        callee_id = idx_base;
+                        callee_ast = idx_base_ast;
+                    }
+                }
                 if (callee_ast.tag != .ident_expr or callee_ast.main_token.isNone() or
                     self.tokens.getToken(callee_ast.main_token).kind != .at)
                 {
+                    var probe_sym = self.unwrapAliasSymbolIdx(self.nodeSymbol(expr_id));
+                    if (probe_sym.isNone()) probe_sym = self.unwrapAliasSymbolIdx(self.nodeSymbol(callee_id));
+                    if (!probe_sym.isNone()) {
+                        const p_sym = self.sym_table.getSymbol(probe_sym).*;
+                        if ((p_sym.kind == .fn_sym and p_sym.sym_extra_flags.is_tuple_struct_ctor) or
+                            (p_sym.kind == .struct_sym and p_sym.sym_extra_flags.is_tuple_struct))
+                        {
+                            const res_ty = self.concreteType(
+                                if (!expected_ty.isError()) expected_ty else self.nodeType(expr_id),
+                            );
+                            var elem_indices: std.ArrayListUnmanaged(u32) = .empty;
+                            defer elem_indices.deinit(self.allocator);
+                            for (self.getAstExtraSlice(expr_id, true)) |raw_item| {
+                                const item_id = NodeIndex.fromInt(raw_item);
+                                if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
+                                if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) continue;
+                                const arg_val = (try self.tryEvalAstComptime(
+                                    self.unwrapCallArgAst(item_id),
+                                    .err_ty,
+                                )) orelse return null;
+                                try elem_indices.append(self.allocator, try self.store.appendConst(arg_val));
+                            }
+                            const elem_start: u32 = @intCast(self.store.const_elements.items.len);
+                            try self.store.const_elements.appendSlice(self.allocator, elem_indices.items);
+                            return .{
+                                .aggregate = .{
+                                    .type_id = res_ty,
+                                    .elem_start = elem_start,
+                                    .elem_len = @intCast(elem_indices.items.len),
+                                },
+                            };
+                        }
+                    }
                     if (!self.is_in_unspecialized_generic_fn and !self.is_in_ast_comptime_vm_eval) {
                         if (self.eval_hook.eval_hir_fn) |eval_fn| {
                             var call_sym = self.nodeSymbol(expr_id);
@@ -23773,10 +29672,23 @@ const HirLowerer = struct {
                     }
                 }
                 var t_count: usize = 0;
+                for (unwrapped_type_nodes.items) |u_tnode| {
+                    if (t_count < type_args.items.len) {
+                        if (type_args.items[t_count].isError()) {
+                            type_args.items[t_count] = self.concreteType(self.resolveSimpleTypeAstFallback(u_tnode));
+                        }
+                    } else {
+                        try type_args.append(
+                            self.allocator,
+                            self.concreteType(self.resolveSimpleTypeAstFallback(u_tnode)),
+                        );
+                    }
+                    t_count += 1;
+                }
                 for (self.getAstExtraSlice(expr_id, true)) |raw_item| {
                     const item_id = NodeIndex.fromInt(raw_item);
                     if (item_id.asInt() >= self.ast_arena.countNodes()) continue;
-                    if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) {
+                    if (self.isAstItemInsideCallTypeArgs(expr_id, item_id)) {
                         if (t_count < type_args.items.len) {
                             if (type_args.items[t_count].isError()) {
                                 type_args.items[t_count] = self.concreteType(self.resolveSimpleTypeAstFallback(item_id));
@@ -24106,15 +30018,44 @@ const HirLowerer = struct {
                     }
                 }
 
-                var base_bf_bits: u128 = 0;
+                const bf_info_opt = if (s_node.tag == .bit_field_ty) self.pool.getBitFieldInfo(unwrapped_res) else null;
+                const bf_backing_ty = if (s_node.tag == .bit_field_ty)
+                    self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(TypeId.fromInt(s_node.lhs)))
+                else
+                    .err_ty;
+                const is_array_bf = s_node.tag == .bit_field_ty and !bf_backing_ty.isError() and
+                    self.pool.getTag(bf_backing_ty) == .array_ty;
+                const array_bf_len: usize = if (is_array_bf)
+                    @intCast(self.pool.getNode(bf_backing_ty).rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG)
+                else
+                    0;
+                if (is_array_bf and array_bf_len > 64) return null;
+
+                var base_bf_bits: u128 = if (bf_info_opt) |bfi| bfi.fixed_wire_template else 0;
+                var base_bf_bytes: [64]u8 = @splat(0);
+                if (is_array_bf) {
+                    if (bf_info_opt) |bfi| {
+                        @memcpy(base_bf_bytes[0..array_bf_len], bfi.wire_template_bytes[0..array_bf_len]);
+                    }
+                }
                 if (has_sp_base) {
                     const base_v = (try self.tryEvalAstComptime(
                         NodeIndex.fromInt(raw_f_exprs[raw_f_exprs.len - 1]),
                         res_ty,
                     )) orelse return null;
                     if (s_node.tag == .bit_field_ty) {
-                        if (base_v != .int_val) return null;
-                        base_bf_bits = @bitCast(base_v.int_val);
+                        if (is_array_bf) {
+                            if (base_v != .aggregate or base_v.aggregate.elem_len < array_bf_len) return null;
+                            for (0..array_bf_len) |bi| {
+                                const c_idx = self.store.const_elements.items[base_v.aggregate.elem_start + bi];
+                                const c_item = self.store.const_pool.items[c_idx];
+                                if (c_item != .int_val) return null;
+                                base_bf_bytes[bi] = @truncate(@as(u128, @bitCast(c_item.int_val)));
+                            }
+                        } else {
+                            if (base_v != .int_val) return null;
+                            base_bf_bits = @bitCast(base_v.int_val);
+                        }
                     } else {
                         if (base_v != .aggregate or base_v.aggregate.elem_len < total_f) return null;
                         for (0..total_f) |oi| {
@@ -24146,7 +30087,9 @@ const HirLowerer = struct {
                 }
 
                 if (s_node.tag == .bit_field_ty) {
+                    const has_bf_info = bf_info_opt != null;
                     var packed_bits: u128 = base_bf_bits;
+                    var packed_bytes: [64]u8 = base_bf_bytes;
                     var running_offset: u16 = 0;
                     for (0..total_f) |oi| {
                         const fsym = self.sym_table.getSymbol(f_syms.items[oi]).*;
@@ -24155,53 +30098,80 @@ const HirLowerer = struct {
                             fsym.bit_width
                         else if (base_fty == .bool_ty)
                             1
+                        else if (self.pool.getEnumSubwidthBits(base_fty)) |sub_w|
+                            sub_w
+                        else if (self.pool.getEnumBackingIntType(base_fty)) |enum_back|
+                            (type_system.getTargetPrimitiveIntBits(
+                                self.pool.unwrapUnderlyingType(enum_back),
+                                self.store.target_layout,
+                            ) orelse 1)
+                        else if (self.pool.getBitFieldInfo(base_fty)) |sub_bf|
+                            sub_bf.total_bits
                         else if (type_system.getTargetPrimitiveIntBits(base_fty, self.store.target_layout)) |f_bits|
                             f_bits
                         else
                             1;
+                        const bit_off: u16 = if (has_bf_info) fsym.bit_offset else running_offset;
                         if (slot_vals[oi]) |fv| {
                             const field_u128: u128 = switch (fv) {
                                 .bool_val => |flag| if (flag) 1 else 0,
                                 .int_val => |iv| @bitCast(iv),
                                 .char_val => |cv| cv,
+                                .variant => |vv| @bitCast(
+                                    self.pool.getEnumVariantDiscriminant(vv.type_id, vv.tag_ordinal) orelse
+                                        @as(i128, vv.tag_ordinal),
+                                ),
                                 else => return null,
                             };
-                            const mask: u128 = if (width >= 128)
-                                std.math.maxInt(u128)
-                            else
-                                (@as(u128, 1) << @intCast(width)) - 1;
-                            if (running_offset < 128) {
-                                const sh: u7 = @intCast(running_offset);
-                                packed_bits = (packed_bits & ~(mask << sh)) | ((field_u128 & mask) << sh);
+                            if (is_array_bf) {
+                                var bit_i: u16 = 0;
+                                while (bit_i < width) : (bit_i += 1) {
+                                    const dst_bit: usize = @as(usize, bit_off) + @as(usize, bit_i);
+                                    const byte_idx: usize = dst_bit >> 3;
+                                    if (byte_idx >= array_bf_len) break;
+                                    const bit_in_byte: u3 = @intCast(dst_bit & 7);
+                                    const is_set = if (bit_i < 128)
+                                        ((field_u128 >> @intCast(bit_i)) & 1) != 0
+                                    else
+                                        false;
+                                    if (is_set) {
+                                        packed_bytes[byte_idx] |= (@as(u8, 1) << bit_in_byte);
+                                    } else {
+                                        packed_bytes[byte_idx] &= ~(@as(u8, 1) << bit_in_byte);
+                                    }
+                                }
+                            } else {
+                                const mask: u128 = if (width >= 128)
+                                    std.math.maxInt(u128)
+                                else
+                                    (@as(u128, 1) << @intCast(width)) - 1;
+                                if (bit_off < 128) {
+                                    const sh: u7 = @intCast(bit_off);
+                                    packed_bits = (packed_bits & ~(mask << sh)) | ((field_u128 & mask) << sh);
+                                }
                             }
-                        } else if (!has_sp_base) {
+                        } else if (!has_sp_base and !has_bf_info) {
                             return null;
                         }
                         running_offset +|= width;
                     }
-                    const backing_ty = self.pool.unwrapRefinementBase(
-                        self.pool.unwrapUnderlyingType(TypeId.fromInt(s_node.lhs)),
-                    );
-                    const backing_bits: u16 = type_system.getTargetPrimitiveIntBits(
-                        backing_ty,
-                        self.store.target_layout,
-                    ) orelse 64;
-                    const backing_mask: u128 = if (backing_bits >= 128)
-                        std.math.maxInt(u128)
-                    else
-                        (@as(u128, 1) << @intCast(backing_bits)) - 1;
-                    var final_u128: u128 = packed_bits & backing_mask;
-                    const is_backing_signed = switch (backing_ty) {
-                        .i8_ty, .i16_ty, .i32_ty, .i64_ty, .i128_ty, .isize_ty => true,
-                        else => false,
-                    };
-                    if (is_backing_signed and backing_bits > 0 and backing_bits < 128) {
-                        const sign_bit: u128 = @as(u128, 1) << @intCast(backing_bits - 1);
-                        if ((final_u128 & sign_bit) != 0) {
-                            final_u128 |= ~backing_mask;
+                    if (is_array_bf) {
+                        var byte_indices = try self.allocator.alloc(u32, array_bf_len);
+                        defer self.allocator.free(byte_indices);
+                        for (0..array_bf_len) |bi| {
+                            byte_indices[bi] = try self.store.appendConst(.{ .int_val = packed_bytes[bi] });
                         }
+                        const elem_start: u32 = @intCast(self.store.const_elements.items.len);
+                        try self.store.const_elements.appendSlice(self.allocator, byte_indices);
+                        return .{
+                            .aggregate = .{
+                                .type_id = res_ty,
+                                .elem_start = elem_start,
+                                .elem_len = @intCast(array_bf_len),
+                            },
+                        };
                     }
-                    return .{ .int_val = @bitCast(final_u128) };
+                    return .{ .int_val = self.signExtendBitFieldTemplate(unwrapped_res, packed_bits) };
                 }
 
                 var elem_indices = try self.allocator.alloc(u32, total_f);
@@ -24238,18 +30208,58 @@ const HirLowerer = struct {
         const member_ord: u32 = @intCast(idx_val.int_val);
 
         var target_nominal_ty: TypeId = .err_ty;
+        var encoded_var_sym: SymbolIndex = .none;
         switch (id_val) {
             .int_val => |raw_id| {
                 if (raw_id >= 0 and raw_id <= std.math.maxInt(u32)) {
-                    target_nominal_ty = TypeId.fromInt(@intCast(raw_id));
+                    const raw_u32: u32 = @intCast(raw_id);
+                    if ((raw_u32 & 0x8000_0000) != 0) {
+                        encoded_var_sym = SymbolIndex.fromInt(raw_u32 & 0x7FFF_FFFF);
+                    } else if (raw_u32 != 0) {
+                        target_nominal_ty = TypeId.fromInt(raw_u32);
+                    }
+                }
+            },
+            .aggregate => |agg| {
+                if (agg.elem_len == 1 and agg.elem_start < self.store.const_elements.items.len) {
+                    const inner_c = self.store.const_pool.items[self.store.const_elements.items[agg.elem_start]];
+                    if (inner_c == .int_val and inner_c.int_val >= 0 and inner_c.int_val <= std.math.maxInt(u32)) {
+                        const raw_u32: u32 = @intCast(inner_c.int_val);
+                        if ((raw_u32 & 0x8000_0000) != 0) {
+                            encoded_var_sym = SymbolIndex.fromInt(raw_u32 & 0x7FFF_FFFF);
+                        } else if (raw_u32 != 0) {
+                            target_nominal_ty = TypeId.fromInt(raw_u32);
+                        }
+                    }
                 }
             },
             .type_info_mirror => |ti| target_nominal_ty = ti.reflected_ty,
-            .field_info_mirror => |fi| target_nominal_ty = fi.owner_ty,
+            .field_info_mirror => |fi| {
+                if (!fi.variant_sym_idx.isNone()) {
+                    encoded_var_sym = fi.variant_sym_idx;
+                } else {
+                    target_nominal_ty = fi.owner_ty;
+                }
+            },
             .variant_info_mirror => |vi| target_nominal_ty = vi.owner_ty,
             else => {},
         }
-        if (target_nominal_ty.isError()) return null;
+        if (!encoded_var_sym.isNone()) {
+            return self.evalFieldAttrLookupWithVariantSym(
+                schema_ty,
+                .err_ty,
+                encoded_var_sym,
+                member_ord,
+                expected_ty,
+            );
+        }
+        if (target_nominal_ty.isError()) {
+            const opt_ty = if (!expected_ty.isError())
+                self.concreteType(expected_ty)
+            else
+                try self.pool.internOptional(schema_ty);
+            return .{ .variant = .{ .type_id = opt_ty, .tag_ordinal = 0, .payload_const_idx = NONE_U32 } };
+        }
         return self.evalFieldAttrLookupDirect(schema_ty, target_nominal_ty, member_ord, expected_ty);
     }
 
@@ -24283,6 +30293,145 @@ const HirLowerer = struct {
         };
     }
 
+    /// Resolves the `field_ord`-th CFG-enabled `.field_sym` inside struct-variant symbol `raw_var_sym_idx`.
+    fn lookupVariantFieldSymByOrdinal(
+        self: *const HirLowerer,
+        raw_var_sym_idx: SymbolIndex,
+        field_ord: u32,
+    ) ?SymbolIndex {
+        if (raw_var_sym_idx.isNone() or raw_var_sym_idx.asInt() >= self.sym_table.symbols.items.len) return null;
+        var live_var_idx = raw_var_sym_idx;
+        const raw_def = self.sym_table.getSymbol(live_var_idx).def_id;
+        if (!raw_def.isNone()) {
+            if (self.sym_table.def_to_symbol.get(raw_def.asInt())) |live_idx| {
+                live_var_idx = live_idx;
+            }
+        }
+        const var_sym = self.sym_table.getSymbol(live_var_idx).*;
+        if (var_sym.target_scope.isNone()) return null;
+        var cur_ord: u32 = 0;
+        for (self.sym_table.getScopeMembers(var_sym.target_scope)) |mem_idx| {
+            if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+            if (self.sym_table.getSymbol(mem_idx).kind != .field_sym) continue;
+            if (cur_ord == field_ord) return mem_idx;
+            cur_ord += 1;
+        }
+        return null;
+    }
+
+    /// Builds a `ComptimeValue.aggregate` containing `.field_info_mirror` items for `VariantInfo.fields` (`ADR-26C`).
+    fn buildVariantFieldsMirrorAggregate(
+        self: *HirLowerer,
+        owner_enum_ty: TypeId,
+        variant_ordinal: u32,
+        raw_payload_ty: TypeId,
+    ) anyerror!?ComptimeValue {
+        const target_enum_ty = self.pool.unwrapUnderlyingType(self.unwrapRefType(owner_enum_ty));
+        const enum_rec = self.pool.getNode(target_enum_ty);
+        if (enum_rec.tag != .enum_ty) return null;
+        const enum_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(enum_rec.rhs)).*;
+        const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, target_enum_ty);
+        const concrete_pay = self.concreteType(
+            try nom_subst.applyMut(self.allocator, self.pool, raw_payload_ty),
+        );
+        const unw_pay = self.pool.unwrapUnderlyingType(concrete_pay);
+        const var_sym_opt = self.lookupMemberSymByOrdinal(target_enum_ty, variant_ordinal, .enum_variant_sym);
+
+        var elem_consts: std.ArrayListUnmanaged(u32) = .empty;
+        defer elem_consts.deinit(self.allocator);
+
+        if (var_sym_opt) |var_sym_idx| {
+            const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
+            if (!var_sym.target_scope.isNone()) {
+                var f_ord: u32 = 0;
+                for (self.sym_table.getScopeMembers(var_sym.target_scope)) |f_idx| {
+                    const f_sym = self.sym_table.getSymbol(f_idx).*;
+                    if (f_sym.kind != .field_sym or !self.isSymbolCfgEnabled(f_idx)) continue;
+                    const f_ty = self.concreteType(
+                        try nom_subst.applyMut(self.allocator, self.pool, f_sym.type_id),
+                    );
+                    const f_off: u64 = if (self.pool.getTag(unw_pay) == .tuple_ty)
+                        (type_system.computeTupleElemOffset(
+                            self.pool,
+                            self.sym_table,
+                            unw_pay,
+                            f_ord,
+                            self.store.target_layout,
+                        ) orelse 0)
+                    else
+                        0;
+                    const c_idx = try self.store.appendConst(.{
+                        .field_info_mirror = .{
+                            .owner_ty = target_enum_ty,
+                            .owner_def_id = enum_sym.def_id,
+                            .field_ordinal = f_ord,
+                            .field_name = f_sym.name,
+                            .field_ty = f_ty,
+                            .byte_offset = f_off,
+                            .variant_sym_idx = var_sym_idx,
+                        },
+                    });
+                    try elem_consts.append(self.allocator, c_idx);
+                    f_ord += 1;
+                }
+            } else if (unw_pay != .unit_ty) {
+                const arity = self.countVariantPayloadFieldArity(var_sym_idx);
+                if (arity <= 1) {
+                    const zero_name = try self.interner.intern("0");
+                    const c_idx = try self.store.appendConst(.{
+                        .field_info_mirror = .{
+                            .owner_ty = .err_ty,
+                            .owner_def_id = .NONE,
+                            .field_ordinal = 0,
+                            .field_name = zero_name,
+                            .field_ty = concrete_pay,
+                            .byte_offset = 0,
+                            .variant_sym_idx = .none,
+                        },
+                    });
+                    try elem_consts.append(self.allocator, c_idx);
+                } else {
+                    const tup_elems = self.pool.getTupleElements(unw_pay);
+                    for (tup_elems, 0..) |raw_el_ty, ti| {
+                        var idx_buf: [16]u8 = undefined;
+                        const idx_slice = std.fmt.bufPrint(&idx_buf, "{d}", .{ti}) catch "0";
+                        const idx_name = try self.interner.intern(idx_slice);
+                        const el_ty = self.concreteType(TypeId.fromInt(raw_el_ty));
+                        const el_off = type_system.computeTupleElemOffset(
+                            self.pool,
+                            self.sym_table,
+                            unw_pay,
+                            @intCast(ti),
+                            self.store.target_layout,
+                        ) orelse 0;
+                        const c_idx = try self.store.appendConst(.{
+                            .field_info_mirror = .{
+                                .owner_ty = .err_ty,
+                                .owner_def_id = .NONE,
+                                .field_ordinal = @intCast(ti),
+                                .field_name = idx_name,
+                                .field_ty = el_ty,
+                                .byte_offset = el_off,
+                                .variant_sym_idx = .none,
+                            },
+                        });
+                        try elem_consts.append(self.allocator, c_idx);
+                    }
+                }
+            }
+        }
+
+        const elem_start: u32 = @intCast(self.store.const_elements.items.len);
+        try self.store.const_elements.appendSlice(self.allocator, elem_consts.items);
+        const slice_ty = try self.pool.internSlice(self.lookupCxMetaMirrorType("FieldInfo"), false);
+        return .{
+            .aggregate = .{
+                .type_id = slice_ty,
+                .elem_start = elem_start,
+                .elem_len = @intCast(elem_consts.items.len),
+            },
+        };
+    }
     /// Resolves the `member_ord`-th CFG-enabled member of kind `want_kind` on `owner_ty`.
     fn lookupMemberSymByOrdinal(
         self: *const HirLowerer,
@@ -24403,7 +30552,7 @@ const HirLowerer = struct {
     /// Evaluates `TypeInfo.kind` into a `ComptimeValue.variant` of `cx.meta.TypeKind` (`STD-04` Trap 1C).
     fn evalTypeInfoKindComptime(self: *HirLowerer, reflected_ty: TypeId) anyerror!?ComptimeValue {
         const type_kind_ty = self.lookupCxMetaMirrorType("TypeKind");
-        const meta_id_ty = self.lookupCxMetaMirrorType("MetaId");
+        const meta_id_ty = self.lookupCxMetaMirrorType("MetaTypeId");
         const unw = self.pool.unwrapUnderlyingType(reflected_ty);
         if (primKindOrdinalForType(unw)) |prim_ord| {
             const prim_val_idx = try self.store.appendConst(.{
@@ -24518,38 +30667,71 @@ const HirLowerer = struct {
         member_ord: u32,
         expected_ty: TypeId,
     ) anyerror!?ComptimeValue {
-        const unwrapped_nom = self.pool.unwrapUnderlyingType(self.unwrapRefType(target_nominal_ty));
-        const nom_node = self.pool.getNode(unwrapped_nom);
-        if (nom_node.tag != .struct_ty and nom_node.tag != .enum_ty and
-            nom_node.tag != .union_ty and nom_node.tag != .bit_field_ty)
-        {
-            return null;
-        }
-        var nom_sym_idx = SymbolIndex.fromInt(nom_node.rhs);
-        if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < self.sym_table.symbols.items.len) {
-            const raw_def = self.sym_table.getSymbol(nom_sym_idx).def_id;
-            if (!raw_def.isNone()) {
-                if (self.sym_table.def_to_symbol.get(raw_def.asInt())) |live_idx| {
-                    nom_sym_idx = live_idx;
+        return self.evalFieldAttrLookupWithVariantSym(
+            schema_ty,
+            target_nominal_ty,
+            .none,
+            member_ord,
+            expected_ty,
+        );
+    }
+
+    /// Evaluates attribute metadata lookup on a nominal container/member or struct-variant field (`variant_sym_idx`).
+    fn evalFieldAttrLookupWithVariantSym(
+        self: *HirLowerer,
+        schema_ty: TypeId,
+        target_nominal_ty: TypeId,
+        variant_sym_idx: SymbolIndex,
+        member_ord: u32,
+        expected_ty: TypeId,
+    ) anyerror!?ComptimeValue {
+        var nom_def_id: DefId = .NONE;
+        var target_member_sym: SymbolIndex = .none;
+        if (!variant_sym_idx.isNone()) {
+            if (self.lookupVariantFieldSymByOrdinal(variant_sym_idx, member_ord)) |vf_idx| {
+                target_member_sym = vf_idx;
+                nom_def_id = self.sym_table.getSymbol(vf_idx).owner_def_id;
+                if (nom_def_id.isNone() and !target_nominal_ty.isError()) {
+                    const unw_enum = self.pool.unwrapUnderlyingType(self.unwrapRefType(target_nominal_ty));
+                    const enum_node = self.pool.getNode(unw_enum);
+                    if (enum_node.tag == .enum_ty) {
+                        nom_def_id = self.sym_table.getSymbol(SymbolIndex.fromInt(enum_node.rhs)).def_id;
+                    }
                 }
             }
-        }
-        const nom_sym = self.sym_table.getSymbol(nom_sym_idx).*;
-
-        var target_member_sym: SymbolIndex = .none;
-        if (member_ord == CONTAINER_ATTR_ORDINAL) {
-            target_member_sym = nom_sym_idx;
-        } else if (!nom_sym.target_scope.isNone()) {
-            var cur_ord: u32 = 0;
-            for (self.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
-                if (!self.isSymbolCfgEnabled(mem_idx)) continue;
-                const mem_sym = self.sym_table.getSymbol(mem_idx).*;
-                if (mem_sym.kind != .field_sym and mem_sym.kind != .enum_variant_sym) continue;
-                if (cur_ord == member_ord) {
-                    target_member_sym = mem_idx;
-                    break;
+        } else {
+            const unwrapped_nom = self.pool.unwrapUnderlyingType(self.unwrapRefType(target_nominal_ty));
+            const nom_node = self.pool.getNode(unwrapped_nom);
+            if (nom_node.tag != .struct_ty and nom_node.tag != .enum_ty and
+                nom_node.tag != .union_ty and nom_node.tag != .bit_field_ty)
+            {
+                return null;
+            }
+            var nom_sym_idx = SymbolIndex.fromInt(nom_node.rhs);
+            if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                const raw_def = self.sym_table.getSymbol(nom_sym_idx).def_id;
+                if (!raw_def.isNone()) {
+                    if (self.sym_table.def_to_symbol.get(raw_def.asInt())) |live_idx| {
+                        nom_sym_idx = live_idx;
+                    }
                 }
-                cur_ord += 1;
+            }
+            const nom_sym = self.sym_table.getSymbol(nom_sym_idx).*;
+            nom_def_id = nom_sym.def_id;
+            if (member_ord == CONTAINER_ATTR_ORDINAL) {
+                target_member_sym = nom_sym_idx;
+            } else if (!nom_sym.target_scope.isNone()) {
+                var cur_ord: u32 = 0;
+                for (self.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                    if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .field_sym and mem_sym.kind != .enum_variant_sym) continue;
+                    if (cur_ord == member_ord) {
+                        target_member_sym = mem_idx;
+                        break;
+                    }
+                    cur_ord += 1;
+                }
             }
         }
 
@@ -24570,7 +30752,7 @@ const HirLowerer = struct {
         if (!decl_fid.isNone()) {
             if (self.eval_hook.compiler_db) |db| {
                 if (db.getFileAttrInstances(decl_fid) catch null) |file_attrs| {
-                    if (!nom_sym.def_id.isNone() or decl_fid != self.store.file_id or attr_slice.len == 0) {
+                    if (!nom_def_id.isNone() or decl_fid != self.store.file_id or attr_slice.len == 0) {
                         attr_slice = file_attrs;
                     }
                 }
@@ -24693,7 +30875,37 @@ const HirLowerer = struct {
         };
     }
 
-    /// Lightweight fallback resolver for simple primitive/named type AST arguments when `side_tables` is absent.
+    /// Returns `true` if `raw_id` is a valid concrete `InternPool` `TypeId` for `@Type(id)` (`ADR-26C`).
+    fn isValidReifiedPoolTypeId(self: *const HirLowerer, raw_id: u32) bool {
+        if (raw_id < TypeId.first_dynamic.toU32()) {
+            const static_ty = TypeId.fromInt(raw_id);
+            if (static_ty.isSizedPrimitive() or static_ty == .opaque_ty) return true;
+            return switch (static_ty) {
+                .source_loc_ty, .fmt_spec_ty, .fmt_args_ty, .bencher_ty => true,
+                else => false,
+            };
+        }
+        if (raw_id >= self.pool.nodes.len) return false;
+        const cand_ty = TypeId.fromInt(raw_id);
+        if (self.pool.isOutRef(cand_ty)) return false;
+        const node = self.pool.getNode(cand_ty);
+        if (node.flags.has_error or node.flags.has_type_vars) return false;
+        return switch (node.tag) {
+            .primitive => self.pool.isTaskGroupType(cand_ty) or self.pool.isTaskHandleType(cand_ty),
+            .builtin_group,
+            .user_group,
+            .tilde_approx,
+            .trait_ty,
+            .type_param,
+            .associated_ty,
+            .bind_once_group_var,
+            .bind_many_any_var,
+            => false,
+            else => true,
+        };
+    }
+
+    /// Lightweight fallback resolver for type AST arguments (including `@Type(…)` and local `type` aliases) during specialization.
     fn resolveSimpleTypeAstFallback(self: *HirLowerer, type_node_id: NodeIndex) TypeId {
         if (type_node_id.isNone() or type_node_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
         const type_node = self.ast_arena.getNode(type_node_id);
@@ -24720,11 +30932,158 @@ const HirLowerer = struct {
             if (std.mem.eql(u8, lexeme, "never")) return .never_ty;
             if (std.mem.eql(u8, lexeme, "opaque")) return .opaque_ty;
         }
+        if (type_node.tag == .reified_type and type_node.lhs.tag == .node) {
+            if (self.is_in_unspecialized_generic_fn) {
+                self.active_fn_has_reflective_comptime = true;
+                return .err_ty;
+            }
+            const arg_id = NodeIndex.fromInt(type_node.lhs.payload);
+            const id_val_opt = self.tryEvalAstComptime(arg_id, .err_ty) catch null;
+            if (id_val_opt) |id_val| {
+                var raw_tid: ?u32 = null;
+                switch (id_val) {
+                    .int_val => |iv| {
+                        if (iv >= 0 and iv <= std.math.maxInt(u32)) raw_tid = @intCast(iv);
+                    },
+                    .aggregate => |agg| {
+                        if (agg.elem_len == 1 and agg.elem_start < self.store.const_elements.items.len) {
+                            const inner_c = self.store.const_pool.items[
+                                self.store.const_elements.items[agg.elem_start]
+                            ];
+                            if (inner_c == .int_val and inner_c.int_val >= 0 and
+                                inner_c.int_val <= std.math.maxInt(u32))
+                            {
+                                raw_tid = @intCast(inner_c.int_val);
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                if (raw_tid) |tid_u32| {
+                    if (self.isValidReifiedPoolTypeId(tid_u32)) {
+                        return self.concreteType(TypeId.fromInt(tid_u32));
+                    }
+                    self.emitDiagnostic(
+                        .e0523_invalid_comptime_reflection,
+                        self.astSpan(type_node_id),
+                        "invalid or non-reifiable `MetaTypeId` passed to `@Type(…)` (`ADR-26C`)",
+                        "`@Type(…)` only reifies concrete value types minted by `@type_info`",
+                    ) catch {};
+                }
+            }
+            return .err_ty;
+        }
         if (type_node.tag == .named_type and lexeme.len > 0) {
             if (self.interner.lookup(lexeme)) |name_id| {
+                if (self.active_type_aliases.get(name_id.asInt())) |local_alias_ty| {
+                    return self.concreteType(local_alias_ty);
+                }
                 switch (self.sym_table.lookupLexical(self.current_scope, name_id, NamespaceMask.TYPE_ONLY)) {
                     .found => |sym_idx| return self.concreteType(self.sym_table.getSymbol(sym_idx).type_id),
                     else => {},
+                }
+            }
+        }
+        if (type_node.tag == .generic_type and type_node.lhs.tag == .node) {
+            const base_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(type_node.lhs.payload));
+            if (!base_ty.isError()) {
+                const base_unw = self.pool.unwrapUnderlyingType(base_ty);
+                const base_node = self.pool.getNode(base_unw);
+                const arg_nodes = self.getAstExtraSlice(type_node_id, true);
+                if (base_node.tag == .optional_ty and arg_nodes.len == 1) {
+                    const inner = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(arg_nodes[0]));
+                    if (!inner.isError()) return self.pool.internOptional(inner) catch .err_ty;
+                } else if (base_node.tag == .result_ty and arg_nodes.len == 2) {
+                    const ok_t = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(arg_nodes[0]));
+                    const err_t = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(arg_nodes[1]));
+                    if (!ok_t.isError() and !err_t.isError()) {
+                        return self.pool.internResult(ok_t, err_t) catch .err_ty;
+                    }
+                } else if ((base_node.tag == .struct_ty or base_node.tag == .enum_ty or base_node.tag == .union_ty) and
+                    arg_nodes.len > 0)
+                {
+                    const base_sym_idx = SymbolIndex.fromInt(base_node.rhs);
+                    const base_sym = self.sym_table.getSymbol(base_sym_idx).*;
+                    var resolved_gargs: [16]TypeId = undefined;
+                    if (arg_nodes.len <= resolved_gargs.len) {
+                        var all_ok = true;
+                        for (arg_nodes, 0..) |raw_ga, gi| {
+                            const ga_id = NodeIndex.fromInt(raw_ga);
+                            var ga_ty = if (isTypeAstTag(self.ast_arena.getNode(ga_id).tag))
+                                self.resolveSimpleTypeAstFallback(ga_id)
+                            else
+                                .err_ty;
+                            if (ga_ty.isError()) {
+                                if (self.tryEvalAstComptime(ga_id, .usize_ty) catch null) |ct_ga| {
+                                    if (ct_ga == .int_val and ct_ga.int_val >= 0) {
+                                        ga_ty = self.pool.internConstIntArg(ct_ga.int_val) catch .err_ty;
+                                    }
+                                }
+                            }
+                            if (ga_ty.isError()) {
+                                all_ok = false;
+                                break;
+                            }
+                            resolved_gargs[gi] = self.concreteType(ga_ty);
+                        }
+                        if (all_ok) {
+                            var total_garg_len: usize = arg_nodes.len;
+                            if (self.side_tables) |tables| {
+                                const rec_ty = tables.getNodeType(type_node_id);
+                                if (!rec_ty.isError()) {
+                                    const rec_gargs = self.pool.getGenericTypeArgs(rec_ty);
+                                    if (rec_gargs.len > total_garg_len and rec_gargs.len <= resolved_gargs.len) {
+                                        for (total_garg_len..rec_gargs.len) |di| {
+                                            resolved_gargs[di] = self.concreteType(TypeId.fromInt(rec_gargs[di]));
+                                        }
+                                        total_garg_len = rec_gargs.len;
+                                    }
+                                }
+                            }
+                            var args_all_copy = base_node.flags.is_copy;
+                            var args_any_drop = base_node.flags.has_drop;
+                            for (resolved_gargs[0..total_garg_len]) |ga| {
+                                const ga_fl = self.pool.getFlags(ga);
+                                if (!ga_fl.is_copy) args_all_copy = false;
+                                if (ga_fl.has_drop) args_any_drop = true;
+                            }
+                            _ = base_sym;
+                            return self.pool.internNominalInstantiation(
+                                base_unw,
+                                resolved_gargs[0..total_garg_len],
+                                args_all_copy,
+                                args_any_drop,
+                            ) catch .err_ty;
+                        }
+                    }
+                }
+            }
+        }
+        if (type_node.tag == .tuple_type) {
+            if (type_node.lhs.tag != .extra or type_node.rhs.tag != .extra or type_node.rhs.payload == 0) {
+                return .unit_ty;
+            }
+            const elem_nodes = self.ast_arena.getExtraSlice(
+                ExtraIndex.fromInt(type_node.lhs.payload),
+                type_node.rhs.payload,
+            );
+            var elem_tys: [32]TypeId = undefined;
+            if (elem_nodes.len <= elem_tys.len) {
+                for (elem_nodes, 0..) |raw_el, ei| {
+                    const el_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(raw_el));
+                    if (el_ty.isError()) return .err_ty;
+                    elem_tys[ei] = el_ty;
+                }
+                return self.pool.internTuple(elem_tys[0..elem_nodes.len]) catch .err_ty;
+            }
+        }
+        if (type_node.tag == .array_type and type_node.lhs.tag == .node and type_node.rhs.tag == .node) {
+            const elem_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(type_node.lhs.payload));
+            if (!elem_ty.isError()) {
+                if (self.tryEvalAstComptime(NodeIndex.fromInt(type_node.rhs.payload), .usize_ty) catch null) |len_cv| {
+                    if (len_cv == .int_val and len_cv.int_val >= 0 and len_cv.int_val <= 0x7FFF_FFFF) {
+                        return self.pool.internArray(elem_ty, @intCast(len_cv.int_val), false) catch .err_ty;
+                    }
                 }
             }
         }
@@ -24815,7 +31174,9 @@ fn isTypeAstTag(tag: AstTag) bool {
         .ptr_type,
         .optional_type,
         .result_type,
-        .refined_type,
+        .assoc_type_arg,
+        .reified_type,
+        .bit_field_subwidth_type,
         .fn_type,
         .closure_type,
         .mode_type,
@@ -25110,6 +31471,43 @@ fn writeTypeNameBounded(
         },
         else => try out_buf.appendSlice(allocator, "<type>"),
     }
+}
+
+/// Returns `true` when `ty` contains an un-devirtualized `Self` `.trait_ty` or unprojected `.assoc_type_ty` placeholder.
+fn typeContainsBareTraitOrAssoc(pool: *const InternPool, ty: TypeId, depth: u32) bool {
+    if (depth >= 16 or ty.isError()) return false;
+    const unw = pool.unwrapUnderlyingType(ty);
+    if (unw.isError() or unw.isPrimitiveOrSentinel()) return false;
+    const node = pool.getNode(unw);
+    return switch (node.tag) {
+        .trait_ty, .associated_ty => true,
+        .dyn_trait_ty => false,
+        .ref_ty,
+        .mut_ref_ty,
+        .raw_ptr_ty,
+        .optional_ty,
+        .slice_ty,
+        .soa_slice_ty,
+        .array_ty,
+        .soa_array_ty,
+        .future_ty,
+        => typeContainsBareTraitOrAssoc(pool, TypeId.fromInt(node.lhs), depth + 1),
+        .result_ty => typeContainsBareTraitOrAssoc(pool, TypeId.fromInt(node.lhs), depth + 1) or
+            typeContainsBareTraitOrAssoc(pool, TypeId.fromInt(node.rhs), depth + 1),
+        .tuple_ty => {
+            for (pool.getTupleElements(unw)) |raw_elem| {
+                if (typeContainsBareTraitOrAssoc(pool, TypeId.fromInt(raw_elem), depth + 1)) return true;
+            }
+            return false;
+        },
+        .struct_ty, .enum_ty, .union_ty => {
+            for (pool.getGenericTypeArgs(unw)) |raw_arg| {
+                if (typeContainsBareTraitOrAssoc(pool, TypeId.fromInt(raw_arg), depth + 1)) return true;
+            }
+            return false;
+        },
+        else => false,
+    };
 }
 
 /// Recursively formats `hir_id` into monochrome indented text for golden snapshot testing.

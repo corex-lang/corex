@@ -243,8 +243,8 @@ const LEGACY_SYNERGY_MODULE_CX: []const u8 =
     \\}
     \\
     \\type HeaderFlags = bit_field u8 {
-    \\    ready: bool | 1;
-    \\    lane: u8 | 7;
+    \\    ready: bool;
+    \\    lane: u8[7];
     \\};
     \\
     \\@repr(C)
@@ -304,7 +304,7 @@ const LEGACY_SYNERGY_MODULE_CX: []const u8 =
     \\    if !is_active {
     \\        let inv_bits = !bit_mask;
     \\        completed = false;
-    \\        return (inv_bits as usize) + (fallback_v as usize) + (deref_num as usize);
+    \\        return (inv_bits as usize) + (fallback_v as% usize) + (deref_num as% usize);
     \\    }
     \\    let .Some(mut unwrapped_v) = maybe_opt else {
     \\        completed = false;
@@ -530,7 +530,7 @@ fn writeSynthetic400LocModule(
             "pub fn func_00(seed_val: i32): i32 {{\n" ++
             "    let pair = SamplePair {{ x_metric: seed_val, y_metric: {d} }};\n" ++
             "    let sum_val = pair.x_metric +% pair.y_metric;\n" ++
-            "    sum_val ^ 3\n" ++
+            "    return sum_val ^ 3;\n" ++
             "}}\n",
         .{ mod_ordinal, @as(usize, (mod_ordinal % 97) + 1) },
     );
@@ -552,7 +552,7 @@ fn writeSynthetic400LocModule(
                 "    }}\n" ++
                 "    let folded_val = acc_val ^ {d};\n" ++
                 "    let prev_val = func_00(folded_val);\n" ++
-                "    prev_val +% 1\n" ++
+                "    return prev_val +% 1;\n" ++
                 "}}\n",
             .{ fn_idx, fn_idx, fn_idx + 11 },
         );
@@ -615,7 +615,7 @@ fn writeSynthetic400LocRootModule(
                 "        total_val -%= summary.flags;\n" ++
                 "    }}\n" ++
                 "    let mixed_val = total_val ^ 5;\n" ++
-                "    mixed_val +% 1\n" ++
+                "    return mixed_val +% 1;\n" ++
                 "}}\n",
             .{ fn_idx, target_mod, fn_idx, target_mod, fn_idx + 1 },
         );

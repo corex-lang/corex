@@ -105,29 +105,29 @@ pub const DEFAULT_MAX_BIN_BYTES: usize = 67_108_864_usize;
 /| Casts `ctx` to `&mut BinSerializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_bin_ser(ctx: *mut opaque, /): (&mut BinSerializerState)!SerdeError {
-    let ptr = ctx as *mut BinSerializerState;
+    let ptr = ctx.cast[BinSerializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Casts `ctx` to `&mut BinDeserializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_bin_de(ctx: *mut opaque, /): (&mut BinDeserializerState)!SerdeError {
-    let ptr = ctx as *mut BinDeserializerState;
+    let ptr = ctx.cast[BinDeserializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Appends `chunk` into `state`'s active sink (`FixedSlice`, `GrowVec`, or `StreamWriter`).
@@ -137,13 +137,13 @@ fn bin_emit_bytes(state: &mut BinSerializerState, chunk: &[u8], /): unit!SerdeEr
     if len == 0_usize {
         return .Ok(());
     }
-    match state.mode {
+    return match state.mode {
         .FixedSlice => {
             if len > state.slice_cap -| state.pos or state.slice_ptr.is_null() {
                 return .Err(
                     SerdeError {
                         kind: .BufferTooSmall,
-                        depth: state.depth as u16,
+                        depth: state.depth as| u16,
                         byte_offset: state.pos,
                         ..
                     },
@@ -187,7 +187,7 @@ fn bin_emit_bytes(state: &mut BinSerializerState, chunk: &[u8], /): unit!SerdeEr
             state.pos += len;
             .Ok(())
         },
-    }
+    };
 }
 
 /| Encodes `val` (`u64`) as canonical 1..=10-byte unsigned LEB128.
@@ -196,7 +196,7 @@ fn bin_emit_leb_u64(state: &mut BinSerializerState, var val: u64, /): unit!Serde
     var buf: [u8; 16] = [0_u8; 16];
     var len = 0_usize;
     while len < 10_usize {
-        let low7 = (val & 0x7F_u64) as u8;
+        let low7 = (val & 0x7F_u64) as% u8;
         val >>= 7_u64;
         if val == 0_u64 {
             buf[len & 15_usize] = low7;
@@ -209,7 +209,7 @@ fn bin_emit_leb_u64(state: &mut BinSerializerState, var val: u64, /): unit!Serde
     let encoded: &[u8] = unsafe {
         @slice_from_raw_parts(buf.as_ptr(), len)
     };
-    bin_emit_bytes(state, encoded)
+    return bin_emit_bytes(state, encoded);
 }
 
 /| Encodes `val` (`u128`) as canonical 1..=19-byte unsigned LEB128.
@@ -218,7 +218,7 @@ fn bin_emit_leb_u128(state: &mut BinSerializerState, var val: u128, /): unit!Ser
     var buf: [u8; 32] = [0_u8; 32];
     var len = 0_usize;
     while len < 19_usize {
-        let low7 = (val & 0x7F_u128) as u8;
+        let low7 = (val & 0x7F_u128) as% u8;
         val >>= 7_u128;
         if val == 0_u128 {
             buf[len & 31_usize] = low7;
@@ -231,79 +231,79 @@ fn bin_emit_leb_u128(state: &mut BinSerializerState, var val: u128, /): unit!Ser
     let encoded: &[u8] = unsafe {
         @slice_from_raw_parts(buf.as_ptr(), len)
     };
-    bin_emit_bytes(state, encoded)
+    return bin_emit_bytes(state, encoded);
 }
 
 /| ZigZag-encodes `val` (`i64`) to `u64` (`0 → 0, -1 → 1, 1 → 2, -2 → 3`).
 fn zigzag_encode_i64(val: i64, /): u64 {
     let bits = @bit_cast[u64](val);
     let sign_mask = @bit_cast[u64](val >> 63);
-    (bits << 1_u64) ^ sign_mask
+    return (bits << 1_u64) ^ sign_mask;
 }
 
 /| ZigZag-decodes `raw` (`u64`) back to two's-complement `i64`.
 fn zigzag_decode_i64(raw: u64, /): i64 {
-    @bit_cast[i64]((raw >> 1_u64) ^ (0_u64 -% (raw & 1_u64)))
+    return @bit_cast[i64]((raw >> 1_u64) ^ (0_u64 -% (raw & 1_u64)));
 }
 
 /| ZigZag-encodes `val` (`i128`) to `u128`.
 fn zigzag_encode_i128(val: i128, /): u128 {
     let bits = @bit_cast[u128](val);
     let sign_mask = @bit_cast[u128](val >> 127);
-    (bits << 1_u128) ^ sign_mask
+    return (bits << 1_u128) ^ sign_mask;
 }
 
 /| ZigZag-decodes `raw` (`u128`) back to two's-complement `i128`.
 fn zigzag_decode_i128(raw: u128, /): i128 {
-    @bit_cast[i128]((raw >> 1_u128) ^ (0_u128 -% (raw & 1_u128)))
+    return @bit_cast[i128]((raw >> 1_u128) ^ (0_u128 -% (raw & 1_u128)));
 }
 
 /| Writes `bool` (`0x00` or `0x01`) into `BinSerializerState`.
 fn bin_ser_write_bool(ctx: *mut opaque, val: bool, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_bytes(state, &[val as u8])
+    return bin_emit_bytes(state, &[val as u8]);
 }
 
 /| Writes ZigZag+LEB128 `i64` into `BinSerializerState`.
 fn bin_ser_write_i64(ctx: *mut opaque, val: i64, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u64(state, zigzag_encode_i64(val))
+    return bin_emit_leb_u64(state, zigzag_encode_i64(val));
 }
 
 /| Writes ZigZag+LEB128 `i128` into `BinSerializerState`.
 fn bin_ser_write_i128(ctx: *mut opaque, val: i128, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u128(state, zigzag_encode_i128(val))
+    return bin_emit_leb_u128(state, zigzag_encode_i128(val));
 }
 
 /| Writes canonical LEB128 `u64` into `BinSerializerState`.
 fn bin_ser_write_u64(ctx: *mut opaque, val: u64, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u64(state, val)
+    return bin_emit_leb_u64(state, val);
 }
 
 /| Writes canonical LEB128 `u128` into `BinSerializerState`.
 fn bin_ser_write_u128(ctx: *mut opaque, val: u128, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u128(state, val)
+    return bin_emit_leb_u128(state, val);
 }
 
 /| Writes 4-byte IEEE-754 Little-Endian `f32` into `BinSerializerState`.
 fn bin_ser_write_f32(ctx: *mut opaque, val: f32, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_bytes(state, &@to_le_bytes(@bit_cast[u32](val)))
+    return bin_emit_bytes(state, &@to_le_bytes(@bit_cast[u32](val)));
 }
 
 /| Writes 8-byte IEEE-754 Little-Endian `f64` into `BinSerializerState`.
 fn bin_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_bytes(state, &@to_le_bytes(@bit_cast[u64](val)))
+    return bin_emit_bytes(state, &@to_le_bytes(@bit_cast[u64](val)));
 }
 
 /| Writes `char` scalar codepoint via LEB128 `u64`.
 fn bin_ser_write_char(ctx: *mut opaque, val: char, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u64(state, (val as u32) as u64)
+    return bin_emit_leb_u64(state, (val as u32) as u64);
 }
 
 /| Writes LEB128 byte length followed by UTF-8 bytes of `val`.
@@ -311,26 +311,26 @@ fn bin_ser_write_str(ctx: *mut opaque, val: str, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
     let raw: &[u8] = val.as_bytes();
     bin_emit_leb_u64(state, raw.len() as u64)?;
-    bin_emit_bytes(state, raw)
+    return bin_emit_bytes(state, raw);
 }
 
 /| Writes LEB128 byte length followed by raw `val` bytes.
 fn bin_ser_write_bytes(ctx: *mut opaque, val: &[u8], /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
     bin_emit_leb_u64(state, val.len() as u64)?;
-    bin_emit_bytes(state, val)
+    return bin_emit_bytes(state, val);
 }
 
 /| Writes `0x00` for `Option.None` / `unit`.
 fn bin_ser_write_none(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_bytes(state, &[0_u8])
+    return bin_emit_bytes(state, &[0_u8]);
 }
 
 /| Writes `0x01` prefix for `Option.Some`.
 fn bin_ser_write_some_begin(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
-    bin_emit_bytes(state, &[1_u8])
+    return bin_emit_bytes(state, &[1_u8]);
 }
 
 /| Pushes container depth and writes known sequence length prefix `len` as LEB128.
@@ -340,7 +340,7 @@ fn bin_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
@@ -349,51 +349,51 @@ fn bin_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
     let known_len: usize = len
         orelse return .Err(SerdeError { kind: .TypeMismatch, byte_offset: state.pos, .. });
     state.depth += 1_u32;
-    bin_emit_leb_u64(state, known_len as u64)
+    return bin_emit_leb_u64(state, known_len as u64);
 }
 
 /| No-op element separator in compact binary mode.
 fn bin_ser_seq_elem(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
     _ = ctx;
     _ = idx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Decrements container depth at sequence end.
 fn bin_ser_seq_end(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
     state.depth -|= 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Pushes container depth and writes known map entry count `len` as LEB128.
 fn bin_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
-    bin_ser_seq_begin(ctx, len)
+    return bin_ser_seq_begin(ctx, len);
 }
 
 /| No-op map key separator in compact binary mode.
 fn bin_ser_map_key(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
     _ = ctx;
     _ = idx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| No-op map key-value separator in compact binary mode.
 fn bin_ser_map_val(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Decrements container depth at map end.
 fn bin_ser_map_end(ctx: *mut opaque, /): unit!SerdeError {
-    bin_ser_seq_end(ctx)
+    return bin_ser_seq_end(ctx);
 }
 
 /| Writes enum unit variant `ordinal` as LEB128.
 fn bin_ser_enum_unit(ctx: *mut opaque, ordinal: u32, name: str, /): unit!SerdeError {
     _ = name;
     let state = as_bin_ser(ctx)?;
-    bin_emit_leb_u64(state, ordinal as u64)
+    return bin_emit_leb_u64(state, ordinal as u64);
 }
 
 /| Pushes depth and writes enum payload variant `ordinal` as LEB128.
@@ -404,21 +404,21 @@ fn bin_ser_enum_newtype_begin(ctx: *mut opaque, ordinal: u32, name: str, /): uni
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
         );
     }
     state.depth += 1_u32;
-    bin_emit_leb_u64(state, ordinal as u64)
+    return bin_emit_leb_u64(state, ordinal as u64);
 }
 
 /| Pops depth after enum payload variant.
 fn bin_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_bin_ser(ctx)?;
     state.depth -|= 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Pushes depth and writes enum struct variant `ordinal` as LEB128.
@@ -430,12 +430,12 @@ fn bin_ser_enum_struct_begin(
     /,
 ): unit!SerdeError {
     _ = len;
-    bin_ser_enum_newtype_begin(ctx, ordinal, name)
+    return bin_ser_enum_newtype_begin(ctx, ordinal, name);
 }
 
 /| Pops depth after enum struct variant.
 fn bin_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
-    bin_ser_enum_newtype_end(ctx)
+    return bin_ser_enum_newtype_end(ctx);
 }
 
 /| Takes `count` contiguous bytes from `state`, failing with `UnexpectedToken` on truncated wire input.
@@ -446,7 +446,7 @@ fn bin_take_bytes(state: &mut BinDeserializerState, count: usize, /): (&[u8])!Se
         return .Err(
             SerdeError {
                 kind: .UnexpectedToken,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
@@ -457,11 +457,11 @@ fn bin_take_bytes(state: &mut BinDeserializerState, count: usize, /): (&[u8])!Se
     if count == 0_usize {
         return .Ok(&[]);
     }
-    .Ok(
+    return .Ok(
         unsafe {
             @slice_from_raw_parts(state.bytes.as_ptr().add(start), count)
         },
-    )
+    );
 }
 
 /| Decodes canonical unsigned LEB128 `u64`, rejecting overlong (`[0x80, 0x00]`) and `> 64`-bit encodings.
@@ -476,7 +476,7 @@ fn bin_read_leb_u64(state: &mut BinDeserializerState, /): u64!SerdeError {
             return .Err(
                 SerdeError {
                     kind: .UnexpectedToken,
-                    depth: state.depth as u16,
+                    depth: state.depth as| u16,
                     byte_offset: state.pos,
                     ..
                 },
@@ -489,7 +489,7 @@ fn bin_read_leb_u64(state: &mut BinDeserializerState, /): u64!SerdeError {
             return .Err(
                 SerdeError {
                     kind: .InvalidNumber,
-                    depth: state.depth as u16,
+                    depth: state.depth as| u16,
                     byte_offset: start_off,
                     ..
                 },
@@ -501,7 +501,7 @@ fn bin_read_leb_u64(state: &mut BinDeserializerState, /): u64!SerdeError {
                 return .Err(
                     SerdeError {
                         kind: .InvalidNumber,
-                        depth: state.depth as u16,
+                        depth: state.depth as| u16,
                         byte_offset: start_off,
                         ..
                     },
@@ -511,9 +511,9 @@ fn bin_read_leb_u64(state: &mut BinDeserializerState, /): u64!SerdeError {
         }
         shift += 7_u32;
     }
-    .Err(
-        SerdeError { kind: .InvalidNumber, depth: state.depth as u16, byte_offset: start_off, .. },
-    )
+    return .Err(
+        SerdeError { kind: .InvalidNumber, depth: state.depth as| u16, byte_offset: start_off, .. },
+    );
 }
 
 /| Decodes canonical unsigned LEB128 `u128`, rejecting overlong and `> 128`-bit encodings.
@@ -528,7 +528,7 @@ fn bin_read_leb_u128(state: &mut BinDeserializerState, /): u128!SerdeError {
             return .Err(
                 SerdeError {
                     kind: .UnexpectedToken,
-                    depth: state.depth as u16,
+                    depth: state.depth as| u16,
                     byte_offset: state.pos,
                     ..
                 },
@@ -541,7 +541,7 @@ fn bin_read_leb_u128(state: &mut BinDeserializerState, /): u128!SerdeError {
             return .Err(
                 SerdeError {
                     kind: .InvalidNumber,
-                    depth: state.depth as u16,
+                    depth: state.depth as| u16,
                     byte_offset: start_off,
                     ..
                 },
@@ -553,7 +553,7 @@ fn bin_read_leb_u128(state: &mut BinDeserializerState, /): u128!SerdeError {
                 return .Err(
                     SerdeError {
                         kind: .InvalidNumber,
-                        depth: state.depth as u16,
+                        depth: state.depth as| u16,
                         byte_offset: start_off,
                         ..
                     },
@@ -563,9 +563,9 @@ fn bin_read_leb_u128(state: &mut BinDeserializerState, /): u128!SerdeError {
         }
         shift += 7_u32;
     }
-    .Err(
-        SerdeError { kind: .InvalidNumber, depth: state.depth as u16, byte_offset: start_off, .. },
-    )
+    return .Err(
+        SerdeError { kind: .InvalidNumber, depth: state.depth as| u16, byte_offset: start_off, .. },
+    );
 }
 
 /| Reads a `bool` (`0x00` or `0x01`), rejecting invalid byte tags `>= 2`.
@@ -575,72 +575,66 @@ fn bin_de_read_bool(ctx: *mut opaque, /): bool!SerdeError {
         return .Err(
             SerdeError {
                 kind: .UnexpectedToken,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
         );
     };
     state.pos += 1_usize;
-    match first_byte {
+    return match first_byte {
         0_u8 => .Ok(false),
         1_u8 => .Ok(true),
         other => .Err(
             SerdeError {
                 kind: .UnexpectedToken,
                 code_aux: other,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos - 1_usize,
                 ..
             },
         ),
-    }
+    };
 }
 
 /| Reads a ZigZag+LEB128 `i64`.
 fn bin_de_read_i64(ctx: *mut opaque, /): i64!SerdeError {
     let state = as_bin_de(ctx)?;
-    .Ok(zigzag_decode_i64(bin_read_leb_u64(state)?))
+    return .Ok(zigzag_decode_i64(bin_read_leb_u64(state)?));
 }
 
 /| Reads a ZigZag+LEB128 `i128`.
 fn bin_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
     let state = as_bin_de(ctx)?;
-    .Ok(zigzag_decode_i128(bin_read_leb_u128(state)?))
+    return .Ok(zigzag_decode_i128(bin_read_leb_u128(state)?));
 }
 
 /| Reads a canonical LEB128 `u64`.
 fn bin_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
-    bin_read_leb_u64(as_bin_de(ctx)?)
+    return bin_read_leb_u64(as_bin_de(ctx)?);
 }
 
 /| Reads a canonical LEB128 `u128`.
 fn bin_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
-    bin_read_leb_u128(as_bin_de(ctx)?)
+    return bin_read_leb_u128(as_bin_de(ctx)?);
 }
 
 /| Reads a 4-byte IEEE-754 Little-Endian `f32`.
-@std_cap_boundary(clears: [unsafe_op])
 fn bin_de_read_f32(ctx: *mut opaque, /): f32!SerdeError {
     let state = as_bin_de(ctx)?;
     let raw: &[u8] = bin_take_bytes(state, 4_usize)?;
-    var arr: [u8; 4] = [0_u8; 4];
-    unsafe {
-        @memcpy(arr.as_mut_ptr() as *mut opaque, raw.as_ptr() as *opaque, 4_usize);
-    }
-    .Ok(@bit_cast[f32](@from_le_bytes[u32](arr)))
+    let bits: u32 = raw.read_le_u32(0_usize)
+        orelse return .Err(SerdeError { kind: .UnexpectedToken, byte_offset: state.pos, .. });
+    return .Ok(@bit_cast[f32](bits));
 }
 
 /| Reads an 8-byte IEEE-754 Little-Endian `f64`.
-@std_cap_boundary(clears: [unsafe_op])
 fn bin_de_read_f64(ctx: *mut opaque, /): f64!SerdeError {
     let state = as_bin_de(ctx)?;
     let raw: &[u8] = bin_take_bytes(state, 8_usize)?;
-    var arr: [u8; 8] = [0_u8; 8];
-    unsafe {
-        @memcpy(arr.as_mut_ptr() as *mut opaque, raw.as_ptr() as *opaque, 8_usize);
-    }
-    .Ok(@bit_cast[f64](@from_le_bytes[u64](arr)))
+    let bits: u64 = raw.read_le_u64(0_usize)
+        orelse return .Err(SerdeError { kind: .UnexpectedToken, byte_offset: state.pos, .. });
+    return .Ok(@bit_cast[f64](bits));
 }
 
 /| Reads a validated Unicode scalar `char`.
@@ -650,10 +644,10 @@ fn bin_de_read_char(ctx: *mut opaque, /): char!SerdeError {
     let cp_u64: u64 = bin_read_leb_u64(state)?;
     let ch: char = char_from_u64_serde(cp_u64) catch |err_val| {
         return .Err(
-            SerdeError { kind: err_val.kind, depth: state.depth as u16, byte_offset: start_off, .. },
+            SerdeError { kind: err_val.kind, depth: state.depth as| u16, byte_offset: start_off, .. },
         );
     };
-    .Ok(ch)
+    return .Ok(ch);
 }
 
 /| Reads a zero-copy UTF-8-validated `str` slice directly from `state.bytes`.
@@ -667,30 +661,30 @@ fn bin_de_read_str(ctx: *mut opaque, /): str!SerdeError {
         return .Err(
             SerdeError {
                 kind: .UnexpectedToken,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: len_off,
                 ..
             },
         );
     }
     let str_off: usize = state.pos;
-    let slice_bytes: &[u8] = bin_take_bytes(state, raw_len_u64 as usize)?;
+    let slice_bytes: &[u8] = bin_take_bytes(state, raw_len_u64 as% usize)?;
     if not is_valid_utf8(slice_bytes) {
         return .Err(
-            SerdeError { kind: .InvalidUtf8, depth: state.depth as u16, byte_offset: str_off, .. },
+            SerdeError { kind: .InvalidUtf8, depth: state.depth as| u16, byte_offset: str_off, .. },
         );
     }
-    .Ok(
+    return .Ok(
         unsafe {
             @str_from_utf8_unchecked(slice_bytes)
         },
-    )
+    );
 }
 
 /| Reads a zero-copy `str` always marked `is_borrowed = true` from wire `bytes`.
 fn bin_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
     let view: str = bin_de_read_str(ctx)?;
-    .Ok((view, true))
+    return .Ok((view, true));
 }
 
 /| Reads a zero-copy `&[u8]` slice after validating `len <= remaining_bytes`.
@@ -703,18 +697,18 @@ fn bin_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
         return .Err(
             SerdeError {
                 kind: .UnexpectedToken,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: len_off,
                 ..
             },
         );
     }
-    bin_take_bytes(state, raw_len_u64 as usize)
+    return bin_take_bytes(state, raw_len_u64 as% usize);
 }
 
 /| Reads 1-byte `Option` tag (`0x00` → `false`, `0x01` → `true`).
 fn bin_de_read_is_some(ctx: *mut opaque, /): bool!SerdeError {
-    bin_de_read_bool(ctx)
+    return bin_de_read_bool(ctx);
 }
 
 /| Opens a sequence/map, strictly bounding `count <= remaining_wire_bytes` for `u64.MAX` OOM immunity.
@@ -724,7 +718,7 @@ fn bin_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
@@ -737,7 +731,7 @@ fn bin_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
         return .Err(
             SerdeError {
                 kind: .PayloadTooLarge,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: len_off,
                 ..
             },
@@ -747,16 +741,16 @@ fn bin_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
         return .Err(
             SerdeError {
                 kind: .UnexpectedToken,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: len_off,
                 ..
             },
         );
     }
-    let count = count_u64 as usize;
+    let count = count_u64 as% usize;
     state.scopes[(state.depth as usize) & 63_usize] = BinReadScope { remaining_items: count };
     state.depth += 1_u32;
-    .Ok(.Some(count))
+    return .Ok(.Some(count));
 }
 
 /| Advances the active scope's remaining item counter.
@@ -770,7 +764,7 @@ fn bin_de_seq_has_next(ctx: *mut opaque, /): bool!SerdeError {
         return .Ok(false);
     }
     state.scopes[top_idx].remaining_items -= 1_usize;
-    .Ok(true)
+    return .Ok(true);
 }
 
 /| Pops the active sequence/map scope after verifying zero unread items remain.
@@ -784,14 +778,14 @@ fn bin_de_seq_end(ctx: *mut opaque, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .TrailingCharacters,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
         );
     }
     state.depth -= 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Opens a map scope with remaining-wire-byte cap.
@@ -802,13 +796,13 @@ fn bin_de_map_next_key(ctx: *mut opaque, /): str?!SerdeError {
     if not bin_de_seq_has_next(ctx)? {
         return .Ok(.None);
     }
-    .Ok(.Some(bin_de_read_str(ctx)?))
+    return .Ok(.Some(bin_de_read_str(ctx)?));
 }
 
 /| No-op map value separator in compact binary mode.
 fn bin_de_map_val(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Reads a compact LEB128 enum variant ordinal (`EnumTag.Index(ord)`).
@@ -818,7 +812,7 @@ fn bin_de_enum_begin(ctx: *mut opaque, /): (EnumTag, bool)!SerdeError {
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.pos,
                 ..
             },
@@ -826,18 +820,18 @@ fn bin_de_enum_begin(ctx: *mut opaque, /): (EnumTag, bool)!SerdeError {
     }
     let start_off: usize = state.pos;
     let ord_u64: u64 = bin_read_leb_u64(state)?;
-    if ord_u64 > (u32.MAX as u64) {
+    let ord: u32 = (ord_u64 as? u32) orelse {
         return .Err(
             SerdeError {
                 kind: .UnknownVariant,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: start_off,
                 ..
             },
         );
-    }
+    };
     state.depth += 1_u32;
-    .Ok((.Index(ord_u64 as u32), true))
+    return .Ok((.Index(ord), true));
 }
 
 /| Pops depth opened by `bin_de_enum_begin`.
@@ -846,15 +840,15 @@ fn bin_de_enum_end(ctx: *mut opaque, has_wrapper: bool, /): unit!SerdeError {
     if has_wrapper {
         state.depth -|= 1_u32;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Self-describing skip is unsupported on schema-less binary wire streams (`TypeMismatch`).
 fn bin_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_bin_de(ctx)?;
-    .Err(
-        SerdeError { kind: .TypeMismatch, depth: state.depth as u16, byte_offset: state.pos, .. },
-    )
+    return .Err(
+        SerdeError { kind: .TypeMismatch, depth: state.depth as| u16, byte_offset: state.pos, .. },
+    );
 }
 
 /| Saves `(pos, depth, top_scope_remaining)` in $O(1)$ for `@serde(untagged: true)` rewind.
@@ -883,7 +877,7 @@ fn bin_de_save_cursor(ctx: *mut opaque, /): usize {
         state.checkpoint_len +%= 1_u32;
         return slot;
     }
-    0_usize
+    return 0_usize;
 }
 
 /| Restores `(pos, depth, top_scope_remaining)` in $O(1)$ from `pos`.
@@ -921,12 +915,12 @@ fn bin_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError {
     let raw_ptr: *mut u8 = arena.alloc_raw(layout) catch {
         return .Err(SerdeError { kind: .BufferTooSmall, byte_offset: state.pos, .. });
     };
-    .Ok(raw_ptr)
+    return .Ok(raw_ptr);
 }
 
 /| Constructs the `SerializerVTable` for `BinSerializerState`.
 fn make_bin_ser_vtable(): SerializerVTable {
-    SerializerVTable {
+    return SerializerVTable {
         format: .Binary,
         write_bool: bin_ser_write_bool,
         write_i64: bin_ser_write_i64,
@@ -952,12 +946,12 @@ fn make_bin_ser_vtable(): SerializerVTable {
         enum_newtype_end: bin_ser_enum_newtype_end,
         enum_struct_begin: bin_ser_enum_struct_begin,
         enum_struct_end: bin_ser_enum_struct_end,
-    }
+    };
 }
 
 /| Constructs the `DeserializerVTable` for `BinDeserializerState`.
 fn make_bin_de_vtable(): DeserializerVTable {
-    DeserializerVTable {
+    return DeserializerVTable {
         format: .Binary,
         read_bool: bin_de_read_bool,
         read_i64: bin_de_read_i64,
@@ -985,7 +979,7 @@ fn make_bin_de_vtable(): DeserializerVTable {
         save_cursor: bin_de_save_cursor,
         restore_cursor: bin_de_restore_cursor,
         alloc_arena: bin_de_alloc_arena,
-    }
+    };
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -996,8 +990,8 @@ pub fn to_slice[T: Serialize](dst: &mut [u8], val: &T, /): (&[u8])!SerdeError {
         mode: .FixedSlice,
         slice_ptr: dst.as_mut_ptr(),
         slice_cap: dst.len(),
-        vec_ptr: @default_init[*mut Vec[u8]](),
-        writer_ptr: @default_init[*mut Writer](),
+        vec_ptr: .null,
+        writer_ptr: .null,
         ..
     };
     let local_vtable: SerializerVTable = make_bin_ser_vtable();
@@ -1010,11 +1004,11 @@ pub fn to_slice[T: Serialize](dst: &mut [u8], val: &T, /): (&[u8])!SerdeError {
     if written_len == 0_usize {
         return .Ok(&[]);
     }
-    .Ok(
+    return .Ok(
         unsafe {
             @slice_from_raw_parts(dst.as_ptr(), written_len)
         },
-    )
+    );
 }
 
 /| Encodes `val` (`&T`) into a newly allocated `Vec[u8]`.
@@ -1022,9 +1016,9 @@ pub fn to_vec[T: Serialize](val: &T, /): Vec[u8]!SerdeError {
     var out_vec = Vec[u8].with_capacity(64_usize);
     var state = BinSerializerState {
         mode: .GrowVec,
-        slice_ptr: @default_init[*mut u8](),
+        slice_ptr: .null,
         vec_ptr: &raw mut out_vec,
-        writer_ptr: @default_init[*mut Writer](),
+        writer_ptr: .null,
         ..
     };
     let local_vtable: SerializerVTable = make_bin_ser_vtable();
@@ -1033,15 +1027,15 @@ pub fn to_vec[T: Serialize](val: &T, /): Vec[u8]!SerdeError {
         vtable: &raw local_vtable,
     };
     serialize_value[T](val, &mut ser)?;
-    .Ok(own out_vec)
+    return .Ok(own out_vec);
 }
 
 /| Streams `val` (`&T`) in compact binary form directly into `out` (`&mut Writer`).
 pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
     var state = BinSerializerState {
         mode: .StreamWriter,
-        slice_ptr: @default_init[*mut u8](),
-        vec_ptr: @default_init[*mut Vec[u8]](),
+        slice_ptr: .null,
+        vec_ptr: .null,
         writer_ptr: &raw mut out.*,
         ..
     };
@@ -1056,7 +1050,7 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
         }
         return .Err(IoError.from_kind(.InvalidData, op: .Write));
     };
-    .Ok(())
+    return .Ok(());
 }
 
 /| Decodes `T` from `bytes` with strict `max_bytes`, `MAX_BIN_DEPTH`, canonical LEB128, and trailing-byte checks.
@@ -1088,5 +1082,5 @@ pub fn from_slice[T: Deserialize](
     if state.pos != bytes.len() {
         return .Err(SerdeError { kind: .TrailingCharacters, byte_offset: state.pos, .. });
     }
-    .Ok(own out_val)
+    return .Ok(own out_val);
 }

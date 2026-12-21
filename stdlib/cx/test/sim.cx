@@ -176,27 +176,6 @@ struct BuggifySiteSlot {
     _pad: [u8; 6] = [0_u8; 6],
 }
 
-/| Typed 8-slot C-ABI `ReactorVTable` binding `SimWorld` to `context.reactor` (`DR-18` §2.1).
-@repr(C)
-struct SimWorldReactorVTable {
-    /| Slot `0`: virtual monotonic nanosecond clock callback.
-    monotonic_ns: (extern "C" fn(*mut opaque): u64)?,
-    /| Slot `1`: virtual Unix-epoch wall clock callback.
-    wall_epoch_ns: (extern "C" fn(*mut opaque): i64)?,
-    /| Slot `2`: deterministic `SimPrng` byte-fill callback.
-    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)?,
-    /| Slot `3`: `SimVfs`, `SimNet`, `SimEnv`, and `SimReactor` I/O submission callback.
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
-    /| Slot `4`: virtual timer and proactor cancellation callback.
-    cancel_io: (extern "C" fn(*mut opaque, u32, u16))?,
-    /| Slot `5`: CQE drain and quiescent virtual-clock advance callback.
-    poll_or_park: (extern "C" fn(*mut opaque, *mut SimCqe, usize, bool): usize)?,
-    /| Slot `6`: cooperative task yield and PCT step budget callback.
-    yield_task: (extern "C" fn(*mut opaque, u8))?,
-    /| Slot `7`: two-phase `should_buggify` fault-injection callback.
-    buggify_gate: (extern "C" fn(*mut opaque, u64, u32): bool)?,
-}
-
 /| Mirror of `cx.fs` `SimPathOpReq` C-ABI request payload (`SIM_OP_FS_OPEN` / `SIM_OP_FS_RENAME_ATOMIC`).
 @repr(C) @derive(Copy)
 struct SimFsPathReq {
@@ -310,7 +289,7 @@ struct SimTaskPrio {
 /| Unified deterministic `Context` simulation world extending `cx.async.SimReactor` (`STD-04` §3.2).
 pub struct SimWorld {
     /| Embedded C-ABI `ReactorVTable` bound to `context.reactor`.
-    vtable: SimWorldReactorVTable,
+    vtable: ReactorVTable,
     /| Underlying `cx.async.SimReactor` handling timers, futexes, loopback pipes, and `CompletionReaper`.
     base: SimReactor,
     /| Master `Xoshiro256**` deterministic pseudo-random stream.
@@ -420,7 +399,7 @@ const SIM_FAULT_ETIMEDOUT: i64 = -110_i64;
 fn rotl64(val: u64, shift: u32, /): u64 {
     let lo_s: u64 = (shift as u64) & 63_u64;
     let hi_s: u64 = (64_u64 -% lo_s) & 63_u64;
-    (val << lo_s) | (val >> hi_s)
+    return (val << lo_s) | (val >> hi_s);
 }
 
 /| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `run_with_seed`).
@@ -428,15 +407,15 @@ fn rotl64(val: u64, shift: u32, /): u64 {
 fn active_sim_world_ptr(): *mut SimWorld {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
-        return @default_init[*mut SimWorld]();
+        return .null;
     }
     let slab_raw: *mut TestHarnessSlab = unsafe {
         hdr_ptr.*.slab_ptr
     };
     if deref_initialized_slab(slab_raw) is .Some(slab) {
-        return slab.active_sim_world as *mut SimWorld;
+        return slab.active_sim_world.cast[SimWorld]();
     }
-    @default_init[*mut SimWorld]()
+    return .null;
 }
 
 /| Installs `world_ptr` as the active thread-local `SimWorld` inside `TestHarnessSlab`.
@@ -458,13 +437,13 @@ fn hash_buggify_loc(loc: SourceLoc, /): u64 {
     }
     hash_val = (hash_val ^ (loc.line as u64)) *% FNV64_PRIME;
     hash_val = (hash_val ^ (loc.col as u64)) *% FNV64_PRIME;
-    if hash_val == 0_u64 => 1_u64 else hash_val
+    return if hash_val == 0_u64 => 1_u64 else hash_val;
 }
 
 /| Pre-allocation telemetry callback enforcing prefix-digest determinism and OOM injection.
 @std_cap_boundary(clears: [unsafe_op])
 fn sim_alloc_event_cb(ctx_raw: *mut opaque, source_kind: u8, cur_seq: u64, byte_len: usize): bool {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return true;
     }
@@ -473,7 +452,7 @@ fn sim_alloc_event_cb(ctx_raw: *mut opaque, source_kind: u8, cur_seq: u64, byte_
     };
     let pre_digest: u64 = world.exec_digest;
     let exp_slice: &[u64] = world.expected_digests.as_slice();
-    let seq_idx = cur_seq as usize;
+    let seq_idx = cur_seq as| usize;
     if not exp_slice.is_empty() and cur_seq <= world.fail_alloc_idx and seq_idx < exp_slice.len() {
         let expected_val: u64 = exp_slice[seq_idx];
         if expected_val != pre_digest and not world.has_digest_mismatch {
@@ -492,39 +471,38 @@ fn sim_alloc_event_cb(ctx_raw: *mut opaque, source_kind: u8, cur_seq: u64, byte_
     if cur_seq == world.fail_alloc_idx {
         return false;
     }
-    if world.cfg.oom_mode == .SwarmProbabilistic
-        and world.fail_alloc_idx != u64.MAX -% 1_u64
-        and world.prng.hit_ppm(50_000_u32) {
-        return false;
-    }
-    true
+    return not (
+        world.cfg.oom_mode == .SwarmProbabilistic
+            and world.fail_alloc_idx != u64.MAX -% 1_u64
+            and world.prng.hit_ppm(50_000_u32)
+    );
 }
 
 /| C-ABI `ReactorVTable.monotonic_ns` (`slot 0`) returning `SimWorld.monotonic_ns`.
 extern "C" fn world_cb_monotonic_ns(ctx_raw: *mut opaque): u64 {
-    let world_ptr = ctx_raw as *SimWorld;
+    let world_ptr = ctx_raw.cast_const().cast[SimWorld]();
     if world_ptr.is_null() {
         return SIM_INITIAL_MONO_NS;
     }
-    unsafe {
+    return unsafe {
         world_ptr.*.monotonic_ns
-    }
+    };
 }
 
-/| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimWorld.wall_ns as i64`.
+/| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimWorld.wall_ns as% i64`.
 extern "C" fn world_cb_wall_epoch_ns(ctx_raw: *mut opaque): i64 {
-    let world_ptr = ctx_raw as *SimWorld;
+    let world_ptr = ctx_raw.cast_const().cast[SimWorld]();
     if world_ptr.is_null() {
-        return SIM_INITIAL_WALL_NS as i64;
+        return SIM_INITIAL_WALL_NS as% i64;
     }
-    unsafe {
-        world_ptr.*.wall_ns as i64
-    }
+    return unsafe {
+        world_ptr.*.wall_ns as% i64
+    };
 }
 
 /| C-ABI `ReactorVTable.fill_rng` (`slot 2`) drawing deterministic bytes from `SimWorld.prng`.
 extern "C" fn world_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len: usize): i32 {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return -1;
     }
@@ -558,12 +536,12 @@ extern "C" fn world_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len:
         }
         offset +%= lane;
     }
-    0
+    return 0;
 }
 
 /| C-ABI `ReactorVTable.submit_io` (`slot 3`) routing `SimVfs`, `SimEnv`, `SimNet`, and `SimReactor` ops.
 extern "C" fn world_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
     }
@@ -578,12 +556,12 @@ extern "C" fn world_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): 
     let sub_ref: &IoSubmission = unsafe {
         &sub_ptr.*
     };
-    world.handle_submit_io(sub_ref)
+    return world.handle_submit_io(sub_ref);
 }
 
 /| C-ABI `ReactorVTable.cancel_io` (`slot 4`) forwarding timer/op cancellation to `SimWorld.base`.
 extern "C" fn world_cb_cancel_io(ctx_raw: *mut opaque, slot_or_timer: u32, gen_tag: u16) {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return;
     }
@@ -595,7 +573,7 @@ extern "C" fn world_cb_cancel_io(ctx_raw: *mut opaque, slot_or_timer: u32, gen_t
     world.fold_digest(0xCA4C_u64, slot_or_timer as u64, gen_tag as u64);
     let base_reactor: Reactor = world.base.as_reactor();
     let base_ctx: ReactorCtx = world.base.as_reactor_ctx();
-    let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+    let base_vt = base_reactor.vtable;
     if not base_vt.is_null() {
         let cancel_opt = unsafe {
             base_vt.*.cancel_io
@@ -613,7 +591,7 @@ extern "C" fn world_cb_poll_or_park(
     cqes_cap: usize,
     is_blocking: bool,
 ): usize {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return 0_usize;
     }
@@ -625,7 +603,7 @@ extern "C" fn world_cb_poll_or_park(
     world.base.advance_to(world.monotonic_ns);
     let base_reactor: Reactor = world.base.as_reactor();
     let base_ctx: ReactorCtx = world.base.as_reactor_ctx();
-    let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+    let base_vt = base_reactor.vtable;
     var count: usize = 0;
     if not base_vt.is_null() {
         let poll_opt = unsafe {
@@ -642,12 +620,12 @@ extern "C" fn world_cb_poll_or_park(
         world.wall_ns +|= delta;
     }
     world.fold_digest(0x9011_u64, count as u64, if is_blocking => 1_u64 else 0_u64);
-    count
+    return count;
 }
 
 /| C-ABI `ReactorVTable.yield_task` (`slot 6`) tracking cooperative reschedule steps against `max_steps`.
 extern "C" fn world_cb_yield_task(ctx_raw: *mut opaque, reason_tag: u8) {
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return;
     }
@@ -666,7 +644,7 @@ extern "C" fn world_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_p
     if prob_ppm == 0_u32 {
         return false;
     }
-    let world_ptr = ctx_raw as *mut SimWorld;
+    let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
         return false;
     }
@@ -675,7 +653,7 @@ extern "C" fn world_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_p
     };
     let fired: bool = world.eval_two_phase_buggify(site_hash, prob_ppm);
     world.fold_digest(0xB066_1F70_u64, site_hash, if fired => 1_u64 else 0_u64);
-    fired
+    return fired;
 }
 
 /| Copies `src` bytes into raw destination `dst_ptr[0..dst_cap]` and returns bytes copied.
@@ -688,7 +666,7 @@ fn copy_bytes_to_raw(dst_ptr: *mut u8, dst_cap: usize, src: &[u8], /): usize {
     unsafe {
         @memcpy(dst_ptr as *mut opaque, src.as_ptr() as *opaque, n);
     }
-    n
+    return n;
 }
 
 /| Borrows a raw `(ptr, len)` byte pair as `&[u8]` (`&[]` when `ptr` is null or `len == 0`).
@@ -697,9 +675,9 @@ fn raw_bytes_view(ptr: *u8, len: usize, /): &[u8] {
     if ptr.is_null() or len == 0_usize {
         return &[];
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(ptr, len)
-    }
+    };
 }
 
 /| Executes a single `SimWorld` pass and returns `(final_digest, alloc_count, prefix_digests)` or `SimViolation`.
@@ -764,8 +742,8 @@ fn execute_single_sim_pass(
     if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or unclosed_fds != 0_u32 {
         return .Err(
             .LinearOrMemoryLeak {
-                live_system_blocks: stats.live_system_blocks as usize,
-                live_arena_slabs: stats.live_arena_slabs as usize,
+                live_system_blocks: stats.live_system_blocks as| usize,
+                live_arena_slabs: stats.live_arena_slabs as| usize,
                 unclosed_fds,
             },
         );
@@ -775,7 +753,7 @@ fn execute_single_sim_pass(
     var captured_prefixes = Vec[u64].with_capacity(world.prefix_digests.len());
     captured_prefixes.extend_from_slice(world.prefix_digests.as_slice());
     exit_alloc_exempt();
-    .Ok((world.exec_digest, stats.alloc_seq, own captured_prefixes))
+    return .Ok((world.exec_digest, stats.alloc_seq, own captured_prefixes));
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -797,10 +775,10 @@ impl SimPrng {
         if words[0] == 0_u64 and words[1] == 0_u64 and words[2] == 0_u64 and words[3] == 0_u64 {
             words[0] = 1_u64;
         }
-        SimPrng {
+        return SimPrng {
             state: words,
             draw_count: 0_u64,
-        }
+        };
     }
 
     /| Advances `self` by one `Xoshiro256**` step and returns the 64-bit pseudo-random output.
@@ -815,7 +793,7 @@ impl SimPrng {
         self.state[0] ^= self.state[3];
         self.state[2] ^= shifted;
         self.state[3] = rotl64(self.state[3], 45_u32);
-        result
+        return result;
     }
 
     /| Returns `true` with probability `prob_ppm / 1,000,000` (`0 → false`, `>= 1,000,000 → true`).
@@ -827,7 +805,7 @@ impl SimPrng {
         if prob_ppm >= 1_000_000_u32 {
             return true;
         }
-        (self.next_u64() % 1_000_000_u64) < (prob_ppm as u64)
+        return (self.next_u64() % 1_000_000_u64) < (prob_ppm as u64);
     }
 
     /| Draws a deterministic integer in `0..bound` (`0` when `bound <= 1`).
@@ -839,7 +817,7 @@ impl SimPrng {
         if bound == 1_u64 {
             return 0_u64;
         }
-        self.next_u64() % bound
+        return self.next_u64() % bound;
     }
 }
 
@@ -880,8 +858,8 @@ impl SimWorld {
         }
         var norm_cfg: SimConfig = cfg;
         norm_cfg.pct_depth = clamped_depth;
-        SimWorld {
-            vtable: SimWorldReactorVTable {
+        return SimWorld {
+            vtable: ReactorVTable {
                 monotonic_ns: .Some(world_cb_monotonic_ns),
                 wall_epoch_ns: .Some(world_cb_wall_epoch_ns),
                 fill_rng: .Some(world_cb_fill_rng),
@@ -924,19 +902,19 @@ impl SimWorld {
             env_kv_scratch: Vec[SimEnvKvPair].new(),
             env_cwd: own default_cwd,
             buggify_sites: [BuggifySiteSlot { .. }; 64],
-        }
+        };
     }
 
     /| Borrows `self`'s composite `Reactor` vtable capability for `with context.reactor = …`.
     @no_alloc @no_panic
     pub fn as_reactor(&self): Reactor {
-        Reactor { vtable: (&raw self.vtable) as *ReactorVTable }
+        return Reactor { vtable: &raw self.vtable };
     }
 
     /| Borrows `self`'s mutable `ReactorCtx` pointer for `with context.reactor_ctx = …`.
     @no_alloc @no_panic
     pub fn as_reactor_ctx(&mut self): ReactorCtx {
-        ReactorCtx { state: (&raw mut self.*) as *mut opaque }
+        return ReactorCtx { state: (&raw mut self.*) as *mut opaque };
     }
 
     /| Mutably borrows the underlying `cx.async.SimReactor`.
@@ -958,10 +936,10 @@ impl SimWorld {
     pub fn spawn_task(&mut self, task_id: u32, /) {
         enter_alloc_exempt();
         defer exit_alloc_exempt();
-        let initial_prio: i32 = (self.cfg.pct_depth as i32) + (self.task_prios.len() as i32);
+        let initial_prio: i32 = (self.cfg.pct_depth as i32) +| (self.task_prios.len() as| i32);
         self.set_task_prio(task_id, initial_prio);
         self.runnable.push(task_id);
-        self.fold_digest(0x50A4_u64, task_id as u64, initial_prio as u64);
+        self.fold_digest(0x50A4_u64, task_id as u64, (initial_prio as i64) as% u64);
     }
 
     /| Parks `task_id` until `monotonic_ns + delay_ns` inside the deterministic `(deadline_ns, tie_order)` queue.
@@ -1038,7 +1016,7 @@ impl SimWorld {
 
         let run_len: usize = self.runnable.len();
         let chosen_idx: usize = match self.cfg.schedule_mode {
-            .SwarmRandom => self.prng.next_range(run_len as u64) as usize,
+            .SwarmRandom => self.prng.next_range(run_len as u64) as% usize,
             .ExhaustiveDfs => run_len -| 1_usize,
             .Pct => self.pick_highest_pct_index(),
         };
@@ -1050,14 +1028,14 @@ impl SimWorld {
             var d_i: usize = 0;
             while d_i < drop_n and d_i < self.drop_steps.len() {
                 if self.step_count == self.drop_steps[d_i] {
-                    let lowered: i32 = (self.cfg.pct_depth as i32) - 1 - (d_i as i32);
+                    let lowered: i32 = (self.cfg.pct_depth as i32) - 1 - (d_i as% i32);
                     self.set_task_prio(chosen_tid, lowered);
                 }
                 d_i += 1;
             }
         }
         self.fold_digest(0x5CAE_D000_u64, chosen_tid as u64, self.step_count);
-        .Ok(.Some(chosen_tid))
+        return .Ok(.Some(chosen_tid));
     }
 
     /| Counts currently open unclosed `SimVfs` file descriptors and `SimNet` sockets.
@@ -1080,13 +1058,13 @@ impl SimWorld {
             }
             j += 1;
         }
-        count
+        return count;
     }
 
     /| Evaluates FoundationDB-style two-phase `should_buggify` activation and per-hit draw (`DR-18`).
     fn eval_two_phase_buggify(&mut self, site_hash: u64, prob_ppm: u32, /): bool {
         let nz_hash: u64 = if site_hash == 0_u64 => 1_u64 else site_hash;
-        var slot_idx = (nz_hash as usize) & 63_usize;
+        var slot_idx = (nz_hash as% usize) & 63_usize;
         var probes: usize = 0;
         while probes < 64_usize {
             if slot_idx < self.buggify_sites.len() {
@@ -1108,7 +1086,7 @@ impl SimWorld {
             slot_idx = (slot_idx +% 1_usize) & 63_usize;
             probes += 1;
         }
-        self.prng.hit_ppm(prob_ppm)
+        return self.prng.hit_ppm(prob_ppm);
     }
 
     /| Sets or inserts `(task_id, priority)` inside `self.task_prios`.
@@ -1135,7 +1113,7 @@ impl SimWorld {
             }
             i += 1;
         }
-        0
+        return 0;
     }
 
     /| Returns the index in `self.runnable` holding the maximum PCT priority.
@@ -1152,7 +1130,7 @@ impl SimWorld {
             }
             i += 1;
         }
-        best_idx
+        return best_idx;
     }
 
     /| Returns the minimum `deadline_ns` across `self.timers`.
@@ -1166,7 +1144,7 @@ impl SimWorld {
             }
             i += 1;
         }
-        best_ns
+        return best_ns;
     }
 
     /| Removes and returns the minimum `(deadline_ns, tie_order)` timer from `self.timers`.
@@ -1188,7 +1166,12 @@ impl SimWorld {
         if best_idx < self.timers.len() {
             return self.timers.swap_remove(best_idx);
         }
-        SimTimerEvent { deadline_ns: self.monotonic_ns, tie_order: 0_u64, wake_task_id: 0_u32, .. }
+        return SimTimerEvent {
+            deadline_ns: self.monotonic_ns,
+            tie_order: 0_u64,
+            wake_task_id: 0_u32,
+            ..
+        };
     }
 
     /| Dispatches simulated `SIM_OP_*` requests across `SimVfs`, `SimEnv`, `SimNet`, and `SimReactor`.
@@ -1196,10 +1179,10 @@ impl SimWorld {
     fn handle_submit_io(&mut self, sub: &IoSubmission, /): i64 {
         self.fold_digest(
             0x1050_B000_u64 | (sub.kind as u64),
-            sub.fd_or_handle as u64,
+            (sub.fd_or_handle as i64) as% u64,
             sub.offset_or_ns,
         );
-        match sub.kind {
+        return match sub.kind {
             SIM_OP_NOP => 0_i64,
             SIM_OP_SLEEP_NS => {
                 self.monotonic_ns +|= sub.offset_or_ns;
@@ -1228,7 +1211,7 @@ impl SimWorld {
                 sub,
             ),
             _ => self.forward_to_base(sub),
-        }
+        };
     }
 
     /| Forwards `sub` to the underlying `cx.async.SimReactor` and synchronizes virtual clocks.
@@ -1237,7 +1220,7 @@ impl SimWorld {
         self.base.advance_to(self.monotonic_ns);
         let base_reactor: Reactor = self.base.as_reactor();
         let base_ctx: ReactorCtx = self.base.as_reactor_ctx();
-        let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+        let base_vt = base_reactor.vtable;
         if base_vt.is_null() {
             return SIM_UNHANDLED_SENTINEL;
         }
@@ -1254,13 +1237,13 @@ impl SimWorld {
             self.monotonic_ns = base_mono;
             self.wall_ns +|= delta;
         }
-        rc
+        return rc;
     }
 
     /| Handles `SIM_OP_ENV_OP` (`SimEnvSubOp` / `SimEnvPayload` / `SimEnvKvPair`) inside `SimWorld`.
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_env_op(&mut self, sub: &IoSubmission, /): i64 {
-        let pay_ptr = sub.buf_ptr as *mut SimEnvPayload;
+        let pay_ptr = sub.buf_ptr.cast[SimEnvPayload]();
         if pay_ptr.is_null() {
             return SIM_FAULT_EIO;
         }
@@ -1270,7 +1253,7 @@ impl SimWorld {
             &mut pay_ptr.*
         };
         if sub.flags == (SimEnvSubOp.Args as u8) {
-            payload.out_items_ptr = 0 as *SimEnvSlice;
+            payload.out_items_ptr = .null;
             payload.out_count = 0_usize;
             return 0_i64;
         }
@@ -1379,7 +1362,7 @@ impl SimWorld {
         if sub.flags == (SimEnvSubOp.ProcessId as u8) {
             return 4_242_i64;
         }
-        SIM_UNHANDLED_SENTINEL
+        return SIM_UNHANDLED_SENTINEL;
     }
 
     /| Finds an existing `SimVfsInode` index for `path_bytes` (including deleted slots when `include_deleted`).
@@ -1393,7 +1376,7 @@ impl SimWorld {
             }
             i += 1;
         }
-        .None
+        return .None;
     }
 
     /| Ensures an active `SimVfsInode` exists for `path_str` and returns its index.
@@ -1422,7 +1405,7 @@ impl SimWorld {
                 is_deleted: false,
             },
         );
-        new_idx
+        return new_idx;
     }
 
     /| Allocates a virtual `SimVfs` file descriptor (`SIM_VFS_FD_BASE + slot`) for `inode_idx`.
@@ -1454,7 +1437,7 @@ impl SimWorld {
                 is_staged_atomic,
             },
         );
-        (SIM_VFS_FD_BASE + (slot_idx as i32)) as i64
+        return (SIM_VFS_FD_BASE +| (slot_idx as| i32)) as i64;
     }
 
     /| Handles `SIM_OP_FS_OPEN` and `SIM_OP_FS_OP_BENEATH` against `SimVfs`.
@@ -1463,7 +1446,7 @@ impl SimWorld {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
         }
-        let req_ptr = sub.buf_ptr as *SimFsPathReq;
+        let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
         if req_ptr.is_null() {
             return SIM_FAULT_EIO;
         }
@@ -1491,7 +1474,7 @@ impl SimWorld {
         } else {
             return SIM_FAULT_ENOENT;
         };
-        self.alloc_vfs_fd(inode_idx, is_append, false, "")
+        return self.alloc_vfs_fd(inode_idx, is_append, false, "");
     }
 
     /| Handles `SIM_OP_FS_RW` with partial `1..len` read/write slicing and `EIO`/`ENOSPC` injection.
@@ -1501,7 +1484,7 @@ impl SimWorld {
         if raw_slot < 0 {
             return SIM_FAULT_EBADF;
         }
-        let fd_slot = raw_slot as usize;
+        let fd_slot = (raw_slot as isize) as% usize;
         var inode_idx: usize = 0;
         var fd_cursor: usize = 0;
         var is_append = false;
@@ -1514,7 +1497,7 @@ impl SimWorld {
                 return SIM_FAULT_EBADF;
             }
             inode_idx = fds_view[fd_slot].inode_idx;
-            fd_cursor = fds_view[fd_slot].cursor as usize;
+            fd_cursor = fds_view[fd_slot].cursor as| usize;
             is_append = fds_view[fd_slot].is_append;
         }
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
@@ -1532,7 +1515,7 @@ impl SimWorld {
             if sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
                 return SIM_FAULT_ENOSPC;
             }
-            let target_len = sub.offset_or_ns as usize;
+            let target_len = sub.offset_or_ns as| usize;
             if target_len > MAX_SIM_VFS_FILE_BYTES {
                 return SIM_FAULT_ENOSPC;
             }
@@ -1561,7 +1544,7 @@ impl SimWorld {
         if eff_len > 1_usize
             and self.vfs_partial_rw_ppm > 0_u32
             and self.prng.hit_ppm(self.vfs_partial_rw_ppm) {
-            eff_len = (self.prng.next_range(eff_len as u64) as usize) +% 1_usize;
+            eff_len = (self.prng.next_range(eff_len as u64) as% usize) +% 1_usize;
             if eff_len > req_len {
                 eff_len = req_len;
             }
@@ -1572,7 +1555,7 @@ impl SimWorld {
             if sub.flags == 2_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
                 return 0_i64;
             }
-            let start_off: usize = if sub.flags == 2_u8 => sub.offset_or_ns as usize else fd_cursor;
+            let start_off: usize = if sub.flags == 2_u8 => sub.offset_or_ns as| usize else fd_cursor;
             let inodes_ref: &[SimVfsInode] = self.vfs_inodes.as_slice();
             if inode_idx >= inodes_ref.len() {
                 return SIM_FAULT_EBADF;
@@ -1598,7 +1581,7 @@ impl SimWorld {
                     fds_mut[fd_slot].cursor = (start_off +% to_copy) as u64;
                 }
             }
-            return to_copy as i64;
+            return to_copy as| i64;
         }
 
         // Write (`1` sequential, `3` positional `pwrite`):
@@ -1613,7 +1596,7 @@ impl SimWorld {
         if sub.flags == 3_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
             return SIM_FAULT_ENOSPC;
         }
-        let write_off: usize = if sub.flags == 3_u8 => sub.offset_or_ns as usize
+        let write_off: usize = if sub.flags == 3_u8 => sub.offset_or_ns as| usize
             else if is_append => cur_len
             else fd_cursor;
         if write_off > MAX_SIM_VFS_FILE_BYTES
@@ -1649,7 +1632,7 @@ impl SimWorld {
                 fds_mut[fd_slot].cursor = end_off as u64;
             }
         }
-        src_bytes.len() as i64
+        return src_bytes.len() as| i64;
     }
 
     /| Handles `SIM_OP_FS_SEEK` (`0 = Start`, `1 = Current`, `2 = End`) on `SimVfs` descriptors.
@@ -1658,7 +1641,7 @@ impl SimWorld {
         if raw_slot < 0 {
             return SIM_FAULT_EBADF;
         }
-        let fd_slot = raw_slot as usize;
+        let fd_slot = (raw_slot as isize) as% usize;
         var inode_idx: usize = 0;
         var cur_pos: i64 = 0;
         {
@@ -1670,17 +1653,17 @@ impl SimWorld {
                 return SIM_FAULT_EBADF;
             }
             inode_idx = fds_view[fd_slot].inode_idx;
-            cur_pos = fds_view[fd_slot].cursor as i64;
+            cur_pos = fds_view[fd_slot].cursor as| i64;
         }
         var file_len: i64 = 0;
         {
             let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
             if inode_idx < inodes_view.len() {
-                file_len = inodes_view[inode_idx].unflushed_page_cache.len() as i64;
+                file_len = inodes_view[inode_idx].unflushed_page_cache.len() as| i64;
             }
         }
         let next_pos: i64 = match sub.flags {
-            0_u8 => sub.offset_or_ns as i64,
+            0_u8 => sub.offset_or_ns as% i64,
             1_u8 => cur_pos +% @bit_cast[i64](sub.offset_or_ns),
             _ => file_len +% @bit_cast[i64](sub.offset_or_ns),
         };
@@ -1689,9 +1672,9 @@ impl SimWorld {
         }
         let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
         if fd_slot < fds_mut.len() {
-            fds_mut[fd_slot].cursor = next_pos as u64;
+            fds_mut[fd_slot].cursor = next_pos as% u64;
         }
-        next_pos
+        return next_pos;
     }
 
     /| Handles `SIM_OP_FS_SYNC`: commits `unflushed_page_cache → synced_bytes` when `mode >= CrashSafe`.
@@ -1706,7 +1689,7 @@ impl SimWorld {
             }
             return 0_i64;
         }
-        let fd_slot = raw_slot as usize;
+        let fd_slot = (raw_slot as isize) as% usize;
         var inode_idx: usize = 0;
         {
             let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
@@ -1734,7 +1717,7 @@ impl SimWorld {
                 inodes_mut[inode_idx].has_unflushed = false;
             }
         }
-        0_i64
+        return 0_i64;
     }
 
     /| Handles `SIM_OP_FS_STAT` on `SimVfs` descriptors, populating `Metadata.size`.
@@ -1744,7 +1727,7 @@ impl SimWorld {
         if raw_slot < 0 {
             return SIM_FAULT_EBADF;
         }
-        let fd_slot = raw_slot as usize;
+        let fd_slot = (raw_slot as isize) as% usize;
         var inode_idx: usize = 0;
         {
             let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
@@ -1761,7 +1744,7 @@ impl SimWorld {
             return SIM_FAULT_EBADF;
         }
         if sub.flags == 0_u8 and (sub.buf_len as usize) >= @size_of[Metadata]() {
-            let meta_ptr = sub.buf_ptr as *mut Metadata;
+            let meta_ptr = sub.buf_ptr.cast[Metadata]();
             if not meta_ptr.is_null() {
                 let size_val = inodes_view[inode_idx].unflushed_page_cache.len() as u64;
                 unsafe {
@@ -1770,13 +1753,13 @@ impl SimWorld {
                 }
             }
         }
-        0_i64
+        return 0_i64;
     }
 
     /| Closes a `SimVfs` or `SimReactor` descriptor on `SIM_OP_FS_CLOSE`.
     fn handle_sim_fs_close(&mut self, fd_val: i32, /): i64 {
         if fd_val >= SIM_VFS_FD_BASE {
-            let fd_slot = (fd_val - SIM_VFS_FD_BASE) as usize;
+            let fd_slot = ((fd_val - SIM_VFS_FD_BASE) as isize) as% usize;
             {
                 let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
                 if fd_slot >= fds_view.len() {
@@ -1798,11 +1781,11 @@ impl SimWorld {
             worker_id: 0_u16,
             fd_or_handle: fd_val,
             offset_or_ns: 0_u64,
-            buf_ptr: @default_init[*mut u8](),
+            buf_ptr: .null,
             buf_len: 0_u32,
             slot_index: 0_u32,
         };
-        self.forward_to_base(&close_sub)
+        return self.forward_to_base(&close_sub);
     }
 
     /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`).
@@ -1813,7 +1796,7 @@ impl SimWorld {
             if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
                 return SIM_FAULT_EIO;
             }
-            let req_ptr = sub.buf_ptr as *SimFsPathReq;
+            let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
             if req_ptr.is_null() {
                 return SIM_FAULT_EIO;
             }
@@ -1832,8 +1815,8 @@ impl SimWorld {
             if raw_slot < 0 {
                 return SIM_FAULT_EBADF;
             }
-            let fd_slot = raw_slot as usize;
-            let req_ptr = sub.buf_ptr as *SimFsPathReq;
+            let fd_slot = (raw_slot as isize) as% usize;
+            let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
             var durability_mode = 1_u32;
             if not req_ptr.is_null() {
                 durability_mode = unsafe {
@@ -1904,7 +1887,7 @@ impl SimWorld {
             if raw_slot < 0 {
                 return SIM_FAULT_EBADF;
             }
-            let fd_slot = raw_slot as usize;
+            let fd_slot = (raw_slot as isize) as% usize;
             var rm_inode: usize = 0;
             {
                 let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
@@ -1931,13 +1914,13 @@ impl SimWorld {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
         }
-        0_i64
+        return 0_i64;
     }
 
     /| Handles `SIM_OP_FS_RESOLVE` by returning normalized virtual path bytes.
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_fs_resolve(&mut self, sub: &IoSubmission, /): i64 {
-        let req_ptr = sub.buf_ptr as *mut SimFsResolveReq;
+        let req_ptr = sub.buf_ptr.cast[SimFsResolveReq]();
         if req_ptr.is_null() {
             return SIM_FAULT_EIO;
         }
@@ -1946,7 +1929,7 @@ impl SimWorld {
         };
         let in_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
         req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, in_bytes);
-        0_i64
+        return 0_i64;
     }
 
     /| Handles `SIM_OP_FS_MMAP` by returning a borrowed slice into the inode's page cache.
@@ -1956,7 +1939,7 @@ impl SimWorld {
         if raw_slot < 0 {
             return SIM_FAULT_EBADF;
         }
-        let fd_slot = raw_slot as usize;
+        let fd_slot = (raw_slot as isize) as% usize;
         var inode_idx: usize = 0;
         {
             let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
@@ -1972,7 +1955,7 @@ impl SimWorld {
         if inode_idx >= inodes_view.len() {
             return SIM_FAULT_EBADF;
         }
-        let req_ptr = sub.buf_ptr as *mut SimFsMmapReq;
+        let req_ptr = sub.buf_ptr.cast[SimFsMmapReq]();
         if not req_ptr.is_null() {
             let bytes: &[u8] = inodes_view[inode_idx].unflushed_page_cache.as_slice();
             unsafe {
@@ -1980,7 +1963,7 @@ impl SimWorld {
                 req_ptr.*.mapped_len = bytes.len();
             }
         }
-        0_i64
+        return 0_i64;
     }
 
     /| Rollback operation executed by `crash_remount_vfs`: discards all unsynced `SimVfs` writes.
@@ -2018,41 +2001,41 @@ impl SimWorld {
     fn handle_sim_net_socket(&mut self, sub: &IoSubmission, /): i64 {
         let fd_rc: i64 = self.forward_to_base(sub);
         if fd_rc >= 0_i64 {
-            let fd_idx = fd_rc as usize;
+            let fd_idx = fd_rc as| usize;
             while self.net_sockets.len() <= fd_idx {
                 self.net_sockets.push(SimSocketMeta { .. });
             }
             let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
             if fd_idx < socks_mut.len() {
                 socks_mut[fd_idx] = SimSocketMeta {
-                    local_port: (40_000_usize +% (fd_idx & 16_383_usize)) as u16,
+                    local_port: (40_000_usize +% (fd_idx & 16_383_usize)) as% u16,
                     peer_port: 0_u16,
                     is_open: true,
                 };
             }
         }
-        fd_rc
+        return fd_rc;
     }
 
     /| Records explicit virtual port binding on `SIM_OP_NET_BIND` (`offset_or_ns` carries port when non-zero).
     fn handle_sim_net_bind(&mut self, sub: &IoSubmission, /): i64 {
         if sub.fd_or_handle >= 0 {
-            let fd_idx = sub.fd_or_handle as usize;
+            let fd_idx = (sub.fd_or_handle as isize) as% usize;
             let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
             if fd_idx < socks_mut.len() and sub.offset_or_ns != 0_u64 {
-                socks_mut[fd_idx].local_port = (sub.offset_or_ns & 0xFFFF_u64) as u16;
+                socks_mut[fd_idx].local_port = (sub.offset_or_ns & 0xFFFF_u64) as% u16;
             }
         }
-        0_i64
+        return 0_i64;
     }
 
     /| Connects two simulated sockets while checking `SimNet` one-way partitions and latency.
     fn handle_sim_net_connect(&mut self, sub: &IoSubmission, /): i64 {
         let client_fd: i32 = sub.fd_or_handle;
-        let server_fd = sub.slot_index as i32;
+        let server_fd = sub.slot_index as% i32;
         if client_fd >= 0 and server_fd >= 0 {
-            let c_idx = client_fd as usize;
-            let s_idx = server_fd as usize;
+            let c_idx = (client_fd as isize) as% usize;
+            let s_idx = (server_fd as isize) as% usize;
             let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
             if c_idx < socks_ref.len() and s_idx < socks_ref.len() {
                 let from_p: u16 = socks_ref[c_idx].local_port;
@@ -2068,13 +2051,13 @@ impl SimWorld {
             }
         }
         self.apply_net_link_delay();
-        self.forward_to_base(sub)
+        return self.forward_to_base(sub);
     }
 
     /| Applies `SimNet` partition, packet-drop, and link-jitter policies before writing to `SimReactor`.
     fn handle_sim_net_or_pipe_write(&mut self, sub: &IoSubmission, /): i64 {
         if sub.fd_or_handle >= 0 {
-            let fd_idx = sub.fd_or_handle as usize;
+            let fd_idx = (sub.fd_or_handle as isize) as% usize;
             let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
             if fd_idx < socks_ref.len() and socks_ref[fd_idx].is_open {
                 let from_p: u16 = socks_ref[fd_idx].local_port;
@@ -2088,13 +2071,13 @@ impl SimWorld {
                 self.apply_net_link_delay();
             }
         }
-        self.forward_to_base(sub)
+        return self.forward_to_base(sub);
     }
 
     /| Applies `SimNet` reverse-link partition checks on socket reads before delegating to `SimReactor`.
     fn handle_sim_net_or_pipe_read(&mut self, sub: &IoSubmission, /): i64 {
         if sub.fd_or_handle >= 0 {
-            let fd_idx = sub.fd_or_handle as usize;
+            let fd_idx = (sub.fd_or_handle as isize) as% usize;
             let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
             if fd_idx < socks_ref.len() and socks_ref[fd_idx].is_open {
                 let peer_p: u16 = socks_ref[fd_idx].peer_port;
@@ -2105,7 +2088,7 @@ impl SimWorld {
                 self.apply_net_link_delay();
             }
         }
-        self.forward_to_base(sub)
+        return self.forward_to_base(sub);
     }
 
     /| Marks simulated socket or pipe closed on `SIM_OP_CLOSE`.
@@ -2114,13 +2097,13 @@ impl SimWorld {
             return self.handle_sim_fs_close(sub.fd_or_handle);
         }
         if sub.fd_or_handle >= 0 {
-            let fd_idx = sub.fd_or_handle as usize;
+            let fd_idx = (sub.fd_or_handle as isize) as% usize;
             let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
             if fd_idx < socks_mut.len() {
                 socks_mut[fd_idx].is_open = false;
             }
         }
-        self.forward_to_base(sub)
+        return self.forward_to_base(sub);
     }
 
     /| Returns `true` when directed virtual link `(from_port → to_port)` is partitioned.
@@ -2136,7 +2119,7 @@ impl SimWorld {
             }
             i += 1;
         }
-        false
+        return false;
     }
 
     /| Advances virtual time by a deterministic `SimPrng` jitter draw in `[net_delay_min_ns..=net_delay_max_ns]`.
@@ -2162,23 +2145,23 @@ pub fn should_buggify(*, prob_ppm: u32 = 250_000, loc: SourceLoc = @caller_locat
     }
     let reactor_slot = context.reactor;
     let vt_raw: *opaque = unsafe {
-        (&raw reactor_slot as **opaque).*
+        ((&raw reactor_slot).cast[*opaque]()).*
     };
     if vt_raw.is_null() {
         return false;
     }
-    let vt_ptr = vt_raw as *SimWorldReactorVTable;
+    let vt_ptr = vt_raw.cast[ReactorVTable]();
     let gate_opt = unsafe {
         vt_ptr.*.buggify_gate
     };
     if gate_opt is .Some(gate_cb) {
         let ctx_slot = context.reactor_ctx;
         let ctx_ptr: *mut opaque = unsafe {
-            (&raw ctx_slot as **mut opaque).*
+            ((&raw ctx_slot).cast[*mut opaque]()).*
         };
         return gate_cb(ctx_ptr, hash_buggify_loc(loc), prob_ppm);
     }
-    false
+    return false;
 }
 
 /| Configures `SimVfs` `EIO`/`ENOSPC` and partial `1..len` read/write fault probabilities inside `SimWorld`.
@@ -2219,8 +2202,8 @@ pub fn set_net_link_policy(delay_range: (Duration, Duration), drop_ppm: u32, /) 
     let world: &mut SimWorld = unsafe {
         &mut world_ptr.*
     };
-    let min_ns = delay_range.0.as_nanos() as u64;
-    let max_ns = delay_range.1.as_nanos() as u64;
+    let min_ns: u64 = delay_range.0.as_nanos();
+    let max_ns: u64 = delay_range.1.as_nanos();
     world.net_delay_min_ns = min_ns;
     world.net_delay_max_ns = if max_ns < min_ns => min_ns else max_ns;
     world.net_drop_ppm = drop_ppm;
@@ -2283,7 +2266,7 @@ pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
     let world: &mut SimWorld = unsafe {
         &mut world_ptr.*
     };
-    .Some(body(world))
+    return .Some(body(world));
 }
 
 /| Runs `body` inside `SimWorld` with determinism replay and `0..N_alloc` countdown OOM verification.
@@ -2323,5 +2306,5 @@ pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation {
             fail_i += 1_u64;
         }
     }
-    .Ok(cal_digest)
+    return .Ok(cal_digest);
 }

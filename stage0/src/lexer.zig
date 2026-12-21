@@ -702,13 +702,19 @@ const EscapeContext = enum(u8) {
     byte_string = 4,
 };
 
-/// Advances past a `{expr}` interpolation hole inside `body_bytes` starting at `open_brace_idx`.
-fn skipInterpolationHoleInBody(body_bytes: []const u8, open_brace_idx: usize) usize {
-    var cursor = open_brace_idx + 1;
+/// Returns `true` when a top-level `:` inside an `f"…"` hole precedes a depth-0 `:=` binding before `}` (`SW-035`).
+fn hasTopLevelWalrusBeforeHoleClose(body_bytes: []const u8, after_colon_idx: usize) bool {
+    if (after_colon_idx >= body_bytes.len) return false;
+    // Fast-path `[fill]align` format specifiers (`:"<8`, `:'<8`, `:(<8`, `:=>8`, …):
+    if (after_colon_idx + 1 < body_bytes.len) {
+        const align_cand = body_bytes[after_colon_idx + 1];
+        if (align_cand == '<' or align_cand == '>' or align_cand == '^') return false;
+    }
+
+    var cursor = after_colon_idx;
     var brace_depth: u32 = 1;
     var paren_depth: u32 = 0;
     var bracket_depth: u32 = 0;
-    var is_in_fmt_spec = false;
 
     while (cursor < body_bytes.len and brace_depth > 0) {
         const cur_byte = body_bytes[cursor];
@@ -717,7 +723,107 @@ fn skipInterpolationHoleInBody(body_bytes: []const u8, open_brace_idx: usize) us
             cursor += 1;
         } else if (cur_byte == '}') {
             brace_depth -= 1;
-            if (brace_depth == 0) is_in_fmt_spec = false;
+            cursor += 1;
+        } else if (cur_byte == '(') {
+            paren_depth += 1;
+            cursor += 1;
+        } else if (cur_byte == ')') {
+            if (paren_depth > 0) paren_depth -= 1;
+            cursor += 1;
+        } else if (cur_byte == '[') {
+            bracket_depth += 1;
+            cursor += 1;
+        } else if (cur_byte == ']') {
+            if (bracket_depth > 0) bracket_depth -= 1;
+            cursor += 1;
+        } else if (cur_byte == ':' and brace_depth == 1 and paren_depth == 0 and bracket_depth == 0) {
+            if (cursor + 1 < body_bytes.len and body_bytes[cursor + 1] == '=') {
+                return true;
+            }
+            cursor += 1;
+        } else if (cur_byte == 'f' and
+            (cursor == 0 or !isIdentContinue(body_bytes[cursor - 1])) and
+            cursor + 1 < body_bytes.len and
+            (body_bytes[cursor + 1] == '"' or body_bytes[cursor + 1] == '#'))
+        {
+            cursor = skipFmtStringInExpr(body_bytes, cursor + 1);
+        } else if (cur_byte == 'r' and
+            (cursor == 0 or !isIdentContinue(body_bytes[cursor - 1])) and
+            cursor + 1 < body_bytes.len and
+            (body_bytes[cursor + 1] == '"' or body_bytes[cursor + 1] == '#'))
+        {
+            cursor = skipRawStringInExpr(body_bytes, cursor + 1);
+        } else if (cur_byte == 'b' and (cursor == 0 or !isIdentContinue(body_bytes[cursor - 1])) and
+            cursor + 1 < body_bytes.len)
+        {
+            if (body_bytes[cursor + 1] == '\'') {
+                cursor = skipQuotedNonRawInExpr(body_bytes, cursor + 2, '\'', false);
+            } else if (body_bytes[cursor + 1] == '"') {
+                const is_triple = isRetiredTripleQuoteOpening(body_bytes, cursor + 1, 0);
+                cursor = skipQuotedNonRawInExpr(body_bytes, cursor + (if (is_triple) @as(usize, 4) else 2), '"', is_triple);
+            } else if (body_bytes[cursor + 1] == 'r' and cursor + 2 < body_bytes.len and
+                (body_bytes[cursor + 2] == '"' or body_bytes[cursor + 2] == '#'))
+            {
+                cursor = skipRawStringInExpr(body_bytes, cursor + 2);
+            } else {
+                cursor += 1;
+            }
+        } else if (cur_byte == '"') {
+            const is_triple = isRetiredTripleQuoteOpening(body_bytes, cursor, 0);
+            cursor = skipQuotedNonRawInExpr(body_bytes, cursor + (if (is_triple) @as(usize, 3) else 1), '"', is_triple);
+        } else if (cur_byte == '\'') {
+            cursor = skipQuotedNonRawInExpr(body_bytes, cursor + 1, '\'', false);
+        } else if (cur_byte == '/' and cursor + 1 < body_bytes.len) {
+            const second_byte = body_bytes[cursor + 1];
+            if (second_byte == '/' or second_byte == '|' or second_byte == '#') {
+                cursor += 2;
+                while (cursor < body_bytes.len and body_bytes[cursor] != '\n' and body_bytes[cursor] != '\r') {
+                    cursor += 1;
+                }
+            } else if (second_byte == '*') {
+                cursor += 2;
+                var comment_depth: u32 = 1;
+                while (cursor < body_bytes.len and comment_depth > 0) {
+                    if (body_bytes[cursor] == '/' and cursor + 1 < body_bytes.len and body_bytes[cursor + 1] == '*') {
+                        comment_depth += 1;
+                        cursor += 2;
+                    } else if (body_bytes[cursor] == '*' and cursor + 1 < body_bytes.len and body_bytes[cursor + 1] == '/') {
+                        comment_depth -= 1;
+                        cursor += 2;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+            } else {
+                cursor += 1;
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    return false;
+}
+
+/// Advances past a `{expr}` interpolation hole inside `body_bytes` starting at `open_brace_idx`.
+fn skipInterpolationHoleInBody(body_bytes: []const u8, open_brace_idx: usize) usize {
+    var cursor = open_brace_idx + 1;
+    var brace_depth: u32 = 1;
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var is_in_fmt_spec = false;
+    var has_seen_top_level_walrus = false;
+
+    while (cursor < body_bytes.len and brace_depth > 0) {
+        const cur_byte = body_bytes[cursor];
+        if (cur_byte == '{') {
+            brace_depth += 1;
+            cursor += 1;
+        } else if (cur_byte == '}') {
+            brace_depth -= 1;
+            if (brace_depth == 0) {
+                is_in_fmt_spec = false;
+                has_seen_top_level_walrus = false;
+            }
             cursor += 1;
         } else if (is_in_fmt_spec) {
             cursor += 1;
@@ -734,8 +840,14 @@ fn skipInterpolationHoleInBody(body_bytes: []const u8, open_brace_idx: usize) us
             if (bracket_depth > 0) bracket_depth -= 1;
             cursor += 1;
         } else if (cur_byte == ':' and brace_depth == 1 and paren_depth == 0 and bracket_depth == 0) {
-            if (cursor + 1 < body_bytes.len and body_bytes[cursor + 1] != ':' and body_bytes[cursor + 1] != '=') {
-                is_in_fmt_spec = true;
+            if (cursor + 1 < body_bytes.len) {
+                if (body_bytes[cursor + 1] == '=') {
+                    has_seen_top_level_walrus = true;
+                } else if (body_bytes[cursor + 1] != ':' and
+                    (has_seen_top_level_walrus or !hasTopLevelWalrusBeforeHoleClose(body_bytes, cursor + 1)))
+                {
+                    is_in_fmt_spec = true;
+                }
             }
             cursor += 1;
         } else if (cur_byte == 'f' and
@@ -4288,6 +4400,7 @@ pub const Lexer = struct {
         var paren_depth: u32 = 0;
         var bracket_depth: u32 = 0;
         var is_in_fmt_spec = false;
+        var has_seen_top_level_walrus = false;
         var has_emitted_depth_error = false;
         var lit_seg_start: usize = self.cursor;
         var lit_seg_non_ascii = false;
@@ -4403,6 +4516,7 @@ pub const Lexer = struct {
                     paren_depth = 0;
                     bracket_depth = 0;
                     is_in_fmt_spec = false;
+                    has_seen_top_level_walrus = false;
                     self.cursor += 1;
                     continue;
                 }
@@ -4471,6 +4585,7 @@ pub const Lexer = struct {
                     self.cursor += 1;
                     if (brace_depth == 0) {
                         is_in_fmt_spec = false;
+                        has_seen_top_level_walrus = false;
                         lit_seg_start = self.cursor;
                         lit_seg_non_ascii = false;
                     }
@@ -4510,11 +4625,15 @@ pub const Lexer = struct {
                     if (bracket_depth > 0) bracket_depth -= 1;
                     self.cursor += 1;
                 } else if (byte_val == ':' and brace_depth == 1 and paren_depth == 0 and bracket_depth == 0) {
-                    if (self.cursor + 1 < self.source.len and
-                        self.source[self.cursor + 1] != ':' and
-                        self.source[self.cursor + 1] != '=')
-                    {
-                        is_in_fmt_spec = true;
+                    if (self.cursor + 1 < self.source.len) {
+                        if (self.source[self.cursor + 1] == '=') {
+                            has_seen_top_level_walrus = true;
+                        } else if (self.source[self.cursor + 1] != ':' and
+                            (has_seen_top_level_walrus or
+                                !hasTopLevelWalrusBeforeHoleClose(self.source, self.cursor + 1)))
+                        {
+                            is_in_fmt_spec = true;
+                        }
                     }
                     self.cursor += 1;
                 } else if (byte_val == 'f' and

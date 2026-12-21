@@ -302,7 +302,7 @@ fn swar_pack_msbs_u8(word: u64, /): u64 {
     // Explicit shift-or avoids carry cross-talk and compiles to 6 ALU ops:
     let p2: u64 = masked | (masked >> 7_u64);
     let p4: u64 = p2 | (p2 >> 14_u64);
-    (p4 | (p4 >> 28_u64)) & 0xFF_u64
+    return (p4 | (p4 >> 28_u64)) & 0xFF_u64;
 }
 
 /| Returns an 8-bit lane mask (`bit k == 1` iff byte `k` of `word` equals `target`, borrow-free across lanes).
@@ -310,7 +310,7 @@ fn swar_eq_byte8(word: u64, target: u8, /): u64 {
     let xored: u64 = word ^ ((target as u64) *% SWAR_ONES);
     let nonzero_lo7: u64 = (xored & 0x7F7F_7F7F_7F7F_7F7F_u64) +% 0x7F7F_7F7F_7F7F_7F7F_u64;
     let zero_lanes: u64 = (~(nonzero_lo7 | xored)) & SWAR_HIGHS;
-    swar_pack_msbs_u8(zero_lanes)
+    return swar_pack_msbs_u8(zero_lanes);
 }
 
 /| Portable 64-bit SWAR classifier for an aligned/unaligned 64-byte block `block_ptr` (`0` SIMD required).
@@ -370,13 +370,13 @@ fn classify_block64_swar(block_ptr: *u8, /): Stage1Masks64 {
         chunk_idx += 1_usize;
     }
 
-    Stage1Masks64 {
+    return Stage1Masks64 {
         quote_mask: quote_acc,
         bs_mask: bs_acc,
         struct_mask: struct_acc,
         ws_mask: ws_acc,
         ctrl_mask: ctrl_acc,
-    }
+    };
 }
 
 /| Classifies a single `16 B` vector via 2-LUT nibble `swizzle` on `x86_64` and `aarch64`.
@@ -401,7 +401,7 @@ fn classify_vec16_simd(vec: [u8; 16], /): (u16, u16, u16, u16, u16) {
     let c16: u16 = @simd_bitmask(@simd_eq(@simd_and(vec, ctrl_top_mask), zero_vec));
     let w16: u16 = ~@simd_bitmask(@simd_eq(@simd_and(cls, ws_bits_vec), zero_vec));
     let s16: u16 = ~@simd_bitmask(@simd_eq(@simd_and(cls, struct_bits_vec), zero_vec));
-    (q16, b16, s16, w16, c16)
+    return (q16, b16, s16, w16, c16);
 }
 
 /| `4 x Simd[u8, 16]` 2-LUT nibble classifier on `x86_64` and `aarch64` (`STD-04` §2.3).
@@ -434,7 +434,7 @@ fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
     let (q2, b2, s2, w2, c2) = classify_vec16_simd(v2);
     let (q3, b3, s3, w3, c3) = classify_vec16_simd(v3);
 
-    Stage1Masks64 {
+    return Stage1Masks64 {
         quote_mask: (q0 as u64)
             | ((q1 as u64) << 16_u64)
             | ((q2 as u64) << 32_u64)
@@ -455,13 +455,13 @@ fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
             | ((c1 as u64) << 16_u64)
             | ((c2 as u64) << 32_u64)
             | ((c3 as u64) << 48_u64),
-    }
+    };
 }
 
 /| Portable SWAR fallback on `wasm32` and non-SIMD targets.
 @cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
 fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
-    classify_block64_swar(block_ptr)
+    return classify_block64_swar(block_ptr);
 }
 
 /| Branchless `ODD_BITS`/`EVEN_BITS` backslash escape mask computation with cross-block `prev_escaped` carry.
@@ -479,7 +479,7 @@ fn compute_escaped_mask64(bs_mask: u64, prev_escaped: &mut u64, /): u64 {
     let escaped_odd: u64 = (odd_sum ^ potential) & EVEN_BITS;
     let escaped: u64 = prev_escaped.* | escaped_even | escaped_odd;
     prev_escaped.* = next_carry;
-    escaped
+    return escaped;
 }
 
 /| Prefix-XOR carryless multiply emulation (`CLMUL(mask, -1)`) toggling `in_string` on unescaped quotes.
@@ -490,7 +490,7 @@ fn prefix_xor_64(var mask: u64, /): u64 {
     mask ^= mask << 8_u64;
     mask ^= mask << 16_u64;
     mask ^= mask << 32_u64;
-    mask
+    return mask;
 }
 
 /| Counts 1-based line number up to `byte_offset` in `raw_utf8` (computed lazily ONLY on error paths!).
@@ -504,7 +504,7 @@ fn compute_json_line(raw_utf8: &[u8], byte_offset: usize, /): u32 {
         }
         i += 1_usize;
     }
-    line
+    return line;
 }
 
 /| Constructs a `SerdeError` with lazily computed 1-based `line` and `byte_offset`.
@@ -516,13 +516,13 @@ fn make_json_err(
     code_aux: u8,
     /,
 ): SerdeError {
-    SerdeError {
+    return SerdeError {
         kind,
         code_aux,
-        depth: depth as u16,
+        depth: depth as| u16,
         line: compute_json_line(raw_utf8, byte_offset),
         byte_offset,
-    }
+    };
 }
 
 /| Stage-1 structural index extractor (`force_swar == true` forces portable SWAR for differential parity tests).
@@ -602,7 +602,7 @@ fn extract_stage1_indices(
         var stage1_bits: u64 = unescaped_quotes | op_struct | scalar_starts;
         while stage1_bits != 0_u64 {
             let bit_pos = stage1_bits.trailing_zeros() as usize;
-            out_indices.push((block_off + bit_pos) as u32);
+            out_indices.push((block_off + bit_pos) as% u32);
             stage1_bits &= stage1_bits - 1_u64;
         }
 
@@ -612,7 +612,7 @@ fn extract_stage1_indices(
     if prev_in_string != 0_u64 {
         return .Err(make_json_err(raw_utf8, .UnclosedString, first_open_quote_off, 0_u32, 0_u8));
     }
-    .Ok(())
+    return .Ok(());
 }
 
 // --- Stage 2 String Unescaping, Surrogates & Number Parsing ---
@@ -627,7 +627,7 @@ fn decode_hex_nibble(ch_b: u8, /): u32? {
     if ch_b >= b'A' and ch_b <= b'F' {
         return .Some(((ch_b - b'A') + 10_u8) as u32);
     }
-    .None
+    return .None;
 }
 
 /| Parses 4 hex digits at `src[pos .. pos + 4]` into a 16-bit code unit `u32`.
@@ -636,44 +636,39 @@ fn parse_hex4_at(src: &[u8], pos: usize, /): u32? {
     let d1: u32 = decode_hex_nibble(read_byte_at(src, pos + 1_usize)?)?;
     let d2: u32 = decode_hex_nibble(read_byte_at(src, pos + 2_usize)?)?;
     let d3: u32 = decode_hex_nibble(read_byte_at(src, pos + 3_usize)?)?;
-    .Some((d0 << 12_u32) | (d1 << 8_u32) | (d2 << 4_u32) | d3)
+    return .Some((d0 << 12_u32) | (d1 << 8_u32) | (d2 << 4_u32) | d3);
 }
 
 /| Encodes validated Unicode scalar `cp` (`0..=0x10_FFFF`, non-surrogate) as UTF-8 into `dst`.
 fn append_utf8_codepoint(dst: &mut Vec[u8], cp: u32, /) {
     if cp < 0x80_u32 {
-        dst.push(cp as u8);
+        dst.push(cp as% u8);
     } else if cp < 0x800_u32 {
-        dst.push((0xC0_u32 | (cp >> 6_u32)) as u8);
-        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        dst.push((0xC0_u32 | (cp >> 6_u32)) as% u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     } else if cp < 0x1_0000_u32 {
-        dst.push((0xE0_u32 | (cp >> 12_u32)) as u8);
-        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        dst.push((0xE0_u32 | (cp >> 12_u32)) as% u8);
+        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     } else {
-        dst.push((0xF0_u32 | (cp >> 18_u32)) as u8);
-        dst.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8);
-        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+        dst.push((0xF0_u32 | (cp >> 18_u32)) as% u8);
+        dst.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as% u8);
+        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     }
 }
 
 /| Returns the index of the first `b'\\'` inside `slice`, or `.None` when unescaped (`zero-copy fast path`).
-@std_cap_boundary(clears: [unsafe_op])
 fn find_first_backslash(slice: &[u8], /): usize? {
     let len: usize = slice.len();
-    let base_ptr: *u8 = slice.as_ptr();
-    if len == 0_usize or base_ptr.is_null() {
+    if len == 0_usize {
         return .None;
     }
     var idx = 0_usize;
     if len >= 8_usize {
         let bs_bcast: u64 = (b'\\' as u64) *% SWAR_ONES;
         while idx <= len - 8_usize {
-            var word = 0_u64;
-            unsafe {
-                @memcpy((&raw mut word) as *mut opaque, base_ptr.add(idx) as *opaque, 8_usize);
-            }
+            let word: u64 = slice.read_le_u64(idx) orelse break;
             let xored: u64 = word ^ bs_bcast;
             let hits: u64 = (xored -% SWAR_ONES) & (~xored) & SWAR_HIGHS;
             if hits != 0_u64 {
@@ -688,7 +683,7 @@ fn find_first_backslash(slice: &[u8], /): usize? {
         }
         idx += 1_usize;
     }
-    .None
+    return .None;
 }
 
 /| Appends a `StrBorrowed` or `StrArena` `TapeWord` (with 2-word overflow support when `len >= 16 MiB - 1`).
@@ -853,19 +848,19 @@ fn parse_json_string_into_tape(
 
     let decoded_len: usize = str_buf.len() - arena_start;
     push_string_tape_word(words, .StrArena, arena_start, decoded_len);
-    .Ok(())
+    return .Ok(());
 }
 
 /| Returns `true` when `raw_utf8[pos]` is EOF or a valid JSON scalar token delimiter (`ws`, `,`, `]`, `}`).
 fn is_json_value_delimiter(raw_utf8: &[u8], pos: usize, /): bool {
     let next_b: u8 = read_byte_at(raw_utf8, pos) orelse return true;
-    next_b == b' '
+    return next_b == b' '
         or next_b == b'\t'
         or next_b == b'\n'
         or next_b == b'\r'
         or next_b == b','
         or next_b == b']'
-        or next_b == b'}'
+        or next_b == b'}';
 }
 
 /| Parses an RFC 8259 numeric token at `raw_utf8[start_off..]` into `Int64`, `Uint64`, or `Float64` on `words`.
@@ -1002,7 +997,7 @@ fn parse_json_number_into_tape(
     };
     words.push(TapeWord.pack(.Float64, span_payload));
     words.push(TapeWord { raw: @bit_cast[u64](flt_val) });
-    .Ok(())
+    return .Ok(());
 }
 
 /| Overwrites `words[idx]` in place when `idx < words.len()` (`used for container jump backpatching`).
@@ -1219,7 +1214,8 @@ fn parse_tape_impl(
                 if cursor >= idx_count {
                     return .Err(make_json_err(raw_utf8, .UnclosedString, byte_off, depth, b'"'));
                 }
-                let close_q = (if cursor < idx_slice.len() => idx_slice[cursor] else 0_u32) as usize;
+                let close_q = (if cursor < idx_slice.len() => idx_slice[cursor] else 0_u32)
+                    as usize;
                 cursor += 1_usize;
                 parse_json_string_into_tape(
                     raw_utf8,
@@ -1299,13 +1295,13 @@ fn parse_tape_impl(
 
     let arena_words: &[TapeWord] = arena.dupe[TapeWord](words.as_slice());
     let arena_strs: &[u8] = if str_buf.is_empty() => b"" else arena.dupe[u8](str_buf.as_slice());
-    .Ok(
+    return .Ok(
         JsonTape {
             raw_utf8,
             words: arena_words,
             string_buf: arena_strs,
         },
-    )
+    );
 }
 
 // --------- TapeCursor & RFC 6901 JSON Pointer Helpers ---------
@@ -1314,7 +1310,7 @@ fn read_tape_word_at(words: &[TapeWord], idx: usize, /): TapeWord {
     if idx < words.len() {
         return words[idx];
     }
-    TapeWord.pack(.Null, 0_u64)
+    return TapeWord.pack(.Null, 0_u64);
 }
 
 /| Reads `(str_view, is_borrowed)` from `cur` and advances `cur.idx`.
@@ -1332,7 +1328,7 @@ fn cursor_read_str_pair(cur: &mut TapeCursor, /): (str, bool)!SerdeError {
     let len_field: u32 = word.count_or_len();
     var actual_len = len_field as usize;
     if len_field == TAPE_STR_LEN_OVERFLOW {
-        actual_len = read_tape_word_at(cur.tape.words, cur.idx + 1_usize).raw as usize;
+        actual_len = read_tape_word_at(cur.tape.words, cur.idx + 1_usize).raw as% usize;
         cur.idx += 2_usize;
     } else {
         cur.idx += 1_usize;
@@ -1348,7 +1344,7 @@ fn cursor_read_str_pair(cur: &mut TapeCursor, /): (str, bool)!SerdeError {
     let view: str = unsafe {
         @str_from_utf8_unchecked(@slice_from_raw_parts(backing.as_ptr().add(off), actual_len))
     };
-    .Ok((view, tag == .StrBorrowed))
+    return .Ok((view, tag == .StrBorrowed));
 }
 
 /| Validates and compares RFC 6901 escaped segment `seg` (`~0` → `~`, `~1` → `/`) against `candidate_key` (`0` allocs).
@@ -1407,7 +1403,7 @@ fn matches_rfc6901_segment(seg: &[u8], candidate_key: &[u8], /): bool? {
             return .Some(false);
         }
     }
-    .Some(key_i == key_len)
+    return .Some(key_i == key_len);
 }
 
 /| Parses strict RFC 6901 array index (`"0"` or `[1-9][0-9]*`, rejecting leading zeros).
@@ -1437,22 +1433,22 @@ fn parse_rfc6901_array_index(seg: &[u8], /): usize? {
         acc = (acc * 10_usize) + digit;
         i += 1_usize;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 // ------------- Streaming JsonSerializer Callbacks -------------
 /| Casts `ctx` to `&mut JsonSerializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_json_ser(ctx: *mut opaque, /): (&mut JsonSerializerState)!SerdeError {
-    let ptr = ctx as *mut JsonSerializerState;
+    let ptr = ctx.cast[JsonSerializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Flushes `state.scratch[0..state.filled]` into `state.writer_ptr`.
@@ -1476,7 +1472,7 @@ fn json_ser_flush_scratch(state: &mut JsonSerializerState, /): unit!SerdeError {
         state.sticky_io_err = .Some(io_err);
         return .Err(SerdeError { kind: .IoFailure, byte_offset: state.emitted, .. });
     };
-    .Ok(())
+    return .Ok(());
 }
 
 /| Appends `chunk` into `state.scratch` (coalescing up to `512 B` before writing to `Writer`).
@@ -1519,7 +1515,7 @@ fn json_ser_emit_bytes(state: &mut JsonSerializerState, chunk: &[u8], /): unit!S
     }
     state.filled = len;
     state.emitted += len;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Emits `\n` + `2 * depth` spaces when `state.is_pretty` is enabled.
@@ -1538,7 +1534,7 @@ fn json_ser_emit_newline_indent(state: &mut JsonSerializerState, depth: u32, /):
         };
         json_ser_emit_bytes(state, tail_spaces)?;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Emits RFC 8259 quoted & escaped UTF-8 string `"…"` (flushing unescaped runs in bulk).
@@ -1584,13 +1580,13 @@ fn json_ser_emit_quoted_str(state: &mut JsonSerializerState, val: str, /): unit!
         };
         json_ser_emit_bytes(state, tail)?;
     }
-    json_ser_emit_bytes(state, b"\"")
+    return json_ser_emit_bytes(state, b"\"");
 }
 
 /| Writes `bool` (`true` / `false`).
 fn json_ser_write_bool(ctx: *mut opaque, val: bool, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
-    json_ser_emit_bytes(state, if val => b"true" else b"false")
+    return json_ser_emit_bytes(state, if val => b"true" else b"false");
 }
 
 /| Writes signed 64-bit integer via `cx.str.format_int`.
@@ -1600,7 +1596,7 @@ fn json_ser_write_i64(ctx: *mut opaque, val: i64, /): unit!SerdeError {
     let text: str = format_int[i64](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
     };
-    json_ser_emit_bytes(state, text.as_bytes())
+    return json_ser_emit_bytes(state, text.as_bytes());
 }
 
 /| Writes signed 128-bit integer via `cx.str.format_int`.
@@ -1610,7 +1606,7 @@ fn json_ser_write_i128(ctx: *mut opaque, val: i128, /): unit!SerdeError {
     let text: str = format_int[i128](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
     };
-    json_ser_emit_bytes(state, text.as_bytes())
+    return json_ser_emit_bytes(state, text.as_bytes());
 }
 
 /| Writes unsigned 64-bit integer via `cx.str.format_u64_jeaiii`.
@@ -1622,7 +1618,7 @@ fn json_ser_write_u64(ctx: *mut opaque, val: u64, /): unit!SerdeError {
     let digits: &[u8] = unsafe {
         @slice_from_raw_parts(buf.as_ptr(), len)
     };
-    json_ser_emit_bytes(state, digits)
+    return json_ser_emit_bytes(state, digits);
 }
 
 /| Writes unsigned 128-bit integer via `cx.str.format_int`.
@@ -1632,7 +1628,7 @@ fn json_ser_write_u128(ctx: *mut opaque, val: u128, /): unit!SerdeError {
     let text: str = format_int[u128](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
     };
-    json_ser_emit_bytes(state, text.as_bytes())
+    return json_ser_emit_bytes(state, text.as_bytes());
 }
 
 /| Writes finite `f32` via `cx.str.format_float` (`Schubfach`), rejecting `NaN`/`Inf` per RFC 8259.
@@ -1643,7 +1639,7 @@ fn json_ser_write_f32(ctx: *mut opaque, val: f32, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .InvalidNumber,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.emitted,
                 ..
             },
@@ -1653,7 +1649,7 @@ fn json_ser_write_f32(ctx: *mut opaque, val: f32, /): unit!SerdeError {
     let text: str = format_float[f32](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
     };
-    json_ser_emit_bytes(state, text.as_bytes())
+    return json_ser_emit_bytes(state, text.as_bytes());
 }
 
 /| Writes finite `f64` via `cx.str.format_float` (`Schubfach`), rejecting `NaN`/`Inf` per RFC 8259.
@@ -1664,7 +1660,7 @@ fn json_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .InvalidNumber,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.emitted,
                 ..
             },
@@ -1674,7 +1670,7 @@ fn json_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
     let text: str = format_float[f64](&mut buf, val) catch {
         return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
     };
-    json_ser_emit_bytes(state, text.as_bytes())
+    return json_ser_emit_bytes(state, text.as_bytes());
 }
 
 /| Writes `char` as a 1-scalar quoted UTF-8 JSON string.
@@ -1685,33 +1681,33 @@ fn json_ser_write_char(ctx: *mut opaque, val: char, /): unit!SerdeError {
     var utf8_buf: [u8; 4] = [0_u8; 4];
     var width = 1_usize;
     if cp < 0x80_u32 {
-        utf8_buf[0] = cp as u8;
+        utf8_buf[0] = cp as% u8;
     } else if cp < 0x800_u32 {
-        utf8_buf[0] = (0xC0_u32 | (cp >> 6_u32)) as u8;
-        utf8_buf[1] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        utf8_buf[0] = (0xC0_u32 | (cp >> 6_u32)) as% u8;
+        utf8_buf[1] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
         width = 2_usize;
     } else if cp < 0x1_0000_u32 {
-        utf8_buf[0] = (0xE0_u32 | (cp >> 12_u32)) as u8;
-        utf8_buf[1] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8;
-        utf8_buf[2] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        utf8_buf[0] = (0xE0_u32 | (cp >> 12_u32)) as% u8;
+        utf8_buf[1] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8;
+        utf8_buf[2] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
         width = 3_usize;
     } else {
-        utf8_buf[0] = (0xF0_u32 | (cp >> 18_u32)) as u8;
-        utf8_buf[1] = (0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8;
-        utf8_buf[2] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8;
-        utf8_buf[3] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        utf8_buf[0] = (0xF0_u32 | (cp >> 18_u32)) as% u8;
+        utf8_buf[1] = (0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as% u8;
+        utf8_buf[2] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8;
+        utf8_buf[3] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
         width = 4_usize;
     }
     let ch_str: str = unsafe {
         @str_from_utf8_unchecked(@slice_from_raw_parts(utf8_buf.as_ptr(), width))
     };
-    json_ser_emit_quoted_str(state, ch_str)
+    return json_ser_emit_quoted_str(state, ch_str);
 }
 
 /| Writes quoted & escaped `str`.
 fn json_ser_write_str(ctx: *mut opaque, val: str, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
-    json_ser_emit_quoted_str(state, val)
+    return json_ser_emit_quoted_str(state, val);
 }
 
 /| Writes `&[u8]` as a JSON array of integer byte literals `[b0, b1, …]`.
@@ -1724,19 +1720,19 @@ fn json_ser_write_bytes(ctx: *mut opaque, val: &[u8], /): unit!SerdeError {
         json_ser_write_u64(ctx, byte_v as u64)?;
         i += 1_usize;
     }
-    json_ser_seq_end(ctx)
+    return json_ser_seq_end(ctx);
 }
 
 /| Writes JSON `null`.
 fn json_ser_write_none(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
-    json_ser_emit_bytes(state, b"null")
+    return json_ser_emit_bytes(state, b"null");
 }
 
 /| No-op prefix for `Option.Some(inner)` in JSON.
 fn json_ser_write_some_begin(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Opens a JSON array `[` (enforcing `MAX_JSON_DEPTH`).
@@ -1747,7 +1743,7 @@ fn json_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.emitted,
                 ..
             },
@@ -1756,7 +1752,7 @@ fn json_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
     json_ser_emit_bytes(state, b"[")?;
     state.non_empty_mask &= ~(1_u64 << (state.depth as u64));
     state.depth += 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Emits `,` (and newline + indent in `pretty` mode) before sequence element `idx`.
@@ -1771,7 +1767,7 @@ fn json_ser_seq_elem(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
     if state.is_pretty {
         json_ser_emit_newline_indent(state, state.depth)?;
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Closes a JSON array `]`.
@@ -1785,7 +1781,7 @@ fn json_ser_seq_end(ctx: *mut opaque, /): unit!SerdeError {
     if state.is_pretty and was_non_empty {
         json_ser_emit_newline_indent(state, state.depth)?;
     }
-    json_ser_emit_bytes(state, b"]")
+    return json_ser_emit_bytes(state, b"]");
 }
 
 /| Opens a JSON object `{` (enforcing `MAX_JSON_DEPTH`).
@@ -1796,7 +1792,7 @@ fn json_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
         return .Err(
             SerdeError {
                 kind: .DepthLimitExceeded,
-                depth: state.depth as u16,
+                depth: state.depth as| u16,
                 byte_offset: state.emitted,
                 ..
             },
@@ -1805,18 +1801,18 @@ fn json_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
     json_ser_emit_bytes(state, b"{")?;
     state.non_empty_mask &= ~(1_u64 << (state.depth as u64));
     state.depth += 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Emits `,` (and newline + indent in `pretty` mode) before map key `idx`.
 fn json_ser_map_key(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
-    json_ser_seq_elem(ctx, idx)
+    return json_ser_seq_elem(ctx, idx);
 }
 
 /| Emits `:` (or `": "` in `pretty` mode) after a map key.
 fn json_ser_map_val(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
-    json_ser_emit_bytes(state, if state.is_pretty => b": " else b":")
+    return json_ser_emit_bytes(state, if state.is_pretty => b": " else b":");
 }
 
 /| Closes a JSON object `}`.
@@ -1830,13 +1826,13 @@ fn json_ser_map_end(ctx: *mut opaque, /): unit!SerdeError {
     if state.is_pretty and was_non_empty {
         json_ser_emit_newline_indent(state, state.depth)?;
     }
-    json_ser_emit_bytes(state, b"}")
+    return json_ser_emit_bytes(state, b"}");
 }
 
 /| Writes externally tagged unit enum variant as `"Variant"`.
 fn json_ser_enum_unit(ctx: *mut opaque, ordinal: u32, name: str, /): unit!SerdeError {
     _ = ordinal;
-    json_ser_write_str(ctx, name)
+    return json_ser_write_str(ctx, name);
 }
 
 /| Opens externally tagged newtype enum variant `{"Variant":`.
@@ -1845,12 +1841,12 @@ fn json_ser_enum_newtype_begin(ctx: *mut opaque, ordinal: u32, name: str, /): un
     json_ser_map_begin(ctx, .Some(1_usize))?;
     json_ser_map_key(ctx, 0_usize)?;
     json_ser_write_str(ctx, name)?;
-    json_ser_map_val(ctx)
+    return json_ser_map_val(ctx);
 }
 
 /| Closes externally tagged newtype enum variant `}`.
 fn json_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
-    json_ser_map_end(ctx)
+    return json_ser_map_end(ctx);
 }
 
 /| Opens externally tagged struct enum variant `{"Variant": {`.
@@ -1862,40 +1858,40 @@ fn json_ser_enum_struct_begin(
     /,
 ): unit!SerdeError {
     json_ser_enum_newtype_begin(ctx, ordinal, name)?;
-    json_ser_map_begin(ctx, len)
+    return json_ser_map_begin(ctx, len);
 }
 
 /| Closes externally tagged struct enum variant `}}`.
 fn json_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
     json_ser_map_end(ctx)?;
-    json_ser_enum_newtype_end(ctx)
+    return json_ser_enum_newtype_end(ctx);
 }
 
 // ----------- Tape-Backed JsonDeserializer Callbacks -----------
 /| Casts `ctx` to `&mut JsonDeserializerState` after non-null check.
 @std_cap_boundary(clears: [unsafe_op])
 fn as_json_de(ctx: *mut opaque, /): (&mut JsonDeserializerState)!SerdeError {
-    let ptr = ctx as *mut JsonDeserializerState;
+    let ptr = ctx.cast[JsonDeserializerState]();
     if ptr.is_null() {
         return .Err(SerdeError { kind: .IoFailure, .. });
     }
-    .Ok(
+    return .Ok(
         unsafe {
             &mut ptr.*
         },
-    )
+    );
 }
 
 /| Reads `bool` from `JsonTape`.
 fn json_de_read_bool(ctx: *mut opaque, /): bool!SerdeError {
     let state = as_json_de(ctx)?;
-    state.cursor.read_bool()
+    return state.cursor.read_bool();
 }
 
 /| Reads `i64` from `JsonTape`.
 fn json_de_read_i64(ctx: *mut opaque, /): i64!SerdeError {
     let state = as_json_de(ctx)?;
-    state.cursor.read_i64()
+    return state.cursor.read_i64();
 }
 
 /| Parses exact `u128` from raw ASCII digits `slice`, returning `.None` on non-digit or overflow.
@@ -1917,7 +1913,7 @@ fn parse_exact_u128_ascii(slice: &[u8], /): u128? {
         acc = (acc * 10_u128) + d_u128;
         i += 1_usize;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Reads exact `i128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
@@ -1925,7 +1921,7 @@ fn parse_exact_u128_ascii(slice: &[u8], /): u128? {
 fn json_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
     let state = as_json_de(ctx)?;
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
-    match word.tag() {
+    return match word.tag() {
         .Int64 => {
             let v64: i64 = state.cursor.read_i64()?;
             .Ok(v64 as i128)
@@ -1956,13 +1952,12 @@ fn json_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
                 return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
             };
             if not is_neg {
-                if mag > (i128.MAX as u128) {
-                    return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
-                }
+                let pos_val: i128 = (mag as? i128)
+                    orelse return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
                 state.cursor.idx += 2_usize;
-                return .Ok(mag as i128);
+                return .Ok(pos_val);
             }
-            let min_mag: u128 = (i128.MAX as u128) + 1_u128;
+            let min_mag: u128 = (i128.MAX as% u128) + 1_u128;
             if mag > min_mag {
                 return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
             }
@@ -1970,13 +1965,13 @@ fn json_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
             .Ok(@bit_cast[i128](0_u128 -% mag))
         },
         _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-    }
+    };
 }
 
 /| Reads `u64` from `JsonTape`.
 fn json_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
     let state = as_json_de(ctx)?;
-    state.cursor.read_u64()
+    return state.cursor.read_u64();
 }
 
 /| Reads exact `u128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
@@ -1984,17 +1979,15 @@ fn json_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
 fn json_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
     let state = as_json_de(ctx)?;
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
-    match word.tag() {
+    return match word.tag() {
         .Uint64 => {
             let u64_v: u64 = state.cursor.read_u64()?;
             .Ok(u64_v as u128)
         },
         .Int64 => {
-            let i64_v: i64 = state.cursor.read_i64()?;
-            if i64_v < 0_i64 {
-                return .Err(SerdeError { kind: .InvalidNumber, .. });
-            }
-            .Ok((i64_v as u64) as u128)
+            let u64_v: u64 = (state.cursor.read_i64()? as? u64)
+                orelse return .Err(SerdeError { kind: .InvalidNumber, .. });
+            .Ok(u64_v as u128)
         },
         .Float64 => {
             let raw_off: usize = word.jump_idx();
@@ -2013,24 +2006,24 @@ fn json_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
             .Ok(mag)
         },
         _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-    }
+    };
 }
 
 /| Reads `f32` from `JsonTape`, rejecting finite-to-infinite narrowing overflow.
 fn json_de_read_f32(ctx: *mut opaque, /): f32!SerdeError {
     let state = as_json_de(ctx)?;
     let v64: f64 = state.cursor.read_f64()?;
-    let v32 = v64 as f32;
+    let v32 = v64 as% f32;
     if ((@bit_cast[u32](v32) >> 23_u32) & 0xFF_u32) == 0xFF_u32 {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
-    .Ok(v32)
+    return .Ok(v32);
 }
 
 /| Reads `f64` from `JsonTape`.
 fn json_de_read_f64(ctx: *mut opaque, /): f64!SerdeError {
     let state = as_json_de(ctx)?;
-    state.cursor.read_f64()
+    return state.cursor.read_f64();
 }
 
 /| Reads a single Unicode scalar `char` from a 1-character JSON string.
@@ -2041,19 +2034,19 @@ fn json_de_read_char(ctx: *mut opaque, /): char!SerdeError {
     if iter.next() is .Some(_) {
         return .Err(SerdeError { kind: .TypeMismatch, .. });
     }
-    .Ok(first_ch)
+    return .Ok(first_ch);
 }
 
 /| Reads `str` from `JsonTape` (zero-copy from `raw_utf8` when unescaped).
 fn json_de_read_str(ctx: *mut opaque, /): str!SerdeError {
     let state = as_json_de(ctx)?;
-    state.cursor.read_str()
+    return state.cursor.read_str();
 }
 
 /| Reads `(str, is_borrowed)` for `CowStr` zero-copy vs owned preservation.
 fn json_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
     let state = as_json_de(ctx)?;
-    cursor_read_str_pair(&mut state.cursor)
+    return cursor_read_str_pair(&mut state.cursor);
 }
 
 /| Reads `&[u8]` from a JSON array of `u8` numbers into `arena`.
@@ -2062,11 +2055,9 @@ fn json_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let opt_len: usize? = json_de_seq_begin(ctx)?;
     var temp = Vec[u8].with_capacity(opt_len orelse 0_usize);
     while json_de_seq_has_next(ctx)? {
-        let elem_u64: u64 = json_de_read_u64(ctx)?;
-        if elem_u64 > 255_u64 {
-            return .Err(SerdeError { kind: .InvalidNumber, .. });
-        }
-        temp.push(elem_u64 as u8);
+        let elem_u8: u8 = (json_de_read_u64(ctx)? as? u8)
+            orelse return .Err(SerdeError { kind: .InvalidNumber, .. });
+        temp.push(elem_u8);
     }
     json_de_seq_end(ctx)?;
     if temp.is_empty() {
@@ -2080,7 +2071,7 @@ fn json_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let arena: &mut Arena = unsafe {
         &mut arena_ptr.*
     };
-    .Ok(arena.dupe[u8](temp.as_slice()))
+    return .Ok(arena.dupe[u8](temp.as_slice()));
 }
 
 /| Consumes `Null` (`returns false`) or leaves non-null value in place for `Option.Some` (`returns true`).
@@ -2090,14 +2081,14 @@ fn json_de_read_is_some(ctx: *mut opaque, /): bool!SerdeError {
         state.cursor.idx += 1_usize;
         return .Ok(false);
     }
-    .Ok(true)
+    return .Ok(true);
 }
 
 /| Opens a JSON array (`ArrayStart`) on `JsonTape`.
 fn json_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
     let state = as_json_de(ctx)?;
     if state.depth >= MAX_JSON_DEPTH {
-        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as| u16, .. });
     }
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
     if word.tag() != .ArrayStart {
@@ -2109,7 +2100,7 @@ fn json_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
     state.scopes[(state.depth as usize) & 63_usize] = JsonDeScope { close_word_idx: close_idx };
     state.depth += 1_u32;
     state.cursor.idx += 1_usize;
-    .Ok(if elem_count < 0x00FF_FFFE_usize => .Some(elem_count) else .None)
+    return .Ok(if elem_count < 0x00FF_FFFE_usize => .Some(elem_count) else .None);
 }
 
 /| Returns `true` when `cursor.idx < close_word_idx` inside the active JSON array.
@@ -2119,7 +2110,7 @@ fn json_de_seq_has_next(ctx: *mut opaque, /): bool!SerdeError {
         return .Err(SerdeError { kind: .UnexpectedToken, .. });
     }
     let close_idx: usize = state.scopes[((state.depth - 1_u32) as usize) & 63_usize].close_word_idx;
-    .Ok(state.cursor.idx < close_idx)
+    return .Ok(state.cursor.idx < close_idx);
 }
 
 /| Steps past `ArrayEnd` and pops sequence depth.
@@ -2134,14 +2125,14 @@ fn json_de_seq_end(ctx: *mut opaque, /): unit!SerdeError {
     }
     state.cursor.idx = close_idx + 1_usize;
     state.depth -= 1_u32;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Opens a JSON object (`ObjectStart`) on `JsonTape`.
 fn json_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
     let state = as_json_de(ctx)?;
     if state.depth >= MAX_JSON_DEPTH {
-        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as| u16, .. });
     }
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
     if word.tag() != .ObjectStart {
@@ -2153,12 +2144,12 @@ fn json_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
     state.scopes[(state.depth as usize) & 63_usize] = JsonDeScope { close_word_idx: close_idx };
     state.depth += 1_u32;
     state.cursor.idx += 1_usize;
-    .Ok(if pair_count < 0x00FF_FFFE_usize => .Some(pair_count) else .None)
+    return .Ok(if pair_count < 0x00FF_FFFE_usize => .Some(pair_count) else .None);
 }
 
 /| Returns `true` when `cursor.idx < close_word_idx` inside the active JSON object.
 fn json_de_map_has_next(ctx: *mut opaque, /): bool!SerdeError {
-    json_de_seq_has_next(ctx)
+    return json_de_seq_has_next(ctx);
 }
 
 /| Reads the next object key string, or `.None` at `ObjectEnd`.
@@ -2166,18 +2157,18 @@ fn json_de_map_next_key(ctx: *mut opaque, /): str?!SerdeError {
     if not json_de_map_has_next(ctx)? {
         return .Ok(.None);
     }
-    .Ok(.Some(json_de_read_str(ctx)?))
+    return .Ok(.Some(json_de_read_str(ctx)?));
 }
 
 /| No-op transition between key and value on `JsonTape`.
 fn json_de_map_val(ctx: *mut opaque, /): unit!SerdeError {
     _ = ctx;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Steps past `ObjectEnd` and pops object depth.
 fn json_de_map_end(ctx: *mut opaque, /): unit!SerdeError {
-    json_de_seq_end(ctx)
+    return json_de_seq_end(ctx);
 }
 
 /| Reads externally tagged enum (`"UnitVariant"` or single-entry `{"Variant": payload}`).
@@ -2198,7 +2189,7 @@ fn json_de_enum_begin(ctx: *mut opaque, /): (EnumTag, bool)!SerdeError {
         };
         return .Ok((.Name(var_name), true));
     }
-    .Err(SerdeError { kind: .TypeMismatch, .. })
+    return .Err(SerdeError { kind: .TypeMismatch, .. });
 }
 
 /| Closes externally tagged enum object wrapper when `has_wrapper` is `true`.
@@ -2206,14 +2197,14 @@ fn json_de_enum_end(ctx: *mut opaque, has_wrapper: bool, /): unit!SerdeError {
     if has_wrapper {
         return json_de_map_end(ctx);
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Skips the current JSON value in $O(1)$ via `TapeCursor.skip_value`.
 fn json_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     let state = as_json_de(ctx)?;
     state.cursor.skip_value();
-    .Ok(())
+    return .Ok(());
 }
 
 /| Saves `(cursor.idx, depth, active_top_scope)` in $O(1)$ for `@serde(tag: …)` / `@serde(untagged: true)` rewind.
@@ -2242,7 +2233,7 @@ fn json_de_save_cursor(ctx: *mut opaque, /): usize {
         state.checkpoint_len +%= 1_u32;
         return slot;
     }
-    0_usize
+    return 0_usize;
 }
 
 /| Restores `(cursor.idx, depth, active_top_scope)` in $O(1)$ from `pos`.
@@ -2278,7 +2269,7 @@ fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
     let raw_ptr: *mut u8 = arena.alloc_raw(layout) catch {
         return .Err(SerdeError { kind: .BufferTooSmall, .. });
     };
-    .Ok(raw_ptr)
+    return .Ok(raw_ptr);
 }
 
 // ----------------- LSP Header Parsing Helpers -----------------
@@ -2296,7 +2287,7 @@ fn eq_ascii_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
         }
         i += 1_usize;
     }
-    true
+    return true;
 }
 
 /| Trims leading and trailing ASCII `' '` / `'\t'` horizontal whitespace from `slice`.
@@ -2321,20 +2312,18 @@ fn trim_ascii_hws(slice: &[u8], /): &[u8] {
     if start >= end {
         return b"";
     }
-    unsafe {
+    return unsafe {
         @slice_from_raw_parts(slice.as_ptr().add(start), end - start)
-    }
+    };
 }
 
 /| Clamps `val` (`usize`) to `u32` for `LspFrameError.FrameTooLarge`.
-fn clamp_usize_to_u32(val: usize, /): u32 {
-    if val > (u32.MAX as usize) => u32.MAX else val as u32
-}
+fn clamp_usize_to_u32(val: usize, /): u32 => val as| u32;
 
 /| `WriterVTable.write` callback appending emitted JSON bytes into a `Vec[u8]` buffer.
 @std_cap_boundary(clears: [unsafe_op])
 fn json_vec_writer_cb(wctx: *mut opaque, chunk: &[u8], /): usize!IoError {
-    let vp = wctx as *mut Vec[u8];
+    let vp = wctx.cast[Vec[u8]]();
     if vp.is_null() {
         return .Ok(0_usize);
     }
@@ -2345,12 +2334,12 @@ fn json_vec_writer_cb(wctx: *mut opaque, chunk: &[u8], /): usize!IoError {
         return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
     };
     vref.extend_from_slice(chunk);
-    .Ok(chunk.len())
+    return .Ok(chunk.len());
 }
 
 /| Constructs the `SerializerVTable` for `JsonSerializerState`.
 fn make_json_ser_vtable(): SerializerVTable {
-    SerializerVTable {
+    return SerializerVTable {
         format: .Json,
         write_bool: json_ser_write_bool,
         write_i64: json_ser_write_i64,
@@ -2376,12 +2365,12 @@ fn make_json_ser_vtable(): SerializerVTable {
         enum_newtype_end: json_ser_enum_newtype_end,
         enum_struct_begin: json_ser_enum_struct_begin,
         enum_struct_end: json_ser_enum_struct_end,
-    }
+    };
 }
 
 /| Constructs the `DeserializerVTable` for `JsonDeserializerState`.
 fn make_json_de_vtable(): DeserializerVTable {
-    DeserializerVTable {
+    return DeserializerVTable {
         format: .Json,
         read_bool: json_de_read_bool,
         read_i64: json_de_read_i64,
@@ -2409,7 +2398,7 @@ fn make_json_de_vtable(): DeserializerVTable {
         save_cursor: json_de_save_cursor,
         restore_cursor: json_de_restore_cursor,
         alloc_arena: json_de_alloc_arena,
-    }
+    };
 }
 
 /| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, `to_string`, `to_string_pretty`).
@@ -2437,7 +2426,7 @@ fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeE
     };
     serialize_value[T](val, &mut ser)?;
     json_ser_flush_scratch(&mut state)?;
-    .Ok(own vec_buf)
+    return .Ok(own vec_buf);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -2445,15 +2434,15 @@ impl TapeWord {
     /| Packs `(tag << 56) | (payload & ((1 << 56) - 1))` into an 8-byte `TapeWord`.
     @inline @no_alloc @no_panic
     pub fn pack(tag: TapeTag, payload: u64, /): TapeWord {
-        TapeWord {
+        return TapeWord {
             raw: ((tag as u64) << 56_u64) | (payload & 0x00FF_FFFF_FFFF_FFFF_u64),
-        }
+        };
     }
 
     /| Extracts the high-byte `TapeTag` (`bits 63..56`).
     @inline @no_alloc @no_panic
     pub fn tag(self): TapeTag {
-        match (self.raw >> 56_u64) as u8 {
+        return match (self.raw >> 56_u64) as% u8 {
             0x72_u8 => .Root,
             0x7B_u8 => .ObjectStart,
             0x7D_u8 => .ObjectEnd,
@@ -2467,7 +2456,7 @@ impl TapeWord {
             0x74_u8 => .True,
             0x66_u8 => .False,
             _ => .Null,
-        }
+        };
     }
 
     /| Returns the low 56-bit payload (`bits 55..0`).
@@ -2476,21 +2465,21 @@ impl TapeWord {
 
     /| Returns `bits 31..0` as `usize` (`jump_idx` on containers or byte offset on strings/numbers).
     @no_alloc @no_panic
-    pub fn jump_idx(self): usize => (self.raw & 0xFFFF_FFFF_u64) as usize;
+    pub fn jump_idx(self): usize => (self.raw & 0xFFFF_FFFF_u64) as% usize;
 
     /| Returns `bits 55..32` (`24`-bit container item count or string/number byte length).
     @no_alloc @no_panic
-    pub fn count_or_len(self): u32 => ((self.raw >> 32_u64) & 0x00FF_FFFF_u64) as u32;
+    pub fn count_or_len(self): u32 => ((self.raw >> 32_u64) & 0x00FF_FFFF_u64) as% u32;
 }
 
 impl JsonTape {
     /| Returns a `TapeCursor` positioned at the root JSON value (`words[1]`).
     @inline @no_alloc @no_panic
     pub fn root(&self): TapeCursor {
-        TapeCursor {
+        return TapeCursor {
             tape: self,
             idx: if self.words.len() >= 2_usize => 1_usize else 0_usize,
-        }
+        };
     }
 }
 
@@ -2498,7 +2487,7 @@ impl TapeCursor {
     /| Returns the `TapeTag` at `self.idx` (`or .Null if exhausted`).
     @inline @no_alloc @no_panic
     pub fn kind(&self): TapeTag {
-        read_tape_word_at(self.tape.words, self.idx).tag()
+        return read_tape_word_at(self.tape.words, self.idx).tag();
     }
 
     /| Skips the entire JSON value (including arbitrarily nested `{…}` / `[…]`) in $O(1)$.
@@ -2530,14 +2519,14 @@ impl TapeCursor {
     @no_alloc
     pub fn read_str(&mut self): str!SerdeError {
         let (view, _) = cursor_read_str_pair(self)?;
-        .Ok(view)
+        return .Ok(view);
     }
 
     /| Reads a signed 64-bit integer and advances `self`.
     @no_alloc
     pub fn read_i64(&mut self): i64!SerdeError {
         let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
-        match word.tag() {
+        return match word.tag() {
             .Int64 => {
                 let raw_bits: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
                 self.idx += 2_usize;
@@ -2545,23 +2534,23 @@ impl TapeCursor {
             },
             .Uint64 => {
                 let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
-                if u_val > (i64.MAX as u64) {
+                let i_val: i64 = (u_val as? i64) orelse {
                     return .Err(
                         SerdeError { kind: .InvalidNumber, byte_offset: word.jump_idx(), .. },
                     );
-                }
+                };
                 self.idx += 2_usize;
-                .Ok(u_val as i64)
+                .Ok(i_val)
             },
             _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-        }
+        };
     }
 
     /| Reads an unsigned 64-bit integer and advances `self`.
     @no_alloc
     pub fn read_u64(&mut self): u64!SerdeError {
         let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
-        match word.tag() {
+        return match word.tag() {
             .Uint64 => {
                 let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
                 self.idx += 2_usize;
@@ -2571,23 +2560,23 @@ impl TapeCursor {
                 let i_val: i64 = @bit_cast[i64](
                     read_tape_word_at(self.tape.words, self.idx + 1_usize).raw,
                 );
-                if i_val < 0_i64 {
+                let u_val: u64 = (i_val as? u64) orelse {
                     return .Err(
                         SerdeError { kind: .InvalidNumber, byte_offset: word.jump_idx(), .. },
                     );
-                }
+                };
                 self.idx += 2_usize;
-                .Ok(i_val as u64)
+                .Ok(u_val)
             },
             _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-        }
+        };
     }
 
     /| Reads an `f64` (accepting `Float64`, `Int64`, or `Uint64` JSON numbers) and advances `self`.
     @no_alloc
     pub fn read_f64(&mut self): f64!SerdeError {
         let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
-        match word.tag() {
+        return match word.tag() {
             .Float64 => {
                 let bits: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
                 self.idx += 2_usize;
@@ -2598,21 +2587,21 @@ impl TapeCursor {
                     read_tape_word_at(self.tape.words, self.idx + 1_usize).raw,
                 );
                 self.idx += 2_usize;
-                .Ok(i_val as f64)
+                .Ok(i_val as% f64)
             },
             .Uint64 => {
                 let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
                 self.idx += 2_usize;
-                .Ok(u_val as f64)
+                .Ok(u_val as% f64)
             },
             _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-        }
+        };
     }
 
     /| Reads a `bool` (`True` / `False`) and advances `self`.
     @no_alloc
     pub fn read_bool(&mut self): bool!SerdeError {
-        match self.kind() {
+        return match self.kind() {
             .True => {
                 self.idx += 1_usize;
                 .Ok(true)
@@ -2622,7 +2611,7 @@ impl TapeCursor {
                 .Ok(false)
             },
             _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-        }
+        };
     }
 
     /| Finds `key` inside a JSON object (`skipping non-matching subtrees in O(1)`) and returns a value cursor.
@@ -2642,7 +2631,7 @@ impl TapeCursor {
             }
             scan.skip_value();
         }
-        .None
+        return .None;
     }
 
     /| Resolves an RFC 6901 JSON Pointer (`""`, `"/a/b/0"`, `"~0"` → `"~"`, `"~1"` → `"/"`) with `@no_alloc`.
@@ -2729,7 +2718,7 @@ impl TapeCursor {
             }
             pos = seg_end + 1_usize;
         }
-        .Some(TapeCursor { tape: tape_ref, idx: cur_idx })
+        return .Some(TapeCursor { tape: tape_ref, idx: cur_idx });
     }
 }
 
@@ -2737,24 +2726,24 @@ impl LspJsonError {
     /| Compacts a `SerdeError` into an `8 B` `LspJsonError`.
     @no_alloc @no_panic
     pub fn from_serde_error(err: SerdeError, /): LspJsonError {
-        LspJsonError {
+        return LspJsonError {
             kind: err.kind,
             code_aux: err.code_aux,
-            line: if err.line > (u16.MAX as u32) => u16.MAX else err.line as u16,
+            line: err.line as| u16,
             byte_offset: clamp_usize_to_u32(err.byte_offset),
-        }
+        };
     }
 
     /| Expands `self` back into a full `SerdeError`.
     @no_alloc @no_panic
     pub fn to_serde_error(self): SerdeError {
-        SerdeError {
+        return SerdeError {
             kind: self.kind,
             code_aux: self.code_aux,
             depth: 0_u16,
             line: self.line as u32,
             byte_offset: self.byte_offset as usize,
-        }
+        };
     }
 }
 
@@ -2895,7 +2884,7 @@ pub fn parse_f64_eisel_lemire(raw_num: &[u8], /): f64!SerdeError {
     if ((exact_bits >> 52_u64) & 0x7FF_u64) == 0x7FF_u64 {
         return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
-    .Ok(exact_val)
+    return .Ok(exact_val);
 }
 
 /| Parses `raw_utf8` into an arena-backed 64-bit `JsonTape` using Stage-1 SIMD (`4 x Simd[u8, 16]`) + Stage-2 tape builder.
@@ -2906,7 +2895,7 @@ pub fn parse_tape(
     *,
     limits: JsonLimits = JsonLimits { .. },
 ): JsonTape!SerdeError {
-    parse_tape_impl(arena, raw_utf8, limits, false)
+    return parse_tape_impl(arena, raw_utf8, limits, false);
 }
 
 /| Portable 64-bit SWAR `parse_tape` entrypoint (`0` SIMD required; used by `wasm32` and differential parity tests).
@@ -2917,7 +2906,7 @@ pub fn parse_tape_swar(
     *,
     limits: JsonLimits = JsonLimits { .. },
 ): JsonTape!SerdeError {
-    parse_tape_impl(arena, raw_utf8, limits, true)
+    return parse_tape_impl(arena, raw_utf8, limits, true);
 }
 
 /| Deserializes `T` from UTF-8 JSON byte slice `raw_utf8` (borrowing unescaped `str` directly from `raw_utf8`).
@@ -2942,7 +2931,7 @@ pub fn from_slice[T: Deserialize](
         ctx: (&raw mut state) as *mut opaque,
         vtable: &raw local_vtable,
     };
-    deserialize_value[T](&mut de)
+    return deserialize_value[T](&mut de);
 }
 
 /| Deserializes `T` from JSON `source` (`str`), borrowing unescaped `str` slices in place.
@@ -2953,7 +2942,7 @@ pub fn from_str[T: Deserialize](
     *,
     limits: JsonLimits = JsonLimits { .. },
 ): T!SerdeError {
-    from_slice[T](arena, source.as_bytes(), limits: limits)
+    return from_slice[T](arena, source.as_bytes(), limits: limits);
 }
 
 /| Streams `val` (`&T`) as RFC 8259 JSON directly into `out` (`&mut Writer`).
@@ -2987,7 +2976,7 @@ pub fn to_writer[T: Serialize](
         }
         return .Err(IoError.from_kind(.Other, op: .Write));
     };
-    .Ok(())
+    return .Ok(());
 }
 
 /| Serializes `val` (`&T`) as compact JSON bytes inside `arena`.
@@ -2996,18 +2985,18 @@ pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /): (&[u8])!SerdeError
     if vec_buf.is_empty() {
         return .Ok(b"");
     }
-    .Ok(arena.dupe[u8](vec_buf.as_slice()))
+    return .Ok(arena.dupe[u8](vec_buf.as_slice()));
 }
 
 /| Serializes `val` (`&T`) as a compact UTF-8 JSON `str` inside `arena`.
 @std_cap_boundary(clears: [unsafe_op])
 pub fn to_str[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
     let bytes: &[u8] = to_slice[T](arena, val)?;
-    .Ok(
+    return .Ok(
         unsafe {
             @str_from_utf8_unchecked(bytes)
         },
-    )
+    );
 }
 
 /| Serializes `val` (`&T`) into an owned compact JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
@@ -3016,7 +3005,7 @@ pub fn to_string[T: Serialize](val: &T, /): String!SerdeError {
     let out_str: String = String.from_utf8(own vec_buf) catch {
         return .Err(SerdeError { kind: .InvalidUtf8, .. });
     };
-    .Ok(own out_str)
+    return .Ok(own out_str);
 }
 
 /| Serializes `val` (`&T`) into an owned 2-space pretty-printed JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
@@ -3025,7 +3014,7 @@ pub fn to_string_pretty[T: Serialize](val: &T, /): String!SerdeError {
     let out_str: String = String.from_utf8(own vec_buf) catch {
         return .Err(SerdeError { kind: .InvalidUtf8, .. });
     };
-    .Ok(own out_str)
+    return .Ok(own out_str);
 }
 
 /| Reads a single LSP JSON-RPC 2.0 `Content-Length` frame from `reader` and parses its `JsonTape` in `arena`.
@@ -3164,7 +3153,7 @@ pub fn read_lsp_frame(
     ) catch |json_err| {
         return .Err(.Json(LspJsonError.from_serde_error(json_err)));
     };
-    .Ok(own tape)
+    return .Ok(own tape);
 }
 
 /| Serializes `payload` (`&T`) and writes a complete `Content-Length: <N>\r\n\r\n<json>` LSP frame to `out`.
@@ -3201,5 +3190,5 @@ pub fn write_lsp_frame[T: Serialize](out: &mut Writer, payload: &T, /): unit!IoE
 
     out.write_all(hdr_slice)?;
     out.write_all(json_bytes.as_slice())?;
-    out.flush()
+    return out.flush();
 }

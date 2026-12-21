@@ -12,6 +12,8 @@
 pub use ./test/fuzz;
 pub use ./test/sim;
 
+use cx/meta.TypeInfo;
+
 use ./cli.{ColorChoice, TermCaps, render_unified_diff};
 use ./cli/glyphs;
 use ./col.{Map, Set, SmallVec, Vec};
@@ -285,20 +287,20 @@ extern "C" fn atexit(cb: extern "C" fn()): i32;
 /| Returns a pointer to `TestHarnessTlsHeader` at `@tls_alloc_state() + 344` (`null` if unavailable).
 @no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
 pub(super) fn harness_tls_header_ptr(): *mut TestHarnessTlsHeader {
-    let raw_addr = @tls_alloc_state() as usize;
+    let raw_addr = @tls_alloc_state().addr();
     if raw_addr == 0_usize {
-        return @default_init[*mut TestHarnessTlsHeader]();
+        return .null;
     }
-    (raw_addr +% TEST_HARNESS_TLS_OFFSET) as *mut TestHarnessTlsHeader
+    return (*mut TestHarnessTlsHeader).from_addr(raw_addr +% TEST_HARNESS_TLS_OFFSET);
 }
 
 /| Borrows `slab_ptr` as `&mut TestHarnessSlab` when mapped past `SLAB_INIT_SENTINEL` with valid `TEST_SLAB_MAGIC`.
 @no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
 pub(super) fn deref_initialized_slab(slab_ptr: *mut TestHarnessSlab, /): (&mut TestHarnessSlab)? {
-    if slab_ptr == (0 as *mut TestHarnessSlab) {
+    if slab_ptr.is_null() {
         return .None;
     }
-    if (slab_ptr as usize) <= SLAB_INIT_SENTINEL {
+    if slab_ptr.addr() <= SLAB_INIT_SENTINEL {
         return .None;
     }
     let slab: &mut TestHarnessSlab = unsafe {
@@ -307,36 +309,36 @@ pub(super) fn deref_initialized_slab(slab_ptr: *mut TestHarnessSlab, /): (&mut T
     if slab.magic != TEST_SLAB_MAGIC {
         return .None;
     }
-    .Some(slab)
+    return .Some(slab);
 }
 
 /| Lazily maps `TestHarnessSlab` (`1` x `64 KiB` page) with re-entrancy and canary protection under `--fuzz`.
 @no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc @no_panic
 pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
-    if hdr_ptr == (0 as *mut TestHarnessTlsHeader) {
-        return @default_init[*mut TestHarnessSlab]();
+    if hdr_ptr.is_null() {
+        return .null;
     }
     let hdr: &mut TestHarnessTlsHeader = unsafe {
         &mut hdr_ptr.*
     };
-    let cur_addr = hdr.slab_ptr as usize;
+    let cur_addr = hdr.slab_ptr.addr();
     if cur_addr == SLAB_INIT_SENTINEL {
-        return @default_init[*mut TestHarnessSlab]();
+        return .null;
     }
     if cur_addr != 0_usize {
         if deref_initialized_slab(hdr.slab_ptr) is .Some(_) {
             return hdr.slab_ptr;
         }
-        return @default_init[*mut TestHarnessSlab]();
+        return .null;
     }
-    hdr.slab_ptr = SLAB_INIT_SENTINEL as *mut TestHarnessSlab;
+    hdr.slab_ptr = (*mut TestHarnessSlab).from_addr(SLAB_INIT_SENTINEL);
     enter_alloc_exempt();
     let alloc_res = System.alloc_pages(@size_of[TestHarnessSlab]());
     exit_alloc_exempt();
     if alloc_res is .Ok(raw_pages) {
-        let mapped = raw_pages as *mut TestHarnessSlab;
-        if mapped != (0 as *mut TestHarnessSlab) {
+        let mapped = raw_pages.cast[TestHarnessSlab]();
+        if not mapped.is_null() {
             unsafe {
                 @memset(mapped as *mut opaque, 0_u8, @size_of[TestHarnessSlab]());
                 mapped.*.magic = TEST_SLAB_MAGIC;
@@ -345,8 +347,8 @@ pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
             return mapped;
         }
     }
-    hdr.slab_ptr = @default_init[*mut TestHarnessSlab]();
-    @default_init[*mut TestHarnessSlab]()
+    hdr.slab_ptr = .null;
+    return .null;
 }
 
 /| Sums edge counts across all registered disjoint `slab.cntrs_spans[0..cntrs_span_count]`.
@@ -358,14 +360,14 @@ pub(super) fn slab_total_sancov_edges(slab: &TestHarnessSlab, /): usize {
     var idx: usize = 0;
     while idx < count {
         let span: SancovCntrSpan = slab.cntrs_spans[idx];
-        let start_addr = span.start as usize;
-        let stop_addr = span.stop as usize;
+        let start_addr = span.start.addr();
+        let stop_addr = span.stop.addr();
         if start_addr != 0_usize and stop_addr > start_addr {
             total +%= (stop_addr -% start_addr);
         }
         idx += 1;
     }
-    total
+    return total;
 }
 
 /| Marks cumulative edge `cum_edge_idx` covered in `slab.ever_covered_bits` and updates `ever_hit_edges`.
@@ -399,8 +401,8 @@ fn is_slab_edge_covered_at(slab: &TestHarnessSlab, target_cum_idx: usize, /): bo
     var span_i: usize = 0;
     while span_i < count {
         let span: SancovCntrSpan = slab.cntrs_spans[span_i];
-        let start_addr = span.start as usize;
-        let stop_addr = span.stop as usize;
+        let start_addr = span.start.addr();
+        let stop_addr = span.stop.addr();
         if start_addr != 0_usize and stop_addr > start_addr {
             let span_len: usize = stop_addr -% start_addr;
             if target_cum_idx >= cum_base and target_cum_idx < (cum_base +% span_len) {
@@ -414,7 +416,7 @@ fn is_slab_edge_covered_at(slab: &TestHarnessSlab, target_cum_idx: usize, /): bo
         }
         span_i += 1;
     }
-    false
+    return false;
 }
 
 /| Registers `sancov_atexit_report_cb` once on Windows inside an allocation-telemetry exemption scope.
@@ -477,7 +479,7 @@ fn is_sancov_dump_requested(): bool {
     if env.get_var_buf("COREX_DUMP_SANCOV", &mut env_buf) is .Ok(dump_val) {
         return dump_val == "1" or dump_val == "true";
     }
-    false
+    return false;
 }
 
 /| Idempotently flushes `SANCOV_EDGES:<hit>/<total> CMPS:<cmps>` and/or per-span `.sancov` PC tables once per process.
@@ -487,7 +489,7 @@ fn dump_sancov_at_exit() {
     enter_alloc_exempt();
     defer exit_alloc_exempt();
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
-    if hdr_ptr == (0 as *mut TestHarnessTlsHeader) {
+    if hdr_ptr.is_null() {
         return;
     }
     let slab_ptr: *mut TestHarnessSlab = unsafe {
@@ -541,8 +543,8 @@ fn dump_sancov_at_exit() {
     var span_i: usize = 0;
     while span_i < cntr_span_n and span_i < slab.cntrs_spans.len() {
         let span: SancovCntrSpan = slab.cntrs_spans[span_i];
-        let start_addr = span.start as usize;
-        let stop_addr = span.stop as usize;
+        let start_addr = span.start.addr();
+        let stop_addr = span.stop.addr();
         if start_addr != 0_usize and stop_addr > start_addr {
             let span_len: usize = stop_addr -% start_addr;
             let cntr_slice: &[u8] = unsafe {
@@ -588,13 +590,13 @@ fn dump_sancov_at_exit() {
         var pc_span_i: usize = 0;
         while pc_span_i < pc_span_n and pc_span_i < slab.pcs_spans.len() {
             let pc_span: SancovPcSpan = slab.pcs_spans[pc_span_i];
-            let pcs_start_addr = pc_span.start as usize;
-            let pcs_stop_addr = pc_span.stop as usize;
+            let pcs_start_addr = pc_span.start.addr();
+            let pcs_stop_addr = pc_span.stop.addr();
             if pcs_start_addr != 0_usize and pcs_stop_addr > pcs_start_addr {
                 let entry_count: usize = (pcs_stop_addr -% pcs_start_addr)
                     / @size_of[fuzz.PcTableEntry]();
                 let entries: &[fuzz.PcTableEntry] = unsafe {
-                    @slice_from_raw_parts(pc_span.start as *fuzz.PcTableEntry, entry_count)
+                    @slice_from_raw_parts(pc_span.start.cast[fuzz.PcTableEntry](), entry_count)
                 };
                 var entry_i: usize = 0;
                 while entry_i < entries.len() {
@@ -604,7 +606,7 @@ fn dump_sancov_at_exit() {
                             let pc_bytes: [u8; 8] = @to_le_bytes(pc_val as u64);
                             raw_sancov.extend_from_slice(&pc_bytes);
                         } else {
-                            let pc_bytes: [u8; 4] = @to_le_bytes(pc_val as u32);
+                            let pc_bytes: [u8; 4] = @to_le_bytes(pc_val as% u32);
                             raw_sancov.extend_from_slice(&pc_bytes);
                         }
                     }
@@ -631,7 +633,7 @@ extern "C" fn sancov_atexit_report_cb() {
 /| Resets both thread-local `with_scratch` ping-pong arenas, releasing any mapped slabs cleanly.
 @std_cap_boundary(clears: [unsafe_op])
 pub(super) fn reset_and_release_tls_scratch_arenas() {
-    let pair_ptr = @tls_scratch_ptr() as *mut [Arena; 2];
+    let pair_ptr = @tls_scratch_ptr().cast[[Arena; 2]]();
     if pair_ptr.is_null() {
         return;
     }
@@ -661,7 +663,7 @@ fn format_unified_diff_string(label: str, expected: str, actual: str, /): String
     if str_from_valid_utf8(slice_cursor.written()) is .Some(valid_txt) {
         out.push_str(valid_txt);
     }
-    own out
+    return own out;
 }
 
 /| Validates UTF-8 across `bytes` and returns a borrowed `str` view when valid.
@@ -671,11 +673,11 @@ pub(super) fn str_from_valid_utf8(bytes: &[u8], /): str? {
     if valid_n != bytes.len() {
         return .None;
     }
-    .Some(
+    return .Some(
         unsafe {
             @str_from_utf8_unchecked(bytes)
         },
-    )
+    );
 }
 
 /| Returns the byte length (`0..=bytes.len()`) of the longest valid UTF-8 codepoint prefix of `bytes`.
@@ -736,7 +738,7 @@ fn longest_valid_utf8_prefix(bytes: &[u8], /): usize {
         }
         break;
     }
-    pos
+    return pos;
 }
 
 /| Normalizes CRLF (`\r\n`) line endings in `input` to LF (`\n`) for cross-OS golden `.snap` parity.
@@ -759,7 +761,7 @@ fn normalize_lf_string(input: str, /): String {
     if str_from_valid_utf8(out_bytes.as_slice()) is .Some(txt) {
         out.push_str(txt);
     }
-    own out
+    return own out;
 }
 
 /| Sanitizes a test or snapshot name into a filesystem-safe slug (`[A-Za-z0-9_-]`).
@@ -784,7 +786,7 @@ pub(super) fn sanitize_artifact_slug(name: str, /): String {
     if str_from_valid_utf8(slug_bytes.as_slice()) is .Some(txt) {
         out.push_str(txt);
     }
-    own out
+    return own out;
 }
 
 /| Appends a two-digit uppercase hex byte representation of `val` into `dst`.
@@ -817,8 +819,8 @@ fn format_hex_ascii_window(
     var row_off: usize = window_start;
     while row_off < window_end or (window_start == window_end and row_off == window_start) {
         out.extend_from_slice(b"    ");
-        push_hex_byte_upper(&mut out, ((row_off >> 8_usize) & 0xFF_usize) as u8);
-        push_hex_byte_upper(&mut out, (row_off & 0xFF_usize) as u8);
+        push_hex_byte_upper(&mut out, ((row_off >> 8_usize) & 0xFF_usize) as% u8);
+        push_hex_byte_upper(&mut out, (row_off & 0xFF_usize) as% u8);
         out.extend_from_slice(b": ");
         var col: usize = 0;
         while col < 16_usize {
@@ -853,7 +855,7 @@ fn format_hex_ascii_window(
     if str_from_valid_utf8(out.as_slice()) is .Some(txt) {
         rendered.push_str(txt);
     }
-    own rendered
+    return own rendered;
 }
 
 /| Parses a decimal `u64` from ASCII `text`, returning `.None` if empty or invalid.
@@ -876,7 +878,7 @@ fn parse_env_u64(text: str, /): u64? {
         acc = (acc *| 10_u64) +| ((ch - b'0') as u64);
         i += 1;
     }
-    .Some(acc)
+    return .Some(acc);
 }
 
 /| Reads an optional integer environment variable `key` using stack scratch storage (`0` heap allocs).
@@ -885,7 +887,7 @@ fn read_env_u64_opt(key: str, /): u64? {
     if env.get_var_buf(key, &mut scratch) is .Ok(val_txt) {
         return parse_env_u64(val_txt);
     }
-    .None
+    return .None;
 }
 
 /| Returns `true` when `haystack` contains `needle` as a contiguous byte substring.
@@ -914,7 +916,7 @@ fn contains_substr_bytes(haystack: &[u8], needle: &[u8], /): bool {
         }
         pos += 1;
     }
-    false
+    return false;
 }
 
 /| Returns `true` when test `name` passes any active `COREX_TEST_FILTER` substring check.
@@ -924,7 +926,7 @@ fn is_test_matching_env_filter(name: str, /): bool {
         and not filter_txt.is_empty() {
         return contains_substr_bytes(name.as_bytes(), filter_txt.as_bytes());
     }
-    true
+    return true;
 }
 
 /| Returns `1` if `COREX_TEST_SINGLE_CHILD == name`, `2` if set to another test, or `0` if unset.
@@ -934,7 +936,7 @@ fn classify_single_child_env(name: str, /): u8 {
         and not single_name.is_empty() {
         return if single_name == name => 1_u8 else 2_u8;
     }
-    0_u8
+    return 0_u8;
 }
 
 /| Increments pass/fail/skip counters inside `TestHarnessSlab` when available.
@@ -990,7 +992,7 @@ fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
         return false;
     }
     eprintln(f"  {glyphs.FAIL} {name} (failed to spawn child process for expected panic check)");
-    false
+    return false;
 }
 
 /| Discovers committed `.cxfuzz` corpus artifacts under `tests/fuzz/corpus/<slug>` for regression replay.
@@ -1040,7 +1042,7 @@ fn load_committed_corpus_inputs(target_name: str, /): Vec[Vec[u8]] {
     }
     iter.close();
     dir_handle.close();
-    own inputs
+    return own inputs;
 }
 
 /| Drives the in-process `SanCov` mutation loop across disjoint `cntrs_spans`, setting `*did_fail` on failure.
@@ -1063,7 +1065,7 @@ fn run_fuzz_loop(
     }
     let max_len: usize = match read_env_u64_opt("COREX_FUZZ_MAX_LEN") {
         .Some(val) => {
-            let req = val as usize;
+            let req = val as| usize;
             if req == 0_usize => fuzz.DEFAULT_FUZZ_MAX_LEN
                 else if req > 16_777_216_usize => 16_777_216_usize
                 else req
@@ -1125,10 +1127,10 @@ fn run_fuzz_loop(
     while run_i < max_runs {
         if time_budget_opt is .Some(ms_cap)
             and ms_cap > 0_u64
-            and (start_inst.elapsed().as_nanos() as u64) >= (ms_cap *| 1_000_000_u64) {
+            and start_inst.elapsed().as_nanos() >= (ms_cap *| 1_000_000_u64) {
             break;
         }
-        let pick_idx = prng.next_range(corpus.len() as u64) as usize;
+        let pick_idx = prng.next_range(corpus.len() as u64) as% usize;
         var cur_len: usize = 0;
         {
             let corp_view: &[Vec[u8]] = corpus.as_slice();
@@ -1183,219 +1185,7 @@ fn hash_type_name_lo(type_name: str, /): u8 {
         acc = (acc ^ (raw[i] as u32)) *% 0x0100_0193_u32;
         i += 1;
     }
-    (acc & 0xFF_u32) as u8
-}
-
-/| Rounds `offset` up to power-of-two `alignment`.
-fn align_up_offset(offset: usize, alignment: usize, /): usize {
-    if alignment <= 1_usize {
-        return offset;
-    }
-    let mask: usize = alignment -% 1_usize;
-    (offset +% mask) & ~mask
-}
-
-/| Returns the byte width of an `EnumInfo.tag_ty` primitive integer at `comptime`.
-comptime fn prim_tag_byte_size(tag_kind: PrimKind, /): usize {
-    match tag_kind {
-        .Bool | .I8 | .U8 => 1_usize,
-        .I16 | .U16 => 2_usize,
-        .I32 | .U32 => 4_usize,
-        .I64 | .U64 => 8_usize,
-        .I128 | .U128 => 16_usize,
-        .Isize | .Usize => @size_of[usize](),
-        _ => 4_usize,
-    }
-}
-
-/| Writes an enum discriminant `disc` at `dst_ptr` according to `tag_prim` (`PrimKind` integer width).
-@std_cap_boundary(clears: [unsafe_op])
-fn write_enum_tag_bytes(dst_ptr: *mut u8, tag_bytes: usize, disc: i128, /) {
-    if dst_ptr.is_null() {
-        return;
-    }
-    unsafe {
-        if tag_bytes == 1_usize {
-            @ptr_write(dst_ptr, (disc & 0xFF_i128) as u8);
-        } else if tag_bytes == 2_usize {
-            @ptr_write(dst_ptr as *mut u16, (disc & 0xFFFF_i128) as u16);
-        } else if tag_bytes == 4_usize {
-            @ptr_write(dst_ptr as *mut u32, (disc & 0xFFFF_FFFF_i128) as u32);
-        } else if tag_bytes == 8_usize {
-            @ptr_write(dst_ptr as *mut u64, disc as u64);
-        } else if tag_bytes >= 16_usize {
-            @ptr_write(dst_ptr as *mut i128, disc);
-        }
-    }
-}
-
-/| Writes an arbitrary primitive payload of kind `prim_ord` (`0..=18`) into `dst_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_arbitrary_prim_at(
-    dst_ptr: *mut u8,
-    prim_ord: u8,
-    cursor: &mut ChoiceCursor,
-    /,
-): unit!ArbitraryError {
-    if dst_ptr.is_null() {
-        return .Ok(());
-    }
-    unsafe {
-        match prim_ord {
-            0_u8 => @ptr_write(dst_ptr as *mut bool, cursor.draw_bool()),
-            1_u8 => @ptr_write(dst_ptr as *mut i8, cursor.draw_int_zigzag[i8](i8.MIN, i8.MAX)),
-            2_u8 => @ptr_write(dst_ptr as *mut i16, cursor.draw_int_zigzag[i16](i16.MIN, i16.MAX)),
-            3_u8 => @ptr_write(dst_ptr as *mut i32, cursor.draw_int_zigzag[i32](i32.MIN, i32.MAX)),
-            4_u8 => @ptr_write(dst_ptr as *mut i64, cursor.draw_int_zigzag[i64](i64.MIN, i64.MAX)),
-            5_u8 => @ptr_write(
-                dst_ptr as *mut i128,
-                cursor.draw_int_zigzag[i128](i128.MIN, i128.MAX),
-            ),
-            6_u8 => @ptr_write(
-                dst_ptr as *mut isize,
-                cursor.draw_int_zigzag[isize](isize.MIN, isize.MAX),
-            ),
-            7_u8 => @ptr_write(dst_ptr, cursor.draw_uint_range[u8](0_u8, u8.MAX)),
-            8_u8 => @ptr_write(dst_ptr as *mut u16, cursor.draw_uint_range[u16](0_u16, u16.MAX)),
-            9_u8 => @ptr_write(dst_ptr as *mut u32, cursor.draw_uint_range[u32](0_u32, u32.MAX)),
-            10_u8 => @ptr_write(dst_ptr as *mut u64, cursor.draw_uint_range[u64](0_u64, u64.MAX)),
-            11_u8 => @ptr_write(dst_ptr as *mut u128, cursor.draw_uint_range[u128](0_u128, u128.MAX)),
-            12_u8 => @ptr_write(
-                dst_ptr as *mut usize,
-                cursor.draw_uint_range[usize](0_usize, usize.MAX),
-            ),
-            13_u8 => {
-                let f32_val: f32 = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut f32, f32_val);
-            },
-            14_u8 => @ptr_write(dst_ptr as *mut f64, cursor.draw_f64()),
-            15_u8 => {
-                let ch_val: char = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut char, ch_val);
-            },
-            16_u8 => @ptr_write(dst_ptr as *mut str, cursor.draw_str_utf8()),
-            _ => {},
-        }
-    }
-    .Ok(())
-}
-
-/| Writes an arbitrary `Option` of primitive kind `prim_ord` (`0..=16`) into `dst_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_arbitrary_opt_prim_at(
-    dst_ptr: *mut u8,
-    prim_ord: u8,
-    cursor: &mut ChoiceCursor,
-    /,
-): unit!ArbitraryError {
-    if dst_ptr.is_null() {
-        return .Ok(());
-    }
-    unsafe {
-        match prim_ord {
-            0_u8 => {
-                let val: bool? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (bool?), val);
-            },
-            1_u8 => {
-                let val: i8? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (i8?), val);
-            },
-            2_u8 => {
-                let val: i16? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (i16?), val);
-            },
-            3_u8 => {
-                let val: i32? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (i32?), val);
-            },
-            4_u8 => {
-                let val: i64? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (i64?), val);
-            },
-            5_u8 => {
-                let val: i128? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (i128?), val);
-            },
-            6_u8 => {
-                let val: isize? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (isize?), val);
-            },
-            7_u8 => {
-                let val: u8? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (u8?), val);
-            },
-            8_u8 => {
-                let val: u16? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (u16?), val);
-            },
-            9_u8 => {
-                let val: u32? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (u32?), val);
-            },
-            10_u8 => {
-                let val: u64? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (u64?), val);
-            },
-            11_u8 => {
-                let val: u128? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (u128?), val);
-            },
-            12_u8 => {
-                let val: usize? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (usize?), val);
-            },
-            13_u8 => {
-                let val: f32? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (f32?), val);
-            },
-            14_u8 => {
-                let val: f64? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (f64?), val);
-            },
-            15_u8 => {
-                let val: char? = Arbitrary.arbitrary(cursor)?;
-                @ptr_write(dst_ptr as *mut (char?), val);
-            },
-            16_u8 => {
-                cursor.enter_depth()?;
-                defer cursor.exit_depth();
-                let tok: u16 = cursor.begin_span(.Variant, 0x3F_u8);
-                defer cursor.end_span(tok);
-                let opt_str: str? = if cursor.draw_bool() => .Some(cursor.draw_str_utf8())
-                    else .None;
-                @ptr_write(dst_ptr as *mut (str?), opt_str);
-            },
-            _ => {},
-        }
-    }
-    .Ok(())
-}
-
-/| Reclaims an initialized `String` payload slot via `@ptr_read` when a later enum variant field fails.
-@std_cap_boundary(clears: [unsafe_op])
-fn drop_initialized_string_slot(slot_ptr: *mut String, /) {
-    if slot_ptr.is_null() {
-        return;
-    }
-    let reclaimed: String = unsafe {
-        @ptr_read(slot_ptr as *String)
-    };
-    _ = reclaimed.len();
-}
-
-/| Reclaims an initialized `String?` payload slot via `@ptr_read` when a later enum variant field fails.
-@std_cap_boundary(clears: [unsafe_op])
-fn drop_initialized_opt_string_slot(slot_ptr: *mut (String?), /) {
-    if slot_ptr == (0 as *mut (String?)) {
-        return;
-    }
-    let reclaimed_opt: String? = unsafe {
-        @ptr_read(slot_ptr as *(String?))
-    };
-    if reclaimed_opt is .Some(inner_str) {
-        _ = inner_str.len();
-    }
+    return (acc & 0xFF_u32) as% u8;
 }
 
 /| Returns `(true, seed)` when `corex test --sim` set `COREX_SIM_MODE=1` in the runner environment.
@@ -1407,7 +1197,7 @@ fn read_runner_sim_env(): (bool, u64) {
         return (false, 0_u64);
     }
     let seed_val: u64 = read_env_u64_opt("COREX_SIM_SEED") orelse 0x9E37_79B9_7F4A_7C15_u64;
-    (true, seed_val)
+    return (true, seed_val);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -1415,27 +1205,27 @@ impl ChoiceCursor {
     /| Constructs a zero-allocation fast-path `ChoiceCursor` (`is_recording = false`, `0` heap allocs).
     @no_fuzz_instrument @no_alloc @no_panic
     pub fn fast(raw: &[u8], /): ChoiceCursor {
-        ChoiceCursor {
+        return ChoiceCursor {
             raw,
             pos: 0_usize,
             is_recording: false,
             depth: 0_u16,
             active_parent: SPAN_ROOT_PARENT,
             spans: Vec[ChoiceSpan].new(),
-        }
+        };
     }
 
     /| Constructs a `ChoiceCursor` capturing `12 B` `ChoiceSpan` intervals for shortlex shrinking.
     @no_fuzz_instrument
     pub fn recording(raw: &[u8], /): ChoiceCursor {
-        ChoiceCursor {
+        return ChoiceCursor {
             raw,
             pos: 0_usize,
             is_recording: true,
             depth: 0_u16,
             active_parent: SPAN_ROOT_PARENT,
             spans: Vec[ChoiceSpan].with_capacity(64_usize),
-        }
+        };
     }
 
     /| Draws the next byte from `self.raw`, returning `0x00` (simplest default) once exhausted.
@@ -1448,7 +1238,7 @@ impl ChoiceCursor {
             self.pos = idx +% 1_usize;
             return val;
         }
-        0_u8
+        return 0_u8;
     }
 
     /| Returns `true` once the cursor has consumed all bytes in `self.raw`.
@@ -1466,7 +1256,7 @@ impl ChoiceCursor {
             return .Err(.DepthLimitExceeded);
         }
         self.depth +%= 1_u16;
-        .Ok(())
+        return .Ok(());
     }
 
     /| Exits a nested `@derive(Arbitrary)` decoding scope.
@@ -1481,19 +1271,19 @@ impl ChoiceCursor {
         if not self.is_recording or self.spans.len() >= MAX_RECORDED_SPANS {
             return SPAN_ROOT_PARENT;
         }
-        let idx = self.spans.len() as u16;
+        let idx = self.spans.len() as% u16;
         let parent: u16 = self.active_parent;
         self.spans.push(
             ChoiceSpan {
-                start_off: self.pos as u32,
-                end_off: self.pos as u32,
+                start_off: self.pos as| u32,
+                end_off: self.pos as| u32,
                 parent_idx: parent,
                 kind,
                 type_hash_lo,
             },
         );
         self.active_parent = idx;
-        idx
+        return idx;
     }
 
     /| Closes a previously opened `ChoiceSpan` at `self.pos` and restores `active_parent`.
@@ -1505,7 +1295,7 @@ impl ChoiceCursor {
         let idx = span_idx as usize;
         let span_slice: &mut [ChoiceSpan] = self.spans.as_mut_slice();
         if idx < span_slice.len() {
-            span_slice[idx].end_off = self.pos as u32;
+            span_slice[idx].end_off = self.pos as| u32;
             self.active_parent = span_slice[idx].parent_idx;
         }
     }
@@ -1516,7 +1306,7 @@ impl ChoiceCursor {
         let tok: u16 = self.begin_span(.Bool, 1_u8);
         let bit: bool = (self.next_byte() & 1_u8) != 0_u8;
         self.end_span(tok);
-        bit
+        return bit;
     }
 
     /| Draws an unsigned integer in `[min..=max]` where `0x00…` maps deterministically to `min`.
@@ -1525,7 +1315,7 @@ impl ChoiceCursor {
         if min >= max {
             return min;
         }
-        let tok: u16 = self.begin_span(.Int, (@size_of[T]() & 0xFF_usize) as u8);
+        let tok: u16 = self.begin_span(.Int, (@size_of[T]() & 0xFF_usize) as% u8);
         let min_u128 = min as u128;
         let max_u128 = max as u128;
         let span: u128 = max_u128 -% min_u128;
@@ -1543,10 +1333,10 @@ impl ChoiceCursor {
         }
         self.end_span(tok);
         if span == u128.MAX {
-            return raw_val as T;
+            return raw_val as% T;
         }
         let offset: u128 = raw_val % (span +% 1_u128);
-        (min_u128 +% offset) as T
+        return (min_u128 +% offset) as% T;
     }
 
     /| Draws a signed integer in `[min..=max]` via Zig-Zag ordering (`0, -1, +1, -2, +2, …`).
@@ -1555,7 +1345,7 @@ impl ChoiceCursor {
         if min >= max {
             return min;
         }
-        let tok: u16 = self.begin_span(.Int, (0x80_usize | (@size_of[T]() & 0x7F_usize)) as u8);
+        let tok: u16 = self.begin_span(.Int, (0x80_usize | (@size_of[T]() & 0x7F_usize)) as% u8);
         let min_i128 = min as i128;
         let max_i128 = max as i128;
         let span: u128 = (@bit_cast[u128](max_i128)) -% (@bit_cast[u128](min_i128));
@@ -1577,10 +1367,10 @@ impl ChoiceCursor {
             let neg_mask: u128 = 0_u128 -% (bounded_u & 1_u128);
             let zz_i128: i128 = @bit_cast[i128]((bounded_u >> 1_u128) ^ neg_mask);
             if zz_i128 >= min_i128 and zz_i128 <= max_i128 {
-                return zz_i128 as T;
+                return zz_i128 as% T;
             }
         }
-        (@bit_cast[i128]((@bit_cast[u128](min_i128)) +% bounded_u)) as T
+        return (@bit_cast[i128]((@bit_cast[u128](min_i128)) +% bounded_u)) as% T;
     }
 
     /| Draws a simplicity-tagged `f64` (`0x00 → 0.0`, dyadic rationals, special IEEE values).
@@ -1628,7 +1418,7 @@ impl ChoiceCursor {
             @bit_cast[f64](bits)
         };
         self.end_span(tok);
-        out_val
+        return out_val;
     }
 
     /| Draws a zero-allocation borrowed `&[u8]` slice (`0..=max_bytes`) directly from `self.raw`.
@@ -1650,9 +1440,9 @@ impl ChoiceCursor {
         if take_n == 0_usize or (start_pos +% take_n) > self.raw.len() {
             return &[];
         }
-        unsafe {
+        return unsafe {
             @slice_from_raw_parts(self.raw.as_ptr().add(start_pos), take_n)
-        }
+        };
     }
 
     /| Draws a zero-allocation validated UTF-8 `str` slice (`0..=max_bytes`) from `self.raw`.
@@ -1665,10 +1455,10 @@ impl ChoiceCursor {
         if valid_len == 0_usize or valid_len > raw_window.len() {
             return "";
         }
-        unsafe {
+        return unsafe {
             let valid_bytes: &[u8] = @slice_from_raw_parts(raw_window.as_ptr(), valid_len);
             @str_from_utf8_unchecked(valid_bytes)
-        }
+        };
     }
 }
 
@@ -1676,98 +1466,98 @@ impl ChoiceCursor {
 impl Arbitrary for bool {
     /| Draws a `bool` (`false` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): bool!ArbitraryError {
-        .Ok(cursor.draw_bool())
+        return .Ok(cursor.draw_bool());
     }
 }
 
 impl Arbitrary for u8 {
     /| Draws an arbitrary `u8`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): u8!ArbitraryError {
-        .Ok(cursor.draw_uint_range[u8](0_u8, u8.MAX))
+        return .Ok(cursor.draw_uint_range[u8](0_u8, u8.MAX));
     }
 }
 
 impl Arbitrary for u16 {
     /| Draws an arbitrary `u16`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): u16!ArbitraryError {
-        .Ok(cursor.draw_uint_range[u16](0_u16, u16.MAX))
+        return .Ok(cursor.draw_uint_range[u16](0_u16, u16.MAX));
     }
 }
 
 impl Arbitrary for u32 {
     /| Draws an arbitrary `u32`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): u32!ArbitraryError {
-        .Ok(cursor.draw_uint_range[u32](0_u32, u32.MAX))
+        return .Ok(cursor.draw_uint_range[u32](0_u32, u32.MAX));
     }
 }
 
 impl Arbitrary for u64 {
     /| Draws an arbitrary `u64`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): u64!ArbitraryError {
-        .Ok(cursor.draw_uint_range[u64](0_u64, u64.MAX))
+        return .Ok(cursor.draw_uint_range[u64](0_u64, u64.MAX));
     }
 }
 
 impl Arbitrary for u128 {
     /| Draws an arbitrary `u128`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): u128!ArbitraryError {
-        .Ok(cursor.draw_uint_range[u128](0_u128, u128.MAX))
+        return .Ok(cursor.draw_uint_range[u128](0_u128, u128.MAX));
     }
 }
 
 impl Arbitrary for usize {
     /| Draws an arbitrary `usize`.
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): usize!ArbitraryError {
-        .Ok(cursor.draw_uint_range[usize](0_usize, usize.MAX))
+        return .Ok(cursor.draw_uint_range[usize](0_usize, usize.MAX));
     }
 }
 
 impl Arbitrary for i8 {
     /| Draws a Zig-Zag ordered `i8` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): i8!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[i8](i8.MIN, i8.MAX))
+        return .Ok(cursor.draw_int_zigzag[i8](i8.MIN, i8.MAX));
     }
 }
 
 impl Arbitrary for i16 {
     /| Draws a Zig-Zag ordered `i16` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): i16!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[i16](i16.MIN, i16.MAX))
+        return .Ok(cursor.draw_int_zigzag[i16](i16.MIN, i16.MAX));
     }
 }
 
 impl Arbitrary for i32 {
     /| Draws a Zig-Zag ordered `i32` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[i32](i32.MIN, i32.MAX))
+        return .Ok(cursor.draw_int_zigzag[i32](i32.MIN, i32.MAX));
     }
 }
 
 impl Arbitrary for i64 {
     /| Draws a Zig-Zag ordered `i64` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): i64!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[i64](i64.MIN, i64.MAX))
+        return .Ok(cursor.draw_int_zigzag[i64](i64.MIN, i64.MAX));
     }
 }
 
 impl Arbitrary for i128 {
     /| Draws a Zig-Zag ordered `i128` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): i128!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[i128](i128.MIN, i128.MAX))
+        return .Ok(cursor.draw_int_zigzag[i128](i128.MIN, i128.MAX));
     }
 }
 
 impl Arbitrary for isize {
     /| Draws a Zig-Zag ordered `isize` (`0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): isize!ArbitraryError {
-        .Ok(cursor.draw_int_zigzag[isize](isize.MIN, isize.MAX))
+        return .Ok(cursor.draw_int_zigzag[isize](isize.MIN, isize.MAX));
     }
 }
 
 impl Arbitrary for f64 {
     /| Draws a simplicity-tagged `f64` (`0.0` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): f64!ArbitraryError {
-        .Ok(cursor.draw_f64())
+        return .Ok(cursor.draw_f64());
     }
 }
 
@@ -1778,26 +1568,18 @@ impl Arbitrary for f32 {
         if math.is_nan(val64) {
             return .Ok(@bit_cast[f32](0x7FC0_0000_u32));
         }
-        .Ok(val64 as f32)
+        return .Ok(val64 as% f32);
     }
 }
 
 impl Arbitrary for char {
     /| Draws a valid Unicode scalar value (`'0'`/`'\0'` simplest ASCII first, surrogate-free).
-    @std_cap_boundary(clears: [unsafe_op])
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): char!ArbitraryError {
         let tok: u16 = cursor.begin_span(.Int, 0xC4_u8);
         let raw_cp: u32 = cursor.draw_uint_range[u32](0_u32, 0x10_F7FF_u32);
         cursor.end_span(tok);
         let scalar: u32 = if raw_cp >= 0xD800_u32 => raw_cp +% 0x800_u32 else raw_cp;
-        if scalar < 0x80_u32 {
-            return .Ok((scalar as u8) as char);
-        }
-        .Ok(
-            unsafe {
-                @ptr_read((&raw scalar) as *char)
-            },
-        )
+        return .Ok((scalar as? char) orelse '\0');
     }
 }
 
@@ -1814,7 +1596,7 @@ impl Arbitrary for String {
             out.push_char(ch);
             i += 1;
         }
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -1829,7 +1611,7 @@ impl[T: Arbitrary] Arbitrary for T? {
             return .Ok(.None);
         }
         let inner: T = Arbitrary.arbitrary(cursor)?;
-        .Ok(.Some(own inner))
+        return .Ok(.Some(own inner));
     }
 }
 
@@ -1839,14 +1621,14 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): [T; N]!ArbitraryError {
         cursor.enter_depth()?;
         defer cursor.exit_depth();
-        let tok: u16 = cursor.begin_span(.Group, (N & 0xFF_usize) as u8);
+        let tok: u16 = cursor.begin_span(.Group, (N & 0xFF_usize) as% u8);
         defer cursor.end_span(tok);
         let elem_align: usize = @align_of[T]();
         let needed_bytes: usize = @size_of[[T; N]]();
         var stack_words: [u128; 16] = [0_u128; 16];
         let use_stack: bool = needed_bytes <= 256_usize and elem_align <= @align_of[u128]();
         let alloc_layout = Layout { size: needed_bytes, alignment: elem_align };
-        var heap_ptr = @default_init[*mut u8]();
+        var heap_ptr: *mut u8 = .null;
         if not use_stack and needed_bytes > 0_usize {
             heap_ptr = System.handle().alloc(alloc_layout) catch return .Err(.Exhausted);
             unsafe {
@@ -1858,9 +1640,9 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
                 System.handle().dealloc(heap_ptr, alloc_layout);
             }
         }
-        let base_ptr = if needed_bytes == 0_usize => elem_align as *mut T
-            else if use_stack => (&raw mut stack_words) as *mut T
-            else heap_ptr as *mut T;
+        let base_ptr = if needed_bytes == 0_usize => (*mut T).from_addr(elem_align)
+            else if use_stack => (&raw mut stack_words).cast[T]()
+            else heap_ptr.cast[T]();
         var init_count: usize = 0;
         var is_complete = false;
         defer {
@@ -1885,9 +1667,9 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
         }
         is_complete = true;
         let out_arr: [T; N] = unsafe {
-            @ptr_read((base_ptr as *u8) as *[T; N])
+            @ptr_read((base_ptr.cast_const().cast[u8]()).cast[[T; N]]())
         };
-        .Ok(own out_arr)
+        return .Ok(own out_arr);
     }
 }
 
@@ -1908,7 +1690,7 @@ impl[T: Arbitrary] Arbitrary for Vec[T] {
             let item: T = Arbitrary.arbitrary(cursor)?;
             out.push(own item);
         }
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -1929,11 +1711,11 @@ impl[T: Arbitrary, const N: usize] Arbitrary for SmallVec[T, N] {
             let item: T = Arbitrary.arbitrary(cursor)?;
             out.push(own item);
         }
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
-impl[K: Arbitrary + Equatable + Hash, V: Arbitrary] Arbitrary for Map[K, V] {
+impl[K: Arbitrary & Equatable & Hash, V: Arbitrary] Arbitrary for Map[K, V] {
     /| Decodes `Map[K, V]` via 1-byte continuation flags (`empty` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): Map[K, V]!ArbitraryError {
         cursor.enter_depth()?;
@@ -1953,11 +1735,11 @@ impl[K: Arbitrary + Equatable + Hash, V: Arbitrary] Arbitrary for Map[K, V] {
             _ = out.insert(own key, own val);
             tries += 1;
         }
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
-impl[T: Arbitrary + Equatable + Hash] Arbitrary for Set[T] {
+impl[T: Arbitrary & Equatable & Hash] Arbitrary for Set[T] {
     /| Decodes `Set[T]` via 1-byte continuation flags (`empty` on `0x00`).
     pub fn arbitrary(cursor: &mut ChoiceCursor, /): Set[T]!ArbitraryError {
         cursor.enter_depth()?;
@@ -1976,7 +1758,7 @@ impl[T: Arbitrary + Equatable + Hash] Arbitrary for Set[T] {
             _ = out.insert(own val);
             tries += 1;
         }
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -1989,7 +1771,7 @@ impl[T0: Arbitrary, T1: Arbitrary] Arbitrary for (T0, T1) {
         defer cursor.end_span(grp);
         let v0: T0 = Arbitrary.arbitrary(cursor)?;
         let v1: T1 = Arbitrary.arbitrary(cursor)?;
-        .Ok((own v0, own v1))
+        return .Ok((own v0, own v1));
     }
 }
 
@@ -2003,7 +1785,7 @@ impl[T0: Arbitrary, T1: Arbitrary, T2: Arbitrary] Arbitrary for (T0, T1, T2) {
         let v0: T0 = Arbitrary.arbitrary(cursor)?;
         let v1: T1 = Arbitrary.arbitrary(cursor)?;
         let v2: T2 = Arbitrary.arbitrary(cursor)?;
-        .Ok((own v0, own v1, own v2))
+        return .Ok((own v0, own v1, own v2));
     }
 }
 
@@ -2018,7 +1800,7 @@ impl[T0: Arbitrary, T1: Arbitrary, T2: Arbitrary, T3: Arbitrary] Arbitrary for (
         let v1: T1 = Arbitrary.arbitrary(cursor)?;
         let v2: T2 = Arbitrary.arbitrary(cursor)?;
         let v3: T3 = Arbitrary.arbitrary(cursor)?;
-        .Ok((own v0, own v1, own v2, own v3))
+        return .Ok((own v0, own v1, own v2, own v3));
     }
 }
 
@@ -2026,366 +1808,63 @@ impl[T0: Arbitrary, T1: Arbitrary, T2: Arbitrary, T3: Arbitrary] Arbitrary for (
 /| Decodes an arbitrary `T: Arbitrary` via `Arbitrary.arbitrary(cursor)`.
 pub fn arbitrary_value[T: Arbitrary](cursor: &mut ChoiceCursor, /): T!ArbitraryError {
     let decoded: T = Arbitrary.arbitrary(cursor)?;
-    .Ok(own decoded)
+    return .Ok(own decoded);
 }
 
 /| `comptime`-reflected `@derive(Arbitrary)` implementation over `.Struct` fields and `.Enum` variants.
-@std_cap_boundary(clears: [unsafe_op])
 pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /): T!ArbitraryError {
     cursor.enter_depth()?;
     defer cursor.exit_depth();
-    const INFO = @type_info[T]();
+    const INFO: TypeInfo = @type_info[T]();
     comptime if INFO.kind is .Struct(s_info) {
         let grp_span: u16 = cursor.begin_span(.Group, hash_type_name_lo(INFO.name));
         defer cursor.end_span(grp_span);
         var out: T = @default_init[T]();
         comptime for fld in s_info.fields {
-            @field(&mut out, fld) = Arbitrary.arbitrary(cursor)?;
+            type FieldTy = @Type(fld.ty_id);
+            @field(&mut out, fld) = arbitrary_value[FieldTy](cursor)?;
         }
         return .Ok(own out);
-    } else {
-        comptime if INFO.kind is .Enum(e_info) {
-            const VARIANT_COUNT: usize = e_info.variants.len();
-            @compile_assert(
-                VARIANT_COUNT > 0_usize,
-                "cannot `@derive(Arbitrary)` on uninhabited empty enum",
-            );
-            var max_pay_size = 0_usize;
-            var max_pay_align = 1_usize;
-            comptime for v_chk in e_info.variants {
-                comptime if v_chk.payload_ty_id is .Some(pid) {
-                    const P_INFO = @type_info_id(pid);
-                    if P_INFO.size > max_pay_size {
-                        max_pay_size = P_INFO.size;
+    } else if INFO.kind is .Enum(e_info) {
+        const VARIANT_COUNT: usize = e_info.variants.len();
+        @compile_assert(
+            VARIANT_COUNT > 0_usize,
+            "cannot `@derive(Arbitrary)` on uninhabited empty enum",
+        );
+        let var_span: u16 = cursor.begin_span(.Variant, hash_type_name_lo(INFO.name));
+        defer cursor.end_span(var_span);
+        let chosen_idx: u32 = cursor.draw_uint_range[u32](
+            0_u32,
+            (VARIANT_COUNT - 1_usize) as% u32,
+        );
+        comptime for vinfo in e_info.variants {
+            if chosen_idx == vinfo.index {
+                comptime if vinfo.is_unit() {
+                    return .Ok(@variant_init[T, vinfo.index]());
+                } else if vinfo.fields.len() == 1_usize {
+                    type Field0 = @Type(vinfo.fields[0].ty_id);
+                    let val0: Field0 = arbitrary_value[Field0](cursor)?;
+                    return .Ok(@variant_init[T, vinfo.index](own val0));
+                } else {
+                    type PayTuple = @Type(vinfo.payload_ty_id);
+                    var pay = @default_init[PayTuple]();
+                    comptime for pfld in vinfo.fields {
+                        type FieldTy = @Type(pfld.ty_id);
+                        @field(&mut pay, pfld.index) = arbitrary_value[FieldTy](cursor)?;
                     }
-                    if P_INFO.alignment > max_pay_align {
-                        max_pay_align = P_INFO.alignment;
-                    }
+                    return .Ok(@variant_init[T, vinfo.index](own pay));
                 }
             }
-            let enum_bytes: usize = @size_of[T]();
-            const DECL_TAG_BYTES: usize = prim_tag_byte_size(e_info.tag_ty);
-            let tag_bytes: usize = if max_pay_size == 0_usize => enum_bytes else DECL_TAG_BYTES;
-            let payload_offset: usize = align_up_offset(tag_bytes, max_pay_align);
-
-            let var_span: u16 = cursor.begin_span(.Variant, hash_type_name_lo(INFO.name));
-            defer cursor.end_span(var_span);
-            let chosen_idx: u32 = cursor.draw_uint_range[u32](
-                0_u32,
-                (VARIANT_COUNT - 1_usize) as u32,
-            );
-            let enum_align: usize = @align_of[T]();
-            var stack_words: [u128; 16] = [0_u128; 16];
-            let use_stack: bool = enum_bytes <= 256_usize and enum_align <= @align_of[u128]();
-            let alloc_layout = Layout { size: enum_bytes, alignment: enum_align };
-            var heap_ptr = @default_init[*mut u8]();
-            if not use_stack and enum_bytes > 0_usize {
-                heap_ptr = System.handle().alloc(alloc_layout) catch return .Err(.Exhausted);
-                unsafe {
-                    @memset(heap_ptr as *mut opaque, 0_u8, enum_bytes);
-                }
-            }
-            defer {
-                if not heap_ptr.is_null() and enum_bytes > 0_usize {
-                    System.handle().dealloc(heap_ptr, alloc_layout);
-                }
-            }
-            let base_ptr = if enum_bytes == 0_usize => enum_align as *mut u8
-                else if use_stack => (&raw mut stack_words) as *mut u8
-                else heap_ptr;
-
-            comptime for vinfo in e_info.variants {
-                if chosen_idx == vinfo.index {
-                    write_enum_tag_bytes(base_ptr, tag_bytes, vinfo.discriminant);
-                    comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                        const PAY_INFO = @type_info_id(pay_id);
-                        let pay_ptr: *mut u8 = unsafe {
-                            base_ptr.add(payload_offset)
-                        };
-                        comptime if PAY_INFO.kind is .Primitive(prim_k) {
-                            const PRIM_ORD: u8 = match prim_k {
-                                .Unit => 17_u8,
-                                .Bool => 0_u8,
-                                .I8 => 1_u8,
-                                .I16 => 2_u8,
-                                .I32 => 3_u8,
-                                .I64 => 4_u8,
-                                .I128 => 5_u8,
-                                .Isize => 6_u8,
-                                .U8 => 7_u8,
-                                .U16 => 8_u8,
-                                .U32 => 9_u8,
-                                .U64 => 10_u8,
-                                .U128 => 11_u8,
-                                .Usize => 12_u8,
-                                .F32 => 13_u8,
-                                .F64 => 14_u8,
-                                .Char => 15_u8,
-                                .Str => 16_u8,
-                                _ => 255_u8,
-                            };
-                            comptime if PRIM_ORD == 255_u8 {
-                                @compile_error(
-                                    "`@derive(Arbitrary)` enum variant contains unsupported primitive payload type",
-                                );
-                            } else {
-                                comptime if PRIM_ORD < 17_u8 {
-                                    write_arbitrary_prim_at(pay_ptr, PRIM_ORD, cursor)?;
-                                }
-                            }
-                        } else {
-                            comptime if PAY_INFO.qualified_name == "String"
-                                or PAY_INFO.qualified_name == "cx.str.String" {
-                                let str_val: String = Arbitrary.arbitrary(cursor)?;
-                                unsafe {
-                                    @ptr_write(pay_ptr as *mut String, own str_val);
-                                }
-                            } else {
-                                comptime if PAY_INFO.kind is .Option(opt_inner_id) {
-                                    const OPT_INNER_INFO = @type_info_id(opt_inner_id);
-                                    comptime if OPT_INNER_INFO.kind is .Primitive(opt_prim) {
-                                        const OPT_ORD: u8 = match opt_prim {
-                                            .Bool => 0_u8,
-                                            .I8 => 1_u8,
-                                            .I16 => 2_u8,
-                                            .I32 => 3_u8,
-                                            .I64 => 4_u8,
-                                            .I128 => 5_u8,
-                                            .Isize => 6_u8,
-                                            .U8 => 7_u8,
-                                            .U16 => 8_u8,
-                                            .U32 => 9_u8,
-                                            .U64 => 10_u8,
-                                            .U128 => 11_u8,
-                                            .Usize => 12_u8,
-                                            .F32 => 13_u8,
-                                            .F64 => 14_u8,
-                                            .Char => 15_u8,
-                                            .Str => 16_u8,
-                                            _ => 255_u8,
-                                        };
-                                        comptime if OPT_ORD == 255_u8 {
-                                            @compile_error(
-                                                "`@derive(Arbitrary)` enum variant `Option` payload wraps unsupported primitive",
-                                            );
-                                        } else {
-                                            write_arbitrary_opt_prim_at(pay_ptr, OPT_ORD, cursor)?;
-                                        }
-                                    } else {
-                                        comptime if OPT_INNER_INFO.qualified_name == "String"
-                                            or OPT_INNER_INFO.qualified_name == "cx.str.String" {
-                                            let opt_str_val: String? = Arbitrary.arbitrary(cursor)?;
-                                            unsafe {
-                                                @ptr_write(
-                                                    pay_ptr as *mut (String?),
-                                                    own opt_str_val,
-                                                );
-                                            }
-                                        } else {
-                                            @compile_error(
-                                                "`@derive(Arbitrary)` enum variant `Option` payload requires primitive or `String`",
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    comptime if PAY_INFO.kind is .Struct(ps_info) {
-                                        comptime if ps_info.fields.len() > 64_usize {
-                                            @compile_error(
-                                                "`@derive(Arbitrary)` enum struct variant supports at most 64 payload fields",
-                                            );
-                                        }
-                                        var init_str_mask = 0_u64;
-                                        var init_opt_str_mask = 0_u64;
-                                        var is_variant_complete = false;
-                                        defer {
-                                            if not is_variant_complete
-                                                and (
-                                                    init_str_mask != 0_u64
-                                                        or init_opt_str_mask != 0_u64
-                                                ) {
-                                                comptime for dfld in ps_info.fields {
-                                                    const DFLD_INFO = @type_info_id(dfld.ty_id);
-                                                    const DBIT: u64 = 1_u64 << (dfld.index as u64);
-                                                    comptime if DFLD_INFO.qualified_name == "String"
-                                                        or DFLD_INFO.qualified_name
-                                                            == "cx.str.String" {
-                                                        if (init_str_mask & DBIT) != 0_u64 {
-                                                            let drop_ptr: *mut String = unsafe {
-                                                                pay_ptr.add(dfld.byte_offset) as *mut String
-                                                            };
-                                                            drop_initialized_string_slot(drop_ptr);
-                                                        }
-                                                    } else {
-                                                        comptime if DFLD_INFO.kind is .Option(
-                                                            dopt_id,
-                                                        ) {
-                                                            const DOPT_INFO = @type_info_id(dopt_id);
-                                                            comptime if DOPT_INFO.qualified_name
-                                                                == "String"
-                                                                or DOPT_INFO.qualified_name
-                                                                    == "cx.str.String" {
-                                                                if (init_opt_str_mask & DBIT)
-                                                                    != 0_u64 {
-                                                                    let drop_opt_ptr: *mut (String?) = unsafe {
-                                                                        pay_ptr.add(dfld.byte_offset) as *mut (
-                                                                            String?
-                                                                        )
-                                                                    };
-                                                                    drop_initialized_opt_string_slot(
-                                                                        drop_opt_ptr,
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        comptime for pfld in ps_info.fields {
-                                            const PFLD_INFO = @type_info_id(pfld.ty_id);
-                                            let fld_ptr: *mut u8 = unsafe {
-                                                pay_ptr.add(pfld.byte_offset)
-                                            };
-                                            comptime if PFLD_INFO.kind is .Primitive(fprim) {
-                                                const FPRIM_ORD: u8 = match fprim {
-                                                    .Unit => 17_u8,
-                                                    .Bool => 0_u8,
-                                                    .I8 => 1_u8,
-                                                    .I16 => 2_u8,
-                                                    .I32 => 3_u8,
-                                                    .I64 => 4_u8,
-                                                    .I128 => 5_u8,
-                                                    .Isize => 6_u8,
-                                                    .U8 => 7_u8,
-                                                    .U16 => 8_u8,
-                                                    .U32 => 9_u8,
-                                                    .U64 => 10_u8,
-                                                    .U128 => 11_u8,
-                                                    .Usize => 12_u8,
-                                                    .F32 => 13_u8,
-                                                    .F64 => 14_u8,
-                                                    .Char => 15_u8,
-                                                    .Str => 16_u8,
-                                                    _ => 255_u8,
-                                                };
-                                                comptime if FPRIM_ORD == 255_u8 {
-                                                    @compile_error(
-                                                        "`@derive(Arbitrary)` enum variant field has unsupported primitive type",
-                                                    );
-                                                } else {
-                                                    comptime if FPRIM_ORD < 17_u8 {
-                                                        write_arbitrary_prim_at(
-                                                            fld_ptr,
-                                                            FPRIM_ORD,
-                                                            cursor,
-                                                        )?;
-                                                    }
-                                                }
-                                            } else {
-                                                comptime if PFLD_INFO.qualified_name == "String"
-                                                    or PFLD_INFO.qualified_name == "cx.str.String" {
-                                                    let fstr_val: String = Arbitrary.arbitrary(
-                                                        cursor,
-                                                    )?;
-                                                    unsafe {
-                                                        @ptr_write(
-                                                            fld_ptr as *mut String,
-                                                            own fstr_val,
-                                                        );
-                                                    }
-                                                    init_str_mask |= 1_u64 << (pfld.index as u64);
-                                                } else {
-                                                    comptime if PFLD_INFO.kind is .Option(fopt_id) {
-                                                        const FOPT_INFO = @type_info_id(fopt_id);
-                                                        comptime if FOPT_INFO.kind is .Primitive(
-                                                            fopt_prim,
-                                                        ) {
-                                                            const FOPT_ORD: u8 = match fopt_prim {
-                                                                .Bool => 0_u8,
-                                                                .I8 => 1_u8,
-                                                                .I16 => 2_u8,
-                                                                .I32 => 3_u8,
-                                                                .I64 => 4_u8,
-                                                                .I128 => 5_u8,
-                                                                .Isize => 6_u8,
-                                                                .U8 => 7_u8,
-                                                                .U16 => 8_u8,
-                                                                .U32 => 9_u8,
-                                                                .U64 => 10_u8,
-                                                                .U128 => 11_u8,
-                                                                .Usize => 12_u8,
-                                                                .F32 => 13_u8,
-                                                                .F64 => 14_u8,
-                                                                .Char => 15_u8,
-                                                                .Str => 16_u8,
-                                                                _ => 255_u8,
-                                                            };
-                                                            comptime if FOPT_ORD == 255_u8 {
-                                                                @compile_error(
-                                                                    "`@derive(Arbitrary)` enum variant `Option` field wraps unsupported primitive",
-                                                                );
-                                                            } else {
-                                                                write_arbitrary_opt_prim_at(
-                                                                    fld_ptr,
-                                                                    FOPT_ORD,
-                                                                    cursor,
-                                                                )?;
-                                                            }
-                                                        } else {
-                                                            comptime if FOPT_INFO.qualified_name
-                                                                == "String"
-                                                                or FOPT_INFO.qualified_name
-                                                                    == "cx.str.String" {
-                                                                let fopt_str: String? = Arbitrary.arbitrary(
-                                                                    cursor,
-                                                                )?;
-                                                                unsafe {
-                                                                    @ptr_write(
-                                                                        fld_ptr as *mut (String?),
-                                                                        own fopt_str,
-                                                                    );
-                                                                }
-                                                                init_opt_str_mask |= 1_u64
-                                                                    << (pfld.index as u64);
-                                                            } else {
-                                                                @compile_error(
-                                                                    "`@derive(Arbitrary)` `Option` field requires primitive or `String`",
-                                                                );
-                                                            }
-                                                        }
-                                                    } else {
-                                                        @compile_error(
-                                                            "`@derive(Arbitrary)` unsupported enum variant field; impl `Arbitrary`",
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        is_variant_complete = true;
-                                    } else {
-                                        @compile_error(
-                                            "`@derive(Arbitrary)` enum variant payload type is unsupported; implement `Arbitrary` manually",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let result_val: T = unsafe {
-                @ptr_read(base_ptr as *T)
-            };
-            return .Ok(own result_val);
-        } else {
-            @compile_error("`@derive(Arbitrary)` requires a `struct` or `enum` type");
         }
+        unreachable;
+    } else {
+        @compile_error("`@derive(Arbitrary)` requires a `struct` or `enum` type");
     }
 }
 
 // -------- Rich Assertions & Myers Diff Golden `.snap` ---------
 /| Asserts `*left == *right`, rendering `{left:?}` vs `{right:?}` (and multi-line diff) on failure.
-pub fn assert_eq[T: Equatable + Debug](
+pub fn assert_eq[T: Equatable & Debug](
     left: &T,
     right: &T,
     /,
@@ -2422,7 +1901,7 @@ pub fn assert_eq[T: Equatable + Debug](
 }
 
 /| Asserts `*left != *right`, formatting `{left:?}` at `loc` when both sides compare equal.
-pub fn assert_ne[T: Equatable + Debug](
+pub fn assert_ne[T: Equatable & Debug](
     left: &T,
     right: &T,
     /,
@@ -2635,7 +2114,7 @@ pub fn run_unit_test(
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
         unsafe {
-            (&raw reactor_slot as **opaque).*
+            ((&raw reactor_slot).cast[*opaque]()).*
         }
     ).is_null();
     if should_panic {
@@ -2718,7 +2197,7 @@ pub fn run_unit_test(
         return false;
     }
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Executes a fallible `unit!E` unit test item for synthesized `corex test` runners.
@@ -2751,7 +2230,7 @@ pub fn run_unit_test_fallible[E](
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
         unsafe {
-            (&raw reactor_slot as **opaque).*
+            ((&raw reactor_slot).cast[*opaque]()).*
         }
     ).is_null();
     if should_panic {
@@ -2848,7 +2327,7 @@ pub fn run_unit_test_fallible[E](
         return false;
     }
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Replays committed `.cxfuzz` corpus seeds and enters graybox `SanCov` fuzzing when instrumented.
@@ -2874,7 +2353,7 @@ pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
         unsafe {
-            (&raw reactor_slot as **opaque).*
+            ((&raw reactor_slot).cast[*opaque]()).*
         }
     ).is_null();
     var committed = Vec[Vec[u8]].new();
@@ -2901,7 +2380,7 @@ pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
         },
     );
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Replays `.cxfuzz` corpus seeds and fuzzes a fallible `fn(&[u8]): unit!E` target, shrinking `.Err`.
@@ -2942,7 +2421,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
         unsafe {
-            (&raw reactor_slot as **opaque).*
+            ((&raw reactor_slot).cast[*opaque]()).*
         }
     ).is_null();
     var committed = Vec[Vec[u8]].new();
@@ -2993,7 +2472,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
         return false;
     }
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Executes a structured `@derive(Arbitrary)` property test (`0x00` simplest seed + `prop_runs` PRNG runs).
@@ -3043,7 +2522,7 @@ pub fn run_prop_test[T: Arbitrary](
         run_i += 1;
     }
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Executes a fallible `fn(T): unit!E` property test with `ChoiceSpan` shortlex shrinking on `.Err`.
@@ -3109,7 +2588,7 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
         run_i += 1;
     }
     record_runner_outcome(true, false);
-    true
+    return true;
 }
 
 /| Finalizes the `corex test` suite and returns exit code `0` (`all passed`) or `1` (`failure`).
@@ -3145,7 +2624,7 @@ pub fn finish_test_suite(): i32 {
     if passed > 0_u32 {
         println(f"  {glyphs.PASS} {passed} passed");
     }
-    0
+    return 0;
 }
 
 // ---------------------------------------- TESTS ----------------------------------------
@@ -3186,7 +2665,7 @@ enum SampleWireCmd {
     Rename(String),
 }
 
-/| Multi-field struct payload used inside `SampleMultiPayload` to verify `init_str_mask` drop cleanup.
+/| Multi-field struct payload used inside `SampleMultiPayload` to verify `AutoDrop` cleanup on `.Err`.
 @derive(Equatable, Clone, Debug, Arbitrary)
 struct SamplePairPayload {
     /| First owned UTF-8 payload string.
@@ -3197,13 +2676,22 @@ struct SamplePairPayload {
     maybe_tag: u32?,
 }
 
-/| Multi-field `@derive(Arbitrary)` enum verifying `init_str_mask` `@ptr_read` drop cleanup on `.Err`.
+/| Multi-field `@derive(Arbitrary)` enum verifying zero-`unsafe` `@variant_init` + `AutoDrop` cleanup on `.Err`.
 @derive(Equatable, Clone, Debug, Arbitrary)
 enum SampleMultiPayload {
     /| Unit idle variant.
     Idle,
-    /| Struct-payload variant holding two heap `String` slots ahead of a depth-checked `u32?` slot.
+    /| Single-field struct-payload variant holding two heap `String` slots ahead of `u32?`.
     Pair(SamplePairPayload),
+    /| Direct multi-field struct variant exercising `@Type(vinfo.payload_ty_id)` tuple construction.
+    Direct {
+        /| First owned UTF-8 payload string.
+        first: String,
+        /| Second owned UTF-8 payload string.
+        second: String,
+        /| Optional 32-bit tag exercising `enter_depth` after `first` and `second` allocate.
+        maybe_tag: u32?,
+    },
 }
 
 /| `@repr(C)` stack fixture placing a 64-byte sentinel guard zone strictly between two SanCov spans.
@@ -3344,7 +2832,21 @@ test "ChoiceSpan 12B layout, ChoiceCursor 0x00 defaults, and @derive(Arbitrary) 
             assert(pay.second.len() == 36_usize);
             assert(pay.maybe_tag == .Some(0xDEAD_BEEF_u32));
         },
-        .Idle => assert(false),
+        _ => assert(false),
+    }
+
+    // Verify direct multi-field `.Direct` variant decoding and `AutoDrop` cleanup on `.Err(.DepthLimitExceeded)`:
+    multi_raw[0] = 2_u8;  // Select `.Direct` multi-field variant.
+    var direct_ok_cur = ChoiceCursor.fast(&multi_raw);
+    let ok_direct: SampleMultiPayload = SampleMultiPayload.arbitrary(&mut direct_ok_cur)
+        catch unreachable;
+    match ok_direct {
+        .Direct { first, second, maybe_tag } => {
+            assert(first.len() == 36_usize);
+            assert(second.len() == 36_usize);
+            assert(maybe_tag == .Some(0xDEAD_BEEF_u32));
+        },
+        _ => assert(false),
     }
 
     // Force `maybe_tag: u32?` to fail with `.DepthLimitExceeded` after `first` & `second` heap `String`s allocate:
@@ -3555,7 +3057,7 @@ test "fuzz: SIMD 32B AFL counter bucketing, TORC4/TORC8/DIV8 I2S mutator, and 5-
             if (cand[0] as usize) != (cand.len() -% 1_usize) {
                 return false;
             }
-            contains_substr_bytes(cand[1..cand.len()], b"!")
+            return contains_substr_bytes(cand[1..cand.len()], b"!");
         },
     );
     let expected_min: [u8; 2] = [1_u8, b'!'];
@@ -3565,7 +3067,7 @@ test "fuzz: SIMD 32B AFL counter bucketing, TORC4/TORC8/DIV8 I2S mutator, and 5-
 test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and cx.bench TLS coexistence" {
     // [1] Two disjoint stack arrays registered via `sancov_8bit_counters_init` never touch gap memory:
     let slab_ptr: *mut TestHarnessSlab = ensure_harness_slab();
-    if slab_ptr == (0 as *mut TestHarnessSlab) {
+    if slab_ptr.is_null() {
         assert(false);
         return;
     }
@@ -3602,13 +3104,13 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
     ) catch unreachable;
 
     let fixture_ptr: *mut DisjointSancovFixture = fixture_box.as_mut_ptr();
-    if fixture_ptr == (0 as *mut DisjointSancovFixture) {
+    if fixture_ptr.is_null() {
         fixture_box.free();
         pcs_box.free();
         return;
     }
     let pcs_ptr: *mut DisjointPcsFixture = pcs_box.as_mut_ptr();
-    if pcs_ptr == (0 as *mut DisjointPcsFixture) {
+    if pcs_ptr.is_null() {
         fixture_box.free();
         pcs_box.free();
         return;
@@ -3630,14 +3132,14 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
     fuzz.sancov_8bit_counters_init(a_start, a_stop);  // Exact duplicate must deduplicate.
     fuzz.sancov_8bit_counters_init(b_start, b_stop);
 
-    let pcs_a_beg = unsafe {
-        (&raw pcs_ptr.*.pcs_a[0]) as *usize
+    let pcs_a_beg: *usize = unsafe {
+        (&raw pcs_ptr.*.pcs_a[0]).cast[usize]()
     };
     let pcs_a_end: *usize = unsafe {
         pcs_a_beg.add(4_usize)
     };
-    let pcs_b_beg = unsafe {
-        (&raw pcs_ptr.*.pcs_b[0]) as *usize
+    let pcs_b_beg: *usize = unsafe {
+        (&raw pcs_ptr.*.pcs_b[0]).cast[usize]()
     };
     let pcs_b_end: *usize = unsafe {
         pcs_b_beg.add(4_usize)
@@ -3745,16 +3247,16 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
         var clear_c = saved_cntrs_n as usize;
         while clear_c < (restore_slab.cntrs_span_count as usize) and clear_c < MAX_SANCOV_SPANS {
             restore_slab.cntrs_spans[clear_c] = SancovCntrSpan {
-                start: @default_init[*mut u8](),
-                stop: @default_init[*mut u8](),
+                start: .null,
+                stop: .null,
             };
             clear_c += 1;
         }
         var clear_p = saved_pcs_n as usize;
         while clear_p < (restore_slab.pcs_span_count as usize) and clear_p < MAX_SANCOV_SPANS {
             restore_slab.pcs_spans[clear_p] = SancovPcSpan {
-                start: @default_init[*usize](),
-                stop: @default_init[*usize](),
+                start: .null,
+                stop: .null,
             };
             clear_p += 1;
         }
@@ -3826,7 +3328,7 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
     let was_metering: bool = snapshot_alloc_telemetry().mode != 0_u8;
     fuzz.sancov_trace_cmp4(0xCAFE_0001_u32, 0xCAFE_0002_u32);
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
-    if hdr_ptr == (0 as *mut TestHarnessTlsHeader) {
+    if hdr_ptr.is_null() {
         assert(false);
         return;
     }

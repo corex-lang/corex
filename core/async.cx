@@ -83,25 +83,36 @@ pub struct IoSubmission {
     pub slot_index: u32,
 }
 
-/| Dispatch vtable routed through `context.reactor` (`slot 8`, `DR-08` §5.3, `DR-18` §2.1).
+/| C-ABI completion queue entry written by `ReactorVTable.poll_or_park` (`16 B`).
+@repr(C) @derive(Copy, Equatable, Debug)
+pub struct SimCqe {
+    /| Packed `(generation << 32) | slot_index` completion correlation token.
+    pub user_data: u64,
+    /| Completion byte count or negative errno result.
+    pub result: i32,
+    /| Proactor completion flags (`0` by default).
+    pub flags: u32,
+}
+
+/| Dispatch vtable routed through `context.reactor` (`slot 8`, `DR-08` §5.3, `DR-18` §2.1, `ADR-26D`).
 @repr(C)
 pub struct ReactorVTable {
-    /| Monotonic nanosecond clock query hook.
-    pub monotonic_ns: usize,
-    /| Wall-clock Unix epoch nanosecond query hook.
-    pub wall_epoch_ns: usize,
-    /| Cryptographic or deterministic simulation PRNG byte-fill hook.
-    pub fill_rng: usize,
-    /| Non-blocking I/O or timer submission hook.
-    pub submit_io: usize,
-    /| In-flight asynchronous I/O cancellation hook.
-    pub cancel_io: usize,
-    /| Single-turn readiness polling or thread-parking hook.
-    pub poll_or_park: usize,
-    /| Cooperative task reschedule hook.
-    pub yield_task: usize,
-    /| Deterministic simulation fault-injection (`BUGGIFY`) gate hook.
-    pub buggify_gate: usize,
+    /| Monotonic nanosecond clock query hook (`slot 0`).
+    pub monotonic_ns: (extern "C" fn(*mut opaque): u64)? = .None,
+    /| Wall-clock Unix epoch nanosecond query hook (`slot 1`).
+    pub wall_epoch_ns: (extern "C" fn(*mut opaque): i64)? = .None,
+    /| Cryptographic or deterministic simulation PRNG byte-fill hook (`slot 2`).
+    pub fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)? = .None,
+    /| Non-blocking I/O or timer submission hook (`slot 3`).
+    pub submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)? = .None,
+    /| In-flight asynchronous I/O cancellation hook (`slot 4`).
+    pub cancel_io: (extern "C" fn(*mut opaque, u32, u16))? = .None,
+    /| Single-turn readiness polling or thread-parking hook (`slot 5`).
+    pub poll_or_park: (extern "C" fn(*mut opaque, *mut SimCqe, usize, bool): usize)? = .None,
+    /| Cooperative task reschedule hook (`slot 6`).
+    pub yield_task: (extern "C" fn(*mut opaque, u8))? = .None,
+    /| Deterministic simulation fault-injection (`BUGGIFY`) gate hook (`slot 7`).
+    pub buggify_gate: (extern "C" fn(*mut opaque, u64, u32): bool)? = .None,
 }
 
 /| `Copy` reactor dispatch capability stored in `context.reactor` (`slot 8`, `SE-08`).
@@ -256,19 +267,19 @@ impl[T] Poll[T] {
     /| Returns `true` if `self` is `.Ready(_)`.
     @no_alloc @no_panic
     pub fn is_ready(&self): bool {
-        match self {
+        return match self {
             .Ready(_) => true,
             .Pending => false,
-        }
+        };
     }
 
     /| Returns `true` if `self` is `.Pending`.
     @no_alloc @no_panic
     pub fn is_pending(&self): bool {
-        match self {
+        return match self {
             .Ready(_) => false,
             .Pending => true,
-        }
+        };
     }
 }
 
@@ -276,19 +287,19 @@ impl Waker {
     /| Returns a no-op `Waker` suitable for single-threaded synchronous `block_on` polling.
     @inline @no_alloc @no_panic
     pub fn noop(): Waker {
-        Waker {
-            data: @default_init[*mut opaque](),
+        return Waker {
+            data: .null,
             wake_fn: .None,
-        }
+        };
     }
 
     /| Returns `true` when `self` carries no wakeup callback.
     @inline @no_alloc @no_panic
     pub fn is_noop(&self): bool {
-        match self.wake_fn {
+        return match self.wake_fn {
             .Some(_) => false,
             .None => true,
-        }
+        };
     }
 
     /| Invokes the underlying wakeup callback if present.
@@ -306,18 +317,18 @@ impl CancelToken {
     /| Returns an inert `CancelToken` that never signals cancellation.
     @inline @no_alloc @no_panic
     pub fn none(): CancelToken {
-        CancelToken { flag_ptr: @default_init[*u64]() }
+        return CancelToken { flag_ptr: .null };
     }
 
     /| Returns `true` if cooperative cancellation has been requested on the associated `CancelSource`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_canceled(&self): bool {
-        if self.flag_ptr == @default_init[*u64]() {
+        if self.flag_ptr == .null {
             return false;
         }
-        unsafe {
-            @atomic_load(self.flag_ptr, 2_u8) != 0_u64
-        }
+        return unsafe {
+            @atomic_load(self.flag_ptr, .Acquire) != 0_u64
+        };
     }
 }
 
@@ -325,29 +336,29 @@ impl CancelSource {
     /| Constructs a fresh uncanceled `CancelSource`.
     @inline @no_alloc @no_panic
     pub fn new(): CancelSource {
-        CancelSource { flag: 0_u64 }
+        return CancelSource { flag: 0_u64 };
     }
 
     /| Borrows a `Copy` `CancelToken` observing `self` (`with context.cancel_token = src.as_token()`).
     @inline @no_alloc @no_panic
     pub fn as_token(&self): CancelToken {
-        CancelToken { flag_ptr: &raw self.flag }
+        return CancelToken { flag_ptr: &raw self.flag };
     }
 
     /| Signals cooperative cancellation to all holders of tokens derived from `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn cancel(&self) {
         unsafe {
-            @atomic_store((&raw self.flag) as *mut u64, 1_u64, 3_u8);
+            @atomic_store((&raw self.flag).cast_mut(), 1_u64, .Release);
         }
     }
 
     /| Returns `true` if `cancel()` has been invoked on `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_canceled(&self): bool {
-        unsafe {
-            @atomic_load(&raw self.flag, 2_u8) != 0_u64
-        }
+        return unsafe {
+            @atomic_load(&raw self.flag, .Acquire) != 0_u64
+        };
     }
 }
 
@@ -355,12 +366,12 @@ impl TaskHeader {
     /| Constructs a zero-initialized `TaskHeader`.
     @inline @no_alloc @no_panic
     pub fn empty(): TaskHeader {
-        TaskHeader {
+        return TaskHeader {
             poll_fn: 0,
             drop_fn: 0,
             parent_or_waker: 0,
             state_and_flags: 0_u64,
-        }
+        };
     }
 }
 
@@ -372,22 +383,22 @@ pub async fn yield_now() {
 
 /| Drives `fut` to completion on the current OS thread using `context.reactor` (blocking the caller thread).
 pub fn block_on[T](fut: own Future[T]): T {
-    block_on(own fut)
+    return block_on(own fut);
 }
 
 /| Enters a structured concurrency nursery that joins or cancels all spawned child tasks before returning.
 pub async fn task_group[R = unit, E = never](scope_fn: |&mut TaskGroup[E]|: R): R {
-    task_group(scope_fn).await
+    return task_group(scope_fn).await;
 }
 
 /| Polls `fut` until completion, `dur_nanos` elapses (`.Err(.Elapsed)`), or `context.cancel_token` cancels (`.Err(.Canceled)`).
 pub async fn with_timeout[T](dur_nanos: u64, fut: own Future[T], /): T!TimeoutError {
-    with_timeout(dur_nanos, own fut).await
+    return with_timeout(dur_nanos, own fut).await;
 }
 
 /| Snapshots the C-ABI `Waker` capable of rescheduling the currently polled task onto its owning executor.
 pub fn current_waker(): Waker {
-    current_waker()
+    return current_waker();
 }
 
 /| Suspends the current task without re-enqueuing when `*word == expected`, awaiting an explicit `Waker.wake()`.

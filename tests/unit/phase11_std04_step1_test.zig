@@ -175,29 +175,29 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\impl ParseWire for i32 {
         \\    fn parse_wire(code: i32, /): i32!str {
         \\        if code < 0 { return .Err("neg"); }
-        \\        .Ok(code * 10)
+        \\        return .Ok(code * 10);
         \\    }
-        \\    fn default_wire(): i32 { 0 }
-        \\    fn wire_score(&self): i32 { self.* }
+        \\    fn default_wire(): i32 => 0;
+        \\    fn wire_score(&self): i32 => self.*;
         \\}
         \\
         \\impl ParseWire for bool {
         \\    fn parse_wire(code: i32, /): bool!str {
-        \\        .Ok(code % 2 == 1)
+        \\        return .Ok(code % 2 == 1);
         \\    }
-        \\    fn default_wire(): bool { false }
-        \\    fn wire_score(&self): i32 { if self.* => 7 else 3 }
+        \\    fn default_wire(): bool => false;
+        \\    fn wire_score(&self): i32 => if self.* => 7 else 3;
         \\}
         \\
         \\impl[T: ParseWire] ParseWire for T? {
         \\    fn parse_wire(code: i32, /): T?!str {
         \\        if code == 0 { return .Ok(.None); }
         \\        let inner: T = ParseWire.parse_wire(code)?;
-        \\        .Ok(.Some(inner))
+        \\        return .Ok(.Some(inner));
         \\    }
-        \\    fn default_wire(): T? { .None }
+        \\    fn default_wire(): T? => .None;
         \\    fn wire_score(&self): i32 {
-        \\        if self.* is .Some(&item) => ParseWire.wire_score(item) + 100 else 1
+        \\        return if self.* is .Some(&item) => ParseWire.wire_score(item) + 100 else 1;
         \\    }
         \\}
         \\
@@ -213,7 +213,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\        @field(out, field) = ParseWire.parse_wire(step)?;
         \\        step += 1;
         \\    }
-        \\    .Ok(())
+        \\    return .Ok(());
         \\}
         \\
         \\pub fn decode_with_fallback[T](out: &mut T, bad_seed: i32) {
@@ -230,7 +230,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\    comptime for field in @type_info[T]().as_struct().fields {
         \\        total += ParseWire.wire_score(&@field(row, field));
         \\    }
-        \\    total
+        \\    return total;
         \\}
         \\
         \\pub fn main(): i32 {
@@ -238,7 +238,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\    decode_with_fallback[ConfigRow](&mut row, -5);
         \\    if score_struct[ConfigRow](&row) != 4 { return 91; }
         \\    if decode_into_mut[ConfigRow](&mut row, 2) is .Err(_) { return 92; }
-        \\    score_struct[ConfigRow](&row)
+        \\    return score_struct[ConfigRow](&row);
         \\}
     ;
 
@@ -295,7 +295,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\}
         \\
         \\pub fn make_default_packet(): Packet {
-        \\    Packet { secret_nonce: 99, .. }
+        \\    return Packet { secret_nonce: 99, .. };
         \\}
         \\
         \\@WireMeta(rename: "CmdV2", tag_id: 9)
@@ -331,7 +331,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\            acc += 50;
         \\        }
         \\    }
-        \\    acc
+        \\    return acc;
         \\}
         \\
         \\comptime fn inspect_enum[E](): u32 {
@@ -344,18 +344,18 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\        if vinfo.get_attr[WireMeta]() is .Some(vmeta) {
         \\            acc += vmeta.tag_id;
         \\        }
-        \\        if vinfo.payload_ty_id is .Some(pay_id) {
-        \\            acc += @type_info_id(pay_id).size as u32;
+        \\        if not vinfo.is_unit() {
+        \\            acc += @type_info_id(vinfo.payload_ty_id).size as% u32;
         \\        }
         \\    }
-        \\    acc
+        \\    return acc;
         \\}
         \\
         \\pub fn main(): i32 {
         \\    let pkt = make_default_packet();
         \\    let p_score: u32 = comptime inspect_packet[Packet]();
         \\    let e_score: u32 = comptime inspect_enum[Cmd]();
-        \\    (p_score + e_score + pkt.id + (pkt.tags.len() as u32)) as i32
+        \\    return (p_score + e_score + pkt.id + (pkt.tags.len() as% u32)) as% i32;
         \\}
     ;
 
@@ -441,13 +441,13 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
             \\use tag_mod.TagAttr;
             \\pub comptime fn table_code[T](): i32 {
             \\    let info = @type_info[T]();
-            \\    let base: i32 = if info.get_attr[TagAttr]() is .Some(ta) { ta.code } else { 0 };
-            \\    base + (info.as_struct().fields.len() as i32)
+            \\    let base: i32 = if info.get_attr[TagAttr]() is .Some(ta) => ta.code else 0;
+            \\    return base + (info.as_struct().fields.len() as% i32);
             \\}
             \\pub fn runtime_code[T](val: &T): i32 {
             \\    _ = val;
             \\    const C: i32 = table_code[T]();
-            \\    C
+            \\    return C;
             \\}
         ;
         const app_src =
@@ -457,7 +457,7 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
             \\    let alpha_val = Alpha { x: 1 };
             \\    let beta_val = Beta { x: 2, y: 3 };
             \\    let c_diff: i32 = (comptime table_code[Alpha]()) * 10 + (comptime table_code[Beta]());
-            \\    c_diff + runtime_code[Alpha](&alpha_val) + runtime_code[Beta](&beta_val)
+            \\    return c_diff + runtime_code[Alpha](&alpha_val) + runtime_code[Beta](&beta_val);
             \\}
         ;
 
@@ -541,11 +541,11 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         const poly_rec_src =
             \\fn blowup[T](x: i32): i32 {
             \\    let sz: usize = comptime @type_info[T]().size;
-            \\    if x <= 0 { return sz as i32; }
-            \\    blowup[(T, T)](x - 1)
+            \\    if x <= 0 { return sz as% i32; }
+            \\    return blowup[(T, T)](x - 1);
             \\}
             \\pub fn main(): i32 {
-            \\    blowup[u8](4)
+            \\    return blowup[u8](4);
             \\}
         ;
 
@@ -600,33 +600,33 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\impl Serialize for i32 {
         \\    fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         \\        ser.written += self.*;
-        \\        .Ok(())
+        \\        return .Ok(());
         \\    }
         \\}
         \\impl Deserialize for i32 {
         \\    fn deserialize(de: &mut Deserializer, /): i32!SerdeError {
         \\        de.seed += 10;
-        \\        .Ok(de.seed)
+        \\        return .Ok(de.seed);
         \\    }
         \\}
         \\pub fn derive_serialize[T](val: &T, ser: &mut Serializer): unit!SerdeError {
         \\    comptime for fld in @type_info[T]().as_struct().fields {
-        \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) { sa.skip } else { false };
+        \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) => sa.skip else false;
         \\        comptime if not SKIP {
         \\            Serialize.serialize(&@field(val, fld), ser)?;
         \\        }
         \\    }
-        \\    .Ok(())
+        \\    return .Ok(());
         \\}
         \\pub fn derive_deserialize[T](de: &mut Deserializer): T!SerdeError {
         \\    var out: T = @default_init[T]();
         \\    comptime for fld in @type_info[T]().as_struct().fields {
-        \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) { sa.skip } else { false };
+        \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) => sa.skip else false;
         \\        comptime if not SKIP {
         \\            @field(&mut out, fld) = Deserialize.deserialize(de)?;
         \\        }
         \\    }
-        \\    .Ok(out)
+        \\    return .Ok(out);
         \\}
     ;
     const cx_cli_src =
@@ -658,7 +658,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\impl Arbitrary for i32 {
         \\    fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
         \\        cursor.next_val += 5;
-        \\        .Ok(cursor.next_val)
+        \\        return .Ok(cursor.next_val);
         \\    }
         \\}
         \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor): T!ArbitraryError {
@@ -666,7 +666,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        @field(&mut out, fld) = Arbitrary.arbitrary(cursor)?;
         \\    }
-        \\    .Ok(out)
+        \\    return .Ok(out);
         \\}
     ;
 
@@ -709,7 +709,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\    let opts: ServeOpts = Deserialize.deserialize(&mut de)?;
             \\    var ser = Serializer { written: 0 };
             \\    Serialize.serialize(&opts, &mut ser)?;
-            \\    .Ok(ser.written)
+            \\    return .Ok(ser.written);
             \\}
             \\
             \\pub fn main(): i32 {
@@ -726,7 +726,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\        .Ok(sample_val) => sample_val,
             \\        .Err(_) => return 83,
             \\    };
-            \\    written + samp.first + samp.second
+            \\    return written + samp.first + samp.second;
             \\}
         ;
 
@@ -836,7 +836,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\    fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
             \\        _ = self;
             \\        _ = ser;
-            \\        .Ok(())
+            \\        return .Ok(());
             \\    }
             \\}
             ,
@@ -916,7 +916,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             &neg_vfs,
             neg_fid,
             "src/main.cx",
-            "pub fn touch_priv(bencher: &Bencher): *mut opaque { bencher.state_ptr }\n",
+            "pub fn touch_priv(bencher: &Bencher): *mut opaque { return bencher.state_ptr; }\n",
         );
         var neg_sink = DiagnosticSink.init(allocator);
         defer neg_sink.deinit();
@@ -932,11 +932,11 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             \\        let raw: *mut opaque = self.state_ptr;
             \\        _ = raw;
             \\        self.batch_iters += delta;
-            \\        self.batch_iters
+            \\        return self.batch_iters;
             \\    }
             \\}
             \\pub fn make_test_bencher(initial: usize): Bencher {
-            \\    unsafe { Bencher { state_ptr: @tls_alloc_state(), batch_iters: initial } }
+            \\    return unsafe { Bencher { state_ptr: @tls_alloc_state(), batch_iters: initial } };
             \\}
         ;
         const app_src =
@@ -950,20 +950,20 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             \\@no_fuzz_instrument
             \\@inline(always)
             \\pub fn uninstrumented_twin(x: i32): i32 {
-            \\    x + 11
+            \\    return x + 11;
             \\}
             \\
             \\pub fn instrumented_twin(x: i32): i32 {
-            \\    x + 11
+            \\    return x + 11;
             \\}
             \\
             \\pub fn check_tls_384(): i32 {
-            \\    unsafe {
-            \\        let base = @tls_alloc_state() as *mut u64;
-            \\        let last_word = ((base as usize) + 47_usize * 8_usize) as *mut u64;
+            \\    return unsafe {
+            \\        let base = @tls_alloc_state().cast[u64]();
+            \\        let last_word = base.with_addr(base.addr() + 47_usize * 8_usize);
             \\        @ptr_write(last_word, 77_u64);
-            \\        (@ptr_read(last_word) as i32)
-            \\    }
+            \\        @ptr_read(last_word) as% i32
+            \\    };
             \\}
             \\
             \\pub fn main(): i32 {
@@ -973,8 +973,8 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             \\    let scalar_bb: i32 = @black_box(20_i32);
             \\    let agg_bb = @black_box(own BigPair { lo: 3_u64, hi: 4_u64 });
             \\    let tls_val = check_tls_384();
-            \\    (stepped as i32) + scalar_bb + ((agg_bb.lo + agg_bb.hi) as i32) +
-            \\        tls_val + uninstrumented_twin(1) + instrumented_twin(2)
+            \\    return (stepped as% i32) + scalar_bb + ((agg_bb.lo + agg_bb.hi) as% i32) +
+            \\        tls_val + uninstrumented_twin(1) + instrumented_twin(2);
             \\}
         ;
 
@@ -1183,7 +1183,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
                 "{\"uri\":\"file:///virt/std04_lsp.cx\",\"languageId\":\"corex\",\"version\":1," ++
                 "\"text\":\"@no_fuzz_instrument\\npub fn probe(x: i32): i32 {\\n" ++
                 "    let tls_ptr = unsafe { @tls_alloc_state() };\\n    _ = tls_ptr;\\n" ++
-                "    @black_box(x)\\n}\\n\"}}}",
+                "    return @black_box(x);\\n}\\n\"}}}",
         );
         // Hover `@no_fuzz_instrument` (line 0, col 4):
         try appendFrame(
@@ -1199,12 +1199,12 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":" ++
                 "{\"textDocument\":{\"uri\":\"file:///virt/std04_lsp.cx\"},\"position\":{\"line\":2,\"character\":28}}}",
         );
-        // Hover `@black_box` (line 4, col 8):
+        // Hover `@black_box` (line 4, col 14):
         try appendFrame(
             allocator,
             &inbound,
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":" ++
-                "{\"textDocument\":{\"uri\":\"file:///virt/std04_lsp.cx\"},\"position\":{\"line\":4,\"character\":8}}}",
+                "{\"textDocument\":{\"uri\":\"file:///virt/std04_lsp.cx\"},\"position\":{\"line\":4,\"character\":14}}}",
         );
         try appendFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
         try appendFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
@@ -1297,10 +1297,10 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         const cyclic_comptime_src =
             \\comptime fn bad[T](): usize {
             \\    const NEXT: usize = bad[(T, T)]();
-            \\    @type_info[T]().size + NEXT
+            \\    return @type_info[T]().size + NEXT;
             \\}
             \\pub fn main(): i32 {
-            \\    (comptime bad[u8]()) as i32
+            \\    return (comptime bad[u8]()) as% i32;
             \\}
         ;
 
@@ -1333,17 +1333,17 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
     // (with unchanged signature!) AND separates entries across `CfgEnv` (`is_including_tests`):
     {
         const helper_v1_src =
-            \\pub comptime fn compute_factor(): i32 { 10 }
+            \\pub comptime fn compute_factor(): i32 { return 10; }
         ;
         const helper_v2_src =
-            \\pub comptime fn compute_factor(): i32 { 30 }
+            \\pub comptime fn compute_factor(): i32 { return 30; }
         ;
         const lib_src =
             \\use factor_mod.compute_factor;
             \\pub fn scaled_size[T](sample: &T): i32 {
             \\    _ = sample;
             \\    const FACTOR: i32 = compute_factor();
-            \\    (@type_info[T]().size as i32) * FACTOR
+            \\    return (@type_info[T]().size as% i32) * FACTOR;
             \\}
         ;
         const app_src =
@@ -1351,7 +1351,7 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
             \\pub struct WordBox { pub word: u32 }
             \\pub fn main(): i32 {
             \\    let boxed = WordBox { word: 1 };
-            \\    scaled_size[WordBox](&boxed)
+            \\    return scaled_size[WordBox](&boxed);
             \\}
         ;
 
@@ -1425,7 +1425,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
             \\    var box_i32 = GenericBox[i32] { val: 35 };
             \\    @field(&mut box_i32, "val") += 7;
             \\    let read_val: i32 = @field(box_i32, "val");
-            \\    read_val
+            \\    return read_val;
             \\}
         ;
 
@@ -1467,7 +1467,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
             \\    pub u64_f: u64,
             \\}
             \\pub fn borrow_packed(packed_s: &PackedWire): &u64 {
-            \\    &@field(packed_s, "u64_f")
+            \\    return &@field(packed_s, "u64_f");
             \\}
             ,
             .code = "E0441",
@@ -1475,11 +1475,11 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
         .{
             .src =
             \\pub bit_field StatusBits: u8 {
-            \\    pub ready: bool | 1,
-            \\    pub rest: u8 | 7,
+            \\    pub ready: bool,
+            \\    pub rest: u8[7],
             \\}
             \\pub fn bad_bf_field(bits: StatusBits): bool {
-            \\    @field(bits, "ready")
+            \\    return @field(bits, "ready");
             \\}
             ,
             .code = "E0401",
@@ -1604,11 +1604,11 @@ test "test_phase11_std04_step1_redteam_c04_h03_h04_l01_sancov_trees_noinline_icf
             \\@inline(always)
             \\@no_fuzz_instrument
             \\pub fn hot_runtime_helper(delta: i32): i32 {
-            \\    delta + 9
+            \\    return delta + 9;
             \\}
             \\pub fn main(): i32 {
             \\    let computed = hot_runtime_helper(33);
-            \\    if computed == 42 => 0 else 1
+            \\    return if computed == 42 => 0 else 1;
             \\}
         ;
 
@@ -1782,14 +1782,14 @@ test "test_step1_intersect_trait_group_generic_fn_call_and_formatting" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] Positive check that `[T: Equatable + Debug]` generic functions accept primitives (`i32`) and `@derive` structs:
+    // [1] Positive check that `[T: Equatable & Debug]` generic functions accept primitives (`i32`) and `@derive` structs:
     {
         const src_ok =
             \\@derive(Copy, Equatable, Debug)
             \\pub struct Coord { pub x: i32, pub y: i32 }
             \\
-            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /): bool {
-            \\    lhs.* == rhs.*
+            \\pub fn check_pair[T: Equatable & Debug](lhs: &T, rhs: &T, /): bool {
+            \\    return lhs.* == rhs.*;
             \\}
             \\
             \\pub fn main(): i32 {
@@ -1797,7 +1797,7 @@ test "test_step1_intersect_trait_group_generic_fn_call_and_formatting" {
             \\    let rhs_val: i32 = 42;
             \\    let p1 = Coord { x: 1, y: 2 };
             \\    let p2 = Coord { x: 1, y: 2 };
-            \\    if check_pair(&lhs_val, &rhs_val) and check_pair(&p1, &p2) => 0 else 1
+            \\    return if check_pair(&lhs_val, &rhs_val) and check_pair(&p1, &p2) => 0 else 1;
             \\}
         ;
         var db = try CompilerDb.init(allocator);
@@ -1816,16 +1816,16 @@ test "test_step1_intersect_trait_group_generic_fn_call_and_formatting" {
         _ = core_fids;
     }
 
-    // [2] Negative check that unsatisfied `[T: Equatable + Debug]` formats cleanly as `Equatable & Debug` (never `~never`):
+    // [2] Negative check that unsatisfied `[T: Equatable & Debug]` formats cleanly as `Equatable & Debug` (never `~never`):
     {
         const src_bad =
             \\pub struct OpaqueBox { pub val: i32 }
-            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /): bool {
-            \\    lhs.* == rhs.*
+            \\pub fn check_pair[T: Equatable & Debug](lhs: &T, rhs: &T, /): bool {
+            \\    return lhs.* == rhs.*;
             \\}
             \\pub fn probe(): bool {
             \\    let boxed = OpaqueBox { val: 1 };
-            \\    check_pair(&boxed, &boxed)
+            \\    return check_pair(&boxed, &boxed);
             \\}
         ;
         var db = try CompilerDb.init(allocator);
@@ -1872,13 +1872,13 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
         \\impl Arbitrary for i32 {
         \\    fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
         \\        cursor.next_val += 3;
-        \\        .Ok(cursor.next_val)
+        \\        return .Ok(cursor.next_val);
         \\    }
         \\}
         \\impl[T: Arbitrary] Arbitrary for MiniVec[T] {
         \\    pub fn arbitrary(cursor: &mut ChoiceCursor, /): MiniVec[T]!ArbitraryError {
         \\        let elem: T = Arbitrary.arbitrary(cursor)?;
-        \\        .Ok(MiniVec[T] { first: own elem })
+        \\        return .Ok(MiniVec[T] { first: own elem });
         \\    }
         \\}
         \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /): T!ArbitraryError {
@@ -1886,7 +1886,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        @field(&mut out, fld) = Arbitrary.arbitrary(cursor)?;
         \\    }
-        \\    .Ok(own out)
+        \\    return .Ok(own out);
         \\}
     ;
     const app_src =
@@ -1905,7 +1905,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
         \\        .Ok(val) => val,
         \\        .Err(_) => return 99,
         \\    };
-        \\    holder.head + holder.items.first
+        \\    return holder.head + holder.items.first;
         \\}
     ;
 
@@ -1967,7 +1967,7 @@ test "test_step1_post_resolution_dedup_preserves_distinct_autodrop_glue_types" {
 
     const app_src =
         \\fn elem_stride[U](): usize {
-        \\    @size_of[U]()
+        \\    return @size_of[U]();
         \\}
         \\
         \\pub struct TrackedBuf[T] {
@@ -1991,7 +1991,7 @@ test "test_step1_post_resolution_dedup_preserves_distinct_autodrop_glue_types" {
         \\        _ = buf_a.marker;
         \\        _ = buf_b.marker;
         \\    }
-        \\    0
+        \\    return 0;
         \\}
     ;
 
@@ -2040,7 +2040,7 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
         \\use opt_schema.OptFlagAttr;
         \\
         \\pub struct OptSample {
-        \\    @OptFlagAttr(short: .Some('c'), env: .Some("CX_COLOR"), long: "color")
+        \\    @OptFlagAttr(short: 'c', env: "CX_COLOR", long: "color")
         \\    pub color: bool = false,
         \\    @OptFlagAttr(long: "plain")
         \\    pub plain: bool = false,
@@ -2062,12 +2062,12 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
         \\            }
         \\        }
         \\    }
-        \\    total
+        \\    return total;
         \\}
         \\
         \\pub fn main(): i32 {
         \\    let ct_score: i32 = comptime score_opt_attrs[OptSample]();
-        \\    ct_score
+        \\    return ct_score;
         \\}
     ;
 
@@ -2127,7 +2127,7 @@ test "test_phase11_std04_narrow_struct_field_default_no_clobber" {
         \\}
         \\
         \\fn make_generic_default[T](): T {
-        \\    @default_init[T]()
+        \\    return @default_init[T]();
         \\}
         \\
         \\pub fn main(): i32 {
@@ -2139,7 +2139,7 @@ test "test_phase11_std04_narrow_struct_field_default_no_clobber" {
         \\    if def_a.verbose != 7_u8 or def_b.verbose != 7_u8 { return 14; }
         \\    if def_a.delta != -3_i8 or def_b.delta != -3_i8 { return 15; }
         \\    if def_a.scale != 2.5_f32 or def_b.scale != 2.5_f32 { return 16; }
-        \\    42
+        \\    return 42;
         \\}
     ;
 
@@ -2179,29 +2179,29 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
     // Regression check that `buildSpecializedDefMirBundle` survives recursive `comptime` growth of `CompilerDb.built_def_mirs`
     // (`>= 24` distinct defs) without dangling `tmpl_mir_fp` or `parsed_snap` pointers:
     const app_src =
-        \\comptime fn h01(): i32 { 1 }
-        \\comptime fn h02(): i32 { 1 }
-        \\comptime fn h03(): i32 { 1 }
-        \\comptime fn h04(): i32 { 1 }
-        \\comptime fn h05(): i32 { 1 }
-        \\comptime fn h06(): i32 { 1 }
-        \\comptime fn h07(): i32 { 1 }
-        \\comptime fn h08(): i32 { 1 }
-        \\comptime fn h09(): i32 { 1 }
-        \\comptime fn h10(): i32 { 1 }
-        \\comptime fn h11(): i32 { 1 }
-        \\comptime fn h12(): i32 { 1 }
-        \\comptime fn h13(): i32 { 1 }
-        \\comptime fn h14(): i32 { 1 }
-        \\comptime fn h15(): i32 { 1 }
-        \\comptime fn h16(): i32 { 1 }
-        \\comptime fn h17(): i32 { 1 }
-        \\comptime fn h18(): i32 { 1 }
-        \\comptime fn h19(): i32 { 1 }
-        \\comptime fn h20(): i32 { 1 }
+        \\comptime fn h01(): i32 => 1;
+        \\comptime fn h02(): i32 => 1;
+        \\comptime fn h03(): i32 => 1;
+        \\comptime fn h04(): i32 => 1;
+        \\comptime fn h05(): i32 => 1;
+        \\comptime fn h06(): i32 => 1;
+        \\comptime fn h07(): i32 => 1;
+        \\comptime fn h08(): i32 => 1;
+        \\comptime fn h09(): i32 => 1;
+        \\comptime fn h10(): i32 => 1;
+        \\comptime fn h11(): i32 => 1;
+        \\comptime fn h12(): i32 => 1;
+        \\comptime fn h13(): i32 => 1;
+        \\comptime fn h14(): i32 => 1;
+        \\comptime fn h15(): i32 => 1;
+        \\comptime fn h16(): i32 => 1;
+        \\comptime fn h17(): i32 => 1;
+        \\comptime fn h18(): i32 => 1;
+        \\comptime fn h19(): i32 => 1;
+        \\comptime fn h20(): i32 => 1;
         \\comptime fn sum_many_helpers(): i32 {
-        \\    h01() + h02() + h03() + h04() + h05() + h06() + h07() + h08() + h09() + h10() +
-        \\        h11() + h12() + h13() + h14() + h15() + h16() + h17() + h18() + h19() + h20()
+        \\    return h01() + h02() + h03() + h04() + h05() + h06() + h07() + h08() + h09() + h10() +
+        \\        h11() + h12() + h13() + h14() + h15() + h16() + h17() + h18() + h19() + h20();
         \\}
         \\
         \\pub struct PairSample {
@@ -2215,12 +2215,12 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        total += @field(val.*, fld.name);
         \\    }
-        \\    total
+        \\    return total;
         \\}
         \\
         \\pub fn main(): i32 {
         \\    let pair = PairSample { x: 10, y: 12 };
-        \\    refl_sum_with_rehash[PairSample](&pair)
+        \\    return refl_sum_with_rehash[PairSample](&pair);
         \\}
     ;
 
@@ -2261,14 +2261,14 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
     {
         const cfg_src =
             \\@cfg(sim_mode)
-            \\fn mode_tag(): i32 { 10 }
+            \\fn mode_tag(): i32 { return 10; }
             \\@cfg(not sim_mode)
-            \\fn mode_tag(): i32 { 20 }
+            \\fn mode_tag(): i32 { return 20; }
             \\@cfg(fuzz_mode)
-            \\fn fuzz_bonus(): i32 { 5 }
+            \\fn fuzz_bonus(): i32 { return 5; }
             \\@cfg(not fuzz_mode)
-            \\fn fuzz_bonus(): i32 { 1 }
-            \\pub fn main(): i32 { mode_tag() + fuzz_bonus() }
+            \\fn fuzz_bonus(): i32 { return 1; }
+            \\pub fn main(): i32 { return mode_tag() + fuzz_bonus(); }
         ;
 
         var db = try CompilerDb.init(allocator);
@@ -2346,7 +2346,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    pub rename: str? = .None,
             \\}
             \\pub struct PayloadRecord {
-            \\    @SerdeOptAttr(rename: .Some("old"))
+            \\    @SerdeOptAttr(rename: "old")
             \\    pub value: i32,
             \\}
             \\fn generic_renamed_len[T](): i32 {
@@ -2358,7 +2358,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\            0_usize
             \\        }
             \\    };
-            \\    N_LEN as i32
+            \\    return N_LEN as% i32;
             \\}
             \\pub fn main(): i32 {
             \\    const DIRECT_LEN: usize = comptime {
@@ -2369,7 +2369,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\            0_usize
             \\        }
             \\    };
-            \\    (DIRECT_LEN as i32) * 10 + generic_renamed_len[PayloadRecord]()
+            \\    return (DIRECT_LEN as% i32) * 10 + generic_renamed_len[PayloadRecord]();
             \\}
         ;
         const intra_v2_src =
@@ -2378,7 +2378,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    pub rename: str? = .None,
             \\}
             \\pub struct PayloadRecord {
-            \\    @SerdeOptAttr(rename: .Some("new_name"))
+            \\    @SerdeOptAttr(rename: "new_name")
             \\    pub value: i32,
             \\}
             \\fn generic_renamed_len[T](): i32 {
@@ -2390,7 +2390,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\            0_usize
             \\        }
             \\    };
-            \\    N_LEN as i32
+            \\    return N_LEN as% i32;
             \\}
             \\pub fn main(): i32 {
             \\    const DIRECT_LEN: usize = comptime {
@@ -2401,7 +2401,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\            0_usize
             \\        }
             \\    };
-            \\    (DIRECT_LEN as i32) * 10 + generic_renamed_len[PayloadRecord]()
+            \\    return (DIRECT_LEN as% i32) * 10 + generic_renamed_len[PayloadRecord]();
             \\}
         ;
 
@@ -2452,9 +2452,9 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             "very_long_reflective_specialization_ident_";
         const long_src = try std.fmt.allocPrint(
             allocator,
-            "fn {s}[T](val: T): i32 {{ _ = val; @size_of[T]() as i32 }}\n" ++
-                "fn {s}[T](): i32 {{ const SZ: usize = comptime {{ @type_info[T]().size }}; SZ as i32 }}\n" ++
-                "pub fn main(): i32 {{ {s}[i32](1) + {s}[i64](2) + {s}[i32]() + {s}[i64]() }}\n",
+            "fn {s}[T](val: T): i32 {{ _ = val; return @size_of[T]() as% i32; }}\n" ++
+                "fn {s}[T](): i32 {{ const SZ: usize = comptime {{ @type_info[T]().size }}; return SZ as% i32; }}\n" ++
+                "pub fn main(): i32 {{ return {s}[i32](1) + {s}[i64](2) + {s}[i32]() + {s}[i64](); }}\n",
             .{ long_ident, long_refl_ident, long_ident, long_ident, long_refl_ident, long_refl_ident },
         );
         defer allocator.free(long_src);

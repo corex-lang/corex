@@ -4195,15 +4195,13 @@ fn findMemberIdentSpanInOwnerCst(
         const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
         const sub = cst_arena.getNode(sub_id);
         const is_match_kind = switch (sym_kind) {
-            .field_sym => sub.kind == .struct_field or sub.kind == .bit_field_member,
+            .field_sym => sub.kind == .struct_field or sub.kind == .tuple_struct_field or sub.kind == .bit_field_member,
             .enum_variant_sym => sub.kind == .enum_variant,
             .param_sym => sub.kind == .fn_param or sub.kind == .variadic_param or sub.kind == .closure_param,
             .type_param_sym, .const_param_sym => sub.kind == .type_param,
             .fn_sym => sub.kind == .fn_item or sub.kind == .trait_member or sub.kind == .impl_member,
             .const_sym => sub.kind == .const_item or sub.kind == .trait_member or sub.kind == .impl_member,
             .type_alias_sym,
-            .distinct_type_sym,
-            .refined_type_sym,
             .type_group_sym,
             => sub.kind == .type_alias_item or sub.kind == .trait_member or sub.kind == .impl_member,
             .struct_sym => sub.kind == .struct_item,
@@ -4421,9 +4419,48 @@ fn computeHirStoreFingerprintCached(
         hasher.updateU8(@intFromBool(fn_meta.is_comptime));
         hasher.updateU8(@intFromBool(fn_meta.is_contextless));
     }
-    hasher.updateU32(@intCast(store.const_pool.items.len));
+    const const_pool_len = store.const_pool.items.len;
+    hasher.updateU32(@intCast(const_pool_len));
+    var meta_child_stack: [64]TypeId = undefined;
+    var meta_child_heap: ?[]TypeId = null;
+    defer if (meta_child_heap) |mh| store.allocator.free(mh);
+    var has_any_meta_id_agg = false;
     for (store.const_pool.items) |const_item| {
-        hashComptimeValueShallow(&hasher, const_item, pool, sym_table, interner);
+        if (const_item == .aggregate and pool.isCxMetaTypeId(const_item.aggregate.type_id, sym_table)) {
+            has_any_meta_id_agg = true;
+            break;
+        }
+    }
+    const meta_child_map: []TypeId = if (!has_any_meta_id_agg or const_pool_len == 0)
+        &[_]TypeId{}
+    else if (const_pool_len <= meta_child_stack.len) blk_ms: {
+        @memset(meta_child_stack[0..const_pool_len], .err_ty);
+        break :blk_ms meta_child_stack[0..const_pool_len];
+    } else blk_mh: {
+        if (store.allocator.alloc(TypeId, const_pool_len)) |allocated| {
+            meta_child_heap = allocated;
+            @memset(allocated, .err_ty);
+            break :blk_mh allocated;
+        } else |_| {
+            break :blk_mh &[_]TypeId{};
+        }
+    };
+    if (meta_child_map.len > 0) {
+        for (store.const_pool.items) |const_item| {
+            if (extractMetaTypeIdFromComptimeValue(const_item, store, pool, sym_table)) |meta_ref| {
+                if (meta_ref.child_pool_idx < meta_child_map.len) {
+                    meta_child_map[meta_ref.child_pool_idx] = meta_ref.reflected_ty;
+                }
+            }
+        }
+    }
+    for (store.const_pool.items, 0..) |const_item, cp_idx| {
+        if (cp_idx < meta_child_map.len and !meta_child_map[cp_idx].isError()) {
+            hasher.updateU8(12);
+            hashTypeCanonicalCached(&hasher, cache_opt, pool, sym_table, meta_child_map[cp_idx]);
+        } else {
+            hashComptimeValueShallow(&hasher, const_item, store, pool, sym_table, interner);
+        }
     }
     hasher.updateU32(@intCast(store.const_elements.items.len));
     for (store.const_elements.items) |elem_idx| {
@@ -4432,10 +4469,43 @@ fn computeHirStoreFingerprintCached(
     return hasher.final();
 }
 
+/// Extracted reflected `TypeId` and child constant-pool index from a `cx.meta.MetaTypeId` `ComptimeValue` (`ADR-26C`).
+const ExtractedMetaTypeIdConst = struct {
+    /// Reflected target `TypeId` corresponding to `MetaTypeId.raw_id`.
+    reflected_ty: TypeId,
+    /// Constant-pool index holding the raw `u32` payload (`maxInt(u32)` when direct).
+    child_pool_idx: u32,
+};
+
+/// Extracts the reflected `TypeId` when `val` is a `cx.meta.MetaTypeId` aggregate inside `store_opt`.
+fn extractMetaTypeIdFromComptimeValue(
+    val: hir.ComptimeValue,
+    store_opt: ?*const hir.HirStore,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+) ?ExtractedMetaTypeIdConst {
+    if (val != .aggregate) return null;
+    const agg = val.aggregate;
+    if (!pool.isCxMetaTypeId(agg.type_id, sym_table)) return null;
+    const store = store_opt orelse return null;
+    if (agg.elem_len != 1 or agg.elem_start >= store.const_elements.items.len) return null;
+    const child_idx = store.const_elements.items[agg.elem_start];
+    if (child_idx >= store.const_pool.items.len) return null;
+    const child_val = store.const_pool.items[child_idx];
+    if (child_val != .int_val) return null;
+    const raw_int = child_val.int_val;
+    if (raw_int < 0 or raw_int >= pool.nodes.len) return null;
+    return .{
+        .reflected_ty = TypeId.fromInt(@intCast(raw_int)),
+        .child_pool_idx = child_idx,
+    };
+}
+
 /// Appends the pool-order-independent structural content of a `hir.ComptimeValue` entry to `hasher`.
 fn hashComptimeValueShallow(
     hasher: *StructuralHasher,
     val: hir.ComptimeValue,
+    store_opt: ?*const hir.HirStore,
     pool: *const InternPool,
     sym_table: *const SymbolTable,
     interner: *const StringInterner,
@@ -4469,6 +4539,11 @@ fn hashComptimeValueShallow(
             hashSymbolTextCanonical(hasher, interner, sym_id);
         },
         .aggregate => |agg| {
+            if (extractMetaTypeIdFromComptimeValue(val, store_opt, pool, sym_table)) |meta_ref| {
+                hasher.updateU8(12);
+                hashTypeCanonical(hasher, pool, sym_table, meta_ref.reflected_ty);
+                return;
+            }
             hasher.updateU8(7);
             hashTypeCanonical(hasher, pool, sym_table, agg.type_id);
             hasher.updateU32(agg.elem_start);
@@ -4842,10 +4917,15 @@ fn computeNominalFieldHash64Bounded(
                 hasher.update(std.mem.asBytes(&elem_h));
             }
         },
-        .distinct_ty, .bit_field_ty => {
+        .bit_field_ty => {
             if (node.rhs < sym_table.symbols.items.len) {
                 const nom_sym = sym_table.getSymbol(SymbolIndex.fromInt(node.rhs)).*;
                 hasher.update(nom_sym.name_text);
+            }
+            if (pool.getBitFieldInfo(ty)) |bf_info| {
+                hasher.update(std.mem.asBytes(&bf_info.fixed_wire_template));
+                hasher.update(std.mem.asBytes(&bf_info.fixed_wire_mask));
+                hasher.update(std.mem.asBytes(&bf_info.wire_template_bytes));
             }
             const base_h = computeNominalFieldHash64Bounded(
                 pool,
@@ -9799,14 +9879,6 @@ pub const CompilerDb = struct {
             .optional_ty,
             .future_ty,
             => try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids),
-            .distinct_ty => {
-                const d_sym = SymbolIndex.fromInt(node.rhs);
-                if (!d_sym.isNone() and d_sym.asInt() < self.symbol_table.countSymbols()) {
-                    const fid = self.symbol_table.getSymbol(d_sym).decl_span.file_id;
-                    if (!fid.isNone()) try seen_fids.put(self.allocator, fid.asInt(), {});
-                }
-                try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids);
-            },
             .refined_ty => try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.rhs), depth + 1, seen_types, seen_fids),
             .result_ty => {
                 try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids);
@@ -11061,9 +11133,19 @@ pub const CompilerDb = struct {
                     .soa_array_ty,
                     .optional_ty,
                     .future_ty,
-                    .distinct_ty,
+                    .dyn_trait_ty,
                     => {
                         try ctx.enqueueTypeNominals(TypeId.fromInt(node.lhs), depth + 1);
+                    },
+                    .user_group => {
+                        if (ctx.db.type_pool.getUserGroupView(ty)) |ug_view| {
+                            for (ug_view.exact_members) |raw_m| {
+                                try ctx.enqueueTypeNominals(TypeId.fromInt(raw_m), depth + 1);
+                            }
+                            for (ug_view.tilde_members) |raw_tm| {
+                                try ctx.enqueueTypeNominals(TypeId.fromInt(raw_tm), depth + 1);
+                            }
+                        }
                     },
                     .refined_ty => {
                         try ctx.enqueueTypeNominals(TypeId.fromInt(node.rhs), depth + 1);
@@ -11077,13 +11159,13 @@ pub const CompilerDb = struct {
                             try ctx.enqueueTypeNominals(TypeId.fromInt(raw_el), depth + 1);
                         }
                     },
-                    .struct_ty, .enum_ty, .union_ty => {
+                    .struct_ty, .enum_ty, .union_ty, .bit_field_ty => {
                         try ctx.enqueueNominalTraitImpls(SymbolIndex.fromInt(node.rhs), depth);
                         for (ctx.db.type_pool.getGenericTypeArgs(ty)) |raw_ga| {
                             try ctx.enqueueTypeNominals(TypeId.fromInt(raw_ga), depth + 1);
                         }
                     },
-                    .trait_ty, .dyn_trait_ty => {
+                    .trait_ty => {
                         const t_sym_idx = SymbolIndex.fromInt(node.rhs);
                         if (!t_sym_idx.isNone() and t_sym_idx.asInt() < ctx.db.symbol_table.countSymbols()) {
                             const t_sym = ctx.db.symbol_table.getSymbol(t_sym_idx).*;
@@ -11366,12 +11448,16 @@ pub const CompilerDb = struct {
         defer local_opt_sink.deinit();
         const active_opt_sink = if (diagnostic_sink) |ext_sink| ext_sink else &local_opt_sink;
 
+        var root_tok_snap: TokenBuffer = undefined;
+        var root_cst_snap: LosslessCstArena = undefined;
         const root_syntax_view: ?mir_opt.FileSyntaxView = if (self.source_inputs.getPtr(root_file_id.asInt())) |in_ptr| blk: {
             if (self.parsed_artifacts.getPtr(root_file_id.asInt())) |p_ptr| {
+                root_tok_snap = p_ptr.token_buffer;
+                root_cst_snap = p_ptr.cst_arena;
                 break :blk .{
                     .source = in_ptr.owned_text,
-                    .tokens = &p_ptr.token_buffer,
-                    .cst_arena = &p_ptr.cst_arena,
+                    .tokens = &root_tok_snap,
+                    .cst_arena = &root_cst_snap,
                 };
             }
             break :blk null;
@@ -11466,7 +11552,34 @@ pub const CompilerDb = struct {
                 if (ct_art.has_errors) has_front_errors = true;
             }
         }
-        if (has_front_errors) return error.FrontendErrors;
+        if (has_front_errors) {
+            if (options.diagnostic_sink) |ext_sink| {
+                for (reachable_files.items) |mod_fid| {
+                    const proj = self.projectFileDiagnostics(mod_fid) catch continue;
+                    for (proj.diagnostics.items) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
+                for (active_defs.items) |active_def_id| {
+                    if (self.getHirDiagnostics(active_def_id)) |hir_sink| {
+                        for (hir_sink.diagnostics.items) |diag_item| {
+                            ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                        }
+                    }
+                    if (self.getMirDiagnostics(active_def_id)) |mir_sink| {
+                        for (mir_sink.diagnostics.items) |diag_item| {
+                            ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                        }
+                    }
+                    if (self.getComptimeDiagnostics(active_def_id)) |ct_sink| {
+                        for (ct_sink.diagnostics.items) |diag_item| {
+                            ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+            }
+            return error.FrontendErrors;
+        }
 
         var working_bodies: std.ArrayListUnmanaged(mir.MirBody) = .empty;
         defer {
@@ -14165,6 +14278,8 @@ pub const CompilerDb = struct {
         var public_count: u32 = 0;
         if (self.source_inputs.getPtr(file_id.asInt())) |input_ptr| {
             if (self.parsed_artifacts.getPtr(file_id.asInt())) |parsed_ptr| {
+                const sig_owned_text = input_ptr.owned_text;
+                const sig_parsed_snap = parsed_ptr.*;
                 const was_core_allowed = self.symbol_table.is_internal_core;
                 const had_included_tests = self.symbol_table.is_including_tests;
                 const prev_cfg_env = self.symbol_table.cfg_env;
@@ -14177,8 +14292,13 @@ pub const CompilerDb = struct {
                     self.symbol_table.cfg_env = prev_cfg_env;
                 }
 
-                const sig_sink = self.sig_diagnostics.getPtr(file_id.asInt()) orelse
-                    try resetOrCreateDefDiagSink(&self.sig_diagnostics, self.allocator, file_id.asInt());
+                var local_sig_sink = if (self.sig_diagnostics.fetchRemove(file_id.asInt())) |removed_kv|
+                    removed_kv.value
+                else
+                    DiagnosticSink.init(self.allocator);
+                var is_sig_sink_installed = false;
+                errdefer if (!is_sig_sink_installed) local_sig_sink.deinit();
+                const sig_sink = &local_sig_sink;
                 const sym_start = pass1_state.sym_start;
                 const sym_end = pass1_state.sym_end;
 
@@ -14215,9 +14335,9 @@ pub const CompilerDb = struct {
                         &self.symbol_table,
                         &self.interner,
                         file_id,
-                        input_ptr.owned_text,
-                        &parsed_ptr.token_buffer,
-                        &parsed_ptr.cst_arena,
+                        sig_owned_text,
+                        &sig_parsed_snap.token_buffer,
+                        &sig_parsed_snap.cst_arena,
                         false,
                         true,
                         sig_sink,
@@ -14229,7 +14349,7 @@ pub const CompilerDb = struct {
 
                 const can_borrow_sig_scratch = !self.is_tc_scratch_in_use;
                 if (can_borrow_sig_scratch) {
-                    const ast_len = parsed_ptr.ast_arena.countNodes();
+                    const ast_len = sig_parsed_snap.ast_arena.countNodes();
                     self.tc_scratch_types.ensureTotalCapacity(self.allocator, ast_len) catch return error.OutOfMemory;
                     self.tc_scratch_types.items.len = ast_len;
                     self.tc_scratch_symbols.ensureTotalCapacity(self.allocator, ast_len) catch return error.OutOfMemory;
@@ -14246,14 +14366,14 @@ pub const CompilerDb = struct {
                     &self.type_pool,
                     &self.symbol_table,
                     file_id,
-                    input_ptr.owned_text,
-                    &parsed_ptr.token_buffer,
-                    &parsed_ptr.cst_arena,
-                    &parsed_ptr.ast_arena,
+                    sig_owned_text,
+                    &sig_parsed_snap.token_buffer,
+                    &sig_parsed_snap.cst_arena,
+                    &sig_parsed_snap.ast_arena,
                     sig_sink,
-                    parsed_ptr.cst_to_ast,
-                    parsed_ptr.node_extra_end,
-                    parsed_ptr.allowed_spans,
+                    sig_parsed_snap.cst_to_ast,
+                    sig_parsed_snap.node_extra_end,
+                    sig_parsed_snap.allowed_spans,
                     if (can_borrow_sig_scratch) self.tc_scratch_types.items else null,
                     if (can_borrow_sig_scratch) self.tc_scratch_symbols.items else null,
                 ) catch return error.OutOfMemory;
@@ -14268,8 +14388,13 @@ pub const CompilerDb = struct {
                 checker.resolveModuleSignatures() catch return error.OutOfMemory;
                 const post_sig_sym_end: u32 = self.symbol_table.countSymbols();
                 check_audit.lintFileSignaturesW0202(&checker, sig_sink) catch return error.OutOfMemory;
-                sig_err_count = sig_sink.error_count;
-                sig_warn_count = sig_sink.warning_count;
+                sig_err_count = local_sig_sink.error_count;
+                sig_warn_count = local_sig_sink.warning_count;
+                if (try self.sig_diagnostics.fetchPut(self.allocator, file_id.asInt(), local_sig_sink)) |prev_sink_kv| {
+                    var old_sink = prev_sink_kv.value;
+                    old_sink.deinit();
+                }
+                is_sig_sink_installed = true;
 
                 // Finalize `.cxi` `public_interface_fingerprint` across public items, inline `pub mod`, `pub const`, and `impl`s:
                 const post_input_ptr = self.source_inputs.getPtr(file_id.asInt()) orelse
@@ -14539,7 +14664,8 @@ pub const CompilerDb = struct {
                         sym_mut.kind != .enum_variant_sym and
                         sym_mut.kind != .param_sym and
                         sym_mut.kind != .type_param_sym and
-                        sym_mut.kind != .const_param_sym)
+                        sym_mut.kind != .const_param_sym and
+                        !sym_mut.sym_extra_flags.is_tuple_struct_ctor)
                     {
                         sym_mut.def_id = canonical_def;
                         try self.symbol_table.def_to_symbol.put(
@@ -15165,6 +15291,8 @@ pub const CompilerDb = struct {
 
         if (self.source_inputs.getPtr(file_id.asInt())) |input_ptr| {
             if (self.parsed_artifacts.getPtr(file_id.asInt())) |parsed_ptr| {
+                const body_owned_text = input_ptr.owned_text;
+                const body_parsed_snap = parsed_ptr.*;
                 const was_core_allowed = self.symbol_table.is_internal_core;
                 const prev_cfg = self.symbol_table.cfg_env;
                 const prev_lint_settings = self.symbol_table.active_lint_settings;
@@ -15177,15 +15305,18 @@ pub const CompilerDb = struct {
                     self.symbol_table.active_lint_settings = prev_lint_settings;
                 }
 
-                const body_sink = try resetOrCreateDefDiagSink(
-                    &self.body_diagnostics,
-                    self.allocator,
-                    def_id.asInt(),
-                );
+                var local_body_sink = if (self.body_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
+                    var reused_sink = removed_kv.value;
+                    reused_sink.resetRetainingCapacity();
+                    break :blk_reuse reused_sink;
+                } else DiagnosticSink.init(self.allocator);
+                var is_body_sink_installed = false;
+                errdefer if (!is_body_sink_installed) local_body_sink.deinit();
+                const body_sink = &local_body_sink;
 
                 const can_borrow_body_scratch = !self.is_tc_scratch_in_use;
                 if (can_borrow_body_scratch) {
-                    const ast_len = parsed_ptr.ast_arena.countNodes();
+                    const ast_len = body_parsed_snap.ast_arena.countNodes();
                     self.tc_scratch_types.ensureTotalCapacity(self.allocator, ast_len) catch return error.OutOfMemory;
                     self.tc_scratch_types.items.len = ast_len;
                     self.tc_scratch_symbols.ensureTotalCapacity(self.allocator, ast_len) catch return error.OutOfMemory;
@@ -15202,14 +15333,14 @@ pub const CompilerDb = struct {
                     &self.type_pool,
                     &self.symbol_table,
                     file_id,
-                    input_ptr.owned_text,
-                    &parsed_ptr.token_buffer,
-                    &parsed_ptr.cst_arena,
-                    &parsed_ptr.ast_arena,
+                    body_owned_text,
+                    &body_parsed_snap.token_buffer,
+                    &body_parsed_snap.cst_arena,
+                    &body_parsed_snap.ast_arena,
                     body_sink,
-                    parsed_ptr.cst_to_ast,
-                    parsed_ptr.node_extra_end,
-                    parsed_ptr.allowed_spans,
+                    body_parsed_snap.cst_to_ast,
+                    body_parsed_snap.node_extra_end,
+                    body_parsed_snap.allowed_spans,
                     if (can_borrow_body_scratch) self.tc_scratch_types.items else null,
                     if (can_borrow_body_scratch) self.tc_scratch_symbols.items else null,
                 ) catch return error.OutOfMemory;
@@ -15229,14 +15360,14 @@ pub const CompilerDb = struct {
                         def_sig.kind == .test_decl or def_sig.kind == .bench_decl or
                         def_sig.kind == .subscript_decl) and
                     !body_window.item_ast_node.isNone() and
-                    body_window.item_ast_node.asInt() < parsed_ptr.ast_arena.countNodes())
+                    body_window.item_ast_node.asInt() < body_parsed_snap.ast_arena.countNodes())
                 {
                     const sym_idx = def_sig.symbol_index;
-                    const item_cst = parsed_ptr.ast_arena.getCstOrigin(body_window.item_ast_node);
+                    const item_cst = body_parsed_snap.ast_arena.getCstOrigin(body_window.item_ast_node);
                     if (!checker.isSymbolCfgDisabled(sym_idx) and checker.isCstNodeCfgEnabled(item_cst)) {
                         const sym_mut = self.symbol_table.getSymbolMut(sym_idx);
                         sym_mut.ast_node = body_window.item_ast_node;
-                        sym_mut.cst_node = parsed_ptr.ast_arena.getCstOrigin(body_window.item_ast_node);
+                        sym_mut.cst_node = body_parsed_snap.ast_arena.getCstOrigin(body_window.item_ast_node);
                         const sym_rec = sym_mut.*;
                         if (sym_rec.kind == .fn_sym) {
                             if (!sym_rec.target_scope.isNone()) {
@@ -15268,20 +15399,41 @@ pub const CompilerDb = struct {
                     }
                 } else {
                     var target_check_def = def_id;
-                    if (!body_window.item_ast_node.isNone() and parsed_ptr.ast_arena.countNodes() > 0) {
-                        const root_node = parsed_ptr.ast_arena.getNode(.root);
+                    if (!body_window.item_ast_node.isNone() and body_parsed_snap.ast_arena.countNodes() > 0) {
+                        const root_node = body_parsed_snap.ast_arena.getNode(.root);
                         if (root_node.lhs.tag == .extra and root_node.rhs.tag == .extra and
                             root_node.rhs.payload > 0)
                         {
-                            const raw_slice = parsed_ptr.ast_arena.getExtraSlice(
+                            const raw_slice = body_parsed_snap.ast_arena.getExtraSlice(
                                 ExtraIndex.fromInt(root_node.lhs.payload),
                                 root_node.rhs.payload,
                             );
                             var top_ord: u12 = 0;
-                            for (raw_slice) |raw_idx| {
+                            outer_top: for (raw_slice) |raw_idx| {
                                 const cand_id = NodeIndex.fromInt(raw_idx);
-                                if (cand_id.asInt() >= parsed_ptr.ast_arena.countNodes()) continue;
-                                if (parsed_ptr.ast_arena.getNode(cand_id).tag == .item_hole) continue;
+                                if (cand_id.asInt() >= body_parsed_snap.ast_arena.countNodes()) continue;
+                                const cand_tag = body_parsed_snap.ast_arena.getNode(cand_id).tag;
+                                if (cand_tag == .item_hole) continue;
+                                if (!is_including_tests and (cand_tag == .test_decl or cand_tag == .bench_decl)) {
+                                    continue;
+                                }
+                                if (cand_tag == .extern_block_decl) {
+                                    for (body_parsed_snap.ast_arena.getExternBlockItems(cand_id)) |ext_raw_idx| {
+                                        const ext_id = NodeIndex.fromInt(ext_raw_idx);
+                                        if (ext_id.asInt() >= body_parsed_snap.ast_arena.countNodes()) continue;
+                                        const ext_tag = body_parsed_snap.ast_arena.getNode(ext_id).tag;
+                                        if (ext_tag == .fn_decl or ext_tag == .extern_static_decl or
+                                            ext_tag == .const_decl)
+                                        {
+                                            if (ext_id == body_window.item_ast_node) {
+                                                target_check_def = DefId.init(file_id, top_ord);
+                                                break :outer_top;
+                                            }
+                                            if (top_ord < std.math.maxInt(u12)) top_ord += 1;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if (cand_id == body_window.item_ast_node) {
                                     target_check_def = DefId.init(file_id, top_ord);
                                     break;
@@ -15301,19 +15453,27 @@ pub const CompilerDb = struct {
                                 occ_kv.value,
                             ) catch {};
                         };
-                        var remapped_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-                        const had_prev_target_list = self.symbol_table.owner_def_members.contains(
+                        const saved_target_members = self.symbol_table.owner_def_members.fetchRemove(
                             target_check_def.asInt(),
                         );
+                        var remapped_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
                         defer {
                             for (remapped_syms.items) |rem_idx| {
                                 self.symbol_table.getSymbolMut(rem_idx).owner_def_id = def_id;
                             }
-                            if (!had_prev_target_list) {
-                                if (self.symbol_table.owner_def_members.fetchRemove(target_check_def.asInt())) |rem_kv| {
-                                    var rem_list = rem_kv.value;
-                                    rem_list.deinit(self.allocator);
-                                }
+                            if (self.symbol_table.owner_def_members.fetchRemove(target_check_def.asInt())) |rem_kv| {
+                                var rem_list = rem_kv.value;
+                                rem_list.deinit(self.allocator);
+                            }
+                            if (saved_target_members) |prev_kv| {
+                                self.symbol_table.owner_def_members.put(
+                                    self.allocator,
+                                    prev_kv.key,
+                                    prev_kv.value,
+                                ) catch {
+                                    var leaked = prev_kv.value;
+                                    leaked.deinit(self.allocator);
+                                };
                             }
                             remapped_syms.deinit(self.allocator);
                         }
@@ -15324,9 +15484,7 @@ pub const CompilerDb = struct {
                         for (remapped_syms.items) |cand_sym_idx| {
                             if (self.symbol_table.getSymbol(cand_sym_idx).owner_def_id == def_id) {
                                 self.symbol_table.getSymbolMut(cand_sym_idx).owner_def_id = target_check_def;
-                                if (!had_prev_target_list) {
-                                    try self.symbol_table.registerOwnerDefMember(target_check_def, cand_sym_idx);
-                                }
+                                try self.symbol_table.registerOwnerDefMember(target_check_def, cand_sym_idx);
                             }
                         }
                         checker.checkDefBody(target_check_def) catch return error.OutOfMemory;
@@ -15342,14 +15500,19 @@ pub const CompilerDb = struct {
                     body_window.item_ast_node,
                     body_sink,
                 ) catch return error.OutOfMemory;
-                body_err_count = body_sink.error_count;
-                body_warn_count = body_sink.warning_count;
+                body_err_count = local_body_sink.error_count;
+                body_warn_count = local_body_sink.warning_count;
+                if (try self.body_diagnostics.fetchPut(self.allocator, def_id.asInt(), local_body_sink)) |prev_sink_kv| {
+                    var old_sink = prev_sink_kv.value;
+                    old_sink.deinit();
+                }
+                is_body_sink_installed = true;
 
                 var body_st = checker.extractBodySemanticSideTables(self.allocator, extract_def) catch
                     return error.OutOfMemory;
                 body_st.def_id = def_id;
                 errdefer body_st.deinit();
-                body_st.ast_fingerprint = parsed_ptr.ast_fingerprint;
+                body_st.ast_fingerprint = body_parsed_snap.ast_fingerprint;
 
                 // Propagate module-level `@attribute_schema` instances so `@field_attr_lookup` sees nominal attrs:
                 if (self.file_side_tables.getPtr(file_id.asInt())) |file_st| {
@@ -18192,7 +18355,9 @@ pub const CompilerDb = struct {
             .ptr_type,
             .optional_type,
             .result_type,
-            .refined_type,
+            .assoc_type_arg,
+            .reified_type,
+            .bit_field_subwidth_type,
             .fn_type,
             .closure_type,
             .mode_type,
@@ -19016,8 +19181,30 @@ pub const CompilerDb = struct {
         }
         const tnode = self.type_pool.getNode(ty_id);
         switch (tnode.tag) {
-            .ref_ty, .mut_ref_ty, .raw_ptr_ty, .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty, .optional_ty => {
+            .ref_ty,
+            .mut_ref_ty,
+            .raw_ptr_ty,
+            .slice_ty,
+            .soa_slice_ty,
+            .array_ty,
+            .soa_array_ty,
+            .optional_ty,
+            .dyn_trait_ty,
+            .type_param,
+            .bind_once_group_var,
+            .bind_many_any_var,
+            => {
                 self.replayTypeNominalUsage(caller_scope, TypeId.fromInt(tnode.lhs), depth + 1);
+            },
+            .user_group => {
+                if (self.type_pool.getUserGroupView(ty_id)) |ug_view| {
+                    for (ug_view.exact_members) |raw_m| {
+                        self.replayTypeNominalUsage(caller_scope, TypeId.fromInt(raw_m), depth + 1);
+                    }
+                    for (ug_view.tilde_members) |raw_tm| {
+                        self.replayTypeNominalUsage(caller_scope, TypeId.fromInt(raw_tm), depth + 1);
+                    }
+                }
             },
             .result_ty => {
                 self.replayTypeNominalUsage(caller_scope, TypeId.fromInt(tnode.lhs), depth + 1);
@@ -19036,7 +19223,7 @@ pub const CompilerDb = struct {
                     self.replayTypeNominalUsage(caller_scope, sig_v.ret_ty, depth + 1);
                 }
             },
-            .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty, .dyn_trait_ty => {
+            .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty => {
                 const s_idx = SymbolIndex.fromInt(tnode.rhs);
                 if (!s_idx.isNone() and s_idx.asInt() < self.symbol_table.countSymbols()) {
                     self.symbol_table.markTargetScopeSymbolUsed(caller_scope, s_idx);
@@ -19045,7 +19232,7 @@ pub const CompilerDb = struct {
                     self.replayTypeNominalUsage(caller_scope, TypeId.fromInt(raw_ga), depth + 1);
                 }
             },
-            .distinct_ty, .refined_ty => {
+            .refined_ty => {
                 self.replayTypeNominalUsage(caller_scope, self.type_pool.unwrapUnderlyingType(ty_id), depth + 1);
             },
             else => {},
@@ -19773,11 +19960,14 @@ pub const CompilerDb = struct {
             }
         }
 
-        const proj_sink = resetOrCreateDefDiagSink(
-            &self.projected_file_diagnostics,
-            self.allocator,
-            file_id.asInt(),
-        ) catch return error.OutOfMemory;
+        var local_proj_sink = if (self.projected_file_diagnostics.fetchRemove(file_id.asInt())) |removed_kv| blk_reuse: {
+            var reused_sink = removed_kv.value;
+            reused_sink.resetRetainingCapacity();
+            break :blk_reuse reused_sink;
+        } else DiagnosticSink.init(self.allocator);
+        var is_proj_sink_installed = false;
+        errdefer if (!is_proj_sink_installed) local_proj_sink.deinit();
+        const proj_sink = &local_proj_sink;
 
         if (self.parsed_artifacts.getPtr(file_id.asInt())) |parsed_ptr| {
             for (parsed_ptr.diagnostics.asSlice()) |diag_item| {
@@ -20201,7 +20391,17 @@ pub const CompilerDb = struct {
             proj_hasher.updateBytes(diag_item.message);
             proj_hasher.updateU32(@intCast(diag_item.suggestions.len));
         }
-        return proj_hasher.final();
+        const proj_fp = proj_hasher.final();
+        if (self.projected_file_diagnostics.fetchPut(
+            self.allocator,
+            file_id.asInt(),
+            local_proj_sink,
+        ) catch return error.OutOfMemory) |prev_sink_kv| {
+            var old_sink = prev_sink_kv.value;
+            old_sink.deinit();
+        }
+        is_proj_sink_installed = true;
+        return proj_fp;
     }
 
     /// Stage 10 implementation: lowers `def_id` into an isolated `HirStore`.
@@ -20376,7 +20576,14 @@ pub const CompilerDb = struct {
         }
         const hir_store = self.lowered_def_hirs.getPtr(def_id.asInt()) orelse return error.MissingSourceInput;
 
-        const mir_sink = try resetOrCreateDefDiagSink(&self.mir_diagnostics, self.allocator, def_id.asInt());
+        var local_mir_sink = if (self.mir_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
+            var reused_sink = removed_kv.value;
+            reused_sink.resetRetainingCapacity();
+            break :blk_reuse reused_sink;
+        } else DiagnosticSink.init(self.allocator);
+        var is_mir_sink_installed = false;
+        errdefer if (!is_mir_sink_installed) local_mir_sink.deinit();
+        const mir_sink = &local_mir_sink;
         var bundle = mir.lowerHirToMirWithSubscripts(
             self.allocator,
             hir_store,
@@ -20388,7 +20595,7 @@ pub const CompilerDb = struct {
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
-                _ = try resetOrCreateDefDiagSink(&self.mir_diagnostics, self.allocator, def_id.asInt());
+                local_mir_sink.resetRetainingCapacity();
                 break :blk mir.lowerHirToMirForSastWithSubscripts(
                     self.allocator,
                     hir_store,
@@ -20440,6 +20647,12 @@ pub const CompilerDb = struct {
                 is_init_only = true;
             }
         }
+
+        if (try self.mir_diagnostics.fetchPut(self.allocator, def_id.asInt(), local_mir_sink)) |prev_sink_kv| {
+            var old_sink = prev_sink_kv.value;
+            old_sink.deinit();
+        }
+        is_mir_sink_installed = true;
 
         const mir_fp = computeMirBundleFingerprint(
             &bundle,
@@ -20704,7 +20917,31 @@ pub const CompilerDb = struct {
         val_hasher.updateU32(def_id.asInt());
         hashTypeCanonical(&val_hasher, &self.type_pool, &self.symbol_table, eval_res.type_id);
         val_hasher.updateU8(@backingInt(rodata_id.domain()));
-        if (rodata_id.domain() == .rodata_blob) {
+        if (extractMetaTypeIdFromComptimeValue(
+            ct_val,
+            if (out_hir_store) |st| st else null,
+            &self.type_pool,
+            &self.symbol_table,
+        )) |meta_ref| {
+            val_hasher.updateU8(12);
+            hashTypeCanonical(&val_hasher, &self.type_pool, &self.symbol_table, meta_ref.reflected_ty);
+        } else if (self.type_pool.isCxMetaTypeId(eval_res.type_id, &self.symbol_table) and
+            rodata_id.domain() == .rodata_blob)
+        {
+            if (self.rodata_pool.getBlob(rodata_id.payloadIndex())) |blob| {
+                if (blob.bytes.len == 4) {
+                    const raw_tid = std.mem.readInt(u32, blob.bytes[0..4], .little);
+                    if (raw_tid < self.type_pool.nodes.len) {
+                        val_hasher.updateU8(12);
+                        hashTypeCanonical(&val_hasher, &self.type_pool, &self.symbol_table, TypeId.fromInt(raw_tid));
+                    } else {
+                        val_hasher.updateU64(blob.content_hash);
+                    }
+                } else {
+                    val_hasher.updateU64(blob.content_hash);
+                }
+            }
+        } else if (rodata_id.domain() == .rodata_blob) {
             if (self.rodata_pool.getBlob(rodata_id.payloadIndex())) |blob| {
                 val_hasher.updateU64(blob.content_hash);
             }
@@ -20712,6 +20949,7 @@ pub const CompilerDb = struct {
             hashComptimeValueShallow(
                 &val_hasher,
                 ct_val,
+                if (out_hir_store) |st| st else null,
                 &self.type_pool,
                 &self.symbol_table,
                 &self.interner,
@@ -20742,11 +20980,14 @@ pub const CompilerDb = struct {
         try self.unwindIfCanceled();
 
         const mode_key = QueryKey.forFileMode(.optimize_mir_module, file_id, is_release_mode);
-        const opt_sink = try resetOrCreateModeDiagSink(
-            &self.opt_diagnostics,
-            self.allocator,
-            mode_key.asU64(),
-        );
+        var local_opt_sink = if (self.opt_diagnostics.fetchRemove(mode_key.asU64())) |removed_kv| blk_reuse: {
+            var reused_sink = removed_kv.value;
+            reused_sink.resetRetainingCapacity();
+            break :blk_reuse reused_sink;
+        } else DiagnosticSink.init(self.allocator);
+        var is_opt_sink_installed = false;
+        errdefer if (!is_opt_sink_installed) local_opt_sink.deinit();
+        const opt_sink = &local_opt_sink;
 
         var collected_bodies: std.ArrayListUnmanaged(mir.MirBody) = .empty;
         defer {
@@ -20784,12 +21025,16 @@ pub const CompilerDb = struct {
             }
         }
 
+        var file_tok_snap: TokenBuffer = undefined;
+        var file_cst_snap: LosslessCstArena = undefined;
         const maybe_syntax_view: ?mir_opt.FileSyntaxView = if (self.source_inputs.getPtr(file_id.asInt())) |in_ptr| blk: {
             if (self.parsed_artifacts.getPtr(file_id.asInt())) |p_ptr| {
+                file_tok_snap = p_ptr.token_buffer;
+                file_cst_snap = p_ptr.cst_arena;
                 break :blk .{
                     .source = in_ptr.owned_text,
-                    .tokens = &p_ptr.token_buffer,
-                    .cst_arena = &p_ptr.cst_arena,
+                    .tokens = &file_tok_snap,
+                    .cst_arena = &file_cst_snap,
                 };
             }
             break :blk null;
@@ -20872,8 +21117,18 @@ pub const CompilerDb = struct {
         hasher.updateU64(opt_res.fingerprint);
         hasher.updateU32(opt_res.dedup_merged_count);
         hasher.updateU32(opt_res.icf_folded_count);
-        hasher.updateU32(opt_sink.error_count);
+        hasher.updateU32(local_opt_sink.error_count);
         const opt_fp = hasher.final();
+
+        if (try self.opt_diagnostics.fetchPut(
+            self.allocator,
+            mode_key.asU64(),
+            local_opt_sink,
+        )) |prev_sink_kv| {
+            var old_sink = prev_sink_kv.value;
+            old_sink.deinit();
+        }
+        is_opt_sink_installed = true;
 
         if (try self.optimized_mir_modules.fetchPut(
             self.allocator,
@@ -21199,7 +21454,7 @@ pub const CompilerDb = struct {
             try self.appendCxiConstRecordForSymbol(type_records, path_hash64, sym);
         } else if (sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym or
             sym.kind == .bit_field_sym or sym.kind == .trait_sym or sym.kind == .type_alias_sym or
-            sym.kind == .distinct_type_sym or sym.kind == .refined_type_sym)
+            sym.kind == .type_group_sym)
         {
             try self.appendCxiTypeRecordForSymbol(type_records, path_hash64, sym, active_layout);
         } else if (sym.kind == .module_sym and !sym.target_scope.isNone()) {
@@ -21550,7 +21805,7 @@ pub const CompilerDb = struct {
                 try self.appendCxiConstRecordForSymbol(&type_records, path_hash64, sym);
             } else if (sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym or
                 sym.kind == .bit_field_sym or sym.kind == .trait_sym or sym.kind == .type_alias_sym or
-                sym.kind == .distinct_type_sym or sym.kind == .refined_type_sym)
+                sym.kind == .type_group_sym)
             {
                 try self.appendCxiTypeRecordForSymbol(&type_records, path_hash64, sym, active_layout);
             }

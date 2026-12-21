@@ -142,29 +142,35 @@ test "test_step1_niche_layouts_ownptr_string_slotkey_and_swifterror_64_vs_wasm32
     const allocator = std.testing.allocator;
 
     const layout_src =
-        "@linear\n" ++
+        "@repr(C) @linear\n" ++
         "pub struct OwnPtr[T] {\n" ++
         "    @non_null\n" ++
         "    ptr: *mut T,\n" ++
         "}\n" ++
+        "@repr(C, align: 8)\n" ++
         "pub struct String {\n" ++
-        "    bytes_a: u64,\n" ++
-        "    bytes_b: u64,\n" ++
-        "    bytes_c: u64,\n" ++
+        "    raw_bytes: [u8; 24],\n" ++
         "}\n" ++
-        "@derive(Copy, Equatable)\n" ++
+        "@repr(C) @derive(Copy, Equatable)\n" ++
+        "pub enum SlotGenTag {\n" ++
+        "    Occupied,\n" ++
+        "}\n" ++
+        "@repr(C) @derive(Copy, Equatable)\n" ++
         "pub struct SlotKey[V] {\n" ++
         "    pub index: u32,\n" ++
-        "    pub generation: u32 is 1..=u32.MAX,\n" ++
+        "    pub generation: SlotGenTag,\n" ++
         "}\n" ++
-        "pub type NonZeroU64 = u64 is 1..=u64.MAX;\n" ++
-        "pub type NonZeroUsize = usize is 1..=usize.MAX;\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct NonNullPtrErr {\n" ++
+        "    @non_null\n" ++
+        "    ptr: *u8,\n" ++
+        "}\n" ++
         "pub fn probe_own_opt(): OwnPtr[u64]? { return .None; }\n" ++
         "pub fn probe_str_opt(): String? { return .None; }\n" ++
         "pub fn probe_str_opt_opt(): String?? { return .None; }\n" ++
         "pub fn probe_slot_opt(): SlotKey[u64]? { return .None; }\n" ++
-        "pub fn fallible_u64(val: u32): u32!NonZeroU64 { return .Ok(val); }\n" ++
-        "pub fn fallible_usize(val: u32): u32!NonZeroUsize { return .Ok(val); }\n";
+        "pub fn fallible_u64(val: u32): u32!OwnPtr[u64] { return .Ok(val); }\n" ++
+        "pub fn fallible_usize(val: u32): u32!NonNullPtrErr { return .Ok(val); }\n";
 
     const targets = [_]struct {
         spec: TargetSpec,
@@ -405,7 +411,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "        if self.cur >= self.stop { return .None; }\n" ++
         "        let out = self.cur;\n" ++
         "        self.cur += 1;\n" ++
-        "        .Some(out)\n" ++
+        "        return .Some(out);\n" ++
         "    }\n" ++
         "}\n" ++
         "pub struct TagVal {\n" ++
@@ -415,7 +421,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec): unit!FmtError {\n" ++
         "        if spec.has_alt() { out.write_str(\"#\")?; }\n" ++
         "        out.write_str(\"T=\")?;\n" ++
-        "        @fmt_write(out, f\"{self.code}\")\n" ++
+        "        return @fmt_write(out, f\"{self.code}\");\n" ++
         "    }\n" ++
         "}\n" ++
         "pub struct FixedSink {\n" ++
@@ -424,7 +430,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "}\n" ++
         "pub fn sink_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {\n" ++
         "    if ctx.is_null() { return .Ok(()); }\n" ++
-        "    let sink_ptr = ctx as *mut FixedSink;\n" ++
+        "    let sink_ptr = ctx.cast[FixedSink]();\n" ++
         "    if sink_ptr.is_null() { return .Ok(()); }\n" ++
         "    let sink: &mut FixedSink = unsafe { &mut sink_ptr.* };\n" ++
         "    if chunk.len() > 16 - sink.len { return .Err(.BufferFull); }\n" ++
@@ -434,17 +440,19 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "        idx += 1;\n" ++
         "    }\n" ++
         "    sink.len += chunk.len();\n" ++
-        "    .Ok(())\n" ++
+        "    return .Ok(());\n" ++
         "}\n" ++
+        "@repr(transparent) @derive(Copy, Equatable)\n" ++
+        "pub struct NonZero[T: Unsigned](pub T);\n" ++
         "@inline(never)\n" ++
-        "pub fn unwrap_nonzero[T: Unsigned](val: T is 1..=T.MAX): T {\n" ++
-        "    val\n" ++
+        "pub fn unwrap_nonzero[T: Unsigned](val: NonZero[T]): T {\n" ++
+        "    return val.0;\n" ++
         "}\n" ++
         "pub fn add_explicit_group(lhs: Integer, rhs: Integer): i32 {\n" ++
-        "    (lhs as i32) + (rhs as i32)\n" ++
+        "    return (lhs as| i32) + (rhs as| i32);\n" ++
         "}\n" ++
-        "pub fn add_any_group(lhs: any Integer, rhs: any Integer): i32 {\n" ++
-        "    (lhs as i32) + (rhs as i32)\n" ++
+        "pub fn add_pair_group[A: Integer, B: Integer](lhs: A, rhs: B): i32 {\n" ++
+        "    return (lhs as| i32) + (rhs as| i32);\n" ++
         "}\n" ++
         "pub fn main(): i32 {\n" ++
         "    // [1] Prelude auto-import (`PairKey`), `@derive(Comparable, Default)`, `<` / `>`:\n" ++
@@ -452,11 +460,11 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    let hi_k = PairKey { major: 1, minor: 9 };\n" ++
         "    let cmp_score: i32 = if def_k < hi_k and hi_k > def_k => 10 else 0;\n" ++
         "\n" ++
-        "    // [2] `@implements[T, TrivialDrop]()`, inline refinement, explicit `[TypeArgs]`:\n" ++
+        "    // [2] `@implements[T, TrivialDrop]()`, transparent newtype, explicit `[TypeArgs]`:\n" ++
         "    let td_ok: i32 = if comptime @implements[u64, TrivialDrop]() => 5 else 0;\n" ++
-        "    let nz_v: u32 is 1..=u32.MAX = 7;\n" ++
-        "    let nz_u = unwrap_nonzero[u32](nz_v) as i32;\n" ++
-        "    let grp_sum: i32 = add_explicit_group[u16](10_u16, 2_u16) + add_any_group[u16, u8](2_u16, 1_u8);\n" ++
+        "    let nz_v = NonZero[u32](7_u32);\n" ++
+        "    let nz_u = unwrap_nonzero[u32](nz_v) as% i32;\n" ++
+        "    let grp_sum: i32 = add_explicit_group[u16](10_u16, 2_u16) + add_pair_group[u16, u8](2_u16, 1_u8);\n" ++
         "\n" ++
         "    // [3] `@soa Vec[Particle]` push, element read, column slices, pop:\n" ++
         "    var pvec = @soa Vec[Particle].new();\n" ++
@@ -480,9 +488,9 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    let ch_b = \"AB\".byte_at_or_zero(1) as i32;\n" ++
         "\n" ++
         "    // [5] Scalar, slice, raw-ptr, SIMD, TLS, `@ctx_next_rng_seed`, streaming `@fmt_write`:\n" ++
-        "    let bit_score: i32 = ((8_u32.trailing_zeros() + 7_u32.count_ones()) as i32) +\n" ++
-        "        ((@from_le_bytes[u32](@to_le_bytes(5_u32))) as i32) +\n" ++
-        "        (9.0_f64.sqrt() as i32);\n" ++
+        "    let bit_score: i32 = ((8_u32.trailing_zeros() + 7_u32.count_ones()) as% i32) +\n" ++
+        "        ((@from_le_bytes[u32](@to_le_bytes(5_u32))) as% i32) +\n" ++
+        "        (9.0_f64.sqrt() as| i32);\n" ++
         "    var arr4: [i32; 4] = [1, 2, 3, 4];\n" ++
         "    let sl_mut: &mut [i32] = &mut arr4;\n" ++
         "    sl_mut.reverse();\n" ++
@@ -515,8 +523,8 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "        0\n" ++
         "    };\n" ++
         "\n" ++
-        "    cmp_score + td_ok + nz_u + grp_sum + x_sum + popped_y + iter_sum +\n" ++
-        "        ch_b + bit_score + raw_second + simd_ok + tls_ok + fmt_ok\n" ++
+        "    return cmp_score + td_ok + nz_u + grp_sum + x_sum + popped_y + iter_sum +\n" ++
+        "        ch_b + bit_score + raw_second + simd_ok + tls_ok + fmt_ok;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);

@@ -495,7 +495,7 @@ pub const SymbolLayoutInlineFlags = packed struct(u8) {
     }
 };
 
-/// 1-byte bit-packed sanitizer/coverage instrumentation and field metadata flags on `SymbolRecord` (`STD-04`).
+/// 1-byte bit-packed sanitizer/coverage instrumentation, field, and tuple-struct flags on `SymbolRecord` (`STD-04`, `ADR-31C`).
 pub const SymbolExtraFlags = packed struct(u8) {
     /// `true` when annotated with `@no_fuzz_instrument` (`disable_sanitizer_instrumentation`).
     is_no_fuzz_instrument: bool = false,
@@ -505,8 +505,14 @@ pub const SymbolExtraFlags = packed struct(u8) {
     has_serde_skip: bool = false,
     /// `true` when a `.type_param_sym` declares an explicit `: ConstraintExpr` bound.
     has_explicit_bound: bool = false,
-    /// Reserved spare bits (`0`).
-    _reserved: u4 = 0,
+    /// `true` when a `.struct_sym` uses parenthesized `struct Name(…);` tuple-struct syntax (`ADR-31C`).
+    is_tuple_struct: bool = false,
+    /// `true` on the compiler-synthesized constructor `.fn_sym` of a tuple struct (`ADR-31C`).
+    is_tuple_struct_ctor: bool = false,
+    /// `true` when a trait method prototype declares `[Self: Sized]` or `[Self: Copy]` opting out of `dyn` vtables (`ADR-31B`).
+    is_dyn_opted_out_self_bound: bool = false,
+    /// Reserved spare bit (`0`).
+    _reserved: u1 = 0,
 
     comptime {
         std.debug.assert(@sizeOf(SymbolExtraFlags) == 1);
@@ -754,6 +760,8 @@ pub const SymbolRecord = struct {
     layout_inline_flags: SymbolLayoutInlineFlags = .{},
     /// Sanitizer/fuzzer instrumentation directives (`@no_fuzz_instrument`, `STD-04`).
     sym_extra_flags: SymbolExtraFlags = .{},
+    /// LSB-first bit offset for `bit_field` `.field_sym` members accounting for `_: W = Val` padding (`ADR-31C`).
+    bit_offset: u16 = 0,
     /// Optional enclosing `impl` CST node carrying `@cfg(…)` (`CstNodeIndex.none` when absent).
     enclosing_cfg_cst: CstNodeIndex = .none,
 
@@ -1328,16 +1336,18 @@ pub const BUILTIN_TRAIT_NAMES = [_][]const u8{
     "Sync",
 };
 
-/// Canonical table of 8 value-based reflection mirror stubs in `cx.meta` (`DR-05` §3.3 & `DR-21`).
-const CX_META_MIRROR_STUBS = [8]CxMetaMirrorStub{
+/// Canonical table of 10 value-based reflection & string-builder stubs in `cx.meta` (`ADR-26C`).
+const CX_META_MIRROR_STUBS = [10]CxMetaMirrorStub{
+    .{ .name = "ComptimeStrBuilder", .kind = .struct_sym },
     .{ .name = "EnumInfo", .kind = .struct_sym },
     .{ .name = "FieldInfo", .kind = .struct_sym },
-    .{ .name = "MetaId", .kind = .struct_sym },
+    .{ .name = "MetaTypeId", .kind = .struct_sym },
     .{ .name = "PrimKind", .kind = .enum_sym },
     .{ .name = "StructInfo", .kind = .struct_sym },
     .{ .name = "TypeInfo", .kind = .struct_sym },
     .{ .name = "TypeKind", .kind = .enum_sym },
     .{ .name = "VariantInfo", .kind = .struct_sym },
+    .{ .name = "VariantKind", .kind = .enum_sym },
 };
 
 /// Built-in primitive, runtime nominal, and Constrained Type Group mappings in `.global_prelude` (`DR-04`, `DR-22`).
@@ -2661,6 +2671,9 @@ fn collectItemSliceInScopeWithOrdinal(
                     .union_sym
                 else
                     .struct_sym;
+                const is_tuple_struct = sym_kind == .struct_sym and ast_arena.isTupleStructDecl(item_node_idx);
+                var struct_sym_extra = header_meta.sym_extra_flags;
+                struct_sym_extra.is_tuple_struct = is_tuple_struct;
 
                 const defined_sym_idx = try sym_table.defineSymbol(.{
                     .name = name_sym,
@@ -2690,7 +2703,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
-                    .sym_extra_flags = header_meta.sym_extra_flags,
+                    .sym_extra_flags = struct_sym_extra,
                 }, diagnostic_sink);
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, member_scope, &header_meta);
 
@@ -2719,6 +2732,45 @@ fn collectItemSliceInScopeWithOrdinal(
                     cst_arena,
                     diagnostic_sink,
                 );
+
+                // Synthesize `Name(…)` constructor `.fn_sym` clamped to `min(struct_vis, field_0_vis, …)` (`ADR-31C`):
+                if (is_tuple_struct) {
+                    var ctor_vis: Visibility = visibility;
+                    for (sym_table.getScopeMembers(member_scope)) |mem_idx| {
+                        const mem_sym = sym_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind == .field_sym and
+                            @backingInt(mem_sym.visibility) < @backingInt(ctor_vis))
+                        {
+                            ctor_vis = mem_sym.visibility;
+                        }
+                    }
+                    _ = try sym_table.defineSymbol(.{
+                        .name = name_sym,
+                        .name_text = interner.get(name_sym),
+                        .kind = .fn_sym,
+                        .namespace = .value_ns,
+                        .visibility = ctor_vis,
+                        .flags = .{
+                            .is_pub = (ctor_vis == .public),
+                            .is_used = true,
+                        },
+                        .extra_flags = .{
+                            .is_constructor = true,
+                        },
+                        .sym_extra_flags = .{
+                            .is_tuple_struct_ctor = true,
+                        },
+                        .contract_flags = .{
+                            .is_no_alloc = true,
+                            .is_no_panic = true,
+                        },
+                        .scope_id = member_scope,
+                        .owner_def_id = effective_owner_def,
+                        .ast_node = item_node_idx,
+                        .cst_node = item_cst,
+                        .decl_span = name_span,
+                    }, null);
+                }
             },
             .enum_decl => {
                 const name_tok = findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
@@ -2903,7 +2955,7 @@ fn collectItemSliceInScopeWithOrdinal(
                 );
                 defer sym_table.allocator.free(gen_specs);
 
-                // Classify whether this `type` item is a `bit_field`, Type Group (`|`/`+`), `is` refinement, or `distinct`:
+                // Classify whether this `type` item is a `bit_field` or Constrained Type Group (`|`/`&`, `ADR-31B`):
                 var alias_kind: SymbolKind = .type_alias_sym;
                 var bf_member_scope: ScopeId = .none;
                 if (hasKeywordInCst(token_buffer, cst_arena, item_cst, .kw_bit_field)) {
@@ -2918,20 +2970,11 @@ fn collectItemSliceInScopeWithOrdinal(
                 } else if (ast_node.lhs.tag == .extra and ast_node.rhs.tag == .extra) {
                     alias_kind = .type_group_sym;
                     flags.is_type_group = true;
-                } else if (ast_node.rhs.tag == .node) {
-                    alias_kind = .refined_type_sym;
-                    flags.is_refined = true;
                 } else if (ast_node.lhs.tag == .node) {
                     const target_ast = ast_arena.getNode(NodeIndex.fromInt(ast_node.lhs.payload));
                     if (target_ast.tag == .union_bound_type or target_ast.tag == .intersect_bound_type) {
                         alias_kind = .type_group_sym;
                         flags.is_type_group = true;
-                    } else if (target_ast.tag == .mode_type) {
-                        const mode_lexeme = extractTokenSlice(source, token_buffer, target_ast.main_token);
-                        if (std.mem.eql(u8, mode_lexeme, "distinct")) {
-                            alias_kind = .distinct_type_sym;
-                            flags.is_distinct = true;
-                        }
                     }
                 }
                 if (bf_member_scope.isNone() and gen_specs.len > 0) {
@@ -4026,12 +4069,16 @@ pub const UnresolvedUseEdge = struct {
     wanted_sym: SymbolId,
 };
 
-/// Cached `InternPool` `TypeId`s for the 8 built-in `cx.meta` reflection mirror types (`STD-04`).
+/// Cached `InternPool` `TypeId`s for the 10 built-in `cx.meta` reflection & string-builder types (`ADR-26C`).
 pub const ReflectionMirrorTypeIds = struct {
-    /// Cached `cx.meta.MetaId` `TypeId`.
+    /// Cached `cx.meta.MetaTypeId` `TypeId` (canonical `ADR-26C` handle).
+    meta_type_id_ty: mem_foundation.TypeId = .err_ty,
+    /// Compatibility alias for `meta_type_id_ty`.
     meta_id_ty: mem_foundation.TypeId = .err_ty,
     /// Cached `cx.meta.PrimKind` `TypeId`.
     prim_kind_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.VariantKind` `TypeId`.
+    variant_kind_ty: mem_foundation.TypeId = .err_ty,
     /// Cached `cx.meta.FieldInfo` `TypeId`.
     field_info_ty: mem_foundation.TypeId = .err_ty,
     /// Cached `cx.meta.StructInfo` `TypeId`.
@@ -4044,17 +4091,23 @@ pub const ReflectionMirrorTypeIds = struct {
     type_kind_ty: mem_foundation.TypeId = .err_ty,
     /// Cached `cx.meta.TypeInfo` `TypeId`.
     type_info_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.ComptimeStrBuilder` `TypeId`.
+    comptime_str_builder_ty: mem_foundation.TypeId = .err_ty,
 
-    /// Looks up one of the 8 reflection mirror `TypeId`s by name, returning `.err_ty` when unpopulated.
+    /// Looks up one of the 10 reflection mirror `TypeId`s by name, returning `.err_ty` when unpopulated.
     pub fn byName(self: ReflectionMirrorTypeIds, name: []const u8) mem_foundation.TypeId {
         if (std.mem.eql(u8, name, "TypeInfo")) return self.type_info_ty;
         if (std.mem.eql(u8, name, "StructInfo")) return self.struct_info_ty;
         if (std.mem.eql(u8, name, "FieldInfo")) return self.field_info_ty;
         if (std.mem.eql(u8, name, "EnumInfo")) return self.enum_info_ty;
         if (std.mem.eql(u8, name, "VariantInfo")) return self.variant_info_ty;
+        if (std.mem.eql(u8, name, "VariantKind")) return self.variant_kind_ty;
         if (std.mem.eql(u8, name, "TypeKind")) return self.type_kind_ty;
         if (std.mem.eql(u8, name, "PrimKind")) return self.prim_kind_ty;
-        if (std.mem.eql(u8, name, "MetaId")) return self.meta_id_ty;
+        if (std.mem.eql(u8, name, "ComptimeStrBuilder")) return self.comptime_str_builder_ty;
+        if (std.mem.eql(u8, name, "MetaTypeId") or std.mem.eql(u8, name, "MetaId")) {
+            return if (!self.meta_type_id_ty.isError()) self.meta_type_id_ty else self.meta_id_ty;
+        }
         return .err_ty;
     }
 };
@@ -4594,6 +4647,62 @@ pub const SymbolTable = struct {
         );
     }
 
+    /// Returns `true` when `sym_idx` (after unwrapping `use` aliases) is a built-in or declared in `PackageId.std_core`.
+    pub fn isStdCoreOrBuiltinSymbol(self: *const SymbolTable, sym_idx: SymbolIndex) bool {
+        if (sym_idx.isNone() or sym_idx.asInt() >= self.symbols.items.len) return false;
+        const resolved_idx = self.unwrapAliasSymbolIdx(sym_idx);
+        if (resolved_idx.isNone() or resolved_idx.asInt() >= self.symbols.items.len) return false;
+        const sym = self.getSymbol(resolved_idx).*;
+        return sym.flags.is_builtin or self.getFilePackageId(sym.decl_span.file_id) == .std_core;
+    }
+
+    /// Returns `true` iff nominal field `member_sym_idx` on `owner_sym_idx` is accessible from `caller_fid` (`ADR-31A` / `ADR-31C`).
+    pub fn isMemberVisibleFromFile(
+        self: *const SymbolTable,
+        owner_sym_idx: SymbolIndex,
+        member_sym_idx: SymbolIndex,
+        caller_fid: FileId,
+    ) bool {
+        if (caller_fid.isNone() or member_sym_idx.isNone() or member_sym_idx.asInt() >= self.symbols.items.len) {
+            return true;
+        }
+        const mem_sym = self.getSymbol(member_sym_idx).*;
+        if (mem_sym.visibility == .public) return true;
+        if (mem_sym.flags.is_builtin) {
+            if (mem_sym.visibility == .pub_pkg) {
+                return self.getFilePackageId(caller_fid) == .std_core;
+            }
+            return false;
+        }
+        const owner_rec = if (!owner_sym_idx.isNone() and owner_sym_idx.asInt() < self.symbols.items.len)
+            self.getSymbol(owner_sym_idx).*
+        else
+            mem_sym;
+        const decl_scope_id = if (!mem_sym.scope_id.isNone()) mem_sym.scope_id else owner_rec.scope_id;
+        if (decl_scope_id.isNone() or decl_scope_id.asInt() >= self.scope_arena.countScopes()) return true;
+        const decl_scope = self.scope_arena.getScope(decl_scope_id);
+        const def_fid: FileId = if (!owner_rec.decl_span.file_id.isNone())
+            owner_rec.decl_span.file_id
+        else if (!decl_scope.file_id.isNone())
+            decl_scope.file_id
+        else
+            mem_sym.decl_span.file_id;
+        const caller_scope = self.file_module_scopes.get(caller_fid.asInt()) orelse ScopeId.none;
+        const caller_pkg = if (!caller_scope.isNone() and caller_scope.asInt() < self.scope_arena.countScopes())
+            self.scope_arena.getScope(caller_scope).pkg_id
+        else
+            self.getFilePackageId(caller_fid);
+        return self.isVisibilityAllowedForFile(
+            mem_sym.visibility,
+            def_fid,
+            decl_scope.enclosing_module,
+            decl_scope.pkg_id,
+            caller_fid,
+            caller_scope,
+            caller_pkg,
+        );
+    }
+
     /// Marks `file_id` as an internal `core/` kernel source file (exempt from `cx_prelude_scope`).
     pub fn markCoreKernelFile(self: *SymbolTable, file_id: FileId) !void {
         if (file_id.isNone()) return;
@@ -5062,7 +5171,7 @@ pub const SymbolTable = struct {
         return .none;
     }
 
-    /// Lazily populates `cx.meta` and its 8 value-based reflection mirror stubs (`DR-05` §3.3 & `DR-21`).
+    /// Lazily populates `cx.meta` and its 10 value-based reflection & string-builder stubs (`ADR-26C`).
     pub fn ensureCxMetaScope(self: *SymbolTable, interner: *StringInterner) anyerror!ScopeId {
         const root_scope = if (!self.cx_root_scope.isNone())
             self.cx_root_scope
@@ -10127,6 +10236,7 @@ pub fn extractGenericParamSpecsFromItemCst(
         if (node.kind == .type_param) {
             const tp_end = @min(cursor + @max(@as(usize, node.subtree_size), 1), end_idx);
             var is_const_param = false;
+            var is_inline_predicate = false;
             var name_tok: TokenIndex = .none;
             var has_default = false;
             var has_explicit_bound = false;
@@ -10139,6 +10249,10 @@ pub fn extractGenericParamSpecsFromItemCst(
             var tp_cur = cursor + 1;
             while (tp_cur < tp_end) : (tp_cur += 1) {
                 const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(tp_cur)));
+                if (!has_default and !has_explicit_bound and sub.kind == .named_type) {
+                    is_inline_predicate = true;
+                    break;
+                }
                 const is_leaf = sub.subtree_size <= 1 and !sub.flags.is_bracketed;
                 if (!is_leaf or sub.flags.is_missing_or_injected or sub.token.isNone() or
                     sub.token.asInt() >= token_buffer.countTokens())
@@ -10159,11 +10273,15 @@ pub fn extractGenericParamSpecsFromItemCst(
                         has_default = true;
                         continue;
                     } else if (bracket_depth == 0 and paren_depth == 0) {
+                        if (!has_explicit_bound and (tok_kind == .kw_self_type or tok_kind == .dot)) {
+                            is_inline_predicate = true;
+                            break;
+                        }
                         if (tok_kind == .kw_const) {
                             is_const_param = true;
                         } else if (tok_kind == .colon) {
                             has_explicit_bound = true;
-                        } else if (name_tok.isNone() and isIdentifierToken(tok_kind)) {
+                        } else if (!has_explicit_bound and name_tok.isNone() and isIdentifierToken(tok_kind)) {
                             name_tok = sub.token;
                         }
                     }
@@ -10178,7 +10296,7 @@ pub fn extractGenericParamSpecsFromItemCst(
                 }
             }
 
-            if (!name_tok.isNone()) {
+            if (!is_inline_predicate and !name_tok.isNone()) {
                 const name_lex = extractTokenSlice(source, token_buffer, name_tok);
                 if (name_lex.len > 0) {
                     const name_sym = try interner.intern(name_lex);
@@ -12575,7 +12693,7 @@ fn collectStructOrBitFieldMembers(
     );
 }
 
-/// Collects `.struct_field` / `.bit_field_member` CST nodes into `member_scope` with configurable default visibility.
+/// Collects `.struct_field`, `.tuple_struct_field`, and `.bit_field_member` CST nodes into `member_scope` (`ADR-31C`).
 fn collectStructOrBitFieldMembersWithDefaults(
     sym_table: *SymbolTable,
     interner: *StringInterner,
@@ -12603,11 +12721,15 @@ fn collectStructOrBitFieldMembersWithDefaults(
     while (cursor < end_idx) {
         const cst_id = CstNodeIndex.fromInt(@intCast(cursor));
         const node = cst_arena.getNode(cst_id);
-        if (node.kind == .struct_field or node.kind == .bit_field_member) {
+        const is_tuple_field = (node.kind == .tuple_struct_field);
+        if (node.kind == .struct_field or node.kind == .bit_field_member or is_tuple_field) {
             const field_end = @min(cursor + @max(@as(usize, node.subtree_size), 1), end_idx);
             var field_vis: Visibility = default_field_vis;
             var field_tok: TokenIndex = .none;
+            var first_real_tok: TokenIndex = .none;
             var bit_width: u16 = 0;
+            var has_seen_colon = false;
+            var is_anon_padding = false;
             var has_seen_pipe = false;
             var has_field_cfg = false;
             var has_field_non_null = false;
@@ -12706,31 +12828,75 @@ fn collectStructOrBitFieldMembersWithDefaults(
                 const is_leaf = sub.subtree_size <= 1 and !sub.flags.is_bracketed;
                 if (!is_leaf or sub.flags.is_missing_or_injected or sub.token.isNone()) continue;
                 if (sub.token.asInt() >= token_buffer.countTokens()) continue;
+                if (first_real_tok.isNone()) first_real_tok = sub.token;
 
                 const tok_kind = token_buffer.getToken(sub.token).kind;
-                if (field_tok.isNone() and isIdentifierToken(tok_kind)) {
-                    field_tok = sub.token;
-                } else if (tok_kind == .pipe) {
-                    has_seen_pipe = true;
-                } else if (has_seen_pipe and tok_kind == .int_lit) {
-                    const width_str = extractTokenSlice(source, token_buffer, sub.token);
-                    var acc_width: u32 = 0;
-                    var has_digit = false;
-                    for (width_str) |ch| {
-                        if (ch == '_') continue;
-                        if (ch >= '0' and ch <= '9') {
-                            has_digit = true;
-                            acc_width = @min(acc_width *| 10 +| @as(u32, ch - '0'), @as(u32, std.math.maxInt(u16)));
-                        } else {
-                            break;
+                if (!is_tuple_field) {
+                    if (!has_seen_colon and tok_kind == .underscore) {
+                        is_anon_padding = true;
+                    } else if (tok_kind == .colon) {
+                        has_seen_colon = true;
+                    } else if (!has_seen_colon and !is_anon_padding and field_tok.isNone() and isIdentifierToken(tok_kind)) {
+                        field_tok = sub.token;
+                    } else if (tok_kind == .pipe) {
+                        has_seen_pipe = true;
+                    } else if (has_seen_pipe and tok_kind == .int_lit) {
+                        const width_str = extractTokenSlice(source, token_buffer, sub.token);
+                        var acc_width: u32 = 0;
+                        var has_digit = false;
+                        for (width_str) |ch| {
+                            if (ch == '_') continue;
+                            if (ch >= '0' and ch <= '9') {
+                                has_digit = true;
+                                acc_width = @min(acc_width *| 10 +| @as(u32, ch - '0'), @as(u32, std.math.maxInt(u16)));
+                            } else {
+                                break;
+                            }
                         }
+                        bit_width = if (has_digit) @intCast(acc_width) else std.math.maxInt(u16);
+                        has_seen_pipe = false;
                     }
-                    bit_width = if (has_digit) @intCast(acc_width) else std.math.maxInt(u16);
-                    has_seen_pipe = false;
                 }
             }
 
-            if (!field_tok.isNone()) {
+            if (is_tuple_field) {
+                var ord_buf: [16]u8 = undefined;
+                const ord_name = std.fmt.bufPrint(&ord_buf, "{d}", .{ordinal}) catch unreachable;
+                const field_sym = try interner.intern(ord_name);
+                const is_field_dep = has_field_dep and field_dep_meta.is_deprecated;
+                const decl_span = if (!first_real_tok.isNone())
+                    token_buffer.getTokenSpan(file_id, first_real_tok)
+                else
+                    Span.init(file_id, 0, 0);
+                const field_sym_idx = try sym_table.defineSymbol(.{
+                    .name = field_sym,
+                    .name_text = interner.get(field_sym),
+                    .kind = .field_sym,
+                    .namespace = .value_ns,
+                    .visibility = field_vis,
+                    .flags = .{
+                        .is_pub = (field_vis == .public),
+                        .is_used = false,
+                    },
+                    .extra_flags = .{
+                        .is_deprecated = is_field_dep,
+                        .is_non_null = has_field_non_null,
+                    },
+                    .scope_id = member_scope,
+                    .owner_def_id = owner_def_id,
+                    .cst_node = cst_id,
+                    .decl_span = decl_span,
+                    .member_ordinal = ordinal,
+                    .has_cfg_attr = has_field_cfg,
+                }, diagnostic_sink);
+                if (!field_allow_mask.isEmpty()) {
+                    try sym_table.mergeSymbolAllowMask(field_sym_idx, field_allow_mask);
+                }
+                if (has_field_dep) {
+                    try sym_table.setDeprecatedMeta(field_sym_idx, field_dep_meta);
+                }
+                ordinal +|= 1;
+            } else if (!is_anon_padding and !field_tok.isNone()) {
                 const field_name = extractTokenSlice(source, token_buffer, field_tok);
                 if (field_name.len > 0) {
                     var has_field_default = false;
@@ -17256,21 +17422,6 @@ fn clampTypeSignatureExposureVisibility(
                 depth + 1,
             )) did_change = true;
         },
-        .distinct_ty => {
-            if (try raiseSymbolReqVisibility(allocator, sym_table, pkg_id, SymbolIndex.fromInt(node.rhs), min_vis, req_vis_map)) {
-                did_change = true;
-            }
-            if (try clampTypeSignatureExposureVisibility(
-                allocator,
-                type_pool,
-                sym_table,
-                pkg_id,
-                TypeId.fromInt(node.lhs),
-                min_vis,
-                req_vis_map,
-                depth + 1,
-            )) did_change = true;
-        },
         .result_ty => {
             if (try clampTypeSignatureExposureVisibility(
                 allocator,
@@ -17761,8 +17912,6 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
             .bit_field_sym,
             .type_alias_sym,
             .type_group_sym,
-            .distinct_type_sym,
-            .refined_type_sym,
             .trait_sym,
             .module_sym,
             .field_sym,
@@ -17770,7 +17919,11 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
             else => false,
         };
         if (!is_eligible_kind) continue;
-        if (sym.flags.is_extern or sym.extra_flags.is_test or sym.extra_flags.is_bench) continue;
+        if (sym.flags.is_extern or sym.extra_flags.is_test or sym.extra_flags.is_bench or
+            sym.sym_extra_flags.is_tuple_struct_ctor)
+        {
+            continue;
+        }
         if (sym.contract_flags.is_export or sym.contract_flags.is_ifunc or
             sym.contract_flags.has_link_name or sym.contract_flags.has_link_section)
         {
@@ -18010,6 +18163,7 @@ fn verifyCxiTypeSignatureNoPrivateLeaks(
         .soa_array_ty,
         .soa_vec_ty,
         .optional_ty,
+        .dyn_trait_ty,
         .associated_ty,
         .future_ty,
         => {
@@ -18040,19 +18194,6 @@ fn verifyCxiTypeSignatureNoPrivateLeaks(
                 reported_pairs,
                 sink,
                 depth + 1,
-            );
-        },
-        .distinct_ty => {
-            try checkSymbol(
-                arena_alloc,
-                sym_table,
-                pkg_id,
-                owner_idx,
-                owner_sym,
-                SymbolIndex.fromInt(node.rhs),
-                cxi_exported_syms,
-                reported_pairs,
-                sink,
             );
         },
         .result_ty => {
@@ -18100,7 +18241,7 @@ fn verifyCxiTypeSignatureNoPrivateLeaks(
                 );
             }
         },
-        .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty, .dyn_trait_ty => {
+        .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty => {
             try checkSymbol(
                 arena_alloc,
                 sym_table,
@@ -18112,22 +18253,20 @@ fn verifyCxiTypeSignatureNoPrivateLeaks(
                 reported_pairs,
                 sink,
             );
-            if (node.tag != .dyn_trait_ty) {
-                for (type_pool.getGenericTypeArgs(ty)) |raw_ga| {
-                    try verifyCxiTypeSignatureNoPrivateLeaks(
-                        arena_alloc,
-                        type_pool,
-                        sym_table,
-                        pkg_id,
-                        owner_idx,
-                        owner_sym,
-                        TypeId.fromInt(raw_ga),
-                        cxi_exported_syms,
-                        reported_pairs,
-                        sink,
-                        depth + 1,
-                    );
-                }
+            for (type_pool.getGenericTypeArgs(ty)) |raw_ga| {
+                try verifyCxiTypeSignatureNoPrivateLeaks(
+                    arena_alloc,
+                    type_pool,
+                    sym_table,
+                    pkg_id,
+                    owner_idx,
+                    owner_sym,
+                    TypeId.fromInt(raw_ga),
+                    cxi_exported_syms,
+                    reported_pairs,
+                    sink,
+                    depth + 1,
+                );
             }
         },
         .type_param, .bind_once_group_var, .bind_many_any_var => {
@@ -18339,8 +18478,6 @@ pub fn emitPackagePublicSignatureLeakErrorsForFile(
             .const_sym,
             .type_alias_sym,
             .type_group_sym,
-            .distinct_type_sym,
-            .refined_type_sym,
             .field_sym,
             => true,
             else => false,
@@ -18359,26 +18496,6 @@ pub fn emitPackagePublicSignatureLeakErrorsForFile(
                 sink,
                 0,
             );
-            if (sym.kind == .distinct_type_sym and sym.type_id.toU32() >= TypeId.first_dynamic.toU32() and
-                sym.type_id.toU32() < type_pool.nodes.len)
-            {
-                const d_node = type_pool.getNode(sym.type_id);
-                if (d_node.tag == .distinct_ty) {
-                    try verifyCxiTypeSignatureNoPrivateLeaks(
-                        arena_alloc,
-                        type_pool,
-                        sym_table,
-                        pkg_id,
-                        sym_idx,
-                        sym,
-                        TypeId.fromInt(d_node.lhs),
-                        &cxi_exported_syms,
-                        &reported_pairs,
-                        sink,
-                        0,
-                    );
-                }
-            }
         }
 
         if ((sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym or

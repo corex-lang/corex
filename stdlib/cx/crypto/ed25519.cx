@@ -97,7 +97,7 @@ fn read_u64_le32(raw: &[u8; 32], off: usize, /): u64 {
             [raw[off], raw[b1], raw[b2], raw[b3], raw[b4], raw[b5], raw[b6], raw[b7]],
         );
     }
-    0_u64
+    return 0_u64;
 }
 
 /| Propagates carries across 5 radix-`2^51` limbs, folding top carry `* 19` into limb 0.
@@ -121,7 +121,7 @@ fn fe_carry(limbs: &Fe25519, /): Fe25519 {
     let c0_again: u64 = out[0] >> 51_u64;
     out[0] &= MASK51;
     out[1] +%= c0_again;
-    out
+    return out;
 }
 
 /| Constant-time field addition `(lhs + rhs) mod (2^255 - 19)`.
@@ -133,7 +133,7 @@ pub(super) fn fe_add(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
         lhs[3] +% rhs[3],
         lhs[4] +% rhs[4],
     ];
-    fe_carry(&sum)
+    return fe_carry(&sum);
 }
 
 /| Constant-time field subtraction `(lhs - rhs) mod (2^255 - 19)` using a `4 * p` bias.
@@ -145,12 +145,12 @@ pub(super) fn fe_sub(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
         (lhs[3] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[3],
         (lhs[4] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[4],
     ];
-    fe_carry(&diff)
+    return fe_carry(&diff);
 }
 
 /| Constant-time field negation `(-val) mod (2^255 - 19)`.
 fn fe_neg(val: &Fe25519, /): Fe25519 {
-    fe_sub(&FE_ZERO, val)
+    return fe_sub(&FE_ZERO, val);
 }
 
 /| Constant-time field multiplication `(lhs * rhs) mod (2^255 - 19)` using pure `u64` pairs (zero `u128`).
@@ -216,12 +216,12 @@ pub(super) fn fe_mul(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
     o0 +%= (c4 *% 19_u64);
     o1 +%= (o0 >> 51_u64);
     o0 &= MASK51;
-    [o0, o1, o2, o3, o4]
+    return [o0, o1, o2, o3, o4];
 }
 
 /| Constant-time field squaring `val^2 mod (2^255 - 19)`.
 pub(super) fn fe_sqr(val: &Fe25519, /): Fe25519 {
-    fe_mul(val, val)
+    return fe_mul(val, val);
 }
 
 /| Constant-time scalar-limb multiplication `(val * small_c) mod (2^255 - 19)` using pure `u64` pairs.
@@ -258,19 +258,19 @@ pub(super) fn fe_mul_small(val: &Fe25519, small_c: u64, /): Fe25519 {
     o0 +%= (c4 *% 19_u64);
     o1 +%= (o0 >> 51_u64);
     o0 &= MASK51;
-    [o0, o1, o2, o3, o4]
+    return [o0, o1, o2, o3, o4];
 }
 
 /| Branchless constant-time select: returns `when_zero` if `choice == 0`, else `when_one` (`choice == 1`).
 fn fe_select(choice: u64, when_zero: &Fe25519, when_one: &Fe25519, /): Fe25519 {
     let mask: u64 = 0_u64 -% (choice & 1_u64);
-    [
+    return [
         when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
         when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
         when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
         when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
         when_zero[4] ^ ((when_zero[4] ^ when_one[4]) & mask),
-    ]
+    ];
 }
 
 /| Unpacks 255 little-endian bits (clearing MSB bit 255) into `Fe25519`.
@@ -282,7 +282,7 @@ pub(super) fn fe_from_bytes_masked(raw: &[u8; 32], /): Fe25519 {
     let l2: u64 = (read_u64_le32(&clean, 12) >> 6_u64) & MASK51;
     let l3: u64 = (read_u64_le32(&clean, 19) >> 1_u64) & MASK51;
     let l4: u64 = (read_u64_le32(&clean, 24) >> 12_u64) & MASK51;
-    [l0, l1, l2, l3, l4]
+    return [l0, l1, l2, l3, l4];
 }
 
 /| Reduces `val` canonically modulo `2^255 - 19` and serializes to 32 little-endian bytes.
@@ -326,7 +326,7 @@ pub(super) fn fe_to_bytes(val: &Fe25519, /): [u8; 32] {
         }
         i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Computes `z^(2^252 - 3) mod (2^255 - 19)` via a fixed 252-step addition chain.
@@ -389,7 +389,7 @@ fn fe_pow22523(z_in: &Fe25519, /): Fe25519 {
     t0 = fe_mul(&t1, &t0);
     t0 = fe_sqr(&t0);
     t0 = fe_sqr(&t0);
-    fe_mul(&t0, z_in)
+    return fe_mul(&t0, z_in);
 }
 
 /| Computes constant-time Fermat inverse `z^(p - 2) mod (2^255 - 19)`.
@@ -400,27 +400,27 @@ pub(super) fn fe_invert(z_in: &Fe25519, /): Fe25519 {
     let z8: Fe25519 = fe_sqr(&sq2);
     let z2: Fe25519 = fe_sqr(z_in);
     let z3: Fe25519 = fe_mul(&z2, z_in);
-    fe_mul(&z8, &z3)
+    return fe_mul(&z8, &z3);
 }
 
 /| Returns the neutral extended twisted Edwards identity point `(0 : 1 : 1 : 0)`.
 fn identity_point(): ExtPoint {
-    ExtPoint {
+    return ExtPoint {
         x: FE_ZERO,
         y: FE_ONE,
         z: FE_ONE,
         t_coord: FE_ZERO,
-    }
+    };
 }
 
 /| Branchless constant-time point selector.
 fn pt_select(choice: u64, when_zero: &ExtPoint, when_one: &ExtPoint, /): ExtPoint {
-    ExtPoint {
+    return ExtPoint {
         x: fe_select(choice, &when_zero.x, &when_one.x),
         y: fe_select(choice, &when_zero.y, &when_one.y),
         z: fe_select(choice, &when_zero.z, &when_one.z),
         t_coord: fe_select(choice, &when_zero.t_coord, &when_one.t_coord),
-    }
+    };
 }
 
 /| Complete unified extended twisted Edwards addition (`Hisil-Wong-Carter-Dawson 2008`, `a = -1`).
@@ -435,12 +435,12 @@ fn point_add(pt_p: &ExtPoint, pt_q: &ExtPoint, /): ExtPoint {
     let val_f: Fe25519 = fe_sub(&val_d, &val_c);
     let val_g: Fe25519 = fe_add(&val_d, &val_c);
     let val_h: Fe25519 = fe_add(&val_b, &val_a);
-    ExtPoint {
+    return ExtPoint {
         x: fe_mul(&val_e, &val_f),
         y: fe_mul(&val_g, &val_h),
         z: fe_mul(&val_f, &val_g),
         t_coord: fe_mul(&val_e, &val_h),
-    }
+    };
 }
 
 /| Constant-time 4-bit fixed-window scalar multiplication `[scalar] * base_pt`.
@@ -473,13 +473,13 @@ fn scalar_mul_ct(scalar: &[u8; 32], base_pt: &ExtPoint, /): ExtPoint {
         var chosen: ExtPoint = id_pt;
         var k: usize = 0;
         while k < 16 {
-            let eq_bit: u64 = if nibble == (k as u8) => 1_u64 else 0_u64;
+            let eq_bit: u64 = if nibble == (k as% u8) => 1_u64 else 0_u64;
             chosen = pt_select(eq_bit, &chosen, &table[k]);
             k +%= 1;
         }
         acc = point_add(&acc, &chosen);
     }
-    acc
+    return acc;
 }
 
 /| Compresses extended point `pt` into its canonical 32-byte RFC 8032 representation.
@@ -488,7 +488,7 @@ fn encode_point(pt: &ExtPoint, /): [u8; 32] {
     let x_bytes: [u8; 32] = fe_to_bytes(&fe_mul(&pt.x, &z_inv));
     var y_bytes: [u8; 32] = fe_to_bytes(&fe_mul(&pt.y, &z_inv));
     y_bytes[31] |= (x_bytes[0] & 1_u8) << 7_u8;
-    y_bytes
+    return y_bytes;
 }
 
 /| Strictly decodes a canonical 32-byte Ed25519 point (`y < p`, non-negative zero, on-curve).
@@ -533,14 +533,14 @@ fn decode_point_strict(encoded: &[u8; 32], fail_err: CryptoError, /): ExtPoint!C
     let need_neg: u64 = if (x_bytes[0] & 1_u8) != x_sign => 1_u64 else 0_u64;
     let neg_x: Fe25519 = fe_neg(&x_fe);
     x_fe = fe_select(need_neg, &x_fe, &neg_x);
-    .Ok(
+    return .Ok(
         ExtPoint {
             x: x_fe,
             y: y_fe,
             z: FE_ONE,
             t_coord: fe_mul(&x_fe, &y_fe),
         },
-    )
+    );
 }
 
 /| Returns `true` if `[8] * pt == Identity` (`X_8 == 0` and `Y_8 == Z_8`), catching all 8 torsion points.
@@ -551,7 +551,7 @@ fn is_small_order_torsion(pt: &ExtPoint, /): bool {
     let zeros32: [u8; 32] = [0; 32];
     let x8_bytes: [u8; 32] = fe_to_bytes(&pt8.x);
     let y_sub_z: [u8; 32] = fe_to_bytes(&fe_sub(&pt8.y, &pt8.z));
-    constant_time_eq(&x8_bytes, &zeros32) and constant_time_eq(&y_sub_z, &zeros32)
+    return constant_time_eq(&x8_bytes, &zeros32) and constant_time_eq(&y_sub_z, &zeros32);
 }
 
 /| Returns `true` in constant time iff little-endian 256-bit `scalar_bytes` is strictly `< L`.
@@ -567,7 +567,7 @@ fn is_canonical_scalar(scalar_bytes: &[u8; 32], /): bool {
         borrow = next_b;
         i +%= 1;
     }
-    borrow == 1_u64
+    return borrow == 1_u64;
 }
 
 /| Constant-time reduction of a 512-bit little-endian integer modulo subgroup order `L`.
@@ -577,7 +577,7 @@ fn sc_reduce_512(wide: &[u8; 64], /): [u8; 32] {
     while bit_pos > 0 {
         bit_pos -%= 1;
         let byte_idx: usize = bit_pos >> 3;
-        let bit_in_byte: u8 = ((bit_pos & 7) as u8) & 7_u8;
+        let bit_in_byte: u8 = ((bit_pos & 7) as% u8) & 7_u8;
         let in_bit: u64 = if byte_idx < 64 => ((wide[byte_idx] >> bit_in_byte) & 1_u8) as u64
             else 0_u64;
 
@@ -620,7 +620,7 @@ fn sc_reduce_512(wide: &[u8; 64], /): [u8; 32] {
         }
         w_i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Computes `(scalar_c + scalar_a * scalar_b) mod L` in constant time.
@@ -679,7 +679,7 @@ fn sc_muladd(scalar_a: &[u8; 32], scalar_b: &[u8; 32], scalar_c: &[u8; 32], /): 
     }
     let reduced: [u8; 32] = sc_reduce_512(&wide_bytes);
     zeroize(&mut wide_bytes);
-    reduced
+    return reduced;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -703,7 +703,7 @@ pub fn public_key_from_seed(seed: &[u8; 32], /): [u8; 32] {
     let pub_bytes: [u8; 32] = encode_point(&pub_pt);
     zeroize(&mut expanded);
     zeroize(&mut clamped);
-    pub_bytes
+    return pub_bytes;
 }
 
 /| Deterministically signs `msg` under 32-byte `seed` per RFC 8032 §5.1.6.
@@ -760,7 +760,7 @@ pub fn sign(seed: &[u8; 32], msg: &[u8], /): [u8; 64] {
         }
         out_i +%= 1;
     }
-    sig
+    return sig;
 }
 
 /| Strictly verifies `sig` over `msg` under `pub_key` (`H-03`: canonical `y < p`, `[8]A != O`, `S < L`, canonical `R`).
@@ -807,5 +807,5 @@ pub fn verify(pub_key: &[u8; 32], msg: &[u8], sig: &[u8; 64], /): unit!CryptoErr
     if not constant_time_eq(&r_calc_bytes, &r_bytes) {
         return .Err(.InvalidSignature);
     }
-    .Ok(())
+    return .Ok(());
 }

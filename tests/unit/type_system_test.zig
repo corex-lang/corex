@@ -109,7 +109,7 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
             "pub fn add_same(lhs: Number, rhs: Number): Number {\n" ++
             "    return lhs + rhs;\n" ++
             "}\n" ++
-            "pub fn compare_any(lhs: any Number, rhs: any Number): bool {\n" ++
+            "pub fn compare_any[A: Number, B: Number](lhs: A, rhs: B): bool {\n" ++
             "    _ = (lhs, rhs);\n" ++
             "    return true;\n" ++
             "}\n" ++
@@ -160,7 +160,7 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
         try std.testing.expect(hasDiag(&res.diagnostics, .e0404_bind_once_group_conflict));
     }
 
-    // [4] `: any Group` in return position is rejected with `E0402`:
+    // [4] Retired `: any Group` in type/return position is rejected (`E0454` / `E0402`):
     {
         const bad_ret_src =
             "pub fn invalid_return(val: i32): any Number {\n" ++
@@ -169,60 +169,57 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
 
         var res = try runFullTypecheck(std.testing.allocator, bad_ret_src);
         defer res.deinit();
-        try std.testing.expect(hasDiag(&res.diagnostics, .e0402_unsatisfied_trait_bound));
+        try std.testing.expect(
+            hasDiag(&res.diagnostics, .e0454_invalid_dyn_existential) or
+                hasDiag(&res.diagnostics, .e0402_unsatisfied_trait_bound),
+        );
     }
 }
 
-// -------- Distinct Newtypes (E0405), ~T & Type Groups ---------
+// ------- Tuple-Struct Newtypes (ADR-31C) & Type Groups --------
 
-test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_groups" {
-    // [1] Mixing `distinct` newtype with base type or sibling `distinct` type emits `E0405`:
+test "test_type_system_tuple_struct_newtypes_isolation_and_user_groups" {
+    // [1] Mixing `@repr(transparent)` tuple-struct newtype with base type or sibling newtype emits `E0401`:
     {
-        const distinct_err_src =
-            "pub type UserId = distinct u64;\n" ++
-            "pub type OrderId = distinct u64;\n" ++
+        const newtype_err_src =
+            "@repr(transparent)\npub struct UserId(pub u64);\n" ++
+            "@repr(transparent)\npub struct OrderId(pub u64);\n" ++
             "pub fn mix_ids(user_id: UserId, order_id: OrderId, raw_val: u64): UserId {\n" ++
-            "    _ = user_id == order_id;\n" ++
-            "    return user_id + raw_val;\n" ++
+            "    _ = (order_id, raw_val);\n" ++
+            "    let bad_raw: u64 = user_id;\n" ++
+            "    return OrderId(bad_raw);\n" ++
             "}\n";
 
-        var res = try runFullTypecheck(std.testing.allocator, distinct_err_src);
+        var res = try runFullTypecheck(std.testing.allocator, newtype_err_src);
         defer res.deinit();
-        try std.testing.expect(hasDiag(&res.diagnostics, .e0405_distinct_type_mixing));
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0401_type_mismatch));
     }
 
-    // [2] Passing `distinct` type to bare `Unsigned` fails (`E0402`), but `~u64`, `~Unsigned`, and `type G = ~u64` succeed:
+    // [2] User-defined Constrained Type Group `u32 | u64` accepts `u32` and `u64`, while rejecting nominal `UserId` (`E0402`):
     {
-        const tilde_ok_src =
-            "pub type UserId = distinct u64;\n" ++
-            "pub type AnyU64Id = u32 | ~u64;\n" ++
-            "pub fn accept_tilde_prim(val: ~u64): ~u64 {\n" ++
+        const group_ok_src =
+            "pub type SmallOrWord = u32 | u64;\n" ++
+            "pub fn accept_user_group(val: SmallOrWord): SmallOrWord {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn accept_tilde_group(val: ~Unsigned): ~Unsigned {\n" ++
-            "    return val;\n" ++
-            "}\n" ++
-            "pub fn accept_user_group(val: AnyU64Id): AnyU64Id {\n" ++
-            "    return val;\n" ++
-            "}\n" ++
-            "pub fn test_caller(uid: UserId): UserId {\n" ++
-            "    let step1: UserId = accept_tilde_prim(uid);\n" ++
-            "    let step2: UserId = accept_tilde_group(step1);\n" ++
-            "    return accept_user_group(step2);\n" ++
+            "pub fn test_caller(small_v: u32, word_v: u64): u64 {\n" ++
+            "    let step1: u32 = accept_user_group(small_v);\n" ++
+            "    let step2: u64 = accept_user_group(word_v);\n" ++
+            "    return (step1 as u64) + step2;\n" ++
             "}\n";
 
-        var res = try runFullTypecheck(std.testing.allocator, tilde_ok_src);
+        var res = try runFullTypecheck(std.testing.allocator, group_ok_src);
         defer res.deinit();
         try std.testing.expect(!res.diagnostics.hasErrors());
     }
 
     {
         const bare_group_reject_src =
-            "pub type UserId = distinct u64;\n" ++
+            "@repr(transparent)\npub struct UserId(pub u64);\n" ++
             "pub fn require_bare_unsigned(val: Unsigned): Unsigned {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn bad_caller(uid: UserId): UserId {\n" ++
+            "pub fn bad_caller(uid: UserId): u64 {\n" ++
             "    return require_bare_unsigned(uid);\n" ++
             "}\n";
 
@@ -232,46 +229,45 @@ test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_grou
     }
 }
 
-// -------- Range Refinements (E0406), bit_field & @soa ---------
+// --------- Sub-Width Enums, bit_field (E0453) & @soa ----------
 
-test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502" {
-    // [1] `is` range refinements: in-range literal & subrange widening succeed; out-of-range emits `E0406`:
+test "test_type_system_subwidth_enum_bit_field_e0453_soa_and_overflow_e0502" {
+    // [1] Backed sub-width `enum Op: u8[4]` (`ADR-31C`): in-range discriminants pass; out-of-range emits `E0453`:
     {
-        const refine_ok_src =
-            "pub type WellKnownPort = u16 is 1..=1024;\n" ++
-            "pub type NonZeroPort = u16 is 1..=65535;\n" ++
-            "pub fn widen_port(port: WellKnownPort): NonZeroPort {\n" ++
-            "    let _raw_u16: u16 = port;\n" ++
-            "    return port;\n" ++
+        const subenum_ok_src =
+            "pub enum NibbleOp: u8[4] {\n" ++
+            "    Nop = 0,\n" ++
+            "    Add = 1,\n" ++
+            "    Halt = 15,\n" ++
             "}\n" ++
-            "pub fn make_http_port(): WellKnownPort {\n" ++
-            "    return 80;\n" ++
+            "pub fn widen_op(op: NibbleOp): u8 {\n" ++
+            "    return op as u8;\n" ++
             "}\n";
 
-        var res = try runFullTypecheck(std.testing.allocator, refine_ok_src);
+        var res = try runFullTypecheck(std.testing.allocator, subenum_ok_src);
         defer res.deinit();
         try std.testing.expect(!res.diagnostics.hasErrors());
     }
 
     {
-        const refine_err_src =
-            "pub type WellKnownPort = u16 is 1..=1024;\n" ++
-            "pub fn bad_port(): WellKnownPort {\n" ++
-            "    return 8080;\n" ++
+        const subenum_err_src =
+            "pub enum BadNibbleOp: u8[4] {\n" ++
+            "    Nop = 0,\n" ++
+            "    TooBig = 16,\n" ++
             "}\n";
 
-        var res = try runFullTypecheck(std.testing.allocator, refine_err_src);
+        var res = try runFullTypecheck(std.testing.allocator, subenum_err_src);
         defer res.deinit();
-        try std.testing.expect(hasDiag(&res.diagnostics, .e0406_range_refinement_violation));
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0453_invalid_bit_field_spec));
     }
 
-    // [2] `bit_field Name: u8` exact 8-bit sum passes; mismatched 7-bit sum emits `E0423`:
+    // [2] `bit_field Name: u8` (`ADR-31C`) exact 8-bit sum passes; mismatched 7-bit sum emits `E0453`:
     {
         const bf_ok_src =
             "pub bit_field Flags8: u8 {\n" ++
-            "    pub mode: u8 | 3,\n" ++
-            "    pub status: u8 | 4,\n" ++
-            "    pub active: bool | 1,\n" ++
+            "    pub mode: u8[3],\n" ++
+            "    pub status: u8[4],\n" ++
+            "    pub active: bool,\n" ++
             "}\n" ++
             "pub fn read_mode(flags: Flags8): u8 {\n" ++
             "    return flags.mode;\n" ++
@@ -285,13 +281,13 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
     {
         const bf_bad_src =
             "pub bit_field BadFlags: u8 {\n" ++
-            "    pub mode: u8 | 3,\n" ++
-            "    pub status: u8 | 4,\n" ++
+            "    pub mode: u8[3],\n" ++
+            "    pub status: u8[4],\n" ++
             "}\n";
 
         var res = try runFullTypecheck(std.testing.allocator, bf_bad_src);
         defer res.deinit();
-        try std.testing.expect(hasDiag(&res.diagnostics, .e0423_invalid_bitfield_or_enum_cast));
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0453_invalid_bit_field_spec));
     }
 
     // [3] `&@soa [Particle]` column slice projection (`particles.vx` has type `[f32]`):
@@ -590,7 +586,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
             "    let fallback = opt orelse 10;\n" ++
             "    if (len_val := slice.len()) >= 2 {\n" ++
             "        let last_elem = slice[$-1];\n" ++
-            "        return add_scaled(fallback + last_elem, bias: len_val as i32);\n" ++
+            "        return add_scaled(fallback + last_elem, bias: len_val as% i32);\n" ++
             "    }\n" ++
             "    return fallback;\n" ++
             "}\n";
@@ -638,7 +634,8 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
 // -------- Phase 7.5 (DR-21) Red-Team Sema Regressions ---------
 
 test "test_type_system_walrus_dominance_rejects_negated_equality_call_args_and_nested_rhs" {
-    const cases = [_][]const u8{
+    // [1] Under `SW-035`, `:=` inside standalone `and` or call arguments dies at construct exit (`E0403` on outer read):
+    const non_leaking_sw035_cases = [_][]const u8{
         "pub fn leak_eq_false(cond: bool): i32 {\n" ++
             "    if (cond and (leaked := 0x7777) > 0) == false { return leaked; }\n" ++
             "    return 0;\n" ++
@@ -648,6 +645,15 @@ test "test_type_system_walrus_dominance_rejects_negated_equality_call_args_and_n
             "    if ignore_flag(cond and (leaked := 42) > 0) { return leaked; }\n" ++
             "    return 0;\n" ++
             "}\n",
+    };
+    for (non_leaking_sw035_cases) |leak_src| {
+        var res = try runFullTypecheck(std.testing.allocator, leak_src);
+        defer res.deinit();
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0403_unresolved_symbol));
+    }
+
+    // [2] `:=` nested inside a `walrus` initializer RHS or `orelse` RHS emits `E0215`:
+    const invalid_pos_cases = [_][]const u8{
         "pub fn leak_walrus_rhs(): i32 {\n" ++
             "    if (outer := ((inner := 1) + 2)) > 0 { return outer + inner; }\n" ++
             "    return 0;\n" ++
@@ -658,7 +664,7 @@ test "test_type_system_walrus_dominance_rejects_negated_equality_call_args_and_n
             "}\n",
     };
 
-    for (cases) |bad_src| {
+    for (invalid_pos_cases) |bad_src| {
         var res = try runFullTypecheck(std.testing.allocator, bad_src);
         defer res.deinit();
         try std.testing.expect(hasDiag(&res.diagnostics, .e0215_invalid_walrus_position));
@@ -1077,8 +1083,8 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "pub struct Grid2 { pub cells: [i32; 4] }\n" ++
         "impl Grid2 {\n" ++
         "    pub subscript(row: usize, col: usize): i32 {\n" ++
-        "        let { yield self.cells[row * 2 + col]; }\n" ++
-        "        inout { yield &mut self.cells[row * 2 + col]; }\n" ++
+        "        & { yield self.cells[row * 2 + col]; }\n" ++
+        "        &mut { yield &mut self.cells[row * 2 + col]; }\n" ++
         "    }\n" ++
         "}\n" ++
         "pub enum FsmStep { Start, Done(i32) }\n" ++
@@ -1097,7 +1103,7 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "    let port_num = dial(\"corex.dev\", is_tls: false);\n" ++
         "    let step_val = parse_sugar()?;\n" ++
         "    let loc_line = trace_loc();\n" ++
-        "    let msg: str = f\"v={step_val=:#04x}\";\n" ++
+        "    let msg: FmtArgs = f\"v={step_val=:#04x}\";\n" ++
         "    _ = (moved_grid, panel_sum, port_num, loc_line, msg);\n" ++
         "    let out_val = ^fsm match FsmStep.Start {\n" ++
         "        .Start => continue ^fsm .Done(step_val),\n" ++
@@ -1142,7 +1148,7 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
     try std.testing.expect(hasDiag(&res_a.diagnostics, .e0420_missing_call_site_own));
     try std.testing.expect(hasDiag(&res_a.diagnostics, .e0421_non_copy_value_parameter));
     try std.testing.expect(hasDiag(&res_a.diagnostics, .e0422_out_param_contract_violation));
-    try std.testing.expect(hasDiag(&res_a.diagnostics, .e0423_invalid_bitfield_or_enum_cast));
+    try std.testing.expect(hasDiag(&res_a.diagnostics, .e0451_invalid_modal_cast));
     try std.testing.expect(hasDiag(&res_a.diagnostics, .e0424_retired_slice_field_access));
     try std.testing.expect(hasDiag(&res_a.diagnostics, .e0425_invalid_opaque_type_usage));
 
@@ -1185,7 +1191,7 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "@builder_item\n" ++
         "pub fn add_box_item(scope: &mut ScopeBox, delta: u32) { scope.count += delta; }\n" ++
         "pub enum FsmTag { Alpha, Beta }\n" ++
-        "pub fn trigger_e0431_to_e0437(flag: bool): str {\n" ++
+        "pub fn trigger_e0431_to_e0437(flag: bool): FmtArgs {\n" ++
         "    _ = PairReq { left: 1 };\n" ++
         "    _ = locked_mod.Locked { secret_id: 9 };\n" ++
         "    let immut_lhs: i32 = 1;\n" ++
@@ -1374,7 +1380,7 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\    let plain_braces: str = "{{}}";
         \\    let chosen_port: u16 = if opt_port is .Some(port) and (next_port := port +% 1_u16) > 0_u16 => next_port
         \\        else 80_u16;
-        \\    let formatted: str = f"port={chosen_port}";
+        \\    let formatted: FmtArgs = f"port={chosen_port}";
         \\    let aligned_ref: &u64 = &hdr.aligned_first;
         \\    let raw_word_ptr: *u32 = unsafe { &raw hdr.word };
         \\    _ = (plain_hole, plain_braces, formatted, aligned_ref, raw_word_ptr);
@@ -1538,7 +1544,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    pub halfs: [u16; 2],
         \\}
         \\
-        \\pub fn check_all(
+        \\pub comptime fn check_all(
         \\    pkt1: &AlignedBytesPacket,
         \\    pkt2: &Packed2Halfs,
         \\    first: str,
@@ -1554,7 +1560,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    let sl_bytes: &[u8] = pkt1.bytes[0..2];
         \\    let sl_halfs: &[u16] = pkt2.halfs[0..2];
         \\    let handle_u32 = Handle[u32] { raw: user_id, _marker: Phantom[u32] {} };
-        \\    let cnt = PrivCounter { val: handle_u32.raw as u32 };
+        \\    let cnt = PrivCounter { val: handle_u32.raw as% u32 };
         \\    _ = (two_holes, three_holes, cooked_guard, field_hole, sl_bytes, sl_halfs, cnt.step());
         \\    return nested_hole;
         \\}
@@ -1644,7 +1650,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\}
         \\impl SubBox {
         \\    pub subscript(idx: usize): u32 {
-        \\        let {
+        \\        & {
         \\            yield self.words[idx];
         \\        }
         \\    }
@@ -1686,8 +1692,8 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\pub fn trigger_errors(pkt: &MisalignedPacket, val: u32): u32 {
         \\    let bad_slice: &[u32] = pkt.words[0..2];
         \\    let bad_sub: u32 = pkt.sub_box[0];
-        \\    let empty_hole: str = f"{}";
-        \\    let spec_only_hole: str = f"{:04x}";
+        \\    let empty_hole: FmtArgs = f"{}";
+        \\    let spec_only_hole: FmtArgs = f"{:04x}";
         \\    sink_fmt("{{{val}}}");
         \\    sink_fmt("{{k: {val}}}");
         \\    _ = (bad_slice, empty_hole, spec_only_hole);
@@ -1724,4 +1730,520 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
     try std.testing.expectEqual(@as(usize, 4), e0440_hits);
     try std.testing.expectEqual(@as(usize, 2), w0120_hits);
     try std.testing.expect(saw_triple_fix and saw_kv_fix);
+}
+
+// --------- Phase 11.4b ADR-31A Modal Casts & Raw Ptrs ---------
+
+test "test_phase114b_adr31a_modal_casts_raw_ptr_methods_contextual_null_and_bit_cast" {
+    // [1] Positive modal casts (`as`, `as%`, `as|`, `as?`), raw pointer methods, contextual `.null`, and `@bit_cast`:
+    const pos_adr31a_src =
+        \\pub enum SmallCode: u8[4] {
+        \\    Zero = 0,
+        \\    Five = 5,
+        \\}
+        \\
+        \\pub fn exercise_valid_casts(
+        \\    byte_v: u8,
+        \\    half_v: u16,
+        \\    word_v: u32,
+        \\    wide_v: u64,
+        \\    size_v: usize,
+        \\    signed_v: i32,
+        \\    flt32_v: f32,
+        \\    flt64_v: f64,
+        \\    flag_v: bool,
+        \\    ch_v: char,
+        \\    code_v: SmallCode,
+        \\    mut_ptr: *mut u32,
+        \\): usize {
+        \\    let w1: u32 = byte_v as u32;
+        \\    let w2: i32 = half_v as i32;
+        \\    let w3: usize = word_v as usize;
+        \\    let w4: u32 = flag_v as u32;
+        \\    let w5: char = byte_v as char;
+        \\    let w6: u32 = ch_v as u32;
+        \\    let w7: u8 = code_v as u8;
+        \\    let w8: f64 = flt32_v as f64;
+        \\    let w9: f32 = half_v as f32;
+        \\    let w10: f64 = signed_v as f64;
+        \\    let const_ptr: *u32 = mut_ptr as *u32;
+        \\    let opaque_ptr: *opaque = const_ptr as *opaque;
+        \\
+        \\    let t1: u8 = word_v as% u8;
+        \\    let t2: usize = wide_v as% usize;
+        \\    let t3: u32 = size_v as% u32;
+        \\    let t4: u32 = signed_v as% u32;
+        \\    let t5: f32 = flt64_v as% f32;
+        \\    let t6: f64 = wide_v as% f64;
+        \\
+        \\    let s1: u8 = signed_v as| u8;
+        \\    let s2: i32 = flt64_v as| i32;
+        \\    let s3: f32 = flt64_v as| f32;
+        \\
+        \\    let c1: u8? = signed_v as? u8;
+        \\    let c2: u16? = flt64_v as? u16;
+        \\    let c3: char? = word_v as? char;
+        \\    let c4: SmallCode? = byte_v as? SmallCode;
+        \\
+        \\    let null_a: *u32 = .null;
+        \\    let null_b: *u32 = (*u32).null;
+        \\    let forged_p: *u32 = (*u32).from_addr(0x1000_usize);
+        \\    let byte_p: *u8 = forged_p.cast[u8]();
+        \\    let addr_v: usize = byte_p.addr();
+        \\    let rebased_p: *u8 = byte_p.with_addr(addr_v);
+        \\    let via_const: *u32 = mut_ptr.cast_const();
+        \\    let via_mut: *mut u32 = unsafe { via_const.cast_mut() };
+        \\    let bits_u32: u32 = @bit_cast[u32](flt32_v);
+        \\
+        \\    _ = (w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, opaque_ptr);
+        \\    _ = (t1, t2, t3, t4, t5, t6, s1, s2, s3, c1, c2, c3, c4);
+        \\    _ = (null_a, null_b, rebased_p, via_mut, bits_u32);
+        \\    return addr_v;
+        \\}
+    ;
+    var ok_res = try runFullTypecheck(std.testing.allocator, pos_adr31a_src);
+    defer ok_res.deinit();
+    try std.testing.expectEqual(@as(usize, 0), ok_res.diagnostics.diagnostics.items.len);
+
+    // [2] Negative `E0451` (including `CWE-195` `i8 as% u32`), `E0452`, `W0218`, `E0449`, and `E0306` on `.cast_mut()`:
+    const e0451_cases = [_][]const u8{
+        "pub fn narrow_as(x: u32): u8 => x as u8;\n",
+        "pub fn cwe195_a(x: i8): u32 => x as% u32;\n",
+        "pub fn cwe195_b(x: i32): usize => x as% usize;\n",
+        "pub fn float_trunc_int(x: f64): i32 => x as% i32;\n",
+    };
+    for (e0451_cases) |src| {
+        var res = try runFullTypecheck(std.testing.allocator, src);
+        defer res.deinit();
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0451_invalid_modal_cast));
+    }
+
+    const w0218_cases = [_][]const u8{
+        "pub fn id_cast(x: u32): u32 => x as u32;\n",
+        "pub fn lossless_trunc(x: u8): u32 => x as% u32;\n",
+        "pub fn lossless_sat(x: u8): u32 => x as| u32;\n",
+    };
+    for (w0218_cases) |src| {
+        var res = try runFullTypecheck(std.testing.allocator, src);
+        defer res.deinit();
+        try std.testing.expect(hasDiag(&res.diagnostics, .w0218_redundant_modal_cast));
+    }
+
+    const e0452_cases = [_][]const u8{
+        "pub fn ptr_to_int(ptr: *u32): usize => ptr as usize;\n",
+        "pub fn ptr_retype(ptr: *u32): *u8 => ptr as *u8;\n",
+        "pub fn bad_bit_size(val: u32): u64 => @bit_cast[u64](val);\n",
+        "pub fn generic_unbounded_bitcast[T](val: T): T => @bit_cast[T](val);\n",
+        "use cx/meta.MetaTypeId;\npub fn modal_meta(raw: u32): MetaTypeId => raw as MetaTypeId;\n",
+    };
+    for (e0452_cases) |src| {
+        var res = try runFullTypecheck(std.testing.allocator, src);
+        defer res.deinit();
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0452_invalid_ptr_or_bit_cast));
+    }
+
+    var forge_meta_res = try runFullTypecheck(
+        std.testing.allocator,
+        "use cx/meta.MetaTypeId;\npub fn forge_meta(raw: u32): MetaTypeId => @bit_cast[MetaTypeId](raw);\n",
+    );
+    defer forge_meta_res.deinit();
+    try std.testing.expect(hasDiag(&forge_meta_res.diagnostics, .e0523_invalid_comptime_reflection));
+
+    var bad_null_ref = try runFullTypecheck(std.testing.allocator, "pub fn bad_ref(): &u32 => .null;\n");
+    defer bad_null_ref.deinit();
+    try std.testing.expect(hasDiag(&bad_null_ref.diagnostics, .e0449_invalid_contextual_null));
+
+    var bad_cast_mut = try runFullTypecheck(std.testing.allocator, "pub fn safe_cast_mut(ptr: *u32): *mut u32 => ptr.cast_mut();\n");
+    defer bad_cast_mut.deinit();
+    try std.testing.expect(hasDiag(&bad_cast_mut.diagnostics, .e0324_package_capability_violation));
+}
+
+// --- Phase 11.4b ADR-31B..D Bounds, dyn, bit_field & extern ---
+
+test "test_phase114b_adr31b_c_d_bounds_dyn_layout_bit_field_tuple_structs_and_extern_var" {
+    // [1] Non-flattening `(TraitA & TraitB) | TraitC`, `[Self: Cloneable]`, and 2-word `&dyn` fat-pointer layout:
+    const bounds_and_dyn_src =
+        \\pub trait Alpha { fn alpha_v(&self): u32; }
+        \\pub trait Beta { fn beta_v(&self): u32; }
+        \\pub trait Gamma { fn gamma_v(&self): u32; }
+        \\
+        \\pub struct OnlyGamma { pub g: u32 }
+        \\impl Gamma for OnlyGamma { pub fn gamma_v(&self): u32 => self.g; }
+        \\
+        \\pub struct BothAB { pub v: u32 }
+        \\impl Alpha for BothAB { pub fn alpha_v(&self): u32 => self.v; }
+        \\impl Beta for BothAB { pub fn beta_v(&self): u32 => self.v; }
+        \\
+        \\pub fn accept_disj[T: Alpha & Beta | Gamma](item: &T): u32 {
+        \\    _ = item;
+        \\    return 1_u32;
+        \\}
+        \\
+        \\pub trait SeqView {
+        \\    type Item;
+        \\    fn first_item(&self): Self.Item;
+        \\    fn first_alpha[Self.Item: Alpha](&self): u32;
+        \\}
+        \\
+        \\pub struct Holder[T] { pub inner: T }
+        \\impl[T] Holder[T] {
+        \\    pub fn dup_alpha[Self: Alpha](&self): u32 {
+        \\        return self.alpha_v();
+        \\    }
+        \\}
+        \\
+        \\pub fn read_seq_u32[S: SeqView[Item = u32]](seq: &S): u32 => seq.first_item();
+        \\
+        \\pub struct DynProbe {
+        \\    pub single_ref: &dyn Alpha,
+        \\    pub multi_ptr: *(dyn (Alpha & Beta)),
+        \\}
+        \\
+        \\pub fn test_bounds(og: &OnlyGamma, ab: &BothAB, dyn_ab: &(dyn (Alpha & Beta))): u32 {
+        \\    return accept_disj(og) + accept_disj(ab) + dyn_ab.alpha_v() + dyn_ab.beta_v();
+        \\}
+    ;
+    var bd_res = try runFullTypecheck(std.testing.allocator, bounds_and_dyn_src);
+    defer bd_res.deinit();
+    try std.testing.expect(!bd_res.diagnostics.hasErrors());
+
+    const mod_scope = bd_res.symbol_table.file_module_scopes.get(1).?;
+    const probe_sym = bd_res.symbol_table.lookupInScopeDirect(
+        mod_scope,
+        try bd_res.interner.intern("DynProbe"),
+        corex.symbol_resolver.NamespaceMask.TYPE_ONLY,
+    );
+    const probe_ty = bd_res.symbol_table.getSymbol(probe_sym).type_id;
+    const probe_64 = type_system.computeTypeLayoutWithPool(
+        &bd_res.type_pool,
+        &bd_res.symbol_table,
+        probe_ty,
+        type_system.TargetLayout.NATIVE_64,
+    );
+    const probe_32 = type_system.computeTypeLayoutWithPool(
+        &bd_res.type_pool,
+        &bd_res.symbol_table,
+        probe_ty,
+        type_system.TargetLayout.WASM32,
+    );
+    // Two 2-word fat pointers (`2 * 16 = 32B` on 64-bit; `2 * 8 = 16B` on `wasm32`):
+    try std.testing.expectEqual(@as(u64, 32), probe_64.byte_size);
+    try std.testing.expectEqual(@as(u32, 8), probe_64.align_bytes);
+    try std.testing.expectEqual(@as(u64, 16), probe_32.byte_size);
+    try std.testing.expectEqual(@as(u32, 4), probe_32.align_bytes);
+
+    // OnlyAlpha MUST NOT satisfy `(Alpha & Beta) | Gamma` (`E0402`):
+    const disj_fail_src =
+        \\pub trait Alpha { fn a(&self): u32; }
+        \\pub trait Beta { fn b(&self): u32; }
+        \\pub trait Gamma { fn g(&self): u32; }
+        \\pub struct OnlyAlpha { pub x: u32 }
+        \\impl Alpha for OnlyAlpha { pub fn a(&self): u32 => self.x; }
+        \\pub fn accept_disj[T: Alpha & Beta | Gamma](_v: &T): u32 => 1;
+        \\pub fn fail_call(oa: &OnlyAlpha): u32 => accept_disj(oa);
+    ;
+    var disj_fail = try runFullTypecheck(std.testing.allocator, disj_fail_src);
+    defer disj_fail.deinit();
+    try std.testing.expect(hasDiag(&disj_fail.diagnostics, .e0402_unsatisfied_trait_bound));
+
+    // Bare `dyn` value and non-object-safe `dyn` emit `E0454`:
+    var bare_dyn_res = try runFullTypecheck(
+        std.testing.allocator,
+        "pub trait Render { fn draw(&self); }\npub fn bad_param(_x: dyn Render) {}\n",
+    );
+    defer bare_dyn_res.deinit();
+    try std.testing.expect(hasDiag(&bare_dyn_res.diagnostics, .e0454_invalid_dyn_existential));
+
+    var non_obj_dyn_res = try runFullTypecheck(
+        std.testing.allocator,
+        "pub trait BadObj { fn gen[T](&self, x: T): T; }\npub fn bad_dyn(_x: &dyn BadObj) {}\n",
+    );
+    defer non_obj_dyn_res.deinit();
+    try std.testing.expect(hasDiag(&non_obj_dyn_res.diagnostics, .e0454_invalid_dyn_existential));
+
+    // [2] `bit_field` `u8[W]` + `_: W = Val` (`fixed_wire_template`, `W0422`, `E0453`) & tuple structs:
+    const bf_and_tuple_src =
+        \\pub enum TwoBitOp: u8[2] {
+        \\    Op0 = 0,
+        \\    Op1 = 1,
+        \\    Op2 = 2,
+        \\    Op3 = 3,
+        \\}
+        \\
+        \\pub bit_field WsByte: u8 {
+        \\    pub fin: bool,
+        \\    _: 3 = 0b101,
+        \\    pub op: TwoBitOp,
+        \\    pub len_hi: u8[2],
+        \\}
+        \\
+        \\@derive(Copy, Clone, Equatable)
+        \\@repr(transparent)
+        \\pub struct WatchId(pub u64);
+        \\
+        \\pub fn use_bf_and_tuple(): u64 {
+        \\    let hdr = WsByte { fin: true, op: .Op2, len_hi: 1 };
+        \\    let wid = WatchId(99_u64);
+        \\    let WatchId(unpacked) = wid;
+        \\    return if hdr.fin => wid.0 + unpacked else 0_u64;
+        \\}
+    ;
+    var bft_res = try runFullTypecheck(std.testing.allocator, bf_and_tuple_src);
+    defer bft_res.deinit();
+    try std.testing.expectEqual(@as(usize, 0), bft_res.diagnostics.diagnostics.items.len);
+
+    const bft_scope = bft_res.symbol_table.file_module_scopes.get(1).?;
+    const ws_sym = bft_res.symbol_table.lookupInScopeDirect(
+        bft_scope,
+        try bft_res.interner.intern("WsByte"),
+        corex.symbol_resolver.NamespaceMask.TYPE_ONLY,
+    );
+    const ws_info = bft_res.type_pool.getBitFieldInfo(bft_res.symbol_table.getSymbol(ws_sym).type_id).?;
+    try std.testing.expectEqual(@as(u16, 8), ws_info.total_bits);
+    try std.testing.expectEqual(@as(u128, 0b101 << 1), ws_info.fixed_wire_template);
+    try std.testing.expect(ws_info.has_reserved_padding);
+
+    var w0422_res = try runFullTypecheck(
+        std.testing.allocator,
+        "pub bit_field RedundantBf: u8 { pub full: u8[8] }\n",
+    );
+    defer w0422_res.deinit();
+    try std.testing.expect(hasDiag(&w0422_res.diagnostics, .w0422_redundant_bit_field_subwidth));
+
+    var non_ex_bf_res = try runFullTypecheck(
+        std.testing.allocator,
+        "pub enum PartialOp: u8[2] { Zero = 0, One = 1 }\npub bit_field BadBf: u8 { pub op: PartialOp, _: 6 = 0 }\n",
+    );
+    defer non_ex_bf_res.deinit();
+    try std.testing.expect(hasDiag(&non_ex_bf_res.diagnostics, .e0453_invalid_bit_field_spec));
+
+    // [3] `ADR-31D` `extern let` & `extern var` (`E0455` on `@trusted extern var`, all `&`/`&mut` borrows, and non-`Copy` read):
+    const extern_valid_src =
+        \\extern "C" {
+        \\    @trusted
+        \\    pub let safe_ext_const: u32;
+        \\    pub var ext_counter: u32;
+        \\}
+        \\pub fn valid_extern_ops(): u32 {
+        \\    let p_ro: *u32 = &raw ext_counter;
+        \\    let p_rw: *mut u32 = &raw mut ext_counter;
+        \\    _ = (p_ro, p_rw);
+        \\    unsafe {
+        \\        let cur = ext_counter;
+        \\        ext_counter = cur + safe_ext_const;
+        \\        return ext_counter;
+        \\    }
+        \\}
+    ;
+    var ext_ok = try runFullTypecheck(std.testing.allocator, extern_valid_src);
+    defer ext_ok.deinit();
+    try std.testing.expect(!ext_ok.diagnostics.hasErrors());
+
+    const e0455_cases = [_][]const u8{
+        "extern \"C\" { @trusted pub var bad_trusted: u32; }\n",
+        "extern \"C\" { pub var ext_v: u32; }\npub fn bad_ref(): u32 { unsafe { let r = &ext_v; return r.*; } }\n",
+        "extern \"C\" { pub var ext_v: u32; }\npub fn bad_mut_ref() { unsafe { let r = &mut ext_v; r.* = 1; } }\n",
+        "extern \"C\" { pub var ext_arr: [u8; 4]; }\npub fn bad_slice() { unsafe { let _s: &[u8] = ext_arr[0..2]; } }\n",
+        "@repr(C)\n@linear\npub struct NonCopy { pub x: u32 }\n" ++
+            "extern \"C\" { pub var ext_nc: NonCopy; }\npub fn bad_nc(): u32 { unsafe { let v = ext_nc; return v.x; } }\n",
+        "extern \"C\" { pub let untrusted_let: u32; }\npub fn bad_untrusted_read(): u32 { return untrusted_let; }\n",
+    };
+    for (e0455_cases) |src| {
+        var res = try runFullTypecheck(std.testing.allocator, src);
+        defer res.deinit();
+        try std.testing.expect(hasDiag(&res.diagnostics, .e0455_invalid_extern_global_access));
+    }
+}
+
+// --- Phase 11.4b ADR-26, STD-08, SW-033 & SW-035 Semantics ----
+
+test "test_phase114b_adr26_std08_sw033_and_sw035_reflection_intrinsics_slices_and_scoping" {
+    // [1] Positive `@Type(id)` in body, `@variant_*`, `@field` on tuple, `T?.take/replace`, `[.None; N]`,
+    // `[T]` & `[u8]` inherent methods, `&[] -> &[T]`, `arr[a..b]`, `&a == &b`, `@ptr_eq`, `STD-08`, and `SW-035`:
+    const pos_phase114b_src =
+        \\use cx/meta.MetaTypeId;
+        \\
+        \\pub const U32_ID: MetaTypeId = @type_info[u32]().id;
+        \\
+        \\@linear
+        \\pub struct LinGuard { pub fd: i32 }
+        \\
+        \\pub enum Packet {
+        \\    Empty,
+        \\    Word(u32),
+        \\    Pair(u32, u16),
+        \\}
+        \\
+        \\pub struct FlagSet { pub bits: u32 }
+        \\impl FlagSet {
+        \\    pub fn merge(&self, rhs: FlagSet): FlagSet => FlagSet { bits: self.bits | rhs.bits };
+        \\}
+        \\
+        \\pub struct Adder { pub bias: i32 }
+        \\impl Adder {
+        \\    pub fn call(&self, x: i32): i32 => x + self.bias;
+        \\}
+        \\
+        \\pub fn exercise_all(mut_bytes: &mut [u8], arr_ref: &[u32; 4]): u32 {
+        \\    type LocalU32 = @Type(U32_ID);
+        \\    let reified_v: LocalU32 = 12_u32;
+        \\
+        \\    var pkt = @variant_init[Packet, 1](reified_v);
+        \\    let tag_v: u32 = @variant_tag(&pkt);
+        \\    if @variant_field[1, 0](&mut pkt) is .Some(slot_ptr) {
+        \\        slot_ptr.* += 3_u32;
+        \\    }
+        \\    let extracted = match @variant_extract[1](own pkt) {
+        \\        .Ok(val) => val,
+        \\        .Err(_) => 0_u32,
+        \\    };
+        \\    let tup_val: (u32, u16) = (extracted, 7_u16);
+        \\    let tup_second: u16 = @field(tup_val, 1);
+        \\
+        \\    var opt_num: u32? = .Some(5_u32);
+        \\    let prev_a = opt_num.replace(9_u32);
+        \\    let prev_b = opt_num.take();
+        \\    let none_lin_slots: [LinGuard?; 2] = [.None; 2];
+        \\    for slot_item in own none_lin_slots {
+        \\        match slot_item {
+        \\            .Some(g) => {
+        \\                let LinGuard { fd } = g;
+        \\                _ = fd;
+        \\            },
+        \\            .None => {},
+        \\        }
+        \\    }
+        \\
+        \\    let empty_u32: &[u32] = &[];
+        \\    let direct_sub: &[u32] = arr_ref.*[1..3];
+        \\    let elem_copy: u32? = direct_sub.get_copy(0);
+        \\    let head_two: (&[u32; 2])? = direct_sub.first_chunk[2]();
+        \\    let read_le: u32? = mut_bytes.read_le_u32(0);
+        \\    _ = mut_bytes.write_le_u32(0, 0x11223344_u32);
+        \\
+        \\    let ref_lhs: &u32 = &reified_v;
+        \\    let ref_rhs: &u32 = &extracted;
+        \\    let same_val: bool = ref_lhs == ref_rhs;
+        \\    let same_ptr: bool = @ptr_eq(ref_lhs, ref_rhs);
+        \\    let same_bytes: bool = b"ok" == mut_bytes;
+        \\
+        \\    var flags = FlagSet { bits: 1 };
+        \\    flags |= FlagSet { bits: 2 };
+        \\    let merged = flags | FlagSet { bits: 4 };
+        \\    let adder = Adder { bias: 10 };
+        \\    let called = adder(5);
+        \\
+        \\    let ct_fmt: str = comptime f"n={hx := 4_u32}-{hx + 1_u32}";
+        \\    let and_ok: bool = (ax := 10_u32) > 5_u32 and ax == 10_u32;
+        \\    let match_ok: u32 = match (mx := 7_u32) {
+        \\        v where v == mx => mx + 1_u32,
+        \\        _ => 0_u32,
+        \\    };
+        \\    let tup_walrus = ((tx := 3_u32), tx + 4_u32);
+        \\
+        \\    _ = (tag_v, tup_second, prev_a, prev_b, empty_u32, elem_copy, head_two, read_le);
+        \\    _ = (same_val, same_ptr, same_bytes, merged, called, ct_fmt, and_ok, tup_walrus);
+        \\    return match_ok;
+        \\}
+    ;
+    var ok_res = try runFullTypecheck(std.testing.allocator, pos_phase114b_src);
+    defer ok_res.deinit();
+    try std.testing.expect(!ok_res.diagnostics.hasErrors());
+
+    // [2] Negative diagnostics (`E0444`, `E0523`, `E0445`, `E0446`, `E0447`, `E0448`, `E0450`, and `SW-033` `E0401` fix):
+    var sig_reify = try runFullTypecheck(
+        std.testing.allocator,
+        "use cx/meta.MetaTypeId;\npub const ID: MetaTypeId = @type_info[u32]().id;\npub fn bad_sig(_x: @Type(ID)) {}\n",
+    );
+    defer sig_reify.deinit();
+    try std.testing.expect(hasDiag(&sig_reify.diagnostics, .e0444_reified_type_in_item_signature));
+
+    var forged_reify = try runFullTypecheck(
+        std.testing.allocator,
+        "use cx/meta.MetaTypeId;\npub fn bad_body() { let _x: @Type(MetaTypeId { raw_id: 999999 }) = 0; }\n",
+    );
+    defer forged_reify.deinit();
+    try std.testing.expect(hasDiag(&forged_reify.diagnostics, .e0523_invalid_comptime_reflection));
+
+    var runtime_fmt_str = try runFullTypecheck(
+        std.testing.allocator,
+        "pub fn bad_fmt(v: u32): str { let s: str = f\"{v}\"; return s; }\n",
+    );
+    defer runtime_fmt_str.deinit();
+    try std.testing.expect(hasDiag(&runtime_fmt_str.diagnostics, .e0445_runtime_fmt_string_to_str));
+
+    var bad_match_ref = try runFullTypecheck(
+        std.testing.allocator,
+        "@linear\npub struct Payload { pub x: u32 }\npub enum Wrap { Has(Payload), Empty }\n" ++
+            "pub fn bad_ref_match(w: &Wrap): u32 {\n" ++
+            "    return match w { .Has(moved_p) => { let Payload { x } = moved_p; return x; }, .Empty => 0 };\n}\n",
+    );
+    defer bad_match_ref.deinit();
+    try std.testing.expect(hasDiag(&bad_match_ref.diagnostics, .e0446_invalid_match_ref_enum_binding));
+
+    var bad_errdefer = try runFullTypecheck(
+        std.testing.allocator,
+        "pub fn infallible_fn(): u32 { errdefer {} return 1; }\n",
+    );
+    defer bad_errdefer.deinit();
+    try std.testing.expect(hasDiag(&bad_errdefer.diagnostics, .e0447_errdefer_in_infallible_fn));
+
+    var bad_atomic_ord = try runFullTypecheck(
+        std.testing.allocator,
+        "pub fn bad_ord(ptr: *u32): u32 => unsafe { @atomic_load(ptr, .Consume) };\n",
+    );
+    defer bad_atomic_ord.deinit();
+    try std.testing.expect(hasDiag(&bad_atomic_ord.diagnostics, .e0448_invalid_memory_order));
+
+    var bad_simd_store = try runFullTypecheck(
+        std.testing.allocator,
+        "pub fn bad_simd(dst: *u32, vec: [u32; 4]) { unsafe { @simd_store_unaligned(dst, vec); } }\n",
+    );
+    defer bad_simd_store.deinit();
+    try std.testing.expect(hasDiag(&bad_simd_store.diagnostics, .e0450_invalid_simd_unaligned_store));
+
+    // `@attribute_schema` `T -> .Some(val)` lifting passes cleanly, while explicit `.Some(val)` emits `W0212`:
+    const attr_lift_src =
+        \\@attribute_schema(targets: .Field)
+        \\pub struct column {
+        \\    pub rename: str? = .None,
+        \\}
+        \\pub struct Row {
+        \\    @column(rename: "user_id")
+        \\    pub lifted_ok: u64,
+        \\    @column(rename: .Some("legacy_id"))
+        \\    pub explicit_some: u64,
+        \\}
+    ;
+    var attr_res = try runFullTypecheck(std.testing.allocator, attr_lift_src);
+    defer attr_res.deinit();
+    try std.testing.expect(!attr_res.diagnostics.hasErrors());
+    try std.testing.expect(hasDiag(&attr_res.diagnostics, .w0212_redundant_attr_some));
+
+    // `SW-033` bare tail expression in braced `fn` emits `E0401` with `MachineApplicable` `"return "` + `";"` fix:
+    const sw033_src = "pub fn missing_ret(val: i32): i32 {\n    val + 1\n}\n";
+    var sw033_res = try runFullTypecheck(std.testing.allocator, sw033_src);
+    defer sw033_res.deinit();
+    try std.testing.expect(hasDiag(&sw033_res.diagnostics, .e0401_type_mismatch));
+    var saw_return_prefix = false;
+    var saw_semi_suffix = false;
+    for (sw033_res.diagnostics.diagnostics.items) |diag_item| {
+        if (diag_item.code != .e0401_type_mismatch) continue;
+        for (diag_item.suggestions) |sug| {
+            for (sug.edits) |edit| {
+                const repl = sw033_res.interner.get(edit.replacement_id);
+                if (std.mem.eql(u8, repl, "return ")) saw_return_prefix = true;
+                if (std.mem.eql(u8, repl, ";")) saw_semi_suffix = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_return_prefix and saw_semi_suffix);
+
+    // `E0423` rejects retired `@repr(u8)` integer representation attributes on `enum`:
+    var bad_repr_enum = try runFullTypecheck(
+        std.testing.allocator,
+        "@repr(u8)\npub enum Mode { Fast, Safe }\n",
+    );
+    defer bad_repr_enum.deinit();
+    try std.testing.expect(hasDiag(&bad_repr_enum.diagnostics, .e0423_invalid_bitfield_or_enum_cast));
 }

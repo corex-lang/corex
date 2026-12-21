@@ -10,7 +10,7 @@
 //! - `AllocTelemetryTls` at `@tls_alloc_state() + 256..384` (`System` + `Arena` + `Pool` live/peak/cumulative
 //!   metering, `SimFault` countdown OOM injection across both `System` and `Arena` slabs, and `exempt_depth`
 //!   isolation around lazy TLS scratch arenas and `StdioSlab`),
-//! - `corex test` (`13` alphabetical `TEST_FLAGS`) and `corex bench` (`8` alphabetical `BENCH_FLAGS`,
+//! - `corex test` (`13` alphabetical `TEST_FLAGS`) and `corex bench` (`9` alphabetical `BENCH_FLAGS`,
 //!   default `--release`, bare Stage-0 harness preservation, and synthesized VFS `.cx` test/bench runners).
 
 const std = @import("std");
@@ -232,7 +232,7 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
             \\}
             \\pub fn probe_linux(fd: i32): i32 {
             \\    var ws = PosixWinsize.default();
-            \\    unsafe { linux_ioctl_ptr(fd, TIOCGWINSZ, &raw mut ws as *mut opaque) }
+            \\    return unsafe { linux_ioctl_ptr(fd, TIOCGWINSZ, &raw mut ws as *mut opaque) };
             \\}
             ++ "\n",
         },
@@ -249,7 +249,7 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
             \\    var ws = PosixWinsize.default();
             \\    let rc_ptr = unsafe { darwin_ioctl_ptr(fd, TIOCGWINSZ, &raw mut ws as *mut opaque) };
             \\    let rc_var = unsafe { darwin_ioctl(fd, TIOCGWINSZ, &raw mut ws as *mut opaque) };
-            \\    rc_ptr + rc_var
+            \\    return rc_ptr + rc_var;
             \\}
             ++ "\n",
         },
@@ -274,7 +274,7 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
             \\    let out_h = unsafe { win32_get_std_handle(STD_OUTPUT_HANDLE) };
             \\    let ok_mode = unsafe { win32_set_console_mode(out_h, ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
             \\    let ok_csbi = unsafe { win32_get_console_screen_buffer_info(out_h, &raw mut csbi) };
-            \\    ok_mode + ok_csbi
+            \\    return ok_mode + ok_csbi;
             \\}
             ++ "\n",
         },
@@ -325,7 +325,7 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
         \\    let err_mode = unsafe { win32_get_last_error() };
         \\    if rc_csbi != 0 or rc_mode != 0 { return 10; }
         \\    if err_csbi != 6_u32 or err_mode != 6_u32 { return 11; }
-        \\    0
+        \\    return 0;
         \\}
         \\
         \\@cfg(os == "linux")
@@ -334,7 +334,7 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
         \\    let rc = unsafe { linux_ioctl_ptr(1, TIOCGWINSZ, &raw mut ws as *mut opaque) };
         \\    let err_no = unsafe { linux_errno_value() };
         \\    if rc != -1 or err_no != 25 { return 20; }
-        \\    0
+        \\    return 0;
         \\}
         \\
         \\@cfg(os == "macos")
@@ -343,11 +343,11 @@ test "test_step1b_os_tty_winsize_layouts_and_mir_vm_console_shims" {
         \\    let rc = unsafe { darwin_ioctl_ptr(1, TIOCGWINSZ, &raw mut ws as *mut opaque) };
         \\    let err_no = unsafe { darwin_errno_value() };
         \\    if rc != -1 or err_no != 25 { return 30; }
-        \\    0
+        \\    return 0;
         \\}
         \\
         \\pub fn main(): i32 {
-        \\    verify_virtual_stdio()
+        \\    return verify_virtual_stdio();
         \\}
     ++ "\n";
     try expectFourTierZeroExit(allocator, io, null, true, host_console_prog);
@@ -432,7 +432,7 @@ test "test_step1b_env_get_var_buf_zero_alloc_sim_and_e0306_escape_guard" {
         \\    if stats.alloc_seq != 0_u64 or stats.cumulative_allocs != 0_u64 {
         \\        return 9;
         \\    }
-        \\    0
+        \\    return 0;
         \\}
     ++ "\n";
     try expectFourTierZeroExit(allocator, io, &env_map, false, env_prog);
@@ -450,7 +450,7 @@ test "test_step1b_env_get_var_buf_zero_alloc_sim_and_e0306_escape_guard" {
             \\
             \\pub fn leak_stack_env(): str!VarError {
             \\    var local_buf: [u8; 64] = [0_u8; 64];
-            \\    get_var_buf("PATH", &mut local_buf)
+            \\    return get_var_buf("PATH", &mut local_buf);
             \\}
         ++ "\n";
         const bad_fid = FileId.fromInt(220);
@@ -486,19 +486,19 @@ test "test_step1b_alloc_telemetry_tls_bench_meter_sim_fault_and_exemptions" {
         \\}
         \\
         \\fn record_alloc_hook(ctx_ptr: *mut opaque, source: u8, _seq: u64, byte_len: usize): bool {
-        \\    let cap_ptr = ctx_ptr as *mut HookCapture;
+        \\    let cap_ptr = ctx_ptr.cast[HookCapture]();
         \\    if cap_ptr.is_null() { return false; }
         \\    unsafe {
         \\        let cap = &mut cap_ptr.*;
-        \\        cap.calls = cap.calls +% 1_u64;
+        \\        cap.calls +%= 1_u64;
         \\        cap.last_size = byte_len;
         \\        if source == ALLOC_SOURCE_SYSTEM {
-        \\            cap.sys_events = cap.sys_events +% 1_u64;
+        \\            cap.sys_events +%= 1_u64;
         \\        } else if source == ALLOC_SOURCE_ARENA_SLAB {
-        \\            cap.slab_events = cap.slab_events +% 1_u64;
+        \\            cap.slab_events +%= 1_u64;
         \\        }
         \\    }
-        \\    false
+        \\    return false;
         \\}
         \\
         \\pub fn main(): i32 {
@@ -631,7 +631,7 @@ test "test_step1b_alloc_telemetry_tls_bench_meter_sim_fault_and_exemptions" {
         \\    own metered_arena.release();
         \\    disable_alloc_telemetry();
         \\    if snapshot_alloc_telemetry().live_arena_slabs != 0_u64 { return 29; }
-        \\    0
+        \\    return 0;
         \\}
     ++ "\n";
     try expectFourTierZeroExit(allocator, io, null, false, telemetry_prog);
@@ -644,7 +644,7 @@ test "test_step1b_cli_test_and_bench_flags_help_and_synthesized_runners" {
     // [1] `parseArgs`, typo hints, and default `--release` mode on `corex bench`:
     {
         try std.testing.expectEqual(@as(usize, 13), router.TEST_FLAGS.len);
-        try std.testing.expectEqual(@as(usize, 8), router.BENCH_FLAGS.len);
+        try std.testing.expectEqual(@as(usize, 9), router.BENCH_FLAGS.len);
         try std.testing.expectEqualStrings("--check-determinism", router.suggestFlagForSubcommand("--check-determinsm", .@"test").?);
         try std.testing.expectEqualStrings("--update-snapshots", router.suggestFlagForSubcommand("--update-snapshot", .@"test").?);
         try std.testing.expectEqualStrings("-u", router.suggestFlagForSubcommand("-u", .@"test").?);
@@ -983,7 +983,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    if name.is_empty() or timeout_ms == 0_u64 { return false; }
         \\    _ = sim_liveness;
         \\    test_fn();
-        \\    true
+        \\    return true;
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_unit_test_fallible[E](
@@ -1000,55 +1000,55 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    _ = expected_panic_msg;
         \\    _ = sim_liveness;
         \\    if name.is_empty() or timeout_ms == 0_u64 { return false; }
-        \\    match test_fn() {
+        \\    return match test_fn() {
         \\        .Ok(_) => true,
         \\        .Err(_) => false,
-        \\    }
+        \\    };
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
         \\    if name.is_empty() { return false; }
         \\    let sample: [u8; 3] = [1_u8, 2_u8, 3_u8];
         \\    target_fn(&sample);
-        \\    true
+        \\    return true;
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): bool {
         \\    if name.is_empty() { return false; }
         \\    let sample: [u8; 2] = [9_u8, 8_u8];
-        \\    match target_fn(&sample) {
+        \\    return match target_fn(&sample) {
         \\        .Ok(_) => true,
         \\        .Err(_) => false,
-        \\    }
+        \\    };
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /, *, prop_runs: u32 = 64): bool {
         \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 11 };
         \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
-        \\    match gen_res {
+        \\    return match gen_res {
         \\        .Ok(val) => {
         \\            target_fn(val);
         \\            true
         \\        },
         \\        .Err(_) => false,
-        \\    }
+        \\    };
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T): unit!E, /, *, prop_runs: u32 = 64): bool {
         \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 22 };
         \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
-        \\    match gen_res {
+        \\    return match gen_res {
         \\        .Ok(val) => match target_fn(val) {
         \\            .Ok(_) => true,
         \\            .Err(_) => false,
         \\        },
         \\        .Err(_) => false,
-        \\    }
+        \\    };
         \\}
         \\pub fn finish_test_suite(): i32 {
-        \\    0
+        \\    return 0;
         \\}
     ;
 
@@ -1069,14 +1069,14 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    _ = warmup_ms;
         \\    _ = measurement_ms;
         \\    _ = sample_count;
-        \\    let iters: usize = if min_iters > 0_u64 => min_iters as usize else 1_usize;
+        \\    let iters: usize = if min_iters > 0_u64 => min_iters as% usize else 1_usize;
         \\    var raw_state: [usize; 8] = [0_usize, iters, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize];
-        \\    let bench_ptr = &raw mut raw_state as *mut Bencher;
+        \\    let bench_ptr = (&raw mut raw_state).cast[Bencher]();
         \\    if not bench_ptr.is_null() {
         \\        let bench_ref: &mut Bencher = unsafe { &mut bench_ptr.* };
         \\        bench_fn(bench_ref);
         \\    }
-        \\    true
+        \\    return true;
         \\}
         \\@expect(W0205, reason: "locked runner hook")
         \\pub fn run_bench_item_fallible[E](
@@ -1094,18 +1094,18 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    _ = warmup_ms;
         \\    _ = measurement_ms;
         \\    _ = sample_count;
-        \\    let iters: usize = if min_iters > 0_u64 => min_iters as usize else 1_usize;
+        \\    let iters: usize = if min_iters > 0_u64 => min_iters as% usize else 1_usize;
         \\    var raw_state: [usize; 8] = [0_usize, iters, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize];
-        \\    let bench_ptr = &raw mut raw_state as *mut Bencher;
+        \\    let bench_ptr = (&raw mut raw_state).cast[Bencher]();
         \\    if bench_ptr.is_null() { return false; }
         \\    let bench_ref: &mut Bencher = unsafe { &mut bench_ptr.* };
-        \\    match bench_fn(bench_ref) {
+        \\    return match bench_fn(bench_ref) {
         \\        .Ok(_) => true,
         \\        .Err(_) => false,
-        \\    }
+        \\    };
         \\}
         \\pub fn finish_bench_suite(): i32 {
-        \\    0
+        \\    return 0;
         \\}
     ;
 
@@ -1120,7 +1120,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\}
         \\impl Arbitrary for PropPair {
         \\    fn arbitrary(cursor: &mut ChoiceCursor, /): PropPair!ArbitraryError {
-        \\        .Ok(PropPair { left: cursor.seed, right: cursor.seed * 2 })
+        \\        return .Ok(PropPair { left: cursor.seed, right: cursor.seed * 2 });
         \\    }
         \\}
         \\
@@ -1256,7 +1256,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
             }
 
             var out_buf: [8192]u8 = undefined;
-            var err_buf: [8192]u8 = undefined;
+            var err_buf: [32768]u8 = undefined;
             var out_w = std.Io.Writer.fixed(&out_buf);
             var err_w = std.Io.Writer.fixed(&err_buf);
             const target_only = [_]FileId{user_fid};
@@ -1348,7 +1348,7 @@ test "test_step1b_privileged_vs_user_with_context_rng_seed" {
 
         const user_src =
             \\fn main(): i32 {
-            \\    with context.rng_seed = 7_u64 { 0 }
+            \\    return with context.rng_seed = 7_u64 { 0 };
             \\}
         ++ "\n";
         const user_fid = FileId.fromInt(210);
@@ -1378,7 +1378,7 @@ test "test_step1b_privileged_vs_user_with_context_rng_seed" {
         \\        first ^ second
         \\    };
         \\    if outer_a != outer_b { return 12; }
-        \\    0
+        \\    return 0;
         \\}
     ++ "\n";
     try expectFourTierZeroExit(allocator, io, null, true, priv_src);
@@ -1401,7 +1401,7 @@ test "test_step1b_f01_black_box_pointer_and_mut_ref_memory_clobber_four_tier" {
         \\    stack_buf[0] = 0_u8;
         \\    _ = @black_box(&stack_buf);
         \\    if observed_a != 91_u8 or observed_b != 37_u8 { return 1; }
-        \\    0
+        \\    return 0;
         \\}
     ++ "\n";
 
@@ -1464,7 +1464,7 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
             \\}
             \\test "sim_ffi_link_name_bypass" {
             \\    _ = unsafe { hidden_darwin_nsec(0) };
-            \\    _ = unsafe { hidden_posix_clock(0, 0_usize as *mut u8) };
+            \\    _ = unsafe { hidden_posix_clock(0, .null) };
             \\}
         ++ "\n";
         const bypass_fid = FileId.fromInt(241);
@@ -1482,7 +1482,7 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
             \\}
             \\@std_cap_boundary(clears: [ffi, unsafe_op])
             \\fn routed_clock(): u64 {
-            \\    unsafe { raw_darwin_nsec(0) }
+            \\    return unsafe { raw_darwin_nsec(0) };
             \\}
             \\test "sim_routed_boundary_clean" {
             \\    _ = routed_clock();
@@ -1511,7 +1511,7 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
         const aslr_leak_src =
             \\test "sim_stack_addr_cast_leaks_aslr" {
             \\    let local_x: i32 = 42;
-            \\    let addr_bits: usize = (&local_x) as usize;
+            \\    let addr_bits: usize = (&raw local_x).addr();
             \\    if addr_bits == 0_usize { unreachable }
             \\}
         ++ "\n";
@@ -1526,7 +1526,7 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
 
         const null_roundtrip_src =
             \\test "sim_null_ptr_roundtrip_clean" {
-            \\    let null_bits: usize = (0_usize as *u8) as usize;
+            \\    let null_bits: usize = (*u8).from_addr(0_usize).addr();
             \\    if null_bits != 0_usize { unreachable }
             \\}
         ++ "\n";
@@ -1550,11 +1550,11 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
         const generic_escape_src =
             \\fn decode_view[T: Default](buf: &[u8]): T!i32 {
             \\    if buf.is_empty() { return .Err(1); }
-            \\    .Ok(T.default())
+            \\    return .Ok(T.default());
             \\}
             \\pub fn leak_decoded_str(): str!i32 {
             \\    let local_stack_buf: [u8; 4] = [b'a', b'b', b'c', b'd'];
-            \\    decode_view[str](&local_stack_buf)
+            \\    return decode_view[str](&local_stack_buf);
             \\}
         ++ "\n";
         const esc_fid = FileId.fromInt(245);
@@ -1570,7 +1570,7 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
             \\pub fn pop_static_label(): str? {
             \\    var local_vec = Vec[str].new();
             \\    local_vec.push("alpha");
-            \\    local_vec.pop()
+            \\    return local_vec.pop();
             \\}
         ++ "\n";
         const vec_fid = FileId.fromInt(246);
@@ -1694,7 +1694,7 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\}
             \\impl Arbitrary for i32 {
             \\    fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
-            \\        .Ok(cursor.seed)
+            \\        return .Ok(cursor.seed);
             \\    }
             \\}
             \\pub fn run_unit_test(
@@ -1712,7 +1712,7 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\        return expected_panic_msg == "boom_expected" and timeout_ms == 3_210_u64 and sim_liveness;
             \\    }
             \\    test_fn();
-            \\    true
+            \\    return true;
             \\}
             \\pub fn run_unit_test_fallible[E](
             \\    name: str,
@@ -1725,7 +1725,7 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\    sim_liveness: bool = false,
             \\): bool {
             \\    _ = name; _ = should_panic; _ = expected_panic_msg; _ = timeout_ms; _ = sim_liveness;
-            \\    match test_fn() { .Ok(_) => true, .Err(_) => false }
+            \\    return match test_fn() { .Ok(_) => true, .Err(_) => false };
             \\}
             \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /, *, prop_runs: u32 = 64): bool {
             \\    if name.is_empty() or prop_runs != 19_u32 { return false; }
@@ -1735,7 +1735,7 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\        target_fn(val);
             \\        return true;
             \\    }
-            \\    false
+            \\    return false;
             \\}
             \\pub fn run_prop_test_fallible[T: Arbitrary, E](
             \\    name: str,
@@ -1750,9 +1750,9 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\    if gen_res is .Ok(val) {
             \\        return match target_fn(val) { .Ok(_) => true, .Err(_) => false };
             \\    }
-            \\    false
+            \\    return false;
             \\}
-            \\pub fn finish_test_suite(): i32 { 0 }
+            \\pub fn finish_test_suite(): i32 { return 0; }
         ;
         const mock_bench_mod =
             \\pub fn run_bench_item(
@@ -1768,14 +1768,14 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\): bool {
             \\    _ = name; _ = warmup_ms; _ = measurement_ms; _ = sample_count; _ = min_iters; _ = outlier_z_threshold;
             \\    var raw_state: [usize; 8] = [0_usize, 1_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize];
-            \\    let bench_ptr = &raw mut raw_state as *mut Bencher;
+            \\    let bench_ptr = (&raw mut raw_state).cast[Bencher]();
             \\    if not bench_ptr.is_null() {
             \\        let bench_ref: &mut Bencher = unsafe { &mut bench_ptr.* };
             \\        bench_fn(bench_ref);
             \\    }
-            \\    true
+            \\    return true;
             \\}
-            \\pub fn finish_bench_suite(): i32 { 0 }
+            \\pub fn finish_bench_suite(): i32 { return 0; }
         ;
         const nested_submod_src =
             \\test "nested_inline_passes" {

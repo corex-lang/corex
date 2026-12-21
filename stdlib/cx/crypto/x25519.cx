@@ -49,7 +49,7 @@ fn x25519_ladder(secret: &[u8; 32], u_bytes: &[u8; 32], /): [u8; 32] {
     while pos > 0 {
         pos -%= 1;
         let byte_idx: usize = pos >> 3;
-        let bit_shift: u8 = ((pos & 7) as u8) & 7_u8;
+        let bit_shift: u8 = ((pos & 7) as% u8) & 7_u8;
         let k_bit: u64 = if byte_idx < 32 => ((clamped[byte_idx] >> bit_shift) & 1_u8) as u64
             else 0_u64;
         let do_swap: u64 = swap_prev ^ k_bit;
@@ -78,7 +78,7 @@ fn x25519_ladder(secret: &[u8; 32], u_bytes: &[u8; 32], /): [u8; 32] {
 
     let z_inv: Fe25519 = fe_invert(&z_2);
     let shared_fe: Fe25519 = fe_mul(&x_2, &z_inv);
-    fe_to_bytes(&shared_fe)
+    return fe_to_bytes(&shared_fe);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -91,7 +91,7 @@ pub fn public_from_secret(secret: &[u8; 32], /): [u8; 32] {
         0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
         0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
     ];
-    x25519_ladder(secret, &base_nine)
+    return x25519_ladder(secret, &base_nine);
 }
 
 /| Computes the RFC 7748 X25519 shared secret, rejecting all-zero low-order outputs (`.InvalidPublicKey`).
@@ -103,5 +103,5 @@ pub fn diffie_hellman(secret: &[u8; 32], peer_pub: &[u8; 32], /): [u8; 32]!Crypt
         zeroize(&mut shared);
         return .Err(.InvalidPublicKey);
     }
-    .Ok(shared)
+    return .Ok(shared);
 }

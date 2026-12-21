@@ -618,12 +618,12 @@ test "test_mir_subscript_yield_let_read_and_inout_write_zero_call_splicing" {
         "}\n" ++
         "impl RingPair {\n" ++
         "    pub subscript(events: &mut i32, idx: usize): i32 {\n" ++
-        "        let {\n" ++
+        "        & {\n" ++
         "            events.* = events.* * 10 + 1;\n" ++
         "            yield self.slots[idx];\n" ++
         "            events.* = events.* * 10 + 2;\n" ++
         "        }\n" ++
-        "        inout {\n" ++
+        "        &mut {\n" ++
         "            events.* = events.* * 10 + 1;\n" ++
         "            yield &mut self.slots[idx];\n" ++
         "            events.* = events.* * 10 + 2;\n" ++
@@ -1281,7 +1281,7 @@ test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_a
         \\    let pat_score: i64 = match window {
         \\        [] => 0,
         \\        [only_elem] => only_elem,
-        \\        [head_elem, ..middle_rest, tail_elem] => head_elem * 100 + (middle_rest.len() as i64) * 10 + tail_elem,
+        \\        [head_elem, ..middle_rest, tail_elem] => head_elem * 100 + (middle_rest.len() as% i64) * 10 + tail_elem,
         \\    };
         \\    let at_score: i64 = match tag_opt {
         \\        whole_opt := .Some(inner_v) => if whole_opt is .Some(check_v) { inner_v + check_v } else { 0 },
@@ -1296,7 +1296,7 @@ test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_a
         \\    let incl_sub: &[i64] = outer_arr[1..=3];
         \\    let word_mid: str = "corex"[1..$ - 1];
         \\    let piped_val: i64 = weighted_add(
-        \\        nested_sub[$ - 1] + incl_sub[$ - 1] + (word_mid.len() as i64),
+        \\        nested_sub[$ - 1] + incl_sub[$ - 1] + (word_mid.len() as% i64),
         \\        bias: 7,
         \\        scale: 3,
         \\    );
@@ -1413,7 +1413,7 @@ test "test_phase75_mir_v6_contextless_ctx_intrinsic_and_vm_with_context_se08" {
         \\        inner_read + read_token_plus(5)
         \\    };
         \\    let restored_read: u64 = read_token_plus(5);
-        \\    return (first_read + restored_read) as i64;
+        \\    return (first_read + restored_read) as% i64;
         \\}
     ;
     // `inner_read = 105`, outer `read_token_plus(5)` after inner restore = `45`, `restored_read = 5` -> `155`:
@@ -1452,7 +1452,7 @@ test "test_regression_comptime_with_context_allocator_synthetic_ptr_cast" {
         \\    let scoped_val: i64 = with context.allocator = &mut arena, context.logger = &local_log {
         \\        (if context.allocator._handle != 0 { 200 } else { 0 }) + (local_log.level as i64)
         \\    };
-        \\    return scoped_val + (arena.cap as i64);
+        \\    return scoped_val + (arena.cap as% i64);
         \\}
         \\pub const CT_ARENA_RES: i64 = run_ctx_arena_and_log();
     ;
@@ -1688,4 +1688,148 @@ test "test_mir_dr24_inline_if_condition_temp_lifo_drop_before_else_arm" {
     // `cond_guard` (`11`) must drop along the false CFG edge before `run_else_arm(22)` executes:
     try std.testing.expectEqualSlices(i64, &[_]i64{ 11, 22 }, vm_engine.asDropTraceSlice());
     try std.testing.expectEqual(@as(u32, 0), vm_engine.countUnfreedHeapAllocations());
+}
+
+// --- Phase 11.4b Split-Edge errdefer, W0336 & place_replace ---
+
+test "test_mir_phase114b_split_edge_errdefer_w0336_and_option_take_replace" {
+    const split_errdefer_src =
+        \\pub enum IoErr {
+        \\    StepFail,
+        \\    CloseFail,
+        \\}
+        \\
+        \\pub fn step_check(should_fail: bool): i64 ! IoErr {
+        \\    if should_fail {
+        \\        return .Err(.StepFail);
+        \\    }
+        \\    return .Ok(10);
+        \\}
+        \\
+        \\pub fn delegating_close(should_fail: bool): i64 ! IoErr {
+        \\    @drop_trace(20);
+        \\    if should_fail {
+        \\        return .Err(.CloseFail);
+        \\    }
+        \\    return .Ok(50);
+        \\}
+        \\
+        \\pub fn run_split_edge(fail_step: bool, fail_close: bool, explicit_err: bool): i64 ! IoErr {
+        \\    defer @drop_trace(99);
+        \\    errdefer @drop_trace(77);
+        \\    let base_val = step_check(fail_step)?;
+        \\    if explicit_err {
+        \\        return .Err(.StepFail);
+        \\    }
+        \\    _ = base_val;
+        \\    // Critic Hazard 11 (`ADR-26E`): delegating `return call();` MUST bypass `errdefer` (`77`),
+        \\    // running only unconditional `defer` (`99`) after `delegating_close` (`20`)!
+        \\    return delegating_close(fail_close);
+        \\}
+        \\
+        \\pub fn eval_split_cases(): i64 {
+        \\    var score: i64 = 0;
+        \\    // Case 1: `?` unwinds -> runs `errdefer` (`77`) then `defer` (`99`):
+        \\    if run_split_edge(true, false, false) is .Err(_) {
+        \\        score += 1;
+        \\    }
+        \\    // Case 2: delegating `return delegating_close(true);` fails -> runs `20` then `defer` (`99`), NO `77`!
+        \\    if run_split_edge(false, true, false) is .Err(_) {
+        \\        score += 10;
+        \\    }
+        \\    // Case 3: explicit `return .Err(.StepFail);` -> runs `errdefer` (`77`) then `defer` (`99`):
+        \\    if run_split_edge(false, false, true) is .Err(_) {
+        \\        score += 100;
+        \\    }
+        \\    // Case 4: `T?.take(&mut self)` and `T?.replace(&mut self, own val)` via `place_replace`:
+        \\    var slot_opt: i64? = .Some(300);
+        \\    let prev_one: i64? = slot_opt.replace(400);
+        \\    let prev_two: i64? = slot_opt.take();
+        \\    let after_take: i64 = if slot_opt is .None => 1000 else 0;
+        \\    let sum_prev: i64 = (prev_one orelse 0) + (prev_two orelse 0);
+        \\    return score + sum_prev + after_take;
+        \\}
+    ;
+
+    var bundle = try corex.lowerAndVerifySourceMirSast(
+        std.testing.allocator,
+        FileId.fromInt(95),
+        split_errdefer_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.diagnostics.hasErrors());
+    for (bundle.diagnostics.diagnostics.items) |diag_item| {
+        try std.testing.expect(diag_item.code != .w0336_unreachable_errdefer);
+    }
+
+    const entry_body = bundle.mir_module.findBodyByName(&bundle.interner, "eval_split_cases").?;
+    var has_place_replace = false;
+    for (0..entry_body.insts.len) |inst_i| {
+        const inst = entry_body.insts.get(inst_i);
+        if (inst.op == .intrinsic_op and
+            @as(mir.MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) == .place_replace)
+        {
+            has_place_replace = true;
+            break;
+        }
+    }
+    try std.testing.expect(has_place_replace);
+
+    var rodata = mir_vm.RodataPool.init(std.testing.allocator);
+    defer rodata.deinit();
+    var vm_engine = try mir_vm.MirVm.init(
+        std.testing.allocator,
+        &bundle.interner,
+        &bundle.pool,
+        &bundle.sym_table,
+        &rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer vm_engine.deinit();
+    for (bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try vm_engine.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+
+    const eval_res = try vm_engine.evalBody(entry_body, &.{});
+    // `score = 111`, `sum_prev = 300 + 400 = 700`, `after_take = 1000` -> `1811`:
+    try std.testing.expectEqual(@as(i64, 1811), eval_res.slot.scalar_i64);
+    // Exact drop trace: Case 1 (`77, 99`), Case 2 (`20, 99` — zero `77`!), Case 3 (`77, 99`):
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 77, 99, 20, 99, 77, 99 },
+        vm_engine.asDropTraceSlice(),
+    );
+
+    // Verify `W0336` (`unreachable-errdefer`) fires when delegating `return` is the only exit, and respects `@allow(W0336)`:
+    const w0336_src =
+        \\pub enum CloseErr { Failed }
+        \\pub fn finish_io(): i32 ! CloseErr => .Ok(1);
+        \\pub fn warn_unreachable_errdefer(): i32 ! CloseErr {
+        \\    errdefer @drop_trace(1);
+        \\    return finish_io();
+        \\}
+        \\@allow(W0336)
+        \\pub fn allowed_unreachable_errdefer(): i32 ! CloseErr {
+        \\    errdefer @drop_trace(2);
+        \\    return finish_io();
+        \\}
+    ;
+    var warn_bundle = try mir.lowerSourceToMir(
+        std.testing.allocator,
+        FileId.fromInt(96),
+        w0336_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer warn_bundle.deinit();
+    try std.testing.expect(!warn_bundle.hir_bundle.diagnostics.hasErrors());
+    var w0336_count: usize = 0;
+    for (warn_bundle.hir_bundle.diagnostics.diagnostics.items) |diag_item| {
+        if (diag_item.code == .w0336_unreachable_errdefer) w0336_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), w0336_count);
 }

@@ -41,11 +41,33 @@ const FMT_SEED_ITEMS = [_][]const u8{
     "pub(pkg) type Port = u16;\n",
     "pub struct Point[T = i32] { pub(super) x: T = 0, pub y: T, }\n",
     "pub enum Status { Idle, Active(u32), Failed { code: i32, }, }\n",
-    "pub enum WireOrder: u8 { Relaxed = 0, SeqCst = 5, }\n",
-    "pub bit_field PacketBits: u16 { pub ready: bool | 1, pub tag: u16 | 15, }\n",
-    "pub trait Measurable { fn measure(&self): i32; }\n",
+    "pub enum WireOrder: u8 { Relaxed = 0, SeqCst = 4, }\n",
+    "pub enum TwoBitOp: u8[2] { Idle = 0, Ping = 1, }\n",
+    "pub bit_field PacketBits: u16 { pub ready: bool, _: 3 = 0b101, pub op: TwoBitOp, pub tag: u16[10], }\n",
+    "@repr(transparent)\npub struct WatchId(pub(pkg) u32);\n",
+    "extern \"C\" {\n    @trusted\n    pub let EXT_MAGIC: u32;\n\n    pub var ext_errno: i32;\n}\n",
+    "pub trait Measurable { fn measure[Self: Clone](&self): i32; }\n",
     "unsafe impl Send for Point[i32] {}\n",
-    "impl Point[i32] { pub subscript(idx: usize, /): i32 { let { yield self.x; } inout { yield &mut self.x; } } }\n",
+    "impl Point[i32] { pub subscript(idx: usize, /): i32 { & => self.x, &mut => &mut self.x } }\n",
+    "impl GridView { pub subscript(idx: usize, /): i32 { & {\n        // Interior yield comment:\n        yield self.cells[idx];\n    } } }\n",
+    "pub fn pipe_dyn[Key: Equatable & Hash, Data: str | &[u8], Iter: Iterator[Item = Key]](\n" ++
+        "    src: &dyn Read, sink: &mut dyn (Write & Flush), iter: Iter, data: Data, /,\n" ++
+        "): u16? {\n" ++
+        "    type LocalU32 = @Type(@type_info[u32]().id);\n" ++
+        "    let wid = WatchId(7_u32);\n" ++
+        "    let seed_u32: LocalU32 = wid.0;\n" ++
+        "    var status_v = @variant_init[Status, 1](seed_u32);\n" ++
+        "    if @variant_field[1, 0](&mut status_v) is .Some(num_ptr) { num_ptr.* += (@variant_tag(&status_v) as u32); }\n" ++
+        "    _ = @variant_extract[1](own status_v);\n" ++
+        "    let raw_null: *mut u8 = .null;\n" ++
+        "    let sw_ok = (cur_v := seed_u32 + 1_u32) > 0_u32 and (doubled_v := cur_v * 2_u32) > 0_u32 and doubled_v > cur_v;\n" ++
+        "    let sw_tup = ((head_v := seed_u32), [head_v, (elem_v := 3_u32), elem_v + 1_u32]);\n" ++
+        "    let sw_pt = Point { x: (px := 2_i32), y: px + 5_i32 };\n" ++
+        "    let sw_msg = f\"{tag_n := 1_u32} {tag_n} {(inner_n := 2_u32) + inner_n}\";\n" ++
+        "    let sw_mat = match (scrut_v := seed_u32) { matched_v where matched_v == scrut_v => scrut_v as| u16, _ => 0_u16 };\n" ++
+        "    _ = (src, sink, iter, data, raw_null, sw_ok, sw_tup, sw_pt, sw_msg, sw_mat);\n" ++
+        "    return seed_u32 as? u16;\n" ++
+        "}\n",
     "@no_panic @must_use @no_alloc\npub fn scale_val(val: i32, /, *, factor: i32 = 2): i32 => val * factor;\n",
     "@derive(Copy, Equatable, Debug)\n@repr(zero_pad: true, align: .CacheLine, packed: 4, C)\n@cfg(target.ptr_width == 64)\n" ++
         "pub struct DmaSlot { /| Physical address.\n pub dma_addr: u64, }\n",
@@ -53,7 +75,7 @@ const FMT_SEED_ITEMS = [_][]const u8{
     "pub fn normalize_sigs[Data: str | &[u8]](\n" ++
         "    opt_in: Option[Data], out_slot: &out i32, owned_pt: own Point[i32],\n" ++
         "): Result[i32, IoError] {\n" ++
-        "    out_slot.* = owned_pt.x + (b'A' as i32) + (b\"ok\".len() as i32);\n" ++
+        "    out_slot.* = owned_pt.x + (b'A' as i32) + (b\"ok\".len() as% i32);\n" ++
         "    let copy_pt = Point { y: 9, ..owned_pt };\n" ++
         "    let moved_pt = Point { x: 1, ..own copy_pt };\n" ++
         "    var left_v: i32 = moved_pt.x;\n" ++

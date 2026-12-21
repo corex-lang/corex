@@ -203,31 +203,52 @@ test "test_std02_step1_ioerror_fserror_8b_niche_swifterror_and_bit_or_narrow_no_
 
     const err_src =
         "@derive(Copy, Equatable)\n" ++
-        "pub struct IoError {\n" ++
-        "    raw_bits: u64 is 2..=u64.MAX,\n" ++
+        "pub enum IoOp {\n" ++
+        "    None,\n" ++
+        "    Read,\n" ++
+        "    Write,\n" ++
+        "    Open,\n" ++
         "}\n" ++
-        "@derive(Copy, Equatable)\n" ++
+        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
+        "pub struct IoError {\n" ++
+        "    tag_domain: u8,\n" ++
+        "    kind_code: u8,\n" ++
+        "    op_tag: IoOp,\n" ++
+        "    diag_idx: u8,\n" ++
+        "    raw_code: u32,\n" ++
+        "}\n" ++
+        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
         "pub struct FsError {\n" ++
-        "    raw_bits: u64 is 2..=u64.MAX,\n" ++
+        "    inner: IoError,\n" ++
+        "}\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct PtrIoError {\n" ++
+        "    @non_null\n" ++
+        "    ptr: *u8,\n" ++
         "}\n" ++
         "impl IoError {\n" ++
         "    @inline @no_alloc @no_panic\n" ++
-        "    pub fn from_raw_os_error(kind_tag: u8, op_tag: u8, os_code: i32): IoError {\n" ++
-        "        let payload: u64 = ((kind_tag as u64) << 8) | ((op_tag as u64) << 16) |\n" ++
-        "            (((os_code as u32) as u64) << 32);\n" ++
-        "        return IoError { raw_bits: (payload | 2_u64).narrow[u64 is 2..=u64.MAX]() };\n" ++
+        "    pub fn from_raw_os_error(kind_tag: u8, op_tag: IoOp, os_code: i32): IoError {\n" ++
+        "        return IoError {\n" ++
+        "            tag_domain: 2_u8,\n" ++
+        "            kind_code: kind_tag,\n" ++
+        "            op_tag,\n" ++
+        "            diag_idx: 0_u8,\n" ++
+        "            raw_code: os_code as% u32,\n" ++
+        "        };\n" ++
         "    }\n" ++
         "}\n" ++
         "impl FsError {\n" ++
         "    @inline @no_alloc @no_panic\n" ++
         "    pub fn from_io(err: IoError): FsError {\n" ++
-        "        return FsError { raw_bits: (err.raw_bits | 2_u64).narrow[u64 is 2..=u64.MAX]() };\n" ++
+        "        return FsError { inner: err };\n" ++
         "    }\n" ++
         "}\n" ++
         "pub fn probe_io_opt(): IoError? { return .None; }\n" ++
         "pub fn probe_unit_io(): unit!IoError { return .Ok(()); }\n" ++
         "pub fn probe_fs_opt(): FsError? { return .None; }\n" ++
-        "pub fn probe_unit_fs(): unit!FsError { return .Ok(()); }\n";
+        "pub fn probe_unit_fs(): unit!FsError { return .Ok(()); }\n" ++
+        "pub fn probe_unit_ptr_err(): unit!PtrIoError { return .Ok(()); }\n";
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
@@ -251,6 +272,7 @@ test "test_std02_step1_ioerror_fserror_8b_niche_swifterror_and_bit_or_narrow_no_
     const unit_io_ty = opt_mod.findBodyByName(&db.interner, "probe_unit_io").?.ret_ty;
     const fs_opt_ty = opt_mod.findBodyByName(&db.interner, "probe_fs_opt").?.ret_ty;
     const unit_fs_ty = opt_mod.findBodyByName(&db.interner, "probe_unit_fs").?.ret_ty;
+    const unit_ptr_ty = opt_mod.findBodyByName(&db.interner, "probe_unit_ptr_err").?.ret_ty;
 
     try std.testing.expectEqual(@as(u64, 8), (try resolver.resolveType(io_opt_ty)).size_bytes);
     try std.testing.expectEqual(@as(u64, 8), (try resolver.resolveType(unit_io_ty)).size_bytes);
@@ -259,11 +281,15 @@ test "test_std02_step1_ioerror_fserror_8b_niche_swifterror_and_bit_or_narrow_no_
 
     var io_abi = try AbiClassifier.classifyFn(allocator, &resolver, .{ .params = &.{}, .ret_ty = unit_io_ty });
     defer io_abi.deinit(allocator);
-    try std.testing.expectEqual(corex.codegen_abi.SwifterrorKind.nonnull_ptr, io_abi.swifterror_kind);
+    try std.testing.expectEqual(@as(u32, 8), io_abi.ret_recipe.lowered_size_bytes);
 
     var fs_abi = try AbiClassifier.classifyFn(allocator, &resolver, .{ .params = &.{}, .ret_ty = unit_fs_ty });
     defer fs_abi.deinit(allocator);
-    try std.testing.expectEqual(corex.codegen_abi.SwifterrorKind.nonnull_ptr, fs_abi.swifterror_kind);
+    try std.testing.expectEqual(@as(u32, 8), fs_abi.ret_recipe.lowered_size_bytes);
+
+    var ptr_abi = try AbiClassifier.classifyFn(allocator, &resolver, .{ .params = &.{}, .ret_ty = unit_ptr_ty });
+    defer ptr_abi.deinit(allocator);
+    try std.testing.expectEqual(corex.codegen_abi.SwifterrorKind.nonnull_ptr, ptr_abi.swifterror_kind);
 
     // Confirm Pass-4 `.bit_or` interval proof eliminated `narrow_check` inside `from_raw_os_error`:
     const ctor_body = opt_mod.findBodyByName(&db.interner, "from_raw_os_error").?;
@@ -291,13 +317,28 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
         "}\n" ++
         "impl AutoDrop for PathBuf {}\n" ++
         "@derive(Copy, Equatable)\n" ++
+        "pub enum IoOp {\n" ++
+        "    None,\n" ++
+        "    Open,\n" ++
+        "}\n" ++
+        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
         "pub struct FsError {\n" ++
-        "    raw_bits: u64 is 2..=u64.MAX,\n" ++
+        "    tag_domain: u8,\n" ++
+        "    kind_code: u8,\n" ++
+        "    op_tag: IoOp,\n" ++
+        "    diag_idx: u8,\n" ++
+        "    raw_code: u32,\n" ++
+        "}\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct PtrFsError {\n" ++
+        "    @non_null\n" ++
+        "    ptr: *u8,\n" ++
         "}\n" ++
         "pub fn probe_pb(): PathBuf { return PathBuf { raw_bytes: [0; 24] }; }\n" ++
         "pub fn probe_pb_opt(): PathBuf? { return .None; }\n" ++
         "pub fn probe_pb_opt_opt(): PathBuf?? { return .None; }\n" ++
-        "pub fn probe_pb_res(): PathBuf!FsError { return .Ok(PathBuf { raw_bytes: [0; 24] }); }\n";
+        "pub fn probe_pb_res(): PathBuf!FsError { return .Ok(PathBuf { raw_bytes: [0; 24] }); }\n" ++
+        "pub fn probe_pb_ptr_res(): PathBuf!PtrFsError { return .Ok(PathBuf { raw_bytes: [0; 24] }); }\n";
 
     for ([_]TargetSpec{ TargetSpec.X86_64_LINUX, TargetSpec.WASM32_WASI }) |spec| {
         var db = try CompilerDb.init(allocator);
@@ -322,12 +363,14 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
         const pb_opt_ty = opt_mod.findBodyByName(&db.interner, "probe_pb_opt").?.ret_ty;
         const pb_opt2_ty = opt_mod.findBodyByName(&db.interner, "probe_pb_opt_opt").?.ret_ty;
         const pb_res_ty = opt_mod.findBodyByName(&db.interner, "probe_pb_res").?.ret_ty;
+        const pb_ptr_res_ty = opt_mod.findBodyByName(&db.interner, "probe_pb_ptr_res").?.ret_ty;
 
         try std.testing.expectEqual(@as(u64, 24), (try resolver.resolveType(pb_ty)).size_bytes);
         try std.testing.expectEqual(@as(u64, 24), (try resolver.resolveType(pb_opt_ty)).size_bytes);
         try std.testing.expectEqual(@as(u64, 32), (try resolver.resolveType(pb_opt2_ty)).size_bytes);
+        try std.testing.expectEqual(@as(u64, 32), (try resolver.resolveType(pb_res_ty)).size_bytes);
         if (!spec.isWasm()) {
-            var pb_res_abi = try AbiClassifier.classifyFn(allocator, &resolver, .{ .params = &.{}, .ret_ty = pb_res_ty });
+            var pb_res_abi = try AbiClassifier.classifyFn(allocator, &resolver, .{ .params = &.{}, .ret_ty = pb_ptr_res_ty });
             defer pb_res_abi.deinit(allocator);
             try std.testing.expectEqual(corex.codegen_abi.SwifterrorKind.nonnull_ptr, pb_res_abi.swifterror_kind);
         }
@@ -350,11 +393,11 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
 
         try db.setFilePackageId(cx_io_fid, .std_core);
         try db.setFilePath(cx_io_fid, "stdlib/cx/io.cx");
-        _ = try db.setInput(cx_io_fid, "pub fn real_io_probe(): i32 { 41 }\n", .high);
+        _ = try db.setInput(cx_io_fid, "pub fn real_io_probe(): i32 { return 41; }\n", .high);
 
         try db.setFilePackageId(cx_fs_fid, .std_core);
         try db.setFilePath(cx_fs_fid, "stdlib/cx/fs.cx");
-        _ = try db.setInput(cx_fs_fid, "pub fn real_fs_probe(): i32 { 59 }\n", .high);
+        _ = try db.setInput(cx_fs_fid, "pub fn real_fs_probe(): i32 { return 59; }\n", .high);
 
         try db.registerRootModule("cx", cx_root_fid);
         try db.registerCxStdlibPreludeRoot(cx_root_fid);
@@ -369,7 +412,7 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
             &vfs_map,
             app_fid,
             "src/main.cx",
-            "use cx/fs;\nuse cx/io;\npub fn check_both(): i32 { io.real_io_probe() + fs.real_fs_probe() }\n",
+            "use cx/fs;\nuse cx/io;\npub fn check_both(): i32 { return io.real_io_probe() + fs.real_fs_probe(); }\n",
         );
 
         for ([_]FileId{ cx_root_fid, cx_io_fid, cx_fs_fid, app_fid }) |fid| {
@@ -398,11 +441,11 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
         "impl OutBuf {\n" ++
         "    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic\n" ++
         "    pub fn over_uninit[const N: usize](buf: &out [u8; N]): OutBuf {\n" ++
-        "        OutBuf {\n" ++
-        "            base_ptr: (&raw mut buf.*) as *mut u8,\n" ++
+        "        return OutBuf {\n" ++
+        "            base_ptr: (&raw mut buf.*).cast[u8](),\n" ++
         "            cap_bytes: N,\n" ++
         "            init_len: 0,\n" ++
-        "        }\n" ++
+        "        };\n" ++
         "    }\n" ++
         "    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic\n" ++
         "    pub fn append_bytes(&mut self, src: &[u8]): usize {\n" ++
@@ -414,11 +457,11 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
         "            }\n" ++
         "        }\n" ++
         "        self.init_len = self.init_len +% copy_n;\n" ++
-        "        copy_n\n" ++
+        "        return copy_n;\n" ++
         "    }\n" ++
         "    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic\n" ++
         "    pub fn initialized(&self): &[u8] {\n" ++
-        "        unsafe { @slice_from_raw_parts(self.base_ptr as *u8, self.init_len) }\n" ++
+        "        return unsafe { @slice_from_raw_parts(self.base_ptr as *u8, self.init_len) };\n" ++
         "    }\n" ++
         "}\n";
 
@@ -431,7 +474,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
             "    var out = OutBuf.over_uninit(&out raw);\n" ++
             "    let wrote: usize = out.append_bytes(b\"CoreX\");\n" ++
             "    let filled: &[u8] = out.initialized();\n" ++
-            "    (wrote as i32) * 100 + (filled[0] as i32) + (filled[4] as i32)\n" ++
+            "    return (wrote as% i32) * 100 + (filled[0] as i32) + (filled[4] as i32);\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -484,7 +527,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
             "    var raw: [u8; 16] = [0; 16];\n" ++
             "    var out = OutBuf.over_uninit(&out raw);\n" ++
             "    raw[0] = 9;\n" ++
-            "    out.initialized().len()\n" ++
+            "    return out.initialized().len();\n" ++
             "}\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -517,7 +560,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
             "use cx.OutBuf;\n" ++
             "pub fn bad_escape(): OutBuf {\n" ++
             "    var raw: [u8; 16];\n" ++
-            "    OutBuf.over_uninit(&out raw)\n" ++
+            "    return OutBuf.over_uninit(&out raw);\n" ++
             "}\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -552,7 +595,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
             "    var raw: [u8; 16];\n" ++
             "    var out = OutBuf.over_uninit(&out raw);\n" ++
             "    let _wrote = out.append_bytes(b\"hi\");\n" ++
-            "    raw[0]\n" ++
+            "    return raw[0];\n" ++
             "}\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -732,9 +775,9 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             const probe_src =
                 "use core/sys/macos.{DarwinStat64, darwin_stat};\n" ++
                 "pub fn probe_darwin_stat(path_ptr: *u8, st_out: *mut DarwinStat64): i32 {\n" ++
-                "    unsafe { darwin_stat(path_ptr, st_out) }\n" ++
+                "    return unsafe { darwin_stat(path_ptr, st_out) };\n" ++
                 "}\n" ++
-                "pub fn probe_stat_layout(): DarwinStat64 { @default_init[DarwinStat64]() }\n";
+                "pub fn probe_stat_layout(): DarwinStat64 { return @default_init[DarwinStat64](); }\n";
             try mountUserSourceIntoDb(io, &db, &vfs_map, probe_fid, "src/darwin_probe.cx", probe_src);
             var probe_sink = DiagnosticSink.init(allocator);
             defer probe_sink.deinit();
@@ -814,10 +857,10 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        let argc: i32 = sys.rt_get_argc();\n" ++
             "        let argv: *mut *mut u8 = sys.rt_get_argv();\n" ++
             "        var argv_ok: i32 = 0;\n" ++
-            "        if argc >= 1 and argv != (0 as *mut *mut u8) {\n" ++
+            "        if argc >= 1 and argv != .null {\n" ++
             "            let arg0: *mut u8 = argv.read();\n" ++
-            "            let term_ptr: *mut u8 = argv.add(argc as usize).read();\n" ++
-            "            if arg0 != (0 as *mut u8) and arg0.read() != 0 and term_ptr == (0 as *mut u8) {\n" ++
+            "            let term_ptr: *mut u8 = argv.add(argc as| usize).read();\n" ++
+            "            if arg0 != .null and arg0.read() != 0 and term_ptr == .null {\n" ++
             "                argv_ok = 10;\n" ++
             "            }\n" ++
             "        }\n\n" ++
@@ -838,22 +881,22 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        }\n" ++
             "        tmp_path_w[rel_ascii.len()] = 0;\n\n" ++
             "        let fh = win32_create_file_w(\n" ++
-            "            (&raw tmp_path_w) as *u16,\n" ++
+            "            (&raw tmp_path_w).cast[u16](),\n" ++
             "            GENERIC_READ | GENERIC_WRITE,\n" ++
             "            FILE_SHARE_ALL,\n" ++
-            "            0 as *Win32SecurityAttributes,\n" ++
+            "            .null,\n" ++
             "            CREATE_ALWAYS,\n" ++
             "            FILE_ATTRIBUTE_NORMAL,\n" ++
-            "            0 as *mut opaque,\n" ++
+            "            .null,\n" ++
             "        );\n" ++
             "        var wrote_n: u32 = 0;\n" ++
             "        let payload = b\"STD02-WIN32-OK\";\n" ++
             "        let _wf = win32_write_file(\n" ++
             "            fh,\n" ++
             "            payload.as_ptr(),\n" ++
-            "            payload.len() as u32,\n" ++
+            "            payload.len() as% u32,\n" ++
             "            &raw mut wrote_n,\n" ++
-            "            0 as *mut opaque,\n" ++
+            "            .null,\n" ++
             "        );\n" ++
             "        var seek_pos: i64 = -1;\n" ++
             "        let _sf = win32_set_file_pointer_ex(fh, 0, &raw mut seek_pos, FILE_BEGIN);\n" ++
@@ -861,25 +904,25 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        var read_n: u32 = 0;\n" ++
             "        let _rf = win32_read_file(\n" ++
             "            fh,\n" ++
-            "            (&raw mut read_buf) as *mut u8,\n" ++
+            "            (&raw mut read_buf).cast[u8](),\n" ++
             "            14,\n" ++
             "            &raw mut read_n,\n" ++
-            "            0 as *mut opaque,\n" ++
+            "            .null,\n" ++
             "        );\n" ++
             "        let _ch = win32_close_handle(fh);\n" ++
-            "        let _del = win32_delete_file_w((&raw tmp_path_w) as *u16);\n\n" ++
+            "        let _del = win32_delete_file_w((&raw tmp_path_w).cast[u16]());\n\n" ++
             "        let std_out = win32_get_std_handle(STD_OUTPUT_HANDLE);\n" ++
             "        var console_wrote: u32 = 0;\n" ++
             "        let _cw = win32_write_file(\n" ++
             "            std_out,\n" ++
-            "            (&raw read_buf) as *u8,\n" ++
+            "            (&raw read_buf).cast[u8](),\n" ++
             "            read_n,\n" ++
             "            &raw mut console_wrote,\n" ++
-            "            0 as *mut opaque,\n" ++
+            "            .null,\n" ++
             "        );\n\n" ++
             "        let fs_ok: i32 = if wrote_n == 14 and seek_pos == 0 and read_n == 14 and\n" ++
             "            read_buf[0] == b'S' and read_buf[13] == b'K' { 40 } else { 0 };\n" ++
-            "        argv_ok + clock_ok + fs_ok\n" ++
+            "        return argv_ok + clock_ok + fs_ok;\n" ++
             "    }\n" ++
             "}\n"
     else if (builtin.os.tag == .linux)
@@ -907,10 +950,10 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        let argc: i32 = sys.rt_get_argc();\n" ++
             "        let argv: *mut *mut u8 = sys.rt_get_argv();\n" ++
             "        var argv_ok: i32 = 0;\n" ++
-            "        if argc >= 1 and argv != (0 as *mut *mut u8) {\n" ++
+            "        if argc >= 1 and argv != .null {\n" ++
             "            let arg0: *mut u8 = argv.read();\n" ++
-            "            let term_ptr: *mut u8 = argv.add(argc as usize).read();\n" ++
-            "            if arg0 != (0 as *mut u8) and arg0.read() != 0 and term_ptr == (0 as *mut u8) {\n" ++
+            "            let term_ptr: *mut u8 = argv.add(argc as| usize).read();\n" ++
+            "            if arg0 != .null and arg0.read() != 0 and term_ptr == .null {\n" ++
             "                argv_ok = 10;\n" ++
             "            }\n" ++
             "        }\n\n" ++
@@ -928,13 +971,13 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        let wrote_n: isize = linux_posix_write(fd, payload.as_ptr(), payload.len());\n" ++
             "        let seek_pos: i64 = linux_lseek(fd, 0, SEEK_SET);\n" ++
             "        var read_buf: [u8; 16] = [0; 16];\n" ++
-            "        let read_n: isize = linux_posix_read(fd, (&raw mut read_buf) as *mut u8, 14);\n" ++
+            "        let read_n: isize = linux_posix_read(fd, (&raw mut read_buf).cast[u8](), 14);\n" ++
             "        let _cl = linux_close(fd);\n" ++
             "        let _ul = linux_unlinkat(AT_FDCWD, tmp_cstr.as_ptr(), 0);\n" ++
-            "        let _so = linux_posix_write(STDOUT_FILENO, (&raw read_buf) as *u8, read_n as usize);\n\n" ++
+            "        let _so = linux_posix_write(STDOUT_FILENO, (&raw read_buf).cast[u8](), read_n as% usize);\n\n" ++
             "        let fs_ok: i32 = if wrote_n == 14 and seek_pos == 0 and read_n == 14 and\n" ++
             "            read_buf[0] == b'S' and read_buf[13] == b'K' { 40 } else { 0 };\n" ++
-            "        argv_ok + clock_ok + fs_ok\n" ++
+            "        return argv_ok + clock_ok + fs_ok;\n" ++
             "    }\n" ++
             "}\n"
     else
@@ -962,10 +1005,10 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        let argc: i32 = sys.rt_get_argc();\n" ++
             "        let argv: *mut *mut u8 = sys.rt_get_argv();\n" ++
             "        var argv_ok: i32 = 0;\n" ++
-            "        if argc >= 1 and argv != (0 as *mut *mut u8) {\n" ++
+            "        if argc >= 1 and argv != .null {\n" ++
             "            let arg0: *mut u8 = argv.read();\n" ++
-            "            let term_ptr: *mut u8 = argv.add(argc as usize).read();\n" ++
-            "            if arg0 != (0 as *mut u8) and arg0.read() != 0 and term_ptr == (0 as *mut u8) {\n" ++
+            "            let term_ptr: *mut u8 = argv.add(argc as| usize).read();\n" ++
+            "            if arg0 != .null and arg0.read() != 0 and term_ptr == .null {\n" ++
             "                argv_ok = 10;\n" ++
             "            }\n" ++
             "        }\n\n" ++
@@ -983,13 +1026,13 @@ test "test_std02_step1_core_sys_cross_target_clean_and_4tier_mir_vm_host_shims" 
             "        let wrote_n: isize = darwin_write(fd, payload.as_ptr(), payload.len());\n" ++
             "        let seek_pos: i64 = darwin_lseek(fd, 0, SEEK_SET);\n" ++
             "        var read_buf: [u8; 16] = [0; 16];\n" ++
-            "        let read_n: isize = darwin_read(fd, (&raw mut read_buf) as *mut u8, 14);\n" ++
+            "        let read_n: isize = darwin_read(fd, (&raw mut read_buf).cast[u8](), 14);\n" ++
             "        let _cl = darwin_close(fd);\n" ++
             "        let _ul = darwin_unlinkat(AT_FDCWD, tmp_cstr.as_ptr(), 0);\n" ++
-            "        let _so = darwin_write(STDOUT_FILENO, (&raw read_buf) as *u8, read_n as usize);\n\n" ++
+            "        let _so = darwin_write(STDOUT_FILENO, (&raw read_buf).cast[u8](), read_n as% usize);\n\n" ++
             "        let fs_ok: i32 = if wrote_n == 14 and seek_pos == 0 and read_n == 14 and\n" ++
             "            read_buf[0] == b'S' and read_buf[13] == b'K' { 40 } else { 0 };\n" ++
-            "        argv_ok + clock_ok + fs_ok\n" ++
+            "        return argv_ok + clock_ok + fs_ok;\n" ++
             "    }\n" ++
             "}\n";
 
@@ -1039,43 +1082,33 @@ test "test_std02_step1_context_reactor_nominal_resolution_and_copy_iosubmission_
         "    SIM_OP_SLEEP_NS,\n" ++
         "    SIM_UNHANDLED_SENTINEL,\n" ++
         "};\n\n" ++
-        "@repr(C)\n" ++
-        "struct SimSlots {\n" ++
-        "    monotonic_ns: (extern \"C\" fn(*mut opaque): u64)?,\n" ++
-        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque): i64)?,\n" ++
-        "    fill_rng: usize,\n" ++
-        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission): i64)?,\n" ++
-        "    tail_slots: [usize; 4],\n" ++
-        "}\n\n" ++
         "extern \"C\" fn mock_mono(ctx: *mut opaque): u64 {\n" ++
-        "    let ptr = ctx as *u64;\n" ++
+        "    let ptr: *u64 = ctx.cast[u64]().cast_const();\n" ++
         "    if ptr.is_null() { return 0_u64; }\n" ++
-        "    unsafe { ptr.* }\n" ++
+        "    return unsafe { ptr.* };\n" ++
         "}\n\n" ++
         "extern \"C\" fn mock_submit(ctx: *mut opaque, sub: *IoSubmission): i64 {\n" ++
-        "    let ptr = ctx as *mut u64;\n" ++
+        "    let ptr = ctx.cast[u64]();\n" ++
         "    if ptr.is_null() { return SIM_UNHANDLED_SENTINEL; }\n" ++
         "    if sub.is_null() { return SIM_UNHANDLED_SENTINEL; }\n" ++
         "    let delta: u64 = unsafe { sub.*.offset_or_ns };\n" ++
         "    unsafe { ptr.* +|= delta; }\n" ++
-        "    0_i64\n" ++
+        "    return 0_i64;\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    var state = 100_u64;\n" ++
-        "    let vtable = SimSlots {\n" ++
+        "    let vtable = ReactorVTable {\n" ++
         "        monotonic_ns: .Some(mock_mono),\n" ++
-        "        wall_epoch_ns: .None,\n" ++
-        "        fill_rng: 0_usize,\n" ++
         "        submit_io: .Some(mock_submit),\n" ++
-        "        tail_slots: [0_usize; 4],\n" ++
+        "        ..\n" ++
         "    };\n" ++
-        "    let sim_reactor = Reactor { vtable: (&raw vtable) as *ReactorVTable };\n" ++
+        "    let sim_reactor = Reactor { vtable: &raw vtable };\n" ++
         "    let sim_ctx = ReactorCtx { state: (&raw mut state) as *mut opaque };\n" ++
         "    with context.reactor = sim_reactor {\n" ++
         "        with context.reactor_ctx = sim_ctx {\n" ++
         "            let cur_reactor: Reactor = context.reactor;\n" ++
         "            let cur_ctx: ReactorCtx = context.reactor_ctx;\n" ++
-        "            let slots = cur_reactor.vtable as *SimSlots;\n" ++
+        "            let slots: *ReactorVTable = cur_reactor.vtable;\n" ++
         "            if not slots.is_null() {\n" ++
         "                let sub = IoSubmission {\n" ++
         "                    kind: SIM_OP_SLEEP_NS,\n" ++
@@ -1083,7 +1116,7 @@ test "test_std02_step1_context_reactor_nominal_resolution_and_copy_iosubmission_
         "                    worker_id: 0_u16,\n" ++
         "                    fd_or_handle: -1,\n" ++
         "                    offset_or_ns: 42_u64,\n" ++
-        "                    buf_ptr: @default_init[*mut u8](),\n" ++
+        "                    buf_ptr: .null,\n" ++
         "                    buf_len: 0_u32,\n" ++
         "                    slot_index: 0_u32,\n" ++
         "                };\n" ++
@@ -1091,12 +1124,12 @@ test "test_std02_step1_context_reactor_nominal_resolution_and_copy_iosubmission_
         "                    _ = unsafe { cb(cur_ctx.state, &raw sub) };\n" ++
         "                }\n" ++
         "                if (unsafe { slots.*.monotonic_ns }) is .Some(mcb) {\n" ++
-        "                    return (unsafe { mcb(cur_ctx.state) }) as i32;\n" ++
+        "                    return (unsafe { mcb(cur_ctx.state) }) as% i32;\n" ++
         "                }\n" ++
         "            }\n" ++
         "        }\n" ++
         "    }\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -1155,7 +1188,7 @@ test "test_std02_wave3a_over_uninit_clone_bufwriter_default_arg_and_c99_fmt_debu
             "pub fn main(): i32 {\n" ++
             "    var raw_out: [u8; 16];\n" ++
             "    var out_buf = OutBuf.over_uninit(&out raw_out);\n" ++
-            "    let ob_len = out_buf.append(b\"cx\") as i32;\n\n" ++
+            "    let ob_len = out_buf.append(b\"cx\") as% i32;\n\n" ++
             "    var br_src = ByteReader.new(b\"line1\\nline2\");\n" ++
             "    var raw_rd: [u8; 16];\n" ++
             "    var buf_rd = BufReader.over_uninit(br_src.as_reader(), &out raw_rd);\n" ++
@@ -1183,7 +1216,7 @@ test "test_std02_wave3a_over_uninit_clone_bufwriter_default_arg_and_c99_fmt_debu
             "    } else {\n" ++
             "        0\n" ++
             "    };\n" ++
-            "    ob_len + br_ok + bwu_ok + fmt_ok\n" ++
+            "    return ob_len + br_ok + bwu_ok + fmt_ok;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1263,7 +1296,7 @@ test "test_std02_wave3a_over_uninit_clone_bufwriter_default_arg_and_c99_fmt_debu
             "    var raw_buf: [u8; 8];\n" ++
             "    var out_buf = OutBuf.over_uninit(&out raw_buf);\n" ++
             "    let _wrote = out_buf.append(b\"hi\");\n" ++
-            "    raw_buf[0]\n" ++
+            "    return raw_buf[0];\n" ++
             "}\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -1301,7 +1334,7 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
             "    Empty,\n" ++
             "}\n\n" ++
             "fn measure_via_path_new[P: str | Path](input: P): usize {\n" ++
-            "    Path.new(input).as_bytes().len()\n" ++
+            "    return Path.new(input).as_bytes().len();\n" ++
             "}\n\n" ++
             "@no_panic\n" ++
             "pub fn read_stack_byte_checked(idx: usize): u8 {\n" ++
@@ -1309,12 +1342,12 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
             "    if idx < table.len() {\n" ++
             "        return table[idx];\n" ++
             "    }\n" ++
-            "    0_u8\n" ++
+            "    return 0_u8;\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
-            "    let len_str = measure_via_path_new(\"alpha/beta\") as i32;\n" ++
+            "    let len_str = measure_via_path_new(\"alpha/beta\") as% i32;\n" ++
             "    let existing_path = Path.new(b\"gamma\");\n" ++
-            "    let len_path = measure_via_path_new(existing_path) as i32;\n" ++
+            "    let len_path = measure_via_path_new(existing_path) as% i32;\n" ++
             "    let owned_pb = PathBuf.from(existing_path);\n" ++
             "    let pb_ok: i32 = if owned_pb.as_bytes() == \"gamma\".as_bytes() => 10 else 0;\n\n" ++
             "    let ev_a = OuterEvent.Wrapped(InnerKind.Named { len: 9_u16, tag: 3_u8 });\n" ++
@@ -1328,7 +1361,7 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
             "        0\n" ++
             "    };\n\n" ++
             "    let arr_byte = read_stack_byte_checked(2_usize) as i32;\n" ++
-            "    len_str + len_path + pb_ok + eq_ok + pfx_ok + arr_byte\n" ++
+            "    return len_str + len_path + pb_ok + eq_ok + pfx_ok + arr_byte;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1398,7 +1431,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "    {\n" ++
             "        return 216_usize;\n" ++
             "    }\n" ++
-            "    0_usize\n" ++
+            "    return 0_usize;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1495,15 +1528,15 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "    let mtime_opt = fs.stat_mtime(true);\n" ++
             "    let proc_n = process.run_reader() catch return -1;\n" ++
             "    let has_dir: i32 = if env_opt is .Some(_) => 10 else 0;\n" ++
-            "    let has_ts: i32 = if mtime_opt is .Some(ts) => ts.secs as i32 else 0;\n" ++
-            "    has_dir + has_ts + (proc_n as i32)\n" ++
+            "    let has_ts: i32 = if mtime_opt is .Some(ts) => ts.secs as% i32 else 0;\n" ++
+            "    return has_dir + has_ts + (proc_n as% i32);\n" ++
             "}\n";
         const env_sub_src =
             "use ./fs.FsError;\n" ++
             "use ./path.PathBuf;\n\n" ++
             "type OptPathBuf = PathBuf?;\n\n" ++
             "pub fn cached_dir(): OptPathBuf {\n" ++
-            "    .Some(PathBuf.new(3_usize))\n" ++
+            "    return .Some(PathBuf.new(3_usize));\n" ++
             "}\n\n" ++
             "pub fn probe_env_err(err: FsError): u64 => err.code_word();\n";
         const fs_sub_src =
@@ -1520,24 +1553,24 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "fn fs_read_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {\n" ++
             "    _ = ctx;\n" ++
             "    out.filled += 7_usize;\n" ++
-            "    .Ok(7_usize)\n" ++
+            "    return .Ok(7_usize);\n" ++
             "}\n\n" ++
             "pub fn file_vtable(): ReaderVTable {\n" ++
-            "    ReaderVTable {\n" ++
+            "    return ReaderVTable {\n" ++
             "        read_out: fs_read_cb,\n" ++
-            "    }\n" ++
+            "    };\n" ++
             "}\n\n" ++
             "pub fn stat_mtime(present: bool): SystemTime? {\n" ++
             "    if present {\n" ++
             "        return .Some(epoch_plus(25_i64));\n" ++
             "    }\n" ++
-            "    .None\n" ++
+            "    return .None;\n" ++
             "}\n\n" ++
             "pub fn unwrap_dir(opt_p: own PathBuf?): usize {\n" ++
             "    if opt_p is .Some(pb) {\n" ++
             "        return pb.len;\n" ++
             "    }\n" ++
-            "    0_usize\n" ++
+            "    return 0_usize;\n" ++
             "}\n";
         const io_sub_src =
             "@derive(Copy, Equatable)\n" ++
@@ -1573,9 +1606,9 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "pub fn run_reader(): usize!IoError {\n" ++
             "    let vt: ReaderVTable = fs.file_vtable();\n" ++
             "    var out = OutBuf { filled: 0_usize };\n" ++
-            "    let read_n: usize = (vt.read_out)(@default_init[*mut opaque](), &mut out)?;\n" ++
+            "    let read_n: usize = (vt.read_out)(.null, &mut out)?;\n" ++
             "    let dir_len: usize = fs.unwrap_dir(env.cached_dir());\n" ++
-            "    .Ok(read_n + dir_len)\n" ++
+            "    return .Ok(read_n + dir_len);\n" ++
             "}\n";
         const time_sub_src =
             "@derive(Copy, Equatable)\n" ++
@@ -1585,7 +1618,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "}\n\n" ++
             "pub fn epoch_plus(secs: i64): SystemTime => SystemTime { secs, subsec_nanos: 0_u32 };\n\n" ++
             "pub fn maybe_now(flag: bool): SystemTime? {\n" ++
-            "    if flag => .Some(SystemTime { secs: 1_i64, subsec_nanos: 0_u32 }) else .None\n" ++
+            "    return if flag => .Some(SystemTime { secs: 1_i64, subsec_nanos: 0_u32 }) else .None;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1722,7 +1755,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "    pub fn trailing_method(win_val: u32): u32 => win_val + 3_u32;\n" ++
             "}\n\n" ++
             "pub fn call_platform(): i32 =>\n" ++
-            "    platform_code() + CfgMethodHost.map_code(5) + (CfgMethodHost.trailing_method(1_u32) as i32);\n";
+            "    platform_code() + CfgMethodHost.map_code(5) + (CfgMethodHost.trailing_method(1_u32) as% i32);\n";
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -1747,7 +1780,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
         const cfg_enabled_bad_src =
             "@cfg(true)\n" ++
             "pub fn enabled_bad_fn(): i32 {\n" ++
-            "    \"type_mismatch\"\n" ++
+            "    return \"type_mismatch\";\n" ++
             "}\n";
         var neg_db = try CompilerDb.init(allocator);
         defer neg_db.deinit();
@@ -1781,7 +1814,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "    pub fn fmt_debug(&self, out: &mut cx.FmtWriter, spec: cx.FmtSpec): unit!cx.FmtError {\n" ++
             "        _ = spec;\n" ++
             "        out.write_str(\"tag#\")?;\n" ++
-            "        @fmt_write(out, f\"{self.id}\")\n" ++
+            "        return @fmt_write(out, f\"{self.id}\");\n" ++
             "    }\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
@@ -1794,7 +1827,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             "    let s2: i32 = if payload_txt.as_str() == \"Code(42)\" => 10 else 0;\n" ++
             "    let s3: i32 = if struct_txt.as_str() == \"PairInfo { count: 7, mode: Fast }\" => 100 else 0;\n" ++
             "    let s4: i32 = if custom_txt.as_str() == \"tag#9\" => 1000 else 0;\n" ++
-            "    s1 + s2 + s3 + s4\n" ++
+            "    return s1 + s2 + s3 + s4;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1841,7 +1874,7 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
             "    var out_buf = OutBuf.over_uninit(&out raw);\n" ++
             "    let view: &[u8] = &raw;\n" ++
             "    _ = out_buf.append(b\"cx\");\n" ++
-            "    view.len()\n" ++
+            "    return view.len();\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1880,7 +1913,7 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
             "    let ctor: fn(&out [u8; 64]): OutBuf = OutBuf.over_uninit[64];\n" ++
             "    var raw: [u8; 64];\n" ++
             "    var out_buf = ctor(&out raw);\n" ++
-            "    out_buf.capacity()\n" ++
+            "    return out_buf.capacity();\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1904,10 +1937,10 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
     {
         const trap_parity_src =
             "fn fail_step(): i32!i32 {\n" ++
-            "    .Err(9)\n" ++
+            "    return .Err(9);\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
-            "    fail_step() catch unreachable\n" ++
+            "    return fail_step() catch unreachable;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
@@ -1983,7 +2016,7 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
             "        if not missing_sym.is_null() {\n" ++
             "            return 1;\n" ++
             "        }\n" ++
-            "        linux_spawn_file_actions_addchdir_np(&mut actions, (&b\".\\0\"[0]) as *u8)\n" ++
+            "        return linux_spawn_file_actions_addchdir_np(&mut actions, (&b\".\\0\"[0]) as *u8);\n" ++
             "    }\n" ++
             "}\n";
         const app_fid = FileId.fromInt(0);
@@ -2012,14 +2045,15 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
         const cross_mod_seam_src =
             "use cx/fs.FilePermissions;\n" ++
             "use cx/time.Duration;\n\n" ++
-            "type SubsecNano = u32 is 0..=999_999_999;\n\n" ++
+            "@repr(transparent) @derive(Copy, Equatable)\n" ++
+            "struct SubsecNano(u32);\n\n" ++
             "fn widen_subsec(nanos: SubsecNano): i128 {\n" ++
-            "    nanos as i128\n" ++
+            "    return nanos.0 as i128;\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
             "    let perms = FilePermissions.DEFAULT_FILE;\n" ++
             "    let dur = Duration.from_nanos(2_500_000_000_u64);\n" ++
-            "    let widened: i128 = widen_subsec(500_000_000_u32);\n" ++
+            "    let widened: i128 = widen_subsec(SubsecNano(500_000_000_u32));\n" ++
             "    let raw_wire: [u8; 8] = [0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8, 0x55_u8, 0x66_u8, 0x77_u8, 0x88_u8];\n" ++
             "    let wire_slice: &[u8] = &raw_wire;\n" ++
             "    let le_val = @from_le_bytes[u32](wire_slice);\n" ++
@@ -2031,7 +2065,7 @@ test "test_std02_step4_red_team_soundness_and_trap_parity_regressions" {
             "    let p2: i32 = if dur.subsec_nanos() == 500_000_000_u32 and widened == 500_000_000_i128 => 10 else 0;\n" ++
             "    let p3: i32 = if le_val == 0x4433_2211_u32 and be_val == 0x1122_3344_u32 => 100 else 0;\n" ++
             "    let p4: i32 = if magic_read == 0xCAFE_BABE_1234_5678_u64 => 1000 else 0;\n" ++
-            "    p1 + p2 + p3 + p4\n" ++
+            "    return p1 + p2 + p3 + p4;\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);

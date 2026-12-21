@@ -480,7 +480,7 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "const c_api = @c_import(\"proto_bridge.h\");\n" ++
         "pub extern \"C\" {\n" ++
         "    fn standalone_c_ping(code: i32): i32;\n" ++
-        "    static mut STANDALONE_COUNTER: i32;\n" ++
+        "    var STANDALONE_COUNTER: i32;\n" ++
         "}\n" ++
         "pub fn inspect_packet_size(): usize => @size_of[c_api.CBitPacket]();\n" ++
         "pub fn forward_long(val: cx.ffi.c_long, ch: cx.ffi.c_char): cx.ffi.c_long {\n" ++
@@ -647,9 +647,9 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "        var len_acc: usize = 0;\n" ++
         "        var cur_ptr: *u8 = self.ptr;\n" ++
         "        unsafe {\n" ++
-        "            while cur_ptr != (0 as *u8) and cur_ptr.* != 0_u8 {\n" ++
-        "                len_acc = len_acc +% 1;\n" ++
-        "                cur_ptr = ((cur_ptr as usize) +% 1) as *u8;\n" ++
+        "            while cur_ptr != .null and cur_ptr.* != 0_u8 {\n" ++
+        "                len_acc +%= 1;\n" ++
+        "                cur_ptr = cur_ptr.with_addr(cur_ptr.addr() +% 1);\n" ++
         "            }\n" ++
         "        }\n" ++
         "        return len_acc;\n" ++
@@ -669,8 +669,8 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "    let start_pair = CPointPair { x_coord: 5, y_coord: 4 };\n" ++
         "    let out_pair: CPointPair = unsafe { c_transform_pair(start_pair, 3) };\n" ++
         "    let small_delta: i8 = -2;\n" ++
-        "    let is_flag_ok: bool = true;\n" ++
-        "    let half_ratio: f32 = 3.5_f32;\n" ++
+        "    let is_flag_ok = true;\n" ++
+        "    let half_ratio = 3.5_f32;\n" ++
         "    let nul_tag: [u8; 7] = [b'c', b'x', b'-', b'f', b'f', b'i', 0_u8];\n" ++
         "    let tag_cstr = CStr { ptr: &raw nul_tag[0] };\n" ++
         "    let var_sum: i32 = unsafe {\n" ++
@@ -678,7 +678,7 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "    };\n" ++
         "    let reply_ptr: *u8 = unsafe { c_echo_greeting(&raw nul_tag[0]) };\n" ++
         "    let reply_cstr = CStr { ptr: reply_ptr };\n" ++
-        "    let reply_len: i32 = reply_cstr.count_bytes() as i32;\n" ++
+        "    let reply_len: i32 = reply_cstr.count_bytes() as% i32;\n" ++
         "    let total_score: i32 = out_pair.x_coord + out_pair.y_coord + var_sum + reply_len;\n" ++
         "    if total_score == 52 {\n" ++
         "        return 42;\n" ++
@@ -870,7 +870,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "        let _join_bg = sibling_bg.join();\n" ++
         "        cx.async.yield_now().await;\n" ++
         "        grp.cancel_all();\n" ++
-        "        if grp.is_canceled() { 3 } else { 0 }\n" ++
+        "        if grp.is_canceled() => 3 else 0\n" ++
         "    }).await;\n" ++
         "    return pinned_local + pinned_res + inline_block_val + fanout_sum + cancel_bonus - 24;\n" ++
         "}\n\n" ++
@@ -891,12 +891,12 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
     // [2] Fallible `T!E` sibling cancellation LIFO `defer` + scoped `with context.cancel_token` / `context.logger`:
     const fallible_and_ctx_src =
         "fn make_tok(flag_ref: &u64): CancelToken {\n" ++
-        "    CancelToken { flag_ptr: &raw (flag_ref.*) }\n" ++
+        "    return CancelToken { flag_ptr: &raw (flag_ref.*) };\n" ++
         "}\n" ++
         "fn read_tok_val(tok: CancelToken): i32 {\n" ++
         "    let fp = tok.flag_ptr;\n" ++
         "    if fp.is_null() { return 0; }\n" ++
-        "    unsafe { fp.* as i32 }\n" ++
+        "    return unsafe { fp.* as% i32 };\n" ++
         "}\n" ++
         "pub async fn fallible_stage(is_err: bool): i32!i32 {\n" ++
         "    if is_err {\n" ++
@@ -907,7 +907,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    cx.async.yield_now().await;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    @drop_trace(399);\n" ++
-        "    .Ok(50)\n" ++
+        "    return .Ok(50);\n" ++
         "}\n\n" ++
         "pub async fn main(): i32 {\n" ++
         "    let ctx_sum: i32 = cx.async.task_group(|grp| {\n" ++
@@ -918,7 +918,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "            with context.cancel_token = tok_a {\n" ++
         "                with context.logger = log_a {\n" ++
         "                    cx.async.yield_now().await;\n" ++
-        "                    read_tok_val(context.cancel_token) + (context.logger._handle as i32)\n" ++
+        "                    read_tok_val(context.cancel_token) + (context.logger._handle as% i32)\n" ++
         "                }\n" ++
         "            }\n" ++
         "        });\n" ++
@@ -929,7 +929,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "            with context.cancel_token = tok_b {\n" ++
         "                with context.logger = log_b {\n" ++
         "                    cx.async.yield_now().await;\n" ++
-        "                    read_tok_val(context.cancel_token) + (context.logger._handle as i32)\n" ++
+        "                    read_tok_val(context.cancel_token) + (context.logger._handle as% i32)\n" ++
         "                }\n" ++
         "            }\n" ++
         "        });\n" ++
@@ -960,12 +960,22 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
     // [3] 4-tier regression; `@repr(align: 64)` `&blk` and `FmtArgs` across `yield_now().await`, generic
     //     `async fn` `@size_of[T]()`, and indirect `async fn` pointers sharing the same `i32` return type:
     const aligned_async_src =
+        "pub enum FmtError {\n" ++
+        "    WriteError,\n" ++
+        "    BufferOverflow,\n" ++
+        "}\n\n" ++
+        "@repr(C)\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct FmtWriter {\n" ++
+        "    pub ctx: *mut opaque,\n" ++
+        "    pub write_fn: fn(*mut opaque, &[u8]): unit!FmtError,\n" ++
+        "}\n\n" ++
         "@repr(align: 64)\n" ++
         "pub struct AlignedBlock64 {\n" ++
         "    pub lanes: [u64; 8],\n" ++
         "}\n\n" ++
         "pub fn sum_aligned_edges(block_ref: &AlignedBlock64): i32 {\n" ++
-        "    return (block_ref.lanes[0] + block_ref.lanes[7]) as i32;\n" ++
+        "    return (block_ref.lanes[0] + block_ref.lanes[7]) as% i32;\n" ++
         "}\n\n" ++
         "pub async fn probe_aligned_across_yield(seed: u64): i32 {\n" ++
         "    let blk = AlignedBlock64 { lanes: [seed; 8] };\n" ++
@@ -973,12 +983,21 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    cx.async.yield_now().await;\n" ++
         "    return sum_aligned_edges(blk_ref);\n" ++
         "}\n\n" ++
+        "pub fn stdout_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {\n" ++
+        "    let _wrote = @sys_write(1, unsafe { @str_from_utf8_unchecked(chunk) });\n" ++
+        "    if not ctx.is_null() {\n" ++
+        "        let len_ptr = ctx.cast[usize]();\n" ++
+        "        unsafe { len_ptr.* += chunk.len(); }\n" ++
+        "    }\n" ++
+        "    return .Ok(());\n" ++
+        "}\n\n" ++
         "pub async fn format_across_yield(num: u32, tag_str: str): i32 {\n" ++
         "    let fmt_msg: FmtArgs = f\"v={num:04x}:{tag_str}\";\n" ++
         "    cx.async.yield_now().await;\n" ++
-        "    let rendered: str = f\"{fmt_msg}\";\n" ++
-        "    let _wrote: isize = @sys_write(1, rendered);\n" ++
-        "    return rendered.len() as i32;\n" ++
+        "    var total_written = 0_usize;\n" ++
+        "    var writer = FmtWriter { ctx: (&raw mut total_written) as *mut opaque, write_fn: stdout_write_cb };\n" ++
+        "    let _res = @fmt_write(&mut writer, fmt_msg);\n" ++
+        "    return total_written as% i32;\n" ++
         "}\n\n" ++
         "pub fn sync_passthrough[T](val: T): T {\n" ++
         "    return val;\n" ++
@@ -987,12 +1006,12 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    let echoed = sync_passthrough(item);\n" ++
         "    _ = echoed;\n" ++
         "    cx.async.yield_now().await;\n" ++
-        "    return @size_of[T]() as i32;\n" ++
+        "    return @size_of[T]() as% i32;\n" ++
         "}\n\n" ++
         "pub async fn unrelated_same_ret(pair: (i64, i64), is_neg: bool): i32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
-        "    let pair_sum: i32 = (pair.0 + pair.1) as i32;\n" ++
-        "    return if is_neg { -pair_sum } else { pair_sum };\n" ++
+        "    let pair_sum = (pair.0 + pair.1) as% i32;\n" ++
+        "    return if is_neg => -pair_sum else pair_sum;\n" ++
         "}\n\n" ++
         "pub async fn target_indirect_add(delta: i32): i32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
@@ -1003,7 +1022,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "}\n\n" ++
         "pub async fn run_aligned_async_suite(): i32 {\n" ++
         "    let aligned_sum: i32 = probe_aligned_across_yield(4_u64).await;\n" ++
-        "    let fmt_len: i32 = format_across_yield(0x2a_u32, \"ok\").await;\n" ++
+        "    let fmt_len: i32 = format_across_yield(0x2A_u32, \"ok\").await;\n" ++
         "    let gen_a: i32 = generic_async_size(7_u16).await;\n" ++
         "    let gen_b: i32 = generic_async_size(7_u16).await;\n" ++
         "    let gen_c: i32 = generic_async_size(9_u64).await;\n" ++
@@ -1090,7 +1109,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
             "        acc_val\n" ++
             "    }).await;\n" ++
             "}\n",
-        "@thread_local\nextern \"C\" static mut TLS_COUNTER: i32;\n" ++
+        "extern \"C\" { @thread_local var TLS_COUNTER: i32; }\n" ++
             "pub async fn bad_tls_spawn(): i32 {\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(own async { unsafe { TLS_COUNTER } });\n" ++
@@ -1099,7 +1118,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
             "}\n",
         "pub async fn bad_raw_ptr_spawn(raw_buf: *mut u8): usize {\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
-            "        let child_h = grp.spawn(own async { raw_buf as usize });\n" ++
+            "        let child_h = grp.spawn(own async { raw_buf.addr() });\n" ++
             "        child_h.join().await\n" ++
             "    }).await;\n" ++
             "}\n",
@@ -1165,7 +1184,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
         "}\n" ++
         "pub fn valid_null_check_discharge() {\n" ++
         "    let ptr_val = c_alloc_nullable(64);\n" ++
-        "    if ptr_val == (0 as *mut u8) {\n" ++
+        "    if ptr_val == .null {\n" ++
         "        return;\n" ++
         "    }\n" ++
         "    c_release_buf(ptr_val);\n" ++
@@ -1538,8 +1557,8 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
         "    fn cx_test_nested_float_abi(pair_in: NestedFloatPair): i32;\n" ++
         "}\n" ++
         "pub fn main(): i32 {\n" ++
-        "    let empty_len: i32 = cx_test_c_strlen(\"\".as_ptr()) as i32;\n" ++
-        "    let hello_len: i32 = cx_test_c_strlen(\"hello\".as_ptr()) as i32;\n" ++
+        "    let empty_len: i32 = cx_test_c_strlen(\"\".as_ptr()) as% i32;\n" ++
+        "    let hello_len: i32 = cx_test_c_strlen(\"hello\".as_ptr()) as% i32;\n" ++
         "    let pair_score: i32 = cx_test_nested_float_abi(NestedFloatPair {\n" ++
         "        first: FloatBox { val: 1.5_f32 },\n" ++
         "        second: 2.2_f64,\n" ++
@@ -1664,7 +1683,7 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
         "@trusted\nextern \"C\" {\n    @may_be_null\n    pub fn c_try_slot(): *mut i32;\n}\n" ++
         "pub fn safe_checked_deref(): i32 {\n" ++
         "    let maybe_ptr = c_try_slot();\n" ++
-        "    if maybe_ptr != (0 as *mut i32) {\n" ++
+        "    if maybe_ptr != .null {\n" ++
         "        return unsafe { maybe_ptr.* };\n" ++
         "    }\n" ++
         "    return 0;\n" ++

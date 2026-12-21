@@ -340,7 +340,7 @@ test "test_core_stdlib_cross_target_tier_a_and_tier_b_compilation" {
         "    swap(&mut slot_left, &mut slot_right);\n" ++
         "    let vec_sum = add_v4i32(splat_v4i32(slot_left), splat_v4i32(slot_right));\n" ++
         "    let aligned_sz: usize = align_up(size_of_type[u64](), 16);\n" ++
-        "    return reduce_add_v4i32(vec_sum) + (prev_count as i32) + (aligned_sz as i32);\n" ++
+        "    return reduce_add_v4i32(vec_sum) + (prev_count as% i32) + (aligned_sz as% i32);\n" ++
         "}\n";
 
     const cross_targets = [_]struct {
@@ -503,16 +503,16 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
         "    _ = write_stdout(\"core-stdout-ok\\n\");\n" ++
         "    _ = write_stderr(\"core-stderr-ok\\n\");\n" ++
         "\n" ++
-        "    padded_slot.value +\n" ++
-        "        (prev_u32 as i32) +\n" ++
-        "        (final_u32 as i32) +\n" ++
+        "    return padded_slot.value +\n" ++
+        "        (prev_u32 as% i32) +\n" ++
+        "        (final_u32 as% i32) +\n" ++
         "        reduce_add_v4i32(v4_sum) +\n" ++
         "        (reduce_add_v16u8(v16_sum) as i32) +\n" ++
-        "        (rounded_off as i32) +\n" ++
-        "        (max_wide as i32) +\n" ++
+        "        (rounded_off as% i32) +\n" ++
+        "        (max_wide as% i32) +\n" ++
         "        partner_slot +\n" ++
         "        dst_arr[0] +\n" ++
-        "        (mmio_read as i32)\n" ++
+        "        (mmio_read as% i32);\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -575,8 +575,8 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "    if flag == -777 {\n" ++
         "        unsafe { linux_posix_exit(1); }\n" ++
         "    }\n" ++
-        "    let wrote_a: isize = unsafe { linux_posix_write(1, 0 as *u8, 0) };\n" ++
-        "    let wrote_b: isize = unsafe { local_dup_linux_write(1, 0 as *u8, 0) };\n" ++
+        "    let wrote_a: isize = unsafe { linux_posix_write(1, .null, 0) };\n" ++
+        "    let wrote_b: isize = unsafe { local_dup_linux_write(1, .null, 0) };\n" ++
         "    return wrote_a + wrote_b;\n" ++
         "}\n";
 
@@ -589,8 +589,8 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "    if flag == -888 {\n" ++
         "        unsafe { darwin_exit(2); }\n" ++
         "    }\n" ++
-        "    let wrote_a: isize = unsafe { darwin_write(1, 0 as *u8, 0) };\n" ++
-        "    let wrote_b: isize = unsafe { local_dup_darwin_write(1, 0 as *u8, 0) };\n" ++
+        "    let wrote_a: isize = unsafe { darwin_write(1, .null, 0) };\n" ++
+        "    let wrote_b: isize = unsafe { local_dup_darwin_write(1, .null, 0) };\n" ++
         "    return wrote_a + wrote_b;\n" ++
         "}\n";
 
@@ -606,9 +606,9 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "    var written: u32 = 0;\n" ++
         "    let sample_byte: u8 = b'X';\n" ++
         "    let std_handle: *mut opaque = unsafe {\n" ++
-        "        win32_get_std_handle(STD_OUTPUT_HANDLE as u32)\n" ++
+        "        win32_get_std_handle(STD_OUTPUT_HANDLE)\n" ++
         "    };\n" ++
-        "    let null_overlapped: *mut opaque = 0 as *mut opaque;\n" ++
+        "    let null_overlapped: *mut opaque = .null;\n" ++
         "    return unsafe {\n" ++
         "        win32_write_file(std_handle, &raw sample_byte, 1, &raw mut written, null_overlapped)\n" ++
         "    };\n" ++
@@ -622,7 +622,7 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "        unsafe { wasi_proc_exit(1); }\n" ++
         "    }\n" ++
         "    var written: usize = 0;\n" ++
-        "    let iov = WasiCiovec { buf_ptr: 0 as *u8, buf_len: 0 };\n" ++
+        "    let iov = WasiCiovec { buf_ptr: .null, buf_len: 0 };\n" ++
         "    return unsafe { wasi_fd_write(1, &raw iov, 1, &raw mut written) };\n" ++
         "}\n";
 
@@ -949,11 +949,11 @@ test "test_core_ffi_cstr_and_async_nursery_four_tier_differential_oracle" {
         "    assert_true(CStr.from_bytes_with_nul(&bad_interior_nul) is .None, \"interior nul\");\n" ++
         "    assert_true(CStr.from_bytes_with_nul(&bad_missing_nul) is .None, \"missing nul\");\n" ++
         "    let cstr_len: i32 = match parsed_cstr {\n" ++
-        "        .Some(cs_val) => if not cs_val.is_empty() { cs_val.count_bytes() as i32 } else { -1 },\n" ++
+        "        .Some(cs_val) => if not cs_val.is_empty() => cs_val.count_bytes() as% i32 else -1,\n" ++
         "        .None => -2,\n" ++
         "    };\n" ++
         "    let empty_ok: i32 = match empty_cstr {\n" ++
-        "        .Some(emp_val) => if emp_val.is_empty() and emp_val.count_bytes() == 0 { 2 } else { 0 },\n" ++
+        "        .Some(emp_val) => if emp_val.is_empty() and emp_val.count_bytes() == 0 => 2 else 0,\n" ++
         "        .None => 0,\n" ++
         "    };\n" ++
         "    let ready_poll: Poll[i32] = .Ready(4);\n" ++

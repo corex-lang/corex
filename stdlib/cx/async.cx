@@ -51,6 +51,7 @@ pub use core/async.{
     SIM_OP_TIMER,
     SIM_OP_WRITE,
     SIM_UNHANDLED_SENTINEL,
+    SimCqe,
     TASK_HEADER_BYTES_64,
     TaskGroup,
     TaskHandle,
@@ -179,38 +180,6 @@ pub struct CompletionReaper {
 }
 
 // ------------------ Deterministic SimReactor ------------------
-/| C-ABI completion queue entry written by `ReactorVTable.poll_or_park` (`16 B`).
-@repr(C) @derive(Copy, Equatable, Debug)
-pub struct SimCqe {
-    /| Packed `(generation << 32) | slot_index` completion correlation token.
-    pub user_data: u64,
-    /| Completion byte count or negative errno result.
-    pub result: i32,
-    /| Proactor completion flags (`0` by default).
-    pub flags: u32,
-}
-
-/| Typed 8-word C-ABI dispatch table ABI-identical to `ReactorVTable` (`DR-18` §2.1).
-@repr(C)
-struct SimTypedReactorVTable {
-    /| Slot `0`: virtual monotonic nanosecond clock hook.
-    monotonic_ns: (extern "C" fn(*mut opaque): u64)?,
-    /| Slot `1`: virtual Unix-epoch wall clock hook.
-    wall_epoch_ns: (extern "C" fn(*mut opaque): i64)?,
-    /| Slot `2`: deterministic `WyRand` entropy byte-fill hook.
-    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)?,
-    /| Slot `3`: simulated timer, sleep, futex, and loopback I/O submission hook.
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
-    /| Slot `4`: virtual timer and `CompletionReaper` cancellation hook.
-    cancel_io: (extern "C" fn(*mut opaque, u32, u16))?,
-    /| Slot `5`: CQE drain and zero-latency virtual clock jump hook.
-    poll_or_park: (extern "C" fn(*mut opaque, *mut SimCqe, usize, bool): usize)?,
-    /| Slot `6`: cooperative task yield notification hook.
-    yield_task: (extern "C" fn(*mut opaque, u8))?,
-    /| Slot `7`: deterministic `BUGGIFY` fault-injection hook (`prob_ppm` in `0..=1_000_000`).
-    buggify_gate: (extern "C" fn(*mut opaque, u64, u32): bool)?,
-}
-
 /| Binary min-heap entry representing a pending virtual timer inside `SimReactor`.
 @repr(C) @derive(Copy)
 struct SimTimerEntry {
@@ -244,7 +213,7 @@ struct SimLoopbackEndpoint {
 @not_send @not_sync
 pub struct SimReactor {
     /| Embedded 8-word C-ABI dispatch vtable referenced by `as_reactor()`.
-    vtable: SimTypedReactorVTable,
+    vtable: ReactorVTable,
     /| Current `WyRand` 64-bit state advanced deterministically from `seed`.
     prng_state: u64,
     /| Virtual monotonic clock in nanoseconds (starts at `1_000_000_000` = `1s`).
@@ -515,17 +484,13 @@ comptime {
         @size_of[InFlightOpSlot]() == 64_usize,
         "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
     );
-    @compile_assert(
-        @size_of[SimTypedReactorVTable]() == @size_of[ReactorVTable](),
-        "SimTypedReactorVTable must match ReactorVTable byte size",
-    );
 }
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ----------------- Spinlock & Pointer Helpers -----------------
 /| Returns a well-aligned non-null sentinel pointer `@align_of[T]()` for empty or ZST channel buffers.
 fn dangling_slot_ptr[T](): *mut T {
-    @align_of[T]() as *mut T
+    return (*mut T).from_addr(@align_of[T]());
 }
 
 /| Acquires short-hold TTAS spinlock `flag_ptr` (`ns`-scale critical sections; never held across `.await` or `wake()`).
@@ -543,7 +508,7 @@ fn spin_acquire(flag_ptr: *AtomicBool, /) {
         }
         while flag_ref.load(order: .Relaxed) {
             unsafe {
-                @atomic_fence(0_u8);
+                @atomic_fence(.Acquire);
             }
         }
     }
@@ -564,7 +529,7 @@ fn spin_release(flag_ptr: *AtomicBool, /) {
 fn take_opt_slot[T](opt_ref: &mut T?, /): T? {
     var empty_opt: T? = .None;
     core.mem.swap(opt_ref, &mut empty_opt);
-    empty_opt
+    return empty_opt;
 }
 
 /| Unending cooperative park future raced inside `sleep(dur)` against `core.async.with_timeout`.
@@ -581,14 +546,14 @@ async fn park_until_canceled() {
 // --------------- Intrusive WaiterNode Queue Ops ---------------
 /| Constructs an unlinked `WaiterNode` in `WAITER_WAITING` state carrying `initial_waker`.
 fn make_waiting_node(initial_waker: Waker, observed_gen: u64, /): WaiterNode {
-    WaiterNode {
+    return WaiterNode {
         next_addr: 0_usize,
         prev_addr: 0_usize,
         waker: initial_waker,
         observed_gen,
         state: AtomicU32.new(WAITER_WAITING),
         wake_kind: 0_u32,
-    }
+    };
 }
 
 /| Appends `node_addr` (`*mut WaiterNode` as `usize`) at the tail of `(head_addr, tail_addr)` under `queue_lock`.
@@ -598,12 +563,12 @@ unsafe fn waiter_push_back(
     node_addr: usize,
     /,
 ) {
-    let node_ptr = node_addr as *mut WaiterNode;
+    let node_ptr = (*mut WaiterNode).from_addr(node_addr);
     if node_ptr.is_null() {
         return;
     }
     let prev_tail_addr: usize = tail_addr.*;
-    let prev_tail = prev_tail_addr as *mut WaiterNode;
+    let prev_tail = (*mut WaiterNode).from_addr(prev_tail_addr);
     node_ptr.*.next_addr = 0_usize;
     node_ptr.*.prev_addr = prev_tail_addr;
     if prev_tail.is_null() {
@@ -620,12 +585,12 @@ unsafe fn waiter_pop_front(
     tail_addr: &mut usize,
     /,
 ): *mut WaiterNode {
-    let head_ptr = (head_addr.*) as *mut WaiterNode;
+    let head_ptr = (*mut WaiterNode).from_addr(head_addr.*);
     if head_ptr.is_null() {
         return head_ptr;
     }
     let next_addr: usize = head_ptr.*.next_addr;
-    let next_ptr = next_addr as *mut WaiterNode;
+    let next_ptr = (*mut WaiterNode).from_addr(next_addr);
     head_addr.* = next_addr;
     if next_ptr.is_null() {
         tail_addr.* = 0_usize;
@@ -634,7 +599,7 @@ unsafe fn waiter_pop_front(
     }
     head_ptr.*.next_addr = 0_usize;
     head_ptr.*.prev_addr = 0_usize;
-    head_ptr
+    return head_ptr;
 }
 
 /| Unlinks `node_addr` (`*mut WaiterNode` as `usize`) from `(head_addr, tail_addr)` in $O(1)$ under `queue_lock`.
@@ -644,14 +609,14 @@ unsafe fn waiter_unlink(
     node_addr: usize,
     /,
 ) {
-    let node_ptr = node_addr as *mut WaiterNode;
+    let node_ptr = (*mut WaiterNode).from_addr(node_addr);
     if node_ptr.is_null() {
         return;
     }
     let prev_addr: usize = node_ptr.*.prev_addr;
     let next_addr: usize = node_ptr.*.next_addr;
-    let prev_ptr = prev_addr as *mut WaiterNode;
-    let next_ptr = next_addr as *mut WaiterNode;
+    let prev_ptr = (*mut WaiterNode).from_addr(prev_addr);
+    let next_ptr = (*mut WaiterNode).from_addr(next_addr);
     if prev_ptr.is_null() {
         if head_addr.* == node_addr {
             head_addr.* = next_addr;
@@ -678,12 +643,12 @@ unsafe fn chan_waiter_push_back[T](
     node_addr: usize,
     /,
 ) {
-    let node_ptr = node_addr as *mut ChanWaiter[T];
+    let node_ptr = (*mut ChanWaiter[T]).from_addr(node_addr);
     if node_ptr.is_null() {
         return;
     }
     let prev_tail_addr: usize = tail_addr.*;
-    let prev_tail = prev_tail_addr as *mut ChanWaiter[T];
+    let prev_tail = (*mut ChanWaiter[T]).from_addr(prev_tail_addr);
     node_ptr.*.next_addr = 0_usize;
     node_ptr.*.prev_addr = prev_tail_addr;
     if prev_tail.is_null() {
@@ -700,12 +665,12 @@ unsafe fn chan_waiter_pop_front[T](
     tail_addr: &mut usize,
     /,
 ): *mut ChanWaiter[T] {
-    let head_ptr = (head_addr.*) as *mut ChanWaiter[T];
+    let head_ptr = (*mut ChanWaiter[T]).from_addr(head_addr.*);
     if head_ptr.is_null() {
         return head_ptr;
     }
     let next_addr: usize = head_ptr.*.next_addr;
-    let next_ptr = next_addr as *mut ChanWaiter[T];
+    let next_ptr = (*mut ChanWaiter[T]).from_addr(next_addr);
     head_addr.* = next_addr;
     if next_ptr.is_null() {
         tail_addr.* = 0_usize;
@@ -714,7 +679,7 @@ unsafe fn chan_waiter_pop_front[T](
     }
     head_ptr.*.next_addr = 0_usize;
     head_ptr.*.prev_addr = 0_usize;
-    head_ptr
+    return head_ptr;
 }
 
 /| Unlinks `node_addr` (`*mut ChanWaiter[T]` as `usize`) from `(head_addr, tail_addr)` in $O(1)$ under `queue_lock`.
@@ -724,14 +689,14 @@ unsafe fn chan_waiter_unlink[T](
     node_addr: usize,
     /,
 ) {
-    let node_ptr = node_addr as *mut ChanWaiter[T];
+    let node_ptr = (*mut ChanWaiter[T]).from_addr(node_addr);
     if node_ptr.is_null() {
         return;
     }
     let prev_addr: usize = node_ptr.*.prev_addr;
     let next_addr: usize = node_ptr.*.next_addr;
-    let prev_ptr = prev_addr as *mut ChanWaiter[T];
-    let next_ptr = next_addr as *mut ChanWaiter[T];
+    let prev_ptr = (*mut ChanWaiter[T]).from_addr(prev_addr);
+    let next_ptr = (*mut ChanWaiter[T]).from_addr(next_addr);
     if prev_ptr.is_null() {
         if head_addr.* == node_addr {
             head_addr.* = next_addr;
@@ -754,19 +719,19 @@ unsafe fn chan_waiter_unlink[T](
 /| Queries online logical CPU count via `cx.sync.hardware_concurrency()`, clamped to `1..=8`.
 fn query_online_cpus(): u32 {
     let count: u32 = hardware_concurrency();
-    if count <= 1_u32 => 1_u32
+    return if count <= 1_u32 => 1_u32
         else if count > MAX_BOUNDED_WORKERS => MAX_BOUNDED_WORKERS
-        else count
+        else count;
 }
 
 // ------------------- Reaper Orphan Cleanup --------------------
 /| Infers the default `ResourceCleanupKind` for descriptor-producing `SIM_OP_*` opcodes.
 fn default_cleanup_for_op(op_kind: u8, /): ResourceCleanupKind {
-    match op_kind {
+    return match op_kind {
         SIM_OP_ACCEPT | SIM_OP_NET_SOCKET => .CloseSocket,
         SIM_OP_FS_OPEN => .CloseFd,
         _ => .NoResource,
-    }
+    };
 }
 
 /| Closes an orphaned Linux file or socket descriptor produced by a canceled proactor slot.
@@ -777,7 +742,7 @@ fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
         return;
     }
     unsafe {
-        _ = core.sys.linux.linux_close(raw_handle as i32);
+        _ = core.sys.linux.linux_close(raw_handle as% i32);
     }
 }
 
@@ -789,7 +754,7 @@ fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
         return;
     }
     unsafe {
-        _ = core.sys.macos.darwin_close(raw_handle as i32);
+        _ = core.sys.macos.darwin_close(raw_handle as% i32);
     }
 }
 
@@ -799,14 +764,14 @@ fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
     if raw_handle < 0_i64 {
         return;
     }
-    let raw_word = raw_handle as usize;
+    let raw_word = raw_handle as% usize;
     if is_socket {
         unsafe {
             _ = core.sys.windows.win32_closesocket(raw_word);
         }
     } else {
         unsafe {
-            _ = core.sys.windows.win32_close_handle(raw_word as *mut opaque);
+            _ = core.sys.windows.win32_close_handle((*mut opaque).from_addr(raw_word));
         }
     }
 }
@@ -819,7 +784,7 @@ fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
         return;
     }
     unsafe {
-        _ = core.sys.wasi.wasi_fd_close(raw_handle as i32);
+        _ = core.sys.wasi.wasi_fd_close(raw_handle as% i32);
     }
 }
 
@@ -869,7 +834,7 @@ fn close_quarantined_orphan(
             target_handle = slot_fd as i64;
         },
     }
-    let vt_ptr = context.reactor.vtable as *SimTypedReactorVTable;
+    let vt_ptr = context.reactor.vtable;
     if not vt_ptr.is_null() {
         let submit_opt = unsafe {
             vt_ptr.*.submit_io
@@ -879,9 +844,9 @@ fn close_quarantined_orphan(
                 kind: if is_socket => SIM_OP_CLOSE else SIM_OP_FS_CLOSE,
                 flags: 0_u8,
                 worker_id: 0_u16,
-                fd_or_handle: (target_handle & 0x7FFF_FFFF_i64) as i32,
+                fd_or_handle: (target_handle & 0x7FFF_FFFF_i64) as% i32,
                 offset_or_ns: 0_u64,
-                buf_ptr: @default_init[*mut u8](),
+                buf_ptr: .null,
                 buf_len: 0_u32,
                 slot_index: 0_u32,
             };
@@ -902,41 +867,41 @@ fn is_timer_earlier(lhs: &SimTimerEntry, rhs: &SimTimerEntry, /): bool {
     if lhs.deadline_ns != rhs.deadline_ns {
         return lhs.deadline_ns < rhs.deadline_ns;
     }
-    lhs.seq < rhs.seq
+    return lhs.seq < rhs.seq;
 }
 
 /| Advances `*state` by one 64-bit `WyRand` step and returns the mixed pseudo-random output word.
 fn wyrand_step(state: &mut u64, /): u64 {
     state.* +%= SIM_WYRAND_INC;
     let (lo, hi) = widening_mul_u64(state.*, state.* ^ SIM_WYRAND_MIX);
-    lo ^ hi
+    return lo ^ hi;
 }
 
 /| C-ABI `ReactorVTable.monotonic_ns` (`slot 0`) returning `SimReactor.virtual_mono_ns`.
 extern "C" fn sim_cb_monotonic_ns(ctx_raw: *mut opaque): u64 {
-    let sim_ptr = ctx_raw as *SimReactor;
+    let sim_ptr = ctx_raw.cast_const().cast[SimReactor]();
     if sim_ptr.is_null() {
         return 0_u64;
     }
-    unsafe {
+    return unsafe {
         sim_ptr.*.virtual_mono_ns
-    }
+    };
 }
 
 /| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimReactor.virtual_wall_ns as i64`.
 extern "C" fn sim_cb_wall_epoch_ns(ctx_raw: *mut opaque): i64 {
-    let sim_ptr = ctx_raw as *SimReactor;
+    let sim_ptr = ctx_raw.cast_const().cast[SimReactor]();
     if sim_ptr.is_null() {
         return 0_i64;
     }
-    unsafe {
-        sim_ptr.*.virtual_wall_ns as i64
-    }
+    return unsafe {
+        sim_ptr.*.virtual_wall_ns as% i64
+    };
 }
 
 /| C-ABI `ReactorVTable.fill_rng` (`slot 2`) filling `out_ptr[0..out_len]` deterministically from `prng_state`.
 extern "C" fn sim_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len: usize): i32 {
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return -1;
     }
@@ -966,12 +931,12 @@ extern "C" fn sim_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len: u
         }
         offset +%= lane;
     }
-    0
+    return 0;
 }
 
 /| C-ABI `ReactorVTable.submit_io` (`slot 3`) dispatching timers, sleeps, futexes, and loopback pipes.
 extern "C" fn sim_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
     }
@@ -984,12 +949,12 @@ extern "C" fn sim_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i6
     let sub_val: IoSubmission = unsafe {
         sub_ptr.*
     };
-    sim_ref.handle_submit_io(&sub_val)
+    return sim_ref.handle_submit_io(&sub_val);
 }
 
 /| C-ABI `ReactorVTable.cancel_io` (`slot 4`) canceling a virtual timer or quarantining a `CompletionReaper` slot.
 extern "C" fn sim_cb_cancel_io(ctx_raw: *mut opaque, slot_idx: u32, generation: u16) {
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return;
     }
@@ -1006,20 +971,20 @@ extern "C" fn sim_cb_poll_or_park(
     cqes_cap: usize,
     is_blocking: bool,
 ): usize {
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return 0_usize;
     }
     let sim_ref: &mut SimReactor = unsafe {
         &mut sim_ptr.*
     };
-    sim_ref.handle_poll_or_park(cqes_ptr, cqes_cap, is_blocking)
+    return sim_ref.handle_poll_or_park(cqes_ptr, cqes_cap, is_blocking);
 }
 
 /| C-ABI `ReactorVTable.yield_task` (`slot 6`) recording cooperative reschedule events.
 extern "C" fn sim_cb_yield_task(ctx_raw: *mut opaque, reason_tag: u8) {
     _ = reason_tag;
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return;
     }
@@ -1030,7 +995,7 @@ extern "C" fn sim_cb_yield_task(ctx_raw: *mut opaque, reason_tag: u8) {
 
 /| C-ABI `ReactorVTable.buggify_gate` (`slot 7`) evaluating deterministic fault injection (`prob_ppm` in `0..=1_000_000`).
 extern "C" fn sim_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_ppm: u32): bool {
-    let sim_ptr = ctx_raw as *mut SimReactor;
+    let sim_ptr = ctx_raw.cast[SimReactor]();
     if sim_ptr.is_null() {
         return false;
     }
@@ -1044,15 +1009,15 @@ extern "C" fn sim_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_ppm
         &mut sim_ptr.*
     };
     let mixed: u64 = sim_ref.next_u64() ^ site_hash;
-    (mixed % 1_000_000_u64) < (prob_ppm as u64)
+    return (mixed % 1_000_000_u64) < (prob_ppm as u64);
 }
 
 // ------------- Mutex / Semaphore / Notify Helpers -------------
 /| Cleans up an unconsumed `Mutex` waiter on frame exit, forwarding any raced lock baton (`Critique C-01`).
 @std_cap_boundary(clears: [unsafe_op])
 fn mutex_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /): Waker {
-    let inner_ptr = inner_addr as *mut AsyncMutexInner;
-    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    let inner_ptr = (*mut AsyncMutexInner).from_addr(inner_addr);
+    let waiter_ptr = (*mut WaiterNode).from_addr(waiter_addr);
     if inner_ptr.is_null() {
         return Waker.noop();
     }
@@ -1091,14 +1056,14 @@ fn mutex_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /): Waker
         inner_ref.is_locked_flag = false;
     }
     spin_release(&raw inner_ref.queue_lock);
-    Waker.noop()
+    return Waker.noop();
 }
 
 /| Cleans up an unconsumed `Semaphore` waiter on frame exit, forwarding or restoring raced permits (`Critique C-01`).
 @std_cap_boundary(clears: [unsafe_op])
 fn semaphore_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /): Waker {
-    let inner_ptr = inner_addr as *mut SemaphoreInner;
-    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    let inner_ptr = (*mut SemaphoreInner).from_addr(inner_addr);
+    let waiter_ptr = (*mut WaiterNode).from_addr(waiter_addr);
     if inner_ptr.is_null() {
         return Waker.noop();
     }
@@ -1138,7 +1103,7 @@ fn semaphore_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /): W
         inner_ref.permits.store(cur_permits +| 1_u32, order: .Release);
     }
     spin_release(&raw inner_ref.queue_lock);
-    Waker.noop()
+    return Waker.noop();
 }
 
 /| Delivers one `NOTIFY_KIND_ONE` permit, draining any pre-broadcast waiters outside `queue_lock` first.
@@ -1182,8 +1147,8 @@ fn notify_deliver_one_permit(inner_ref: &mut NotifyInner, /) {
 /| Cleans up an unconsumed `Notify` waiter on frame exit, forwarding raced `notify_one` batons (`Critique C-01`).
 @std_cap_boundary(clears: [unsafe_op])
 fn notify_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /) {
-    let inner_ptr = inner_addr as *mut NotifyInner;
-    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    let inner_ptr = (*mut NotifyInner).from_addr(inner_addr);
+    let waiter_ptr = (*mut WaiterNode).from_addr(waiter_addr);
     if inner_ptr.is_null() {
         return;
     }
@@ -1217,7 +1182,7 @@ fn notify_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /) {
 // ---------------- Channel[T] Ring & Queue Ops -----------------
 /| Writes `item` at physical ring index `phys_idx` while caller holds `queue_lock`.
 unsafe fn chan_ring_write[T](buf_addr: usize, phys_idx: usize, item: own T, /) {
-    let buf_ptr = buf_addr as *mut T;
+    let buf_ptr = (*mut T).from_addr(buf_addr);
     if @size_of[T]() != 0_usize and not buf_ptr.is_null() {
         @ptr_write(buf_ptr.add(phys_idx), own item);
     } else {
@@ -1227,21 +1192,21 @@ unsafe fn chan_ring_write[T](buf_addr: usize, phys_idx: usize, item: own T, /) {
 
 /| Reads and moves `T` out of physical ring index `phys_idx` while caller holds `queue_lock`.
 unsafe fn chan_ring_read[T](buf_addr: usize, phys_idx: usize, /): T {
-    let buf_ptr = buf_addr as *mut T;
+    let buf_ptr = (*mut T).from_addr(buf_addr);
     if @size_of[T]() == 0_usize or buf_ptr.is_null() {
         return @ptr_read(dangling_slot_ptr[T]() as *T);
     }
-    @ptr_read(buf_ptr.add(phys_idx) as *T)
+    return @ptr_read(buf_ptr.add(phys_idx) as *T);
 }
 
 /| Appends `node_addr` (`*mut ChanRequeuedNode[T]`) at the overflow FIFO tail under `queue_lock`.
 unsafe fn chan_requeued_push_back[T](inner_ref: &mut ChannelInner[T], node_addr: usize, /) {
-    let node_ptr = node_addr as *mut ChanRequeuedNode[T];
+    let node_ptr = (*mut ChanRequeuedNode[T]).from_addr(node_addr);
     if node_ptr.is_null() {
         return;
     }
     node_ptr.*.next_addr = 0_usize;
-    let prev_tail = inner_ref.requeued_tail_addr as *mut ChanRequeuedNode[T];
+    let prev_tail = (*mut ChanRequeuedNode[T]).from_addr(inner_ref.requeued_tail_addr);
     if prev_tail.is_null() {
         inner_ref.requeued_head_addr = node_addr;
     } else {
@@ -1254,7 +1219,7 @@ unsafe fn chan_requeued_push_back[T](inner_ref: &mut ChannelInner[T], node_addr:
 
 /| Pops and unlinks the FIFO head node from `inner_ref` under `queue_lock` (`null` when empty).
 unsafe fn chan_requeued_pop_front[T](inner_ref: &mut ChannelInner[T], /): *mut ChanRequeuedNode[T] {
-    let head_ptr = inner_ref.requeued_head_addr as *mut ChanRequeuedNode[T];
+    let head_ptr = (*mut ChanRequeuedNode[T]).from_addr(inner_ref.requeued_head_addr);
     if head_ptr.is_null() {
         return head_ptr;
     }
@@ -1266,7 +1231,7 @@ unsafe fn chan_requeued_pop_front[T](inner_ref: &mut ChannelInner[T], /): *mut C
     head_ptr.*.next_addr = 0_usize;
     let cur_req: usize = inner_ref.requeued_len.load(order: .Relaxed);
     inner_ref.requeued_len.store(cur_req -| 1_usize, order: .Release);
-    head_ptr
+    return head_ptr;
 }
 
 /| Drops `node_ptr.*` in place and releases its `ChanRequeuedNode[T]` slab in `node_alloc`.
@@ -1285,15 +1250,15 @@ fn chan_free_requeued_node[T](
     unsafe {
         @drop_in_place(node_ptr);
     }
-    node_alloc.dealloc(node_ptr as *mut u8, Layout.of[ChanRequeuedNode[T]]());
-    next_addr
+    node_alloc.dealloc(node_ptr.cast[u8](), Layout.of[ChanRequeuedNode[T]]());
+    return next_addr;
 }
 
 /| Unlinks an aborted `Channel.send` waiter under `queue_lock` before its stack frame exits (`Critique C-05`).
 @std_cap_boundary(clears: [unsafe_op])
 fn chan_cleanup_aborted_sender[T](inner_addr: usize, waiter_addr: usize, /) {
-    let inner_ptr = inner_addr as *mut ChannelInner[T];
-    let waiter_ptr = waiter_addr as *mut ChanWaiter[T];
+    let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
+    let waiter_ptr = (*mut ChanWaiter[T]).from_addr(waiter_addr);
     if inner_ptr.is_null() {
         return;
     }
@@ -1323,8 +1288,8 @@ fn chan_cleanup_aborted_sender[T](inner_addr: usize, waiter_addr: usize, /) {
 /| Unlinks an aborted `Channel.recv` waiter and forwards or re-buffers any raced `T` handoff (`Critique C-05`).
 @std_cap_boundary(clears: [unsafe_op])
 fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /): Waker {
-    let inner_ptr = inner_addr as *mut ChannelInner[T];
-    let waiter_ptr = waiter_addr as *mut ChanWaiter[T];
+    let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
+    let waiter_ptr = (*mut ChanWaiter[T]).from_addr(waiter_addr);
     if inner_ptr.is_null() {
         return Waker.noop();
     }
@@ -1390,7 +1355,7 @@ fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /): W
             let raw_node: *mut u8 = node_alloc.alloc(node_layout) catch {
                 return Waker.noop();
             };
-            let node_ptr = raw_node as *mut ChanRequeuedNode[T];
+            let node_ptr = raw_node.cast[ChanRequeuedNode[T]]();
             if node_ptr.is_null() {
                 return Waker.noop();
             }
@@ -1420,14 +1385,14 @@ fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /): W
                 return late_waker;
             }
             unsafe {
-                chan_requeued_push_back(inner_ref, node_ptr as usize);
+                chan_requeued_push_back(inner_ref, node_ptr.addr());
             }
             spin_release(&raw inner_ref.queue_lock);
             return Waker.noop();
         }
     }
     spin_release(&raw inner_ref.queue_lock);
-    Waker.noop()
+    return Waker.noop();
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -1447,26 +1412,24 @@ pub async fn sleep(dur: Duration, /) {
 
 /| Polls `fut` until completion, `dur` elapses (`.Err(.Elapsed)`), or `context.cancel_token` cancels (`.Err(.Canceled)`).
 pub async fn with_timeout[T](dur: Duration, fut: own Future[T], /): T!TimeoutError {
-    core.async.with_timeout(dur.as_nanos(), own fut).await
+    return core.async.with_timeout(dur.as_nanos(), own fut).await;
 }
 
 /| Returns the bounded default worker thread count (`hardware_concurrency()` clamped into `1..=8`, `STD-03` §2.2).
 @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
 @no_alloc @no_panic @no_block
 pub fn bounded_worker_count(): u32 {
-    query_online_cpus()
+    return query_online_cpus();
 }
 
 /| Runs `body` with a deterministic `SimReactor` installed in `context.reactor` and `context.reactor_ctx`.
 pub fn with_sim_reactor[R](seed: u64, body: ||: R, /): R {
     var reactor = SimReactor.new(seed);
-    let reactor_handle = Reactor { vtable: (&raw reactor.vtable) as *ReactorVTable };
-    let reactor_ctx = ReactorCtx { state: (&raw mut reactor) as *mut opaque };
-    with context.reactor = reactor_handle {
-        with context.reactor_ctx = reactor_ctx {
+    return with context.reactor = Reactor { vtable: &raw reactor.vtable } {
+        with context.reactor_ctx = ReactorCtx { state: (&raw mut reactor) as *mut opaque } {
             body()
         }
-    }
+    };
 }
 
 // ------------- InFlightOpSlot & CompletionReaper --------------
@@ -1474,7 +1437,7 @@ impl InFlightOpSlot {
     /| Constructs a zeroed `Idle` 64-byte proactor DMA slot.
     @no_alloc @no_panic @no_block
     pub fn idle(): InFlightOpSlot {
-        InFlightOpSlot {
+        return InFlightOpSlot {
             state: AtomicU32.new(SlotState.Idle as u32),
             generation: AtomicU32.new(0_u32),
             result_code: 0_i64,
@@ -1485,18 +1448,18 @@ impl InFlightOpSlot {
             op_kind: SIM_OP_NOP,
             cleanup_kind: .NoResource,
             ..
-        }
+        };
     }
 
     /| Returns the current `SlotState` stored in the low 8 bits of `self.state`.
     @no_alloc @no_panic @no_block
     pub fn slot_state(&self): SlotState {
-        match self.state.load(order: .Acquire) & SLOT_STATE_MASK {
+        return match self.state.load(order: .Acquire) & SLOT_STATE_MASK {
             1_u32 => .InFlight,
             2_u32 => .CanceledQuarantined,
             3_u32 => .CompletedUnreaped,
             _ => .Idle,
-        }
+        };
     }
 }
 
@@ -1518,13 +1481,13 @@ impl CompletionReaper {
     /| Constructs a `CompletionReaper` configured for `64` slots (lazily allocated on first `submit`).
     @no_alloc @no_panic @no_block
     pub fn new(): CompletionReaper {
-        CompletionReaper {
+        return CompletionReaper {
             slots: Vec[InFlightOpSlot].new(),
             max_slots: DEFAULT_REAPER_CAPACITY,
             in_flight: 0_u32,
             quarantined: 0_u32,
             completed_unreaped: 0_u32,
-        }
+        };
     }
 
     /| Pre-allocates `capacity` 64-byte `InFlightOpSlot` entries from `context.allocator`.
@@ -1535,13 +1498,13 @@ impl CompletionReaper {
             slots.push(InFlightOpSlot.idle());
             idx += 1_u32;
         }
-        CompletionReaper {
+        return CompletionReaper {
             slots: own slots,
             max_slots: capacity,
             in_flight: 0_u32,
             quarantined: 0_u32,
             completed_unreaped: 0_u32,
-        }
+        };
     }
 
     /| Pre-allocates `capacity` (`default: 64`) 64-byte `InFlightOpSlot` entries inside `arena`.
@@ -1552,13 +1515,13 @@ impl CompletionReaper {
             slots.push(InFlightOpSlot.idle());
             idx += 1_u32;
         }
-        CompletionReaper {
+        return CompletionReaper {
             slots: own slots,
             max_slots: capacity,
             in_flight: 0_u32,
             quarantined: 0_u32,
             completed_unreaped: 0_u32,
-        }
+        };
     }
 
     /| Registers an `InFlight` DMA operation, returning `(slot_idx, generation)` or `.None` when full.
@@ -1598,11 +1561,11 @@ impl CompletionReaper {
                 slot_slice[i].cleanup_kind = cleanup orelse default_cleanup_for_op(op_kind);
                 slot_slice[i].state.store(SlotState.InFlight as u32, order: .Release);
                 self.in_flight +|= 1_u32;
-                return .Some((i as u32, next_gen));
+                return .Some((i as% u32, next_gen));
             }
             i += 1_usize;
         }
-        .None
+        return .None;
     }
 
     /| Quarantines an `InFlight` slot on task cancellation or reclaims a `CompletedUnreaped` slot (`Fix-08B`).
@@ -1616,7 +1579,7 @@ impl CompletionReaper {
         if slot_slice[idx].generation.load(order: .Acquire) != generation {
             return .InvalidGeneration;
         }
-        match slot_slice[idx].slot_state() {
+        return match slot_slice[idx].slot_state() {
             .Idle => .AlreadyIdle,
             .InFlight => {
                 slot_slice[idx].waker = Waker.noop();
@@ -1641,7 +1604,7 @@ impl CompletionReaper {
                 close_quarantined_orphan(cleanup_kind, completed_code, slot_fd);
                 .Reclaimed
             },
-        }
+        };
     }
 
     /| Retires a kernel CQE (`InFlight → CompletedUnreaped` + wake, or `CanceledQuarantined → Idle`).
@@ -1660,7 +1623,7 @@ impl CompletionReaper {
         if slot_slice[idx].generation.load(order: .Acquire) != generation {
             return false;
         }
-        match slot_slice[idx].slot_state() {
+        return match slot_slice[idx].slot_state() {
             .InFlight => {
                 let to_wake: Waker = slot_slice[idx].waker;
                 slot_slice[idx].waker = Waker.noop();
@@ -1686,7 +1649,7 @@ impl CompletionReaper {
                 true
             },
             _ => false,
-        }
+        };
     }
 
     /| Reaps the `result_code` of a `CompletedUnreaped` slot and recycles it to `Idle`.
@@ -1712,7 +1675,7 @@ impl CompletionReaper {
         slot_slice[idx].cleanup_kind = .NoResource;
         slot_slice[idx].state.store(SlotState.Idle as u32, order: .Release);
         self.completed_unreaped -|= 1_u32;
-        .Some(code)
+        return .Some(code);
     }
 
     /| Returns the number of `CanceledQuarantined` slots still awaiting kernel CQE retirement.
@@ -1726,7 +1689,9 @@ impl CompletionReaper {
     /| Returns `true` while any `InFlight`, `CanceledQuarantined`, or `CompletedUnreaped` slot remains active.
     @no_alloc @no_panic @no_block
     pub fn has_unreaped_ops(&self): bool {
-        self.in_flight != 0_u32 or self.quarantined != 0_u32 or self.completed_unreaped != 0_u32
+        return self.in_flight != 0_u32
+            or self.quarantined != 0_u32
+            or self.completed_unreaped != 0_u32;
     }
 }
 
@@ -1741,8 +1706,8 @@ impl SimReactor {
     /| Constructs a deterministic `SimReactor` seeded with `seed` (`0` heap allocations until first timer/pipe/DMA op).
     @no_alloc @no_panic @no_block
     pub fn new(seed: u64, /): SimReactor {
-        SimReactor {
-            vtable: SimTypedReactorVTable {
+        return SimReactor {
+            vtable: ReactorVTable {
                 monotonic_ns: .Some(sim_cb_monotonic_ns),
                 wall_epoch_ns: .Some(sim_cb_wall_epoch_ns),
                 fill_rng: .Some(sim_cb_fill_rng),
@@ -1763,19 +1728,19 @@ impl SimReactor {
             ready_cqes: Vec[SimCqe].new(),
             endpoints: Vec[SimLoopbackEndpoint].new(),
             reaper_state: CompletionReaper.new(),
-        }
+        };
     }
 
     /| Borrows the `Reactor` vtable capability handle for `with context.reactor = sim.as_reactor()`.
     @inline @no_alloc @no_panic @no_block
     pub fn as_reactor(&self): Reactor {
-        Reactor { vtable: (&raw self.vtable) as *ReactorVTable }
+        return Reactor { vtable: &raw self.vtable };
     }
 
     /| Borrows the `ReactorCtx` state capability handle for `with context.reactor_ctx = sim.as_reactor_ctx()`.
     @inline @no_alloc @no_panic @no_block
     pub fn as_reactor_ctx(&mut self): ReactorCtx {
-        ReactorCtx { state: (&raw mut self.*) as *mut opaque }
+        return ReactorCtx { state: (&raw mut self.*) as *mut opaque };
     }
 
     /| Returns the current virtual monotonic timestamp in nanoseconds.
@@ -1801,7 +1766,7 @@ impl SimReactor {
     /| Generates the next deterministic 64-bit `WyRand` word from `self.prng_state`.
     @inline @no_alloc @no_panic @no_block
     pub fn next_u64(&mut self): u64 {
-        wyrand_step(&mut self.prng_state)
+        return wyrand_step(&mut self.prng_state);
     }
 
     /| Fills `out` deterministically from `self.prng_state`.
@@ -1833,7 +1798,7 @@ impl SimReactor {
             return true;
         }
         let sample: u64 = (self.next_u64() ^ site_hash) % 1_000_u64;
-        sample < (prob_permille as u64)
+        return sample < (prob_permille as u64);
     }
 
     /| Deterministically shuffles `task_ids` in place (Fisher–Yates) using `self.prng_state` (`DR-18` §2.2).
@@ -1844,7 +1809,7 @@ impl SimReactor {
         }
         var i: usize = task_ids.len() -% 1_usize;
         while i > 0_usize {
-            let pick = (self.next_u64() % ((i +% 1_usize) as u64)) as usize;
+            let pick = (self.next_u64() % ((i +% 1_usize) as u64)) as% usize;
             if pick != i and i < task_ids.len() and pick < task_ids.len() {
                 let saved_id: u32 = task_ids[i];
                 task_ids[i] = task_ids[pick];
@@ -1856,7 +1821,7 @@ impl SimReactor {
 
     /| Opens a connected pair of simulated full-duplex loopback descriptors `(fd_a, fd_b)`.
     pub fn open_loopback_pair(&mut self): (i32, i32) {
-        let fd_a = self.endpoints.len() as i32;
+        let fd_a = self.endpoints.len() as% i32;
         let fd_b: i32 = fd_a + 1;
         self.endpoints.push(
             SimLoopbackEndpoint {
@@ -1874,7 +1839,7 @@ impl SimReactor {
                 is_closed: false,
             },
         );
-        (fd_a, fd_b)
+        return (fd_a, fd_b);
     }
 
     /| Enqueues a `SimCqe` to be returned on the next `poll_or_park` drain.
@@ -1956,12 +1921,12 @@ impl SimReactor {
                 root_idx = smallest_idx;
             }
         }
-        .Some(removed)
+        return .Some(removed);
     }
 
     /| Handles `ReactorVTable.submit_io` for timers, sleeps, futexes, and simulated loopback pipes.
     fn handle_submit_io(&mut self, sub: &IoSubmission, /): i64 {
-        match sub.kind {
+        return match sub.kind {
             SIM_OP_NOP => 0_i64,
             SIM_OP_SLEEP_NS => {
                 self.virtual_mono_ns +|= sub.offset_or_ns;
@@ -1986,14 +1951,14 @@ impl SimReactor {
                         ..
                     },
                 );
-                (((timer_gen as u64) << 32_u64) | (timer_id as u64)) as i64
+                (((timer_gen as u64) << 32_u64) | (timer_id as u64)) as% i64
             },
             SIM_OP_FUTEX => {
                 if sub.flags == SIM_FUTEX_FLAG_WAIT_TIMEOUT {
-                    let word_ptr = sub.buf_ptr as *u32;
+                    let word_ptr = sub.buf_ptr.cast_const().cast[u32]();
                     if not word_ptr.is_null() {
                         let cur_val: u32 = unsafe {
-                            @atomic_load(word_ptr, 2_u8)
+                            @atomic_load(word_ptr, .Acquire)
                         };
                         if cur_val != sub.slot_index {
                             return 0_i64;
@@ -2006,7 +1971,7 @@ impl SimReactor {
                 0_i64
             },
             SIM_OP_NET_SOCKET => {
-                let fd_idx = self.endpoints.len() as i32;
+                let fd_idx = self.endpoints.len() as% i32;
                 self.endpoints.push(
                     SimLoopbackEndpoint {
                         rx_bytes: Vec[u8].new(),
@@ -2020,15 +1985,15 @@ impl SimReactor {
             SIM_OP_NET_BIND | SIM_OP_NET_LISTEN | SIM_OP_NET_SOCKOPT => 0_i64,
             SIM_OP_CONNECT => {
                 let client_fd: i32 = sub.fd_or_handle;
-                let server_fd = sub.slot_index as i32;
+                let server_fd = sub.slot_index as% i32;
                 if client_fd < 0 {
                     return SIM_ERR_BADF;
                 }
                 if server_fd < 0 {
                     return SIM_ERR_BADF;
                 }
-                let client_idx = client_fd as usize;
-                let server_idx = server_fd as usize;
+                let client_idx = (client_fd as isize) as% usize;
+                let server_idx = (server_fd as isize) as% usize;
                 let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
                 if client_idx >= ep_slice.len() {
                     return SIM_ERR_BADF;
@@ -2052,7 +2017,7 @@ impl SimReactor {
             ),
             SIM_OP_CLOSE | SIM_OP_FS_CLOSE => self.sim_pipe_close(sub.fd_or_handle),
             _ => SIM_UNHANDLED_SENTINEL,
-        }
+        };
     }
 
     /| Reads up to `buf_len` bytes from simulated loopback endpoint `fd_idx`.
@@ -2061,7 +2026,7 @@ impl SimReactor {
         if fd_idx < 0 {
             return SIM_ERR_BADF;
         }
-        let idx = fd_idx as usize;
+        let idx = (fd_idx as isize) as% usize;
         let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
         if idx >= ep_slice.len() {
             return SIM_ERR_BADF;
@@ -2079,7 +2044,7 @@ impl SimReactor {
             if peer_fd < 0 {
                 return -1_i64;
             }
-            let peer_idx = peer_fd as usize;
+            let peer_idx = (peer_fd as isize) as% usize;
             if peer_idx >= ep_slice.len() or ep_slice[peer_idx].is_closed {
                 return -1_i64;
             }
@@ -2117,7 +2082,7 @@ impl SimReactor {
                     ep_slice[idx].read_pos = if next_pos >= total_buffered => 0_usize else next_pos;
                 }
             }
-            return copy_count as i64;
+            return copy_count as% i64;
         }
         if idx >= ep_slice.len() {
             return SIM_ERR_BADF;
@@ -2126,14 +2091,14 @@ impl SimReactor {
         if peer_fd < 0 {
             return 0_i64;
         }
-        let peer_idx = peer_fd as usize;
+        let peer_idx = (peer_fd as isize) as% usize;
         if peer_idx >= ep_slice.len() {
             return 0_i64;
         }
         if ep_slice[peer_idx].is_closed {
             return 0_i64;  // EOF when peer is closed and buffer is drained.
         }
-        SIM_ERR_AGAIN
+        return SIM_ERR_AGAIN;
     }
 
     /| Writes `buf_len` bytes from `src_ptr` into the paired peer of simulated endpoint `fd_idx`.
@@ -2142,7 +2107,7 @@ impl SimReactor {
         if fd_idx < 0 {
             return SIM_ERR_BADF;
         }
-        let idx = fd_idx as usize;
+        let idx = (fd_idx as isize) as% usize;
         let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
         if idx >= ep_slice.len() {
             return SIM_ERR_BADF;
@@ -2154,7 +2119,7 @@ impl SimReactor {
         if peer_fd < 0 {
             return SIM_ERR_PIPE;
         }
-        let peer_idx = peer_fd as usize;
+        let peer_idx = (peer_fd as isize) as% usize;
         if peer_idx >= ep_slice.len() {
             return SIM_ERR_PIPE;
         }
@@ -2183,7 +2148,7 @@ impl SimReactor {
             }
             k += 1_usize;
         }
-        buf_len as i64
+        return buf_len as i64;
     }
 
     /| Marks simulated loopback endpoint `fd_idx` closed.
@@ -2191,7 +2156,7 @@ impl SimReactor {
         if fd_idx < 0 {
             return SIM_ERR_BADF;
         }
-        let idx = fd_idx as usize;
+        let idx = (fd_idx as isize) as% usize;
         let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
         if idx >= ep_slice.len() {
             return SIM_ERR_BADF;
@@ -2200,7 +2165,7 @@ impl SimReactor {
             return SIM_ERR_BADF;
         }
         ep_slice[idx].is_closed = true;
-        0_i64
+        return 0_i64;
     }
 
     /| Cancels a pending `SIM_OP_TIMER` or forwards cancellation to `self.reaper_state`.
@@ -2289,7 +2254,7 @@ impl SimReactor {
             // Instant zero-latency virtual clock jump to earliest pending timer deadline:
             self.advance_to(top_entry.deadline_ns);
         }
-        emitted
+        return emitted;
     }
 }
 
@@ -2298,20 +2263,22 @@ impl Mutex {
     /| Constructs an unlocked zero-heap asynchronous `Mutex`.
     @no_alloc @no_panic @no_block
     pub fn new(): Mutex {
-        Mutex {
+        return Mutex {
             inner: AsyncMutexInner {
                 queue_lock: AtomicBool.new(false),
                 is_locked_flag: false,
                 wait_head_addr: 0_usize,
                 wait_tail_addr: 0_usize,
             },
-        }
+        };
     }
 
     /| Attempts to acquire `self` immediately without suspending, returning `true` on success.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
     pub fn try_lock(&self): bool {
-        let inner_ptr = (&raw self.inner) as *mut AsyncMutexInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return false;
         }
@@ -2325,7 +2292,7 @@ impl Mutex {
             return true;
         }
         spin_release(&raw inner_ref.queue_lock);
-        false
+        return false;
     }
 
     /| Acquires `self` cooperatively in FIFO order, returning `false` if `context.cancel_token` cancels.
@@ -2334,14 +2301,14 @@ impl Mutex {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner) as usize;
+        let inner_addr = (&raw self.inner).addr();
         if inner_addr == 0_usize {
             return false;
         }
         var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
         var is_registered = false;
         {
-            let inner_ptr = inner_addr as *mut AsyncMutexInner;
+            let inner_ptr = (*mut AsyncMutexInner).from_addr(inner_addr);
             if not inner_ptr.is_null() {
                 let inner_ref: &mut AsyncMutexInner = unsafe {
                     &mut inner_ptr.*
@@ -2356,7 +2323,7 @@ impl Mutex {
                     waiter_push_back(
                         &mut inner_ref.wait_head_addr,
                         &mut inner_ref.wait_tail_addr,
-                        (&raw mut waiter) as usize,
+                        (&raw mut waiter).addr(),
                     );
                 }
                 is_registered = true;
@@ -2369,7 +2336,7 @@ impl Mutex {
             if is_registered and not has_claimed_grant {
                 let baton_waker: Waker = mutex_cleanup_aborted_waiter(
                     inner_addr,
-                    (&raw mut waiter) as usize,
+                    (&raw mut waiter).addr(),
                 );
                 baton_waker.wake();
             }
@@ -2387,7 +2354,7 @@ impl Mutex {
                 return false;
             }
             {
-                let inner_ptr = inner_addr as *mut AsyncMutexInner;
+                let inner_ptr = (*mut AsyncMutexInner).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut AsyncMutexInner = unsafe {
                         &mut inner_ptr.*
@@ -2399,7 +2366,7 @@ impl Mutex {
                     spin_release(&raw inner_ref.queue_lock);
                 }
             }
-            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+            core.async.park_if_eq((&raw waiter.state).cast[u32](), WAITER_WAITING).await;
         }
     }
 
@@ -2407,7 +2374,9 @@ impl Mutex {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn unlock(&self) {
-        let inner_ptr = (&raw self.inner) as *mut AsyncMutexInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return;
         }
@@ -2439,7 +2408,7 @@ impl Mutex {
             return .None;
         }
         defer self.unlock();
-        .Some(body())
+        return .Some(body());
     }
 }
 
@@ -2462,14 +2431,14 @@ impl Semaphore {
     /| Constructs a zero-heap `Semaphore` initialized with `permits` available tokens.
     @no_alloc @no_panic @no_block
     pub fn new(permits: u32, /): Semaphore {
-        Semaphore {
+        return Semaphore {
             inner: SemaphoreInner {
                 queue_lock: AtomicBool.new(false),
                 permits: AtomicU32.new(permits),
                 wait_head_addr: 0_usize,
                 wait_tail_addr: 0_usize,
             },
-        }
+        };
     }
 
     /| Returns the number of currently unacquired permits.
@@ -2479,7 +2448,9 @@ impl Semaphore {
     /| Attempts to acquire `1` permit immediately without suspending.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
     pub fn try_acquire(&self): bool {
-        let inner_ptr = (&raw self.inner) as *mut SemaphoreInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return false;
         }
@@ -2494,7 +2465,7 @@ impl Semaphore {
             return true;
         }
         spin_release(&raw inner_ref.queue_lock);
-        false
+        return false;
     }
 
     /| Acquires `1` permit cooperatively in FIFO order, returning `false` if `context.cancel_token` cancels.
@@ -2503,14 +2474,14 @@ impl Semaphore {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner) as usize;
+        let inner_addr = (&raw self.inner).addr();
         if inner_addr == 0_usize {
             return false;
         }
         var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
         var is_registered = false;
         {
-            let inner_ptr = inner_addr as *mut SemaphoreInner;
+            let inner_ptr = (*mut SemaphoreInner).from_addr(inner_addr);
             if not inner_ptr.is_null() {
                 let inner_ref: &mut SemaphoreInner = unsafe {
                     &mut inner_ptr.*
@@ -2526,7 +2497,7 @@ impl Semaphore {
                     waiter_push_back(
                         &mut inner_ref.wait_head_addr,
                         &mut inner_ref.wait_tail_addr,
-                        (&raw mut waiter) as usize,
+                        (&raw mut waiter).addr(),
                     );
                 }
                 is_registered = true;
@@ -2539,7 +2510,7 @@ impl Semaphore {
             if is_registered and not has_claimed_grant {
                 let baton_waker: Waker = semaphore_cleanup_aborted_waiter(
                     inner_addr,
-                    (&raw mut waiter) as usize,
+                    (&raw mut waiter).addr(),
                 );
                 baton_waker.wake();
             }
@@ -2557,7 +2528,7 @@ impl Semaphore {
                 return false;
             }
             {
-                let inner_ptr = inner_addr as *mut SemaphoreInner;
+                let inner_ptr = (*mut SemaphoreInner).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut SemaphoreInner = unsafe {
                         &mut inner_ptr.*
@@ -2569,7 +2540,7 @@ impl Semaphore {
                     spin_release(&raw inner_ref.queue_lock);
                 }
             }
-            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+            core.async.park_if_eq((&raw waiter.state).cast[u32](), WAITER_WAITING).await;
         }
     }
 
@@ -2580,7 +2551,9 @@ impl Semaphore {
         if count == 0_u32 {
             return;
         }
-        let inner_ptr = (&raw self.inner) as *mut SemaphoreInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return;
         }
@@ -2626,7 +2599,7 @@ impl Notify {
     /| Constructs an unnotified zero-heap `Notify` synchronization primitive.
     @no_alloc @no_panic @no_block
     pub fn new(): Notify {
-        Notify {
+        return Notify {
             inner: NotifyInner {
                 queue_lock: AtomicBool.new(false),
                 has_permit: false,
@@ -2634,14 +2607,16 @@ impl Notify {
                 wait_head_addr: 0_usize,
                 wait_tail_addr: 0_usize,
             },
-        }
+        };
     }
 
     /| Wakes one queued post-broadcast FIFO waiter, or stores a single permit when none is parked.
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn notify_one(&self) {
-        let inner_ptr = (&raw self.inner) as *mut NotifyInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return;
         }
@@ -2655,7 +2630,9 @@ impl Notify {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn notify_waiters(&self) {
-        let inner_ptr = (&raw self.inner) as *mut NotifyInner;
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return;
         }
@@ -2669,7 +2646,7 @@ impl Notify {
 
         loop {
             spin_acquire(&raw inner_ref.queue_lock);
-            let head_ptr = inner_ref.wait_head_addr as *mut WaiterNode;
+            let head_ptr = (*mut WaiterNode).from_addr(inner_ref.wait_head_addr);
             if head_ptr.is_null() {
                 spin_release(&raw inner_ref.queue_lock);
                 return;
@@ -2706,14 +2683,14 @@ impl Notify {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner) as usize;
+        let inner_addr = (&raw self.inner).addr();
         if inner_addr == 0_usize {
             return false;
         }
         var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
         var is_registered = false;
         {
-            let inner_ptr = inner_addr as *mut NotifyInner;
+            let inner_ptr = (*mut NotifyInner).from_addr(inner_addr);
             if not inner_ptr.is_null() {
                 let inner_ref: &mut NotifyInner = unsafe {
                     &mut inner_ptr.*
@@ -2729,7 +2706,7 @@ impl Notify {
                     waiter_push_back(
                         &mut inner_ref.wait_head_addr,
                         &mut inner_ref.wait_tail_addr,
-                        (&raw mut waiter) as usize,
+                        (&raw mut waiter).addr(),
                     );
                 }
                 is_registered = true;
@@ -2740,7 +2717,7 @@ impl Notify {
         var has_claimed_grant = false;
         defer {
             if is_registered and not has_claimed_grant {
-                notify_cleanup_aborted_waiter(inner_addr, (&raw mut waiter) as usize);
+                notify_cleanup_aborted_waiter(inner_addr, (&raw mut waiter).addr());
             }
         }
 
@@ -2756,7 +2733,7 @@ impl Notify {
                 return false;
             }
             {
-                let inner_ptr = inner_addr as *mut NotifyInner;
+                let inner_ptr = (*mut NotifyInner).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut NotifyInner = unsafe {
                         &mut inner_ptr.*
@@ -2768,7 +2745,7 @@ impl Notify {
                     spin_release(&raw inner_ref.queue_lock);
                 }
             }
-            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+            core.async.park_if_eq((&raw waiter.state).cast[u32](), WAITER_WAITING).await;
         }
     }
 }
@@ -2792,13 +2769,13 @@ impl[T] Channel[T] {
     /| Allocates a bounded `Channel[T]` of `capacity` (`0` selects zero-allocation rendezvous handoff).
     @std_cap_boundary(clears: [unsafe_op])
     pub fn with_capacity(capacity: usize, /): Channel[T] {
-        Self.new_with_allocator(context.allocator, capacity)
+        return Self.new_with_allocator(context.allocator, capacity);
     }
 
     /| Allocates a bounded `Channel[T]` of `capacity` backed by `arena` (`0` selects rendezvous handoff).
     @std_cap_boundary(clears: [unsafe_op])
     pub fn in_arena(arena: &mut Arena, capacity: usize, /): Channel[T] {
-        Self.new_with_allocator(arena.as_handle(), capacity)
+        return Self.new_with_allocator(arena.as_handle(), capacity);
     }
 
     /| Internal constructor allocating the `[T; capacity]` ring buffer when `capacity > 0` and `@size_of[T]() > 0`.
@@ -2807,7 +2784,7 @@ impl[T] Channel[T] {
         let elem_stride: usize = @size_of[T]();
         var buf_addr: usize = @align_of[T]();
         if capacity > 0_usize and elem_stride > 0_usize {
-            if capacity > (isize.MAX as usize) / elem_stride {
+            if capacity > (isize.MAX as% usize) / elem_stride {
                 panic("Channel.with_capacity byte size overflow");
             }
             let ring_layout = Layout {
@@ -2817,9 +2794,9 @@ impl[T] Channel[T] {
             let raw_mem: *mut u8 = alloc.alloc(ring_layout) catch {
                 panic("Channel.with_capacity out of memory");
             };
-            buf_addr = raw_mem as usize;
+            buf_addr = raw_mem.addr();
         }
-        Channel[T] {
+        return Channel[T] {
             inner: ChannelInner[T] {
                 queue_lock: AtomicBool.new(false),
                 is_closed_flag: AtomicBool.new(false),
@@ -2836,7 +2813,7 @@ impl[T] Channel[T] {
                 recv_head_addr: 0_usize,
                 recv_tail_addr: 0_usize,
             },
-        }
+        };
     }
 
     /| Returns the configured ring buffer capacity (`0` for rendezvous channels).
@@ -2846,7 +2823,8 @@ impl[T] Channel[T] {
     /| Returns the approximate number of buffered items currently stored in `self`.
     @no_alloc @no_panic @no_block
     pub fn len(&self): usize {
-        self.inner.requeued_len.load(order: .Acquire) +| self.inner.elem_len.load(order: .Acquire)
+        return self.inner.requeued_len.load(order: .Acquire)
+            +| self.inner.elem_len.load(order: .Acquire);
     }
 
     /| Returns `true` when `self` currently holds zero buffered items.
@@ -2861,7 +2839,9 @@ impl[T] Channel[T] {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn try_send(&self, item: own T, /): unit!TrySendError[T] {
-        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return .Err(.Closed(own item));
         }
@@ -2899,14 +2879,16 @@ impl[T] Channel[T] {
             return .Ok(());
         }
         spin_release(&raw inner_ref.queue_lock);
-        .Err(.Full(own item))
+        return .Err(.Full(own item));
     }
 
     /| Attempts to receive an item without suspending from the ring buffer or a parked sender.
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn try_recv(&self): T!TryRecvError {
-        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return .Err(.Closed);
         }
@@ -2923,7 +2905,7 @@ impl[T] Channel[T] {
             };
             let node_alloc: AllocatorHandle = inner_ref.alloc;
             spin_release(&raw inner_ref.queue_lock);
-            node_alloc.dealloc(req_node as *mut u8, Layout.of[ChanRequeuedNode[T]]());
+            node_alloc.dealloc(req_node.cast[u8](), Layout.of[ChanRequeuedNode[T]]());
             if taken_req is .Some(requeued_item) {
                 return .Ok(own requeued_item);
             }
@@ -2993,7 +2975,7 @@ impl[T] Channel[T] {
             return .Err(.Closed);
         }
         spin_release(&raw inner_ref.queue_lock);
-        .Err(.Empty)
+        return .Err(.Empty);
     }
 
     /| Sends `item`, suspending in a zero-heap `ChanWaiter[T]` when full or awaiting a rendezvous receiver.
@@ -3002,7 +2984,7 @@ impl[T] Channel[T] {
         if context.cancel_token.is_canceled() {
             return .Err(.Canceled(own item));
         }
-        let inner_addr = (&raw self.inner) as usize;
+        let inner_addr = (&raw self.inner).addr();
         if inner_addr == 0_usize {
             return .Err(.Closed(own item));
         }
@@ -3015,7 +2997,7 @@ impl[T] Channel[T] {
         };
         var is_settled = false;
         {
-            let inner_ptr = inner_addr as *mut ChannelInner[T];
+            let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
             if inner_ptr.is_null() {
                 return .Err(.Closed(own item));
             }
@@ -3057,7 +3039,7 @@ impl[T] Channel[T] {
                 chan_waiter_push_back(
                     &mut inner_ref.send_head_addr,
                     &mut inner_ref.send_tail_addr,
-                    (&raw mut waiter) as usize,
+                    (&raw mut waiter).addr(),
                 );
             }
             spin_release(&raw inner_ref.queue_lock);
@@ -3065,7 +3047,7 @@ impl[T] Channel[T] {
 
         defer {
             if not is_settled {
-                chan_cleanup_aborted_sender[T](inner_addr, (&raw mut waiter) as usize);
+                chan_cleanup_aborted_sender[T](inner_addr, (&raw mut waiter).addr());
             }
         }
 
@@ -3083,7 +3065,7 @@ impl[T] Channel[T] {
                 return .Ok(());
             }
             if context.cancel_token.is_canceled() {
-                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut ChannelInner[T] = unsafe {
                         &mut inner_ptr.*
@@ -3100,7 +3082,7 @@ impl[T] Channel[T] {
                             chan_waiter_unlink(
                                 &mut inner_ref.send_head_addr,
                                 &mut inner_ref.send_tail_addr,
-                                (&raw mut waiter) as usize,
+                                (&raw mut waiter).addr(),
                             );
                         }
                         waiter.state.store(CHAN_WAIT_CLOSED, order: .Release);
@@ -3118,7 +3100,7 @@ impl[T] Channel[T] {
                 return .Ok(());
             }
             {
-                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut ChannelInner[T] = unsafe {
                         &mut inner_ptr.*
@@ -3130,7 +3112,7 @@ impl[T] Channel[T] {
                     spin_release(&raw inner_ref.queue_lock);
                 }
             }
-            core.async.park_if_eq((&raw waiter.state) as *u32, CHAN_WAIT_PENDING).await;
+            core.async.park_if_eq((&raw waiter.state).cast[u32](), CHAN_WAIT_PENDING).await;
         }
     }
 
@@ -3140,7 +3122,7 @@ impl[T] Channel[T] {
         if context.cancel_token.is_canceled() {
             return .Err(.Canceled);
         }
-        let inner_addr = (&raw self.inner) as usize;
+        let inner_addr = (&raw self.inner).addr();
         if inner_addr == 0_usize {
             return .Err(.Closed);
         }
@@ -3153,7 +3135,7 @@ impl[T] Channel[T] {
         };
         var is_settled = false;
         {
-            let inner_ptr = inner_addr as *mut ChannelInner[T];
+            let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
             if inner_ptr.is_null() {
                 return .Err(.Closed);
             }
@@ -3170,7 +3152,7 @@ impl[T] Channel[T] {
                 };
                 let node_alloc: AllocatorHandle = inner_ref.alloc;
                 spin_release(&raw inner_ref.queue_lock);
-                node_alloc.dealloc(req_node as *mut u8, Layout.of[ChanRequeuedNode[T]]());
+                node_alloc.dealloc(req_node.cast[u8](), Layout.of[ChanRequeuedNode[T]]());
                 if taken_req is .Some(requeued_item) {
                     return .Ok(own requeued_item);
                 }
@@ -3245,7 +3227,7 @@ impl[T] Channel[T] {
                 chan_waiter_push_back(
                     &mut inner_ref.recv_head_addr,
                     &mut inner_ref.recv_tail_addr,
-                    (&raw mut waiter) as usize,
+                    (&raw mut waiter).addr(),
                 );
             }
             spin_release(&raw inner_ref.queue_lock);
@@ -3255,7 +3237,7 @@ impl[T] Channel[T] {
             if not is_settled {
                 let fwd_waker: Waker = chan_cleanup_aborted_receiver[T](
                     inner_addr,
-                    (&raw mut waiter) as usize,
+                    (&raw mut waiter).addr(),
                 );
                 fwd_waker.wake();
             }
@@ -3275,7 +3257,7 @@ impl[T] Channel[T] {
                 return .Err(.Closed);
             }
             if context.cancel_token.is_canceled() {
-                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut ChannelInner[T] = unsafe {
                         &mut inner_ptr.*
@@ -3296,7 +3278,7 @@ impl[T] Channel[T] {
                             chan_waiter_unlink(
                                 &mut inner_ref.recv_head_addr,
                                 &mut inner_ref.recv_tail_addr,
-                                (&raw mut waiter) as usize,
+                                (&raw mut waiter).addr(),
                             );
                         }
                         waiter.state.store(CHAN_WAIT_CLOSED, order: .Release);
@@ -3310,7 +3292,7 @@ impl[T] Channel[T] {
                 return .Err(.Canceled);
             }
             {
-                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                let inner_ptr = (*mut ChannelInner[T]).from_addr(inner_addr);
                 if not inner_ptr.is_null() {
                     let inner_ref: &mut ChannelInner[T] = unsafe {
                         &mut inner_ptr.*
@@ -3322,7 +3304,7 @@ impl[T] Channel[T] {
                     spin_release(&raw inner_ref.queue_lock);
                 }
             }
-            core.async.park_if_eq((&raw waiter.state) as *u32, CHAN_WAIT_PENDING).await;
+            core.async.park_if_eq((&raw waiter.state).cast[u32](), CHAN_WAIT_PENDING).await;
         }
     }
 
@@ -3330,7 +3312,9 @@ impl[T] Channel[T] {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn close(&self) {
-        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        let inner_ptr = unsafe {
+            (&raw self.inner).cast_mut()
+        };
         if inner_ptr.is_null() {
             return;
         }
@@ -3387,11 +3371,14 @@ impl[T] AutoDrop for Channel[T] {
         self.inner.requeued_tail_addr = 0_usize;
         self.inner.requeued_len.store(0_usize, order: .Release);
         while walk_addr != 0_usize {
-            walk_addr = chan_free_requeued_node[T](walk_addr as *mut ChanRequeuedNode[T], node_alloc);
+            walk_addr = chan_free_requeued_node[T](
+                (*mut ChanRequeuedNode[T]).from_addr(walk_addr),
+                node_alloc,
+            );
         }
         let count: usize = self.inner.elem_len.load(order: .Acquire);
         let ring_cap: usize = self.inner.cap;
-        let ring_ptr = self.inner.buf_addr as *mut T;
+        let ring_ptr = (*mut T).from_addr(self.inner.buf_addr);
         if count > 0_usize and ring_cap > 0_usize and not ring_ptr.is_null() {
             comptime if not @implements[T, TrivialDrop]() {
                 var i: usize = 0;
@@ -3422,7 +3409,7 @@ impl[T] AutoDrop for Channel[T] {
                 size: ring_cap *% elem_stride,
                 alignment: @align_of[T](),
             };
-            self.inner.alloc.dealloc(self.inner.buf_addr as *mut u8, ring_layout);
+            self.inner.alloc.dealloc((*mut u8).from_addr(self.inner.buf_addr), ring_layout);
             self.inner.buf_addr = @align_of[T]();
             self.inner.cap = 0_usize;
         }
@@ -3468,7 +3455,7 @@ test "InFlightOpSlot 64-byte layout and CompletionReaper quarantine lifecycle" {
     // Orphan `SIM_OP_ACCEPT` socket handle closed on quarantined CQE + `sim_pipe_read` 0-byte EOF probe:
     var sim = SimReactor.new(0x1234_5678_u64);
     let (fd_a, fd_b) = sim.open_loopback_pair();
-    let null_buf = @default_init[*mut u8]();
+    let null_buf: *mut u8 = .null;
     assert(sim.sim_pipe_read(fd_a, null_buf, 0_u32) == 0_i64);
     let msg_byte = 0x5A_u8;
     assert(sim.sim_pipe_write(fd_b, &raw msg_byte, 1_u32) == 1_i64);
@@ -3507,8 +3494,8 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw rdv_ch.inner) as usize,
-                        (&raw mut rx_waiter) as usize,
+                        (&raw rdv_ch.inner).addr(),
+                        (&raw mut rx_waiter).addr(),
                     );
                     assert(rdv_ch.len() == 1_usize and not rdv_ch.is_empty());
                     assert(rdv_ch.try_recv() == .Ok(77_i32));
@@ -3532,8 +3519,8 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                             state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                         };
                         _ = chan_cleanup_aborted_receiver[i32](
-                            (&raw arena_ch.inner) as usize,
-                            (&raw mut arena_rx) as usize,
+                            (&raw arena_ch.inner).addr(),
+                            (&raw mut arena_rx).addr(),
                         );
                         assert(arena_ch.try_recv() == .Ok(88_i32));
                     }
@@ -3550,8 +3537,8 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw ring_ch.inner) as usize,
-                        (&raw mut ring_rx) as usize,
+                        (&raw ring_ch.inner).addr(),
+                        (&raw mut ring_rx).addr(),
                     );
                     assert(ring_ch.len() == 2_usize);
                     assert(ring_ch.try_recv() == .Ok(10_i32));
@@ -3569,8 +3556,8 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw prepend_ch.inner) as usize,
-                        (&raw mut prepend_rx) as usize,
+                        (&raw prepend_ch.inner).addr(),
+                        (&raw mut prepend_rx).addr(),
                     );
                     assert(prepend_ch.len() == 2_usize);
                     assert(prepend_ch.try_recv() == .Ok(100_i32));

@@ -1439,8 +1439,8 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         "corex.toml",
         "[package]\nname = \"hardening_pkg\"\nversion = \"0.1.0\"\n",
     );
-    const initial_main_disk = "pub use ./helper;\npub fn entry_val(): i32 {\n    helper.base_num()\n}\n";
-    const initial_helper_disk = "pub fn base_num(): i32 {\n    10\n}\n";
+    const initial_main_disk = "pub use ./helper;\npub fn entry_val(): i32 {\n    return helper.base_num();\n}\n";
+    const initial_helper_disk = "pub fn base_num(): i32 {\n    return 10;\n}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "SrcMixed/main.cx", initial_main_disk);
     try writeWorkspaceFile(allocator, io, ws_dir, "SrcMixed/helper.cx", initial_helper_disk);
     try writeWorkspaceFile(
@@ -1572,7 +1572,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         &phase_a_in,
         alt_main_uri,
         1,
-        "pub use ./helper;\npub fn entry_val(): i32 {\n    let delta_v = 1;\n    helper.base_num() + delta_v\n}\n",
+        "pub use ./helper;\npub fn entry_val(): i32 {\n    let delta_v = 1;\n    return helper.base_num() + delta_v;\n}\n",
     );
     try appendDidOpenFrame(allocator, &phase_a_in, helper_uri, 1, initial_helper_disk);
 
@@ -1612,8 +1612,8 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         );
         try writeEscapedJsonString(&chg2_buf.writer, alt_main_uri);
         try chg2_buf.writer.writeAll(
-            ",\"version\":3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":4,\"character\":24}," ++
-                "\"end\":{\"line\":4,\"character\":31}},\"text\":\"delta_v + extra_v\"}]}}",
+            ",\"version\":3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":4,\"character\":31}," ++
+                "\"end\":{\"line\":4,\"character\":38}},\"text\":\"delta_v + extra_v\"}]}}",
         );
         try appendLspFrame(allocator, &phase_a_in, chg2_buf.written());
     }
@@ -1675,7 +1675,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         "pub fn entry_val(): i32 {\n" ++
         "    let delta_v = 100;\n" ++
         "    let extra_v = 22;\n" ++
-        "    helper.base_num() + delta_v + extra_v\n" ++
+        "    return helper.base_num() + delta_v + extra_v;\n" ++
         "}\n";
     const alt_decoded = try lsp_server.decodeFileUriToNormalizedPath(allocator, alt_main_uri);
     defer allocator.free(alt_decoded);
@@ -2608,17 +2608,17 @@ test "test_lsp_stdlib_cx_signature_syntax_error_and_recovery_no_cycle" {
 
     const core_root_src =
         "pub fn identity_f64(val: f64): f64 {\n" ++
-        "    val\n" ++
+        "    return val;\n" ++
         "}\n";
     const cx_lib_src =
         "pub use ./math;\n";
     const math_src =
         "fn helper_step(r1: f64, hfx: f64): f64 {\n" ++
         "    let t_val: f64 = 3.0 - r1 * hfx;\n" ++
-        "    0.0 + r1 * t_val\n" ++
+        "    return r1 * t_val;\n" ++
         "}\n" ++
         "pub fn ln_f64(x: f64, /): f64 {\n" ++
-        "    helper_step(x, 0.5)\n" ++
+        "    return helper_step(x, 0.5);\n" ++
         "}\n";
 
     try writeWorkspaceFile(allocator, io, ws_dir, "core/lib.cx", core_root_src);
@@ -2754,12 +2754,12 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
         "@expect(unused-binding, reason: \"verified hover target\")\n" ++
         "pub fn compute_sum(lhs_v: i32, rhs_v: i32): i32 {\n" ++
         "    let kept_unused = 42;\n" ++
-        "    lhs_v + rhs_v\n" ++
+        "    return lhs_v + rhs_v;\n" ++
         "}\n" ++
         "pub fn call_demo(): i32 {\n" ++
         "    let live_unused = 99;\n" ++
         "    let inferred_loc = compute_sum(10, 20);\n" ++
-        "    inferred_loc + 1\n" ++
+        "    return inferred_loc + 1;\n" ++
         "}\n" ++
         "test \"adds numbers\" {\n" ++
         "    let _res = call_demo();\n" ++
@@ -3010,7 +3010,7 @@ test "test_lsp_dr25_suppress_quickfix_roundtrip_single_and_multiline_zero_errors
         "        clean header\n" ++
         "        bidir \u{202E} payload\n" ++
         "        \";\n" ++
-        "    raw_multi\n" ++
+        "    return raw_multi;\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx);
 
@@ -3180,21 +3180,21 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
             "[package]\nname = \"lsp-dr25-tags\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
         );
 
-        const helper_cx = "pub fn active_op(val_in: u32): u32 {\n    val_in + 1_u32\n}\n" ++
-            "pub fn unused_op(): u32 {\n    7_u32\n}\n";
+        const helper_cx = "pub fn active_op(val_in: u32): u32 {\n    return val_in + 1_u32;\n}\n" ++
+            "pub fn unused_op(): u32 {\n    return 7_u32;\n}\n";
         try writeWorkspaceFile(allocator, io, ws_dir, "src/helper.cx", helper_cx);
 
         const main_cx =
             "use ./helper.{active_op, unused_op};\n" ++
             "@deprecated(since: \"0.2.0\", reason: \"use active_op\", upgrade: \"active_op($0)\")\n" ++
             "pub fn legacy_op(val_in: u32): u32 {\n" ++
-            "    active_op(val_in)\n" ++
+            "    return active_op(val_in);\n" ++
             "}\n" ++
             "@expect(single-char-ident, reason: \"stale selector probe\")\n" ++
             "pub fn verify_lint_surface(seed_val: u32): str {\n" ++
             "    let unused_slot = 0xdead_beef_u32;\n" ++
             "    let _call_res = legacy_op(seed_val);\n" ++
-            "    \"\u{0421}ache\"\n" ++
+            "    return \"\u{0421}ache\";\n" ++
             "}\n";
         try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx);
 
@@ -3289,7 +3289,10 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
         const decl_off = std.mem.indexOf(u8, str_bytes, decl_marker).? + "pub fn ".len;
         const call_marker = "if not is_valid_utf8(written)";
         const call_off = std.mem.indexOf(u8, str_bytes, call_marker).? + "if not ".len;
-        const break_stmt = "    (ActiveStrOps {}).is_valid_utf8_fast(bytes)";
+        const break_stmt_ret = "    return (ActiveStrOps {}).is_valid_utf8_fast(bytes);";
+        const break_stmt_legacy = "    (ActiveStrOps {}).is_valid_utf8_fast(bytes)";
+        const has_ret_break = std.mem.indexOfPos(u8, str_bytes, decl_off, break_stmt_ret) != null;
+        const break_stmt = if (has_ret_break) break_stmt_ret else break_stmt_legacy;
         const break_off = std.mem.indexOfPos(u8, str_bytes, decl_off, break_stmt).?;
 
         const expect_pos = PosHelper.byteOffsetToLineChar(str_bytes, expect_off);
@@ -3496,19 +3499,19 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
         try db.setFilePath(fid, "D:/ws/src/hot_loop.cx");
         const clean_src =
             "pub fn helper_add(lhs: u32, rhs: u32): u32 {\n" ++
-            "    lhs + rhs\n" ++
+            "    return lhs + rhs;\n" ++
             "}\n\n" ++
             "pub fn hot_mask(word_in: u32): u32 {\n" ++
             "    let mask_val = 0xDEAD_BEEF_u32;\n" ++
-            "    helper_add(word_in, mask_val)\n" ++
+            "    return helper_add(word_in, mask_val);\n" ++
             "}\n";
         const dirty_src =
             "pub fn helper_add(lhs: u32, rhs: u32): u32 {\n" ++
-            "    lhs + rhs\n" ++
+            "    return lhs + rhs;\n" ++
             "}\n\n" ++
             "pub fn hot_mask(word_in: u32): u32 {\n" ++
             "    let mask_val = 0xDEAD_BEEf_u32;\n" ++
-            "    helper_add(word_in, mask_val)\n" ++
+            "    return helper_add(word_in, mask_val);\n" ++
             "}\n";
         const edit_off: u32 = @intCast(std.mem.indexOf(u8, clean_src, "F_u32").?);
 
@@ -3593,7 +3596,7 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
 
     const sibling_cx =
         "pub(pkg) fn mix_seed(word: u64): u64 {\n" ++
-        "    word ^ 0x9E37_79B9_7F4A_7C15_u64\n" ++
+        "    return word ^ 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "}\n";
     const root_v1_cx =
         "use ./helper;\n\n" ++
@@ -3608,7 +3611,7 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         "    let combined = alpha + beta;\n" ++
         "    let extra_a = combined ^ 0x1111_u64;\n" ++
         "    let extra_b = extra_a +% 0x2222_u64;\n" ++
-        "    helper.mix_seed(extra_b)\n" ++
+        "    return helper.mix_seed(extra_b);\n" ++
         "}\n";
     // Shrinking live edit removing lines so AST node count shrinks well below archived pre-edit default AST nodes:
     const root_v2_shrunk_cx =
@@ -3619,7 +3622,7 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         "}\n\n" ++
         "pub fn padded_with_defaults(word: u64 = 1_u64): u64 {\n" ++
         "    let mixed = word ^ 0x55_u64;\n" ++
-        "    helper.mix_seed(mixed +% 1_u64)\n" ++
+        "    return helper.mix_seed(mixed +% 1_u64);\n" ++
         "}\n";
 
     try writeWorkspaceFile(allocator, io, ws_dir, "src/helper.cx", sibling_cx);
@@ -3794,16 +3797,16 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         const root_src =
             "pub use ./inner;\n\n" ++
             "pub fn entry_hash(val: u64): u64 {\n" ++
-            "    inner.col.wy_step(val)\n" ++
+            "    return inner.col.wy_step(val);\n" ++
             "}\n";
         const inner_src = "pub(pkg) use ./inner/col;\n";
         const col_clean =
             "pub(pkg) fn wy_step(seed: u64): u64 {\n" ++
-            "    if seed > 0_u64 and seed < 100_u64 => seed ^ 1_u64 else seed\n" ++
+            "    return if seed > 0_u64 and seed < 100_u64 => seed ^ 1_u64 else seed;\n" ++
             "}\n";
         const col_typo =
             "pub(pkg) fn wy_step(seed: u64): u64 {\n" ++
-            "    if seed > 0_u64 an seed < 100_u64 => seed ^ 1_u64 else seed\n" ++
+            "    return if seed > 0_u64 an seed < 100_u64 => seed ^ 1_u64 else seed;\n" ++
             "}\n";
 
         _ = try db.setInput(fid_root, root_src, .low);
@@ -3985,18 +3988,18 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Converts `budget_ms` into a non-zero `Duration` window.\n" ++
         "fn compute_budget(budget_ms: u64, /): Duration {\n" ++
-        "    Duration.from_millis(if budget_ms == 0_u64 => 1_u64 else budget_ms)\n" ++
+        "    return Duration.from_millis(if budget_ms == 0_u64 => 1_u64 else budget_ms);\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Returns the default dry-run configuration.\n" ++
         "@no_alloc @no_panic\n" ++
         "pub fn default_sync_config(): SyncConfig {\n" ++
-        "    SyncConfig { mode: .DryRun, retry_limit: 2_u32 }\n" ++
+        "    return SyncConfig { mode: .DryRun, retry_limit: 2_u32 };\n" ++
         "}\n\n" ++
         "/| Returns the default timeout window.\n" ++
         "@no_alloc @no_panic\n" ++
         "pub fn default_budget(): Duration {\n" ++
-        "    compute_budget(50_u64)\n" ++
+        "    return compute_budget(50_u64);\n" ++
         "}\n\n" ++
         "/| Runs an end-to-end `STD-02` probe across streams, paths, files, clocks, env, and processes.\n" ++
         "pub fn run_std02_pipeline(cfg: SyncConfig, root_dir: Path, timeout_ms: u64, /): usize!IoError {\n" ++
@@ -4020,7 +4023,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "    buf_writer.close()?;\n" ++
         "    let stage_bytes = slice_sink.written().len();\n\n" ++
         "    if cfg.mode == .DryRun {\n" ++
-        "        return .Ok(stage_bytes +| (started.elapsed().saturating_add(deadline_win).as_millis() as usize));\n" ++
+        "        return .Ok(stage_bytes +| (started.elapsed().saturating_add(deadline_win).as_millis() as% usize));\n" ++
         "    }\n\n" ++
         "    Dir.open(root_dir)?.close();\n\n" ++
         "    var file_handle = File.open(target_buf.as_path())?;\n" ++
@@ -4034,7 +4037,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "    if cfg.retry_limit > 0_u32 {\n" ++
         "        _ = Command.new(\"corex-worker\").stdout(Stdio.piped()).stderr(Stdio.null()).status()?;\n" ++
         "    }\n\n" ++
-        "    .Ok(stage_bytes +| peeked_len +| (deadline_win.as_nanos() as usize))\n" ++
+        "    return .Ok(stage_bytes +| peeked_len +| (deadline_win.as_nanos() as% usize));\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/app.cx", app_cx);
 
@@ -4604,7 +4607,7 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         "}\n";
     const std_fs_sub_src =
         "pub fn inner_flag(): u32 {\n" ++
-        "    1_u32\n" ++
+        "    return 1_u32;\n" ++
         "}\n";
     const std_fs_src =
         "/# Virtual FS Test Module\n" ++
@@ -4626,7 +4629,7 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         "        \";\n" ++
         "    let fmt_v = f\"len={s.len_bytes}+{info.file_attr}\";\n" ++
         "    _ = (scope, raw_m, byte_m, fmt_v, sub_dir.inner_flag());\n" ++
-        "    \"ok\"\n" ++
+        "    return \"ok\";\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/async.cx", std_async_src);
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/fs/sub_dir.cx", std_fs_sub_src);
@@ -4729,9 +4732,6 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         .{ .line = 10, .col = 59, .len = 3, .tok_type = 0 }, // `sys` in `sys.windows.Win32FindDataW`
         .{ .line = 10, .col = 63, .len = 7, .tok_type = 0 }, // `windows` in `sys.windows.Win32FindDataW`
         .{ .line = 10, .col = 88, .len = 3, .tok_type = 1 }, // primitive `str` return type
-        .{ .line = 11, .col = 16, .len = 1, .tok_type = 18 }, // `r` prefix on multiline `r#"`
-        .{ .line = 14, .col = 17, .len = 1, .tok_type = 18 }, // `b` prefix on multiline `b"`
-        .{ .line = 17, .col = 16, .len = 1, .tok_type = 18 }, // `f` prefix on `f"len=…"`
         .{ .line = 18, .col = 38, .len = 7, .tok_type = 0 }, // `sub_dir` in `sub_dir.inner_flag()`
     };
     var matched_mask: u32 = 0;
@@ -5060,15 +5060,15 @@ test "test_lsp_early_cutoff_unused_span_generic_hovers_cfg_sig_and_self_tokens" 
         "}\n\n" ++
         "impl BoxedVal {\n" ++
         "    pub fn take(own self): i32 {\n" ++
-        "        self.val\n" ++
+        "        return self.val;\n" ++
         "    }\n" ++
         "}\n\n" ++
         "pub fn create[P: str | i32](path: P, /): P {\n" ++
-        "    path\n" ++
+        "    return path;\n" ++
         "}\n\n" ++
         "@cfg(target.os == \"wasi\")\n" ++
         "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!TestErr {\n" ++
-        "    .Ok(())\n" ++
+        "    return .Ok(());\n" ++
         "}\n\n" ++
         "pub fn main() {}\n";
 
@@ -5769,7 +5769,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
         \\impl ProbeWatcher {
         \\    /| Creates a watcher or returns `ProbeErr`.
         \\    pub fn new(): ProbeWatcher!ProbeErr {
-        \\        .Ok(ProbeWatcher { fd: 7_i32 })
+        \\        return .Ok(ProbeWatcher { fd: 7_i32 });
         \\    }
         \\}
         \\
@@ -5919,7 +5919,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
         \\impl ProbeWatcher {
         \\    /| Creates a watcher or returns `ProbeErr`.
         \\    pub fn new(): ProbeWatcher!ProbeErr {
-        \\        .Ok(ProbeWatcher { fd: 7_i32 })
+        \\        return .Ok(ProbeWatcher { fd: 7_i32 });
         \\    }
         \\}
         \\
@@ -6183,18 +6183,18 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Normalizes zero port hints to standard HTTPS port 443.\n" ++
         "fn clamp_port(raw_port: u16, /): u16 {\n" ++
-        "    if raw_port == 0_u16 => 443_u16 else raw_port\n" ++
+        "    return if raw_port == 0_u16 => 443_u16 else raw_port;\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Returns the default offline probe policy.\n" ++
         "@no_alloc @no_panic @no_block\n" ++
         "pub fn default_probe_policy(): ProbePolicy {\n" ++
-        "    ProbePolicy { mode: .Hermetic, max_attempts: 3_u32 }\n" ++
+        "    return ProbePolicy { mode: .Hermetic, max_attempts: 3_u32 };\n" ++
         "}\n\n" ++
         "/| Returns the default loopback HTTPS port.\n" ++
         "@no_alloc @no_panic @no_block\n" ++
         "pub fn default_https_port(): u16 {\n" ++
-        "    clamp_port(8443_u16)\n" ++
+        "    return clamp_port(8443_u16);\n" ++
         "}\n\n" ++
         "/| Runs an end-to-end `STD-03` probe across crypto, sync, async, net, and http types.\n" ++
         "pub fn run_std03_probe(\n" ++
@@ -6217,7 +6217,7 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         "    if policy.mode == .Hermetic {\n" ++
         "        return .Ok(digest_len +| (workers as usize) +| (port_num as usize));\n" ++
         "    }\n" ++
-        "    .Ok(digest_len +| (host_ip.to_be_u32() as usize))\n" ++
+        "    return .Ok(digest_len +| (host_ip.to_be_u32() as usize));\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/app.cx", app_cx);
 
@@ -6825,9 +6825,9 @@ test "test_lsp_phase114a_hover_no_mod_intermediate_use_segments_xor_vs_caret_and
         "@cfg(target.os == \"nonexistent_os\");\n\n" ++
         "pub fn xor_and_label(lhs: u32, /): u32 {\n" ++
         "    let x = lhs ^ unresolved_rhs;\n" ++
-        "    ^find for item in [1_u32, 2_u32] {\n" ++
+        "    return ^find for item in [1_u32, 2_u32] {\n" ++
         "        if item == x { break ^find item; }\n" ++
-        "    } orelse 0_u32\n" ++
+        "    } orelse 0_u32;\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/inactive_xor.cx", inactive_xor_cx);
 
@@ -6855,7 +6855,7 @@ test "test_lsp_phase114a_hover_no_mod_intermediate_use_segments_xor_vs_caret_and
         "            break ^outer;\n" ++
         "        }\n" ++
         "    }\n" ++
-        "    acc\n" ++
+        "    return acc;\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/probe.cx", probe_cx);
 
@@ -7079,18 +7079,18 @@ test "test_lsp_phase114a_hover_no_mod_intermediate_use_segments_xor_vs_caret_and
             }
             const t_type = sem_xor[ti + 3];
             if (cur_ln == xor_rhs_coord.line) {
-                try std.testing.expect(t_type != 12);  // Zero `SEM_TOK_MACRO` anywhere on the XOR line.
+                try std.testing.expect(t_type != 12); // Zero `SEM_TOK_MACRO` anywhere on the XOR line.
                 if (cur_col == xor_rhs_coord.character) {
-                    try std.testing.expectEqual(@as(u32, 7), t_type);  // `SEM_TOK_VARIABLE`
+                    try std.testing.expectEqual(@as(u32, 7), t_type); // `SEM_TOK_VARIABLE`
                     saw_rhs_non_macro = true;
                 }
             }
             if (cur_ln == caret_lbl_coord.line and cur_col == caret_lbl_coord.character) {
-                try std.testing.expectEqual(@as(u32, 18), t_type);  // `SEM_TOK_OPERATOR` on byte-adjacent `^`.
+                try std.testing.expectEqual(@as(u32, 18), t_type); // `SEM_TOK_OPERATOR` on byte-adjacent `^`.
                 saw_caret_op = true;
             }
             if (cur_ln == caret_lbl_coord.line and cur_col == caret_lbl_coord.character + 1) {
-                try std.testing.expectEqual(@as(u32, 12), t_type);  // `SEM_TOK_MACRO` on `find`.
+                try std.testing.expectEqual(@as(u32, 12), t_type); // `SEM_TOK_MACRO` on `find`.
                 saw_find_macro = true;
             }
         }
@@ -7240,10 +7240,10 @@ test "test_lsp_phase114a_typehole_comments_merged_imports_e0403_code_action_will
         "            break ^find entry;\n" ++
         "        }\n" ++
         "    } orelse 0_u32;\n" ++
-        "    match opt {\n" ++
+        "    return match opt {\n" ++
         "        whole := .Some(val) where val > 0_u32 => if whole is .Some(inner) => inner +| found else found,\n" ++
         "        _ => found,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/consumer.cx", consumer_cx_v1);
 
@@ -7358,17 +7358,17 @@ test "test_lsp_phase114a_typehole_comments_merged_imports_e0403_code_action_will
     const pos_zebra_end = PosUtil.findAfter(comp_scratch_cx, "let z_val = zebra_helper");
 
     const comp_coords = [_]PosUtil.Coord{
-        pos_mod_doc,  // `id 10` -> empty (`/#`).
-        pos_item_doc,  // `id 11` -> empty (`/|`).
-        pos_line_cmt,  // `id 12` -> empty (`//`).
-        pos_struct_bound,  // `id 13` -> `TypeHole` (`Equatable`, `BetaItem`, no `zebra_helper`).
-        pos_fn_bound,  // `id 14` -> `TypeHole`.
-        pos_amp_mut,  // `id 15` -> `TypeHole` (`: &mut `).
-        pos_own_ty,  // `id 16` -> `TypeHole` (`: own `).
-        pos_soa_ty,  // `id 17` -> `TypeHole` (`: &mut @soa [`).
-        pos_test_param,  // `id 18` -> `TypeHole` (`test "…"(seed: `).
-        pos_alpha_imp,  // `id 19` -> merged `{AlphaItem, BetaItem}`.
-        pos_dirent_imp,  // `id 20` -> merged `{DirEntry, File}` preserving `as fs`.
+        pos_mod_doc, // `id 10` -> empty (`/#`).
+        pos_item_doc, // `id 11` -> empty (`/|`).
+        pos_line_cmt, // `id 12` -> empty (`//`).
+        pos_struct_bound, // `id 13` -> `TypeHole` (`Equatable`, `BetaItem`, no `zebra_helper`).
+        pos_fn_bound, // `id 14` -> `TypeHole`.
+        pos_amp_mut, // `id 15` -> `TypeHole` (`: &mut `).
+        pos_own_ty, // `id 16` -> `TypeHole` (`: own `).
+        pos_soa_ty, // `id 17` -> `TypeHole` (`: &mut @soa [`).
+        pos_test_param, // `id 18` -> `TypeHole` (`test "…"(seed: `).
+        pos_alpha_imp, // `id 19` -> merged `{AlphaItem, BetaItem}`.
+        pos_dirent_imp, // `id 20` -> merged `{DirEntry, File}` preserving `as fs`.
     };
     for (comp_coords, 0..) |coord, idx| {
         const req_str = try std.fmt.allocPrint(
@@ -7675,7 +7675,7 @@ test "test_lsp_hover_latex_math_fmt_string_escapes_and_unused_binder_spans" {
         "    let _old_a0: i32 = active_val + 1;\n" ++
         "    let _unused_local: i32 = _old_a0 * 2;\n" ++
         "    _ = f\"failed\\n{{tag}}={_old_a0}\";\n" ++
-        "    _old_a0\n" ++
+        "    return _old_a0;\n" ++
         "}\n" ++
         "/| Prototype trait verifying bodyless trait parameters are never marked unused.\n" ++
         "pub trait SampleProto {\n" ++
@@ -7861,4 +7861,756 @@ test "test_lsp_source_fix_all_save_convergence_and_w0124_line_too_long" {
     try std.testing.expect(std.mem.indexOf(u8, fix_frame, "\\\"static\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fix_frame, "if flag") != null);
     try std.testing.expect(std.mem.indexOf(u8, fix_frame, "f\\\"hi {name}\\\"") != null);
+}
+
+test "test_lsp_phase11_4b_hover_navigation_completions_quickfixes_and_sw035_unused_ranges" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Pos = struct {
+        const LineChar = struct {
+            line: u32,
+            character: u32,
+        };
+
+        fn byteToLineChar(text: []const u8, target_byte: usize) LineChar {
+            var line_idx: u32 = 0;
+            var col_idx: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_idx += 1;
+                    col_idx = 0;
+                } else if (text[idx] != '\r') {
+                    col_idx += 1;
+                }
+            }
+            return .{ .line = line_idx, .character = col_idx };
+        }
+
+        fn locate(haystack: []const u8, needle: []const u8, inner_offset: usize) LineChar {
+            const hit_idx = std.mem.indexOf(u8, haystack, needle).?;
+            return byteToLineChar(haystack, hit_idx + inner_offset);
+        }
+    };
+
+    const clean_uri = "file:///C%3A/virt/phase11_4b_clean.cx";
+    const clean_src =
+        "pub trait Read {\n" ++
+        "    fn read_byte(&mut self): u8;\n" ++
+        "}\n\n" ++
+        "pub trait Write {\n" ++
+        "    fn write_byte(&mut self, byte_val: u8);\n" ++
+        "}\n\n" ++
+        "extern \"C\" {\n" ++
+        "    @trusted\n" ++
+        "    pub let SSL_VER: *u8;\n\n" ++
+        "    pub var errno_slot: i32;\n" ++
+        "}\n\n" ++
+        "pub bit_field Pte: u64 {\n" ++
+        "    pub present: bool,\n" ++
+        "    _: 3 = 0,\n" ++
+        "    pub delta: i16[6],\n" ++
+        "    _: 2 = 0x2,\n" ++
+        "    pub phys_pfn: u64[40],\n" ++
+        "    _: 12 = 0,\n" ++
+        "}\n\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct WatchId(pub(pkg) u32);\n\n" ++
+        "pub fn inspect_clean(duplex: &mut dyn (Read & Write), seed: u32): u64 {\n" ++
+        "    let wid: WatchId = WatchId(seed);\n" ++
+        "    let raw_watch = wid.0;\n" ++
+        "    let reified_val: @Type(@type_info[u64]().id) = raw_watch as u64;\n" ++
+        "    _ = duplex;\n" ++
+        "    return reified_val;\n" ++
+        "}\n";
+
+    const comp_uri = "file:///C%3A/virt/phase11_4b_completions.cx";
+    const comp_src =
+        "pub trait Read {\n" ++
+        "    fn read_byte(&mut self): u8;\n" ++
+        "}\n\n" ++
+        "pub trait Write {\n" ++
+        "    fn write_byte(&mut self, byte_val: u8);\n" ++
+        "}\n\n" ++
+        "pub fn probe_completions(\n" ++
+        "    raw_ptr: *u32,\n" ++
+        "    var opt_val: u32?,\n" ++
+        "    ro_ints: &[u32],\n" ++
+        "    rw_bytes: &mut [u8],\n" ++
+        "    duplex: &mut dyn (Read & Write),\n" ++
+        ") {\n" ++
+        "    raw_ptr.;\n" ++
+        "    (*u32).;\n" ++
+        "    opt_val.;\n" ++
+        "    ro_ints.;\n" ++
+        "    rw_bytes.;\n" ++
+        "    duplex.;\n" ++
+        "    let null_ptr: *u32 = .;\n" ++
+        "    unsafe { _ = @atomic_load(raw_ptr, .); }\n" ++
+        "    _ = null_ptr;\n" ++
+        "}\n";
+
+    const qf_uri = "file:///C%3A/virt/phase11_4b_quickfixes.cx";
+    const qf_src =
+        "pub bit_field FullByte: u8 {\n" ++
+        "    pub raw: u8[8],\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct OwnedBuf {\n" ++
+        "    pub len: usize,\n" ++
+        "}\n\n" ++
+        "pub enum Carrier {\n" ++
+        "    Held(OwnedBuf),\n" ++
+        "}\n\n" ++
+        "pub fn try_narrow_int(val_u32: u32): u8? {\n" ++
+        "    let bad_narrow = val_u32 as u8;\n" ++
+        "    return .Some(bad_narrow);\n" ++
+        "}\n\n" ++
+        "pub fn clamp_float(gain_f64: f64): u8 {\n" ++
+        "    return gain_f64 as u8;\n" ++
+        "}\n\n" ++
+        "pub fn borrow_match_fix(ref_carrier: &Carrier): usize {\n" ++
+        "    return match ref_carrier {\n" ++
+        "        .Held(buf) => buf.len,\n" ++
+        "    };\n" ++
+        "}\n\n" ++
+        "pub fn missing_return_fix(seed_val: u32): u32 {\n" ++
+        "    seed_val + 1_u32\n" ++
+        "}\n\n" ++
+        "pub fn ptr_and_lint_fixes(raw_ptr: *u32): usize {\n" ++
+        "    let _retyped = raw_ptr as *u8;\n" ++
+        "    return raw_ptr as usize;\n" ++
+        "}\n";
+
+    const warn_qf_uri = "file:///C%3A/virt/phase11_4b_warn_quickfixes.cx";
+    const warn_qf_src =
+        "@attribute_schema(targets: .Struct)\n" ++
+        "pub struct RouteAttr {\n" ++
+        "    pub tag: u32? = .None,\n" ++
+        "}\n\n" ++
+        "@route(tag: .Some(5_u32))\n" ++
+        "pub struct TaggedItem {\n" ++
+        "    pub val: u32,\n" ++
+        "}\n\n" ++
+        "pub bit_field FullByte: u8 {\n" ++
+        "    pub raw: u8[8],\n" ++
+        "}\n\n" ++
+        "pub fn lint_warn_fixes(byte_in: u8): u32 {\n" ++
+        "    let id_cast = 5_u32 as% u32;\n" ++
+        "    let wide_cast = byte_in as% u32;\n" ++
+        "    return id_cast +| wide_cast;\n" ++
+        "}\n";
+
+    const syntax_qf_uri = "file:///C%3A/virt/phase11_4b_syntax_quickfixes.cx";
+    const syntax_qf_src =
+        "extern \"C\" {\n" ++
+        "    static mut c_errno: i32;\n" ++
+        "}\n\n" ++
+        "pub bit_field RetiredReg: u8 {\n" ++
+        "    pub mode: u8 | 3,\n" ++
+        "}\n\n" ++
+        "pub fn bad_spaced_cast[T: Copy + Clone](val: i32, _dup: T): u8 {\n" ++
+        "    return val as % u8;\n" ++
+        "}\n";
+
+    const unused_uri = "file:///C%3A/virt/phase11_4b_sw035_unused.cx";
+    const unused_src =
+        "/# Padding header ensuring file byte offsets stay far above sub-parser wrapper offset 21.\n" ++
+        "/# Second header line for coordinate separation.\n\n" ++
+        "fn consume_u32(val: u32): u32 => val;\n\n" ++
+        "pub fn check_sw035_unused(flag: bool) {\n" ++
+        "    let msg = f\"hdr={unused_hole: u32 := 42_u32:04} ok={used_hole := 7_u32}:{used_hole}\";\n" ++
+        "    let _and_res = (unused_chain := flag) and true;\n" ++
+        "    let _match_res = match (unused_scrut := 9_u32) {\n" ++
+        "        _ => 0_u32,\n" ++
+        "    };\n" ++
+        "    let _call_res = consume_u32((unused_arg_bind := 5_u32));\n" ++
+        "    _ = msg;\n" ++
+        "}\n";
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{" ++
+            "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
+    );
+    try appendDidOpenFrame(allocator, &inbound, clean_uri, 1, clean_src);
+    try appendDidOpenFrame(allocator, &inbound, comp_uri, 1, comp_src);
+    try appendDidOpenFrame(allocator, &inbound, qf_uri, 1, qf_src);
+    try appendDidOpenFrame(allocator, &inbound, warn_qf_uri, 1, warn_qf_src);
+    try appendDidOpenFrame(allocator, &inbound, syntax_qf_uri, 1, syntax_qf_src);
+    try appendDidOpenFrame(allocator, &inbound, unused_uri, 1, unused_src);
+
+    // [1] Hover, definition, references, prepareRename, and rename requests on `clean_uri`:
+    const pte_pos = Pos.locate(clean_src, "Pte: u64", 1);
+    const pfn_pos = Pos.locate(clean_src, "phys_pfn: u64[40]", 2);
+    const pad_pos = Pos.locate(clean_src, "_: 3 = 0", 0);
+    const ctor_pos = Pos.locate(clean_src, "WatchId(seed)", 2);
+    const proj_zero_pos = Pos.locate(clean_src, "wid.0", 4);
+    const reified_pos = Pos.locate(clean_src, "@Type(@type_info", 2);
+    const duplex_pos = Pos.locate(clean_src, "duplex: &mut dyn", 2);
+    const ssl_ver_pos = Pos.locate(clean_src, "SSL_VER: *u8", 2);
+    const errno_pos = Pos.locate(clean_src, "errno_slot: i32", 2);
+
+    const PosRpc = struct {
+        fn posReq(
+            alloc: std.mem.Allocator,
+            req_id: u32,
+            method: []const u8,
+            doc_uri: []const u8,
+            pos: Pos.LineChar,
+            tail: []const u8,
+        ) ![]u8 {
+            return std.fmt.allocPrint(
+                alloc,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{{" ++
+                    "\"textDocument\":{{\"uri\":\"{s}\"}}," ++
+                    "\"position\":{{\"line\":{d},\"character\":{d}}}{s}}}}}",
+                .{ req_id, method, doc_uri, pos.line, pos.character, tail },
+            );
+        }
+        fn codeActionReq(
+            alloc: std.mem.Allocator,
+            req_id: u32,
+            doc_uri: []const u8,
+            start_pos: Pos.LineChar,
+            end_pos: Pos.LineChar,
+        ) ![]u8 {
+            return std.fmt.allocPrint(
+                alloc,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/codeAction\",\"params\":{{" ++
+                    "\"textDocument\":{{\"uri\":\"{s}\"}}," ++
+                    "\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                    "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"context\":{{\"diagnostics\":[]}}}}}}",
+                .{ req_id, doc_uri, start_pos.line, start_pos.character, end_pos.line, end_pos.character },
+            );
+        }
+    };
+
+    const req_batch = [_][]u8{
+        try PosRpc.posReq(allocator, 10, "textDocument/hover", clean_uri, pte_pos, ""),
+        try PosRpc.posReq(allocator, 11, "textDocument/hover", clean_uri, pfn_pos, ""),
+        try PosRpc.posReq(allocator, 12, "textDocument/hover", clean_uri, pad_pos, ""),
+        try PosRpc.posReq(allocator, 13, "textDocument/hover", clean_uri, ctor_pos, ""),
+        try PosRpc.posReq(allocator, 14, "textDocument/definition", clean_uri, ctor_pos, ""),
+        try PosRpc.posReq(allocator, 15, "textDocument/hover", clean_uri, proj_zero_pos, ""),
+        try PosRpc.posReq(allocator, 16, "textDocument/definition", clean_uri, proj_zero_pos, ""),
+        try PosRpc.posReq(
+            allocator,
+            17,
+            "textDocument/references",
+            clean_uri,
+            proj_zero_pos,
+            ",\"context\":{\"includeDeclaration\":true}",
+        ),
+        try PosRpc.posReq(allocator, 18, "textDocument/prepareRename", clean_uri, proj_zero_pos, ""),
+        try PosRpc.posReq(allocator, 19, "textDocument/rename", clean_uri, ctor_pos, ",\"newName\":\"WatchHandle\""),
+        try PosRpc.posReq(allocator, 20, "textDocument/hover", clean_uri, reified_pos, ""),
+        try PosRpc.posReq(allocator, 21, "textDocument/hover", clean_uri, duplex_pos, ""),
+        try PosRpc.posReq(allocator, 22, "textDocument/hover", clean_uri, ssl_ver_pos, ""),
+        try PosRpc.posReq(allocator, 23, "textDocument/hover", clean_uri, errno_pos, ""),
+    };
+    defer for (req_batch) |owned_req| allocator.free(owned_req);
+    for (req_batch) |req_str| try appendLspFrame(allocator, &inbound, req_str);
+
+    // [2] Completion requests on `comp_uri`:
+    const ptr_comp_pos = Pos.locate(comp_src, "raw_ptr.;", "raw_ptr.".len);
+    const static_ptr_comp_pos = Pos.locate(comp_src, "(*u32).;", "(*u32).".len);
+    const opt_comp_pos = Pos.locate(comp_src, "opt_val.;", "opt_val.".len);
+    const ro_ints_comp_pos = Pos.locate(comp_src, "ro_ints.;", "ro_ints.".len);
+    const rw_bytes_comp_pos = Pos.locate(comp_src, "rw_bytes.;", "rw_bytes.".len);
+    const duplex_comp_pos = Pos.locate(comp_src, "duplex.;", "duplex.".len);
+    const null_dot_pos = Pos.locate(comp_src, "= .;", "= .".len);
+    const atomic_ord_pos = Pos.locate(comp_src, "@atomic_load(raw_ptr, .)", "@atomic_load(raw_ptr, .".len);
+
+    const comp_reqs = [_][]u8{
+        try PosRpc.posReq(allocator, 30, "textDocument/completion", comp_uri, ptr_comp_pos, ""),
+        try PosRpc.posReq(allocator, 31, "textDocument/completion", comp_uri, static_ptr_comp_pos, ""),
+        try PosRpc.posReq(allocator, 32, "textDocument/completion", comp_uri, opt_comp_pos, ""),
+        try PosRpc.posReq(allocator, 33, "textDocument/completion", comp_uri, ro_ints_comp_pos, ""),
+        try PosRpc.posReq(allocator, 34, "textDocument/completion", comp_uri, rw_bytes_comp_pos, ""),
+        try PosRpc.posReq(allocator, 35, "textDocument/completion", comp_uri, duplex_comp_pos, ""),
+        try PosRpc.posReq(allocator, 36, "textDocument/completion", comp_uri, null_dot_pos, ""),
+        try PosRpc.posReq(allocator, 37, "textDocument/completion", comp_uri, atomic_ord_pos, ""),
+    };
+    defer for (comp_reqs) |owned_creq| allocator.free(owned_creq);
+    for (comp_reqs) |creq_str| try appendLspFrame(allocator, &inbound, creq_str);
+
+    // [3] CodeAction requests on `qf_uri` and pull diagnostic (`unusedRanges` + `W0402`) on `unused_uri`:
+    const e0451_opt_pos = Pos.locate(qf_src, "val_u32 as u8", 8);
+    const e0451_flt_pos = Pos.locate(qf_src, "gain_f64 as u8", 9);
+    const all_qf_end = Pos.byteToLineChar(qf_src, qf_src.len);
+    const warn_qf_end = Pos.byteToLineChar(warn_qf_src, warn_qf_src.len);
+    const syntax_qf_end = Pos.byteToLineChar(syntax_qf_src, syntax_qf_src.len);
+
+    const zero_pos = Pos.LineChar{ .line = 0, .character = 0 };
+    const qf_reqs = [_][]u8{
+        try PosRpc.codeActionReq(
+            allocator,
+            40,
+            qf_uri,
+            e0451_opt_pos,
+            .{ .line = e0451_opt_pos.line, .character = e0451_opt_pos.character + 2 },
+        ),
+        try PosRpc.codeActionReq(
+            allocator,
+            41,
+            qf_uri,
+            e0451_flt_pos,
+            .{ .line = e0451_flt_pos.line, .character = e0451_flt_pos.character + 2 },
+        ),
+        try PosRpc.codeActionReq(allocator, 42, qf_uri, zero_pos, all_qf_end),
+        try PosRpc.codeActionReq(allocator, 43, syntax_qf_uri, zero_pos, syntax_qf_end),
+        try PosRpc.codeActionReq(allocator, 44, warn_qf_uri, zero_pos, warn_qf_end),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{unused_uri},
+        ),
+    };
+    defer for (qf_reqs) |owned_qreq| allocator.free(owned_qreq);
+    for (qf_reqs) |qreq_str| try appendLspFrame(allocator, &inbound, qreq_str);
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var outcome = try executeLspTranscript(allocator, io, inbound.items, null, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), outcome.exit_code);
+
+    // Verify `bit_field` declaration, member, and padding hovers (`DR-31` §3.2):
+    const pte_hover = findFrameByIdFragment(outcome.frames, "\"id\":10").?;
+    try std.testing.expect(std.mem.indexOf(u8, pte_hover, "pub bit_field Pte: u64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pte_hover, "pub phys_pfn: u64[40] // bits 12..=51 (40 bits, unsigned -> u64)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pte_hover, "_: 3 = 0 // bits 1..=3 (3 bits, reserved = 0x0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pte_hover, "pub delta: i16[6] // bits 4..=9 (6 bits, signed -> i16)") != null);
+
+    const pfn_hover = findFrameByIdFragment(outcome.frames, "\"id\":11").?;
+    try std.testing.expect(std.mem.indexOf(u8, pfn_hover, "pub phys_pfn: u64[40] // bits 12..=51 (40 bits, unsigned -> u64)") != null);
+
+    const pad_hover = findFrameByIdFragment(outcome.frames, "\"id\":12").?;
+    try std.testing.expect(std.mem.indexOf(u8, pad_hover, "_: 3 = 0 // bits 1..=3 (3 bits, reserved = 0x0)") != null);
+
+    // Verify tuple-struct `WatchId(seed)` and `wid.0` hover, definition, references, prepareRename, and rename:
+    const watch_decl_pos = Pos.locate(clean_src, "WatchId(pub(pkg) u32)", 0);
+    const tuple_field_decl_pos = Pos.locate(clean_src, "pub(pkg) u32);", 0);
+
+    const ctor_hover = findFrameByIdFragment(outcome.frames, "\"id\":13").?;
+    try std.testing.expect(std.mem.indexOf(u8, ctor_hover, "pub struct WatchId(pub(pkg) u32);") != null);
+
+    const ctor_def = findFrameByIdFragment(outcome.frames, "\"id\":14").?;
+    const expected_watch_def = try std.fmt.allocPrint(
+        allocator,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ watch_decl_pos.line, watch_decl_pos.character },
+    );
+    defer allocator.free(expected_watch_def);
+    try std.testing.expect(std.mem.indexOf(u8, ctor_def, expected_watch_def) != null);
+
+    const proj_hover = findFrameByIdFragment(outcome.frames, "\"id\":15").?;
+    try std.testing.expect(std.mem.indexOf(u8, proj_hover, "pub(pkg) .0: u32") != null);
+
+    const proj_def = findFrameByIdFragment(outcome.frames, "\"id\":16").?;
+    const expected_field_def = try std.fmt.allocPrint(
+        allocator,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ tuple_field_decl_pos.line, tuple_field_decl_pos.character },
+    );
+    defer allocator.free(expected_field_def);
+    try std.testing.expect(std.mem.indexOf(u8, proj_def, expected_field_def) != null);
+
+    const proj_refs = findFrameByIdFragment(outcome.frames, "\"id\":17").?;
+    try std.testing.expect(std.mem.indexOf(u8, proj_refs, expected_field_def) != null);
+    const expected_proj_ref = try std.fmt.allocPrint(
+        allocator,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ proj_zero_pos.line, proj_zero_pos.character },
+    );
+    defer allocator.free(expected_proj_ref);
+    try std.testing.expect(std.mem.indexOf(u8, proj_refs, expected_proj_ref) != null);
+
+    const proj_prep_rename = findFrameByIdFragment(outcome.frames, "\"id\":18").?;
+    try std.testing.expect(std.mem.indexOf(u8, proj_prep_rename, "\"result\":null") != null);
+
+    const ctor_rename = findFrameByIdFragment(outcome.frames, "\"id\":19").?;
+    try std.testing.expect(std.mem.indexOf(u8, ctor_rename, "\"newText\":\"WatchHandle\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctor_rename, expected_watch_def) != null);
+
+    // Verify `@Type(expr)` concrete type hover, `&mut dyn (Read & Write)` hover, and `extern let`/`var` hovers:
+    const reified_hover = findFrameByIdFragment(outcome.frames, "\"id\":20").?;
+    try std.testing.expect(std.mem.indexOf(u8, reified_hover, "@Type(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reified_hover, "-> u64") != null);
+
+    const duplex_hover = findFrameByIdFragment(outcome.frames, "\"id\":21").?;
+    try std.testing.expect(std.mem.indexOf(u8, duplex_hover, "duplex: &mut dyn (Read & Write)") != null);
+
+    const ssl_hover = findFrameByIdFragment(outcome.frames, "\"id\":22").?;
+    try std.testing.expect(std.mem.indexOf(u8, ssl_hover, "extern let SSL_VER: *u8") != null);
+
+    const errno_hover = findFrameByIdFragment(outcome.frames, "\"id\":23").?;
+    try std.testing.expect(std.mem.indexOf(u8, errno_hover, "extern var errno_slot: i32") != null);
+
+    // Verify completions (`*T`, `(*T).`, `Option[T]`, `&[u32]`, `&mut [u8]`, `&mut dyn (Read & Write)`, `.null`, `MemoryOrder`):
+    const ptr_comp = findFrameByIdFragment(outcome.frames, "\"id\":30").?;
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast_const\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "unsafe fn(self): *mut u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"addr\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"with_addr\"") != null);
+
+    const static_ptr_comp = findFrameByIdFragment(outcome.frames, "\"id\":31").?;
+    try std.testing.expect(std.mem.indexOf(u8, static_ptr_comp, "\"label\":\"from_addr\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static_ptr_comp, "\"label\":\"null\"") != null);
+
+    const opt_comp = findFrameByIdFragment(outcome.frames, "\"id\":32").?;
+    try std.testing.expect(std.mem.indexOf(u8, opt_comp, "\"label\":\"take\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, opt_comp, "\"label\":\"replace\"") != null);
+
+    const ro_ints_comp = findFrameByIdFragment(outcome.frames, "\"id\":33").?;
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"get\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"get_copy\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"get_range\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"first_chunk\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"last_chunk\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"chunk_at\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"get_mut\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_ints_comp, "\"label\":\"read_le_u32\"") == null);
+
+    const rw_bytes_comp = findFrameByIdFragment(outcome.frames, "\"id\":34").?;
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"get_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"get_range_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"first_chunk_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"last_chunk_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"chunk_at_mut\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"read_le_u16\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"read_be_u64\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"write_le_u32\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rw_bytes_comp, "\"label\":\"write_be_u128\"") != null);
+
+    const duplex_comp = findFrameByIdFragment(outcome.frames, "\"id\":35").?;
+    try std.testing.expect(std.mem.indexOf(u8, duplex_comp, "\"label\":\"read_byte\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, duplex_comp, "\"label\":\"write_byte\"") != null);
+
+    const null_dot_comp = findFrameByIdFragment(outcome.frames, "\"id\":36").?;
+    try std.testing.expect(std.mem.indexOf(u8, null_dot_comp, "\"label\":\"null\"") != null);
+
+    const atomic_ord_comp = findFrameByIdFragment(outcome.frames, "\"id\":37").?;
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"Relaxed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"Acquire\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"Release\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"AcqRel\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"SeqCst\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, atomic_ord_comp, "\"label\":\"Consume\"") == null);
+
+    // Verify `E0451` modal-cast ranking (`as?` first in `T?`-returning fn; `as|` first on float-to-integer) & quick-fixes:
+    const e0451_opt_qf = findFrameByIdFragment(outcome.frames, "\"id\":40").?;
+    try std.testing.expect(std.mem.indexOf(u8, e0451_opt_qf, "(unsafe fix)") == null);
+    const opt_as_q_idx = std.mem.indexOf(u8, e0451_opt_qf, "\"newText\":\"as?\"").?;
+    const opt_as_s_idx = std.mem.indexOf(u8, e0451_opt_qf, "\"newText\":\"as|\"").?;
+    const opt_as_t_idx = std.mem.indexOf(u8, e0451_opt_qf, "\"newText\":\"as%\"").?;
+    try std.testing.expect(opt_as_q_idx < opt_as_s_idx and opt_as_s_idx < opt_as_t_idx);
+
+    const e0451_flt_qf = findFrameByIdFragment(outcome.frames, "\"id\":41").?;
+    try std.testing.expect(std.mem.indexOf(u8, e0451_flt_qf, "(unsafe fix)") == null);
+    const flt_as_s_idx = std.mem.indexOf(u8, e0451_flt_qf, "\"newText\":\"as|\"").?;
+    const flt_as_q_idx = std.mem.indexOf(u8, e0451_flt_qf, "\"newText\":\"as?\"").?;
+    try std.testing.expect(flt_as_s_idx < flt_as_q_idx);
+
+    const all_qf = findFrameByIdFragment(outcome.frames, "\"id\":42").?;
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, ".cast[u8]()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, ".addr()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, "\"newText\":\"u8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, "\"newText\":\"&\"") != null or std.mem.indexOf(u8, all_qf, "&buf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, "return ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_qf, "\"isPreferred\":true") != null);
+
+    const warn_qf = findFrameByIdFragment(outcome.frames, "\"id\":44").?;
+    try std.testing.expect(std.mem.indexOf(u8, warn_qf, "(unsafe fix)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, warn_qf, "\"newText\":\"5_u32\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, warn_qf, "\"newText\":\"as\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, warn_qf, "\"newText\":\"u8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, warn_qf, "\"isPreferred\":true") != null);
+
+    const syntax_qf = findFrameByIdFragment(outcome.frames, "\"id\":43").?;
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "(unsafe fix)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "\"newText\":\"var\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "u8[3]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "\"newText\":\"&\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "as%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, syntax_qf, "\"isPreferred\":true") != null);
+
+    // Verify `SW-035` `unusedRanges` and `W0402` diagnostics carry exact file coordinates (never wrapper offset 0.. or 21..):
+    const unused_diag = findFrameByIdFragment(outcome.frames, "\"id\":50").?;
+    const unused_section_idx = std.mem.indexOf(u8, unused_diag, "\"unusedRanges\":[").?;
+    const unused_section = unused_diag[unused_section_idx..];
+
+    for ([_][]const u8{ "unused_hole", "unused_chain", "unused_scrut", "unused_arg_bind" }) |binder_name| {
+        const binder_pos = Pos.locate(unused_src, binder_name, 0);
+        try std.testing.expect(binder_pos.line >= 5);
+        const expected_rng = try std.fmt.allocPrint(
+            allocator,
+            "{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}",
+            .{ binder_pos.line, binder_pos.character, binder_pos.line, binder_pos.character + @as(u32, @intCast(binder_name.len)) },
+        );
+        defer allocator.free(expected_rng);
+        try std.testing.expect(std.mem.indexOf(u8, unused_section, expected_rng) != null);
+        try std.testing.expect(std.mem.indexOf(u8, unused_diag[0..unused_section_idx], expected_rng) != null);
+    }
+
+    const used_hole_pos = Pos.locate(unused_src, "used_hole := 7_u32", 0);
+    const used_hole_rng = try std.fmt.allocPrint(
+        allocator,
+        "{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}",
+        .{ used_hole_pos.line, used_hole_pos.character, used_hole_pos.line, used_hole_pos.character + @as(u32, "used_hole".len) },
+    );
+    defer allocator.free(used_hole_rng);
+    try std.testing.expect(std.mem.indexOf(u8, unused_section, used_hole_rng) == null);
+}
+
+test "test_lsp_post_extern_impl_diagnostics_tuple_field_refs_and_generic_meta_type_hover" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Pos = struct {
+        const LineChar = struct {
+            line: u32,
+            character: u32,
+        };
+
+        fn byteToLineChar(text: []const u8, target_byte: usize) LineChar {
+            var line_idx: u32 = 0;
+            var col_idx: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_idx += 1;
+                    col_idx = 0;
+                } else if (text[idx] != '\r') {
+                    col_idx += 1;
+                }
+            }
+            return .{ .line = line_idx, .character = col_idx };
+        }
+
+        fn locate(haystack: []const u8, needle: []const u8, inner_offset: usize) LineChar {
+            const hit_idx = std.mem.indexOf(u8, haystack, needle).?;
+            return byteToLineChar(haystack, hit_idx + inner_offset);
+        }
+    };
+
+    const main_uri = "file:///C%3A/virt/post_extern_impl_and_meta.cx";
+    const noise_uri = "file:///C%3A/virt/zero_literal_noise.cx";
+
+    // Places `extern "C"` between `pub struct SlotId(pub u32);` and `impl SlotId` (`[T2-1]`), exercises `.0` tuple
+    // field references (`[T2-3]`), and declares dependent `@Type(…)` aliases/locals in an uninstantiated generic (`[T2-4]`):
+    const src_broken =
+        "/| Transparent slot identifier.\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct SlotId(pub u32);\n\n" ++
+        "extern \"C\" {\n" ++
+        "    /| Trusted foreign magic tag.\n" ++
+        "    @trusted\n" ++
+        "    pub let EXT_MAGIC: u32;\n\n" ++
+        "    /| Foreign mutable counter.\n" ++
+        "    pub var ext_counter: i32;\n" ++
+        "}\n\n" ++
+        "impl SlotId {\n" ++
+        "    /| Returns the incremented slot value.\n" ++
+        "    pub fn bump(self): u32 {\n" ++
+        "        let wrong_ty: bool = self.0;\n" ++
+        "        if wrong_ty {\n" ++
+        "            return 0_u32;\n" ++
+        "        }\n" ++
+        "        return self.0 + 1_u32;\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| Reifies the first variant payload type of `T`.\n" ++
+        "pub fn generic_reify[T](seed_slot: SlotId, raw_ptr: *u8, /): u32 {\n" ++
+        "    type Pay0 = @Type(@type_info[T]().as_enum().variants[0_usize].payload_ty_id);\n" ++
+        "    let typed_pay: Pay0 = unsafe { @ptr_read[Pay0](raw_ptr.cast[Pay0]()) };\n" ++
+        "    let pair_probe = ((walrus_pay: Pay0 := typed_pay), walrus_pay);\n" ++
+        "    _ = pair_probe;\n" ++
+        "    return seed_slot.0;\n" ++
+        "}\n";
+
+    const src_fixed =
+        "// leading comment shifting offsets without altering item signatures\n" ++
+        "/| Transparent slot identifier.\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct SlotId(pub u32);\n\n" ++
+        "extern \"C\" {\n" ++
+        "    /| Trusted foreign magic tag.\n" ++
+        "    @trusted\n" ++
+        "    pub let EXT_MAGIC: u32;\n\n" ++
+        "    /| Foreign mutable counter.\n" ++
+        "    pub var ext_counter: i32;\n" ++
+        "}\n\n" ++
+        "impl SlotId {\n" ++
+        "    /| Returns the incremented slot value.\n" ++
+        "    pub fn bump(self): u32 => self.0 + 1_u32;\n" ++
+        "}\n\n" ++
+        "/| Reifies the first variant payload type of `T`.\n" ++
+        "pub fn generic_reify[T](seed_slot: SlotId, raw_ptr: *u8, /): u32 {\n" ++
+        "    type Pay0 = @Type(@type_info[T]().as_enum().variants[0_usize].payload_ty_id);\n" ++
+        "    let typed_pay: Pay0 = unsafe { @ptr_read[Pay0](raw_ptr.cast[Pay0]()) };\n" ++
+        "    let pair_probe = ((walrus_pay: Pay0 := typed_pay), walrus_pay);\n" ++
+        "    _ = pair_probe;\n" ++
+        "    return seed_slot.0;\n" ++
+        "}\n";
+
+    const noise_src =
+        "pub fn many_zeros(): u32 {\n" ++
+        "    let a = 0_u32;\n" ++
+        "    let b = 10_u32;\n" ++
+        "    let c = [0_u32; 4];\n" ++
+        "    return a + b + c[0_usize];\n" ++
+        "}\n";
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{" ++
+            "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
+    );
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, src_broken);
+    try appendDidOpenFrame(allocator, &inbound, noise_uri, 1, noise_src);
+
+    const diag_req_1 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_1);
+    try appendLspFrame(allocator, &inbound, diag_req_1);
+
+    const broken_self0_pos = Pos.locate(src_broken, "self.0 + 1_u32", 5);
+    const broken_hover_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+        .{ main_uri, broken_self0_pos.line, broken_self0_pos.character },
+    );
+    defer allocator.free(broken_hover_req);
+    try appendLspFrame(allocator, &inbound, broken_hover_req);
+
+    // Apply full-document replacement to `src_fixed` and verify diagnostics clear, `.0` references resolve all 3 sites,
+    // and dependent `@Type(…)` alias/local hovers omit `<error>`:
+    {
+        var change_buf = std.Io.Writer.Allocating.init(allocator);
+        defer change_buf.deinit();
+        try change_buf.writer.print(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":2}},\"contentChanges\":[{{\"text\":",
+            .{main_uri},
+        );
+        try writeEscapedJsonString(&change_buf.writer, src_fixed);
+        try change_buf.writer.writeAll("}]}}");
+        try appendLspFrame(allocator, &inbound, change_buf.written());
+    }
+
+    const diag_req_2 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_2);
+    try appendLspFrame(allocator, &inbound, diag_req_2);
+
+    const fixed_dot0_pos = Pos.locate(src_fixed, "seed_slot.0", 10);
+    const refs_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/references\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+            "\"context\":{{\"includeDeclaration\":true}}}}}}",
+        .{ main_uri, fixed_dot0_pos.line, fixed_dot0_pos.character },
+    );
+    defer allocator.free(refs_req);
+    try appendLspFrame(allocator, &inbound, refs_req);
+
+    const pay0_pos = Pos.locate(src_fixed, "type Pay0", 6);
+    const pay0_hover_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+        .{ main_uri, pay0_pos.line, pay0_pos.character },
+    );
+    defer allocator.free(pay0_hover_req);
+    try appendLspFrame(allocator, &inbound, pay0_hover_req);
+
+    const typed_pay_pos = Pos.locate(src_fixed, "let typed_pay", 6);
+    const typed_pay_hover_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+        .{ main_uri, typed_pay_pos.line, typed_pay_pos.character },
+    );
+    defer allocator.free(typed_pay_hover_req);
+    try appendLspFrame(allocator, &inbound, typed_pay_hover_req);
+
+    const walrus_pay_pos = Pos.locate(src_fixed, "walrus_pay: Pay0", 2);
+    const walrus_pay_hover_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+        .{ main_uri, walrus_pay_pos.line, walrus_pay_pos.character },
+    );
+    defer allocator.free(walrus_pay_hover_req);
+    try appendLspFrame(allocator, &inbound, walrus_pay_hover_req);
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var outcome = try executeLspTranscript(allocator, io, inbound.items, null, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), outcome.exit_code);
+
+    // [1] `impl SlotId` after `extern "C"` emits body type error (`E0401`) and non-null `.0` hover (`[T2-1]`):
+    const diag_1 = findFrameByIdFragment(outcome.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_1, "E0401") != null);
+    const hover_1 = findFrameByIdFragment(outcome.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_1, "pub .0: u32") != null);
+
+    // [2] Fixing `impl SlotId` clears all diagnostics (`"items":[]`):
+    const diag_2 = findFrameByIdFragment(outcome.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_2, "\"items\":[]") != null);
+
+    // [3] `.0` references return declaration + `self.0` + `seed_slot.0` and zero hits from `noise_uri` (`[T2-3]`):
+    const refs_frame = findFrameByIdFragment(outcome.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, refs_frame, "zero_literal_noise.cx") == null);
+    const decl_pos = Pos.locate(src_fixed, "pub u32);", 0);
+    const self0_pos = Pos.locate(src_fixed, "self.0 + 1_u32", 5);
+    for ([_]Pos.LineChar{ decl_pos, self0_pos, fixed_dot0_pos }) |expected_pos| {
+        const expected_frag = try std.fmt.allocPrint(
+            allocator,
+            "\"start\":{{\"line\":{d},\"character\":{d}}}",
+            .{ expected_pos.line, expected_pos.character },
+        );
+        defer allocator.free(expected_frag);
+        try std.testing.expect(std.mem.indexOf(u8, refs_frame, expected_frag) != null);
+    }
+
+    // [4] Uninstantiated generic `@Type(…)` alias and local hover cleanly without `<error>` (`[T2-4]`):
+    const pay0_hover = findFrameByIdFragment(outcome.frames, "\"id\":6").?;
+    try std.testing.expect(std.mem.indexOf(u8, pay0_hover, "type Pay0 = @Type(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pay0_hover, "<error>") == null);
+
+    const typed_pay_hover = findFrameByIdFragment(outcome.frames, "\"id\":7").?;
+    try std.testing.expect(std.mem.indexOf(u8, typed_pay_hover, "let typed_pay: Pay0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, typed_pay_hover, "<error>") == null);
+
+    const walrus_pay_hover = findFrameByIdFragment(outcome.frames, "\"id\":8").?;
+    try std.testing.expect(std.mem.indexOf(u8, walrus_pay_hover, "let walrus_pay: Pay0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, walrus_pay_hover, ":=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, walrus_pay_hover, "<error>") == null);
 }

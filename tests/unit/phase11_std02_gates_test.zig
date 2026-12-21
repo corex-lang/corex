@@ -483,7 +483,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    flush_calls: usize,\n" ++
         "}\n\n" ++
         "fn small_sink_write(ctx: *mut opaque, data: &[u8]): usize!IoError {\n" ++
-        "    let sink_ptr = ctx as *mut SmallChunkSink;\n" ++
+        "    let sink_ptr = ctx.cast[SmallChunkSink]();\n" ++
         "    if sink_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
         "    }\n" ++
@@ -502,10 +502,10 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "        }\n" ++
         "        sink.len += copy_n;\n" ++
         "    }\n" ++
-        "    .Ok(cap_step)\n" ++
+        "    return .Ok(cap_step);\n" ++
         "}\n\n" ++
         "fn small_sink_flush(ctx: *mut opaque): unit!IoError {\n" ++
-        "    let sink_ptr = ctx as *mut SmallChunkSink;\n" ++
+        "    let sink_ptr = ctx.cast[SmallChunkSink]();\n" ++
         "    if sink_ptr.is_null() {\n" ++
         "        return .Ok(());\n" ++
         "    }\n" ++
@@ -514,7 +514,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    if sink.fail_flush {\n" ++
         "        return .Err(IoError.from_kind(.StorageFull, op: .Flush));\n" ++
         "    }\n" ++
-        "    .Ok(())\n" ++
+        "    return .Ok(());\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    var score = 0;\n\n" ++
@@ -697,7 +697,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    {\n" ++
         "        score += 128;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -807,7 +807,7 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "        }\n" ++
         "        i += 1_usize;\n" ++
         "    }\n" ++
-        "    true\n" ++
+        "    return true;\n" ++
         "}\n\n" ++
         "pub fn run_gate2(): i32 {\n" ++
         "    var score = 0;\n\n" ++
@@ -915,13 +915,13 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    {\n" ++
         "        score += 16;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     const gate2_app_src =
         "use cx/std02_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std02_probe.run_gate2()\n" ++
+        "    return std02_probe.run_gate2();\n" ++
         "}\n";
 
     for ([_]TargetSpec{ TargetSpec.X86_64_LINUX, TargetSpec.X86_64_WINDOWS, TargetSpec.WASM32_WASI }) |target_spec| {
@@ -1059,13 +1059,13 @@ test "test_std02_gate3_time_clocks_u128_scaling_and_sleep" {
         "    {\n" ++
         "        score += 4;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     const gate3_app_src =
         "use cx/std02_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std02_probe.run_gate3()\n" ++
+        "    return std02_probe.run_gate3();\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -1156,25 +1156,25 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "use cx/time.Duration;\n\n" ++
             "const TMP_ROOT: str = \"{s}\";\n\n" ++
             "fn join_work(rel: str, /): PathBuf {{\n" ++
-            "    Path.new(TMP_ROOT).join(\"work\").as_path().join(rel)\n" ++
+            "    return Path.new(TMP_ROOT).join(\"work\").as_path().join(rel);\n" ++
             "}}\n\n" ++
             "fn is_open_file_beneath_rejected(dir: &Dir, rel: str, /): bool {{\n" ++
-            "    match dir.open_file_beneath(rel) {{\n" ++
+            "    return match dir.open_file_beneath(rel) {{\n" ++
             "        .Ok(leaked_f) => {{\n" ++
             "            leaked_f.close();\n" ++
             "            false\n" ++
             "        }},\n" ++
             "        .Err(_) => true,\n" ++
-            "    }}\n" ++
+            "    }};\n" ++
             "}}\n\n" ++
             "fn is_open_dir_beneath_rejected(dir: &Dir, rel: str, /): bool {{\n" ++
-            "    match dir.open_dir_beneath(rel) {{\n" ++
+            "    return match dir.open_dir_beneath(rel) {{\n" ++
             "        .Ok(leaked_d) => {{\n" ++
             "            leaked_d.close();\n" ++
             "            false\n" ++
             "        }},\n" ++
             "        .Err(_) => true,\n" ++
-            "    }}\n" ++
+            "    }};\n" ++
             "}}\n\n" ++
             "pub fn run_gate4(): i32 {{\n" ++
             "    let work_root: PathBuf = Path.new(TMP_ROOT).join(\"work\");\n" ++
@@ -1229,7 +1229,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    var large_vec = Vec[u8].with_capacity(20_500_usize);\n" ++
             "    var li = 0_usize;\n" ++
             "    while li < 20_500_usize {{\n" ++
-            "        large_vec.push(b'a' + ((li % 26_usize) as u8));\n" ++
+            "        large_vec.push(b'a' + ((li % 26_usize) as% u8));\n" ++
             "        li += 1_usize;\n" ++
             "    }}\n" ++
             "    write_atomic(p_large.as_path(), large_vec.as_slice(), durability: .FastLocal) catch return -15;\n" ++
@@ -1409,7 +1409,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        slots: [@default_init[FsDiagPathSlot](); 8],\n" ++
             "    }};\n" ++
             "    let ring_ptr: *mut FsDiagPathRing = &raw mut diag_ring;\n" ++
-            "    let ring_sink: DiagSink = unsafe {{ ((&raw ring_ptr) as *DiagSink).read() }};\n" ++
+            "    let ring_sink: DiagSink = unsafe {{ (&raw ring_ptr).cast[DiagSink]().read() }};\n" ++
             "    let missing_pb: PathBuf = join_work(\"missing_ring_target.cx\");\n" ++
             "    var ring_ok = false;\n" ++
             "    with context.diagnostics = ring_sink {{\n" ++
@@ -1427,7 +1427,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n" ++
             "    var non_magic_word = 0xCAFE_F00D_1234_5678_u64;\n" ++
             "    let non_magic_ptr: *mut u64 = &raw mut non_magic_word;\n" ++
-            "    let foreign_sink: DiagSink = unsafe {{ ((&raw non_magic_ptr) as *DiagSink).read() }};\n" ++
+            "    let foreign_sink: DiagSink = unsafe {{ (&raw non_magic_ptr).cast[DiagSink]().read() }};\n" ++
             "    var foreign_safe = false;\n" ++
             "    with context.diagnostics = foreign_sink {{\n" ++
             "        match File.open(missing_pb.as_path()) {{\n" ++
@@ -1443,7 +1443,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        score += 64;\n" ++
             "    }}\n\n" ++
             "    remove_dir_all(work_root.as_path()) catch {{}};\n" ++
-            "    score\n" ++
+            "    return score;\n" ++
             "}}\n",
         .{tmp_root},
     );
@@ -1452,7 +1452,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
     const gate4_app_src =
         "use cx/std02_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std02_probe.run_gate4()\n" ++
+        "    return std02_probe.run_gate4();\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -1524,7 +1524,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             &helper_vfs_map,
             helper_fid,
             "src/main.cx",
-            "use cx/io.println;\npub fn main(): i32 {\n    println(\"corex 0.1.0-helper\");\n    0\n}\n",
+            "use cx/io.println;\npub fn main(): i32 {\n    println(\"corex 0.1.0-helper\");\n    return 0;\n}\n",
         );
         var helper_art = try helper_db.compileModuleArtifact(
             helper_fid,
@@ -1640,7 +1640,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "    unsafe {{\n" ++
             "        remove_var(\"COREX_STD02_EMPTY_TEST_VAR\") catch {{}};\n" ++
             "    }}\n" ++
-            "    score\n" ++
+            "    return score;\n" ++
             "}}\n",
         .{target_child_bin},
     );
@@ -1649,7 +1649,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
     const gate5_app_src =
         "use cx/std02_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std02_probe.run_gate5()\n" ++
+        "    return std02_probe.run_gate5();\n" ++
         "}\n";
 
     var env_map = std.process.Environ.Map.init(allocator);
@@ -1777,37 +1777,29 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    fault_injected: u32,\n" ++
         "    fs_bytes_written: usize,\n" ++
         "}\n\n" ++
-        "@repr(C)\n" ++
-        "struct DetReactorSlots {\n" ++
-        "    monotonic_ns: (extern \"C\" fn(*mut opaque): u64)?,\n" ++
-        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque): i64)?,\n" ++
-        "    fill_rng: usize,\n" ++
-        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission): i64)?,\n" ++
-        "    tail_slots: [usize; 4],\n" ++
-        "}\n\n" ++
         "fn next_splitmix64(state: &mut u64, /): u64 {\n" ++
         "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "extern \"C\" fn sim_mono_cb(ctx_raw: *mut opaque): u64 {\n" ++
-        "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
+        "    let st_ptr = ctx_raw.cast[DetSimState]();\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return 0_u64;\n" ++
         "    }\n" ++
-        "    unsafe { st_ptr.*.mono_ns }\n" ++
+        "    return unsafe { st_ptr.*.mono_ns };\n" ++
         "}\n\n" ++
         "extern \"C\" fn sim_wall_cb(ctx_raw: *mut opaque): i64 {\n" ++
-        "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
+        "    let st_ptr = ctx_raw.cast[DetSimState]();\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return 0_i64;\n" ++
         "    }\n" ++
-        "    unsafe { st_ptr.*.wall_ns }\n" ++
+        "    return unsafe { st_ptr.*.wall_ns };\n" ++
         "}\n\n" ++
         "extern \"C\" fn sim_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {\n" ++
-        "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
+        "    let st_ptr = ctx_raw.cast[DetSimState]();\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return SIM_UNHANDLED_SENTINEL;\n" ++
         "    }\n" ++
@@ -1818,7 +1810,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    let sub: IoSubmission = unsafe { sub_ptr.* };\n" ++
         "    if sub.kind == SIM_OP_SLEEP_NS {\n" ++
         "        st.mono_ns +%= sub.offset_or_ns;\n" ++
-        "        st.wall_ns +%= (sub.offset_or_ns as i64);\n" ++
+        "        st.wall_ns +%= (sub.offset_or_ns as% i64);\n" ++
         "        return 0_i64;\n" ++
         "    }\n" ++
         "    if sub.kind == SIM_OP_STDIO_RW {\n" ++
@@ -1838,7 +1830,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "                }\n" ++
         "                st.stdin_pos += take_n;\n" ++
         "            }\n" ++
-        "            return take_n as i64;\n" ++
+        "            return take_n as% i64;\n" ++
         "        }\n" ++
         "        let avail_out: usize = 128_usize -| st.stdout_len;\n" ++
         "        let copy_out: usize = if cap < avail_out => cap else avail_out;\n" ++
@@ -1853,7 +1845,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "            }\n" ++
         "            st.stdout_len += copy_out;\n" ++
         "        }\n" ++
-        "        return cap as i64;\n" ++
+        "        return cap as% i64;\n" ++
         "    }\n" ++
         "    if sub.kind == SIM_OP_FS_OPEN {\n" ++
         "        return 42_i64;\n" ++
@@ -1873,9 +1865,9 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "        }\n" ++
         "        let chunk: usize = if (sub.buf_len as usize) > 3_usize => 3_usize else sub.buf_len as usize;\n" ++
         "        st.fs_bytes_written += chunk;\n" ++
-        "        return chunk as i64;\n" ++
+        "        return chunk as% i64;\n" ++
         "    }\n" ++
-        "    SIM_UNHANDLED_SENTINEL\n" ++
+        "    return SIM_UNHANDLED_SENTINEL;\n" ++
         "}\n\n" ++
         "fn execute_sim_episode(seed: u64, /): u64 {\n" ++
         "    var state = DetSimState {\n" ++
@@ -1899,14 +1891,13 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "            10_usize,\n" ++
         "        );\n" ++
         "    }\n" ++
-        "    let slots = DetReactorSlots {\n" ++
+        "    let slots = ReactorVTable {\n" ++
         "        monotonic_ns: .Some(sim_mono_cb),\n" ++
         "        wall_epoch_ns: .Some(sim_wall_cb),\n" ++
-        "        fill_rng: 0_usize,\n" ++
         "        submit_io: .Some(sim_submit_cb),\n" ++
-        "        tail_slots: [0_usize; 4],\n" ++
+        "        ..\n" ++
         "    };\n" ++
-        "    let reactor_val = Reactor { vtable: (&raw slots) as *ReactorVTable };\n" ++
+        "    let reactor_val = Reactor { vtable: &raw slots };\n" ++
         "    let ctx_val = ReactorCtx { state: (&raw mut state) as *mut opaque };\n\n" ++
         "    var digest = 0xCBF2_9CE4_8422_2325_u64;\n" ++
         "    with context.reactor = reactor_val {\n" ++
@@ -1943,7 +1934,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "                            return 0_u64;\n" ++
         "                        }\n" ++
         "                        let raw_os: i32 = io_err.os_error() orelse 0;\n" ++
-        "                        digest = (digest ^ (raw_os as u64)) *% 0x100_0000_01B3_u64;\n" ++
+        "                        digest = (digest ^ ((raw_os as i64) as% u64)) *% 0x100_0000_01B3_u64;\n" ++
         "                    },\n" ++
         "                }\n" ++
         "                round += 1_usize;\n" ++
@@ -1954,13 +1945,13 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    if state.eintr_injected == 0_u32 or state.fs_bytes_written == 0_usize {\n" ++
         "        return 0_u64;\n" ++
         "    }\n" ++
-        "    digest ^ (state.fs_bytes_written as u64) ^ ((state.eintr_injected as u64) << 16_u64)\n" ++
+        "    return digest ^ (state.fs_bytes_written as u64) ^ ((state.eintr_injected as u64) << 16_u64);\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    let run_a: u64 = execute_sim_episode(0x5EED_2026_1102_0001_u64);\n" ++
         "    let run_b: u64 = execute_sim_episode(0x5EED_2026_1102_0001_u64);\n" ++
         "    let run_c: u64 = execute_sim_episode(0x9999_AAAA_BBBB_CCCC_u64);\n" ++
-        "    if run_a != 0_u64 and run_a == run_b and run_c != 0_u64 and run_a != run_c => 77 else -1\n" ++
+        "    return if run_a != 0_u64 and run_a == run_b and run_c != 0_u64 and run_a != run_c => 77 else -1;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
@@ -2052,7 +2043,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    var br = ByteReader.new(b\"ok\\n\");\n" ++
         "    var buf_r = BufReader.new(br.as_reader());\n" ++
         "    if buf_r.next_line() is .Ok(_) {}\n" ++
-        "    ob.filled_len() as i32\n" ++
+        "    return ob.filled_len() as% i32;\n" ++
         "}\n";
     const wasi_fid = FileId.fromInt(0);
     try mountUserSourceIntoDb(io, &wasi_db, &wasi_vfs_map, wasi_fid, "src/main.cx", wasi_src);
@@ -2112,7 +2103,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "linear_leak_mmap",
-            .source = "use cx/fs.Mmap;\npub fn leak_mmap(mapped: own Mmap): usize { mapped.len() }\n",
+            .source = "use cx/fs.Mmap;\npub fn leak_mmap(mapped: own Mmap): usize { return mapped.len(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
@@ -2122,7 +2113,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "linear_leak_child_process",
-            .source = "use cx/process.ChildProcess;\npub fn leak_child(child: own ChildProcess): u32 { child.pid }\n",
+            .source = "use cx/process.ChildProcess;\npub fn leak_child(child: own ChildProcess): u32 { return child.pid; }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
@@ -2184,7 +2175,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
                 "    var out_buf = OutBuf.over_uninit(&out raw);\n" ++
                 "    let shared: &[u8] = &raw;\n" ++
                 "    _ = out_buf.append(b\"x\");\n" ++
-                "    shared.len()\n}\n",
+                "    return shared.len();\n}\n",
             .expected = .e0305_exclusivity_violation,
             .needs_module_compile = true,
         },
@@ -2192,7 +2183,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
             .label = "outbuf_escape_local_array_e0306",
             .source = "use cx/io.OutBuf;\npub fn bad_escape(): OutBuf {\n" ++
                 "    var local_raw: [u8; 32];\n" ++
-                "    OutBuf.over_uninit(&out local_raw)\n}\n",
+                "    return OutBuf.over_uninit(&out local_raw);\n}\n",
             .expected = .e0306_region_escape_violation,
             .needs_module_compile = true,
         },
@@ -2201,7 +2192,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
             .source = "use cx/io.OutBuf;\npub fn bad_fnptr_outbuf(): usize {\n" ++
                 "    let ctor: fn(&out [u8; 32]): OutBuf = OutBuf.over_uninit[32];\n" ++
                 "    var raw: [u8; 32];\n" ++
-                "    ctor(&out raw).capacity()\n}\n",
+                "    return ctor(&out raw).capacity();\n}\n",
             .expected = .e0422_out_param_contract_violation,
         },
         .{
@@ -2209,7 +2200,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
             .source = "use cx/io.{BufReader, Reader};\npub fn bad_fnptr_bufrd(): usize {\n" ++
                 "    let ctor: fn(Reader, &out [u8; 32]): BufReader = BufReader.over_uninit[32];\n" ++
                 "    var raw: [u8; 32];\n" ++
-                "    ctor(Reader.empty(), &out raw).capacity()\n}\n",
+                "    return ctor(Reader.empty(), &out raw).capacity();\n}\n",
             .expected = .e0422_out_param_contract_violation,
         },
         .{
@@ -2226,7 +2217,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
             .label = "comptime_hermetic_fs_open",
             .source = "use cx/fs.File;\nconst BAD_CT_FS: i32 = comptime {\n" ++
                 "    if File.open(\"Cargo.toml\") is .Ok(file) { file.close(); }\n" ++
-                "    1\n};\npub fn main(): i32 { BAD_CT_FS }\n",
+                "    1\n};\npub fn main(): i32 { return BAD_CT_FS; }\n",
             .expected = .e0503_forbidden_comptime_operation,
             .needs_module_compile = true,
         },
@@ -2234,7 +2225,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
             .label = "comptime_hermetic_instant_now",
             .source = "use cx/time.Instant;\nconst BAD_CT_CLK: u64 = comptime {\n" ++
                 "    let now_val = Instant.now();\n" ++
-                "    now_val.elapsed().as_nanos()\n};\npub fn main(): i32 { BAD_CT_CLK as i32 }\n",
+                "    now_val.elapsed().as_nanos()\n};\npub fn main(): i32 { return BAD_CT_CLK as% i32; }\n",
             .expected = .e0503_forbidden_comptime_operation,
             .needs_module_compile = true,
         },
@@ -2280,7 +2271,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "cap_deny_env_e0324",
-            .source = "use cx/env.get_var;\npub fn touch_env(): bool { get_var(\"PATH\") is .Ok(_) }\n",
+            .source = "use cx/env.get_var;\npub fn touch_env(): bool { return get_var(\"PATH\") is .Ok(_); }\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .env = true }).asBits(),
         },
         .{
@@ -2290,7 +2281,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "cap_deny_clock_e0324",
-            .source = "use cx/time.Instant;\npub fn touch_clock(): u64 { Instant.now().elapsed().as_nanos() }\n",
+            .source = "use cx/time.Instant;\npub fn touch_clock(): u64 { return Instant.now().elapsed().as_nanos(); }\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .clock = true }).asBits(),
         },
     };
@@ -2347,11 +2338,11 @@ test "test_std02_cross_module_from_error_fserror_to_ioerror_upcast_4tier" {
         "fn try_open_missing_file(): usize!IoError {\n" ++
         "    let handle = File.open(\"__cx_std02_missing_from_error_probe__.bin\")?;\n" ++
         "    handle.close();\n" ++
-        "    .Ok(1_usize)\n" ++
+        "    return .Ok(1_usize);\n" ++
         "}\n\n" ++
         "fn try_open_missing_dir(): usize!IoError {\n" ++
         "    Dir.open(\"__cx_std02_missing_from_error_dir__\")?.close();\n" ++
-        "    .Ok(2_usize)\n" ++
+        "    return .Ok(2_usize);\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    var score = 0;\n" ++
@@ -2365,7 +2356,7 @@ test "test_std02_cross_module_from_error_fserror_to_ioerror_upcast_4tier" {
         "    {\n" ++
         "        score += 21;\n" ++
         "    }\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);

@@ -964,7 +964,7 @@ pub const TFD_NONBLOCK: i32 = 0o4000;
 pub const TFD_TIMER_ABSTIME: i32 = 1;
 
 /| Default `dlsym` lookup handle searching the global dynamic symbol scope (`0`).
-pub const RTLD_DEFAULT: *mut opaque = @default_init[*mut opaque]();
+pub const RTLD_DEFAULT: *mut opaque = .null;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 @cfg(target.arch != "aarch64")
@@ -972,17 +972,17 @@ impl LinuxEpollEvent {
     /| Constructs a 12-byte `x86_64` `LinuxEpollEvent` splitting `user_data` across `data_lo` and `data_hi`.
     @inline @no_alloc @no_panic @no_block
     pub fn new(events: u32, user_data: u64): Self {
-        Self {
+        return Self {
             events,
-            data_lo: user_data as u32,
-            data_hi: (user_data >> 32) as u32,
-        }
+            data_lo: user_data as% u32,
+            data_hi: (user_data >> 32) as% u32,
+        };
     }
 
     /| Reconstructs the 64-bit `user_data` correlation token from `data_lo` and `data_hi`.
     @inline @no_alloc @no_panic @no_block
     pub fn user_data(self): u64 {
-        (self.data_lo as u64) | ((self.data_hi as u64) << 32)
+        return (self.data_lo as u64) | ((self.data_hi as u64) << 32);
     }
 }
 
@@ -991,17 +991,17 @@ impl LinuxEpollEvent {
     /| Constructs a 16-byte `aarch64` `LinuxEpollEvent` storing `user_data` in `data_u64`.
     @inline @no_alloc @no_panic @no_block
     pub fn new(events: u32, user_data: u64): Self {
-        Self {
+        return Self {
             events,
             pad0: 0,
             data_u64: user_data,
-        }
+        };
     }
 
     /| Returns the 64-bit `user_data` correlation token stored in `data_u64`.
     @inline @no_alloc @no_panic @no_block
     pub fn user_data(self): u64 {
-        self.data_u64
+        return self.data_u64;
     }
 }
 
@@ -1024,7 +1024,7 @@ pub extern "C" fn linux_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i32
 /| Typed wrapper invoking variadic `openat` with explicit `mode_bits` (`u32` promoted per C ABI).
 @inline @no_alloc @no_panic
 pub unsafe fn linux_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32): i32 {
-    linux_openat(dir_fd, path_ptr, flags, mode_bits)
+    return linux_openat(dir_fd, path_ptr, flags, mode_bits);
 }
 
 /| POSIX `read(file_desc, buf_ptr, byte_len)` C-ABI prototype.
@@ -1163,13 +1163,13 @@ pub extern "C" fn linux_ioctl(file_desc: i32, request_code: u64, ...): i32;
 /| Typed wrapper invoking variadic `ioctl` with an integer descriptor/argument (`FICLONE`).
 @inline @no_alloc @no_panic
 pub unsafe fn linux_ioctl_int(file_desc: i32, request_code: u64, arg_int: i32): i32 {
-    linux_ioctl(file_desc, request_code, arg_int)
+    return linux_ioctl(file_desc, request_code, arg_int);
 }
 
 /| Typed wrapper invoking variadic `ioctl` with a mutable data pointer argument.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque): i32 {
-    linux_ioctl(file_desc, request_code, arg_ptr)
+    return linux_ioctl(file_desc, request_code, arg_ptr);
 }
 
 /| Linux `copy_file_range(fd_in, off_in, fd_out, off_out, byte_len, flags)` zero-copy splice prototype.
@@ -1265,15 +1265,15 @@ pub unsafe fn linux_spawn_file_actions_addchdir_np(
 ): i32 {
     let sym_ptr = linux_dlsym(
         RTLD_DEFAULT,
-        (&b"posix_spawn_file_actions_addchdir_np\0"[0]) as *u8,
+        b"posix_spawn_file_actions_addchdir_np\0".as_ptr(),
     );
     if sym_ptr.is_null() {
         return ENOSYS;
     }
-    (@ptr_read((&raw sym_ptr) as *PosixSpawnAddChdirFn))(
+    return (@ptr_read((&raw sym_ptr).cast[PosixSpawnAddChdirFn]()))(
         actions_ptr,
         dir_path_ptr,
-    )
+    );
 }
 
 /| POSIX `posix_spawnattr_init(attr_ptr)` prototype.
@@ -1325,7 +1325,7 @@ pub extern "C" fn linux_syscall(sys_num: i64, ...): isize;
 /| Typed wrapper invoking `SYS_getdents64(dir_fd, dirent_buf_out, buf_cap)`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_getdents64(dir_fd: i32, dirent_buf_out: *mut u8, buf_cap: usize): isize {
-    linux_syscall(SYS_GETDENTS64, dir_fd, dirent_buf_out, buf_cap)
+    return linux_syscall(SYS_GETDENTS64, dir_fd, dirent_buf_out, buf_cap);
 }
 
 /| Typed wrapper invoking `SYS_openat2(dir_fd, path_ptr, how_ptr, how_bytes)`.
@@ -1336,7 +1336,7 @@ pub unsafe fn linux_sys_openat2(
     how_ptr: *LinuxOpenHow,
     how_bytes: usize,
 ): isize {
-    linux_syscall(SYS_OPENAT2, dir_fd, path_ptr, how_ptr, how_bytes)
+    return linux_syscall(SYS_OPENAT2, dir_fd, path_ptr, how_ptr, how_bytes);
 }
 
 /| Typed wrapper invoking `SYS_newfstatat(dir_fd, path_ptr, stat_out, flags)`.
@@ -1347,7 +1347,7 @@ pub unsafe fn linux_sys_newfstatat(
     stat_out: *mut LinuxStat,
     flags: i32,
 ): isize {
-    linux_syscall(SYS_NEWFSTATAT, dir_fd, path_ptr, stat_out, flags)
+    return linux_syscall(SYS_NEWFSTATAT, dir_fd, path_ptr, stat_out, flags);
 }
 
 /| Typed wrapper invoking `SYS_statx(dir_fd, path_ptr, flags, mask, statx_out)`.
@@ -1359,7 +1359,7 @@ pub unsafe fn linux_sys_statx(
     mask: u32,
     statx_out: *mut LinuxStatx,
 ): isize {
-    linux_syscall(SYS_STATX, dir_fd, path_ptr, flags, mask, statx_out)
+    return linux_syscall(SYS_STATX, dir_fd, path_ptr, flags, mask, statx_out);
 }
 
 /| Typed wrapper invoking `SYS_renameat2(old_dir_fd, old_ptr, new_dir_fd, new_ptr, rename_flags)`.
@@ -1371,13 +1371,20 @@ pub unsafe fn linux_sys_renameat2(
     new_path_ptr: *u8,
     rename_flags: u32,
 ): isize {
-    linux_syscall(SYS_RENAMEAT2, old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, rename_flags)
+    return linux_syscall(
+        SYS_RENAMEAT2,
+        old_dir_fd,
+        old_path_ptr,
+        new_dir_fd,
+        new_path_ptr,
+        rename_flags,
+    );
 }
 
 /| Typed wrapper invoking `SYS_getrandom(buf_out, buf_len, flags)` directly in the kernel.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_getrandom(buf_out: *mut u8, buf_len: usize, flags: u32): isize {
-    linux_syscall(SYS_GETRANDOM, buf_out, buf_len, flags)
+    return linux_syscall(SYS_GETRANDOM, buf_out, buf_len, flags);
 }
 
 /| Typed wrapper invoking `SYS_futex(uaddr, futex_op, expected_val, timeout_ptr, 0, 0)`.
@@ -1388,7 +1395,7 @@ pub unsafe fn linux_sys_futex(
     expected_val: u32,
     timeout_ptr: *PosixTimespec,
 ): isize {
-    linux_syscall(SYS_FUTEX, uaddr, futex_op, expected_val, timeout_ptr, 0_usize, 0_u32)
+    return linux_syscall(SYS_FUTEX, uaddr, futex_op, expected_val, timeout_ptr, 0_usize, 0_u32);
 }
 
 /| POSIX `pthread_create(thread_out, attr_ptr, start_fn, arg_ptr)` worker thread spawn prototype.
@@ -1567,13 +1574,13 @@ pub extern "C" fn linux_posix_exit(status_code: i32): never;
 /| Safe wrapper writing `text` to Linux `STDOUT_FILENO` (`1`).
 @inline @no_alloc
 pub fn write_stdout(text: str): isize {
-    @sys_write(STDOUT_FILENO, text)
+    return @sys_write(STDOUT_FILENO, text);
 }
 
 /| Safe wrapper writing `text` to Linux `STDERR_FILENO` (`2`).
 @inline @no_alloc
 pub fn write_stderr(text: str): isize {
-    @sys_write(STDERR_FILENO, text)
+    return @sys_write(STDERR_FILENO, text);
 }
 
 /| Safe wrapper terminating the process with `status_code`.

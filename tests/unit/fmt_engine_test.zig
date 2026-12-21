@@ -305,17 +305,15 @@ test "test_fmt_advanced_declarations_function_types_unary_ops_and_patterns" {
         "type UnsafeHandler = unsafe fn(code: i32, flags: u32): i32;\n" ++
         "type AsyncWorker = async fn(task_id: u64): u32!IoError;\n\n" ++
         "impl Matrix {\n" ++
-        "    pub subscript(row_idx: usize, col_idx: usize): &[f64] {\n" ++
-        "        let {\n" ++
-        "            yield self.rows;\n" ++
-        "        }\n" ++
-        "    }\n\n" ++
+        "    pub subscript(row_idx: usize, col_idx: usize): &[f64] { & => self.rows }\n\n" ++
         "    pub subscript(idx: usize): f64 {\n" ++
-        "        let {\n" ++
-        "            yield 0.0;\n" ++
+        "        & {\n" ++
+        "            let zero_val = 0.0;\n" ++
+        "            yield zero_val;\n" ++
         "        }\n" ++
-        "        inout {\n" ++
-        "            yield &mut self.slot;\n" ++
+        "        &mut {\n" ++
+        "            let slot_ref = &mut self.slot;\n" ++
+        "            yield slot_ref;\n" ++
         "        }\n" ++
         "    }\n" ++
         "}\n\n" ++
@@ -466,14 +464,24 @@ test "test_fmt_cli_router_check_fix_and_error_handling" {
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
 
-    // [1] `corex fmt` with `0` files succeeds with exit code `0`:
+    // [1] `corex fmt` on a clean temporary directory succeeds with exit code `0` without mutating repository files:
+    const tmp_clean_dir = ".zig-cache/tmp_fmt_cli_clean_dir";
+    const tmp_clean_cx = ".zig-cache/tmp_fmt_cli_clean_dir/clean.cx";
+    std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_clean_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_clean_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, tmp_clean_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = tmp_clean_cx,
+        .data = "const CLEAN_CONST: i32 = 10;\n",
+    });
+
     var out_writer = std.Io.Writer.fixed(&out_buf);
     var err_writer = std.Io.Writer.fixed(&err_buf);
     const zero_files_exit = try router.runCli(
         std.testing.allocator,
         std.testing.io,
         null,
-        &.{ "--color=never", "fmt" },
+        &.{ "--color=never", "fmt", tmp_clean_dir },
         &out_writer,
         &err_writer,
     );
@@ -1203,8 +1211,7 @@ test "test_fmt_ir_bug07_own_pkg_name_tier3_sorting_and_cli_manifest_discovery" {
 
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = tmp_toml_path,
-        .data =
-        "[package]\n" ++
+        .data = "[package]\n" ++
             "name = \"my-service\" # normalized to my_service\n" ++
             "version = \"0.1.0\"\n" ++
             "edition = \"2026\"\n",
@@ -1236,4 +1243,180 @@ test "test_fmt_ir_bug07_own_pkg_name_tier3_sorting_and_cli_manifest_discovery" {
     );
     defer std.testing.allocator.free(disk_formatted);
     try std.testing.expectEqualStrings(expected_use, disk_formatted);
+}
+
+test "test_fmt_phase11_4b_dr31_dr26_sw035_idempotency" {
+    // [1] Modal casts (`ADR-31A`), flush sigils, multiline call `) as T`, and `> 100`-column `+4`-indented line breaking:
+    const casts_raw =
+        "pub fn decode_casts(x: u32, word: u32, gain: f64, len: usize, otk_block: &[u8]): u16? {\n" ++
+        "    let wide = x as u64;\n" ++
+        "    let top = (word >> 24) as% u8;\n" ++
+        "    let sat = gain as| u8;\n" ++
+        "    let pad0 = @from_le_bytes[u32](\n" ++
+        "        [otk_block[16], otk_block[17], otk_block[18], otk_block[19]],\n" ++
+        "    ) as u64;\n" ++
+        "    let wrapped_narrow = ((wide + 1_u64) * 0x0102_0304_0506_0708_u64 + (top as u64) + (sat as u64)) as% u8;\n" ++
+        "    _ = (pad0, wrapped_narrow);\n" ++
+        "    return len as? u16;\n" ++
+        "}\n";
+    const casts_expected =
+        "pub fn decode_casts(x: u32, word: u32, gain: f64, len: usize, otk_block: &[u8]): u16? {\n" ++
+        "    let wide = x as u64;\n" ++
+        "    let top = (word >> 24) as% u8;\n" ++
+        "    let sat = gain as| u8;\n" ++
+        "    let pad0 = @from_le_bytes[u32](\n" ++
+        "        [otk_block[16], otk_block[17], otk_block[18], otk_block[19]],\n" ++
+        "    ) as u64;\n" ++
+        "    let wrapped_narrow = ((wide + 1_u64) * 0x0102_0304_0506_0708_u64 + (top as u64) + (sat as u64))\n" ++
+        "        as% u8;\n" ++
+        "    _ = (pad0, wrapped_narrow);\n" ++
+        "    return len as? u16;\n" ++
+        "}\n";
+    try expectCanonicalFormat(casts_raw, casts_expected, .{});
+
+    // [2] Constraint lattice (`&` / `|`), `dyn (Read & Write)`, associated type args, and receiver predicates (`ADR-31B`):
+    const lattice_raw =
+        "pub trait StreamExt: Iterator {\n" ++
+        "    fn dup[Self: Clone](self): Self;\n\n" ++
+        "    fn min_elem[Self.Item: Comparable](self): Self.Item?;\n" ++
+        "}\n\n" ++
+        "pub fn pipe_all[K: Equatable&Hash, D: str|&[u8], Iter: Iterator, Iter.Item: Display](\n" ++
+        "    key: K,\n" ++
+        "    data: D,\n" ++
+        "    out: &mut dyn (Write),\n" ++
+        "    duplex: OwnPtr[dyn (Read&Write)],\n" ++
+        "    raw_sink: *dyn Write,\n" ++
+        "    pairs: &dyn Iterator[Item=(K, D)],\n" ++
+        "    sorted: &dyn Iterator[Item: Comparable&Copy],\n" ++
+        "    iter: Iter,\n" ++
+        ") {\n" ++
+        "    _ = (key, data, out, duplex, raw_sink, pairs, sorted, iter);\n" ++
+        "}\n";
+    const lattice_expected =
+        "pub trait StreamExt: Iterator {\n" ++
+        "    fn dup[Self: Clone](self): Self;\n\n" ++
+        "    fn min_elem[Self.Item: Comparable](self): Self.Item?;\n" ++
+        "}\n\n" ++
+        "pub fn pipe_all[K: Equatable & Hash, D: str | &[u8], Iter: Iterator, Iter.Item: Display](\n" ++
+        "    key: K,\n" ++
+        "    data: D,\n" ++
+        "    out: &mut dyn Write,\n" ++
+        "    duplex: OwnPtr[dyn (Read & Write)],\n" ++
+        "    raw_sink: *dyn Write,\n" ++
+        "    pairs: &dyn Iterator[Item = (K, D)],\n" ++
+        "    sorted: &dyn Iterator[Item: Comparable & Copy],\n" ++
+        "    iter: Iter,\n" ++
+        ") {\n" ++
+        "    _ = (key, data, out, duplex, raw_sink, pairs, sorted, iter);\n" ++
+        "}\n";
+    try expectCanonicalFormat(lattice_raw, lattice_expected, .{});
+
+    // [3] `bit_field` (`Int[W]` + `_: W` -> `_: W = 0,`) and tuple structs (`ADR-31C`):
+    const layout_raw =
+        "pub enum WsOpcode: u8[4] {\n" ++
+        "    Continuation = 0,\n" ++
+        "    Text = 1,\n" ++
+        "}\n\n" ++
+        "pub bit_field Pte: u64 {\n" ++
+        "    pub present: bool,\n" ++
+        "    _: 3,\n" ++
+        "    pub version: u8[4],\n" ++
+        "    _: 4 = 0x4,\n" ++
+        "    pub delta: i16[6],\n" ++
+        "    _: 6,\n" ++
+        "    pub phys_pfn: u64[40],\n" ++
+        "}\n\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct WatchId(pub(pkg) u32);\n\n" ++
+        "pub struct Empty();\n\n" ++
+        "pub struct Pair[A, B](pub A, pub B);\n\n" ++
+        "pub struct WidePacketTuple(" ++
+        "@align(8) pub(pkg) u64, pub(super) u64, pub u32, pub u32, pub u16, pub u16);\n";
+    const layout_expected =
+        "pub enum WsOpcode: u8[4] {\n" ++
+        "    Continuation = 0,\n" ++
+        "    Text = 1,\n" ++
+        "}\n\n" ++
+        "pub bit_field Pte: u64 {\n" ++
+        "    pub present: bool,\n" ++
+        "    _: 3 = 0,\n" ++
+        "    pub version: u8[4],\n" ++
+        "    _: 4 = 0x4,\n" ++
+        "    pub delta: i16[6],\n" ++
+        "    _: 6 = 0,\n" ++
+        "    pub phys_pfn: u64[40],\n" ++
+        "}\n\n" ++
+        "@repr(transparent)\n" ++
+        "pub struct WatchId(pub(pkg) u32);\n\n" ++
+        "pub struct Empty();\n\n" ++
+        "pub struct Pair[A, B](pub A, pub B);\n\n" ++
+        "pub struct WidePacketTuple(\n" ++
+        "    @align(8) pub(pkg) u64,\n" ++
+        "    pub(super) u64,\n" ++
+        "    pub u32,\n" ++
+        "    pub u32,\n" ++
+        "    pub u16,\n" ++
+        "    pub u16,\n" ++
+        ");\n";
+    try expectCanonicalFormat(layout_raw, layout_expected, .{});
+
+    // [4] MVS `subscript` normalization (`& { yield …; }` -> `& => …,` + `&` before `&mut`) and `extern` `let`/`var` (`ADR-31D`):
+    const subscript_and_extern_raw =
+        "extern \"C\" {\n" ++
+        "    @trusted\n" ++
+        "    pub let SSL_VERSION_STR: *u8;\n\n" ++
+        "    pub var errno_slot: i32;\n" ++
+        "}\n\n" ++
+        "extern \"C\" var global_counter: u64;\n\n" ++
+        "impl RingBuf {\n" ++
+        "    pub subscript(i: usize): u8 {\n" ++
+        "        &mut { yield &mut self.buf[i]; }\n" ++
+        "        & { yield self.buf[i]; }\n" ++
+        "    }\n\n" ++
+        "    pub subscript(row_index: usize, column_index: usize): TensorElementRecord {\n" ++
+        "        & => self.backing_storage[row_index * self.row_stride + column_index],\n" ++
+        "        &mut => &mut self.backing_storage[row_index * self.row_stride + column_index],\n" ++
+        "    }\n\n" ++
+        "    pub subscript(key: u32): u64 {\n" ++
+        "        & {\n" ++
+        "            // Preserve interior comment inside braced yield arm:\n" ++
+        "            yield self.lookup(key);\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n";
+    const subscript_and_extern_expected =
+        "extern \"C\" {\n" ++
+        "    @trusted\n" ++
+        "    pub let SSL_VERSION_STR: *u8;\n\n" ++
+        "    pub var errno_slot: i32;\n" ++
+        "}\n\n" ++
+        "extern \"C\" var global_counter: u64;\n\n" ++
+        "impl RingBuf {\n" ++
+        "    pub subscript(i: usize): u8 { & => self.buf[i], &mut => &mut self.buf[i] }\n\n" ++
+        "    pub subscript(row_index: usize, column_index: usize): TensorElementRecord {\n" ++
+        "        & => self.backing_storage[row_index * self.row_stride + column_index],\n" ++
+        "        &mut => &mut self.backing_storage[row_index * self.row_stride + column_index],\n" ++
+        "    }\n\n" ++
+        "    pub subscript(key: u32): u64 {\n" ++
+        "        & {\n" ++
+        "            // Preserve interior comment inside braced yield arm:\n" ++
+        "            yield self.lookup(key);\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n";
+    try expectCanonicalFormat(subscript_and_extern_raw, subscript_and_extern_expected, .{});
+
+    // [5] `@Type(expr)`, parenthesized pointer/reified type receivers, `.null`, and `SW-035` bare `f"…"` holes:
+    const reified_and_fmt_raw =
+        "pub fn reflect_and_format[T](addr: usize, ty_id: TypeId): @Type(ty_id) {\n" ++
+        "    let const_ptr: *T = (*T).from_addr(addr);\n" ++
+        "    let mut_ptr: *mut T = (*mut T).from_addr(addr);\n" ++
+        "    let null_const = (*T).null;\n" ++
+        "    let null_mut: *mut T = .null;\n" ++
+        "    let msg = f\"{var tag: str := \"ok\":>6}:{code := 200_u16:04x}\";\n" ++
+        "    let raw_msg = f#\"pad={label := \"hi\":\"<4}\"#;\n" ++
+        "    _ = (const_ptr, mut_ptr, null_const, null_mut, msg, raw_msg);\n" ++
+        "    return (@Type(ty_id)).default_val();\n" ++
+        "}\n";
+    try expectCanonicalFormat(reified_and_fmt_raw, reified_and_fmt_raw, .{});
 }

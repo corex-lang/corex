@@ -1,4 +1,4 @@
-✗ error[E0315]: `@bit_cast` size mismatch: source `u32` is 4 byte(s) whereas destination `u64` is 8 byte(s)
+✗ error[E0452]: `@bit_cast` size mismatch (`ADR-31A`): source `u32` is 4 byte(s) whereas destination `u64` is 8 byte(s)
    ╭─▸ src/sast/phase6_ownership_errors.cx:20:21
    │
 20 │     return @bit_cast[u64](word);

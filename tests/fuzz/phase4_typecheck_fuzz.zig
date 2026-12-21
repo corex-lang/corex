@@ -44,14 +44,62 @@ const PHASE4_IMPORT_VARIANTS = [_][]const u8{
 
 /// Type-level and declaration seed items for Phase 4 & `Phase 11.4a` (`DR-21`..`DR-32`) fuzzing.
 const PHASE4_SEED_ITEMS = [_][]const u8{
-    "pub type UserId = distinct u64;\n",
-    "pub type PortNum = u16 is 1..=1024;\n",
-    "pub type NumericId = u32 | ~u64;\n",
+    "@repr(transparent)\npub struct UserId(pub u64);\n",
+    "@repr(transparent)\npub struct PortNum(pub u16);\n",
+    "pub type NumericId = u32 | u64;\n",
     "pub struct IoError { pub code: i32 }\n",
     "@derive(From)\npub enum AppError { Io(IoError), InvalidPort, }\n",
     "@derive(Copy)\npub struct Vec2 { pub x: f32 = 0.0_f32, pub y: f32 = 1.0_f32 }\n",
-    "pub bit_field HeaderBits: u8 { pub ver: u8 | 3, pub flags: u8 | 5 }\n",
-    "@derive(Copy, Equatable)\npub enum WireOrder: u8 { Relaxed = 0, Acquire = 2, SeqCst = 5 }\n",
+    "pub bit_field HeaderBits: u8 { pub ready: bool, _: 2 = 0b01, pub ver: u8[2], pub flags: u8[3] }\n",
+    "@derive(Copy, Equatable)\npub enum WireOrder: u8 { Relaxed = 0, Acquire = 1, SeqCst = 4 }\n",
+    "extern \"C\" {\n    @trusted pub let EXT_PAGE_BYTES: usize;\n    pub var ext_err_slot: i32;\n}\n" ++
+        "pub fn read_extern_handles(): usize => EXT_PAGE_BYTES + ((&raw mut ext_err_slot).addr() & 0_usize);\n",
+    "pub trait AlphaView { fn read_alpha(&self): i32; }\n" ++
+        "pub trait BetaMut { fn bump_beta(&mut self, delta: i32): i32; }\n" ++
+        "pub struct DualWidget { pub val: i32 }\n" ++
+        "impl AlphaView for DualWidget { pub fn read_alpha(&self): i32 => self.val; }\n" ++
+        "impl BetaMut for DualWidget {\n" ++
+        "    pub fn bump_beta(&mut self, delta: i32): i32 { self.val += delta; return self.val; }\n" ++
+        "}\n" ++
+        "pub fn dispatch_dyn_bounds[T: Copy & Equatable](\n" ++
+        "    lhs: T, rhs: T, ro_view: &dyn AlphaView, rw_view: &mut dyn (AlphaView & BetaMut),\n" ++
+        "): i32 {\n" ++
+        "    let bonus = if lhs == rhs => ro_view.read_alpha() else 0;\n" ++
+        "    return rw_view.bump_beta(2) + rw_view.read_alpha() + bonus;\n" ++
+        "}\n",
+    "pub struct DirectLanes { pub cells: [i32; 4] }\n" ++
+        "impl DirectLanes {\n" ++
+        "    pub subscript(idx: usize, /): i32 {\n" ++
+        "        & => self.cells[idx % 4_usize],\n" ++
+        "        &mut => &mut self.cells[idx % 4_usize],\n" ++
+        "    }\n" ++
+        "}\n",
+    "pub enum ReflBox { Empty, Word(u32), Pair(u32, u16) }\n" ++
+        "pub fn phase114b_reflection_slices_and_sw035(raw_code: u8): i32 {\n" ++
+        "    type LocalU32 = @Type(@type_info[u32]().id);\n" ++
+        "    let seed_u32: LocalU32 = (raw_code as u32) + 4_u32;\n" ++
+        "    var box_v = @variant_init[ReflBox, 1](seed_u32);\n" ++
+        "    let box_tag = @variant_tag(&box_v);\n" ++
+        "    if @variant_field[1, 0](&mut box_v) is .Some(slot_p) { slot_p.* += box_tag; }\n" ++
+        "    let unpacked: u32 = match @variant_extract[1](own box_v) { .Ok(val) => val, .Err(_) => 0_u32 };\n" ++
+        "    let checked_ord: i32 = if (raw_code as? WireOrder) is .Some(ord) => (ord as u8 as i32) else 0;\n" ++
+        "    var scratch: [u8; 4] = [1, 2, 3, 4];\n" ++
+        "    let head_eq: bool = b\"ok\" == scratch[1..3];\n" ++
+        "    let head_first = scratch[1..3].get_copy(0);\n" ++
+        "    let mut_view: &mut [u8] = (&mut scratch)[0..4];\n" ++
+        "    _ = mut_view.write_le_u16(0, 0x0304_u16);\n" ++
+        "    let endian_v: u16 = mut_view.read_le_u16(0) orelse 0_u16;\n" ++
+        "    let empty_u8: &[u8] = &[];\n" ++
+        "    let null_ptr: *u8 = .null;\n" ++
+        "    let ct_fmt: str = comptime f\"{hx := 3_u32} {hx}\";\n" ++
+        "    let and_ok: bool = (ax := unpacked + 1_u32) > 0_u32 and (bx := ax * 2_u32) > 0_u32 and bx > ax;\n" ++
+        "    let call_v: i32 = add_numbers((ca := 3_i32), ca + 4_i32);\n" ++
+        "    let vec_sw = Vec2 { x: (vx := 1.5_f32), y: vx + 0.5_f32 };\n" ++
+        "    let tup_sw = ((tx := 5_i32), [tx, (ty := 6_i32), ty + 1_i32]);\n" ++
+        "    let mat_sw: i32 = match (mx := call_v) { matched_v where matched_v == mx => mx + tup_sw.0, _ => 0 };\n" ++
+        "    _ = (head_first, empty_u8, null_ptr, ct_fmt, and_ok, vec_sw, head_eq);\n" ++
+        "    return checked_ord + (endian_v as| i32) + mat_sw + (if &unpacked == &seed_u32 => 1 else 0);\n" ++
+        "}\n",
     "pub struct OwnedBox { pub payload: i32 }\n" ++
         "pub(pkg) fn take_owned_box(item: own OwnedBox, out_slot: &out i32, /) {\n" ++
         "    out_slot.* = item.payload;\n" ++
@@ -68,12 +116,12 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    pub const DEFAULT_SEED: i32 = 4;\n" ++
         "    pub fn with_seed(seed_val: i32): PairCounter => PairCounter { count: seed_val };\n" ++
         "    pub subscript(offset: i32, /): i32 {\n" ++
-        "        let { yield self.count + offset; }\n" ++
+        "        & { yield self.count + offset; }\n" ++
         "    }\n" ++
         "}\n",
     "pub fn add_numbers(lhs: Number, rhs: Number): Number => lhs + rhs;\n",
-    "pub fn compare_any(lhs: any Signed, rhs: any Signed): bool { let _lhs = lhs; let _rhs = rhs; return true; }\n",
-    "pub fn unwrap_id(uid: ~u64): ~u64 => uid;\n",
+    "pub fn compare_any[A: Signed, B: Signed](lhs: A, rhs: B): bool { let _lhs = lhs; let _rhs = rhs; return true; }\n",
+    "pub fn unwrap_id(uid: UserId): u64 => uid.0;\n",
     "pub fn strip_head[Data: str | &[u8]](data: Data, /, *, skip_space: bool = true): usize {\n" ++
         "    let raw_bytes = data.as_bytes();\n" ++
         "    if skip_space and raw_bytes.len() > 0 and raw_bytes[0] == b' ' {\n" ++
@@ -84,7 +132,7 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub fn spread_swap_and_fsm(flag: bool, *, loc: SourceLoc = @caller_location()): i32 {\n" ++
         "    let base_v = Vec2 { .. };\n" ++
         "    let next_v = Vec2 { x: 2.5_f32, ..base_v };\n" ++
-        "    var left_n: i32 = (next_v.x as i32) + (loc.line as i32);\n" ++
+        "    var left_n: i32 = (next_v.x as| i32) + (loc.line as% i32);\n" ++
         "    var right_n: i32 = (WireOrder.SeqCst as u8 as i32) + (flag as i32);\n" ++
         "    (left_n, right_n) = (right_n, left_n);\n" ++
         "    let msg = f\"\n" ++
@@ -117,12 +165,12 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub fn call_named_and_defaults(val_in: i32): i32 =>\n" ++
         "    affine_calc(val_in) + affine_calc(bias: 5, base: val_in) + affine_calc(val_in, scale: 3);\n",
     "pub fn read_port(raw: u16): PortNum!IoError {\n" ++
-        "    if raw == 80 { return .Ok(80); }\n" ++
+        "    if raw == 80 { return .Ok(PortNum(80)); }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
         "}\n",
     "pub fn handle_request(raw: u16): u16!AppError {\n" ++
         "    let port = read_port(raw)?;\n" ++
-        "    let safe_val: u16 = port;\n" ++
+        "    let safe_val: u16 = port.0;\n" ++
         "    return .Ok(safe_val);\n" ++
         "}\n",
     "pub fn match_byte(val: u8): i32 {\n" ++
@@ -147,11 +195,11 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub fn scan_dollar_indexed_and_labeled_break(items: &[i32]): i32 {\n" ++
         "    var acc_sum: i32 = 0;\n" ++
         "    for item_val, item_idx in items {\n" ++
-        "        acc_sum += item_val + (item_idx as i32);\n" ++
+        "        acc_sum += item_val + (item_idx as% i32);\n" ++
         "    }\n" ++
         "    let tail_bonus: i32 = if (total_len := items.len()) >= 2 {\n" ++
         "        let trimmed: &[i32] = items[..$ - 1];\n" ++
-        "        items[$ - 1] + trimmed[$ - 1] + (total_len as i32)\n" ++
+        "        items[$ - 1] + trimmed[$ - 1] + (total_len as% i32)\n" ++
         "    } else {\n" ++
         "        0\n" ++
         "    };\n" ++
@@ -160,14 +208,14 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "            break ^search_slot item_idx;\n" ++
         "        }\n" ++
         "    } orelse 0;\n" ++
-        "    return acc_sum + tail_bonus + (found_idx as i32);\n" ++
+        "    return acc_sum + tail_bonus + (found_idx as% i32);\n" ++
         "}\n",
     "pub fn check_with_cancel_token(): usize {\n" ++
         "    let local_flag: u64 = 7;\n" ++
         "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        if fp.is_null() => 0_usize else unsafe { fp.* as usize }\n" ++
+        "        if fp.is_null() => 0_usize else unsafe { fp.* as% usize }\n" ++
         "    };\n" ++
         "}\n",
     "pub fn project_soa(items: &@soa [Vec2]): f32 {\n" ++
@@ -213,7 +261,7 @@ const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
         "    var slot: i32;\n" ++
         "    take_owned_box(box_v, &out slot);\n" ++
         "}\n",
-    "pub bit_field BadBitSum: u8 { pub low_bits: u8 | 3, pub high_bits: u8 | 3 }\n",
+    "pub bit_field BadBitSum: u8 { pub low_bits: u8[3], pub high_bits: u8[3] }\n",
     "pub fn bad_zone_call(): usize => strip_head(data: \"hi\");\n",
     "pub fn bad_fmt_spec(name: str): str => f\"{name:#x}\";\n",
     "@repr(packed: true)\npub struct BadPackedNoC { pub x_val: u32 }\n",
@@ -222,14 +270,31 @@ const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
     "pub fn bad_missing_field(): IoError => IoError {};\n",
     "pub fn bad_par_assign(lhs_v: i32) { var rhs_v: i32 = 0; (lhs_v + 1, rhs_v) = (1, 2); }\n",
     "pub fn bad_fsm_continue(step_v: i32): i32 => ^fsm match step_v { 0 => continue ^fsm, _ => 1 };\n",
+    "pub fn bad_lossy_as(wide_v: u64): u8 => wide_v as u8;\n",
+    "pub fn bad_ptr_as_usize(ptr_v: *u8): usize => ptr_v as usize;\n",
+    "pub bit_field BadSignedOneBit: u8 { pub flag: i8[1], _: 7 = 0 }\n",
+    "pub fn bad_any_bound(val_v: any Signed): i32 => 0;\n",
+    "pub fn bad_extern_var_ref(): &i32 => unsafe { &ext_err_slot };\n",
+    "pub fn bad_reify_sig(): @Type(@type_info[u32]().id) => 0;\n",
+    "pub fn bad_variant_tag_int(num_v: u32): u32 => @variant_tag(num_v);\n",
+    "pub fn bad_opt_null(): i32? => .null;\n",
     "use core/mem;\npub fn bad_core_import(): i32 => 0;\n",
     "use cx/mem;\npub fn unresolved_cx_standalone(): i32 => 0;\n",
 };
 
-/// Function body variants for incremental `CompilerDb` Phase 4 & `Phase 11.4a` parity fuzzing.
+/// Function body variants for incremental `CompilerDb` Phase 4 & `Phase 11.4b` parity fuzzing.
 const PHASE4_BODY_VARIANTS = [_][]const u8{
     "    let step = add_generic(input_val, 10);\n    return .Ok(step);\n",
     "    // Comment edit only:\n    let step = add_generic(input_val, 10);\n\n    return .Ok(step);\n",
+    "    type ReifiedI32 = @Type(@type_info[i32]().id);\n" ++
+        "    let seed_v: ReifiedI32 = (input_val as| i16) as i32;\n" ++
+        "    let pair_sw = ((first_n := seed_v + 1), [first_n, (next_n := 4), next_n + 2]);\n" ++
+        "    let ok_sw = (probe_a := pair_sw.0) > -1000 and (probe_b := probe_a + 1) > -999 and probe_b > probe_a;\n" ++
+        "    let matched_v: i32 = match (scrut_n := scale_step((arg_n := 3), arg_n + 1)) {\n" ++
+        "        arm_v where arm_v == scrut_n => scrut_n + (if ok_sw => 1 else 0),\n" ++
+        "        _ => 0,\n" ++
+        "    };\n" ++
+        "    return .Ok(matched_v + (((input_val as? u8) orelse 2_u8) as i32));\n",
     "    let opt_in: i32? = if input_val > 0 => .Some(input_val) else .None;\n" ++
         "    if (cand_opt := opt_in) is .Some(inner_val) and (shifted := inner_val + 3) > 5 {\n" ++
         "        let _keep = cand_opt;\n" ++
@@ -240,17 +305,17 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
         "    let view_nums: &[i32] = &fixed_nums;\n" ++
         "    var loop_acc: i32 = view_nums[$ - 1];\n" ++
         "    for item_val, item_idx in view_nums[..$ - 1] {\n" ++
-        "        loop_acc += item_val + (item_idx as i32);\n" ++
+        "        loop_acc += item_val + (item_idx as% i32);\n" ++
         "    }\n" ++
         "    let hit_val: i32 = ^find_gt for item_val, item_idx in view_nums {\n" ++
-        "        if item_val > 6 { break ^find_gt item_val + (item_idx as i32); }\n" ++
+        "        if item_val > 6 { break ^find_gt item_val + (item_idx as% i32); }\n" ++
         "    } orelse 1;\n" ++
         "    return .Ok(loop_acc + hit_val);\n",
     "    let active_flag: u64 = 11;\n" ++
         "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    let tok_bonus: i32 = with context.cancel_token = active_tok {\n" ++
         "        let fp = context.cancel_token.flag_ptr;\n" ++
-        "        if fp.is_null() => 0 else unsafe { fp.* as i32 }\n" ++
+        "        if fp.is_null() => 0 else unsafe { fp.* as% i32 }\n" ++
         "    };\n" ++
         "    return .Ok(scale_step(input_val) + tok_bonus);\n",
     "    var left_v: i32 = input_val + (b'A' as i32);\n" ++

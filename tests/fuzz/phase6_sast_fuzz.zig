@@ -123,7 +123,7 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "pub fn pentagon_dollar_tail_probe(items: &[i64]): i64 {\n" ++
         "    if items.len() >= 3 {\n" ++
         "        let head_trim: &[i64] = items[..$ - 2];\n" ++
-        "        return items[$ - 1] +% items[$ - 2] +% (head_trim.len() as i64);\n" ++
+        "        return items[$ - 1] +% items[$ - 2] +% (head_trim.len() as% i64);\n" ++
         "    }\n" ++
         "    return 0;\n" ++
         "}\n",
@@ -180,8 +180,8 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
     "pub struct CheckedLanes {\n    pub lanes: [i64; 4],\n}\n" ++
         "impl CheckedLanes {\n" ++
         "    pub subscript(lane_idx: usize, /): i64 {\n" ++
-        "        let { yield self.lanes[lane_idx % 4]; }\n" ++
-        "        inout { yield &mut self.lanes[lane_idx % 4]; }\n" ++
+        "        & { yield self.lanes[lane_idx % 4]; },\n" ++
+        "        &mut { yield &mut self.lanes[lane_idx % 4]; }\n" ++
         "    }\n" ++
         "}\n",
     "@derive(Copy, Equatable)\n" ++
@@ -206,6 +206,45 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "        .Second => pair_upd.primary.tag +% pair_upd.secondary.tag,\n" ++
         "    };\n" ++
         "    return fsm_v;\n" ++
+        "}\n",
+    "pub enum BorrowBox { Empty, Held(TrackedBuf) }\n" ++
+        "pub struct DirectLanes4 { pub cells: [i64; 4] }\n" ++
+        "impl DirectLanes4 {\n" ++
+        "    pub subscript(idx: usize, /): i64 {\n" ++
+        "        & => self.cells[idx % 4_usize],\n" ++
+        "        &mut => &mut self.cells[idx % 4_usize],\n" ++
+        "    }\n" ++
+        "}\n" ++
+        "pub fn fallible_step(ok_flag: bool): i64!u32 {\n" ++
+        "    if ok_flag { return .Ok(5); }\n" ++
+        "    return .Err(9_u32);\n" ++
+        "}\n" ++
+        "pub fn phase114b_split_errdefer_take_and_sw035(ok_flag: bool, bytes_in: &[u8]): i64!u32 {\n" ++
+        "    let live_tok = LinearTicket { code: 21 };\n" ++
+        "    errdefer { _ = close_ticket(own live_tok); }\n" ++
+        "    let step_v = fallible_step(ok_flag)?;\n" ++
+        "    var opt_tok: LinearTicket? = .Some(LinearTicket { code: 7 });\n" ++
+        "    let prev_tok = opt_tok.replace(LinearTicket { code: 8 });\n" ++
+        "    let prev_v: i64 = if prev_tok is .Some(t1) => close_ticket(own t1) else 0;\n" ++
+        "    let took_v: i64 = if opt_tok.take() is .Some(t2) => close_ticket(own t2) else 0;\n" ++
+        "    if opt_tok is .Some(rem_tok) { _ = close_ticket(own rem_tok); }\n" ++
+        "    let empty_slots: [LinearTicket?; 2] = [.None; 2];\n" ++
+        "    var slot_acc: i64 = 0;\n" ++
+        "    for slot_item in own empty_slots {\n" ++
+        "        if slot_item is .Some(t_slot) { slot_acc +%= close_ticket(own t_slot); }\n" ++
+        "    }\n" ++
+        "    let bbox = BorrowBox.Held(TrackedBuf { tag: 13 });\n" ++
+        "    let ref_tag: i64 = match &bbox { .Held(&buf_ref) => buf_ref.tag, .Empty => 0 };\n" ++
+        "    let endian_bonus = (bytes_in.read_le_u16(0) orelse 0_u16) as i64;\n" ++
+        "    let sw_ok: bool = (ga := make_tracked_buf(51)).tag > 0 and\n" ++
+        "        (gb := make_tracked_buf(52)).tag > 0 and gb.tag > ga.tag;\n" ++
+        "    let sw_mat: i64 = match (gm := make_tracked_buf(53)).tag {\n" ++
+        "        matched_v where matched_v == gm.tag => gm.tag + (if sw_ok => 1 else 0),\n" ++
+        "        _ => 0,\n" ++
+        "    };\n" ++
+        "    return .Ok(\n" ++
+        "        close_ticket(own live_tok) +% step_v +% prev_v +% took_v +% slot_acc +% ref_tag +% endian_bonus +% sw_mat,\n" ++
+        "    );\n" ++
         "}\n",
 };
 
@@ -263,6 +302,17 @@ const PHASE6_MUTATION_SNIPPETS = [_][]const u8{
     "@no_panic\npub fn bad_no_panic_index(items: &[i64], raw_idx: usize): i64 {\n    return items[raw_idx];\n}\n",
     "extern \"C\" fn blocking_host_call(): i32;\n" ++
         "@no_block\npub fn bad_no_block_ffi(): i32 {\n    return unsafe { blocking_host_call() };\n}\n",
+    "pub fn bad_errdefer_double_consume(ok_flag: bool): i64!u32 {\n" ++
+        "    let tok = LinearTicket { code: 3 };\n" ++
+        "    errdefer { _ = close_ticket(own tok); }\n" ++
+        "    let closed = close_ticket(own tok);\n" ++
+        "    if not ok_flag { return .Err(1_u32); }\n" ++
+        "    return .Ok(closed);\n" ++
+        "}\n",
+    "pub fn bad_infallible_errdefer(): i64 { errdefer {} return 1; }\n",
+    "extern \"C\" { var EXT_GLOBAL_COUNTER: i64; }\n" ++
+        "pub fn bad_extern_var_borrow(): &i64 { return unsafe { &EXT_GLOBAL_COUNTER }; }\n",
+    "pub fn bad_sw035_linear_leak(): bool => (lt := LinearTicket { code: 1 }).code > 0 and lt.code == 1;\n",
     "pub fn malformed_sast_syntax(seed: i64): i64 { let broken: = ; return seed; }\n",
 };
 
@@ -305,7 +355,7 @@ const INCREMENTAL_CALLER_VARIANTS = [_][]const u8{
         "    let fixed_arr: [i64; 4] = [2, 4, 6, 8];\n" ++
         "    let view: &[i64] = &fixed_arr;\n" ++
         "    return leaf_helper(view[probe_idx]);\n",
-    "    let clamped_in: i32 = ((input_val & 63) as i32);\n" ++
+    "    let clamped_in: i32 = ((input_val & 63) as% i32);\n" ++
         "    if clamped_in >= 0 and clamped_in <= 100 {\n" ++
         "        let small_byte: u8 = clamped_in.narrow[u8]();\n" ++
         "        return leaf_helper(small_byte as i64) + SCALE_FACTOR;\n" ++
@@ -315,7 +365,7 @@ const INCREMENTAL_CALLER_VARIANTS = [_][]const u8{
         "    let view: &[i64] = &fixed_arr;\n" ++
         "    if view.len() >= 3 {\n" ++
         "        let sub_trim: &[i64] = view[..$ - 2];\n" ++
-        "        return leaf_helper(view[$ - 1] + view[$ - 2] + (sub_trim.len() as i64));\n" ++
+        "        return leaf_helper(view[$ - 1] + view[$ - 2] + (sub_trim.len() as% i64));\n" ++
         "    }\n" ++
         "    return SCALE_FACTOR;\n",
     "    let opt_in: i64? = if (probe_idx & 1) == 0 => .Some(input_val) else .None;\n" ++
@@ -428,7 +478,7 @@ fn generateWellTypedPhase6Program(
                 "    }}\n" ++
                 "    if items.len() >= 3 {{\n" ++
                 "        let head_trim: &[i64] = items[..$ - 2];\n" ++
-                "        total += items[$ - 1] + items[$ - 2] + (head_trim.len() as i64);\n" ++
+                "        total += items[$ - 1] + items[$ - 2] + (head_trim.len() as% i64);\n" ++
                 "    }}\n" ++
                 "    if raw_idx < items.len() {{\n" ++
                 "        total += items[raw_idx];\n" ++
@@ -448,7 +498,7 @@ fn generateWellTypedPhase6Program(
     else
         "    return acc + outer_guard.id;\n}\n";
 
-    var main_buf: [4096]u8 = undefined;
+    var main_buf: [8192]u8 = undefined;
     try src_buf.appendSlice(
         allocator,
         try std.fmt.bufPrint(
@@ -487,13 +537,25 @@ fn generateWellTypedPhase6Program(
                 "    }};\n" ++
                 "    close_arena(own local_arena);\n" ++
                 "    acc += arena_bonus;\n" ++
+                "    var opt_lin: LinearTicket? = .Some(LinearTicket {{ code: 6 }});\n" ++
+                "    if opt_lin.replace(LinearTicket {{ code: 8 }}) is .Some(prev_t) {{ acc += close_ticket(own prev_t); }}\n" ++
+                "    if opt_lin.take() is .Some(last_t) {{ acc += close_ticket(own last_t); }}\n" ++
+                "    if opt_lin is .Some(rem_t) {{ acc += close_ticket(own rem_t); }}\n" ++
+                "    let sw_and: bool = (g_a := make_guard(631)).id > 0 and\n" ++
+                "        (g_b := make_guard(632)).id > 0 and g_b.id > g_a.id;\n" ++
+                "    let sw_mat: i64 = match (g_m := make_guard(633)).id {{\n" ++
+                "        matched_v where matched_v == g_m.id => mix_lane((g_c := make_guard(634)).id & 15, g_c.id & 7),\n" ++
+                "        _ => 0,\n" ++
+                "    }};\n" ++
+                "    let sw_tup = ((g_t := make_guard(635)).id & 7, [g_t.id & 3, 2]);\n" ++
+                "    acc += sw_mat + sw_tup.0 + (view_slice.get_copy(0) orelse 0) + (if sw_and => 1 else 0);\n" ++
                 "    var iter_idx: i64 = 0;\n" ++
                 "    while iter_idx < {d} {{\n" ++
                 "        let loop_guard = TrackedGuard {{ id: 400 + iter_idx }};\n" ++
                 "        let loop_ticket = LinearTicket {{ code: 10 + iter_idx }};\n" ++
                 "        let opt_ticket_val = consume_opt_ticket(maybe_ticket((iter_idx & 1) == 0, 5 + iter_idx), 2);\n" ++
-                "        let probe_pos: usize = ((safe_seed + iter_idx) as usize) & 7;\n" ++
-                "        let narrow_cand: i32 = ((safe_seed as i32) & 63) + {d};\n" ++
+                "        let probe_pos: usize = ((safe_seed + iter_idx) as% usize) & 7;\n" ++
+                "        let narrow_cand: i32 = ((safe_seed as% i32) & 63) + {d};\n" ++
                 "        acc += slice_and_narrow_step(view_slice, probe_pos, narrow_cand) + (loop_guard.id & 7) +\n" ++
                 "            close_ticket(own loop_ticket) + opt_ticket_val;\n" ++
                 "        iter_idx += 1;\n" ++
@@ -621,7 +683,7 @@ test "test_fuzz_phase6_malformed_and_mutated_sast_fault_tolerance" {
     var prng = std.Random.DefaultPrng.init(0xFA5E_0606_2026_5A57);
     const random = prng.random();
 
-    var source_buf: [12288]u8 = undefined;
+    var source_buf: [16384]u8 = undefined;
     var verified_clean_modules: usize = 0;
 
     var iter_idx: usize = 0;

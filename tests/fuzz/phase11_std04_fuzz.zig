@@ -87,26 +87,26 @@ const FUZZ_CLI_PROBE_SRC =
     \\@cli_command(name: "fuzz-cli", version: "1.2.3", about: "Deterministic CLI fuzz target")
     \\struct FuzzCliOpts {
     \\    /| Toggleable ANSI color switch (`-c`, `--[no-]color`).
-    \\    @flag(short: .Some('c'), long: "color", help: "Toggle ANSI color", negatable: true)
+    \\    @flag(short: 'c', long: "color", help: "Toggle ANSI color", negatable: true)
     \\    color: bool = true,
     \\    /| Output format selector (`-f`, `--format`).
-    \\    @arg(short: .Some('f'), long: "format", value_name: "FMT", help: "Output format")
+    \\    @arg(short: 'f', long: "format", value_name: "FMT", help: "Output format")
     \\    format: str = "text",
     \\    /| Worker thread count (`-j`, `--jobs`).
-    \\    @arg(short: .Some('j'), long: "jobs", value_name: "N", help: "Worker thread count")
+    \\    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker thread count")
     \\    jobs: u16 = 4,
     \\    /| Optional output path (`-o`, `--output`).
-    \\    @arg(short: .Some('o'), long: "output", value_name: "PATH", help: "Output artifact")
+    \\    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output artifact")
     \\    output: str? = .None,
     \\    /| Non-negatable quiet flag (`-q`, `--quiet`).
-    \\    @flag(short: .Some('q'), long: "quiet", help: "Suppress non-error output")
+    \\    @flag(short: 'q', long: "quiet", help: "Suppress non-error output")
     \\    quiet: bool = false,
     \\    /| Negatable release optimization flag (`-r`, `--[no-]release`).
-    \\    @flag(short: .Some('r'), long: "release", help: "Enable release mode", negatable: true)
+    \\    @flag(short: 'r', long: "release", help: "Enable release mode", negatable: true)
     \\    release: bool = false,
     \\    /| Countable verbosity counter (`-v`, `--verbose`).
-    \\    @flag(short: .Some('v'), long: "verbose", help: "Increase verbosity")
-    \\    verbose: u8 = 0 as u8,
+    \\    @flag(short: 'v', long: "verbose", help: "Increase verbosity")
+    \\    verbose: u8 = 0,
     \\    /| Optional primary positional entry target (`<ENTRY>`).
     \\    @arg(value_name: "ENTRY", help: "Primary target path", positional: true)
     \\    entry: str = "",
@@ -120,20 +120,44 @@ const FUZZ_CLI_PROBE_SRC =
     \\@cli_command(name: "fuzz-sub", version: "1.2.3", about: "Subcommand fuzz router")
     \\enum FuzzCliSub: u8 {
     \\    /| Benchmark subcommand (`bench`, `b`).
-    \\    @cli_subcommand(name: "bench", alias: .Some("b"), about: "Run benchmarks")
+    \\    @cli_subcommand(name: "bench", alias: "b", about: "Run benchmarks")
     \\    Bench = 0,
     \\    /| Build subcommand (`build`).
     \\    @cli_subcommand(name: "build", about: "Build targets")
     \\    Build = 1,
     \\    /| Check subcommand (`check`, `c`).
-    \\    @cli_subcommand(name: "check", alias: .Some("c"), about: "Check workspace")
+    \\    @cli_subcommand(name: "check", alias: "c", about: "Check workspace")
     \\    Check = 2,
     \\    /| Format subcommand (`fmt`, `f`).
-    \\    @cli_subcommand(name: "fmt", alias: .Some("f"), about: "Format sources")
+    \\    @cli_subcommand(name: "fmt", alias: "f", about: "Format sources")
     \\    Fmt = 3,
     \\    /| Test subcommand (`test`, `t`).
-    \\    @cli_subcommand(name: "test", alias: .Some("t"), about: "Execute tests")
+    \\    @cli_subcommand(name: "test", alias: "t", about: "Execute tests")
     \\    Test = 4,
+    \\}
+    \\
+    \\/| Payload-carrying `@cli_command` subcommand router exercising `@Type` & `@variant_init`.
+    \\@derive(Equatable, Clone, Debug)
+    \\@cli_command(name: "fuzz-rich", version: "1.2.3", about: "Payload subcommand router")
+    \\enum FuzzCliRichSub {
+    \\    /| Payload subcommand carrying `FuzzCliOpts` (`exec`, `x`).
+    \\    @cli_subcommand(name: "exec", alias: "x", about: "Execute with flags")
+    \\    Exec(FuzzCliOpts),
+    \\    /| Payloadless ping subcommand (`ping`, `p`).
+    \\    @cli_subcommand(name: "ping", alias: "p", about: "Ping target")
+    \\    Ping,
+    \\}
+    \\
+    \\/| Transparent tuple-struct newtype seeded inside `STD-04` CLI fuzzing (`ADR-31C`).
+    \\@repr(transparent)
+    \\@derive(Copy, Equatable)
+    \\struct CliWatchId(u32);
+    \\
+    \\/| Sub-width `bit_field` with non-zero wire padding template (`ADR-31C`).
+    \\bit_field CliWireByte: u8 {
+    \\    fin: bool,
+    \\    _: 3 = 0b101,
+    \\    code: u8[4],
     \\}
     \\
     \\// --------------------------------------- CONSTS ----------------------------------------
@@ -177,7 +201,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
-    \\    mixed ^ (mixed >> 31_u64)
+    \\    return mixed ^ (mixed >> 31_u64);
     \\}
     \\
     \\/| Folds a 64-bit value into an FNV-1a-style accumulator for 4-tier parity verification.
@@ -196,11 +220,11 @@ const FUZZ_CLI_PROBE_SRC =
     \\    var out = String.with_capacity(target_len);
     \\    var idx = 0_usize;
     \\    while idx < target_len {
-    \\        let pick = (next_rng(rng) as usize) % alphabet.len();
+    \\        let pick = (next_rng(rng) as% usize) % alphabet.len();
     \\        out.push_char(alphabet[pick] as char);
     \\        idx += 1_usize;
     \\    }
-    \\    own out
+    \\    return own out;
     \\}
     \\
     \\/| Exercises `120` deterministic OSA metric, transposition, and `> 64 B` cap-exceeded cases.
@@ -209,12 +233,12 @@ const FUZZ_CLI_PROBE_SRC =
     \\    var iter = 0_usize;
     \\    while iter < 120_usize {
     \\        let len_a: usize = if iter % 6_usize == 0_usize {
-    \\            65_usize + ((next_rng(rng) as usize) % 32_usize)
+    \\            65_usize + ((next_rng(rng) as% usize) % 32_usize)
     \\        } else {
-    \\            (next_rng(rng) as usize) % 65_usize
+    \\            (next_rng(rng) as% usize) % 65_usize
     \\        };
-    \\        let len_b: usize = (next_rng(rng) as usize) % 70_usize;
-    \\        let len_c: usize = (next_rng(rng) as usize) % 65_usize;
+    \\        let len_b: usize = (next_rng(rng) as% usize) % 70_usize;
+    \\        let len_c: usize = (next_rng(rng) as% usize) % 65_usize;
     \\
     \\        let str_a: String = make_ascii_token(rng, len_a);
     \\        let str_b: String = make_ascii_token(rng, len_b);
@@ -261,7 +285,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\        if len_c >= 4_usize and len_c <= 60_usize {
     \\            var mut_mid = Vec[u8].with_capacity(len_c);
     \\            mut_mid.extend_from_slice(str_c.as_bytes());
-    \\            let pos1: usize = (next_rng(rng) as usize) % len_c;
+    \\            let pos1: usize = (next_rng(rng) as% usize) % len_c;
     \\            let mid_slice: &mut [u8] = mut_mid.as_mut_slice();
     \\            if pos1 < mid_slice.len() {
     \\                mid_slice[pos1] = if mid_slice[pos1] == b'z' => b'a' else b'z';
@@ -307,7 +331,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\        fold_hash(digest, (d_ab_64 as u64) | ((d_ac_64 as u64) << 8_u64));
     \\        iter += 1_usize;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\/| Exercises `320` adversarial `argv` slices on `parse_from_slice` with `alloc_seq == 0` checks.
@@ -323,7 +347,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\    var case_idx = 0_usize;
     \\    while case_idx < 320_usize {
-    \\        let arg_len: usize = 1_usize + ((next_rng(rng) as usize) % 9_usize);
+    \\        let arg_len: usize = 1_usize + ((next_rng(rng) as% usize) % 9_usize);
     \\        var argv_buf: [str; 10] = ["fuzz-cli"; 10];
     \\        var slot = 1_usize;
     \\        while slot < arg_len and slot < argv_buf.len() {
@@ -331,7 +355,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\            if (draw & 15_u64) == 0_u64 {
     \\                argv_buf[slot] = overlong_flag.as_str();
     \\            } else {
-    \\                let pool_i = ((draw >> 4_u64) as usize) % ADVERSARIAL_TOKENS.len();
+    \\                let pool_i = ((draw >> 4_u64) as% usize) % ADVERSARIAL_TOKENS.len();
     \\                argv_buf[slot] = ADVERSARIAL_TOKENS[pool_i];
     \\            }
     \\            slot += 1_usize;
@@ -340,7 +364,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\        let sub_argv: [str; 2] = [
     \\            "fuzz-sub",
-    \\            SUBCMD_TOKENS[(next_rng(rng) as usize) % SUBCMD_TOKENS.len()],
+    \\            SUBCMD_TOKENS[(next_rng(rng) as% usize) % SUBCMD_TOKENS.len()],
     \\        ];
     \\
     \\        var sw = SliceWriter.new(&mut err_scratch);
@@ -423,7 +447,44 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\        case_idx += 1_usize;
     \\    }
-    \\    0
+    \\
+    \\    // Exercise migrated `cx/cli` payload subcommand reflection (`@Type`, `@variant_*`) & `SW-035`:
+    \\    let rich_argv: [str; 5] = ["fuzz-rich", "x", "-vv", "--jobs=8", "app.cx"];
+    \\    if rich_argv.len() != 5_usize {
+    \\        return 23;
+    \\    }
+    \\    var rich_parsed: FuzzCliRichSub = cli.parse_from_slice[FuzzCliRichSub](&rich_argv) catch return 23;
+    \\    if @variant_tag(&rich_parsed) != 0_u32 {
+    \\        return 24;
+    \\    }
+    \\    if @variant_field[0, 0](&mut rich_parsed) is .Some(opts_ptr) {
+    \\        opts_ptr.jobs += 2_u16;
+    \\    } else {
+    \\        return 25;
+    \\    }
+    \\    let unpacked_opts: FuzzCliOpts = match @variant_extract[0](own rich_parsed) {
+    \\        .Ok(inner_opts) => inner_opts,
+    \\        .Err(_) => return 26,
+    \\    };
+    \\    let wid = CliWatchId(unpacked_opts.jobs as u32);
+    \\    let wire_raw = (CliWireByte { fin: true, code: 3 }) as u8;
+    \\    let fmt_sw = String.fmt(f"{tag_n := wid.0} {tag_n}:{((wire_raw as i32) as| u8)}");
+    \\    let mat_ok: u32 = match (mx := wid.0) {
+    \\        matched_v where matched_v == mx => mx + (((unpacked_opts.jobs as? u8) orelse 0_u8) as u32),
+    \\        _ => 0_u32,
+    \\    };
+    \\    if (ax := wid.0) == 10_u32
+    \\        and (bx := ax + 5_u32) == 15_u32
+    \\        and bx > ax
+    \\        and unpacked_opts.verbose == 2_u8
+    \\        and mat_ok == 20_u32
+    \\        and fmt_sw.as_str() == "10 10:59" {
+    \\        fold_hash(digest, (wire_raw as u64) ^ (mat_ok as u64));
+    \\        fold_bytes(digest, fmt_sw.as_bytes());
+    \\    } else {
+    \\        return 27;
+    \\    }
+    \\    return 0;
     \\}
     \\
     \\/| Exercises `156` adversarial diagnostic spans, `ByteTextEdit` batches, and Myers unified diffs.
@@ -448,9 +509,9 @@ const FUZZ_CLI_PROBE_SRC =
     \\    while idx < 156_usize {
     \\        stage_arena.reset();
     \\        apply_arena.reset();
-    \\        let src_text: str = sample_sources[(next_rng(rng) as usize) % sample_sources.len()];
-    \\        let src_len = src_text.len() as u32;
-    \\        let span_count: usize = (next_rng(rng) as usize) % 11_usize;
+    \\        let src_text: str = sample_sources[(next_rng(rng) as% usize) % sample_sources.len()];
+    \\        let src_len = src_text.len() as% u32;
+    \\        let span_count: usize = (next_rng(rng) as% usize) % 11_usize;
     \\        var span_arr: [LabeledSpanView; 10] = [LabeledSpanView {
     \\            span: SourceSpanView {
     \\                file_path: "fuzz.cx",
@@ -471,11 +532,11 @@ const FUZZ_CLI_PROBE_SRC =
     \\                1_u64 => (u32.MAX, u32.MAX, u32.MAX, u32.MAX),
     \\                2_u64 => (src_len +| 10_u32, src_len +| 50_u32, 0_u32, 8_u32),
     \\                3_u64 => {
-    \\                    let b0: u32 = if src_len > 0_u32 => (next_rng(rng) as u32) % src_len else 0_u32;
-    \\                    let b1: u32 = if src_len > 0_u32 => (next_rng(rng) as u32) % (src_len + 1_u32)
+    \\                    let b0: u32 = if src_len > 0_u32 => (next_rng(rng) as% u32) % src_len else 0_u32;
+    \\                    let b1: u32 = if src_len > 0_u32 => (next_rng(rng) as% u32) % (src_len + 1_u32)
     \\                        else 0_u32;
-    \\                    let l0: u32 = (next_rng(rng) as u32) % 5_u32;
-    \\                    let l1: u32 = l0 + ((next_rng(rng) as u32) % 4_u32);
+    \\                    let l0: u32 = (next_rng(rng) as% u32) % 5_u32;
+    \\                    let l1: u32 = l0 + ((next_rng(rng) as% u32) % 4_u32);
     \\                    (b0, b1, l0, l1)
     \\                },
     \\                4_u64 => (0_u32, src_len, 0_u32, 3_u32),
@@ -533,7 +594,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\        // Exercise `TransactionalPatcher` validation + Myers `render_unified_diff`:
     \\        let alt_src: str = sample_sources[
-    \\            (idx + 1_usize + ((next_rng(rng) as usize) % 5_usize)) % sample_sources.len(),
+    \\            (idx + 1_usize + ((next_rng(rng) as% usize) % 5_usize)) % sample_sources.len(),
     \\        ];
     \\        let edit_mode: usize = idx % 4_usize;
     \\        let edits_buf: [ByteTextEdit; 2] = match edit_mode {
@@ -611,7 +672,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\        idx += 1_usize;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
@@ -635,7 +696,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\    if digest == 0_u64 {
     \\        return 39;
     \\    }
-    \\    41
+    \\    return 41;
     \\}
     \\
 ;
@@ -775,7 +836,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
-    \\    mixed ^ (mixed >> 31_u64)
+    \\    return mixed ^ (mixed >> 31_u64);
     \\}
     \\
     \\/| Folds a 64-bit word into `acc`.
@@ -788,7 +849,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    if idx < slice.len() {
     \\        return .Some(slice[idx]);
     \\    }
-    \\    .None
+    \\    return .None;
     \\}
     \\
     \\/| Packs MSB bits (`0x80` per byte lane) of `word` into an 8-bit mask.
@@ -796,14 +857,14 @@ const FUZZ_JSON_PROBE_SRC =
     \\    let masked: u64 = (word & SWAR_HIGHS) >> 7_u64;
     \\    let p2: u64 = masked | (masked >> 7_u64);
     \\    let p4: u64 = p2 | (p2 >> 14_u64);
-    \\    (p4 | (p4 >> 28_u64)) & 0xFF_u64
+    \\    return (p4 | (p4 >> 28_u64)) & 0xFF_u64;
     \\}
     \\
     \\/| Returns a borrow-free 8-bit lane equality mask (`bit k == 1` iff byte `k` of `word` equals `target`).
     \\fn swar_eq_byte(word: u64, target: u8, /): u64 {
     \\    let diff: u64 = word ^ ((target as u64) *% SWAR_ONES);
     \\    let nonzero_lo7: u64 = (diff & SWAR_LO7) +% SWAR_LO7;
-    \\    swar_pack_msbs((~(nonzero_lo7 | diff)) & SWAR_HIGHS)
+    \\    return swar_pack_msbs((~(nonzero_lo7 | diff)) & SWAR_HIGHS);
     \\}
     \\
     \\/| Packs 8 little-endian bytes from `raw[base..]` (padded with `0x20` past EOF) into a `u64`.
@@ -816,7 +877,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\        word |= (b_val as u64) << ((lane * 8_usize) as u64);
     \\        lane += 1_usize;
     \\    }
-    \\    word
+    \\    return word;
     \\}
     \\
     \\/| Computes SWAR Stage-1 structural byte indices across `raw_utf8` with zero SIMD instructions.
@@ -897,12 +958,12 @@ const FUZZ_JSON_PROBE_SRC =
     \\        var bits: u64 = unescaped_q | op_s | scalar_st;
     \\        while bits != 0_u64 {
     \\            let bit_idx = bits.trailing_zeros() as usize;
-    \\            out_indices.push((block_off + bit_idx) as u32);
+    \\            out_indices.push((block_off + bit_idx) as% u32);
     \\            bits &= bits - 1_u64;
     \\        }
     \\        block_off += 64_usize;
     \\    }
-    \\    prev_in_string == 0_u64 and not out_indices.is_empty()
+    \\    return prev_in_string == 0_u64 and not out_indices.is_empty();
     \\}
     \\
     \\/| Decodes 4 hex digits at `raw[pos..pos+4]`.
@@ -918,25 +979,25 @@ const FUZZ_JSON_PROBE_SRC =
     \\        acc = (acc << 4_u32) | nib;
     \\        k += 1_usize;
     \\    }
-    \\    .Some(acc)
+    \\    return .Some(acc);
     \\}
     \\
     \\/| Appends UTF-8 bytes of scalar `cp` into `dst`.
     \\fn swar_push_utf8(dst: &mut Vec[u8], cp: u32, /) {
     \\    if cp < 0x80_u32 {
-    \\        dst.push(cp as u8);
+    \\        dst.push(cp as% u8);
     \\    } else if cp < 0x800_u32 {
-    \\        dst.push((0xC0_u32 | (cp >> 6_u32)) as u8);
-    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    \\        dst.push((0xC0_u32 | (cp >> 6_u32)) as% u8);
+    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     \\    } else if cp < 0x1_0000_u32 {
-    \\        dst.push((0xE0_u32 | (cp >> 12_u32)) as u8);
-    \\        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    \\        dst.push((0xE0_u32 | (cp >> 12_u32)) as% u8);
+    \\        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     \\    } else {
-    \\        dst.push((0xF0_u32 | (cp >> 18_u32)) as u8);
-    \\        dst.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8);
-    \\        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
-    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    \\        dst.push((0xF0_u32 | (cp >> 18_u32)) as% u8);
+    \\        dst.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as% u8);
+    \\        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8);
+    \\        dst.push((0x80_u32 | (cp & 0x3F_u32)) as% u8);
     \\    }
     \\}
     \\
@@ -1023,7 +1084,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    let out_len: usize = str_buf.len() - arena_off;
     \\    let pay: u64 = ((out_len as u64) << 32_u64) | ((arena_off as u64) & 0xFFFF_FFFF_u64);
     \\    words.push(json.TapeWord.pack(.StrArena, pay));
-    \\    true
+    \\    return true;
     \\}
     \\
     \\/| Appends a numeric `TapeWord` pair (`Int64`, `Uint64`, or `Float64`) into `words`.
@@ -1124,7 +1185,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    let flt: f64 = json.parse_f64_eisel_lemire(raw[start_off..pos]) catch return false;
     \\    words.push(json.TapeWord.pack(.Float64, span_pay));
     \\    words.push(json.TapeWord { raw: @bit_cast[u64](flt) });
-    \\    true
+    \\    return true;
     \\}
     \\
     \\/| Overwrites `words[idx]` when `idx` is in bounds.
@@ -1327,7 +1388,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    words.push(json.TapeWord.pack(.Root, 0_u64));
     \\    let total_w: usize = words.len();
     \\    set_swar_word(words, 0_usize, json.TapeWord.pack(.Root, total_w as u64));
-    \\    true
+    \\    return true;
     \\}
     \\
     \\// ------- Structured Boundary Round-Trip & Mutator Suite -------
@@ -1373,10 +1434,10 @@ const FUZZ_JSON_PROBE_SRC =
     \\                    }
     \\                } else {
     \\                    let sur_esc: str = raw_surrogate_pool[
-    \\                        (next_rng(rng) as usize) % raw_surrogate_pool.len(),
+    \\                        (next_rng(rng) as% usize) % raw_surrogate_pool.len(),
     \\                    ];
-    \\                    let i_val: i64 = I64_CORPUS[(next_rng(rng) as usize) % I64_CORPUS.len()];
-    \\                    let u_val: u64 = U64_CORPUS[(next_rng(rng) as usize) % U64_CORPUS.len()];
+    \\                    let i_val: i64 = I64_CORPUS[(next_rng(rng) as% usize) % I64_CORPUS.len()];
+    \\                    let u_val: u64 = U64_CORPUS[(next_rng(rng) as% usize) % U64_CORPUS.len()];
     \\                    var raw_doc = String.with_capacity(560_usize);
     \\                    if target_sz > 0_usize and target_sz <= 65_usize {
     \\                        raw_doc.push_str("{\"s\":\"");
@@ -1393,7 +1454,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\                        }
     \\                        raw_doc.push_str(closing);
     \\                    } else {
-    \\                        raw_doc.push_str(
+    \\                        raw_doc.write_fmt(
     \\                            f"{{\"u\":{u_val},\"i\":{i_val},\"e\":1.25e-18,\"s\":\"{sur_esc}\",\"a\":[true,false,null,-0],\"p\":\"",
     \\                        );
     \\                        let closing = "\"}";
@@ -1442,16 +1503,16 @@ const FUZZ_JSON_PROBE_SRC =
     \\                }
     \\            } else {
     \\                // [2] `@derive(Serialize, Deserialize)` round-trip + SIMD-vs-SWAR parity + LSP framing:
-    \\                let item_count: usize = (next_rng(rng) as usize) % 3_usize;
+    \\                let item_count: usize = (next_rng(rng) as% usize) % 3_usize;
     \\                var items = Vec[FuzzJsonItem].with_capacity(item_count);
     \\                var it_i = 0_usize;
     \\                while it_i < item_count {
-    \\                    let lbl: str = escapes_pool[(next_rng(rng) as usize) % escapes_pool.len()];
+    \\                    let lbl: str = escapes_pool[(next_rng(rng) as% usize) % escapes_pool.len()];
     \\                    items.push(
     \\                        FuzzJsonItem {
-    \\                            item_id: U64_CORPUS[(next_rng(rng) as usize) % U64_CORPUS.len()],
-    \\                            delta_i64: I64_CORPUS[(next_rng(rng) as usize) % I64_CORPUS.len()],
-    \\                            ratio_f64: F64_CORPUS[(next_rng(rng) as usize) % F64_CORPUS.len()],
+    \\                            item_id: U64_CORPUS[(next_rng(rng) as% usize) % U64_CORPUS.len()],
+    \\                            delta_i64: I64_CORPUS[(next_rng(rng) as% usize) % I64_CORPUS.len()],
+    \\                            ratio_f64: F64_CORPUS[(next_rng(rng) as% usize) % F64_CORPUS.len()],
     \\                            label: String.from_str(lbl),
     \\                            note: if (next_rng(rng) & 1_u64) == 0_u64 => .None
     \\                                else .Some(String.from_str("opt_v")),
@@ -1461,7 +1522,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\                }
     \\                let ev_val: FuzzJsonTag = match next_rng(rng) % 3_u64 {
     \\                    0_u64 => .Idle,
-    \\                    1_u64 => .Count(I64_CORPUS[(next_rng(rng) as usize) % I64_CORPUS.len()]),
+    \\                    1_u64 => .Count(I64_CORPUS[(next_rng(rng) as% usize) % I64_CORPUS.len()]),
     \\                    _ => .Pair(-42, (s_i & 2_usize) == 0_usize),
     \\                };
     \\                var pad_buf = String.with_capacity(
@@ -1475,11 +1536,11 @@ const FUZZ_JSON_PROBE_SRC =
     \\                    p_k += 1_usize;
     \\                }
     \\                let doc = FuzzJsonDoc {
-    \\                    seq: U64_CORPUS[(next_rng(rng) as usize) % U64_CORPUS.len()],
-    \\                    signed_big: I64_CORPUS[(next_rng(rng) as usize) % I64_CORPUS.len()],
-    \\                    sci_val: F64_CORPUS[(next_rng(rng) as usize) % F64_CORPUS.len()],
+    \\                    seq: U64_CORPUS[(next_rng(rng) as% usize) % U64_CORPUS.len()],
+    \\                    signed_big: I64_CORPUS[(next_rng(rng) as% usize) % I64_CORPUS.len()],
+    \\                    sci_val: F64_CORPUS[(next_rng(rng) as% usize) % F64_CORPUS.len()],
     \\                    escaped_txt: String.from_str(
-    \\                        escapes_pool[(next_rng(rng) as usize) % escapes_pool.len()],
+    \\                        escapes_pool[(next_rng(rng) as% usize) % escapes_pool.len()],
     \\                    ),
     \\                    pad: own pad_buf,
     \\                    ev: ev_val,
@@ -1539,7 +1600,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\        }
     \\        b_idx += 1_usize;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\/| Exercises `304` adversarial JSON mutations and `32` malformed LSP `Content-Length` frames.
@@ -1572,7 +1633,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\            },
     \\            1_usize => {
     \\                // Deep `[` or `{"a":` nesting strictly exceeding `MAX_JSON_DEPTH = 64`:
-    \\                let depth: usize = 65_usize + ((next_rng(rng) as usize) % 24_usize);
+    \\                let depth: usize = 65_usize + ((next_rng(rng) as% usize) % 24_usize);
     \\                var d_i = 0_usize;
     \\                while d_i < depth {
     \\                    buf.push(b'[');
@@ -1590,7 +1651,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\                buf.extend_from_slice(
     \\                    b"{\"pad\":\"01234567890123456789012345678901234567890123456789012345",
     \\                );
-    \\                buf.push(((next_rng(rng) as u8) & 0x1F_u8));
+    \\                buf.push(((next_rng(rng) as% u8) & 0x1F_u8));
     \\                buf.extend_from_slice(b"tail\"}");
     \\            },
     \\            3_usize => {
@@ -1612,7 +1673,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\                );
     \\                full_doc.extend_from_slice(b"\"pad\":\"x\",\"ev\":\"Idle\",\"items\":[]}");
     \\                let full_slice: &[u8] = full_doc.as_slice();
-    \\                let cut: usize = (next_rng(rng) as usize) % full_slice.len();
+    \\                let cut: usize = (next_rng(rng) as% usize) % full_slice.len();
     \\                if cut <= full_slice.len() {
     \\                    buf.extend_from_slice(full_slice[0..cut]);
     \\                }
@@ -1632,10 +1693,10 @@ const FUZZ_JSON_PROBE_SRC =
     \\            },
     \\            _ => {
     \\                // Random bit-flipped / Havoc byte buffer:
-    \\                let r_len: usize = 1_usize + ((next_rng(rng) as usize) % 96_usize);
+    \\                let r_len: usize = 1_usize + ((next_rng(rng) as% usize) % 96_usize);
     \\                var b_i = 0_usize;
     \\                while b_i < r_len {
-    \\                    buf.push((next_rng(rng) & 0xFF_u64) as u8);
+    \\                    buf.push((next_rng(rng) & 0xFF_u64) as% u8);
     \\                    b_i += 1_usize;
     \\                }
     \\            },
@@ -1646,7 +1707,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\            buf.as_slice(),
     \\        );
     \\        if cat <= 6_usize and res is .Ok(_) {
-    \\            return 30 + (cat as i32);
+    \\            return 30 + (cat as% i32);
     \\        }
     \\        if res is .Err(ser_err) {
     \\            fold_hash(digest, (ser_err.kind as u8) as u64);
@@ -1689,7 +1750,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    if snapshot_alloc_telemetry().live_system_blocks > baseline_blocks + 4_u64 {
     \\        return 46;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
@@ -1709,7 +1770,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    if digest == 0_u64 {
     \\        return 49;
     \\    }
-    \\    42
+    \\    return 42;
     \\}
     \\
 ;
@@ -1813,7 +1874,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
-    \\    mixed ^ (mixed >> 31_u64)
+    \\    return mixed ^ (mixed >> 31_u64);
     \\}
     \\
     \\/| Folds a 64-bit value into `acc`.
@@ -1835,7 +1896,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    raw_len as usize
+    \\    return raw_len as usize;
     \\}
     \\
     \\/| Verifies 100% byte-for-byte `concat(tokens) == source` lossless CST token coverage.
@@ -1876,7 +1937,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        cursor = end_off;
     \\        idx += 1_usize;
     \\    }
-    \\    cursor == src_bytes.len() and reassembled.as_slice() == src_bytes
+    \\    return cursor == src_bytes.len() and reassembled.as_slice() == src_bytes;
     \\}
     \\
     \\/| Checks whether `vec` contains string `needle`.
@@ -1889,7 +1950,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    false
+    \\    return false;
     \\}
     \\
     \\/| Exercises `204` lossless CST round-trips, `to_string -> from_str` parity, and `TomlEditor` edits.
@@ -1919,23 +1980,23 @@ const FUZZ_TOML_PROBE_SRC =
     \\        cst_arena.reset();
     \\        ed_arena.reset();
     \\        doc_arena.reset();
-    \\        let ver_num: u32 = ((next_rng(rng) % 9_u64) as u32) + 1_u32;
+    \\        let ver_num: u32 = ((next_rng(rng) % 9_u64) as% u32) + 1_u32;
     \\        let mode_lbl: str = if (next_rng(rng) & 1_u64) == 0_u64 => "strict" else "fast";
     \\        let use_multiline_arr: bool = (next_rng(rng) & 1_u64) != 0_u64;
     \\        let has_legacy: bool = (doc_i & 1_usize) == 0_usize;
-    \\        let dt_lit: str = dt_pool[(next_rng(rng) as usize) % dt_pool.len()];
-    \\        let ml_lit: str = ml_notes_pool[(next_rng(rng) as usize) % ml_notes_pool.len()];
+    \\        let dt_lit: str = dt_pool[(next_rng(rng) as% usize) % dt_pool.len()];
+    \\        let ml_lit: str = ml_notes_pool[(next_rng(rng) as% usize) % ml_notes_pool.len()];
     \\
     \\        var src = String.with_capacity(768_usize);
     \\        src.push_str("# Header comment: CoreX manifest lossless CST seed\n");
-    \\        src.push_str(
+    \\        src.write_fmt(
     \\            f"meta.edition = \"2026\" # meta_edition_inline\nmeta.mode = \"{mode_lbl}\"\n",
     \\        );
     \\        src.push_str("inline_cfg = {\n  # v1.1 multiline inline comment\n");
     \\        src.push_str("  profile = \"release\",\n  tag = \"\\e\\x41\",\n}\n\n");
     \\        src.push_str("# Package metadata doc block\n[package]\n");
-    \\        src.push_str(f"name = \"pkg_{doc_i}\"\n");
-    \\        src.push_str(f"version = \"0.1.{ver_num}\" # keep_version_inline_comment\n");
+    \\        src.write_fmt(f"name = \"pkg_{doc_i}\"\n");
+    \\        src.write_fmt(f"version = \"0.1.{ver_num}\" # keep_version_inline_comment\n");
     \\        src.push_str("opt_level = 2\n");
     \\        if use_multiline_arr {
     \\            src.push_str("default_set = [\n    \"simd\",\n    \"tls\",\n]\n\n");
@@ -1948,7 +2009,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            src.push_str("legacy_dep = \"0.0.9\" # dropped_with_legacy\n");
     \\        }
     \\        src.push_str("\n# Lockfile array-of-tables doc comment\n[[lock_pkg]]\n");
-    \\        src.push_str(f"pkg_name = \"dep_a\"\nstamp = {dt_lit}\nnotes = {ml_lit}\n");
+    \\        src.write_fmt(f"pkg_name = \"dep_a\"\nstamp = {dt_lit}\nnotes = {ml_lit}\n");
     \\
     \\        // [1] Lossless CST parse & 100% byte-for-byte token stream reconstruction:
     \\        let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, src.as_str(), spec: .V1_1)
@@ -2083,7 +2144,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        fold_hash(digest, wyhash.hash(patched.as_bytes(), doc_i as u64));
     \\        doc_i += 1_usize;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\/| Exercises `204` corrupted/mutated TOML inputs asserting fail-closed `SerdeError` rejection.
@@ -2134,7 +2195,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            1_usize => {
     \\                // Illegal control bytes (`0x00..=0x08`, `0x0B..=0x1F`, `0x7F`) inside `# comment`:
     \\                let ctrl_pool: [u8; 8] = [0x00, 0x01, 0x07, 0x08, 0x0B, 0x1B, 0x1F, 0x7F];
-    \\                let bad_b: u8 = ctrl_pool[(next_rng(rng) as usize) % ctrl_pool.len()];
+    \\                let bad_b: u8 = ctrl_pool[(next_rng(rng) as% usize) % ctrl_pool.len()];
     \\                var raw = Vec[u8].with_capacity(24_usize);
     \\                raw.extend_from_slice(b"key = 1 # bad ");
     \\                raw.push(bad_b);
@@ -2148,7 +2209,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            },
     \\            2_usize => {
     \\                // Nesting depth `65..80` strictly exceeding `MAX_TOML_DEPTH = 64`:
-    \\                let depth: usize = 65_usize + ((next_rng(rng) as usize) % 16_usize);
+    \\                let depth: usize = 65_usize + ((next_rng(rng) as% usize) % 16_usize);
     \\                var deep = String.with_capacity((depth * 2_usize) + 12_usize);
     \\                deep.push_str("deep = ");
     \\                var d_i = 0_usize;
@@ -2180,7 +2241,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\                // Truncated slices of a multi-section manifest:
     \\                let valid_base = "[package]\nname = \"corex\"\nversion = \"0.1.0\"\n[dependencies]\nio = \"1.0\"\n";
     \\                let base_b: &[u8] = valid_base.as_bytes();
-    \\                let cut: usize = 1_usize + ((next_rng(rng) as usize) % (base_b.len() - 1_usize));
+    \\                let cut: usize = 1_usize + ((next_rng(rng) as% usize) % (base_b.len() - 1_usize));
     \\                if cut <= base_b.len() and from_utf8(base_b[0..cut]) is .Ok(sub_s) {
     \\                    let sub_res = toml.from_str[FuzzTomlPkg](&mut arena, sub_s);
     \\                    if sub_res is .Err(sub_err) {
@@ -2191,11 +2252,11 @@ const FUZZ_TOML_PROBE_SRC =
     \\            _ => {
     \\                // Random mutated ASCII punctuation/token chaos:
     \\                let chars = b"[]{}.,=\"'#\n\t0123abc_\\";
-    \\                let r_len: usize = 2_usize + ((next_rng(rng) as usize) % 48_usize);
+    \\                let r_len: usize = 2_usize + ((next_rng(rng) as% usize) % 48_usize);
     \\                var chaos = Vec[u8].with_capacity(r_len);
     \\                var c_i = 0_usize;
     \\                while c_i < r_len {
-    \\                    chaos.push(chars[(next_rng(rng) as usize) % chars.len()]);
+    \\                    chaos.push(chars[(next_rng(rng) as% usize) % chars.len()]);
     \\                    c_i += 1_usize;
     \\                }
     \\                if from_utf8(chaos.as_slice()) is .Ok(chaos_str) {
@@ -2210,7 +2271,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
@@ -2230,7 +2291,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\    if digest == 0_u64 {
     \\        return 49;
     \\    }
-    \\    43
+    \\    return 43;
     \\}
     \\
 ;
@@ -2377,7 +2438,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
-    \\    mixed ^ (mixed >> 31_u64)
+    \\    return mixed ^ (mixed >> 31_u64);
     \\}
     \\
     \\/| Folds a 64-bit value into `acc`.
@@ -2397,7 +2458,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    true
+    \\    return true;
     \\}
     \\
     \\/| Returns `true` when `lhs < rhs` strictly under shortlex order.
@@ -2412,7 +2473,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    false
+    \\    return false;
     \\}
     \\
     \\/| Checks whether `haystack` contains byte `needle`.
@@ -2424,12 +2485,12 @@ const FUZZ_BIN_PROBE_SRC =
     \\        }
     \\        idx += 1_usize;
     \\    }
-    \\    false
+    \\    return false;
     \\}
     \\
     \\/| Evaluates synthetic failure predicate `pred_kind` (`0..=3`) for `shrink_shortlex` monotonicity tests.
     \\fn is_shrink_pred_hit(pred_kind: usize, cand: &[u8], /): bool {
-    \\    match pred_kind {
+    \\    return match pred_kind {
     \\        0_usize => {
     \\            if cand.len() < 2_usize or (cand[0] as usize) != (cand.len() - 1_usize) {
     \\                return false;
@@ -2460,12 +2521,12 @@ const FUZZ_BIN_PROBE_SRC =
     \\            }
     \\            false
     \\        },
-    \\    }
+    \\    };
     \\}
     \\
     \\/| Compares two `FuzzArbEnvelope` values with bitwise `f64` `NaN` equivalence.
     \\fn is_arb_envelope_identical(lhs: &FuzzArbEnvelope, rhs: &FuzzArbEnvelope, /): bool {
-    \\    lhs.id == rhs.id
+    \\    return lhs.id == rhs.id
     \\        and lhs.delta == rhs.delta
     \\        and @bit_cast[u64](lhs.ratio) == @bit_cast[u64](rhs.ratio)
     \\        and lhs.active == rhs.active
@@ -2473,7 +2534,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\        and lhs.leaf == rhs.leaf
     \\        and lhs.nums == rhs.nums
     \\        and lhs.tag == rhs.tag
-    \\        and lhs.nodes == rhs.nodes
+    \\        and lhs.nodes == rhs.nodes;
     \\}
     \\
     \\/| Exercises `252` `cx.serde.bin` round-trips and `252` corrupted/length-bomb wire streams.
@@ -2488,33 +2549,33 @@ const FUZZ_BIN_PROBE_SRC =
     \\    var idx = 0_usize;
     \\    while idx < 252_usize {
     \\        arena.reset();
-    \\        let w_count: usize = (next_rng(rng) as usize) % 6_usize;
+    \\        let w_count: usize = (next_rng(rng) as% usize) % 6_usize;
     \\        var weights = Vec[i32].with_capacity(w_count);
     \\        var w_i = 0_usize;
     \\        while w_i < w_count {
-    \\            weights.push((next_rng(rng) as i32) ^ -12_345);
+    \\            weights.push((next_rng(rng) as% i32) ^ -12_345);
     \\            w_i += 1_usize;
     \\        }
     \\        let act: FuzzBinAction = match idx % 3_usize {
     \\            0_usize => .Ping,
-    \\            1_usize => .Delta((next_rng(rng) as i64) -% 5_000_000_000_i64),
+    \\            1_usize => .Delta((next_rng(rng) as% i64) -% 5_000_000_000_i64),
     \\            _ => .Window {
-    \\                tag: next_rng(rng) as u32,
+    \\                tag: next_rng(rng) as% u32,
     \\                urgent: (idx & 1_usize) == 0_usize,
     \\            },
     \\        };
     \\        let u128_v: u128 = ((next_rng(rng) as u128) << 64_u128) | (next_rng(rng) as u128);
-    \\        let pos_i128 = (u128_v >> 2_u128) as i128;
+    \\        let pos_i128 = (u128_v >> 2_u128) as% i128;
     \\        let i128_v: i128 = if (idx & 1_usize) == 0_usize => 0_i128 - pos_i128 else pos_i128;
     \\
     \\        let pkt = FuzzBinPacket {
     \\            seq: next_rng(rng),
     \\            big_u128: u128_v,
-    \\            signed_i64: (next_rng(rng) as i64),
+    \\            signed_i64: (next_rng(rng) as% i64),
     \\            signed_i128: i128_v,
-    \\            metric_f64: ((next_rng(rng) % 100_000_u64) as f64) * 0.125,
+    \\            metric_f64: ((next_rng(rng) % 100_000_u64) as% f64) * 0.125,
     \\            label: String.from_str("wire_roundtrip_tag"),
-    \\            opt_code: if (idx & 1_usize) == 0_usize => .None else .Some(idx as u16),
+    \\            opt_code: if (idx & 1_usize) == 0_usize => .None else .Some(idx as% u16),
     \\            action: act,
     \\            weights: own weights,
     \\        };
@@ -2561,7 +2622,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\            },
     \\            2_usize => {
     \\                // Truncated prefix cut (`0 .. wire_slice.len() - 1`):
-    \\                let cut: usize = (next_rng(rng) as usize) % wire_slice.len();
+    \\                let cut: usize = (next_rng(rng) as% usize) % wire_slice.len();
     \\                if cut <= wire_slice.len() {
     \\                    bad_wire.extend_from_slice(wire_slice[0..cut]);
     \\                }
@@ -2621,7 +2682,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\                bad_wire.as_slice(),
     \\            );
     \\            if pkt_err is .Ok(_) {
-    \\                return 20 + (corrupt_kind as i32);
+    \\                return 20 + (corrupt_kind as% i32);
     \\            }
     \\            if pkt_err is .Err(ser_e) {
     \\                fold_hash(digest, (ser_e.kind as u8) as u64);
@@ -2634,7 +2695,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\    if snapshot_alloc_telemetry().live_system_blocks > baseline_blocks + 4_u64 {
     \\        return 25;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\/| Exercises `156` `@derive(Arbitrary)` `ChoiceCursor` decodings + `12` `shrink_shortlex` runs.
@@ -2682,12 +2743,12 @@ const FUZZ_BIN_PROBE_SRC =
     \\            }
     \\        } else {
     \\            let buf_len: usize = if arb_i <= 20_usize => arb_i - 9_usize
-    \\                else 8_usize + ((next_rng(rng) as usize) % 72_usize);
+    \\                else 8_usize + ((next_rng(rng) as% usize) % 72_usize);
     \\            var raw_buf = Vec[u8].with_capacity(buf_len);
     \\            var b_i = 0_usize;
     \\            while b_i < buf_len {
-    \\                let byte_v: u8 = if (b_i % 5_usize) == 0_usize => (next_rng(rng) % 3_u64) as u8
-    \\                    else (next_rng(rng) & 0xFF_u64) as u8;
+    \\                let byte_v: u8 = if (b_i % 5_usize) == 0_usize => (next_rng(rng) % 3_u64) as% u8
+    \\                    else (next_rng(rng) & 0xFF_u64) as% u8;
     \\                raw_buf.push(byte_v);
     \\                b_i += 1_usize;
     \\            }
@@ -2731,28 +2792,28 @@ const FUZZ_BIN_PROBE_SRC =
     \\        match pred_kind {
     \\            0_usize => {
     \\                // Coupled 1-byte length header (`cand[0] == cand.len() - 1` and contains `'!'`):
-    \\                let extra_n: usize = 3_usize + ((next_rng(rng) as usize) % 6_usize);
-    \\                init_seed.push((extra_n + 1_usize) as u8);
-    \\                let bang_pos: usize = (next_rng(rng) as usize) % (extra_n + 1_usize);
+    \\                let extra_n: usize = 3_usize + ((next_rng(rng) as% usize) % 6_usize);
+    \\                init_seed.push((extra_n + 1_usize) as% u8);
+    \\                let bang_pos: usize = (next_rng(rng) as% usize) % (extra_n + 1_usize);
     \\                var p_i = 0_usize;
     \\                while p_i <= extra_n {
     \\                    if p_i == bang_pos {
     \\                        init_seed.push(b'!');
     \\                    } else {
-    \\                        init_seed.push(b'A' +% ((next_rng(rng) % 25_u64) as u8));
+    \\                        init_seed.push(b'A' +% ((next_rng(rng) % 25_u64) as% u8));
     \\                    }
     \\                    p_i += 1_usize;
     \\                }
     \\            },
     \\            1_usize => {
     \\                // Coupled 2-byte big-endian length header (`hdr == cand.len() - 2` and contains `0xFE`):
-    \\                let pay_len: usize = 3_usize + ((next_rng(rng) as usize) % 5_usize);
+    \\                let pay_len: usize = 3_usize + ((next_rng(rng) as% usize) % 5_usize);
     \\                init_seed.push(0_u8);
-    \\                init_seed.push(pay_len as u8);
+    \\                init_seed.push(pay_len as% u8);
     \\                init_seed.push(0xFE_u8);
     \\                var q_i = 1_usize;
     \\                while q_i < pay_len {
-    \\                    init_seed.push(0x50_u8 +% ((next_rng(rng) & 0x1F_u64) as u8));
+    \\                    init_seed.push(0x50_u8 +% ((next_rng(rng) & 0x1F_u64) as% u8));
     \\                    q_i += 1_usize;
     \\                }
     \\            },
@@ -2816,13 +2877,13 @@ const FUZZ_BIN_PROBE_SRC =
     \\            } else if s_k == 31_usize {
     \\                1.0e9
     \\            } else {
-    \\                100.0 + ((next_rng(rng) % 25_u64) as f64)
+    \\                100.0 + ((next_rng(rng) % 25_u64) as% f64)
     \\            };
     \\            s_k += 1_usize;
     \\        }
     \\        var c_k = 0_usize;
     \\        while c_k < cntrs.len() {
-    \\            cntrs[c_k] = (next_rng(rng) & 0xFF_u64) as u8;
+    \\            cntrs[c_k] = (next_rng(rng) & 0xFF_u64) as% u8;
     \\            c_k += 1_usize;
     \\        }
     \\
@@ -2845,7 +2906,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\    if snapshot_alloc_telemetry().live_system_blocks > baseline_blocks + 4_u64 {
     \\        return 51;
     \\    }
-    \\    0
+    \\    return 0;
     \\}
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
@@ -2865,7 +2926,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\    if digest == 0_u64 {
     \\        return 59;
     \\    }
-    \\    44
+    \\    return 44;
     \\}
     \\
 ;

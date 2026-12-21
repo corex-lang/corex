@@ -605,7 +605,7 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
         \\    if has_reloaded or not cx_pair.1 or prev_add != 25 or prev_sub != 30 or prev_xchg != 27 {
         \\        @trap();
         \\    }
-        \\    return cur_atomic + lane_total + (wrote as i32);
+        \\    return cur_atomic + lane_total + (wrote as% i32);
         \\}
     ;
     var stdout_cap: std.ArrayListUnmanaged(u8) = .empty;
@@ -665,8 +665,10 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
 
 test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" {
     const src =
-        \\pub type Pos1To10 = u32 is 1..=10;
-        \\pub type Pos5To10 = u32 is 5..=10;
+        \\@repr(transparent)
+        \\pub struct CharNewtype(pub char);
+        \\@repr(transparent)
+        \\pub struct FnNewtype(pub fn());
         \\@repr(C)
         \\pub struct FloatAndOptU32 {
         \\    pub head_f64: f64,
@@ -683,8 +685,8 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
     defer tc_res.deinit();
     try std.testing.expect(!tc_res.diagnostics.hasErrors());
 
-    const pos_1_10_ty = try lookupNamedTypeId(&tc_res.symbol_table, "Pos1To10");
-    const pos_5_10_ty = try lookupNamedTypeId(&tc_res.symbol_table, "Pos5To10");
+    const char_new_ty = try lookupNamedTypeId(&tc_res.symbol_table, "CharNewtype");
+    const fn_new_ty = try lookupNamedTypeId(&tc_res.symbol_table, "FnNewtype");
     const float_opt_ty = try lookupNamedTypeId(&tc_res.symbol_table, "FloatAndOptU32");
     const union_ty = try lookupNamedTypeId(&tc_res.symbol_table, "FloatIntUnion");
 
@@ -696,17 +698,17 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
     );
     defer res_linux.deinit();
 
-    // [1] Refined scalar niches (`u32 is 1..=10` and `u32 is 5..=10`) pack `Option` in `4B` at `invalid_first == 0`:
-    const opt_1_10 = try tc_res.type_pool.internOptional(pos_1_10_ty);
-    const opt_5_10 = try tc_res.type_pool.internOptional(pos_5_10_ty);
-    const lay_1_10 = try res_linux.resolveType(opt_1_10);
-    const lay_5_10 = try res_linux.resolveType(opt_5_10);
-    try std.testing.expectEqual(@as(u64, 4), lay_1_10.size_bytes);
-    try std.testing.expectEqual(codegen_abi.SumReprKind.niche_single, lay_1_10.sum_repr);
-    try std.testing.expectEqual(@as(u64, 0), res_linux.sum_details.get(opt_1_10.toU32()).?.niche.invalid_first);
-    try std.testing.expectEqual(@as(u64, 4), lay_5_10.size_bytes);
-    try std.testing.expectEqual(codegen_abi.SumReprKind.niche_single, lay_5_10.sum_repr);
-    try std.testing.expectEqual(@as(u64, 0), res_linux.sum_details.get(opt_5_10.toU32()).?.niche.invalid_first);
+    // [1] `@repr(transparent)` tuple-struct newtypes forward scalar (`char`) and non-null (`fn()`) `Option` niches (`ADR-31C`):
+    const opt_char_new = try tc_res.type_pool.internOptional(char_new_ty);
+    const opt_fn_new = try tc_res.type_pool.internOptional(fn_new_ty);
+    const lay_char_new = try res_linux.resolveType(opt_char_new);
+    const lay_fn_new = try res_linux.resolveType(opt_fn_new);
+    try std.testing.expectEqual(@as(u64, 4), lay_char_new.size_bytes);
+    try std.testing.expectEqual(codegen_abi.SumReprKind.niche_single, lay_char_new.sum_repr);
+    try std.testing.expectEqual(@as(u64, 0x110000), res_linux.sum_details.get(opt_char_new.toU32()).?.niche.invalid_first);
+    try std.testing.expectEqual(@as(u64, 8), lay_fn_new.size_bytes);
+    try std.testing.expectEqual(codegen_abi.SumReprKind.niche_single, lay_fn_new.sum_repr);
+    try std.testing.expectEqual(@as(u64, 0), res_linux.sum_details.get(opt_fn_new.toU32()).?.niche.invalid_first);
 
     // [2] `SysV AMD64` (`x86_64-linux` `extern "C"`): `{ f64, u32? }` (`16B`) classifies as `(xmm_vec, gpr)`:
     var fn_sysv_span = try AbiClassifier.classifyFn(std.testing.allocator, &res_linux, .{
@@ -777,7 +779,7 @@ test "test_phase76_dr22_opaque_ptr_source_loc_fmt_bencher_layouts_and_c_variadic
     const src =
         \\extern "C" fn c_snprintf(dst: *mut u8, cap: usize, fmt_str: *u8, ...): i32;
         \\pub fn use_opaque(ctx: *mut opaque, ro: *opaque): bool {
-        \\    return unsafe { ctx != (0 as *mut opaque) and ro != (0 as *opaque) };
+        \\    return unsafe { ctx != .null and ro != .null };
         \\}
     ;
     var tc_res = try corex.typecheckSource(std.testing.allocator, FileId.fromInt(11), src);
@@ -845,15 +847,15 @@ test "test_dr24_codegen_abi_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    let hdr = PackedCapAligned { head: 3, word: 0x0102_0304, tail: 5 };
         \\    let pad_bytes: &[u8] = hdr.as_bytes();
         \\    let plain_brace: str = "{literal}";
-        \\    let fmt_a: str = f"v={wrapped.ptr.*}";
-        \\    let fmt_b: str = f#"q="{hdr.head}""#;
+        \\    let fmt_a: str = comptime f"v={9_i32}";
+        \\    let fmt_b: str = comptime f#"q="{3_u8}""#;
         \\    let multi_s: str = "
         \\        row1
         \\        row2
         \\        ";
-        \\    let score = cold_pick(4, .Some(7));
-        \\    return score + (plain_brace.len() as i32) + (fmt_a.len() as i32) +
-        \\        (fmt_b.len() as i32) + (multi_s.len() as i32) + (pad_bytes[1] as i32);
+        \\    let score = cold_pick(4, .Some(7)) + wrapped.ptr.* - 9;
+        \\    return score + (plain_brace.len() as% i32) + (fmt_a.len() as% i32) +
+        \\        (fmt_b.len() as% i32) + (multi_s.len() as% i32) + (pad_bytes[1] as i32);
         \\}
     ;
 

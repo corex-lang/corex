@@ -260,10 +260,10 @@ test "test_mir_opt_dev_pipeline_d1_to_d4_subscript_dead_trap_ghost_strip_and_pru
         \\
         \\impl GridRow {
         \\    pub subscript(idx: usize): i64 {
-        \\        let {
+        \\        & {
         \\            yield self.cells[idx];
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            yield &mut self.cells[idx];
         \\        }
         \\    }
@@ -390,9 +390,9 @@ test "test_mir_opt_d5_monomorphize_type_groups_and_tarjan_scc_contextless_promot
         \\    return val + val + val;
         \\}
         \\
-        \\pub fn abs_diff_signed(lhs: any Signed, rhs: any Signed): i64 {
-        \\    let left_i64 = lhs as i64;
-        \\    let right_i64 = rhs as i64;
+        \\pub fn abs_diff_signed[L: Signed, R: Signed](lhs: L, rhs: R): i64 {
+        \\    let left_i64 = lhs as| i64;
+        \\    let right_i64 = rhs as| i64;
         \\    if left_i64 >= right_i64 {
         \\        return left_i64 - right_i64;
         \\    }
@@ -425,7 +425,7 @@ test "test_mir_opt_d5_monomorphize_type_groups_and_tarjan_scc_contextless_promot
         \\    let pos_five: i64 = 5;
         \\    let i_sum = triple_num(val_i64);
         \\    let u_sum = triple_num(val_u32) as i64;
-        \\    let f_sum = triple_num(val_f64) as i64;
+        \\    let f_sum = triple_num(val_f64) as| i64;
         \\    let s_diff = abs_diff_signed(neg_ten, pos_five);
         \\    let fixed_arr: [i64; 4] = [10, 20, 30, 40];
         \\    let ends = head_plus_tail(fixed_arr);
@@ -1260,7 +1260,7 @@ test "test_mir_opt_differential_dev_vs_release_across_native64_and_wasm32_target
         \\    if seed < 0 {
         \\        st = apply_cmd(st, cmd_reset);
         \\    }
-        \\    let ptr_bytes = @size_of[usize]() as i64;
+        \\    let ptr_bytes = @size_of[usize]() as% i64;
         \\    return st.value + st.edits + ptr_bytes;
         \\}
     ;
@@ -1458,4 +1458,279 @@ test "test_mir_opt_dr24_inline_if_branch_folding_and_dev_release_parity" {
     );
     try std.testing.expectEqual(@as(i64, 46), dev_val.scalar_i64);
     try std.testing.expectEqual(dev_val.scalar_i64, rel_val.scalar_i64);
+}
+
+// --- Phase 11.4b Sat-Cast, ptr_eq, place_replace & dyn Key ----
+
+test "test_mir_opt_phase114b_sat_float_cast_ptr_eq_place_replace_sroa_and_dyn_ptr_mask" {
+    const allocator = std.testing.allocator;
+
+    const opt_114b_src =
+        \\pub trait Renderable {
+        \\    fn measure(&self): i64;
+        \\}
+        \\
+        \\pub fn eval_opt_114b(dyn_seed: i64): i64 {
+        \\    let sat_pos: i32 = 1.0e30_f64 as| i32;
+        \\    let sat_neg: u32 = (-55.5_f64) as| u32;
+        \\    let sat_mid: i64 = 42.9_f64 as| i64;
+        \\
+        \\    let null_a: *u8 = .null;
+        \\    let null_b: *u8 = (*u8).null;
+        \\    let addr_hi: *u8 = unsafe { (*u8).from_addr(64_usize) };
+        \\    let same_null: i64 = if @ptr_eq(null_a, null_b) => 10 else 0;
+        \\    let diff_addr: i64 = if @ptr_eq(null_a, addr_hi) => 1000 else 20;
+        \\
+        \\    var opt_box: i64? = .Some(dyn_seed);
+        \\    let old_one = opt_box.replace(100) orelse 0;
+        \\    let old_two = opt_box.take() orelse 0;
+        \\    let empty_bonus: i64 = if opt_box is .None => 5 else 900;
+        \\
+        \\    return (if sat_pos == 2147483647 => 1 else 0) +
+        \\        (sat_neg as i64) + sat_mid + same_null + diff_addr +
+        \\        old_one + old_two + empty_bonus;
+        \\}
+    ;
+
+    var bundle = try mir.lowerSourceToMir(
+        allocator,
+        FileId.fromInt(490),
+        opt_114b_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.hir_bundle.diagnostics.hasErrors());
+
+    // [1] Verify 2-word `dyn` fat pointers (`&dyn Renderable`, `*dyn Renderable`) carry `ptr_mask_64 == 0b11`
+    // (`2` pointer words: `{ data_ptr, vtable_ptr }`), distinct from `&[u8]` (`{ ptr, len }` -> `0b01`):
+    const pool = &bundle.hir_bundle.pool;
+    const sym_table = &bundle.hir_bundle.sym_table;
+    var render_trait_ty: TypeId = .err_ty;
+    for (sym_table.symbols.items) |sym_rec| {
+        if (sym_rec.kind == .trait_sym and std.mem.eql(u8, sym_rec.name_text, "Renderable")) {
+            render_trait_ty = sym_rec.type_id;
+            break;
+        }
+    }
+    try std.testing.expect(!render_trait_ty.isError());
+    const dyn_ty = try pool.internDynTrait(render_trait_ty);
+    const ref_dyn_ty = try pool.internRef(dyn_ty, false);
+    const raw_dyn_ty = try pool.internRawPtr(dyn_ty, false);
+    const slice_u8_ty = try pool.internSlice(.u8_ty, false);
+
+    const ref_dyn_key = mir_opt.computeLayoutShapeKey(pool, sym_table, ref_dyn_ty, TargetLayout.NATIVE_64);
+    const raw_dyn_key = mir_opt.computeLayoutShapeKey(pool, sym_table, raw_dyn_ty, TargetLayout.NATIVE_64);
+    const slice_key = mir_opt.computeLayoutShapeKey(pool, sym_table, slice_u8_ty, TargetLayout.NATIVE_64);
+    try std.testing.expectEqual(@as(u64, 0b11), ref_dyn_key.ptr_mask_64);
+    try std.testing.expectEqual(@as(u64, 0b11), raw_dyn_key.ptr_mask_64);
+    try std.testing.expectEqual(@as(u64, 0b01), slice_key.ptr_mask_64);
+    try std.testing.expect(ref_dyn_key.ptr_mask_64 != slice_key.ptr_mask_64);
+
+    // [2] Verify `--dev` (`D1`–`D5`) and `--release` (`R1`–`R6`) constant folding, SROA safety on `place_replace`, and parity:
+    var dev_sink = DiagnosticSink.init(allocator);
+    defer dev_sink.deinit();
+    var dev_res = try runOptimizeOnBundle(
+        allocator,
+        &bundle,
+        opt_114b_src,
+        false,
+        false,
+        TargetLayout.NATIVE_64,
+        &dev_sink,
+    );
+    defer dev_res.deinit();
+    try std.testing.expect(!dev_sink.hasErrors());
+
+    var rel_sink = DiagnosticSink.init(allocator);
+    defer rel_sink.deinit();
+    var rel_res = try runOptimizeOnBundle(
+        allocator,
+        &bundle,
+        opt_114b_src,
+        true,
+        false,
+        TargetLayout.NATIVE_64,
+        &rel_sink,
+    );
+    defer rel_res.deinit();
+    try std.testing.expect(!rel_sink.hasErrors());
+
+    for (dev_res.bodies.items) |*dev_body| {
+        try mir.verifyMirBody(allocator, dev_body, pool, sym_table, null);
+    }
+    for (rel_res.bodies.items) |*rel_body| {
+        try mir.verifyMirBody(allocator, rel_body, pool, sym_table, null);
+    }
+
+    const dev_out = try evalOptimizedFnSlot(
+        allocator,
+        &bundle,
+        &dev_res,
+        "eval_opt_114b",
+        &.{.{ .scalar_i64 = 9 }},
+        TargetLayout.NATIVE_64,
+    );
+    const rel_out = try evalOptimizedFnSlot(
+        allocator,
+        &bundle,
+        &rel_res,
+        "eval_opt_114b",
+        &.{.{ .scalar_i64 = 9 }},
+        TargetLayout.NATIVE_64,
+    );
+    // `1 + 0 + 42 + 10 + 20 + 9 + 100 + 5 = 187`:
+    try std.testing.expectEqual(@as(i64, 187), dev_out.scalar_i64);
+    try std.testing.expectEqual(dev_out.scalar_i64, rel_out.scalar_i64);
+}
+
+test "test_mir_opt_phase114b_generic_reified_type_primitive_trait_devirtualization" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\@attribute_schema
+        \\pub struct WireAttr {
+        \\    pub weight: i32 = 1,
+        \\    pub alias: str? = .None,
+        \\}
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub enum Packet[P: Copy] {
+        \\    Idle,
+        \\    Single(P),
+        \\    Pair(i32, i32),
+        \\    Named {
+        \\        @WireAttr(weight: 10, alias: "hdr")
+        \\        pub head: i32,
+        \\        pub tail: P = @default_init[P](),
+        \\    },
+        \\}
+        \\
+        \\trait ScoreLeaf {
+        \\    fn leaf_score(&self): i32;
+        \\    fn synth_leaf(seed: i32): Self;
+        \\}
+        \\
+        \\impl ScoreLeaf for i32 {
+        \\    fn leaf_score(&self): i32 => self.*;
+        \\    fn synth_leaf(seed: i32): i32 => seed + 1;
+        \\}
+        \\
+        \\impl ScoreLeaf for i64 {
+        \\    fn leaf_score(&self): i32 => self.* as% i32;
+        \\    fn synth_leaf(seed: i32): i64 => (seed as i64) * 2;
+        \\}
+        \\
+        \\fn score_any[V: ScoreLeaf](val: &V): i32 {
+        \\    return val.leaf_score();
+        \\}
+        \\
+        \\fn make_any[V: ScoreLeaf](seed: i32): V {
+        \\    return ScoreLeaf.synth_leaf(seed);
+        \\}
+        \\
+        \\fn reflect_score_enum[E](val: &E): i32 {
+        \\    let active_tag: u32 = @variant_tag(val);
+        \\    var total: i32 = 0;
+        \\    comptime for var_info in @type_info[E]().as_enum().variants {
+        \\        if active_tag == var_info.index {
+        \\            comptime if var_info.fields.len() == 0 {
+        \\                total += 5;
+        \\            } else {
+        \\                comptime for field_info in var_info.fields {
+        \\                    type FieldTy = @Type(field_info.ty_id);
+        \\                    const MULT: i32 = comptime match field_info.get_attr[WireAttr]() {
+        \\                        .Some(attr) => attr.weight,
+        \\                        .None => 1,
+        \\                    };
+        \\                    const HAS_DEF_BONUS: i32 = comptime if field_info.has_default => 3 else 0;
+        \\                    if @variant_field[var_info.index, field_info.index](val) is .Some(f_ref) {
+        \\                        total += score_any[FieldTy](f_ref) * MULT + HAS_DEF_BONUS;
+        \\                    }
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\fn reflect_build_enum[E: Copy](target_ord: u32, seed: i32): E? {
+        \\    comptime for var_info in @type_info[E]().as_enum().variants {
+        \\        if target_ord == var_info.index {
+        \\            comptime if var_info.fields.len() == 0 {
+        \\                return .Some(@variant_init[E, var_info.index]());
+        \\            } else if var_info.fields.len() == 1 {
+        \\                let f0 = make_any[@Type(var_info.fields[0].ty_id)](seed);
+        \\                return .Some(@variant_init[E, var_info.index](own f0));
+        \\            } else if var_info.fields.len() == 2 {
+        \\                type F0 = @Type(var_info.fields[0].ty_id);
+        \\                type F1 = @Type(var_info.fields[1].ty_id);
+        \\                let tup: (F0, F1) = (make_any[F0](seed), make_any[F1](seed + 10));
+        \\                return .Some(@variant_init[E, var_info.index](own tup));
+        \\            }
+        \\        }
+        \\    }
+        \\    return .None;
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    let p0 = reflect_build_enum[Packet[i64]](0, 0) orelse return -1;
+        \\    let p1 = reflect_build_enum[Packet[i64]](1, 6) orelse return -2;
+        \\    let p2 = reflect_build_enum[Packet[i64]](2, 3) orelse return -3;
+        \\    let p3 = reflect_build_enum[Packet[i64]](3, 4) orelse return -4;
+        \\    return reflect_score_enum(&p0) +
+        \\        reflect_score_enum(&p1) +
+        \\        reflect_score_enum(&p2) +
+        \\        reflect_score_enum(&p3);
+        \\}
+    ;
+
+    var db = try corex.CompilerDb.init(allocator);
+    defer db.deinit();
+    const fid = FileId.fromInt(412);
+    _ = try db.setInput(fid, src, .low);
+
+    var opt_bodies: std.ArrayListUnmanaged(mir.MirBody) = .empty;
+    defer {
+        for (opt_bodies.items) |*body_item| body_item.deinit();
+        opt_bodies.deinit(allocator);
+    }
+    var opt_sink = DiagnosticSink.init(allocator);
+    defer opt_sink.deinit();
+    try db.collectOptimizedModuleBodies(allocator, fid, &.{fid}, true, &opt_sink, &opt_bodies);
+    try std.testing.expect(!opt_sink.hasErrors());
+
+    var found_unsubst = false;
+    for (opt_bodies.items) |*body_item| {
+        for (body_item.calls.items) |call_site| {
+            var has_callee_body = false;
+            for (opt_bodies.items) |*cand_body| {
+                const sym_def_id = if (!call_site.direct_symbol.isNone())
+                    db.symbol_table.getSymbol(call_site.direct_symbol).def_id
+                else
+                    corex.DefId.NONE;
+                if ((!call_site.direct_symbol.isNone() and cand_body.symbol_index == call_site.direct_symbol) or
+                    (call_site.direct_symbol.isNone() and !call_site.direct_def_id.isNone() and
+                        cand_body.def_id == call_site.direct_def_id) or
+                    (!sym_def_id.isNone() and cand_body.def_id == sym_def_id))
+                {
+                    has_callee_body = true;
+                    break;
+                }
+            }
+            try std.testing.expect(has_callee_body);
+        }
+        for (body_item.locals.items) |loc_item| {
+            if (!loc_item.type_id.isError() and db.type_pool.getFlags(loc_item.type_id).has_type_vars) {
+                found_unsubst = true;
+            }
+        }
+        for (0..body_item.insts.len) |ii| {
+            const inst = body_item.insts.get(ii);
+            if (inst.op == .fn_addr) continue;
+            if (!inst.type_id.isError() and db.type_pool.getFlags(inst.type_id).has_type_vars) {
+                found_unsubst = true;
+            }
+        }
+    }
+    try std.testing.expect(!found_unsubst);
 }

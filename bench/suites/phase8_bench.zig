@@ -100,7 +100,7 @@ const FFI_CALLER_CX_SOURCE =
     "}\n\n" ++
     "pub fn main(): i32 {\n" ++
     "    let final_digest: u64 = run_ffi_loop(2_000_000, 0xCAFE_BABE_1234_5678);\n" ++
-    "    return ((final_digest ^ (final_digest >> 32)) & 127) as i32;\n" ++
+    "    return ((final_digest ^ (final_digest >> 32)) & 127) as% i32;\n" ++
     "}\n";
 /// Equivalent ISO C99 `extern` caller compiled with `zig cc -O2` in Case 4.
 const FFI_CALLER_C_SOURCE =

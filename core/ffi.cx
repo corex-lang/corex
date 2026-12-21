@@ -108,7 +108,7 @@ impl CStr {
     /| Constructs a `CStr` from a caller-proven non-null NUL-terminated byte pointer.
     @inline @no_alloc @no_panic
     pub unsafe fn from_ptr(ptr: *u8): CStr {
-        CStr { ptr }
+        return CStr { ptr };
     }
 
     /| Validates that `bytes` is non-empty and has its sole NUL byte at `bytes.len() - 1`.
@@ -128,26 +128,26 @@ impl CStr {
                 return .None;
             }
         }
-        .Some(CStr { ptr: &raw bytes[0] })
+        return .Some(CStr { ptr: &raw bytes[0] });
     }
 
     /| Returns the underlying raw `*u8` byte pointer.
     @inline @no_alloc @no_panic
     pub fn as_ptr(&self): *u8 {
-        self.ptr
+        return self.ptr;
     }
 
     /| Returns the underlying pointer typed as target `*c_char` (`const char*`).
     @inline @no_alloc @no_panic
     pub fn as_c_char_ptr(&self): *c_char {
-        self.ptr as *c_char
+        return self.ptr.cast[c_char]();
     }
 
     /| Computes the byte length (`strlen`) preceding the trailing `0_u8` NUL byte.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn count_bytes(&self): usize {
         let raw_bytes: *u8 = self.ptr;
-        if raw_bytes == @default_init[*u8]() {
+        if raw_bytes == .null {
             return 0;
         }
         var byte_count: usize = 0;
@@ -156,17 +156,17 @@ impl CStr {
                 byte_count +%= 1;
             }
         }
-        byte_count
+        return byte_count;
     }
 
     /| Returns `true` when `self` has zero content bytes before the trailing NUL byte.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_empty(&self): bool {
-        if self.ptr == @default_init[*u8]() {
+        if self.ptr == .null {
             return true;
         }
-        unsafe {
+        return unsafe {
             self.ptr.* == CSTR_NUL_TERMINATOR
-        }
+        };
     }
 }

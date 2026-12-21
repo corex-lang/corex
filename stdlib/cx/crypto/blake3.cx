@@ -116,7 +116,7 @@ fn load_u32_le_at(src: &[u8], off: usize, /): u32 {
     if off < src.len() and idx1 < src.len() and idx2 < src.len() and idx3 < src.len() {
         return @from_le_bytes[u32]([src[off], src[idx1], src[idx2], src[idx3]]);
     }
-    0_u32
+    return 0_u32;
 }
 
 /| Unpacks a 64-byte block into 16 little-endian `u32` message words.
@@ -133,7 +133,7 @@ fn words_from_block64(block: &[u8; 64], /): [u32; 16] {
         }
         i +%= 1;
     }
-    words
+    return words;
 }
 
 /| Unpacks a 32-byte key/CV into 8 little-endian `u32` words.
@@ -150,7 +150,7 @@ fn words_from_bytes32(raw: &[u8; 32], /): [u32; 8] {
         }
         i +%= 1;
     }
-    words
+    return words;
 }
 
 /| Encodes 8 `u32` chaining-value words into 32 little-endian bytes.
@@ -171,7 +171,7 @@ fn bytes32_from_words(words: &[u32; 8], /): [u8; 32] {
         }
         i +%= 1;
     }
-    out
+    return out;
 }
 
 /| Executes 4 parallel BLAKE3 Quarter-Round `G` mixers across `Simd[u32, 4]` rows `row0..row3`.
@@ -219,8 +219,8 @@ fn compress_full_v4(
     var row1: Simd[u32, 4] = [cv[4], cv[5], cv[6], cv[7]];
     var row2: Simd[u32, 4] = [IV[0], IV[1], IV[2], IV[3]];
     var row3: Simd[u32, 4] = [
-        (counter & 0xFFFF_FFFF_u64) as u32,
-        (counter >> 32_u64) as u32,
+        (counter & 0xFFFF_FFFF_u64) as% u32,
+        (counter >> 32_u64) as% u32,
         block_len,
         flags,
     ];
@@ -258,7 +258,7 @@ fn compress_full_v4(
     let out1: Simd[u32, 4] = xor_u32x4(row1, row3);
     let out2: Simd[u32, 4] = xor_u32x4(row2, [cv[0], cv[1], cv[2], cv[3]]);
     let out3: Simd[u32, 4] = xor_u32x4(row3, [cv[4], cv[5], cv[6], cv[7]]);
-    [
+    return [
         out0[0],
         out0[1],
         out0[2],
@@ -275,7 +275,7 @@ fn compress_full_v4(
         out3[1],
         out3[2],
         out3[3],
-    ]
+    ];
 }
 
 /| Compresses a single 64-byte block into an 8-word chaining value via `Simd[u32, 4]`.
@@ -288,7 +288,7 @@ fn compress_cv_v4(
     /,
 ): [u32; 8] {
     let full: [u32; 16] = compress_full_v4(cv, block_words, counter, block_len, flags);
-    [full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7]]
+    return [full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7]];
 }
 
 /| Executes one 8-way transposed Quarter-Round `G` across `Simd[u32, 8]` state words.
@@ -347,8 +347,8 @@ fn hash_8_chunks_simd(
     var lane_idx: usize = 0;
     while lane_idx < 8 {
         let chunk_ctr: u64 = base_counter +% (lane_idx as u64);
-        ctr_lo[lane_idx] = (chunk_ctr & 0xFFFF_FFFF_u64) as u32;
-        ctr_hi[lane_idx] = (chunk_ctr >> 32_u64) as u32;
+        ctr_lo[lane_idx] = (chunk_ctr & 0xFFFF_FFFF_u64) as% u32;
+        ctr_hi[lane_idx] = (chunk_ctr >> 32_u64) as% u32;
         lane_idx += 1;
     }
 
@@ -427,7 +427,7 @@ fn hash_8_chunks_simd(
         }
         cw_idx +%= 1;
     }
-    out_cvs
+    return out_cvs;
 }
 
 /| Compresses a complete non-root `1,024 B` chunk slice `data[base_off .. base_off + 1_024]` into `[u32; 8]`.
@@ -455,7 +455,7 @@ fn hash_single_full_chunk(
         cv = compress_cv_v4(&cv, &words, chunk_counter, 64_u32, blk_flags);
         blk_idx +%= 1;
     }
-    cv
+    return cv;
 }
 
 /| Merges `left_cv` and `right_cv` into a parent `[u32; 8]` chaining value (`PARENT` flag).
@@ -484,7 +484,7 @@ fn merge_parent_words(
         right_cv[6],
         right_cv[7],
     ];
-    compress_cv_v4(key_words, &block_words, 0_u64, 64_u32, base_flags | PARENT)
+    return compress_cv_v4(key_words, &block_words, 0_u64, 64_u32, base_flags | PARENT);
 }
 
 /| Pushes `new_cv` for completed chunk `chunk_counter` (`total = chunk_counter + 1`) onto `Hasher.cv_stack`.
@@ -561,7 +561,7 @@ fn build_root_node(hasher: &Hasher, /): ([u32; 8], [u32; 16], u64, u32, u32) {
             chunk_cv,
             last_words,
             hasher.chunk_counter,
-            last_len as u32,
+            last_len as% u32,
             last_chunk_flags | ROOT,
         );
     }
@@ -570,7 +570,7 @@ fn build_root_node(hasher: &Hasher, /): ([u32; 8], [u32; 16], u64, u32, u32) {
         &chunk_cv,
         &last_words,
         hasher.chunk_counter,
-        last_len as u32,
+        last_len as% u32,
         last_chunk_flags,
     );
     var stack_cursor = hasher.cv_stack_len as usize;
@@ -600,7 +600,7 @@ fn build_root_node(hasher: &Hasher, /): ([u32; 8], [u32; 16], u64, u32, u32) {
         cur_cv[6],
         cur_cv[7],
     ];
-    (hasher.key_words, root_words, 0_u64, 64_u32, base_flags | PARENT | ROOT)
+    return (hasher.key_words, root_words, 0_u64, 64_u32, base_flags | PARENT | ROOT);
 }
 
 /| Computes the greatest power-of-two chunk count strictly `< sub_chunks` (`M-03`, `sub_chunks >= 2`).
@@ -609,7 +609,7 @@ fn left_subtree_chunks(sub_chunks: u64, /): u64 {
         return 1_u64;
     }
     let shift: u64 = 63_u64 -% ((sub_chunks -% 1_u64).leading_zeros() as u64);
-    1_u64 << (shift & 63_u64)
+    return 1_u64 << (shift & 63_u64);
 }
 
 /| Counts pre-order `.obao` parent nodes immediately preceding leaf `chunk_idx` in `total_chunks`.
@@ -629,7 +629,7 @@ fn count_preorder_parents(chunk_idx: u64, total_chunks: u64, /): usize {
             rem_chunks -%= split_left;
         }
     }
-    count
+    return count;
 }
 
 /| Computes the 32-byte BLAKE3 parent chaining value of `node64 = left_cv || right_cv`.
@@ -637,7 +637,7 @@ fn compute_bao_parent_cv(node64: &[u8; 64], is_root: bool, /): [u8; 32] {
     let words: [u32; 16] = words_from_block64(node64);
     let flags: u32 = PARENT | (if is_root => ROOT else 0_u32);
     let cv_words: [u32; 8] = compress_cv_v4(&IV, &words, 0_u64, 64_u32, flags);
-    bytes32_from_words(&cv_words)
+    return bytes32_from_words(&cv_words);
 }
 
 /| Computes the 32-byte BLAKE3 chunk chaining value of `chunk` (`0..=1_024` bytes) at `chunk_idx`.
@@ -663,15 +663,15 @@ fn compute_bao_chunk_cv(chunk: &[u8], chunk_idx: u64, is_single_root: bool, /): 
         let flags: u32 = (if blk_idx == 0 => CHUNK_START else 0_u32)
             | (if is_last => CHUNK_END else 0_u32)
             | (if is_single_root and is_last => ROOT else 0_u32);
-        cv = compress_cv_v4(&cv, &words, chunk_idx, take as u32, flags);
+        cv = compress_cv_v4(&cv, &words, chunk_idx, take as% u32, flags);
         blk_idx +%= 1;
     }
-    bytes32_from_words(&cv)
+    return bytes32_from_words(&cv);
 }
 
 /| Slices chunk `chunk_idx` out of `data` and computes its non-root Bao leaf chaining value.
 fn load_bao_chunk_cv(data: &[u8], chunk_idx: u64, /): [u8; 32] {
-    let byte_start: usize = (chunk_idx as usize) *% 1_024;
+    let byte_start: usize = (chunk_idx as% usize) *% 1_024;
     if byte_start < data.len() {
         let rem: usize = data.len() -% byte_start;
         let take: usize = if rem > 1_024 => 1_024 else rem;
@@ -680,7 +680,7 @@ fn load_bao_chunk_cv(data: &[u8], chunk_idx: u64, /): [u8; 32] {
             return compute_bao_chunk_cv(data[byte_start..byte_end], chunk_idx, false);
         }
     }
-    compute_bao_chunk_cv(b"", chunk_idx, false)
+    return compute_bao_chunk_cv(b"", chunk_idx, false);
 }
 
 /| Serializes `(left_cv || right_cv)` into `obao_slice[write_off..]` and returns the parent CV.
@@ -710,7 +710,7 @@ fn emit_bao_parent(
         }
         w_i +%= 1;
     }
-    compute_bao_parent_cv(&node64, is_root)
+    return compute_bao_parent_cv(&node64, is_root);
 }
 
 /| Pushes `parents_before` pre-order parent byte offsets (`64 B` stride) onto `slot_stack`.
@@ -793,7 +793,7 @@ impl Hasher {
     /| Constructs an unkeyed BLAKE3 `Hasher`.
     @no_alloc @no_panic @no_block
     pub fn new(): Self {
-        Self {
+        return Self {
             key_words: IV,
             chunk_counter: 0,
             chunk_buf: [0; 1_024],
@@ -802,22 +802,22 @@ impl Hasher {
             cv_stack_len: 0,
             _pad: [0; 4],
             cv_stack: [[0; 8]; 54],
-        }
+        };
     }
 
     /| Constructs a keyed BLAKE3 MAC `Hasher` under 32-byte `key`.
     @no_alloc @no_panic @no_block
     pub fn new_keyed(key: &[u8; 32], /): Self {
-        Self {
+        return Self {
             key_words: words_from_bytes32(key),
             chunk_counter: 0,
             chunk_buf: [0; 1_024],
             chunk_len: 0,
-            base_flags: KEYED_HASH as u8,
+            base_flags: KEYED_HASH as% u8,
             cv_stack_len: 0,
             _pad: [0; 4],
             cv_stack: [[0; 8]; 54],
-        }
+        };
     }
 
     /| Constructs a BLAKE3 key-derivation `Hasher` initialized from domain `context_str`.
@@ -828,23 +828,23 @@ impl Hasher {
             chunk_counter: 0,
             chunk_buf: [0; 1_024],
             chunk_len: 0,
-            base_flags: DERIVE_KEY_CONTEXT as u8,
+            base_flags: DERIVE_KEY_CONTEXT as% u8,
             cv_stack_len: 0,
             _pad: [0; 4],
             cv_stack: [[0; 8]; 54],
         };
         ctx_hasher.update(context_str.as_bytes());
         let ctx_key_bytes: [u8; 32] = ctx_hasher.finalize();
-        Self {
+        return Self {
             key_words: words_from_bytes32(&ctx_key_bytes),
             chunk_counter: 0,
             chunk_buf: [0; 1_024],
             chunk_len: 0,
-            base_flags: DERIVE_KEY_MATERIAL as u8,
+            base_flags: DERIVE_KEY_MATERIAL as% u8,
             cv_stack_len: 0,
             _pad: [0; 4],
             cv_stack: [[0; 8]; 54],
-        }
+        };
     }
 
     /| Resets `self` to its initial empty state while preserving any keyed/KDF `key_words` and `base_flags`.
@@ -886,7 +886,7 @@ impl Hasher {
                     }
                     i +%= 1;
                 }
-                self.chunk_len = (cur_len +% data.len()) as u16;
+                self.chunk_len = (cur_len +% data.len()) as% u16;
                 return;
             }
             var j: usize = 0;
@@ -951,7 +951,7 @@ impl Hasher {
             }
             tail_i +%= 1;
         }
-        self.chunk_len = rem as u16;
+        self.chunk_len = rem as% u16;
     }
 
     /| Finalizes and returns the 32-byte BLAKE3 digest without mutating `self`.
@@ -965,7 +965,7 @@ impl Hasher {
             root_len,
             root_flags,
         );
-        bytes32_from_words(&out_words)
+        return bytes32_from_words(&out_words);
     }
 
     /| Fills arbitrary-length `out` from the BLAKE3 extendable-output stream (`counter = 0, 1, …`).
@@ -1006,7 +1006,7 @@ impl Hasher {
 pub fn hash(data: &[u8], /): [u8; 32] {
     var hasher = Hasher.new();
     hasher.update(data);
-    hasher.finalize()
+    return hasher.finalize();
 }
 
 /| Computes the one-shot 32-byte keyed BLAKE3 MAC of `data` under `key`.
@@ -1014,7 +1014,7 @@ pub fn hash(data: &[u8], /): [u8; 32] {
 pub fn keyed_hash(key: &[u8; 32], data: &[u8], /): [u8; 32] {
     var hasher = Hasher.new_keyed(key);
     hasher.update(data);
-    hasher.finalize()
+    return hasher.finalize();
 }
 
 /| Derives a 32-byte subkey from `key_material` and domain-separation `context_str`.
@@ -1022,7 +1022,7 @@ pub fn keyed_hash(key: &[u8; 32], data: &[u8], /): [u8; 32] {
 pub fn derive_key(context_str: str, key_material: &[u8], /): [u8; 32] {
     var hasher = Hasher.new_derive_key(context_str);
     hasher.update(key_material);
-    hasher.finalize()
+    return hasher.finalize();
 }
 
 impl BaoVerifier {
@@ -1046,7 +1046,7 @@ impl BaoVerifier {
             ],
         );
         let chunks: u64 = if claimed == 0_u64 => 1_u64 else ((claimed -% 1_u64) >> 10_u64) +% 1_u64;
-        .Ok(
+        return .Ok(
             Self {
                 expected_root,
                 claimed_len: claimed,
@@ -1060,13 +1060,13 @@ impl BaoVerifier {
                 _pad: [0; 5],
                 cv_stack: [[0; 32]; 54],
             },
-        )
+        );
     }
 
     /| Returns the authenticated content byte length once `finish()` succeeds, or `.None` beforehand.
     @inline @no_alloc @no_panic @no_block
     pub fn verified_len(&self): u64? {
-        if self.is_finished => .Some(self.claimed_len) else .None
+        return if self.is_finished => .Some(self.claimed_len) else .None;
     }
 
     /| Verifies pre-order parent nodes in `obao` + leaf `chunk`, copying into `out_plain` ONLY after CV passes.
@@ -1095,7 +1095,7 @@ impl BaoVerifier {
         let parents_needed: usize = count_preorder_parents(c_idx, self.total_chunks);
         var p_i: usize = 0;
         while p_i < parents_needed {
-            let cur_off = self.obao_offset as usize;
+            let cur_off = self.obao_offset as% usize;
             if cur_off > obao.len() or obao.len() -% cur_off < 64 {
                 return .Err(.AuthenticationFailed);
             }
@@ -1152,7 +1152,7 @@ impl BaoVerifier {
         }
 
         let expected_chunk_len: usize = if c_idx +% 1_u64 < self.total_chunks => 1_024_usize
-            else (self.claimed_len -% (c_idx *% 1_024_u64)) as usize;
+            else (self.claimed_len -% (c_idx *% 1_024_u64)) as% usize;
         if chunk.len() < expected_chunk_len {
             return .Err(.UnexpectedEof);
         }
@@ -1187,7 +1187,7 @@ impl BaoVerifier {
         }
         self.next_chunk_idx +%= 1_u64;
         self.verified_bytes +%= chunk.len() as u64;
-        .Ok(chunk.len())
+        return .Ok(chunk.len());
     }
 
     /| Completes Bao stream verification, enforcing exact `claimed_len` and zero trailing `.obao` bytes.
@@ -1206,14 +1206,14 @@ impl BaoVerifier {
         if self.cv_stack_len != 0_u8 {
             return .Err(.AuthenticationFailed);
         }
-        if (self.obao_offset as usize) < obao.len() {
+        if (self.obao_offset as% usize) < obao.len() {
             return .Err(.TrailingBytes);
         }
-        if (self.obao_offset as usize) > obao.len() {
+        if (self.obao_offset as% usize) > obao.len() {
             return .Err(.AuthenticationFailed);
         }
         self.is_finished = true;
-        .Ok(self.claimed_len)
+        return .Ok(self.claimed_len);
     }
 }
 
@@ -1223,7 +1223,7 @@ pub fn encode_obao(data: &[u8], out_obao: &mut Vec[u8], /): [u8; 32] {
     let total_len = data.len() as u64;
     let total_chunks: u64 = if total_len == 0_u64 => 1_u64
         else ((total_len -% 1_u64) >> 10_u64) +% 1_u64;
-    let parent_count = (total_chunks -% 1_u64) as usize;
+    let parent_count = (total_chunks -% 1_u64) as% usize;
     let total_obao_bytes: usize = 8 +% (parent_count *% 64);
     out_obao.reserve(total_obao_bytes);
 
@@ -1285,5 +1285,5 @@ pub fn encode_obao(data: &[u8], out_obao: &mut Vec[u8], /): [u8; 32] {
         }
         chunk_idx +%= 1_u64;
     }
-    [0; 32]
+    return [0; 32];
 }

@@ -563,8 +563,10 @@ pub const CstNodeKind = enum(u8) {
     type_alias_item,
     /// Struct declaration introducer (`struct`).
     struct_introducer,
-    /// Single field declaration inside a `struct` or `union`.
+    /// Single field declaration inside a braced `struct` or `union`.
     struct_field,
+    /// Single positional field declaration (`[attrs] [vis] Type`) inside a tuple `struct Name(…);`.
+    tuple_struct_field,
     /// Complete `struct` declaration item.
     struct_item,
     /// Enum declaration introducer (`enum`).
@@ -645,6 +647,8 @@ pub const CstNodeKind = enum(u8) {
     where_clause,
     /// Opening bracket of generic type arguments.
     type_args_start,
+    /// Associated type equality or bound item (`Item = Type` or `Item: ConstraintExpr`) inside `[TypeArgs]`.
+    assoc_type_arg,
     /// Complete generic type argument list.
     type_args,
     /// Primitive type reference (`i32`, `u64`, `bool`, etc.).
@@ -655,7 +659,7 @@ pub const CstNodeKind = enum(u8) {
     ref_type,
     /// Raw pointer type (`*T` or `*mut T`).
     ptr_type,
-    /// Ownership mode-qualified type (`own T`).
+    /// Ownership or existential mode-qualified type (`own T` or `dyn Trait` / `dyn (A & B)`).
     mode_type,
     /// Fixed-size array `[T; N]` or slice `[T]` type.
     slice_or_array_type,
@@ -667,8 +671,10 @@ pub const CstNodeKind = enum(u8) {
     optional_type,
     /// Payload-first result type `T!E`.
     result_type,
-    /// Refined type recovery subtree.
-    refined_type,
+    /// Reified compile-time `MetaTypeId` type (`@Type(expr)`).
+    reified_type,
+    /// Bit-field or backed-enum sub-width integer type specifier (`u8[7]`, `i16[6]`).
+    bit_field_subwidth_type,
     /// Closure type (`|T|: U`).
     closure_type,
     /// Trait intersection bound (`TraitA & TraitB`).
@@ -823,7 +829,7 @@ pub const CstNodeKind = enum(u8) {
     with_expr,
     /// Single `context.<slot> = expr` binding clause inside `with`.
     context_binding,
-    /// Explicit type cast expression (`expr as Type`).
+    /// Explicit modal type cast expression (`expr as Type`, `expr as% Type`, `expr as| Type`, `expr as? Type`).
     cast_expr,
     /// Expression-position diverging construct (`return`, `break`, `continue`, `for`, `while`).
     diverging_expr,
@@ -882,6 +888,7 @@ pub const CstNodeKind = enum(u8) {
             .type_alias_item,
             .struct_item,
             .struct_field,
+            .tuple_struct_field,
             .bit_field_item,
             .bit_field_member,
             .enum_item,
@@ -1032,8 +1039,10 @@ pub const AstTag = enum(u8) {
     /// Type alias declaration (`type`).
     type_alias_decl,
     /// Struct type declaration (`struct`).
+    /// Braced `struct Name { … }` or unit `struct Name;`: `lhs = Extra(fields_start), rhs = Extra(fields_len)` (`.NONE` when 0 fields).
+    /// Tuple `struct Name(…);`: `lhs = Extra(start)` of `[field_count, T_0, …, T_{N-1}]`, `rhs = Token(lparen_tok)`.
     struct_decl,
-    /// Enum type declaration (`enum`).
+    /// Enum type declaration (`enum`; `lhs = Node(backing_type)` when `: Int` or `: Int[W]` is present, else `.NONE`).
     enum_decl,
     /// Untagged or tagged union declaration (`union`).
     union_decl,
@@ -1045,7 +1054,7 @@ pub const AstTag = enum(u8) {
     /// `lhs = Extra(extra_start)` of `[trait_node_or_none, target_count, target_0..target_{K-1}, member_0..member_{M-1}]`,
     /// `rhs = Extra(total_words)` where `total_words = 2 + target_count + member_count` (decode via `AstArena.getImplDeclView`).
     impl_decl,
-    /// Hardware bit-field declaration (`bit_field`).
+    /// Hardware bit-field declaration (`bit_field`; `lhs = Node(backing_type)`, `rhs = Extra(members_start)`).
     bit_field_decl,
     /// Subscript declaration (`subscript`).
     subscript_decl,
@@ -1065,7 +1074,7 @@ pub const AstTag = enum(u8) {
     ref_type,
     /// Raw pointer type node (`*T` / `*mut T`).
     ptr_type,
-    /// Ownership mode-annotated type node (`own T`).
+    /// Ownership or dynamic-existential mode type node (`own T` or `dyn Trait` / `dyn (A & B)`).
     mode_type,
     /// Fixed-length array type node (`[T; N]`).
     array_type,
@@ -1079,8 +1088,14 @@ pub const AstTag = enum(u8) {
     optional_type,
     /// Payload-first result type node (`main_token = bang_tok`, `lhs = ok_node`, `rhs = err_node`).
     result_type,
-    /// Inline refinement type recovery node (`main_token = is_or_where_tok`, `lhs = base_type`, `rhs = pred_node`).
-    refined_type,
+    /// Associated type argument or inline projection predicate (`ADR-31B`):
+    /// - `[TypeArgs]`: `main_token = eq_or_colon_tok`, `lhs = Token(assoc_name_tok)`, `rhs = Node(type_or_constraint)`.
+    /// - `[TypeParams]`: `main_token = colon_tok`, `lhs = Node(subject_named_type)`, `rhs = Node(constraint_node)`.
+    assoc_type_arg,
+    /// Reified compile-time `MetaTypeId` type node (`@Type(expr)`: `main_token = at_tok`, `lhs = Node(id_expr)`, `rhs = .NONE`).
+    reified_type,
+    /// Bit-field or backed-enum sub-width integer specifier (`u8[7]`: `main_token = prim_tok`, `lhs = Node(prim_type)`, `rhs = Node(width_expr)`).
+    bit_field_subwidth_type,
     /// Closure type node (`|T|: U`).
     closure_type,
     /// Error-set or constraint union bound type node (`ErrA | ErrB`).
@@ -1139,7 +1154,7 @@ pub const AstTag = enum(u8) {
     binary_expr,
     /// Retired pipeline `|>` recovery expression (`E0264`).
     pipe_expr,
-    /// Explicit `as` cast expression.
+    /// Explicit modal cast (`lhs = Node(expr)`, `rhs = Node(target_type)`, `main_token = as_tok` or flush `.percent`/`.pipe`/`.question`).
     cast_expr,
     /// Postfix `?` error-propagation expression.
     try_expr,
@@ -1169,7 +1184,7 @@ pub const AstTag = enum(u8) {
     if_expr,
     /// Pattern-matching `match` expression.
     match_expr,
-    /// Parenthesized condition binding (`main_token = colon_eq`, `lhs = ident_tok`, `rhs = extra[is_var, ty, init]`).
+    /// Scoped `:=` binding (`main_token = colon_eq`, `lhs = ident_tok`, `rhs = extra[is_var, ty, init]`).
     walrus_expr,
     /// Pattern test `is` / `is not` (`main_token = kw_is` or `kw_not`, `lhs = scrutinee`, `rhs = pat_node`).
     is_expr,
@@ -1223,8 +1238,8 @@ pub const AstTag = enum(u8) {
     /// to `"C"`) followed at `lhs + 4` by member `NodeIndex` items (`fn_decl`, `extern_static_decl`,
     /// `const_decl`, `item_hole`); `rhs` = `.extra` total payload word count `4 + items_len`).
     extern_block_decl,
-    /// Foreign static declaration (`main_token = name_tok`; `lhs` = declared `Type` `NodeIndex`;
-    /// `rhs` = `ExtraIndex` of 5-word `ExternStaticExtra` `{ static_tok, abi_tok, flags, attr_start, attr_len }`).
+    /// Foreign global declaration (`extern { let X: T; var Y: U; }`: `main_token = name_tok`; `lhs = declared Type NodeIndex`;
+    /// `rhs = ExtraIndex` of 5-word `ExternStaticExtra` `{ static_tok, abi_tok, flags, attr_start, attr_len }`).
     extern_static_decl,
 
     /// Alias for `.local_var_decl`.
@@ -1265,6 +1280,58 @@ pub const AstNode = struct {
     rhs: PackedOperand = .{},
 };
 
+/// Zero-byte modal cast mode decoded directly from `AstNode.main_token`'s `TokenKind` (`DR-31` `ADR-31A`).
+pub const CastMode = enum(u8) {
+    /// Portable lossless widening (`x as T`, `main_token == .kw_as`).
+    lossless = 0,
+    /// Modular bit-truncating, same-width sign, or lossy float rounding (`x as% T`, `main_token == .percent`).
+    trunc_wrap = 1,
+    /// Clamping / saturating conversion (`x as| T`, `main_token == .pipe`).
+    saturate = 2,
+    /// Range- and discriminant-checked conversion returning `T?` (`x as? T`, `main_token == .question`).
+    checked = 3,
+
+    /// Classifies `kind` (`main_token` of `AstTag.cast_expr`) into its `CastMode` in $O(1)$ time.
+    pub inline fn fromTokenKind(kind: TokenKind) CastMode {
+        return switch (kind) {
+            .percent => .trunc_wrap,
+            .pipe => .saturate,
+            .question => .checked,
+            else => .lossless,
+        };
+    }
+
+    /// Returns the canonical operator text (`"as"`, `"as%"`, `"as|"`, or `"as?"`) for this `CastMode`.
+    pub inline fn asOpText(self: CastMode) []const u8 {
+        return switch (self) {
+            .lossless => "as",
+            .trunc_wrap => "as%",
+            .saturate => "as|",
+            .checked => "as?",
+        };
+    }
+};
+
+/// Decoded 3-word member entry stored in `extra_data` on `bit_field` declarations (`DR-31` `ADR-31C`).
+pub const BitFieldMemberAst = struct {
+    /// Field identifier token, or `.underscore` for anonymous `_ : Width [= Val]` padding.
+    name_or_underscore_tok: TokenIndex = .none,
+    /// `BitFieldTypeSpec` AST node for named fields, or `WidthExpr` AST node for `_ : Width [= Val]` padding.
+    type_or_width_node: NodeIndex = .none,
+    /// Explicit `= ValExpr` AST node on anonymous padding (`NodeIndex.none` when omitted or on named fields).
+    pad_val_node: NodeIndex = .none,
+
+    /// Returns `true` when this member is an anonymous `_ : Width [= Val]` padding entry.
+    pub inline fn isPadding(self: BitFieldMemberAst, tokens: *const TokenBuffer) bool {
+        if (self.name_or_underscore_tok.isNone() or
+            self.name_or_underscore_tok.asInt() >= tokens.countTokens())
+        {
+            return false;
+        }
+        return tokens.getToken(self.name_or_underscore_tok).kind == .underscore;
+    }
+};
+
 /// Four-tier visibility encoding stored in `ExternBlockFlags` and `ExternStaticFlags` (`ADR-22E`).
 pub const ExternVisibility = enum(u2) {
     /// Visible only within the defining module and its descendant submodules (`0`).
@@ -1301,9 +1368,9 @@ pub const ExternBlockHeader = struct {
 
 /// Bit-packed 32-bit `flags` word stored in `ExternStaticExtra` (`AstTag.extern_static_decl`).
 pub const ExternStaticFlags = packed struct(u32) {
-    /// Visibility modifier attached directly to the `static` item.
+    /// Visibility modifier attached directly to the `extern` `let` / `var` item.
     visibility: ExternVisibility = .private,
-    /// `true` when declared as `static mut`.
+    /// `true` when declared as `var` (or recovered `static mut`).
     is_mut: bool = false,
     /// `true` when declared with `extern` (directly or inherited from an enclosing `extern` block).
     has_extern: bool = true,
@@ -1315,7 +1382,7 @@ pub const ExternStaticFlags = packed struct(u32) {
 
 /// Decoded 5-word payload stored at `rhs` (`extra_data[rhs .. rhs + 5]`) of `AstTag.extern_static_decl`.
 pub const ExternStaticExtra = struct {
-    /// Contextual `static` identifier token index.
+    /// Introducer token index (`let`, `var`, or recovered `static` identifier token).
     static_tok: TokenIndex,
     /// Optional ABI string literal token (`TokenIndex.none` when omitted, defaulting to `"C"`).
     abi_tok: TokenIndex = .none,
@@ -1323,7 +1390,7 @@ pub const ExternStaticExtra = struct {
     flags: ExternStaticFlags = .{},
     /// Starting `CstNodeIndex` of attached `.attribute` nodes (`CstNodeIndex.none.asInt()` when `attr_len == 0`).
     attr_start: u32 = std.math.maxInt(u32),
-    /// Count of attached `.attribute` CST nodes preceding the `static` item.
+    /// Count of attached `.attribute` CST nodes preceding the `extern` `let` / `var` item.
     attr_len: u32 = 0,
 };
 
@@ -1366,6 +1433,8 @@ pub const IMPL_EXTRA_HEADER_WORDS: usize = 2;
 pub const EXTERN_BLOCK_HEADER_WORDS: usize = 4;
 /// Number of `u32` payload words stored at `rhs` in `AstTag.extern_static_decl`.
 pub const EXTERN_STATIC_EXTRA_WORDS: usize = 5;
+/// Number of `u32` words (`[name_or_underscore_tok, type_or_width_node, pad_val_node]`) per `bit_field` member.
+pub const BIT_FIELD_MEMBER_EXTRA_WORDS: usize = 3;
 
 /// Maximum number of lexical tokens allowed in a single source file (`4,194,304`, `E0104`).
 pub const MAX_TOKENS_PER_FILE: usize = 4 * 1024 * 1024;
@@ -1454,8 +1523,9 @@ comptime {
     std.debug.assert(@backingInt(TokenKind.invalid_token) == 121);
     std.debug.assert(@backingInt(TokenKind.eof) == 122);
     std.debug.assert(@typeInfo(TriviaKind).@"enum".field_names.len == 9);
-    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 155);
-    std.debug.assert(@typeInfo(AstTag).@"enum".field_names.len == 98);
+    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 158);
+    std.debug.assert(@typeInfo(AstTag).@"enum".field_names.len == 100);
+    std.debug.assert(@sizeOf(CastMode) == 1);
     std.debug.assert(@sizeOf(TokenKind) == 1);
     std.debug.assert(@sizeOf(TokenFlags) == 1);
     std.debug.assert(@sizeOf(PackedTriviaSpan) == 4);
@@ -1825,6 +1895,105 @@ pub const AstArena = struct {
         return self.nodes.len;
     }
 
+    /// Decodes the zero-byte `CastMode` of an `AstTag.cast_expr` node from `main_token` (`DR-31` `ADR-31A`).
+    pub inline fn getCastMode(
+        self: *const AstArena,
+        tokens: *const TokenBuffer,
+        node_id: NodeIndex,
+    ) CastMode {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .cast_expr);
+        if (node.main_token.isNone() or node.main_token.asInt() >= tokens.countTokens()) {
+            return .lossless;
+        }
+        return CastMode.fromTokenKind(tokens.getToken(node.main_token).kind);
+    }
+
+    /// Returns the `.kw_as` `TokenIndex` of an `AstTag.cast_expr` node (`main_token` for `as`, preceding `as` for `as%`/`as|`/`as?`).
+    pub inline fn getCastAsToken(
+        self: *const AstArena,
+        tokens: *const TokenBuffer,
+        node_id: NodeIndex,
+    ) TokenIndex {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .cast_expr);
+        if (node.main_token.isNone() or node.main_token.asInt() >= tokens.countTokens()) {
+            return node.main_token;
+        }
+        if (tokens.getToken(node.main_token).kind == .kw_as) {
+            return node.main_token;
+        }
+        var idx = node.main_token.asInt();
+        while (idx > 0) {
+            idx -= 1;
+            const cand_tok = TokenIndex.fromInt(idx);
+            const rec = tokens.getToken(cand_tok);
+            if (rec.kind == .kw_as) return cand_tok;
+            if (!rec.flags.is_synthesized) break;
+        }
+        return TokenIndex.fromInt(node.main_token.asInt() -| 1);
+    }
+
+    /// Returns `true` when `node_id` is a tuple-struct declaration (`struct Name(…);` with `rhs = Token(lparen_tok)`).
+    pub inline fn isTupleStructDecl(self: *const AstArena, node_id: NodeIndex) bool {
+        const node = self.getNode(node_id);
+        return node.tag == .struct_decl and node.rhs.tag == .token;
+    }
+
+    /// Returns the contiguous `[]const u32` field `Type` `NodeIndex` slice of a braced or tuple `AstTag.struct_decl`.
+    pub inline fn getStructFieldTypeNodes(self: *const AstArena, node_id: NodeIndex) []const u32 {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .struct_decl);
+        const extra_len = self.extra_data.items.len;
+        if (node.lhs.tag == .extra and node.rhs.tag == .extra) {
+            const start_idx: usize = node.lhs.payload;
+            const end_idx: usize = @min(start_idx +| @as(usize, node.rhs.payload), extra_len);
+            return if (start_idx <= end_idx) self.extra_data.items[start_idx..end_idx] else &.{};
+        }
+        if (node.lhs.tag == .extra and node.rhs.tag == .token) {
+            const header_idx: usize = node.lhs.payload;
+            if (header_idx >= extra_len) return &.{};
+            const field_count: usize = self.extra_data.items[header_idx];
+            const start_idx = header_idx + 1;
+            const end_idx = @min(start_idx +| field_count, extra_len);
+            return if (start_idx <= end_idx) self.extra_data.items[start_idx..end_idx] else &.{};
+        }
+        return &.{};
+    }
+
+    /// Returns the number of member entries (`named` + `_ : W [= Val]` padding) stored on a `bit_field` AST node.
+    pub inline fn getBitFieldMemberCount(self: *const AstArena, node_id: NodeIndex) usize {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .struct_decl or node.tag == .bit_field_decl);
+        if (node.lhs.tag != .node or node.rhs.tag != .extra) return 0;
+        const header_idx: usize = node.rhs.payload;
+        if (header_idx >= self.extra_data.items.len) return 0;
+        return self.extra_data.items[header_idx];
+    }
+
+    /// Decodes the `member_idx`-th `BitFieldMemberAst` entry stored on a `bit_field` AST node.
+    pub inline fn getBitFieldMember(
+        self: *const AstArena,
+        node_id: NodeIndex,
+        member_idx: usize,
+    ) BitFieldMemberAst {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .struct_decl or node.tag == .bit_field_decl);
+        if (node.lhs.tag != .node or node.rhs.tag != .extra) return .{};
+        const header_idx: usize = node.rhs.payload;
+        const extra_len = self.extra_data.items.len;
+        if (header_idx >= extra_len) return .{};
+        const count: usize = self.extra_data.items[header_idx];
+        if (member_idx >= count) return .{};
+        const entry_idx = header_idx + 1 + (member_idx * BIT_FIELD_MEMBER_EXTRA_WORDS);
+        if (entry_idx + BIT_FIELD_MEMBER_EXTRA_WORDS > extra_len) return .{};
+        return .{
+            .name_or_underscore_tok = TokenIndex.fromInt(self.extra_data.items[entry_idx]),
+            .type_or_width_node = NodeIndex.fromInt(self.extra_data.items[entry_idx + 1]),
+            .pad_val_node = NodeIndex.fromInt(self.extra_data.items[entry_idx + 2]),
+        };
+    }
+
     /// Decodes the 4-word `ExternBlockHeader` stored on an `AstTag.extern_block_decl` node.
     pub inline fn getExternBlockHeader(self: *const AstArena, node_id: NodeIndex) ExternBlockHeader {
         const node = self.getNode(node_id);
@@ -1968,12 +2137,28 @@ pub fn computeAstNodeExtraEnds(allocator: std.mem.Allocator, ast: *const AstAren
             if (start_pos < extra_len and node.rhs.payload > 0) has_slice_start[start_pos] = true;
             if (end_pos < extra_len) has_slice_start[end_pos] = true;
         } else if (node.lhs.tag == .extra) {
-            if (node.lhs.payload < extra_len) has_slice_start[node.lhs.payload] = true;
+            if (node.lhs.payload < extra_len) {
+                has_slice_start[node.lhs.payload] = true;
+                if (node.tag == .struct_decl and node.rhs.tag == .token) {
+                    const count: usize = ast.extra_data.items[node.lhs.payload];
+                    const tuple_end: usize = @as(usize, node.lhs.payload) +| 1 +| count;
+                    if (tuple_end < extra_len) has_slice_start[tuple_end] = true;
+                }
+            }
         } else if (node.rhs.tag == .extra) {
-            if (node.rhs.payload < extra_len) has_slice_start[node.rhs.payload] = true;
-            if (node.tag == .extern_static_decl) {
-                const static_end: usize = @as(usize, node.rhs.payload) + EXTERN_STATIC_EXTRA_WORDS;
-                if (static_end < extra_len) has_slice_start[static_end] = true;
+            if (node.rhs.payload < extra_len) {
+                has_slice_start[node.rhs.payload] = true;
+                if (node.tag == .extern_static_decl) {
+                    const static_end: usize = @as(usize, node.rhs.payload) + EXTERN_STATIC_EXTRA_WORDS;
+                    if (static_end < extra_len) has_slice_start[static_end] = true;
+                } else if ((node.tag == .struct_decl or node.tag == .bit_field_decl) and node.lhs.tag == .node) {
+                    const count: usize = ast.extra_data.items[node.rhs.payload];
+                    const bf_end: usize = @as(usize, node.rhs.payload) +| 1 +| (count *| BIT_FIELD_MEMBER_EXTRA_WORDS);
+                    if (bf_end < extra_len) has_slice_start[bf_end] = true;
+                } else if (node.tag == .walrus_expr) {
+                    const walrus_end: usize = @as(usize, node.rhs.payload) + 3;
+                    if (walrus_end < extra_len) has_slice_start[walrus_end] = true;
+                }
             }
         }
     }
@@ -1993,15 +2178,34 @@ pub fn computeAstNodeExtraEnds(allocator: std.mem.Allocator, ast: *const AstAren
         if (node.lhs.tag == .extra and node.rhs.tag == .extra) {
             extra_end_table[node_idx] = node.lhs.payload +| node.rhs.payload;
         } else if (node.lhs.tag == .extra) {
-            extra_end_table[node_idx] = if (node.lhs.payload < extra_len)
-                end_for_start[node.lhs.payload]
-            else
-                @intCast(extra_len);
+            if (node.tag == .struct_decl and node.rhs.tag == .token and node.lhs.payload < extra_len) {
+                const count: usize = ast.extra_data.items[node.lhs.payload];
+                extra_end_table[node_idx] = @intCast(@min(@as(usize, node.lhs.payload) +| 1 +| count, extra_len));
+            } else {
+                extra_end_table[node_idx] = if (node.lhs.payload < extra_len)
+                    end_for_start[node.lhs.payload]
+                else
+                    @intCast(extra_len);
+            }
         } else if (node.rhs.tag == .extra) {
-            extra_end_table[node_idx] = if (node.rhs.payload < extra_len)
-                end_for_start[node.rhs.payload]
-            else
-                @intCast(extra_len);
+            if (node.tag == .extern_static_decl and node.rhs.payload < extra_len) {
+                extra_end_table[node_idx] = @intCast(@min(@as(usize, node.rhs.payload) + EXTERN_STATIC_EXTRA_WORDS, extra_len));
+            } else if ((node.tag == .struct_decl or node.tag == .bit_field_decl) and
+                node.lhs.tag == .node and node.rhs.payload < extra_len)
+            {
+                const count: usize = ast.extra_data.items[node.rhs.payload];
+                extra_end_table[node_idx] = @intCast(@min(
+                    @as(usize, node.rhs.payload) +| 1 +| (count *| BIT_FIELD_MEMBER_EXTRA_WORDS),
+                    extra_len,
+                ));
+            } else if (node.tag == .walrus_expr and node.rhs.payload < extra_len) {
+                extra_end_table[node_idx] = @intCast(@min(@as(usize, node.rhs.payload) + 3, extra_len));
+            } else {
+                extra_end_table[node_idx] = if (node.rhs.payload < extra_len)
+                    end_for_start[node.rhs.payload]
+                else
+                    @intCast(extra_len);
+            }
         } else {
             extra_end_table[node_idx] = 0;
         }
@@ -2374,4 +2578,82 @@ test "test_extern_block_and_extern_static_ast_extra_payload_helpers" {
     defer std.testing.allocator.free(extra_ends);
     try std.testing.expectEqual(@as(u32, 5), extra_ends[static_node.asInt()]);
     try std.testing.expectEqual(@as(u32, 10), extra_ends[block_node.asInt()]);
+}
+
+test "test_phase11_4b_cast_mode_tuple_struct_and_bit_field_ast_helpers" {
+    var token_buf = TokenBuffer.init(std.testing.allocator);
+    defer token_buf.deinit();
+
+    const tok_x = try token_buf.appendToken(.ident, .{}, 0, 1, &.{}, &.{});
+    const tok_as = try token_buf.appendToken(.kw_as, .{}, 2, 2, &.{}, &.{});
+    const tok_pct = try token_buf.appendToken(.percent, .{}, 4, 1, &.{}, &.{});
+    const tok_u8 = try token_buf.appendToken(.prim_type, .{}, 6, 2, &.{}, &.{});
+    const tok_struct = try token_buf.appendToken(.kw_struct, .{}, 10, 6, &.{}, &.{});
+    const tok_lparen = try token_buf.appendToken(.lparen, .{}, 20, 1, &.{}, &.{});
+    const tok_bf = try token_buf.appendToken(.kw_bit_field, .{}, 30, 9, &.{}, &.{});
+    const tok_pad = try token_buf.appendToken(.underscore, .{}, 45, 1, &.{}, &.{});
+    const tok_field = try token_buf.appendToken(.ident, .{}, 55, 4, &.{}, &.{});
+
+    var ast_arena = AstArena.init(std.testing.allocator);
+    defer ast_arena.deinit();
+
+    const expr_x = try ast_arena.appendNode(.{ .tag = .ident_expr, .main_token = tok_x });
+    const ty_u8 = try ast_arena.appendNode(.{ .tag = .prim_type, .main_token = tok_u8 });
+    const cast_lossless = try ast_arena.appendNode(.{
+        .tag = .cast_expr,
+        .main_token = tok_as,
+        .lhs = PackedOperand.initNode(expr_x),
+        .rhs = PackedOperand.initNode(ty_u8),
+    });
+    const cast_trunc = try ast_arena.appendNode(.{
+        .tag = .cast_expr,
+        .main_token = tok_pct,
+        .lhs = PackedOperand.initNode(expr_x),
+        .rhs = PackedOperand.initNode(ty_u8),
+    });
+
+    try std.testing.expectEqual(CastMode.lossless, ast_arena.getCastMode(&token_buf, cast_lossless));
+    try std.testing.expectEqualStrings("as", ast_arena.getCastMode(&token_buf, cast_lossless).asOpText());
+    try std.testing.expectEqual(tok_as, ast_arena.getCastAsToken(&token_buf, cast_lossless));
+    try std.testing.expectEqual(CastMode.trunc_wrap, ast_arena.getCastMode(&token_buf, cast_trunc));
+    try std.testing.expectEqualStrings("as%", ast_arena.getCastMode(&token_buf, cast_trunc).asOpText());
+    try std.testing.expectEqual(tok_as, ast_arena.getCastAsToken(&token_buf, cast_trunc));
+
+    const tuple_extra = try ast_arena.appendExtraSlice(&.{ 1, ty_u8.asInt() });
+    const tuple_struct = try ast_arena.appendNode(.{
+        .tag = .struct_decl,
+        .main_token = tok_struct,
+        .lhs = PackedOperand.initExtra(tuple_extra),
+        .rhs = PackedOperand.initToken(tok_lparen),
+    });
+    try std.testing.expect(ast_arena.isTupleStructDecl(tuple_struct));
+    try std.testing.expectEqualSlices(u32, &.{ty_u8.asInt()}, ast_arena.getStructFieldTypeNodes(tuple_struct));
+
+    const bf_extra = try ast_arena.appendExtraSlice(&.{
+        2,
+        tok_pad.asInt(),
+        expr_x.asInt(),
+        NodeIndex.none.asInt(),
+        tok_field.asInt(),
+        ty_u8.asInt(),
+        NodeIndex.none.asInt(),
+    });
+    const bf_decl = try ast_arena.appendNode(.{
+        .tag = .struct_decl,
+        .main_token = tok_bf,
+        .lhs = PackedOperand.initNode(ty_u8),
+        .rhs = PackedOperand.initExtra(bf_extra),
+    });
+    try std.testing.expectEqual(@as(usize, 2), ast_arena.getBitFieldMemberCount(bf_decl));
+    const mem0 = ast_arena.getBitFieldMember(bf_decl, 0);
+    try std.testing.expect(mem0.isPadding(&token_buf));
+    try std.testing.expectEqual(expr_x, mem0.type_or_width_node);
+    const mem1 = ast_arena.getBitFieldMember(bf_decl, 1);
+    try std.testing.expect(!mem1.isPadding(&token_buf));
+    try std.testing.expectEqual(ty_u8, mem1.type_or_width_node);
+
+    const extra_ends = try computeAstNodeExtraEnds(std.testing.allocator, &ast_arena);
+    defer std.testing.allocator.free(extra_ends);
+    try std.testing.expectEqual(@as(u32, 2), extra_ends[tuple_struct.asInt()]);
+    try std.testing.expectEqual(@as(u32, 9), extra_ends[bf_decl.asInt()]);
 }

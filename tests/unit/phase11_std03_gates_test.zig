@@ -126,7 +126,7 @@ fn mountStdCoreAndCxIntoDb(
         "    out_name: &mut [u8],\n" ++
         "    /,\n" ++
         "): (usize, usize)!IoError {\n" ++
-        "    decode_dns_wire_name(packet, start_offset, out_name)\n" ++
+        "    return decode_dns_wire_name(packet, start_offset, out_name);\n" ++
         "}\n";
 
     for (STD_CORE_MODULES, 0..) |mod_path, i| {
@@ -602,12 +602,12 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "}};\n" ++
             "use cx/net.tls13_hkdf_expand_label;\n\n" ++
             "fn hex_nibble(ch: u8): u8 {{\n" ++
-            "    match ch {{\n" ++
+            "    return match ch {{\n" ++
             "        b'0'..=b'9' => ch -% b'0',\n" ++
             "        b'a'..=b'f' => (ch -% b'a') +% 10_u8,\n" ++
             "        b'A'..=b'F' => (ch -% b'A') +% 10_u8,\n" ++
             "        _ => 0_u8,\n" ++
-            "    }}\n" ++
+            "    }};\n" ++
             "}}\n\n" ++
             "fn decode_hex32(hex_text: str): [u8; 32] {{\n" ++
             "    let raw: &[u8] = hex_text.as_bytes();\n" ++
@@ -618,7 +618,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "            | hex_nibble(raw[(i *% 2_usize) +% 1_usize]);\n" ++
             "        i += 1_usize;\n" ++
             "    }}\n" ++
-            "    out\n" ++
+            "    return out;\n" ++
             "}}\n\n" ++
             "fn decode_hex_into(hex_text: str, out: &mut [u8]): usize {{\n" ++
             "    let raw: &[u8] = hex_text.as_bytes();\n" ++
@@ -630,7 +630,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "            | hex_nibble(raw[(i *% 2_usize) +% 1_usize]);\n" ++
             "        i += 1_usize;\n" ++
             "    }}\n" ++
-            "    count\n" ++
+            "    return count;\n" ++
             "}}\n\n" ++
             "fn is_blake3_case_valid(\n" ++
             "    pat: &[u8],\n" ++
@@ -653,7 +653,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "        inc.update(slice[pos..pos +% step]);\n" ++
             "        pos += step;\n" ++
             "    }}\n" ++
-            "    inc.finalize() == decode_hex32(exp_hash)\n" ++
+            "    return inc.finalize() == decode_hex32(exp_hash);\n" ++
             "}}\n\n" ++
             "pub fn main(): i32 {{\n" ++
             "    var score = 0;\n\n" ++
@@ -661,7 +661,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    var pat = Vec[u8].with_capacity(16_384_usize);\n" ++
             "    var idx = 0_usize;\n" ++
             "    while idx < 16_384_usize {{\n" ++
-            "        pat.push((idx % 251_usize) as u8);\n" ++
+            "        pat.push((idx % 251_usize) as% u8);\n" ++
             "        idx += 1_usize;\n" ++
             "    }}\n" ++
             "    let b3_key: [u8; 32] = b\"whats the Elvish word for friend\".*;\n" ++
@@ -882,7 +882,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    var wy_pat257: [u8; 257] = [0; 257];\n" ++
             "    var w_i: usize = 0;\n" ++
             "    while w_i < 257_usize {{\n" ++
-            "        wy_pat257[w_i] = ((w_i *% 29_usize +% 7_usize) % 251_usize) as u8;\n" ++
+            "        wy_pat257[w_i] = ((w_i *% 29_usize +% 7_usize) % 251_usize) as% u8;\n" ++
             "        w_i += 1_usize;\n" ++
             "    }}\n" ++
             "    let fp_e = wyhash.hash128(b\"\");\n" ++
@@ -946,7 +946,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    {{\n" ++
             "        score += 32;\n" ++
             "    }}\n\n" ++
-            "    score\n" ++
+            "    return score;\n" ++
             "}}\n",
         .{
             zig_fp_empty.low,
@@ -992,12 +992,12 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "// -------------------------------------- INTERNALS --------------------------------------\n\n" ++
         "/| Decodes one ASCII hex character into its 4-bit value.\n" ++
         "fn hex_nib(ch: u8, /): u8 {\n" ++
-        "    match ch {\n" ++
+        "    return match ch {\n" ++
         "        b'0'..=b'9' => ch -% b'0',\n" ++
         "        b'a'..=b'f' => (ch -% b'a') +% 10_u8,\n" ++
         "        b'A'..=b'F' => (ch -% b'A') +% 10_u8,\n" ++
         "        _ => 0_u8,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "/| Decodes `hex_text` into `out`, returning the number of bytes written.\n" ++
         "fn decode_hex_buf(hex_text: str, out: &mut [u8], /): usize {\n" ++
@@ -1010,7 +1010,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "            | hex_nib(raw[(i *% 2_usize) +% 1_usize]);\n" ++
         "        i += 1_usize;\n" ++
         "    }\n" ++
-        "    limit\n" ++
+        "    return limit;\n" ++
         "}\n\n" ++
         "/| Decodes a slice of hex string chunks sequentially into `out`.\n" ++
         "fn decode_hex_chunks(chunks: &[str], out: &mut [u8], /): usize {\n" ++
@@ -1020,20 +1020,20 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "        pos += decode_hex_buf(chunks[idx], out[pos..out.len()]);\n" ++
         "        idx += 1_usize;\n" ++
         "    }\n" ++
-        "    pos\n" ++
+        "    return pos;\n" ++
         "}\n\n" ++
         "/| Decodes a 32-byte hex string.\n" ++
         "fn hex32(hex_text: str, /): [u8; 32] {\n" ++
         "    var out: [u8; 32] = [0; 32];\n" ++
         "    _ = decode_hex_buf(hex_text, &mut out);\n" ++
-        "    out\n" ++
+        "    return out;\n" ++
         "}\n\n" ++
         "/| Decodes a 64-byte Ed25519 signature from two 32-byte hex halves.\n" ++
         "fn hex64(hi_hex: str, lo_hex: str, /): [u8; 64] {\n" ++
         "    var out: [u8; 64] = [0; 64];\n" ++
         "    _ = decode_hex_buf(hi_hex, out[0..32]);\n" ++
         "    _ = decode_hex_buf(lo_hex, out[32..64]);\n" ++
-        "    out\n" ++
+        "    return out;\n" ++
         "}\n\n" ++
         "/| Verifies RFC 8032 §7.1 Ed25519 Tests 1 and 2 (`@inline(never)` rewinds `MirVm` arena).\n" ++
         "@inline(never)\n" ++
@@ -1051,11 +1051,11 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "        \"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\",\n" ++
         "        \"085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00\",\n" ++
         "    );\n" ++
-        "    sk_wrap.public_key() == pk1 and sk_wrap.sign(b\"\") == sig1\n" ++
+        "    return sk_wrap.public_key() == pk1 and sk_wrap.sign(b\"\") == sig1\n" ++
         "        and ed25519.verify(&pk1, b\"\", &sig1) == .Ok(())\n" ++
         "        and ed25519.public_key_from_seed(&seed2) == pk2\n" ++
         "        and ed25519.sign(&seed2, &[0x72_u8]) == sig2\n" ++
-        "        and ed25519.verify(&pk2, &[0x72_u8], &sig2) == .Ok(())\n" ++
+        "        and ed25519.verify(&pk2, &[0x72_u8], &sig2) == .Ok(());\n" ++
         "}\n\n" ++
         "/| Verifies RFC 8032 §7.1 Test 3 and Wycheproof valid `tcId: 3`.\n" ++
         "@inline(never)\n" ++
@@ -1071,10 +1071,10 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "        \"7c38e026f29e14aabd059a0f2db8b0cd783040609a8be684db12f82a27774ab0\",\n" ++
         "        \"7a9155711ecfaf7f99f277bad0c6ae7e39d4eef676573336a5c51eb6f946b30d\",\n" ++
         "    );\n" ++
-        "    ed25519.public_key_from_seed(&seed3) == pk3\n" ++
+        "    return ed25519.public_key_from_seed(&seed3) == pk3\n" ++
         "        and ed25519.sign(&seed3, &[0xAF_u8, 0x82_u8]) == sig3\n" ++
         "        and ed25519.verify(&pk3, &[0xAF_u8, 0x82_u8], &sig3) == .Ok(())\n" ++
-        "        and ed25519.verify(&wy_pk, b\"Test\", &wy_tc3_sig) == .Ok(())\n" ++
+        "        and ed25519.verify(&wy_pk, b\"Test\", &wy_tc3_sig) == .Ok(());\n" ++
         "}\n\n" ++
         "/| Verifies Wycheproof Ed25519 rejections (`S >= L`, `y >= p`, `-0`, 8-torsion, `tcId: 48` & `49`).\n" ++
         "@inline(never)\n" ++
@@ -1109,14 +1109,14 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    var pk_torsion_2: [u8; 32] = [0xFF_u8; 32];\n" ++
         "    pk_torsion_2[0] = 0xEC_u8;\n" ++
         "    pk_torsion_2[31] = 0x7F_u8;\n" ++
-        "    ed25519.verify(&pk1, b\"\", &sig_s_plus_l) == .Err(.InvalidSignature)\n" ++
+        "    return ed25519.verify(&pk1, b\"\", &sig_s_plus_l) == .Err(.InvalidSignature)\n" ++
         "        and ed25519.verify(&wy_pk, b\"?\", &wy_tc10_sig) == .Err(.InvalidSignature)\n" ++
         "        and ed25519.verify(&wy_pk, b\"123400\", &wy_tc48_sig) == .Err(.InvalidSignature)\n" ++
         "        and ed25519.verify(&wy_pk, b\"123400\", &wy_tc49_sig) == .Err(.InvalidSignature)\n" ++
         "        and ed25519.verify(&pk_y_ge_p, b\"pkg\", &sig1) == .Err(.InvalidPublicKey)\n" ++
         "        and ed25519.verify(&pk_neg_zero, b\"pkg\", &sig1) == .Err(.InvalidPublicKey)\n" ++
         "        and ed25519.verify(&pk_torsion_1, b\"pkg\", &sig1) == .Err(.InvalidPublicKey)\n" ++
-        "        and ed25519.verify(&pk_torsion_2, b\"pkg\", &sig1) == .Err(.InvalidPublicKey)\n" ++
+        "        and ed25519.verify(&pk_torsion_2, b\"pkg\", &sig1) == .Err(.InvalidPublicKey);\n" ++
         "}\n\n" ++
         "/| Verifies RFC 7748 X25519 ECDH and Wycheproof low-order / all-zero shared secret rejection.\n" ++
         "@inline(never)\n" ++
@@ -1130,11 +1130,11 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    low1[0] = 1_u8;\n" ++
         "    let low2: [u8; 32] = hex32(\"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800\");\n" ++
         "    let low3: [u8; 32] = hex32(\"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157\");\n" ++
-        "    x_sec.diffie_hellman(&x_peer) == .Ok(x_exp)\n" ++
+        "    return x_sec.diffie_hellman(&x_peer) == .Ok(x_exp)\n" ++
         "        and x25519.diffie_hellman(&x_scalar, &low0) == .Err(.InvalidPublicKey)\n" ++
         "        and x25519.diffie_hellman(&x_scalar, &low1) == .Err(.InvalidPublicKey)\n" ++
         "        and x25519.diffie_hellman(&x_scalar, &low2) == .Err(.InvalidPublicKey)\n" ++
-        "        and x25519.diffie_hellman(&x_scalar, &low3) == .Err(.InvalidPublicKey)\n" ++
+        "        and x25519.diffie_hellman(&x_scalar, &low3) == .Err(.InvalidPublicKey);\n" ++
         "}\n\n" ++
         "/| Verifies RFC 6979 §A.2.5 P-256 ECDSA-DER and P-256 ECDH + off-curve rejection.\n" ++
         "@inline(never)\n" ++
@@ -1163,11 +1163,11 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    var off_curve65: [u8; 65] = alice_pub65;\n" ++
         "    off_curve65[64] ^= 0x01_u8;\n" ++
         "    let sample_h: [u8; 32] = sha256.hash(b\"sample\");\n" ++
-        "    alice_pub65 == p256_pub and shared_ab == shared_ba\n" ++
+        "    return alice_pub65 == p256_pub and shared_ab == shared_ba\n" ++
         "        and alice_p256.diffie_hellman(&off_curve65) == .Err(.InvalidPublicKey)\n" ++
         "        and p256.verify_sha256_der(&p256_pub, b\"sample\", p256_sig[0..p256_sig_len]) == .Ok(())\n" ++
         "        and p256.verify_prehashed_der(&p256_pub, &sample_h, p256_sig[0..p256_sig_len]) == .Ok(())\n" ++
-        "        and p256.verify_sha256_der(&p256_pub, b\"tamper\", p256_sig[0..p256_sig_len]) == .Err(.InvalidSignature)\n" ++
+        "        and p256.verify_sha256_der(&p256_pub, b\"tamper\", p256_sig[0..p256_sig_len]) == .Err(.InvalidSignature);\n" ++
         "}\n\n" ++
         "/| Verifies RFC 6979 §A.2.6 P-384 ECDSA-DER.\n" ++
         "@inline(never)\n" ++
@@ -1185,9 +1185,9 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "        \"a1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e\",\n" ++
         "        \"7b82c71a38628ac8\",\n" ++
         "    ], &mut p384_sig);\n" ++
-        "    tls_sig.verify_ecdsa_p384_sha384_der(&p384_pub, b\"sample\", p384_sig[0..p384_sig_len]) == .Ok(())\n" ++
+        "    return tls_sig.verify_ecdsa_p384_sha384_der(&p384_pub, b\"sample\", p384_sig[0..p384_sig_len]) == .Ok(())\n" ++
         "        and tls_sig.verify_ecdsa_p384_sha384_der(&p384_pub, b\"tamper\", p384_sig[0..p384_sig_len])\n" ++
-        "            == .Err(.InvalidSignature)\n" ++
+        "            == .Err(.InvalidSignature);\n" ++
         "}\n\n" ++
         "/| Verifies 2048-bit RSA-PSS (SHA-256/384) and CA-only RSA-PKCS#1v1.5 (SHA-256/384).\n" ++
         "@inline(never)\n" ++
@@ -1249,13 +1249,13 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "        \"c78b9a37012b5e35f9702f027becdc348bbfb4af1907075999fb31ccb0236090\",\n" ++
         "        \"2af6cf25e9131b58155edcbc34d450e3c1eaa95ed39d9210ac5af35eaf188143\",\n" ++
         "    ], &mut sig_pk384);\n" ++
-        "    tls_sig.verify_rsa_pss_sha256(&rsa_n, &rsa_e, rsa_msg, &sig_pss256) == .Ok(())\n" ++
+        "    return tls_sig.verify_rsa_pss_sha256(&rsa_n, &rsa_e, rsa_msg, &sig_pss256) == .Ok(())\n" ++
         "        and tls_sig.verify_rsa_pss_sha256(&rsa_n, &rsa_e, b\"bad\", &sig_pss256) == .Err(.InvalidSignature)\n" ++
         "        and tls_sig.verify_rsa_pss_sha384(&rsa_n, &rsa_e, rsa_msg, &sig_pss384) == .Ok(())\n" ++
         "        and tls_sig.verify_rsa_pkcs1_v15_sha256_ca_only(&rsa_n, &rsa_e, rsa_msg, &sig_pk256) == .Ok(())\n" ++
         "        and tls_sig.verify_rsa_pkcs1_v15_sha384_ca_only(&rsa_n, &rsa_e, rsa_msg, &sig_pk384) == .Ok(())\n" ++
         "        and tls_sig.verify_rsa_pkcs1_v15_sha256_ca_only(&rsa_n, &rsa_e, rsa_msg, &sig_pss256)\n" ++
-        "            == .Err(.InvalidSignature)\n" ++
+        "            == .Err(.InvalidSignature);\n" ++
         "}\n\n" ++
         "/| Verifies RFC 8439 ChaCha20-Poly1305 and NIST SP 800-38D AES-128-GCM (+ tag tamper invariance).\n" ++
         "@inline(never)\n" ++
@@ -1306,11 +1306,11 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    let gcm_tamper_err = aes128_gcm.open_in_place(&tc4_key, &tc4_iv, &tc4_aad, &mut tc4_buf, &bad_tc4_tag);\n" ++
         "    let gcm_untouched: bool = tc4_buf == saved_tc4_ct;\n" ++
         "    let gcm_open_ok = aes128_gcm.open_in_place(&tc4_key, &tc4_iv, &tc4_aad, &mut tc4_buf, &tc4_tag);\n" ++
-        "    cc_tag == exp_cc_tag and cc_tamper_err == .Err(.AuthenticationFailed) and cc_untouched\n" ++
+        "    return cc_tag == exp_cc_tag and cc_tamper_err == .Err(.AuthenticationFailed) and cc_untouched\n" ++
         "        and cc_open_ok == .Ok(()) and cc_buf == sun_pt.*\n" ++
         "        and tc2_buf == exp_tc2_ct and tc2_tag == exp_tc2_tag\n" ++
         "        and tc4_tag == exp_tc4_tag and gcm_tamper_err == .Err(.AuthenticationFailed) and gcm_untouched\n" ++
-        "        and gcm_open_ok == .Ok(()) and tc4_buf == tc4_pt\n" ++
+        "        and gcm_open_ok == .Ok(()) and tc4_buf == tc4_pt;\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Runs all Gate 1A asymmetric, Wycheproof, RSA-2048, and AEAD KAT checks.\n" ++
@@ -1334,13 +1334,13 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    if is_aead_kats_ok() {\n" ++
         "        score += 16;\n" ++
         "    }\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     const gate1a_app_src =
         "use cx/std03_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std03_probe.run_gate1a_asym_and_aead()\n" ++
+        "    return std03_probe.run_gate1a_asym_and_aead();\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -1436,11 +1436,11 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        trace_acc = (trace_acc ^ (order_ids[k] as u64)) *% 0x1000_0000_01B3_u64;\n" ++
         "        k += 1_usize;\n" ++
         "    }\n" ++
-        "    ReplayOutcome {\n" ++
+        "    return ReplayOutcome {\n" ++
         "        schedule_digest: trace_acc,\n" ++
         "        rng_bytes: out_rng,\n" ++
         "        virt_elapsed_ns: delta_ns,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    var score = 0;\n\n" ++
@@ -1627,7 +1627,7 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "    if async_ok {\n" ++
         "        score += 8;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -1686,7 +1686,7 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "        raw_buf: _unused_raw,\n" ++
         "        extra_buf: used_extra,\n" ++
         "    } = frame;\n" ++
-        "    code +% (used_extra.len() as u16)\n" ++
+        "    return code +% (used_extra.len() as% u16);\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Runs all Gate 1C address, DNS `H-06`, HTTP/1.1 `Span16`, chunked, and URL checks.\n" ++
@@ -1875,13 +1875,13 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "    {\n" ++
         "        score += 8;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     const gate1c_net_http_app_src =
         "use cx/std03_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std03_probe.run_gate1c_net_and_http()\n" ++
+        "    return std03_probe.run_gate1c_net_and_http();\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -1909,14 +1909,14 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "/| Appends DER length bytes (`< 65,536`) to `out`.\n" ++
         "fn push_der_len(out: &mut Vec[u8], len_val: usize, /) {\n" ++
         "    if len_val < 128_usize {\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else if len_val < 256_usize {\n" ++
         "        out.push(0x81_u8);\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else {\n" ++
         "        out.push(0x82_u8);\n" ++
-        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as u8);\n" ++
-        "        out.push((len_val & 0xFF_usize) as u8);\n" ++
+        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as% u8);\n" ++
+        "        out.push((len_val & 0xFF_usize) as% u8);\n" ++
         "    }\n" ++
         "}\n\n" ++
         "/| Wraps `content` inside a DER TLV `[tag, len, content…]` appended to `out`.\n" ++
@@ -1936,7 +1936,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "    push_der_tlv(&mut name_seq, 0x31_u8, rdn_set.as_slice());\n" ++
         "    var outer = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut outer, 0x30_u8, name_seq.as_slice());\n" ++
-        "    own outer\n" ++
+        "    return own outer;\n" ++
         "}\n\n" ++
         "/| Builds a DER X.509 Ed25519 certificate (`sign_tbs = false` uses zero sig for pre-sig DER/SAN tests).\n" ++
         "fn build_ed25519_cert_der(\n" ++
@@ -2029,7 +2029,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "    push_der_tlv(&mut cert_inner, 0x03_u8, sig_bits.as_slice());\n\n" ++
         "    var full_cert = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut full_cert, 0x30_u8, cert_inner.as_slice());\n" ++
-        "    own full_cert\n" ++
+        "    return own full_cert;\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Verifies 3-cert `Root -> Inter -> Wildcard Leaf` chain, RFC 6125 wildcard, IP SAN, and DER rules.\n" ++
@@ -2086,7 +2086,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "    let chain_v1_ext: [&[u8]; 1] = [leaf_v1_ext.as_slice()];\n" ++
         "    let chain_v2_ext: [&[u8]; 1] = [leaf_v2_ext.as_slice()];\n" ++
         "    let chain_dup_ext: [&[u8]; 1] = [leaf_dup_ext.as_slice()];\n" ++
-        "    if verify_x509_chain(&chain3, \"api.example.com\", &roots, now_ts) == .Ok(())\n" ++
+        "    return if verify_x509_chain(&chain3, \"api.example.com\", &roots, now_ts) == .Ok(())\n" ++
         "        and verify_x509_chain(&chain3, \"a.b.example.com\", &roots, now_ts) == .Err(.CertHostnameMismatch)\n" ++
         "        and verify_x509_chain(&chain3, \"example.com\", &roots, now_ts) == .Err(.CertHostnameMismatch)\n" ++
         "        and verify_x509_chain(&chain3, \"xn--bcher-kva.example.com\", &roots, now_ts)\n" ++
@@ -2106,13 +2106,13 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "        7\n" ++
         "    } else {\n" ++
         "        0\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
 
     const gate1c_x509_app_src =
         "use cx/std03_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std03_probe.run_gate1c_x509()\n" ++
+        "    return std03_probe.run_gate1c_x509();\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -2160,18 +2160,18 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    var out = Vec[u8].with_capacity(len_val);\n" ++
         "    var i: usize = 0;\n" ++
         "    while i < len_val { out.push(fill); i += 1_usize; }\n" ++
-        "    own out\n" ++
+        "    return own out;\n" ++
         "}\n\n" ++
         "fn push_der_len(out: &mut Vec[u8], len_val: usize) {\n" ++
         "    if len_val < 128_usize {\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else if len_val < 256_usize {\n" ++
         "        out.push(0x81_u8);\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else {\n" ++
         "        out.push(0x82_u8);\n" ++
-        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as u8);\n" ++
-        "        out.push((len_val & 0xFF_usize) as u8);\n" ++
+        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as% u8);\n" ++
+        "        out.push((len_val & 0xFF_usize) as% u8);\n" ++
         "    }\n" ++
         "}\n\n" ++
         "fn push_der_tlv(out: &mut Vec[u8], tag: u8, content: &[u8]) {\n" ++
@@ -2189,7 +2189,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    push_der_tlv(&mut name_seq, 0x31_u8, rdn_set.as_slice());\n" ++
         "    var outer = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut outer, 0x30_u8, name_seq.as_slice());\n" ++
-        "    own outer\n" ++
+        "    return own outer;\n" ++
         "}\n\n" ++
         "fn build_loopback_cert(\n" ++
         "    serial: u8,\n" ++
@@ -2256,7 +2256,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    push_der_tlv(&mut cert_in, 0x03_u8, sig_bits.as_slice());\n" ++
         "    var full_der = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut full_der, 0x30_u8, cert_in.as_slice());\n" ++
-        "    own full_der\n" ++
+        "    return own full_der;\n" ++
         "}\n\n" ++
         "fn contains_subslice(hay: &[u8], needle: &[u8]): bool {\n" ++
         "    if needle.is_empty() or hay.len() < needle.len() { return false; }\n" ++
@@ -2266,7 +2266,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "        if hay[i..i +% needle.len()] == needle { return true; }\n" ++
         "        i += 1_usize;\n" ++
         "    }\n" ++
-        "    false\n" ++
+        "    return false;\n" ++
         "}\n\n" ++
         "async fn read_http_req_wire(stream: &mut TcpStream): Vec[u8] {\n" ++
         "    var accum = Vec[u8].with_capacity(512_usize);\n" ++
@@ -2276,7 +2276,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "        if got == 0_usize { break; }\n" ++
         "        accum.extend_from_slice(chunk[0..got]);\n" ++
         "    }\n" ++
-        "    own accum\n" ++
+        "    return own accum;\n" ++
         "}\n\n" ++
         "fn tls13_nonce(iv: &[u8; 12], seq: u64): [u8; 12] {\n" ++
         "    var out: [u8; 12] = iv.*;\n" ++
@@ -2286,11 +2286,15 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "        out[4_usize +% i] ^= seq_be[i];\n" ++
         "        i += 1_usize;\n" ++
         "    }\n" ++
-        "    out\n" ++
+        "    return out;\n" ++
         "}\n\n" ++
         "fn tls13_seal_chacha(key: &[u8; 32], iv: &[u8; 12], seq: u64, inner_ty: u8, pt: &[u8]): Vec[u8] {\n" ++
         "    let body_len: usize = pt.len() +% 17_usize;\n" ++
-        "    let hdr: [u8; 5] = [23_u8, 0x03_u8, 0x03_u8, ((body_len >> 8_usize) & 0xFF_usize) as u8, (body_len & 0xFF_usize) as u8];\n" ++
+        "    let hdr: [u8; 5] = [\n" ++
+        "        23_u8, 0x03_u8, 0x03_u8,\n" ++
+        "        ((body_len >> 8_usize) & 0xFF_usize) as% u8,\n" ++
+        "        (body_len & 0xFF_usize) as% u8,\n" ++
+        "    ];\n" ++
         "    var work = Vec[u8].with_capacity(pt.len() +% 1_usize);\n" ++
         "    work.extend_from_slice(pt);\n" ++
         "    work.push(inner_ty);\n" ++
@@ -2300,7 +2304,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    rec.extend_from_slice(&hdr);\n" ++
         "    rec.extend_from_slice(work.as_slice());\n" ++
         "    rec.extend_from_slice(&tag);\n" ++
-        "    own rec\n" ++
+        "    return own rec;\n" ++
         "}\n\n" ++
         "fn tls13_open_chacha(\n" ++
         "    key: &[u8; 32],\n" ++
@@ -2317,7 +2321,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    let nonce: [u8; 12] = tls13_nonce(iv, seq);\n" ++
         "    chacha20_poly1305.open_in_place(key, &nonce, &hdr, body[0..ct_len], &tag) catch return .None;\n" ++
         "    if ct_len == 0_usize { return .None; }\n" ++
-        "    .Some((body[ct_len -% 1_usize], ct_len -% 1_usize))\n" ++
+        "    return .Some((body[ct_len -% 1_usize], ct_len -% 1_usize));\n" ++
         "}\n\n" ++
         "async fn is_tls13_loopback_server_ok(\n" ++
         "    port_ch: &Channel[u16],\n" ++
@@ -2422,16 +2426,16 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    var cert_msg = Vec[u8].with_capacity(4_usize +% cert_body_len);\n" ++
         "    cert_msg.extend_from_slice(&[\n" ++
         "        11_u8,\n" ++
-        "        ((cert_body_len >> 16_usize) & 0xFF_usize) as u8,\n" ++
-        "        ((cert_body_len >> 8_usize) & 0xFF_usize) as u8,\n" ++
-        "        (cert_body_len & 0xFF_usize) as u8,\n" ++
+        "        ((cert_body_len >> 16_usize) & 0xFF_usize) as% u8,\n" ++
+        "        ((cert_body_len >> 8_usize) & 0xFF_usize) as% u8,\n" ++
+        "        (cert_body_len & 0xFF_usize) as% u8,\n" ++
         "        0_u8,\n" ++
-        "        ((list_len >> 16_usize) & 0xFF_usize) as u8,\n" ++
-        "        ((list_len >> 8_usize) & 0xFF_usize) as u8,\n" ++
-        "        (list_len & 0xFF_usize) as u8,\n" ++
-        "        ((c_len >> 16_usize) & 0xFF_usize) as u8,\n" ++
-        "        ((c_len >> 8_usize) & 0xFF_usize) as u8,\n" ++
-        "        (c_len & 0xFF_usize) as u8,\n" ++
+        "        ((list_len >> 16_usize) & 0xFF_usize) as% u8,\n" ++
+        "        ((list_len >> 8_usize) & 0xFF_usize) as% u8,\n" ++
+        "        (list_len & 0xFF_usize) as% u8,\n" ++
+        "        ((c_len >> 16_usize) & 0xFF_usize) as% u8,\n" ++
+        "        ((c_len >> 8_usize) & 0xFF_usize) as% u8,\n" ++
+        "        (c_len & 0xFF_usize) as% u8,\n" ++
         "    ]);\n" ++
         "    cert_msg.extend_from_slice(leaf_der);\n" ++
         "    cert_msg.extend_from_slice(&[0_u8, 0_u8]);\n" ++
@@ -2513,7 +2517,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    let alert_rec: Vec[u8] = tls13_seal_chacha(&s_app_key, &s_app_iv, 1_u64, 21_u8, &[1_u8, 0_u8]);\n" ++
         "    srv_tcp.write_all(pong_rec.as_slice()).await catch return false;\n" ++
         "    srv_tcp.write_all(alert_rec.as_slice()).await catch return false;\n" ++
-        "    true\n" ++
+        "    return true;\n" ++
         "}\n\n" ++
         "async fn is_http_pool_k1_ok(client: &mut Client, orig_port: u16): bool {\n" ++
         "    let url1: String = f\"http://127.0.0.1:{orig_port}/k1\";\n" ++
@@ -2539,7 +2543,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "        .Some(done_resp) => done_resp.finish_into_pool(&mut client.*).await,\n" ++
         "        .None => {},\n" ++
         "    }\n" ++
-        "    n1 == 7_usize and buf7 == b\"pool-1!\".*\n" ++
+        "    return n1 == 7_usize and buf7 == b\"pool-1!\".*;\n" ++
         "}\n\n" ++
         "async fn is_http_redir_ok(client: &mut Client, orig_port: u16): bool {\n" ++
         "    var body_arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
@@ -2558,7 +2562,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "        .Err(_) => return false,\n" ++
         "    };\n" ++
         "    let body2: &[u8] = resp2.read_body_bounded(&mut body_arena, 64_usize).await catch return false;\n" ++
-        "    body2 == \"landed\".as_bytes()\n" ++
+        "    return body2 == \"landed\".as_bytes();\n" ++
         "}\n\n" ++
         "async fn is_http_b3_step_ok(\n" ++
         "    client: &mut Client,\n" ++
@@ -2574,13 +2578,13 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    var wr: Writer = sw.as_writer();\n" ++
         "    let url_s: String = f\"http://127.0.0.1:{orig_port}{path_sfx}\";\n" ++
         "    let res: u64!HttpError = client.fetch_blake3_verified(url_s.as_str(), pkg_b3, &mut wr).await;\n" ++
-        "    if expect_ok {\n" ++
+        "    return if expect_ok {\n" ++
         "        res == .Ok(2_049_u64) and sw.written() == valid_pkg\n" ++
         "    } else if expect_mismatch {\n" ++
         "        res == .Err(.Blake3Mismatch) and sw.position() == 0_u64 and sink_vec.as_slice()[0] == 0xDD_u8\n" ++
         "    } else {\n" ++
         "        (res is .Err(_)) and sw.position() == 0_u64 and sink_vec.as_slice()[0] == 0xDD_u8\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "async fn is_http_bao_step_ok(\n" ++
         "    client: &mut Client,\n" ++
@@ -2598,12 +2602,12 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    let res: u64!HttpError = client.fetch_bao_verified(\n" ++
         "        url_s.as_str(), obao_slice, pkg_root, &mut wr,\n" ++
         "    ).await;\n" ++
-        "    if expect_ok {\n" ++
+        "    return if expect_ok {\n" ++
         "        res == .Ok(2_049_u64) and sw.written() == valid_pkg\n" ++
         "    } else {\n" ++
         "        res == .Err(.BaoVerifyFailed(.AuthenticationFailed))\n" ++
         "            and sw.position() == 1_024_u64 and sink_vec.as_slice()[1_024] == 0xEE_u8\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++
         "    let bind_any_lo: SocketAddr = .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16));\n" ++
@@ -2677,7 +2681,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    var pkg_data = Vec[u8].with_capacity(2_049_usize);\n" ++
         "    var p_i: usize = 0;\n" ++
         "    while p_i < 2_049_usize {\n" ++
-        "        pkg_data.push(((p_i *% 37_usize +% 11_usize) % 251_usize) as u8);\n" ++
+        "        pkg_data.push(((p_i *% 37_usize +% 11_usize) % 251_usize) as% u8);\n" ++
         "        p_i += 1_usize;\n" ++
         "    }\n" ++
         "    let pkg_b3: [u8; 32] = blake3.hash(pkg_data.as_slice());\n" ++
@@ -2902,7 +2906,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    if tls_ok {\n" ++
         "        score += 4;\n" ++
         "    }\n\n" ++
-        "    score\n" ++
+        "    return score;\n" ++
         "}\n";
 
     try verifyNativeHostDevAndRelease(
@@ -2943,7 +2947,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    if mtx.try_lock() {\n" ++
         "        mtx.unlock();\n" ++
         "    }\n" ++
-        "    ch.try_send(7) == .Ok(())\n" ++
+        "    return ch.try_send(7) == .Ok(());\n" ++
         "}\n\n" ++
         "pub fn clean_linear_consume(\n" ++
         "    tcp: own TcpStream,\n" ++
@@ -2961,10 +2965,10 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    var boxed = Vec[u8].with_capacity(32_768_usize);\n" ++
         "    boxed.push(key.as_bytes()[0]);\n" ++
         "    yield_now().await;\n" ++
-        "    task_group(|grp| {\n" ++
+        "    return task_group(|grp| {\n" ++
         "        let child_h = grp.spawn(own async { 41_i32 });\n" ++
-        "        child_h.join().await + (boxed.len() as i32)\n" ++
-        "    }).await\n" ++
+        "        child_h.join().await + (boxed.len() as% i32)\n" ++
+        "    }).await;\n" ++
         "}\n";
 
     try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", valid_baseline_src);
@@ -3016,11 +3020,11 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         .{
             .label = "e0304_leak_tcp_across_try_early_return",
             .source = "use cx/io.IoError;\nuse cx/net.TcpStream;\n" ++
-                "fn fallible_op(): i32!IoError { .Err(IoError.from_kind(.Other, op: .Read)) }\n" ++
+                "fn fallible_op(): i32!IoError { return .Err(IoError.from_kind(.Other, op: .Read)); }\n" ++
                 "pub fn leak_on_try(stream: own TcpStream): i32!IoError {\n" ++
                 "    let code: i32 = fallible_op()?;\n" ++
                 "    stream.close();\n" ++
-                "    .Ok(code)\n" ++
+                "    return .Ok(code);\n" ++
                 "}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
@@ -3034,7 +3038,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
                 "        let h = grp.spawn(own async { 9_i32 });\n" ++
                 "        h\n" ++
                 "    }).await;\n" ++
-                "    escaped.join().await\n" ++
+                "    return escaped.join().await;\n" ++
                 "}\n",
             .expected = .e0309_concurrent_exclusivity_or_escape,
             .alt_expected = .e0306_region_escape_violation,
@@ -3045,12 +3049,12 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .source = "use cx/async.task_group;\n" ++
                 "pub async fn race_borrow(): i32 {\n" ++
                 "    var counter: i32 = 0;\n" ++
-                "    task_group(|grp| {\n" ++
+                "    return task_group(|grp| {\n" ++
                 "        let h = grp.spawn(async { counter += 1; });\n" ++
                 "        counter += 2;\n" ++
                 "        h.join().await;\n" ++
                 "        counter\n" ++
-                "    }).await\n" ++
+                "    }).await;\n" ++
                 "}\n",
             .expected = .e0309_concurrent_exclusivity_or_escape,
             .needs_module_compile = true,
@@ -3063,7 +3067,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
                 "pub async fn jumbo_frame(): u8 {\n" ++
                 "    let jumbo: [u8; 20_000] = [3_u8; 20_000];\n" ++
                 "    yield_now().await;\n" ++
-                "    jumbo[0]\n" ++
+                "    return jumbo[0];\n" ++
                 "}\n",
             .expected = .e0317_async_inline_frame_exceeded,
             .needs_module_compile = true,
@@ -3072,7 +3076,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .label = "e0317_unboxed_recursive_async_fn_cycle",
             .source = "pub async fn rec_coro(depth: i32): i32 {\n" ++
                 "    if depth <= 0 { return 0; }\n" ++
-                "    rec_coro(depth - 1).await\n" ++
+                "    return rec_coro(depth - 1).await;\n" ++
                 "}\n",
             .expected = .e0317_async_inline_frame_exceeded,
             .needs_module_compile = true,
@@ -3105,7 +3109,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .source = "use cx/crypto.Key32;\nuse cx/str.String;\n" ++
                 "pub fn leak_key_fmt(): String {\n" ++
                 "    let secret = Key32.from_bytes([0x42_u8; 32]);\n" ++
-                "    f\"{secret:?}\"\n" ++
+                "    return f\"{secret:?}\";\n" ++
                 "}\n",
             .expected = .e0431_invalid_format_specifier,
         },
@@ -3114,7 +3118,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .source = "use cx/crypto.Ed25519SigningKey;\nuse cx/str.String;\n" ++
                 "pub fn leak_ed_fmt(): String {\n" ++
                 "    let secret = Ed25519SigningKey.from_seed([0x24_u8; 32]);\n" ++
-                "    f\"{secret:?}\"\n" ++
+                "    return f\"{secret:?}\";\n" ++
                 "}\n",
             .expected = .e0431_invalid_format_specifier,
         },
@@ -3151,7 +3155,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .label = "e0403_unresolved_method_on_struct_bounded_type_param",
             .source = "use cx/io.{IoError, Writer};\n" ++
                 "pub fn broken_writer_bound[W: Writer](sink: &mut W): unit!IoError {\n" ++
-                "    sink.write_all(b\"x\")\n" ++
+                "    return sink.write_all(b\"x\");\n" ++
                 "}\n",
             .expected = .e0403_unresolved_symbol,
         },
@@ -3213,7 +3217,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             .source = "use cx/crypto.csprng;\n" ++
                 "pub fn unauthorized_rng(): bool {\n" ++
                 "    var out: [u8; 16] = [0; 16];\n" ++
-                "    csprng.fill(&mut out) == .Ok(())\n" ++
+                "    return csprng.fill(&mut out) == .Ok(());\n" ++
                 "}\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .entropy = true }).asBits(),
         },
@@ -3299,7 +3303,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    var out_c: [u8; 4] = [0; 4];\n" ++
         "    if decode_chunked_step(&mut dec, b\"0\\r\\n\\r\\n\", &mut out_c) is .Ok(_) {}\n" ++
         "    if parse_url(\"https://corex.dev/\") is .Ok(_) {}\n" ++
-        "    0\n" ++
+        "    return 0;\n" ++
         "}\n";
 
     for (FIVE_TARGET_MATRIX) |target_spec| {
@@ -3416,31 +3420,11 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    /| Ten 64-bit words (`80` bytes total; lanes `8..9` span bytes `64..79`).\n" ++
         "    words: [u64; 10],\n" ++
         "}\n\n" ++
-        "/| Typed C-ABI `ReactorVTable` overlay intercepting HTTP client socket I/O in memory.\n" ++
-        "@repr(C)\n" ++
-        "struct MockHttpReactorVTable {\n" ++
-        "    /| Monotonic nanosecond clock hook (`slot 0`).\n" ++
-        "    monotonic_ns: (extern \"C\" fn(*mut opaque): u64)?,\n" ++
-        "    /| Wall-clock Unix epoch nanosecond hook (`slot 1`).\n" ++
-        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque): i64)?,\n" ++
-        "    /| Deterministic PRNG byte-fill hook (`slot 2`).\n" ++
-        "    fill_rng: (extern \"C\" fn(*mut opaque, *mut u8, usize): i32)?,\n" ++
-        "    /| Simulated socket/stream submission hook (`slot 3`).\n" ++
-        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission): i64)?,\n" ++
-        "    /| Unused `cancel_io` slot (`slot 4`).\n" ++
-        "    cancel_io: usize,\n" ++
-        "    /| Unused `poll_or_park` slot (`slot 5`).\n" ++
-        "    poll_or_park: usize,\n" ++
-        "    /| Unused `yield_task` slot (`slot 6`).\n" ++
-        "    yield_task: usize,\n" ++
-        "    /| Unused `buggify_gate` slot (`slot 7`).\n" ++
-        "    buggify_gate: usize,\n" ++
-        "}\n\n" ++
         "/| In-memory HTTP wire response cursor driving `Client.get` + `Response.read_body_bounded` across 4 tiers.\n" ++
         "@repr(C)\n" ++
         "struct MockHttpWireState {\n" ++
         "    /| Embedded 8-word C-ABI reactor vtable.\n" ++
-        "    vtable: MockHttpReactorVTable,\n" ++
+        "    vtable: ReactorVTable,\n" ++
         "    /| Virtual monotonic nanosecond timestamp.\n" ++
         "    mono_ns: u64,\n" ++
         "    /| Pointer to active wire response bytes served on `SIM_OP_READ`.\n" ++
@@ -3453,17 +3437,17 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| C-ABI `monotonic_ns` hook for `MockHttpWireState`.\n" ++
         "extern \"C\" fn mock_http_mono_ns(ctx_raw: *mut opaque): u64 {\n" ++
-        "    let state_ptr = ctx_raw as *MockHttpWireState;\n" ++
+        "    let state_ptr = ctx_raw.cast[MockHttpWireState]();\n" ++
         "    if state_ptr.is_null() {\n" ++
         "        return 1_000_000_000_u64;\n" ++
         "    }\n" ++
-        "    unsafe {\n" ++
+        "    return unsafe {\n" ++
         "        state_ptr.*.mono_ns\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "/| C-ABI `submit_io` hook serving scripted HTTP wire bytes followed by deterministic `0`-byte EOF.\n" ++
         "extern \"C\" fn mock_http_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {\n" ++
-        "    let state_ptr = ctx_raw as *mut MockHttpWireState;\n" ++
+        "    let state_ptr = ctx_raw.cast[MockHttpWireState]();\n" ++
         "    if state_ptr.is_null() {\n" ++
         "        return SIM_UNHANDLED_SENTINEL;\n" ++
         "    }\n" ++
@@ -3476,7 +3460,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    let sub_val: IoSubmission = unsafe {\n" ++
         "        sub_ptr.*\n" ++
         "    };\n" ++
-        "    match sub_val.kind {\n" ++
+        "    return match sub_val.kind {\n" ++
         "        SIM_OP_SLEEP_NS => {\n" ++
         "            state_ref.mono_ns +|= sub_val.offset_or_ns;\n" ++
         "            0_i64\n" ++
@@ -3504,10 +3488,10 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "                );\n" ++
         "            }\n" ++
         "            state_ref.read_off +%= step_n;\n" ++
-        "            step_n as i64\n" ++
+        "            step_n as% i64\n" ++
         "        },\n" ++
         "        _ => SIM_UNHANDLED_SENTINEL,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "/| [1] Verifies `128 B` `Simd[u64, 16]` `@simd_xor`, `@simd_eq`, `@simd_rotl`, and `@simd_shr` across all 16 lanes.\n" ++
         "fn is_simd_u64x16_parity_ok(): bool {\n" ++
@@ -3538,14 +3522,14 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "        }\n" ++
         "        check_i += 1_usize;\n" ++
         "    }\n" ++
-        "    rotated[8] != 0_u64 and rotated[15] != 0_u64\n" ++
+        "    return rotated[8] != 0_u64 and rotated[15] != 0_u64;\n" ++
         "}\n\n" ++
         "/| [2] Verifies `TaskGroup.for_each_chunk_mut` returning `.Err(LargeChunkErr)` (`80 B > 64 B`).\n" ++
         "fn is_large_chunk_err_ok(): bool {\n" ++
         "    if @size_of[LargeChunkErr]() != 80_usize {\n" ++
         "        return false;\n" ++
         "    }\n" ++
-        "    block_on(\n" ++
+        "    return block_on(\n" ++
         "        async {\n" ++
         "            var data: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];\n" ++
         "            let data_slice: &mut [u64] = &mut data;\n" ++
@@ -3592,19 +3576,19 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "                .Ok(_) => false,\n" ++
         "            }\n" ++
         "        },\n" ++
-        "    )\n" ++
+        "    );\n" ++
         "}\n\n" ++
         "/| Appends DER length bytes (`< 65,536`) to `out`.\n" ++
         "fn push_der_len(out: &mut Vec[u8], len_val: usize, /) {\n" ++
         "    if len_val < 128_usize {\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else if len_val < 256_usize {\n" ++
         "        out.push(0x81_u8);\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else {\n" ++
         "        out.push(0x82_u8);\n" ++
-        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as u8);\n" ++
-        "        out.push((len_val & 0xFF_usize) as u8);\n" ++
+        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as% u8);\n" ++
+        "        out.push((len_val & 0xFF_usize) as% u8);\n" ++
         "    }\n" ++
         "}\n\n" ++
         "/| Wraps `content` inside a DER TLV `[tag, len, content…]` appended to `out`.\n" ++
@@ -3624,7 +3608,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    push_der_tlv(&mut name_seq, 0x31_u8, rdn_set.as_slice());\n" ++
         "    var outer = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut outer, 0x30_u8, name_seq.as_slice());\n" ++
-        "    own outer\n" ++
+        "    return own outer;\n" ++
         "}\n\n" ++
         "/| Builds a signed Ed25519 X.509v3 certificate with configurable `keyUsage`, `SKI`, and `AKI`.\n" ++
         "fn build_ku_ski_aki_cert(\n" ++
@@ -3731,7 +3715,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    push_der_tlv(&mut cert_inner, 0x03_u8, sig_bits.as_slice());\n\n" ++
         "    var full_cert = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut full_cert, 0x30_u8, cert_inner.as_slice());\n" ++
-        "    own full_cert\n" ++
+        "    return own full_cert;\n" ++
         "}\n\n" ++
         "/| [3] Verifies leaf `keyUsage.digitalSignature` enforcement and `AKI` -> `SKI` binding / criticality.\n" ++
         "fn is_x509_ku_and_aki_ski_ok(): bool {\n" ++
@@ -3803,7 +3787,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    let chain_bad_root: [&[u8]; 1] = [leaf_bad_root_aki.as_slice()];\n" ++
         "    let chain_crit_ski: [&[u8]; 2] = [leaf_crit_ski.as_slice(), inter_ok.as_slice()];\n" ++
         "    let chain_crit_aki: [&[u8]; 2] = [leaf_crit_aki.as_slice(), inter_ok.as_slice()];\n\n" ++
-        "    verify_x509_chain(&chain_ok, \"api.example.com\", &roots_both, now_ts) == .Ok(())\n" ++
+        "    return verify_x509_chain(&chain_ok, \"api.example.com\", &roots_both, now_ts) == .Ok(())\n" ++
         "        and verify_x509_chain(&chain_ok, \"api.example.com\", &roots_only_a, now_ts) == .Err(.CertUntrustedRoot)\n" ++
         "        and verify_x509_chain(&chain_enc, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
         "        and verify_x509_chain(&chain_cs, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
@@ -3811,28 +3795,23 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "        and verify_x509_chain(&chain_bad_root, \"api.example.com\", &roots_only_b, now_ts) == .Err(.CertUntrustedRoot)\n" ++
         "        and verify_x509_chain(&chain_bad_root, \"api.example.com\", &roots_both, now_ts) == .Err(.CertSignatureInvalid)\n" ++
         "        and verify_x509_chain(&chain_crit_ski, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
-        "        and verify_x509_chain(&chain_crit_aki, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_crit_aki, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot);\n" ++
         "}\n\n" ++
         "/| [4] Verifies `Response.read_body_bounded` caps upfront `Content-Length` pre-allocation (`CWE-789`).\n" ++
         "fn is_http_cl_prealloc_cap_ok(): bool {\n" ++
         "    let spoof_wire: &[u8] = b\"HTTP/1.1 200 OK\\r\\nContent-Length: 50000000\\r\\n\\r\\n\";\n" ++
         "    var mock = MockHttpWireState {\n" ++
-        "        vtable: MockHttpReactorVTable {\n" ++
+        "        vtable: ReactorVTable {\n" ++
         "            monotonic_ns: .Some(mock_http_mono_ns),\n" ++
-        "            wall_epoch_ns: .None,\n" ++
-        "            fill_rng: .None,\n" ++
         "            submit_io: .Some(mock_http_submit_io),\n" ++
-        "            cancel_io: 0_usize,\n" ++
-        "            poll_or_park: 0_usize,\n" ++
-        "            yield_task: 0_usize,\n" ++
-        "            buggify_gate: 0_usize,\n" ++
+        "            ..\n" ++
         "        },\n" ++
         "        mono_ns: 1_000_000_000_u64,\n" ++
         "        wire_ptr: spoof_wire.as_ptr(),\n" ++
         "        wire_len: spoof_wire.len(),\n" ++
         "        read_off: 0_usize,\n" ++
         "    };\n" ++
-        "    let reactor_handle = Reactor { vtable: (&raw mock.vtable) as *ReactorVTable };\n" ++
+        "    let reactor_handle = Reactor { vtable: &raw mock.vtable };\n" ++
         "    let reactor_ctx = ReactorCtx { state: (&raw mut mock) as *mut opaque };\n\n" ++
         "    let spoof_eof_ok: bool = with context.reactor = reactor_handle {\n" ++
         "        with context.reactor_ctx = reactor_ctx {\n" ++
@@ -3870,15 +3849,15 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    full_70k.extend_from_slice(hdr_70k);\n" ++
         "    var b_idx: usize = 0;\n" ++
         "    while b_idx < 70_000_usize {\n" ++
-        "        full_70k.push(((b_idx *% 31_usize) & 0xFF_usize) as u8);\n" ++
+        "        full_70k.push(((b_idx *% 31_usize) & 0xFF_usize) as% u8);\n" ++
         "        b_idx += 1_usize;\n" ++
         "    }\n" ++
         "    mock.wire_ptr = full_70k.as_slice().as_ptr();\n" ++
         "    mock.wire_len = full_70k.len();\n" ++
         "    mock.read_off = 0_usize;\n\n" ++
-        "    let reactor_handle2 = Reactor { vtable: (&raw mock.vtable) as *ReactorVTable };\n" ++
+        "    let reactor_handle2 = Reactor { vtable: &raw mock.vtable };\n" ++
         "    let reactor_ctx2 = ReactorCtx { state: (&raw mut mock) as *mut opaque };\n" ++
-        "    with context.reactor = reactor_handle2 {\n" ++
+        "    return with context.reactor = reactor_handle2 {\n" ++
         "        with context.reactor_ctx = reactor_ctx2 {\n" ++
         "            block_on(\n" ++
         "                async {\n" ++
@@ -3895,11 +3874,11 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "                        catch return false;\n" ++
         "                    body_bytes.len() == 70_000_usize\n" ++
         "                        and body_bytes[0] == 0_u8\n" ++
-        "                        and body_bytes[69_999] == (((69_999_usize *% 31_usize) & 0xFF_usize) as u8)\n" ++
+        "                        and body_bytes[69_999] == (((69_999_usize *% 31_usize) & 0xFF_usize) as% u8)\n" ++
         "                },\n" ++
         "            )\n" ++
         "        }\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Runs all four `STD-03` security and parity regression checks, returning `15` (`1 | 2 | 4 | 8`).\n" ++
@@ -3917,13 +3896,13 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    if is_http_cl_prealloc_cap_ok() {\n" ++
         "        mask |= 8;\n" ++
         "    }\n" ++
-        "    mask\n" ++
+        "    return mask;\n" ++
         "}\n";
 
     const regression_app_src =
         "use cx/std03_probe;\n\n" ++
         "pub fn main(): i32 {\n" ++
-        "    std03_probe.run_std03_regressions()\n" ++
+        "    return std03_probe.run_std03_regressions();\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(

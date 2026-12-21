@@ -325,7 +325,7 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn has_leading_zero_octet(text: str, /): bool {\n" ++
         "    let raw: &[u8] = text.as_bytes();\n" ++
@@ -340,7 +340,7 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "        }\n" ++
         "        pos += 1_usize;\n" ++
         "    }\n" ++
-        "    false\n" ++
+        "    return false;\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x57D0_3F01_A11CE001_u64;\n\n" ++
@@ -349,14 +349,14 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "    while round < 160_usize {\n" ++
         "        let r0: u64 = next_rng(&mut rng);\n" ++
         "        let v4 = Ipv4Addr.new(\n" ++
-        "            (r0 & 0xFF_u64) as u8,\n" ++
-        "            ((r0 >> 8_u64) & 0xFF_u64) as u8,\n" ++
-        "            ((r0 >> 16_u64) & 0xFF_u64) as u8,\n" ++
-        "            ((r0 >> 24_u64) & 0xFF_u64) as u8,\n" ++
+        "            (r0 & 0xFF_u64) as% u8,\n" ++
+        "            ((r0 >> 8_u64) & 0xFF_u64) as% u8,\n" ++
+        "            ((r0 >> 16_u64) & 0xFF_u64) as% u8,\n" ++
+        "            ((r0 >> 24_u64) & 0xFF_u64) as% u8,\n" ++
         "        );\n" ++
         "        let v4_str: String = f\"{v4}\";\n" ++
         "        if Ipv4Addr.parse(v4_str.as_str()) != .Ok(v4) { return 10; }\n" ++
-        "        let port_val = ((r0 >> 32_u64) & 0xFFFF_u64) as u16;\n" ++
+        "        let port_val = ((r0 >> 32_u64) & 0xFFFF_u64) as% u16;\n" ++
         "        let sa4: SocketAddr = .V4(SocketAddrV4.new(v4, port_val));\n" ++
         "        let sa4_str: String = f\"{sa4}\";\n" ++
         "        if SocketAddr.parse(sa4_str.as_str()) != .Ok(sa4) { return 11; }\n\n" ++
@@ -364,7 +364,7 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "        var s_i: usize = 0;\n" ++
         "        while s_i < 8_usize {\n" ++
         "            let rw: u64 = next_rng(&mut rng);\n" ++
-        "            segs[s_i] = if (rw & 3_u64) == 0_u64 => 0_u16 else (rw & 0xFFFF_u64) as u16;\n" ++
+        "            segs[s_i] = if (rw & 3_u64) == 0_u64 => 0_u16 else (rw & 0xFFFF_u64) as% u16;\n" ++
         "            s_i += 1_usize;\n" ++
         "        }\n" ++
         "        let v6 = Ipv6Addr { segments: segs };\n" ++
@@ -392,16 +392,16 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "        let base_str: str = seeds[m_idx % seeds.len()];\n" ++
         "        var buf = Vec[u8].new();\n" ++
         "        buf.extend_from_slice(base_str.as_bytes());\n" ++
-        "        let mut_cnt: usize = ((next_rng(&mut rng) % 4_u64) as usize) +% 1_usize;\n" ++
+        "        let mut_cnt: usize = ((next_rng(&mut rng) % 4_u64) as% usize) +% 1_usize;\n" ++
         "        var k: usize = 0;\n" ++
         "        while k < mut_cnt {\n" ++
         "            let op: u64 = next_rng(&mut rng) % 3_u64;\n" ++
         "            if op == 0_u64 and not buf.is_empty() {\n" ++
-        "                let pos = (next_rng(&mut rng) as usize) % buf.len();\n" ++
-        "                let ch_idx = (next_rng(&mut rng) as usize) % alphabet.len();\n" ++
+        "                let pos = (next_rng(&mut rng) as% usize) % buf.len();\n" ++
+        "                let ch_idx = (next_rng(&mut rng) as% usize) % alphabet.len();\n" ++
         "                buf.as_mut_slice()[pos] = alphabet[ch_idx];\n" ++
         "            } else if op == 1_u64 and buf.len() < 64_usize {\n" ++
-        "                let ch_idx = (next_rng(&mut rng) as usize) % alphabet.len();\n" ++
+        "                let ch_idx = (next_rng(&mut rng) as% usize) % alphabet.len();\n" ++
         "                buf.push(alphabet[ch_idx]);\n" ++
         "            } else if not buf.is_empty() {\n" ++
         "                _ = buf.pop();\n" ++
@@ -426,7 +426,7 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "        }\n" ++
         "        m_idx += 1_usize;\n" ++
         "    }\n" ++
-        "    61\n" ++
+        "    return 61;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -450,18 +450,18 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn push_der_len(out: &mut Vec[u8], len_val: usize) {\n" ++
         "    if len_val < 128_usize {\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else if len_val < 256_usize {\n" ++
         "        out.push(0x81_u8);\n" ++
-        "        out.push(len_val as u8);\n" ++
+        "        out.push(len_val as% u8);\n" ++
         "    } else {\n" ++
         "        out.push(0x82_u8);\n" ++
-        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as u8);\n" ++
-        "        out.push((len_val & 0xFF_usize) as u8);\n" ++
+        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as% u8);\n" ++
+        "        out.push((len_val & 0xFF_usize) as% u8);\n" ++
         "    }\n" ++
         "}\n\n" ++
         "fn push_der_tlv(out: &mut Vec[u8], tag: u8, content: &[u8]) {\n" ++
@@ -479,7 +479,7 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    push_der_tlv(&mut set_v, 0x31_u8, rdn.as_slice());\n" ++
         "    var seq = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut seq, 0x30_u8, set_v.as_slice());\n" ++
-        "    own seq\n" ++
+        "    return own seq;\n" ++
         "}\n\n" ++
         "fn build_seed_cert(\n" ++
         "    serial: u8,\n" ++
@@ -541,7 +541,7 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    push_der_tlv(&mut cert_in, 0x03_u8, sig_b.as_slice());\n" ++
         "    var cert_out = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut cert_out, 0x30_u8, cert_in.as_slice());\n" ++
-        "    own cert_out\n" ++
+        "    return own cert_out;\n" ++
         "}\n\n" ++
         "fn run_x509_fuzz_rounds(round_count: usize, /): i32 {\n" ++
         "    var rng = 0x57D0_3F02_CE87_9902_u64;\n" ++
@@ -568,16 +568,16 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "        let mode: u64 = next_rng(&mut rng) % 4_u64;\n" ++
         "        match mode {\n" ++
         "            0_u64 => {\n" ++
-        "                let cut = (next_rng(&mut rng) as usize) % mut_leaf.len();\n" ++
+        "                let cut = (next_rng(&mut rng) as% usize) % mut_leaf.len();\n" ++
         "                mut_leaf.truncate(cut);\n" ++
         "            },\n" ++
         "            1_u64 => {\n" ++
-        "                let pos = (next_rng(&mut rng) as usize) % mut_leaf.len();\n" ++
-        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as u8) & 7_u8);\n" ++
+        "                let pos = (next_rng(&mut rng) as% usize) % mut_leaf.len();\n" ++
+        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as% u8) & 7_u8);\n" ++
         "                mut_leaf.as_mut_slice()[pos] ^= bit;\n" ++
         "            },\n" ++
         "            2_u64 => {\n" ++
-        "                let pos = (next_rng(&mut rng) as usize) % mut_leaf.len();\n" ++
+        "                let pos = (next_rng(&mut rng) as% usize) % mut_leaf.len();\n" ++
         "                mut_leaf.as_mut_slice()[pos] = if (iter & 1_usize) == 0_usize => 0x80_u8 else 0xFF_u8;\n" ++
         "            },\n" ++
         "            _ => {\n" ++
@@ -593,13 +593,13 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "        tmp_bundle.add_der(mut_leaf.as_slice()) catch {};\n" ++
         "        iter += 1_usize;\n" ++
         "    }\n" ++
-        "    62\n" ++
+        "    return 62;\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
-        "    run_x509_fuzz_rounds(12_usize)\n" ++
+        "    return run_x509_fuzz_rounds(12_usize);\n" ++
         "}\n\n" ++
         "pub fn run_fuzz_native(): i32 {\n" ++
-        "    run_x509_fuzz_rounds(256_usize)\n" ++
+        "    return run_x509_fuzz_rounds(256_usize);\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -640,7 +640,7 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn append_hex_usize(out: &mut Vec[u8], val: usize) {\n" ++
         "    let digits = b\"0123456789abcdef\";\n" ++
@@ -675,16 +675,16 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "    while h_iter < 300_usize {\n" ++
         "        var raw = Vec[u8].new();\n" ++
         "        raw.extend_from_slice(head_seeds[h_iter % 4_usize]);\n" ++
-        "        let edits: usize = ((next_rng(&mut rng) % 4_u64) as usize) +% 1_usize;\n" ++
+        "        let edits: usize = ((next_rng(&mut rng) % 4_u64) as% usize) +% 1_usize;\n" ++
         "        var e_i: usize = 0;\n" ++
         "        while e_i < edits {\n" ++
         "            let act: u64 = next_rng(&mut rng) % 3_u64;\n" ++
         "            if act == 0_u64 and not raw.is_empty() {\n" ++
-        "                let p_idx = (next_rng(&mut rng) as usize) % raw.len();\n" ++
-        "                let c_idx = (next_rng(&mut rng) as usize) % hdr_bytes_pool.len();\n" ++
+        "                let p_idx = (next_rng(&mut rng) as% usize) % raw.len();\n" ++
+        "                let c_idx = (next_rng(&mut rng) as% usize) % hdr_bytes_pool.len();\n" ++
         "                raw.as_mut_slice()[p_idx] = hdr_bytes_pool[c_idx];\n" ++
         "            } else if act == 1_u64 and not raw.is_empty() {\n" ++
-        "                let cut = (next_rng(&mut rng) as usize) % raw.len();\n" ++
+        "                let cut = (next_rng(&mut rng) as% usize) % raw.len();\n" ++
         "                raw.truncate(cut);\n" ++
         "            } else {\n" ++
         "                raw.extend_from_slice(b\"\\r\\nX-Dup: 1\");\n" ++
@@ -716,16 +716,16 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "    while c_iter < 150_usize {\n" ++
         "        var expected = Vec[u8].new();\n" ++
         "        var wire = Vec[u8].new();\n" ++
-        "        let seg_cnt: usize = ((next_rng(&mut rng) % 5_u64) as usize) +% 1_usize;\n" ++
+        "        let seg_cnt: usize = ((next_rng(&mut rng) % 5_u64) as% usize) +% 1_usize;\n" ++
         "        var s_i: usize = 0;\n" ++
         "        while s_i < seg_cnt {\n" ++
-        "            let seg_len: usize = ((next_rng(&mut rng) % 29_u64) as usize) +% 1_usize;\n" ++
+        "            let seg_len: usize = ((next_rng(&mut rng) % 29_u64) as% usize) +% 1_usize;\n" ++
         "            append_hex_usize(&mut wire, seg_len);\n" ++
         "            if (s_i & 1_usize) == 1_usize { wire.extend_from_slice(b\";k=v\"); }\n" ++
         "            wire.extend_from_slice(b\"\\r\\n\");\n" ++
         "            var b_i: usize = 0;\n" ++
         "            while b_i < seg_len {\n" ++
-        "                let byte_v = (next_rng(&mut rng) & 0xFF_u64) as u8;\n" ++
+        "                let byte_v = (next_rng(&mut rng) & 0xFF_u64) as% u8;\n" ++
         "                expected.push(byte_v);\n" ++
         "                wire.push(byte_v);\n" ++
         "                b_i += 1_usize;\n" ++
@@ -740,7 +740,7 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "        var r_off: usize = 0;\n" ++
         "        var finished = false;\n" ++
         "        while r_off < wire.len() and not finished {\n" ++
-        "            let step_in: usize = ((next_rng(&mut rng) % 7_u64) as usize) +% 1_usize;\n" ++
+        "            let step_in: usize = ((next_rng(&mut rng) % 7_u64) as% usize) +% 1_usize;\n" ++
         "            let end_in: usize = if r_off +% step_in < wire.len() => r_off +% step_in else wire.len();\n" ++
         "            let (cons, prod, done) = decode_chunked_step(\n" ++
         "                &mut dec, wire.as_slice()[r_off..end_in], &mut dst_win,\n" ++
@@ -755,8 +755,8 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "        // Mutate `wire` adversarially and assert zero panics/hangs:\n" ++
         "        var bad_wire = Vec[u8].new();\n" ++
         "        bad_wire.extend_from_slice(wire.as_slice());\n" ++
-        "        let m_pos = (next_rng(&mut rng) as usize) % bad_wire.len();\n" ++
-        "        bad_wire.as_mut_slice()[m_pos] ^= ((next_rng(&mut rng) % 255_u64) as u8) +% 1_u8;\n" ++
+        "        let m_pos = (next_rng(&mut rng) as% usize) % bad_wire.len();\n" ++
+        "        bad_wire.as_mut_slice()[m_pos] ^= ((next_rng(&mut rng) % 255_u64) as% u8) +% 1_u8;\n" ++
         "        var bad_dec = ChunkDecoder.new();\n" ++
         "        var guard_steps: usize = 0;\n" ++
         "        var b_off: usize = 0;\n" ++
@@ -787,8 +787,8 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "        var u_buf = Vec[u8].new();\n" ++
         "        u_buf.extend_from_slice(url_seeds[u_iter % url_seeds.len()].as_bytes());\n" ++
         "        if not u_buf.is_empty() {\n" ++
-        "            let pos = (next_rng(&mut rng) as usize) % u_buf.len();\n" ++
-        "            let ch = url_chars[(next_rng(&mut rng) as usize) % url_chars.len()];\n" ++
+        "            let pos = (next_rng(&mut rng) as% usize) % u_buf.len();\n" ++
+        "            let ch = url_chars[(next_rng(&mut rng) as% usize) % url_chars.len()];\n" ++
         "            u_buf.as_mut_slice()[pos] = ch;\n" ++
         "        }\n" ++
         "        if from_utf8(u_buf.as_slice()) is .Ok(u_str) {\n" ++
@@ -802,7 +802,7 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "        }\n" ++
         "        u_iter += 1_usize;\n" ++
         "    }\n" ++
-        "    63\n" ++
+        "    return 63;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(
@@ -825,7 +825,7 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    z_val ^ (z_val >> 31_u64)\n" ++
+        "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn is_stream_verified(payload: &[u8], obao: &[u8], root: [u8; 32]): bool {\n" ++
         "    var ver = blake3.BaoVerifier.new(obao, root) catch return false;\n" ++
@@ -860,7 +860,7 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "            off += take;\n" ++
         "        }\n" ++
         "    }\n" ++
-        "    (ver.finish(obao) catch return false) == (payload.len() as u64)\n" ++
+        "    return (ver.finish(obao) catch return false) == (payload.len() as u64);\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x57D0_3F04_BA00_7704_u64;\n" ++
@@ -871,7 +871,7 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "        var data = Vec[u8].with_capacity(sz);\n" ++
         "        var b_i: usize = 0;\n" ++
         "        while b_i < sz {\n" ++
-        "            data.push((next_rng(&mut rng) & 0xFF_u64) as u8);\n" ++
+        "            data.push((next_rng(&mut rng) & 0xFF_u64) as% u8);\n" ++
         "            b_i += 1_usize;\n" ++
         "        }\n" ++
         "        var obao = Vec[u8].new();\n" ++
@@ -888,15 +888,15 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "            mut_data.extend_from_slice(data.as_slice());\n" ++
         "            let kind: u64 = next_rng(&mut rng) % 4_u64;\n" ++
         "            if kind == 0_u64 and not mut_obao.is_empty() {\n" ++
-        "                let pos = (next_rng(&mut rng) as usize) % mut_obao.len();\n" ++
-        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as u8) & 7_u8);\n" ++
+        "                let pos = (next_rng(&mut rng) as% usize) % mut_obao.len();\n" ++
+        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as% u8) & 7_u8);\n" ++
         "                mut_obao.as_mut_slice()[pos] ^= bit;\n" ++
         "            } else if kind == 1_u64 and not mut_data.is_empty() {\n" ++
-        "                let pos = (next_rng(&mut rng) as usize) % mut_data.len();\n" ++
-        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as u8) & 7_u8);\n" ++
+        "                let pos = (next_rng(&mut rng) as% usize) % mut_data.len();\n" ++
+        "                let bit: u8 = 1_u8 << (((next_rng(&mut rng) % 8_u64) as% u8) & 7_u8);\n" ++
         "                mut_data.as_mut_slice()[pos] ^= bit;\n" ++
         "            } else if kind == 2_u64 {\n" ++
-        "                let cut = (next_rng(&mut rng) as usize) % mut_obao.len();\n" ++
+        "                let cut = (next_rng(&mut rng) as% usize) % mut_obao.len();\n" ++
         "                mut_obao.truncate(cut);\n" ++
         "            } else {\n" ++
         "                mut_obao.push(0xAA_u8);\n" ++
@@ -908,7 +908,7 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "        }\n" ++
         "        s_idx += 1_usize;\n" ++
         "    }\n" ++
-        "    64\n" ++
+        "    return 64;\n" ++
         "}\n";
 
     try runFuzzProbeFourTier(

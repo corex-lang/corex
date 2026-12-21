@@ -5,6 +5,8 @@
    │                 ^^^^^^^^^^^^^ not found in this scope; did you mean `packet_length`?
    │
    ├╴ help: replace with `packet_length`
+13 -     let _typo = packet_lenght + 1;
+13 +     let _typo = packet_length + 1;
    ╰───────
 
 ✗ error[E0404]: Bind-Once Type Group `Number` bound to conflicting types `i32` and `i64` (use `any Number` for independent parameters)
@@ -15,11 +17,11 @@
    │
    ╰───────
 
-✗ error[E0405]: cannot mix `distinct` type `UserId` with `u64` without an explicit `as` cast
-   ╭─▸ src/typecheck/phase4_errors.cx:15:26
+✗ error[E0401]: mismatched types: expected `UserId`, found `u64`
+   ╭─▸ src/typecheck/phase4_errors.cx:15:28
    │
 15 │     let _mixed = user_id + raw_id;
-   │                          ^ `distinct` newtypes do not implicitly convert to or from their underlying type
+   │                            ^^^^^^ expected `UserId`, found `u64`
    │
    ╰───────
 
@@ -31,10 +33,19 @@
    │
    ╰───────
 
-✗ error[E0406]: value `8080` violates refinement type `SystemPort (1..=1024)` (expected `1..=1024`)
+✗ error[E0451]: potentially lossy or narrowing conversion `u64` -> `u16` cannot use lossless `as` (`ADR-31A`)
    ╭─▸ src/typecheck/phase4_errors.cx:19:12
    │
-19 │     return 8080;
-   │            ^^^^ value outside refined range `low..=high`
+19 │     return raw_id as u16;
+   │            ^^^^^^^^^^^^^ choose an explicit modal cast (`as?`, `as|`, or `as%`) matching intended overflow/loss behavior
    │
+   ├╴ help: use checked `as?` (returns `T?`)
+19 -     return raw_id as u16;
+19 +     return raw_id as? u16;
+   ├╴ help: use saturating/clamping `as|`
+19 -     return raw_id as u16;
+19 +     return raw_id as| u16;
+   ├╴ help: use modular bit-truncating / lossy rounding `as%`
+19 -     return raw_id as u16;
+19 +     return raw_id as% u16;
    ╰───────

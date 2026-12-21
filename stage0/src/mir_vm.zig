@@ -235,13 +235,26 @@ pub const ComptimeAllocation = struct {
     origin_span: Span = .{ .file_id = .none, .start_byte = 0, .end_byte = 0 },
 };
 
+/// Persistent function target stored in `RodataPool.fn_targets` for `.fn_or_none` relocations (`ADR-26D`).
+pub const RodataFnTarget = struct {
+    /// Target function `DefId` (`.none` for external prototype-only symbols).
+    def_id: DefId,
+    /// Target function `SymbolIndex` (`.none` for synthetic anonymous closures).
+    sym_idx: SymbolIndex,
+};
+
 /// Symbolic relocation inside an immutable promoted `.rodata` `RodataBlob`.
 pub const RodataReloc = extern struct {
     /// Byte offset inside `RodataBlob.bytes` where the pointer resides (`4B`).
     byte_offset: u32,
-    /// Target `.rodata` or `StringInterner` `ComptimeAllocId` (`4B`).
+    /// Target `.rodata`, `StringInterner`, or `RodataPool.fn_targets` `ComptimeAllocId` (`4B`).
     target_alloc: ComptimeAllocId,
+    /// Interior byte offset added to `target_alloc` base address (`4B`, `ADR-26D`).
+    target_byte_offset: u32 = 0,
 };
+
+/// Maximum cumulative UTF-8 byte budget for `ComptimeStrBuilder` and `comptime` string formatting (`16 MiB`, `ADR-26D`).
+pub const MAX_COMPTIME_STR_BYTES: usize = 16 * 1024 * 1024;
 
 /// Deduplicated immutable constant data blob promoted out of `MirVm` (`DR-05` §3.6).
 pub const RodataBlob = struct {
@@ -263,6 +276,8 @@ pub const RodataPool = struct {
     arena: BumpArena,
     /// Indexed `RodataBlob` table (`ComptimeAllocId.fromRodataIndex(idx)`).
     blobs: std.ArrayListUnmanaged(RodataBlob) = .empty,
+    /// Persistent function relocation targets (`ComptimeAllocId.fromFnIndex(idx)` inside `RodataReloc`, `ADR-26D`).
+    fn_targets: std.ArrayListUnmanaged(RodataFnTarget) = .empty,
     /// Map `content_hash -> [blob_indices…]` for $O(1)$ structural deduplication.
     dedup_buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
 
@@ -281,9 +296,25 @@ pub const RodataPool = struct {
             list_ptr.deinit(self.allocator);
         }
         self.dedup_buckets.deinit(self.allocator);
+        self.fn_targets.deinit(self.allocator);
         self.blobs.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    /// Interns `(def_id, sym_idx)` into `fn_targets`, returning its persistent 0-based `RodataFnTarget` index.
+    pub fn internFnTarget(self: *RodataPool, def_id: DefId, sym_idx: SymbolIndex) !u32 {
+        for (self.fn_targets.items, 0..) |existing, target_i| {
+            if (existing.def_id == def_id and existing.sym_idx == sym_idx) {
+                return @intCast(target_i);
+            }
+        }
+        const next_idx: u32 = @intCast(self.fn_targets.items.len);
+        try self.fn_targets.append(self.allocator, .{
+            .def_id = def_id,
+            .sym_idx = sym_idx,
+        });
+        return next_idx;
     }
 
     /// Interns `(bytes, relocs, align_log2)` into `blobs`, deduplicating identical `.rodata` constants.
@@ -302,9 +333,10 @@ pub const RodataPool = struct {
         std.mem.writeInt(u32, &len_buf, @intCast(relocs.len), .little);
         hasher.update(&len_buf);
         for (relocs) |reloc| {
-            var reloc_buf: [8]u8 = undefined;
+            var reloc_buf: [12]u8 = undefined;
             std.mem.writeInt(u32, reloc_buf[0..4], reloc.byte_offset, .little);
             std.mem.writeInt(u32, reloc_buf[4..8], reloc.target_alloc.asInt(), .little);
+            std.mem.writeInt(u32, reloc_buf[8..12], reloc.target_byte_offset, .little);
             hasher.update(&reloc_buf);
         }
         const digest = hasher.final();
@@ -908,7 +940,7 @@ comptime {
     std.debug.assert(@sizeOf(SymbolicPtr) == 8);
     std.debug.assert(@sizeOf(RegSlot) == 8);
     std.debug.assert(@sizeOf(ProvenanceEntry) == 8);
-    std.debug.assert(@sizeOf(RodataReloc) == 8);
+    std.debug.assert(@sizeOf(RodataReloc) == 12);
 }
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -920,12 +952,42 @@ fn isRelocSliceEqual(lhs_slice: []const RodataReloc, rhs_slice: []const RodataRe
     if (lhs_slice.len != rhs_slice.len) return false;
     for (lhs_slice, rhs_slice) |lhs_item, rhs_item| {
         if (lhs_item.byte_offset != rhs_item.byte_offset or
-            lhs_item.target_alloc != rhs_item.target_alloc)
+            lhs_item.target_alloc != rhs_item.target_alloc or
+            lhs_item.target_byte_offset != rhs_item.target_byte_offset)
         {
             return false;
         }
     }
     return true;
+}
+
+/// Returns `true` if `raw_id` is a valid reifiable `InternPool` `TypeId` for `@type_info_id` (`ADR-26C`, `E0523`).
+fn isReifiablePoolTypeId(pool: *const InternPool, raw_id: u32) bool {
+    if (raw_id < TypeId.first_dynamic.toU32()) {
+        const static_ty = TypeId.fromInt(raw_id);
+        if (static_ty.isSizedPrimitive()) return true;
+        if (static_ty == .opaque_ty) return true;
+        return switch (static_ty) {
+            .source_loc_ty, .fmt_spec_ty, .fmt_args_ty, .bencher_ty => true,
+            else => false,
+        };
+    }
+    if (raw_id >= pool.nodes.len) return false;
+    const cand_ty = TypeId.fromInt(raw_id);
+    if (pool.isOutRef(cand_ty)) return false;
+    const node = pool.getNode(cand_ty);
+    if (node.flags.has_error) return false;
+    return switch (node.tag) {
+        .primitive => pool.isTaskGroupType(cand_ty) or pool.isTaskHandleType(cand_ty),
+        .builtin_group,
+        .user_group,
+        .tilde_approx,
+        .trait_ty,
+        .bind_once_group_var,
+        .bind_many_any_var,
+        => false,
+        else => true,
+    };
 }
 
 /// Classifies `raw_ty` into its 3-way `VmValueRepr`.
@@ -973,8 +1035,12 @@ pub fn classifyValueRepr(
     if (pool.isTaskGroupType(ty) or pool.isTaskHandleType(ty)) return .inline_ptr;
     const node = pool.getNode(ty);
     return switch (node.tag) {
-        .ref_ty, .mut_ref_ty => if (pool.isSliceRefType(ty)) .by_value_snapshot else .inline_ptr,
-        .raw_ptr_ty, .fn_ty => .inline_ptr,
+        .ref_ty, .mut_ref_ty => if (pool.isSliceRefType(ty) or pool.isDynTraitPointee(ty))
+            .by_value_snapshot
+        else
+            .inline_ptr,
+        .raw_ptr_ty => if (pool.isDynTraitPointee(ty)) .by_value_snapshot else .inline_ptr,
+        .fn_ty => .inline_ptr,
         .bit_field_ty => classifyValueRepr(
             pool,
             sym_table,
@@ -1486,6 +1552,18 @@ pub const MirVm = struct {
     next_vaddr: u64 = 0x0100_0000,
     /// Lazily initialized host OS descriptor/handle state for `is_oracle_runtime_mode` `core.sys` shims (`STD-02`).
     host_sys_state: ?mir_vm_sys_shim.VmHostSysState = null,
+    /// Active `ComptimeStrBuilder` growable UTF-8 buffers indexed by `buf_handle - 1` (`ADR-26D`).
+    comptime_str_builders: std.ArrayListUnmanaged(std.ArrayListUnmanaged(u8)) = .empty,
+    /// Cumulative UTF-8 bytes allocated across `ComptimeStrBuilder` buffers (`<= MAX_COMPTIME_STR_BYTES`).
+    total_comptime_str_bytes: usize = 0,
+    /// Growable backing buffer for $O(N)$ amortized `out = f"{out}…"` unique-tail `comptime` string appends (`ADR-26D`).
+    tail_str_buf: std.ArrayListUnmanaged(u8) = .empty,
+    /// `init_mask` words backing `tail_str_alloc_id`.
+    tail_str_init_mask: std.ArrayListUnmanaged(u64) = .empty,
+    /// Dedicated `MirVm` allocation slot viewing `tail_str_buf.items` (`ADR-26D`).
+    tail_str_alloc_id: ComptimeAllocId = .none,
+    /// Active logical UTF-8 byte length (excluding trailing NUL) of `tail_str_buf`.
+    tail_str_cur_len: usize = 0,
 
     /// Initializes a `MirVm` instance with reserved slot `0` (`.null_ptr`) in `allocations`.
     pub fn init(
@@ -1590,6 +1668,12 @@ pub const MirVm = struct {
         self.drop_trace.deinit(self.allocator);
         self.vaddr_by_alloc.deinit(self.allocator);
         self.vaddr_spans.deinit(self.allocator);
+        for (self.comptime_str_builders.items) |*sb_buf| {
+            sb_buf.deinit(self.allocator);
+        }
+        self.comptime_str_builders.deinit(self.allocator);
+        self.tail_str_buf.deinit(self.allocator);
+        self.tail_str_init_mask.deinit(self.allocator);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -2507,14 +2591,27 @@ pub const MirVm = struct {
             },
             .rodata_blob => {
                 const blob = self.rodata_pool.getBlob(src_ptr.alloc_id.payloadIndex()).?;
-                const stored_off: u64 = if (ptr_width == 8)
+                var stored_off: u64 = if (ptr_width == 8)
                     std.mem.readInt(u64, blob.bytes[start_off..][0..8], .little)
                 else
                     std.mem.readInt(u32, blob.bytes[start_off..][0..4], .little);
                 var matched_alloc: ?ComptimeAllocId = null;
                 for (blob.relocs) |reloc| {
                     if (reloc.byte_offset == src_ptr.byte_offset) {
-                        matched_alloc = reloc.target_alloc;
+                        var resolved_target = reloc.target_alloc;
+                        if (resolved_target.isFnAddr()) {
+                            const rodata_fn_idx = resolved_target.payloadIndex();
+                            if (rodata_fn_idx < self.rodata_pool.fn_targets.items.len) {
+                                const fn_tgt = self.rodata_pool.fn_targets.items[rodata_fn_idx];
+                                const vm_fn_idx = (try self.tryResolveOrLoadCallable(fn_tgt.def_id, fn_tgt.sym_idx)) orelse
+                                    (ALLOC_PAYLOAD_MASK - 1);
+                                resolved_target = ComptimeAllocId.fromFnIndex(vm_fn_idx);
+                            }
+                        }
+                        matched_alloc = resolved_target;
+                        if (reloc.target_byte_offset != 0) {
+                            stored_off = reloc.target_byte_offset;
+                        }
                         break;
                     }
                 }
@@ -3895,7 +3992,7 @@ pub const MirVm = struct {
             switch (proj.kind) {
                 .deref => {
                     active_downcast = null;
-                    if (!self.pool.isSliceRefType(cur_ty)) {
+                    if (!self.pool.isSliceRefType(cur_ty) and !self.pool.isDynTraitPointee(cur_ty)) {
                         cur_ptr = try self.readPointerAt(
                             cur_ptr,
                             if (is_unaligned) 0 else self.options.target_layout.ptr_align_log2,
@@ -5979,6 +6076,9 @@ pub const MirVm = struct {
                         return self.makeFatSliceSlot(dst_slice_ty, mem_ptr.ptr, arr_len);
                     }
                 }
+                if (self.pool.isDynTraitPointee(res_unwrapped) and src_node.tag == .dyn_trait_ty) {
+                    return self.loadTypedSlotFromMemory(mem_ptr.ptr, res_unwrapped);
+                }
                 if (res_node.tag == .slice_ty or res_node.tag == .soa_slice_ty) {
                     if (src_node.tag == .slice_ty or src_node.tag == .soa_slice_ty) {
                         return .{ .sym_ptr = mem_ptr.ptr };
@@ -6122,6 +6222,12 @@ pub const MirVm = struct {
                     classifyValueRepr(self.pool, self.sym_table, ty, self.options.target_layout) == .by_value_snapshot)
                 {
                     const snap = try self.allocSnapshotForType(ty, true);
+                    if (self.pool.isDynTraitPointee(ty)) {
+                        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                        const ptr_align = self.options.target_layout.ptr_align_log2;
+                        try self.writePointerAt(snap, ptr_align, SymbolicPtr.NULL);
+                        try self.writePointerAt(try self.advanceSymbolicPtr(snap, ptr_width), ptr_align, SymbolicPtr.NULL);
+                    }
                     self.sealSnapshot(snap);
                     return .{ .sym_ptr = snap };
                 }
@@ -7177,6 +7283,62 @@ pub const MirVm = struct {
                 const int_u: u128 = @intFromFloat(trunc_v);
                 return self.makeIntSlot(dst_ty, int_u);
             },
+            .float_to_int_sat_signed => {
+                const float_num: f64 = if (src_ty == .f32_ty) unpackF32Slot(src_slot) else src_slot.scalar_f64;
+                const dst_info = resolveIntInfo(self.pool, dst_ty, self.options.target_layout) orelse
+                    return .{ .scalar_u64 = 0 };
+                if (std.math.isNan(float_num)) {
+                    return self.makeIntSlot(dst_ty, 0);
+                }
+                const min_int: i128 = if (dst_info.bits >= 128)
+                    std.math.minInt(i128)
+                else
+                    -(@as(i128, 1) << @intCast(dst_info.bits - 1));
+                const max_int: i128 = if (dst_info.bits >= 128)
+                    std.math.maxInt(i128)
+                else
+                    (@as(i128, 1) << @intCast(dst_info.bits - 1)) - 1;
+                const min_float: f64 = if (dst_info.bits >= 128)
+                    @floatFromInt(std.math.minInt(i128))
+                else
+                    -@as(f64, @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits - 1)));
+                const max_excl_float: f64 = if (dst_info.bits >= 128)
+                    170141183460469231731687303715884105728.0
+                else
+                    @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits - 1));
+                const trunc_val = @trunc(float_num);
+                const clamped_signed: i128 = if (trunc_val <= min_float)
+                    min_int
+                else if (trunc_val >= max_excl_float)
+                    max_int
+                else
+                    @intFromFloat(trunc_val);
+                return self.makeIntSlot(dst_ty, @bitCast(clamped_signed));
+            },
+            .float_to_int_sat_unsigned => {
+                const float_num: f64 = if (src_ty == .f32_ty) unpackF32Slot(src_slot) else src_slot.scalar_f64;
+                const dst_info = resolveIntInfo(self.pool, dst_ty, self.options.target_layout) orelse
+                    return .{ .scalar_u64 = 0 };
+                if (std.math.isNan(float_num) or float_num <= 0.0) {
+                    return self.makeIntSlot(dst_ty, 0);
+                }
+                const max_uint: u128 = if (dst_info.bits >= 128)
+                    std.math.maxInt(u128)
+                else
+                    (@as(u128, 1) << @intCast(dst_info.bits)) - 1;
+                const max_excl_float: f64 = if (dst_info.bits >= 128)
+                    340282366920938463463374607431768211456.0
+                else
+                    @floatFromInt(@as(u128, 1) << @intCast(dst_info.bits));
+                const trunc_val = @trunc(float_num);
+                const clamped_unsigned: u128 = if (trunc_val <= 0.0)
+                    0
+                else if (trunc_val >= max_excl_float)
+                    max_uint
+                else
+                    @intFromFloat(trunc_val);
+                return self.makeIntSlot(dst_ty, clamped_unsigned);
+            },
             .float_promote => {
                 return .{ .scalar_f64 = canonicalizeF64(unpackF32Slot(src_slot)) };
             },
@@ -7195,6 +7357,19 @@ pub const MirVm = struct {
                     self.pool.getNode(dst_ty).tag == .soa_slice_ty or
                     self.pool.isSliceRefType(dst_ty);
                 const dst_fat_ty = self.pool.getSliceRefInner(dst_ty) orelse dst_ty;
+
+                const src_is_dyn_fat = self.pool.isDynTraitPointee(src_ty);
+                const dst_is_dyn_fat = self.pool.isDynTraitPointee(dst_ty);
+                if (src_is_dyn_fat and dst_is_dyn_fat) {
+                    return src_slot;
+                }
+                if (src_is_dyn_fat and dst_repr == .inline_ptr) {
+                    const data_ptr = try self.readPointerAt(
+                        src_slot.sym_ptr,
+                        self.options.target_layout.ptr_align_log2,
+                    );
+                    return .{ .sym_ptr = data_ptr };
+                }
 
                 if (src_repr == .inline_ptr and dst_repr == .inline_ptr) {
                     const src_node = self.pool.getNode(src_ty);
@@ -7377,8 +7552,12 @@ pub const MirVm = struct {
                 return .{ .sym_ptr = snap };
             },
             .array_elems => {
-                const snap = try self.allocSnapshotForType(agg_ty, false);
-                const arr_node = self.pool.getNode(agg_ty);
+                const eff_agg_ty = if (!agg_ty.isPrimitiveOrSentinel() and self.pool.getNode(agg_ty).tag == .bit_field_ty)
+                    self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(agg_ty).lhs))
+                else
+                    agg_ty;
+                const snap = try self.allocSnapshotForType(eff_agg_ty, false);
+                const arr_node = self.pool.getNode(eff_agg_ty);
                 const elem_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(arr_node.lhs));
                 const elem_ids = body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
                 if (arr_node.tag == .soa_array_ty) {
@@ -7492,15 +7671,79 @@ pub const MirVm = struct {
                 return .{ .sym_ptr = snap };
             },
             .str_concat => {
+                const part_ids = body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+                // $O(N)$ unique-tail optimization when `part_ids[0]` is the active `tail_str_alloc_id` prefix (`ADR-26D`):
+                if (part_ids.len >= 1 and !self.tail_str_alloc_id.isNone()) {
+                    const first_ty = self.pool.unwrapUnderlyingType(
+                        body.getInst(MirValueId.fromInt(part_ids[0])).type_id,
+                    );
+                    if (first_ty == .str_ty) {
+                        const first_fat = try self.readFatSliceParts(
+                            self.call_stack.items[frame_idx].regs[part_ids[0]].sym_ptr,
+                        );
+                        if (first_fat.data_ptr.alloc_id == self.tail_str_alloc_id and
+                            first_fat.data_ptr.byte_offset == 0 and
+                            first_fat.elem_len == self.tail_str_cur_len)
+                        {
+                            self.tail_str_buf.items.len = self.tail_str_cur_len;
+                            for (part_ids[1..]) |part_raw| {
+                                const part_ty = self.pool.unwrapUnderlyingType(
+                                    body.getInst(MirValueId.fromInt(part_raw)).type_id,
+                                );
+                                const part_slot = self.call_stack.items[frame_idx].regs[part_raw];
+                                try self.appendFormattedValue(&self.tail_str_buf, part_ty, part_slot);
+                            }
+                            const next_len = self.tail_str_buf.items.len;
+                            if (next_len > MAX_COMPTIME_STR_BYTES or next_len > self.options.mem_limit) {
+                                return self.failWithTrap(
+                                    error.ResourceLimitExceeded,
+                                    .e0508_comptime_resource_limit_exceeded,
+                                    "`comptime` formatted string exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                                    "`comptime` string limit exceeded here",
+                                    null,
+                                );
+                            }
+                            self.tail_str_buf.append(self.allocator, 0) catch return error.OutOfMemory;
+                            self.tail_str_cur_len = next_len;
+                            try self.syncTailStrAllocation();
+                            return self.makeFatSliceSlot(
+                                agg_ty,
+                                .{ .alloc_id = self.tail_str_alloc_id, .byte_offset = 0 },
+                                next_len,
+                            );
+                        }
+                    }
+                }
+
                 var builder: std.ArrayListUnmanaged(u8) = .empty;
                 defer builder.deinit(self.allocator);
-                const part_ids = body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
                 for (part_ids) |part_raw| {
                     const part_ty = self.pool.unwrapUnderlyingType(
                         body.getInst(MirValueId.fromInt(part_raw)).type_id,
                     );
                     const part_slot = self.call_stack.items[frame_idx].regs[part_raw];
                     try self.appendFormattedValue(&builder, part_ty, part_slot);
+                }
+                if (builder.items.len > MAX_COMPTIME_STR_BYTES or builder.items.len > self.options.mem_limit) {
+                    return self.failWithTrap(
+                        error.ResourceLimitExceeded,
+                        .e0508_comptime_resource_limit_exceeded,
+                        "`comptime` formatted string exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                        "`comptime` string limit exceeded here",
+                        null,
+                    );
+                }
+                if (part_ids.len >= 2) {
+                    self.tail_str_buf.clearRetainingCapacity();
+                    self.tail_str_buf.appendSlice(self.allocator, builder.items) catch return error.OutOfMemory;
+                    self.tail_str_buf.append(self.allocator, 0) catch return error.OutOfMemory;
+                    self.tail_str_cur_len = builder.items.len;
+                    try self.syncTailStrAllocation();
+                    return self.makeFatSliceSlot(
+                        agg_ty,
+                        .{ .alloc_id = self.tail_str_alloc_id, .byte_offset = 0 },
+                        builder.items.len,
+                    );
                 }
                 const rodata_id = self.rodata_pool.internNullTerminated(builder.items) catch return error.OutOfMemory;
                 return self.makeFatSliceSlot(
@@ -9882,6 +10125,25 @@ pub const MirVm = struct {
                 if (args.len < 1) return .{ .scalar_u64 = 0 };
                 const target_ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
                 const ptr_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                if (self.pool.isDynTraitPointee(ptr_ty)) {
+                    const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                    const ptr_align = self.options.target_layout.ptr_align_log2;
+                    const data_ptr = try self.readPointerAt(target_ptr, ptr_align);
+                    const vtable_ptr = try self.readPointerAt(
+                        try self.advanceSymbolicPtr(target_ptr, ptr_width),
+                        ptr_align,
+                    );
+                    if (!data_ptr.alloc_id.isNullOrNone() and !vtable_ptr.alloc_id.isNullOrNone()) {
+                        const vt_size = try self.readUsizeAt(vtable_ptr);
+                        const drop_ty_raw = try self.readUsizeAt(
+                            try self.advanceSymbolicPtr(vtable_ptr, @as(u64, 2) * ptr_width),
+                        );
+                        if (vt_size > 0 and drop_ty_raw != 0 and drop_ty_raw <= std.math.maxInt(u32)) {
+                            try self.dropPlaceInVm(data_ptr, TypeId.fromInt(@intCast(drop_ty_raw)));
+                        }
+                    }
+                    return .{ .scalar_u64 = 0 };
+                }
                 const elem_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(ptr_ty).lhs));
                 try self.dropPlaceInVm(target_ptr, elem_ty);
                 return .{ .scalar_u64 = 0 };
@@ -10760,6 +11022,15 @@ pub const MirVm = struct {
                     const f_slot = try self.loadTypedSlotFromMemory(id_slot.sym_ptr, .u32_ty);
                     break :blk_mid @truncate(f_slot.scalar_u64);
                 } else @truncate(id_slot.scalar_u64);
+                if (!isReifiablePoolTypeId(self.pool, raw_id)) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0523_invalid_comptime_reflection,
+                        "forged or non-reifiable `MetaTypeId` passed to `@type_info_id` / `type_info()` at `comptime` (`ADR-26C`)",
+                        "invalid `MetaTypeId` handle here",
+                        null,
+                    );
+                }
                 return self.materializeTypeInfoSlot(TypeId.fromInt(raw_id), inst.type_id);
             },
             .refl_as_struct, .refl_as_enum => {
@@ -10820,6 +11091,634 @@ pub const MirVm = struct {
                 const recv_ptr = self.call_stack.items[frame_idx].regs[args[2]].sym_ptr;
                 return self.evalReflGetAttrSlot(TypeId.fromInt(schema_raw), recv_kind, recv_ptr, inst.type_id);
             },
+            .place_replace => {
+                const rhs_slot = self.call_stack.items[frame_idx].regs[inst.operands.rhs];
+                const outcome = try self.evalPlace(frame_idx, PlaceId.fromInt(inst.operands.lhs));
+                switch (outcome) {
+                    .memory_ptr => |mp| {
+                        const old_slot = try self.loadTypedSlotFromMemoryAligned(mp.ptr, inst.type_id, mp.is_unaligned);
+                        try self.storeTypedSlotToMemoryAligned(mp.ptr, mp.pointee_ty, rhs_slot, mp.is_unaligned);
+                        return old_slot;
+                    },
+                    .constant_usize => {
+                        return self.failWithTrap(
+                            error.InvalidPointer,
+                            .e0506_comptime_invalid_pointer,
+                            "cannot replace immutable `.len` slice property at `comptime`",
+                            "attempted `place_replace` on `.len`",
+                            null,
+                        );
+                    },
+                }
+            },
+            .ptr_addr => {
+                if (args.len < 1) return .{ .scalar_u64 = 0 };
+                const ptr_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                const ptr_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const data_ptr = if (self.pool.isDynTraitPointee(ptr_ty))
+                    try self.readPointerAt(ptr_slot.sym_ptr, self.options.target_layout.ptr_align_log2)
+                else
+                    ptr_slot.sym_ptr;
+                if (data_ptr.alloc_id == .null_ptr) {
+                    return self.makeIntSlot(inst.type_id, data_ptr.byte_offset);
+                }
+                if (self.isStdCoreOrOracleFrame(frame_idx)) {
+                    const vaddr = try self.ptrToVirtualAddr(data_ptr, 0);
+                    return self.makeIntSlot(inst.type_id, vaddr);
+                }
+                return self.failWithTrap(
+                    error.ForbiddenOperation,
+                    .e0503_forbidden_comptime_operation,
+                    "cannot expose symbolic pointer address via `.addr()` during `comptime` evaluation (`ADR-31B`)",
+                    "symbolic pointer-to-integer exposure is forbidden at `comptime`",
+                    null,
+                );
+            },
+            .ptr_from_addr => {
+                if (args.len < 1) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const addr_ty = body.getInst(MirValueId.fromInt(args[0])).type_id;
+                const addr_bits = try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[0]], addr_ty);
+                const dst_ty = self.pool.unwrapUnderlyingType(inst.type_id);
+                if (self.pool.isDynTraitPointee(dst_ty)) {
+                    const snap = try self.allocSnapshotForType(dst_ty, true);
+                    const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                    const ptr_align = self.options.target_layout.ptr_align_log2;
+                    const thin_ptr: SymbolicPtr = if (addr_bits == 0)
+                        SymbolicPtr.NULL
+                    else if (self.isStdCoreOrOracleFrame(frame_idx))
+                        try self.virtualAddrToPtr(@truncate(addr_bits))
+                    else if (addr_bits <= std.math.maxInt(u32))
+                        .{ .alloc_id = .null_ptr, .byte_offset = @intCast(addr_bits) }
+                    else
+                        return self.failWithTrap(
+                            error.ForbiddenOperation,
+                            .e0503_forbidden_comptime_operation,
+                            "raw pointer address exceeds 32-bit `SymbolicPtr` offset range at `comptime`",
+                            "out-of-range `from_addr` integer here",
+                            null,
+                        );
+                    try self.writePointerAt(snap, ptr_align, thin_ptr);
+                    try self.writePointerAt(try self.advanceSymbolicPtr(snap, ptr_width), ptr_align, SymbolicPtr.NULL);
+                    self.sealSnapshot(snap);
+                    return .{ .sym_ptr = snap };
+                }
+                if (addr_bits == 0) return .{ .sym_ptr = SymbolicPtr.NULL };
+                if (self.isStdCoreOrOracleFrame(frame_idx)) {
+                    return .{ .sym_ptr = try self.virtualAddrToPtr(@truncate(addr_bits)) };
+                }
+                if (addr_bits > std.math.maxInt(u32)) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "raw pointer address exceeds 32-bit `SymbolicPtr` offset range at `comptime`",
+                        "out-of-range `from_addr` integer here",
+                        null,
+                    );
+                }
+                return .{ .sym_ptr = .{ .alloc_id = .null_ptr, .byte_offset = @intCast(addr_bits) } };
+            },
+            .ptr_with_addr => {
+                if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const ptr_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                const ptr_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const addr_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+                const addr_bits = try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[1]], addr_ty);
+                const is_dyn_fat = self.pool.isDynTraitPointee(ptr_ty);
+                const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                const ptr_align = self.options.target_layout.ptr_align_log2;
+                const orig_data_ptr = if (is_dyn_fat)
+                    try self.readPointerAt(ptr_slot.sym_ptr, ptr_align)
+                else
+                    ptr_slot.sym_ptr;
+
+                var next_offset: u32 = 0;
+                if (orig_data_ptr.alloc_id == .null_ptr) {
+                    if (addr_bits > std.math.maxInt(u32)) {
+                        return self.failWithTrap(
+                            error.ForbiddenOperation,
+                            .e0503_forbidden_comptime_operation,
+                            "raw pointer `.with_addr(…)` offset exceeds `SymbolicPtr` range at `comptime`",
+                            "out-of-range `.with_addr(…)` address here",
+                            null,
+                        );
+                    }
+                    next_offset = @intCast(addr_bits);
+                } else if (self.isStdCoreOrOracleFrame(frame_idx)) {
+                    const base_vaddr = try self.ptrToVirtualAddr(
+                        .{ .alloc_id = orig_data_ptr.alloc_id, .byte_offset = 0 },
+                        0,
+                    );
+                    const delta_u64 = @as(u64, @truncate(addr_bits)) -% base_vaddr;
+                    if (delta_u64 > std.math.maxInt(u32)) {
+                        return self.failWithTrap(
+                            error.OutOfBounds,
+                            .e0504_comptime_out_of_bounds,
+                            "`.with_addr(…)` offset leaves `comptime` allocation bounds",
+                            "out-of-bounds `.with_addr(…)` offset here",
+                            null,
+                        );
+                    }
+                    next_offset = @intCast(delta_u64);
+                } else {
+                    if (addr_bits > std.math.maxInt(u32)) {
+                        return self.failWithTrap(
+                            error.OutOfBounds,
+                            .e0504_comptime_out_of_bounds,
+                            "`.with_addr(…)` offset exceeds 32-bit `SymbolicPtr` range at `comptime`",
+                            "out-of-bounds `.with_addr(…)` offset here",
+                            null,
+                        );
+                    }
+                    next_offset = @intCast(addr_bits);
+                }
+                const updated_ptr = SymbolicPtr{
+                    .alloc_id = orig_data_ptr.alloc_id,
+                    .byte_offset = next_offset,
+                };
+                if (is_dyn_fat) {
+                    const orig_vt_ptr = try self.readPointerAt(
+                        try self.advanceSymbolicPtr(ptr_slot.sym_ptr, ptr_width),
+                        ptr_align,
+                    );
+                    const snap = try self.allocSnapshotForType(inst.type_id, true);
+                    try self.writePointerAt(snap, ptr_align, updated_ptr);
+                    try self.writePointerAt(try self.advanceSymbolicPtr(snap, ptr_width), ptr_align, orig_vt_ptr);
+                    self.sealSnapshot(snap);
+                    return .{ .sym_ptr = snap };
+                }
+                return .{ .sym_ptr = updated_ptr };
+            },
+            .ptr_eq => {
+                if (args.len < 2) return .{ .scalar_u64 = 0 };
+                const lhs_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                const rhs_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[1])).type_id);
+                const lhs_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const rhs_slot = self.call_stack.items[frame_idx].regs[args[1]];
+                const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                const ptr_align = self.options.target_layout.ptr_align_log2;
+
+                const lhs_is_slice = lhs_ty == .str_ty or self.pool.getNode(lhs_ty).tag == .slice_ty or
+                    self.pool.isSliceRefType(lhs_ty);
+                const rhs_is_slice = rhs_ty == .str_ty or self.pool.getNode(rhs_ty).tag == .slice_ty or
+                    self.pool.isSliceRefType(rhs_ty);
+                if (lhs_is_slice and rhs_is_slice) {
+                    const lhs_fat = try self.readFatSliceParts(lhs_slot.sym_ptr);
+                    const rhs_fat = try self.readFatSliceParts(rhs_slot.sym_ptr);
+                    const is_same = lhs_fat.elem_len == rhs_fat.elem_len and
+                        (lhs_fat.elem_len == 0 or
+                            (lhs_fat.data_ptr.alloc_id == rhs_fat.data_ptr.alloc_id and
+                                lhs_fat.data_ptr.byte_offset == rhs_fat.data_ptr.byte_offset));
+                    return .{ .scalar_u64 = @intFromBool(is_same) };
+                }
+                if (self.pool.isDynTraitPointee(lhs_ty) and self.pool.isDynTraitPointee(rhs_ty)) {
+                    const lhs_data = try self.readPointerAt(lhs_slot.sym_ptr, ptr_align);
+                    const rhs_data = try self.readPointerAt(rhs_slot.sym_ptr, ptr_align);
+                    const lhs_vt = try self.readPointerAt(try self.advanceSymbolicPtr(lhs_slot.sym_ptr, ptr_width), ptr_align);
+                    const rhs_vt = try self.readPointerAt(try self.advanceSymbolicPtr(rhs_slot.sym_ptr, ptr_width), ptr_align);
+                    const is_same = lhs_data.alloc_id == rhs_data.alloc_id and
+                        lhs_data.byte_offset == rhs_data.byte_offset and
+                        lhs_vt.alloc_id == rhs_vt.alloc_id and
+                        lhs_vt.byte_offset == rhs_vt.byte_offset;
+                    return .{ .scalar_u64 = @intFromBool(is_same) };
+                }
+                const lhs_ptr = if (self.pool.isDynTraitPointee(lhs_ty))
+                    try self.readPointerAt(lhs_slot.sym_ptr, ptr_align)
+                else
+                    lhs_slot.sym_ptr;
+                const rhs_ptr = if (self.pool.isDynTraitPointee(rhs_ty))
+                    try self.readPointerAt(rhs_slot.sym_ptr, ptr_align)
+                else
+                    rhs_slot.sym_ptr;
+                const is_same = lhs_ptr.alloc_id == rhs_ptr.alloc_id and lhs_ptr.byte_offset == rhs_ptr.byte_offset;
+                return .{ .scalar_u64 = @intFromBool(is_same) };
+            },
+            .simd_store_unaligned => {
+                if (args.len < 2) return .{ .scalar_u64 = 0 };
+                const dst_ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
+                const vec_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+                const vec_slot = self.call_stack.items[frame_idx].regs[args[1]];
+                try self.storeTypedSlotToMemoryAligned(dst_ptr, vec_ty, vec_slot, true);
+                return .{ .scalar_u64 = 0 };
+            },
+            .slice_unchecked_ptr_at => {
+                if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const sl_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                const sl_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const idx_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+                const idx_u64: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[1]], idx_ty),
+                );
+
+                var data_ptr = SymbolicPtr{ .alloc_id = self.dangling_empty_alloc, .byte_offset = 0 };
+                var total_len: u64 = 0;
+                var elem_ty: TypeId = .u8_ty;
+                const sl_inner = self.pool.getSliceRefInner(sl_ty) orelse sl_ty;
+                const sl_node = self.pool.getNode(sl_inner);
+                if (sl_inner == .str_ty) {
+                    const fat = try self.readFatSliceParts(sl_slot.sym_ptr);
+                    data_ptr = fat.data_ptr;
+                    total_len = fat.elem_len;
+                    elem_ty = .u8_ty;
+                } else if (sl_node.tag == .slice_ty) {
+                    const fat = try self.readFatSliceParts(sl_slot.sym_ptr);
+                    data_ptr = fat.data_ptr;
+                    total_len = fat.elem_len;
+                    elem_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(sl_node.lhs));
+                } else if (sl_node.tag == .ref_ty or sl_node.tag == .mut_ref_ty or sl_node.tag == .raw_ptr_ty) {
+                    const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(sl_node.lhs));
+                    const p_node = self.pool.getNode(pointee);
+                    if (p_node.tag == .array_ty) {
+                        data_ptr = sl_slot.sym_ptr;
+                        total_len = p_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+                        elem_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(p_node.lhs));
+                    }
+                }
+                const elem_lay = type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    elem_ty,
+                    self.options.target_layout,
+                );
+                const offset_ptr = if (elem_lay.byte_size == 0 or (total_len == 0 and idx_u64 == 0))
+                    (if (data_ptr.alloc_id.isNullOrNone())
+                        SymbolicPtr{ .alloc_id = self.dangling_empty_alloc, .byte_offset = 0 }
+                    else
+                        data_ptr)
+                else
+                    try self.advanceSymbolicPtr(data_ptr, try self.mulOffsetChecked(idx_u64, elem_lay.byte_size));
+
+                if (args.len >= 3) {
+                    const len_ty = body.getInst(MirValueId.fromInt(args[2])).type_id;
+                    const sub_len: u64 = @truncate(
+                        try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[2]], len_ty),
+                    );
+                    return self.makeFatSliceSlot(inst.type_id, offset_ptr, sub_len);
+                }
+                return .{ .sym_ptr = offset_ptr };
+            },
+            .dyn_coerce => {
+                if (args.len < 4) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                const ptr_align = self.options.target_layout.ptr_align_log2;
+                const src_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
+                const src_node = if (!src_ty.isError()) self.pool.getNode(src_ty) else null;
+                const is_src_own_ptr = if (src_node) |sn| blk_own: {
+                    const sym_idx = SymbolIndex.fromInt(sn.rhs);
+                    if (sn.tag == .struct_ty and !sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        const src_sym = self.sym_table.getSymbol(sym_idx).*;
+                        break :blk_own type_system.isStdCoreOrBuiltinSymbol(self.sym_table, src_sym) and
+                            std.mem.eql(u8, src_sym.name_text, "OwnPtr");
+                    }
+                    break :blk_own false;
+                } else false;
+                const src_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const data_ptr = if (is_src_own_ptr)
+                    try self.readPointerAt(src_slot.sym_ptr, ptr_align)
+                else
+                    src_slot.sym_ptr;
+
+                const size_val: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[1]], .usize_ty),
+                );
+                const align_val: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[2]], .usize_ty),
+                );
+                const drop_ty_raw: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[3]], .usize_ty),
+                );
+                const vt_words: usize = args.len - 1;
+                const vt_alloc = try self.allocMemory(
+                    @as(u64, vt_words) * ptr_width,
+                    ptr_align,
+                    true,
+                    false,
+                    false,
+                    0,
+                    self.active_inst_span,
+                );
+                const vt_ptr = SymbolicPtr{ .alloc_id = vt_alloc, .byte_offset = 0 };
+                try self.writeUsizeAt(vt_ptr, size_val);
+                try self.writeUsizeAt(try self.advanceSymbolicPtr(vt_ptr, ptr_width), align_val);
+                try self.writeUsizeAt(try self.advanceSymbolicPtr(vt_ptr, @as(u64, 2) * ptr_width), drop_ty_raw);
+                for (4..args.len) |arg_k| {
+                    const fn_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[arg_k])).type_id);
+                    const fn_slot = self.call_stack.items[frame_idx].regs[args[arg_k]];
+                    const fn_ptr: SymbolicPtr = if (fn_ty == .usize_ty)
+                        SymbolicPtr.NULL
+                    else
+                        fn_slot.sym_ptr;
+                    try self.writePointerAt(
+                        try self.advanceSymbolicPtr(vt_ptr, @as(u64, arg_k - 1) * ptr_width),
+                        ptr_align,
+                        fn_ptr,
+                    );
+                }
+                self.sealSnapshot(vt_ptr);
+
+                const fat_snap = try self.allocSnapshotForType(inst.type_id, true);
+                try self.writePointerAt(fat_snap, ptr_align, data_ptr);
+                try self.writePointerAt(try self.advanceSymbolicPtr(fat_snap, ptr_width), ptr_align, vt_ptr);
+                self.sealSnapshot(fat_snap);
+                return .{ .sym_ptr = fat_snap };
+            },
+            .dyn_call => {
+                if (args.len < 2) return .{ .scalar_u64 = 0 };
+                const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+                const ptr_align = self.options.target_layout.ptr_align_log2;
+                const fat_slot = self.call_stack.items[frame_idx].regs[args[0]];
+                const data_ptr = try self.readPointerAt(fat_slot.sym_ptr, ptr_align);
+                const vtable_ptr = try self.readPointerAt(
+                    try self.advanceSymbolicPtr(fat_slot.sym_ptr, ptr_width),
+                    ptr_align,
+                );
+                const word_idx: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[1]], .u32_ty),
+                );
+                const fn_ptr = try self.readPointerAt(
+                    try self.advanceSymbolicPtr(vtable_ptr, try self.mulOffsetChecked(word_idx, ptr_width)),
+                    ptr_align,
+                );
+                if (!fn_ptr.alloc_id.isFnAddr()) {
+                    return self.failWithTrap(
+                        error.InvalidPointer,
+                        .e0506_comptime_invalid_pointer,
+                        "existential `dyn` vtable dispatch through null or invalid function pointer at `comptime`",
+                        "invalid `dyn` vtable entry here",
+                        null,
+                    );
+                }
+                const fn_idx = fn_ptr.alloc_id.payloadIndex();
+                if (fn_idx >= self.callables.items.len) {
+                    return self.failWithTrap(
+                        error.InvalidPointer,
+                        .e0506_comptime_invalid_pointer,
+                        "out-of-range callable table index during `dyn` vtable call at `comptime`",
+                        "invalid `dyn` callable handle",
+                        null,
+                    );
+                }
+                const target_body = self.callables.items[fn_idx].body orelse {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "`dyn` trait method has no `MIR` body for `comptime` execution",
+                        "missing `dyn` method body",
+                        null,
+                    );
+                };
+
+                var val_args: std.ArrayListUnmanaged(RegSlot) = .empty;
+                defer val_args.deinit(self.allocator);
+                var alias_args: std.ArrayListUnmanaged(SymbolicPtr) = .empty;
+                defer alias_args.deinit(self.allocator);
+
+                for (0..target_body.param_count) |param_ord| {
+                    const param_decl = target_body.locals.items[1 + param_ord];
+                    const param_mode = param_decl.mode();
+                    if (param_ord == 0) {
+                        if (param_mode == .inout_mode or param_mode == .set_mode) {
+                            alias_args.append(self.allocator, data_ptr) catch return error.OutOfMemory;
+                        } else if (classifyValueRepr(
+                            self.pool,
+                            self.sym_table,
+                            param_decl.type_id,
+                            self.options.target_layout,
+                        ) == .inline_ptr) {
+                            val_args.append(self.allocator, .{ .sym_ptr = data_ptr }) catch return error.OutOfMemory;
+                        } else {
+                            const loaded_self = try self.loadTypedSlotFromMemory(data_ptr, param_decl.type_id);
+                            val_args.append(self.allocator, loaded_self) catch return error.OutOfMemory;
+                        }
+                    } else if (1 + param_ord < args.len) {
+                        const call_arg_slot = self.call_stack.items[frame_idx].regs[args[1 + param_ord]];
+                        if (param_mode == .inout_mode or param_mode == .set_mode) {
+                            alias_args.append(self.allocator, call_arg_slot.sym_ptr) catch return error.OutOfMemory;
+                        } else {
+                            val_args.append(self.allocator, call_arg_slot) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+                return self.invokeBodyInternal(
+                    target_body,
+                    val_args.items,
+                    alias_args.items,
+                    self.active_inst_span,
+                );
+            },
+            .comptime_str_builder_op => {
+                return self.evalComptimeStrBuilderOp(frame_idx, args, inst.type_id);
+            },
+        }
+    }
+
+    /// Synchronizes `self.tail_str_alloc_id` with `self.tail_str_buf.items` for $O(N)$ `f"{out}…"` appends (`ADR-26D`).
+    fn syncTailStrAllocation(self: *MirVm) VmEvalError!void {
+        const mask_words = (self.tail_str_buf.items.len + 63) / 64;
+        if (self.tail_str_init_mask.items.len < mask_words) {
+            const old_words = self.tail_str_init_mask.items.len;
+            self.tail_str_init_mask.resize(self.allocator, mask_words) catch return error.OutOfMemory;
+            @memset(self.tail_str_init_mask.items[old_words..mask_words], std.math.maxInt(u64));
+        }
+        if (self.tail_str_alloc_id.isNone()) {
+            const slot_idx: u32 = @intCast(self.allocations.items.len);
+            self.allocations.append(self.allocator, .{
+                .bytes = self.tail_str_buf.items,
+                .init_mask = self.tail_str_init_mask.items,
+                .align_log2 = 0,
+                .is_mutable = false,
+                .is_live = true,
+                .is_stack_frame = false,
+                .is_heap_alloc = false,
+                .origin_span = self.active_inst_span,
+            }) catch return error.OutOfMemory;
+            self.tail_str_alloc_id = ComptimeAllocId.fromVmIndex(slot_idx);
+        } else {
+            const slot_idx = self.tail_str_alloc_id.payloadIndex();
+            self.allocations.items[slot_idx].bytes = self.tail_str_buf.items;
+            self.allocations.items[slot_idx].init_mask = self.tail_str_init_mask.items;
+        }
+    }
+
+    /// Evaluates `cx.meta.ComptimeStrBuilder` intrinsic operations (`op_code` `0..8`, `ADR-26D`).
+    fn evalComptimeStrBuilderOp(
+        self: *MirVm,
+        frame_idx: usize,
+        args: []const u32,
+        out_ty: TypeId,
+    ) VmEvalError!RegSlot {
+        if (args.len < 1) return .{ .scalar_u64 = 0 };
+        const body = self.call_stack.items[frame_idx].body;
+        const op_code: u32 = @truncate(
+            try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[0]], .u32_ty),
+        );
+        const sb_ty = if (op_code <= 1 and !out_ty.isError())
+            out_ty
+        else
+            self.lookupVmMetaMirrorType("ComptimeStrBuilder");
+
+        switch (op_code) {
+            0, 1 => {
+                var init_cap: usize = 0;
+                if (op_code == 1 and args.len >= 2) {
+                    const cap_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+                    const cap_u128 = try self.readIntBitsFromSlot(
+                        self.call_stack.items[frame_idx].regs[args[1]],
+                        cap_ty,
+                    );
+                    if (cap_u128 > MAX_COMPTIME_STR_BYTES or cap_u128 > self.options.mem_limit) {
+                        return self.failWithTrap(
+                            error.ResourceLimitExceeded,
+                            .e0508_comptime_resource_limit_exceeded,
+                            "`ComptimeStrBuilder.with_capacity` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                            "requested `ComptimeStrBuilder` capacity exceeds limit",
+                            null,
+                        );
+                    }
+                    init_cap = @intCast(cap_u128);
+                }
+                var new_buf: std.ArrayListUnmanaged(u8) = .empty;
+                if (init_cap > 0) {
+                    new_buf.ensureTotalCapacity(self.allocator, init_cap) catch return error.OutOfMemory;
+                }
+                const handle_u32: u32 = @intCast(self.comptime_str_builders.items.len + 1);
+                self.comptime_str_builders.append(self.allocator, new_buf) catch {
+                    new_buf.deinit(self.allocator);
+                    return error.OutOfMemory;
+                };
+                const snap = try self.allocSnapshotForType(sb_ty, true);
+                try self.writeCompositeFieldSlot(snap, sb_ty, 0, .{ .scalar_u64 = handle_u32 });
+                try self.writeCompositeFieldSlot(snap, sb_ty, 1, .{ .scalar_u64 = 0 });
+                self.sealSnapshot(snap);
+                return .{ .sym_ptr = snap };
+            },
+            2, 3, 4 => {
+                if (args.len < 3) return .{ .scalar_u64 = 0 };
+                const recv_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+                const handle_slot = try self.loadTypedSlotFromMemory(recv_ptr, .u32_ty);
+                const handle_u32: u32 = @truncate(handle_slot.scalar_u64);
+                if (handle_u32 == 0 or handle_u32 > self.comptime_str_builders.items.len) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "invalid or already-finished `ComptimeStrBuilder` handle at `comptime`",
+                        "invalid `ComptimeStrBuilder` handle",
+                        null,
+                    );
+                }
+                const sb_buf = &self.comptime_str_builders.items[handle_u32 - 1];
+                if (op_code == 2) {
+                    const str_bytes = try self.readStrSlotBytes(self.call_stack.items[frame_idx].regs[args[2]]);
+                    defer self.allocator.free(str_bytes);
+                    if (self.total_comptime_str_bytes + str_bytes.len > MAX_COMPTIME_STR_BYTES or
+                        sb_buf.items.len + str_bytes.len > self.options.mem_limit)
+                    {
+                        return self.failWithTrap(
+                            error.ResourceLimitExceeded,
+                            .e0508_comptime_resource_limit_exceeded,
+                            "`ComptimeStrBuilder` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                            "`ComptimeStrBuilder` capacity exceeded here",
+                            null,
+                        );
+                    }
+                    sb_buf.appendSlice(self.allocator, str_bytes) catch return error.OutOfMemory;
+                    self.total_comptime_str_bytes += str_bytes.len;
+                } else if (op_code == 3) {
+                    const cp_raw: u32 = @truncate(self.call_stack.items[frame_idx].regs[args[2]].scalar_u64);
+                    const cp_u21: u21 = if (cp_raw <= 0x10FFFF) @intCast(cp_raw) else 0xFFFD;
+                    var utf8_bytes: [4]u8 = undefined;
+                    const enc_len = std.unicode.utf8Encode(cp_u21, &utf8_bytes) catch 0;
+                    if (self.total_comptime_str_bytes + enc_len > MAX_COMPTIME_STR_BYTES or
+                        sb_buf.items.len + enc_len > self.options.mem_limit)
+                    {
+                        return self.failWithTrap(
+                            error.ResourceLimitExceeded,
+                            .e0508_comptime_resource_limit_exceeded,
+                            "`ComptimeStrBuilder` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                            "`ComptimeStrBuilder` capacity exceeded here",
+                            null,
+                        );
+                    }
+                    sb_buf.appendSlice(self.allocator, utf8_bytes[0..enc_len]) catch return error.OutOfMemory;
+                    self.total_comptime_str_bytes += enc_len;
+                } else {
+                    const fmt_ty = body.getInst(MirValueId.fromInt(args[2])).type_id;
+                    const fmt_bytes = try self.readStrOrFmtArgsSlotBytes(
+                        fmt_ty,
+                        self.call_stack.items[frame_idx].regs[args[2]],
+                    );
+                    defer self.allocator.free(fmt_bytes);
+                    if (self.total_comptime_str_bytes + fmt_bytes.len > MAX_COMPTIME_STR_BYTES or
+                        sb_buf.items.len + fmt_bytes.len > self.options.mem_limit)
+                    {
+                        return self.failWithTrap(
+                            error.ResourceLimitExceeded,
+                            .e0508_comptime_resource_limit_exceeded,
+                            "`ComptimeStrBuilder` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                            "`ComptimeStrBuilder` capacity exceeded here",
+                            null,
+                        );
+                    }
+                    sb_buf.appendSlice(self.allocator, fmt_bytes) catch return error.OutOfMemory;
+                    self.total_comptime_str_bytes += fmt_bytes.len;
+                }
+                const updated_len: u32 = @intCast(sb_buf.items.len);
+                try self.writeCompositeFieldSlot(recv_ptr, sb_ty, 1, .{ .scalar_u64 = updated_len });
+                return .{ .scalar_u64 = 0 };
+            },
+            5, 6, 7 => {
+                if (args.len < 2) return .{ .scalar_u64 = 0 };
+                const recv_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+                const handle_slot = try self.loadTypedSlotFromMemory(recv_ptr, .u32_ty);
+                const handle_u32: u32 = @truncate(handle_slot.scalar_u64);
+                if (handle_u32 == 0 or handle_u32 > self.comptime_str_builders.items.len) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "invalid `ComptimeStrBuilder` handle at `comptime`",
+                        "invalid `ComptimeStrBuilder` handle",
+                        null,
+                    );
+                }
+                const cur_items = self.comptime_str_builders.items[handle_u32 - 1].items;
+                if (op_code == 5) return self.makeIntSlot(.usize_ty, cur_items.len);
+                if (op_code == 6) return .{ .scalar_u64 = @intFromBool(cur_items.len == 0) };
+                const rodata_id = self.rodata_pool.internNullTerminated(cur_items) catch return error.OutOfMemory;
+                return self.makeFatSliceSlot(
+                    .str_ty,
+                    .{ .alloc_id = rodata_id, .byte_offset = 0 },
+                    cur_items.len,
+                );
+            },
+            8 => {
+                if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const self_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+                const handle_slot = try self.loadTypedSlotFromMemory(self_ptr, .u32_ty);
+                const handle_u32: u32 = @truncate(handle_slot.scalar_u64);
+                if (handle_u32 == 0 or handle_u32 > self.comptime_str_builders.items.len) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "invalid `ComptimeStrBuilder` handle in `.finish()` at `comptime`",
+                        "invalid `ComptimeStrBuilder` handle",
+                        null,
+                    );
+                }
+                var finished_buf = &self.comptime_str_builders.items[handle_u32 - 1];
+                const final_len = finished_buf.items.len;
+                const rodata_id = self.rodata_pool.internNullTerminated(finished_buf.items) catch
+                    return error.OutOfMemory;
+                if (self.total_comptime_str_bytes >= final_len) {
+                    self.total_comptime_str_bytes -= final_len;
+                }
+                finished_buf.deinit(self.allocator);
+                finished_buf.* = .empty;
+                return self.makeFatSliceSlot(
+                    .str_ty,
+                    .{ .alloc_id = rodata_id, .byte_offset = 0 },
+                    final_len,
+                );
+            },
+            else => return .{ .scalar_u64 = 0 },
         }
     }
 
@@ -14780,7 +15679,7 @@ pub const MirVm = struct {
 
     /// Materializes a `MetaId { raw_id }` snapshot slot for `target_ty`.
     fn materializeMetaIdSlot(self: *MirVm, target_ty: TypeId) VmEvalError!RegSlot {
-        const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+        const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
         if (meta_id_ty.isError()) return .{ .scalar_u64 = target_ty.toU32() };
         const snap = try self.allocSnapshotForType(meta_id_ty, true);
         try self.writeCompositeFieldSlot(snap, meta_id_ty, 0, .{ .scalar_u64 = target_ty.toU32() });
@@ -14971,6 +15870,13 @@ pub const MirVm = struct {
             self.options.target_layout,
         );
         const unw_pay = self.pool.unwrapUnderlyingType(v_pay_ty);
+        const owner_sum_lay = type_system.computeSumMemoryLayout(
+            self.pool,
+            self.sym_table,
+            unwrapped_owner,
+            self.options.target_layout,
+        );
+        var variant_kind_ord: u32 = 0; // `0 = Unit, 1 = Tuple, 2 = Struct`
         var fields_ptr = SymbolicPtr{ .alloc_id = self.dangling_empty_alloc, .byte_offset = 0 };
         var fields_len: u32 = 0;
         if (!var_sym_idx.isNone() and !self.sym_table.getSymbol(var_sym_idx).target_scope.isNone()) {
@@ -14979,6 +15885,7 @@ pub const MirVm = struct {
             for (self.sym_table.getScopeMembers(var_scope)) |f_idx| {
                 if (self.sym_table.getSymbol(f_idx).kind == .field_sym) fields_len += 1;
             }
+            if (fields_len > 0) variant_kind_ord = 2;
             if (fields_len > 0 and fi_lay.byte_size > 0) {
                 const f_alloc = try self.allocMemory(
                     @as(u64, fields_len) * fi_lay.byte_size,
@@ -15028,8 +15935,13 @@ pub const MirVm = struct {
                 }
                 self.sealSnapshot(fields_ptr);
             }
-        } else if (unw_pay != .unit_ty and self.pool.getNode(unw_pay).tag == .tuple_ty) {
-            const tuple_elems = self.pool.getTupleElements(unw_pay);
+        } else if (unw_pay != .unit_ty) {
+            variant_kind_ord = 1;
+            var single_elem_buf: [1]u32 = .{unw_pay.toU32()};
+            const tuple_elems: []const u32 = if (self.pool.getNode(unw_pay).tag == .tuple_ty)
+                self.pool.getTupleElements(unw_pay)
+            else
+                single_elem_buf[0..1];
             fields_len = @intCast(tuple_elems.len);
             if (fields_len > 0 and fi_lay.byte_size > 0) {
                 const f_alloc = try self.allocMemory(
@@ -15042,23 +15954,29 @@ pub const MirVm = struct {
                     self.active_inst_span,
                 );
                 fields_ptr = .{ .alloc_id = f_alloc, .byte_offset = 0 };
-                const empty_name_slot = try self.makeFatSliceSlot(
-                    .str_ty,
-                    .{ .alloc_id = ComptimeAllocId.fromStringId(.empty), .byte_offset = 0 },
-                    0,
-                );
                 for (tuple_elems, 0..) |raw_elem_ty, ti| {
+                    var idx_name_buf: [16]u8 = undefined;
+                    const idx_name_slice = std.fmt.bufPrint(&idx_name_buf, "{d}", .{ti}) catch "0";
+                    const idx_name_id = self.interner.intern(idx_name_slice) catch return error.OutOfMemory;
+                    const idx_name_slot = try self.makeFatSliceSlot(
+                        .str_ty,
+                        .{ .alloc_id = ComptimeAllocId.fromStringId(idx_name_id), .byte_offset = 0 },
+                        idx_name_slice.len,
+                    );
                     const elem_ptr = try self.advanceSymbolicPtr(fields_ptr, @as(u64, @intCast(ti)) * fi_lay.byte_size);
                     const elem_ty_id_slot = try self.materializeMetaIdSlot(TypeId.fromInt(raw_elem_ty));
-                    const elem_off: u64 = type_system.computeTupleElemOffset(
-                        self.pool,
-                        self.sym_table,
-                        unw_pay,
-                        @intCast(ti),
-                        self.options.target_layout,
-                    ) orelse 0;
+                    const elem_off: u64 = if (self.pool.getNode(unw_pay).tag == .tuple_ty)
+                        (type_system.computeTupleElemOffset(
+                            self.pool,
+                            self.sym_table,
+                            unw_pay,
+                            @intCast(ti),
+                            self.options.target_layout,
+                        ) orelse 0)
+                    else
+                        0;
                     try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 0, .{ .scalar_u64 = @intCast(ti) });
-                    try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 1, empty_name_slot);
+                    try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 1, idx_name_slot);
                     try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 2, elem_ty_id_slot);
                     try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 3, .{ .scalar_u64 = elem_off });
                     try self.writeCompositeFieldSlot(elem_ptr, fi_ty, 4, .{ .scalar_u64 = 1 });
@@ -15069,34 +15987,24 @@ pub const MirVm = struct {
             }
         }
         const fields_slot = try self.makeFatSliceSlot(fi_ref_slice_ty, fields_ptr, fields_len);
-        const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
-        const opt_meta_ty = self.pool.internOptional(meta_id_ty) catch return error.OutOfMemory;
-        const opt_pay_snap = try self.allocSnapshotForType(opt_meta_ty, true);
-        if (v_pay_ty == .unit_ty) {
-            try self.writeSumDiscriminantAt(opt_pay_snap, opt_meta_ty, 0);
-        } else {
-            const pay_id_slot = try self.materializeMetaIdSlot(v_pay_ty);
-            const sum_info = computeSumTypeTagAndPayloadLayout(
-                self.pool,
-                self.sym_table,
-                opt_meta_ty,
-                self.options.target_layout,
-            );
-            try self.writeSumDiscriminantAt(opt_pay_snap, opt_meta_ty, 1);
-            try self.storeTypedSlotToMemory(
-                try self.advanceSymbolicPtr(opt_pay_snap, sum_info.payload_offset),
-                meta_id_ty,
-                pay_id_slot,
-            );
-        }
-        self.sealSnapshot(opt_pay_snap);
+        const vk_ty = self.lookupVmMetaMirrorType("VariantKind");
+        const vk_slot: RegSlot = if (!vk_ty.isError()) blk_vk: {
+            const vk_snap = try self.allocSnapshotForType(vk_ty, true);
+            try self.writeSumDiscriminantAt(vk_snap, vk_ty, variant_kind_ord);
+            self.sealSnapshot(vk_snap);
+            break :blk_vk .{ .sym_ptr = vk_snap };
+        } else .{ .scalar_u64 = variant_kind_ord };
+        const pay_id_slot = try self.materializeMetaIdSlot(v_pay_ty);
+        const pay_offset: u64 = if (unw_pay == .unit_ty) 0 else owner_sum_lay.payload_offset;
         const discrim_slot = try self.makeIntSlot(.i128_ty, @bitCast(v_discrim));
         try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 0, .{ .scalar_u64 = variant_ordinal });
         try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 1, name_slot);
         try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 2, discrim_slot);
-        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 3, fields_slot);
-        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 4, .{ .sym_ptr = opt_pay_snap });
-        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 5, .{ .scalar_u64 = unwrapped_owner.toU32() });
+        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 3, vk_slot);
+        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 4, pay_id_slot);
+        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 5, .{ .scalar_u64 = pay_offset });
+        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 6, fields_slot);
+        try self.writeCompositeFieldSlot(dst_ptr, variant_info_ty, 7, .{ .scalar_u64 = unwrapped_owner.toU32() });
     }
 
     /// Materializes a standalone `VariantInfo` snapshot slot for `variant_ordinal` of `owner_ty`.
@@ -15114,45 +16022,64 @@ pub const MirVm = struct {
         return .{ .sym_ptr = snap };
     }
 
-    /// Materializes an `EnumInfo` snapshot slot (including `&[VariantInfo]`) for `target_ty`.
+    /// Materializes an `EnumInfo` snapshot slot (all 8 `ADR-26C` fields, including `&[VariantInfo]`) for `target_ty`.
     fn materializeEnumInfoSlot(self: *MirVm, target_ty: TypeId, expected_ty: TypeId) VmEvalError!RegSlot {
         const ei_ty = if (!expected_ty.isError()) expected_ty else self.lookupVmMetaMirrorType("EnumInfo");
         const vi_ty = self.lookupVmMetaMirrorType("VariantInfo");
-        const pk_ty = self.lookupVmMetaMirrorType("PrimKind");
-        if (ei_ty.isError() or vi_ty.isError() or pk_ty.isError()) return .{ .sym_ptr = SymbolicPtr.NULL };
+        const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
+        if (ei_ty.isError() or vi_ty.isError() or meta_id_ty.isError()) return .{ .sym_ptr = SymbolicPtr.NULL };
+        const opt_meta_ty = self.pool.internOptional(meta_id_ty) catch return error.OutOfMemory;
         const vi_slice_ty = self.pool.internSlice(vi_ty, false) catch return error.OutOfMemory;
         const vi_ref_slice_ty = self.pool.internRef(vi_slice_ty, false) catch return error.OutOfMemory;
 
         const unwrapped = self.pool.unwrapUnderlyingType(target_ty);
         const node = self.pool.getNode(unwrapped);
         var variant_count: u32 = 0;
-        var tag_prim_ord: u32 = 9; // `U32` default
+        var is_repr_c = false;
+        const sum_lay = type_system.computeSumMemoryLayout(
+            self.pool,
+            self.sym_table,
+            unwrapped,
+            self.options.target_layout,
+        );
+        var maybe_tag_ty: ?TypeId = null;
+        var tag_byte_size: u64 = 0;
+        const tag_byte_offset: u64 = 0;
+        var max_payload_offset: u64 = 0;
         if (node.tag == .enum_ty) {
             const en_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(node.rhs)).*;
+            is_repr_c = en_sym.contract_flags.is_repr_c;
             if (!en_sym.target_scope.isNone()) {
                 for (self.sym_table.getScopeMembers(en_sym.target_scope)) |mem_idx| {
                     if (self.sym_table.getSymbol(mem_idx).kind == .enum_variant_sym) variant_count += 1;
                 }
             }
             if (self.pool.getEnumBackingIntType(unwrapped)) |backing_ty| {
-                if (hir.primKindOrdinalForType(self.pool.unwrapUnderlyingType(backing_ty))) |pk_ord| {
-                    tag_prim_ord = pk_ord;
-                }
-            } else {
-                const sum_lay = type_system.computeSumMemoryLayout(
+                const unw_back = self.pool.unwrapUnderlyingType(backing_ty);
+                maybe_tag_ty = unw_back;
+                tag_byte_size = type_system.computeTypeLayoutWithPool(
                     self.pool,
                     self.sym_table,
-                    unwrapped,
+                    unw_back,
                     self.options.target_layout,
-                );
-                tag_prim_ord = switch (sum_lay.tag_bytes) {
-                    0, 1 => 7, // `U8`
-                    2 => 8, // `U16`
-                    4 => 9, // `U32`
-                    else => 10, // `U64`
-                };
+                ).byte_size;
+            } else {
+                max_payload_offset = sum_lay.payload_offset;
+                if (sum_lay.repr == .explicit_tag and sum_lay.tag_bytes > 0 and variant_count > 1) {
+                    tag_byte_size = sum_lay.tag_bytes;
+                    maybe_tag_ty = switch (sum_lay.tag_bytes) {
+                        1 => .u8_ty,
+                        2 => .u16_ty,
+                        4 => .u32_ty,
+                        8 => .u64_ty,
+                        else => .u32_ty,
+                    };
+                }
             }
         }
+        const is_niche_optimized = sum_lay.repr == .niche_single;
+        const is_linear = type_system.classifyOwnershipTier(self.pool, self.sym_table, unwrapped) == .linear_tier;
+
         const vi_lay = type_system.computeTypeLayoutWithPool(
             self.pool,
             self.sym_table,
@@ -15177,15 +16104,37 @@ pub const MirVm = struct {
             }
             self.sealSnapshot(arr_ptr);
         }
-        const tag_snap = try self.allocSnapshotForType(pk_ty, true);
-        try self.writeSumDiscriminantAt(tag_snap, pk_ty, tag_prim_ord);
-        self.sealSnapshot(tag_snap);
+
+        const opt_tag_snap = try self.allocSnapshotForType(opt_meta_ty, true);
+        if (maybe_tag_ty) |concrete_tag_ty| {
+            const tag_mid_slot = try self.materializeMetaIdSlot(concrete_tag_ty);
+            const opt_sum = computeSumTypeTagAndPayloadLayout(
+                self.pool,
+                self.sym_table,
+                opt_meta_ty,
+                self.options.target_layout,
+            );
+            try self.writeSumDiscriminantAt(opt_tag_snap, opt_meta_ty, 1);
+            try self.storeTypedSlotToMemory(
+                try self.advanceSymbolicPtr(opt_tag_snap, opt_sum.payload_offset),
+                meta_id_ty,
+                tag_mid_slot,
+            );
+        } else {
+            try self.writeSumDiscriminantAt(opt_tag_snap, opt_meta_ty, 0);
+        }
+        self.sealSnapshot(opt_tag_snap);
 
         const slice_slot = try self.makeFatSliceSlot(vi_ref_slice_ty, arr_ptr, variant_count);
         const snap = try self.allocSnapshotForType(ei_ty, true);
-        try self.writeCompositeFieldSlot(snap, ei_ty, 0, .{ .sym_ptr = tag_snap });
-        try self.writeCompositeFieldSlot(snap, ei_ty, 1, slice_slot);
-        try self.writeCompositeFieldSlot(snap, ei_ty, 2, .{ .scalar_u64 = 0 });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 0, .{ .sym_ptr = opt_tag_snap });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 1, .{ .scalar_u64 = tag_byte_size });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 2, .{ .scalar_u64 = tag_byte_offset });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 3, .{ .scalar_u64 = max_payload_offset });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 4, slice_slot);
+        try self.writeCompositeFieldSlot(snap, ei_ty, 5, .{ .scalar_u64 = @intFromBool(is_niche_optimized) });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 6, .{ .scalar_u64 = @intFromBool(is_repr_c) });
+        try self.writeCompositeFieldSlot(snap, ei_ty, 7, .{ .scalar_u64 = @intFromBool(is_linear) });
         self.sealSnapshot(snap);
         return .{ .sym_ptr = snap };
     }
@@ -15259,13 +16208,13 @@ pub const MirVm = struct {
                     try self.writeCompositeFieldSlot(tk_pay_ptr, tup_ty, 1, .{ .scalar_u64 = arr_len });
                 },
                 .slice_ty => {
-                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
                     const elem_mid = try self.materializeMetaIdSlot(TypeId.fromInt(node.lhs));
                     try self.writeSumDiscriminantAt(tk_snap, tk_ty, 4);
                     try self.storeTypedSlotToMemory(tk_pay_ptr, meta_id_ty, elem_mid);
                 },
                 .optional_ty => {
-                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
                     const inner_mid = try self.materializeMetaIdSlot(TypeId.fromInt(node.lhs));
                     try self.writeSumDiscriminantAt(tk_snap, tk_ty, 5);
                     try self.storeTypedSlotToMemory(tk_pay_ptr, meta_id_ty, inner_mid);
@@ -15282,12 +16231,12 @@ pub const MirVm = struct {
                     const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
                     const p_node = self.pool.getNode(pointee);
                     if (p_node.tag == .slice_ty) {
-                        const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+                        const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
                         const elem_mid = try self.materializeMetaIdSlot(TypeId.fromInt(p_node.lhs));
                         try self.writeSumDiscriminantAt(tk_snap, tk_ty, 4);
                         try self.storeTypedSlotToMemory(tk_pay_ptr, meta_id_ty, elem_mid);
                     } else if (p_node.tag == .soa_slice_ty) {
-                        const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+                        const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
                         const elem_mid = try self.materializeMetaIdSlot(TypeId.fromInt(p_node.lhs));
                         try self.writeSumDiscriminantAt(tk_snap, tk_ty, 8);
                         try self.storeTypedSlotToMemory(tk_pay_ptr, meta_id_ty, elem_mid);
@@ -15301,7 +16250,7 @@ pub const MirVm = struct {
                     }
                 },
                 .soa_slice_ty, .soa_vec_ty => {
-                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaId");
+                    const meta_id_ty = self.lookupVmMetaMirrorType("MetaTypeId");
                     const elem_mid = try self.materializeMetaIdSlot(TypeId.fromInt(node.lhs));
                     try self.writeSumDiscriminantAt(tk_snap, tk_ty, 8);
                     try self.storeTypedSlotToMemory(tk_pay_ptr, meta_id_ty, elem_mid);
@@ -15455,7 +16404,7 @@ pub const MirVm = struct {
                     const ord_s = try self.loadTypedSlotFromMemory(try self.advanceSymbolicPtr(recv_ptr, ord_f.byte_offset), .u32_ty);
                     member_ord = @truncate(ord_s.scalar_u64);
                 }
-                if (computeCompositeFieldOffsetAndType(self.pool, self.sym_table, vi_ty, 5, self.options.target_layout)) |own_f| {
+                if (computeCompositeFieldOffsetAndType(self.pool, self.sym_table, vi_ty, 7, self.options.target_layout)) |own_f| {
                     const own_s = try self.loadTypedSlotFromMemory(try self.advanceSymbolicPtr(recv_ptr, own_f.byte_offset), .u32_ty);
                     target_ty = TypeId.fromInt(@truncate(own_s.scalar_u64));
                 }
@@ -16097,17 +17046,42 @@ pub const MirVm = struct {
                         );
                     }
                     try self.checkPointerTargetNonStack(entry.alloc_id);
+                    const rel_off: u32 = entry.byte_offset - src_ptr.byte_offset;
+                    var stored_target_off: u32 = @truncate(if (ptr_width == 8)
+                        std.mem.readInt(u64, canonical_bytes[rel_off..][0..8], .little)
+                    else
+                        std.mem.readInt(u32, canonical_bytes[rel_off..][0..4], .little));
                     var promoted_target = entry.alloc_id;
-                    if (entry.alloc_id.domain() == .vm_alloc and entry.alloc_id != .null_ptr) {
+                    if (!self.tail_str_alloc_id.isNone() and entry.alloc_id == self.tail_str_alloc_id and
+                        self.pool.unwrapUnderlyingType(raw_ty) == .str_ty and rel_off == 0)
+                    {
+                        const str_fat = try self.readFatSliceParts(src_ptr);
+                        const tail_rec = &self.allocations.items[entry.alloc_id.payloadIndex()];
+                        const exact_len: usize = @intCast(@min(str_fat.elem_len, tail_rec.bytes.len));
+                        promoted_target = self.rodata_pool.internNullTerminated(tail_rec.bytes[0..exact_len]) catch
+                            return error.OutOfMemory;
+                        stored_target_off = 0;
+                    } else if (entry.alloc_id.domain() == .vm_alloc and entry.alloc_id != .null_ptr) {
                         promoted_target = try self.promoteVmAllocRawToRodata(
                             entry.alloc_id.payloadIndex(),
                             &visited_allocs,
                             &in_progress_allocs,
                         );
+                    } else if (entry.alloc_id.isFnAddr()) {
+                        const vm_fn_idx = entry.alloc_id.payloadIndex();
+                        if (vm_fn_idx < self.callables.items.len) {
+                            const callable = self.callables.items[vm_fn_idx];
+                            const rodata_fn_idx = self.rodata_pool.internFnTarget(
+                                callable.def_id,
+                                callable.symbol_index,
+                            ) catch return error.OutOfMemory;
+                            promoted_target = ComptimeAllocId.fromFnIndex(rodata_fn_idx);
+                        }
                     }
                     relocs.append(self.allocator, .{
-                        .byte_offset = entry.byte_offset - src_ptr.byte_offset,
+                        .byte_offset = rel_off,
                         .target_alloc = promoted_target,
+                        .target_byte_offset = stored_target_off,
                     }) catch return error.OutOfMemory;
                 }
             }
@@ -16131,6 +17105,7 @@ pub const MirVm = struct {
                     relocs.append(self.allocator, .{
                         .byte_offset = reloc.byte_offset - src_ptr.byte_offset,
                         .target_alloc = reloc.target_alloc,
+                        .target_byte_offset = reloc.target_byte_offset,
                     }) catch return error.OutOfMemory;
                 }
             }
@@ -16579,6 +17554,10 @@ pub const MirVm = struct {
                 );
             }
             try self.checkPointerTargetNonStack(entry.alloc_id);
+            const stored_target_off: u32 = @truncate(if (ptr_width == 8)
+                std.mem.readInt(u64, canonical_bytes[entry.byte_offset..][0..8], .little)
+            else
+                std.mem.readInt(u32, canonical_bytes[entry.byte_offset..][0..4], .little));
             var target = entry.alloc_id;
             if (entry.alloc_id.domain() == .vm_alloc and entry.alloc_id != .null_ptr) {
                 target = try self.promoteVmAllocRawToRodata(
@@ -16586,10 +17565,21 @@ pub const MirVm = struct {
                     visited_allocs,
                     in_progress_allocs,
                 );
+            } else if (entry.alloc_id.isFnAddr()) {
+                const vm_fn_idx = entry.alloc_id.payloadIndex();
+                if (vm_fn_idx < self.callables.items.len) {
+                    const callable = self.callables.items[vm_fn_idx];
+                    const rodata_fn_idx = self.rodata_pool.internFnTarget(
+                        callable.def_id,
+                        callable.symbol_index,
+                    ) catch return error.OutOfMemory;
+                    target = ComptimeAllocId.fromFnIndex(rodata_fn_idx);
+                }
             }
             relocs.append(self.allocator, .{
                 .byte_offset = entry.byte_offset,
                 .target_alloc = target,
+                .target_byte_offset = stored_target_off,
             }) catch return error.OutOfMemory;
         }
         const blob_id = self.rodata_pool.internBlob(canonical_bytes, relocs.items, align_log2) catch
@@ -16600,6 +17590,99 @@ pub const MirVm = struct {
     }
 
     /// Converts a `VmEvalResult` into a `hir.ComptimeValue` (populating `out_store` for aggregates/variants).
+    /// Returns `true` when `raw_ty` can be losslessly encoded into `hir.ComptimeValue` without dropping pointer/fn relocations.
+    fn canRepresentInComptimeValue(
+        pool: *const InternPool,
+        sym_table: *const SymbolTable,
+        raw_ty: TypeId,
+        target_layout: TargetLayout,
+        depth: u8,
+    ) bool {
+        if (depth > 8) return false;
+        const raw_unwrapped = pool.unwrapUnderlyingType(raw_ty);
+        if (raw_unwrapped.isError()) return false;
+        const ty = pool.getSliceRefInner(raw_unwrapped) orelse raw_unwrapped;
+        if (ty == .unit_ty or ty == .never_ty or ty == .bool_ty or ty == .char_ty or
+            ty == .f32_ty or ty == .f64_ty or ty == .untyped_float_ty or ty == .str_ty)
+        {
+            return true;
+        }
+        if (resolveIntInfo(pool, ty, target_layout) != null) return true;
+        if (ty.isPrimitiveOrSentinel()) return false;
+
+        const ty_node = pool.getNode(ty);
+        if (ty_node.tag == .slice_ty) {
+            return pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs)) == .u8_ty;
+        }
+        if (ty_node.tag == .ref_ty or ty_node.tag == .raw_ptr_ty) {
+            const pointee = pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs));
+            if (pointee.isError() or pointee.isPrimitiveOrSentinel()) return false;
+            const p_node = pool.getNode(pointee);
+            return p_node.tag == .slice_ty and pool.unwrapUnderlyingType(TypeId.fromInt(p_node.lhs)) == .u8_ty;
+        }
+        return switch (ty_node.tag) {
+            .optional_ty => canRepresentInComptimeValue(
+                pool,
+                sym_table,
+                TypeId.fromInt(ty_node.lhs),
+                target_layout,
+                depth + 1,
+            ),
+            .result_ty => canRepresentInComptimeValue(
+                pool,
+                sym_table,
+                TypeId.fromInt(ty_node.lhs),
+                target_layout,
+                depth + 1,
+            ) and canRepresentInComptimeValue(
+                pool,
+                sym_table,
+                TypeId.fromInt(ty_node.rhs),
+                target_layout,
+                depth + 1,
+            ),
+            .array_ty => (ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0 and
+                canRepresentInComptimeValue(pool, sym_table, TypeId.fromInt(ty_node.lhs), target_layout, depth + 1),
+            .tuple_ty => blk_tup: {
+                for (pool.getTupleElements(ty)) |raw_el| {
+                    if (!canRepresentInComptimeValue(pool, sym_table, TypeId.fromInt(raw_el), target_layout, depth + 1)) {
+                        break :blk_tup false;
+                    }
+                }
+                break :blk_tup true;
+            },
+            .struct_ty => blk_st: {
+                var ord: u32 = 0;
+                while (computeCompositeFieldOffsetAndType(pool, sym_table, ty, ord, target_layout)) |f_info| : (ord += 1) {
+                    if (!canRepresentInComptimeValue(pool, sym_table, f_info.field_ty, target_layout, depth + 1)) {
+                        break :blk_st false;
+                    }
+                }
+                break :blk_st true;
+            },
+            .enum_ty => blk_en: {
+                const enum_sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+                if (enum_sym_idx.isNone() or enum_sym_idx.asInt() >= sym_table.symbols.items.len) break :blk_en false;
+                const enum_sym = sym_table.getSymbol(enum_sym_idx).*;
+                if (enum_sym.target_scope.isNone()) break :blk_en true;
+                var var_ord: u32 = 0;
+                for (sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                    if (sym_table.getSymbol(mem_idx).kind != .enum_variant_sym) continue;
+                    const pay_ty = resolveVariantPayloadType(pool, sym_table, ty, var_ord);
+                    var_ord += 1;
+                    if (pay_ty != .unit_ty and
+                        !canRepresentInComptimeValue(pool, sym_table, pay_ty, target_layout, depth + 1))
+                    {
+                        break :blk_en false;
+                    }
+                }
+                break :blk_en true;
+            },
+            else => false,
+        };
+    }
+
+    /// Converts a finished `VmEvalResult` into a `hir.ComptimeValue` (allocating aggregates in `out_store`).
     pub fn resultToComptimeValue(
         self: *MirVm,
         eval_res: VmEvalResult,
@@ -16638,7 +17721,12 @@ pub const MirVm = struct {
             return .{ .str_val = sym_id };
         }
 
-        const ty_node = self.pool.getNode(ty);
+        const raw_ty_node = self.pool.getNode(ty);
+        const eff_ty = if (raw_ty_node.tag == .bit_field_ty)
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(raw_ty_node.lhs))
+        else
+            ty;
+        const ty_node = self.pool.getNode(eff_ty);
         if (ty_node.tag == .ref_ty or ty_node.tag == .raw_ptr_ty) {
             const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs));
             const p_node = self.pool.getNode(pointee);
@@ -16879,7 +17967,11 @@ pub fn evalHirSubtreeWithMirVm(
 
     const expr_node = temp_store.getNode(hir_id);
     const resolved_ret_ty = if (!expected_ty.isError()) expected_ty else expr_node.type_id;
-    if (resolved_ret_ty.isError()) return null;
+    if (resolved_ret_ty.isError() or
+        !MirVm.canRepresentInComptimeValue(pool, sym_table, resolved_ret_ty, options.target_layout, 0))
+    {
+        return null;
+    }
 
     // Synthesize `return_local_id` and remap any locals referenced inside `hir_id` into contiguous slots:
     const ret_local_id = try temp_store.appendLocal(.{

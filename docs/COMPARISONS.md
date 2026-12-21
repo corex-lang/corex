@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4a`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4b`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -32,13 +32,14 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 | **C Header Interop (`@c_import`)** | **Built-in zero-`libclang` C11/C23 translator + FFI SAST contracts** `[Live]` | External `bindgen` + `libclang` + `unsafe` everywhere | Built-in `@cImport` (bundles heavy `libclang`) | Native | `cgo` (high call overhead) | `ctypes` / `cffi` (runtime overhead) |
 | **Zero-SDK Cross-Compilation & Wasm** | **11 targets + embedded `lld` + `.def`→`.lib` + `< 10 KB` `.wasm`** `[Live]` | Needs target linkers / MSVC SDK / `wasm-bindgen` | Built-in (`~45–50 MB` compiler archive) | Per-target cross-SDKs & sysroots | Built-in (`2–10 MB+` `.wasm` / binaries) | Interpreter / heavy bundlers |
 | **Structured Concurrency & Frame Caps** | **`<= 16 KiB` stackless `async`/`await` + `@linear` `TaskGroup` (`E0309`, `E0317`)** `[Live]` | Unstructured `tokio::spawn` + `Pin<&mut Self>` + `'static` | Rebuilding `Io` interface (no `async`/`await`) | `std::coroutine` (heap HALO lottery, no race proofs) | Unstructured goroutines (GC + data races) | `asyncio` (slow, unverified cancellation) |
-| **Compile-Time Execution (`comptime`)** | **Hermetic `MirVm` with spatial/temporal provenance & step caps** `[Live]` | Restricted `const fn` + slow proc-macros | Unrestricted `comptime` (no fuel/sandbox cap by default) | `constexpr` / template metaprogramming | None (`go generate`) | Import-time execution |
+| **Compile-Time Execution (`comptime`)** | **Hermetic `MirVm` + body-scoped `@Type` & zero-`unsafe` `@variant_*` reflection** `[Live]` | Restricted `const fn` + slow proc-macros | Unrestricted `comptime` (no fuel/sandbox cap; `@Type` removed in 0.16) | `constexpr` / template metaprogramming | None (`go generate`) | Import-time execution |
+| **Modal Casts & Pointer Provenance** | **Lossless `as` (`E0451`), modular `as%`, clamping `as\|`, checked `as?` + `.with_addr`/`.cast` & `@bit_cast`** `[Live]` | Monolithic `as` (silent `CWE-195`/`CWE-197` truncation & provenance loss) | Verbose `@as(T, @truncate(x))` + runtime `@intCast` traps | Unchecked `(T)x` / verbose `static_cast<T>(x)` | Unchecked `T(x)` (silent truncation & float UB) | Dynamic `int(x)` / `float(x)` |
 | **Built-In Deterministic `--sim` & `--fuzz`** | **First-class `test` / `bench` + `--sim --seed` + `--fuzz` + internal shrinker** `[Live]` | External crates (`cargo-fuzz`, `loom`, `turmoil`) | `std.testing.fuzz` (no virtual-time sim) | External (`libFuzzer`, custom harnesses) | `go test -fuzz` (no deterministic sim) | `hypothesis` / `atheris` |
 | **Installed Toolchain Footprint** | **`< 1 MB` self-hosted binary + tree-shaken `cx.*` stdlib** `[v0.0.1]` | `~800 MB–1.5 GB` (`rustup` + `rustc` + `cargo` + std rlibs) | `~45–50 MB` compressed (`libclang`/C++ headers) | `~500 MB–2 GB` (Clang/GCC/MSVC SDKs) | `~70–150 MB` | `~50–120 MB` |
 | **Dev Rebuild & Stateful Hot-Reload** | **Incremental `CompilerDb` + `< 10 ms` `corex lsp` `[Live]` + `< 5 ms` `--watch` `[0.x]`** | Slow (`cargo check` / `rust-analyzer` RAM bloat) | Fast incremental builds under active work | Slow header reparsing / `clangd` index lag | Fast (`go build` / `gopls`) | Instant startup, slow runtime |
 | **Module Discovery & Import Hygiene** | **Strict `1 File == 1 Module` (`0` `mod` files) + `/` module / `.` symbol `use` (`0` `*` globs) + `internal/` jailing** `[Live]` | `mod foo;` double-bookkeeping + `mod.rs` + `*` globs | `@import("path.zig")` strings (no visibility jailing) | `#include` textual re-parsing / unfinished C++20 `module` | Flat multi-file dir packages (`readdir`, no sub-visibility) | Runtime `sys.path` + `__init__.py` + `import *` |
 | **Columnar `@soa` Data Layout** | **First-class `@soa Vec[T]` & `&[mut] @soa [T]` slices (`0` macro boilerplate)** `[Live]` | External proc-macro crates (`soa_derive`) | `std.MultiArrayList(T)` (verbose field/slice APIs) | Manual parallel pointer arrays | Manual struct-of-slices | `numpy` / `polars` (FFI/heap boundary) |
-| **Compiler-Integrated Linter & Hygiene** | **49 warning-only `W0xxx` rules (`31` `Auto` + `7` `Unsafe` fixes + self-cleaning `@expect`)** `[Live]` | Separate `clippy` pass (`#[allow]` rots unless `#[expect]`) | Minimal compiler warnings (no built-in linter) | External `clang-tidy` (slow AST reparse, noisy `#pragma`s) | `go vet` + external `golangci-lint` | External `ruff` / `pylint` (`# noqa` drift) |
+| **Compiler-Integrated Linter & Hygiene** | **54 warning-only `W0xxx` rules (`34` `Auto` + `7` `Unsafe` fixes + self-cleaning `@expect`)** `[Live]` | Separate `clippy` pass (`#[allow]` rots unless `#[expect]`) | Minimal compiler warnings (no built-in linter) | External `clang-tidy` (slow AST reparse, noisy `#pragma`s) | `go vet` + external `golangci-lint` | External `ruff` / `pylint` (`# noqa` drift) |
 | **Legacy Syntax Baggage** | **Zero** (`corex fmt` + `corex upgrade` 4-tier layout/token/CST/type rewriter) `[Live]` | Editions accumulate (`2015`–`2024`, async/pin tech debt) | Pre-1.0 churn (manual upgrades) | 40+ years of legacy footguns | Minimal (`gofmt` / `go fix`) | Python 2→3 scars, typing legacy |
 
 ---
@@ -47,7 +48,7 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 
 ### 3.1 Zero-Annotation Memory Safety + True `@linear` Obligations (`[Live]`)
 
--   **Three-Tier Ownership (`Copy`, `AutoDrop`, `@linear`):** Values are `Copy` when bitwise trivial, `AutoDrop` when owning heap/OS resources with deterministic scope-exit cleanup, or `@linear` when silent dropping is itself a bug (e.g., uncommitted database transactions, active `TaskHandle[T]`s, capability tokens, hardware DMA leases).
+-   **Three-Tier Ownership (`Copy`, `AutoDrop`, `@linear`) & Split-Edge `errdefer` (`ADR-26E`):** Values are `Copy` when bitwise trivial, `AutoDrop` when owning heap/OS resources with deterministic scope-exit cleanup, or `@linear` when silent dropping is itself a bug (e.g., uncommitted database transactions, active `TaskHandle[T]`s, capability tokens, hardware DMA leases). Split-edge `errdefer` CFG lowering discharges `@linear` obligations strictly along `.Err` / `.None` unwind edges while catching post-consumption double-frees (`E0302`) and unreachable `errdefer` blocks (`W0336`) statically with zero runtime drop flags.
 -   **Ownership-Transparent Call Sites (`ADR-22B`):** Signatures and call sites agree visually without hidden C++ copies or Rust lifetime puzzles:
     -   `x: T` (requires `T: Copy`; callee-mutable via `var x: T`),
     -   `x: &T` / `x: &mut T` (shared or exclusive borrow; call sites pass `&x` / `&mut x`),
@@ -72,21 +73,22 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 -   On native targets (`x86_64`, `aarch64`), `cx_result_cc` lowers `T!E` onto `swiftcc` + `swifterror` dedicated error registers (`R12` / `X21`), turning the happy path of `expr?` into a single register test with zero stack-spill overhead and zero C++ DWARF unwind tables.
 -   `@derive(From)` on an error `enum` automatically synthesizes unambiguous `FromError` conversions for single-field variants (`E0427` on ambiguity), eliminating Rust's repetitive `impl From<IoError> for AppError` boilerplate.
 
-### 3.5 Constrained Type Groups & Inline Union Bounds (`[Live]`)
+### 3.5 Symmetric Generic Lattice Bounds, Modal Casts, Nominal Newtypes & Zero-`unsafe` Sum-Type Reflection (`[Live]`)
 
--   Instead of C++ template duck-typing walls or verbose Rust trait bounds (`fn scale<T: Copy + Add<Output = T> + Mul<Output = T>>(a: T, b: T) -> T`), CoreX provides 13 built-in $O(1)$ bitmask **Constrained Type Groups** (`Number`, `Integer`, `Signed`, `Unsigned`, `Float`, `Scalar`, `Bytes`, `Equatable`, `Comparable`, `Copy`, `FromBytes`, `IntoBytes`, `TrivialDrop`), user-defined type groups (`type WireScalar = u8 | u16 | u32 | u64;`), and PEP 695-style **inline union bounds** (`pub fn parse_header[Data: str | &[u8]](input: Data)`).
--   `distinct` nominal types (`pub type UserId = distinct u64;`) isolate units and IDs at zero runtime cost (`E0405`), `@secret` enforces volatile key zeroization and `Debug` redaction (`[Live]`, with constant-time taint discipline in `[0.x]`), and `is` range refinements (`pub type Port = u16 is 1..=65535;`) catch out-of-range constants and unverified casts (`E0406`).
+-   Instead of C++ template duck-typing walls or asymmetric Rust trait bounds + trailing `where` clauses, CoreX unifies generic constraints onto symmetric Boolean **`&`** (intersection) and **`|`** (union) operators with inline associated-type and receiver bounds (`[K: Equatable & Hash, D: str | &[u8], I: Iterator[Item = T]]`), provides 13 built-in $O(1)$ bitmask **Constrained Type Groups** (`Number`, `Integer`, `Signed`, `Unsigned`, `Float`, `Scalar`, `Bytes`, `Equatable`, `Comparable`, `Copy`, `FromBytes`, `IntoBytes`, `TrivialDrop`), and locks explicit **`&dyn Trait`** / **`OwnPtr[dyn (Read & Write)]`** as the sole existential syntax (`ADR-31B`, `E0256`, `E0454`).
+-   **Modal Type Conversion Algebra & Pointer Provenance (`ADR-31A`):** Bare **`x as T`** is restricted strictly to compile-time-proven portable lossless widening across all 32/64-bit targets (`E0451` on any truncation, sign loss, float mantissa loss, or `wasm32` `usize` narrowing); **`x as% T`** marks explicit modular bit truncation, same-width sign reinterpretation, or lossy IEEE-754 float rounding (blocking narrow-signed → wider-unsigned `CWE-195` traps); **`x as| T`** performs branchless `[T.MIN, T.MAX]` clamping and `NaN -> 0` float-to-integer saturation; **`x as? T`** returns range- and discriminant-checked `T?` (including `Int as? BackedEnum`); and raw pointer retyping/address math uses provenance-preserving **`ptr.cast[U]()`**, **`ptr.cast_mut()`**, **`ptr.addr()`**, **`ptr.with_addr(u)`**, **`(*T).from_addr(u)`**, and **`@bit_cast[T](x)`** (`E0452`, `W0218`).
+-   **Nominal Tuple-Struct Newtypes, Auto-Width `bit_field` `Int[W]` & Body-Scoped `@Type` Reflection (`ADR-31C`, `ADR-26C`):** `@repr(transparent) pub struct UserId(u64);` isolates units and IDs at zero runtime cost with `.0` projection and full 4-tier visibility encapsulation (paired with checked tuple-struct constructors, Pentagon Pass-4 interval tracking, and auto-width `bit_field` sub-width specifiers `u8[7]` + `_: 3 = 0` constant padding, `E0453`, `W0422`), `@secret` enforces volatile key zeroization and `Debug` redaction (`[Live]`, with constant-time taint discipline in `[0.x]`), and body-scoped **`@Type(const MetaTypeId)`** (`E0444` Signature Firewall) + **`@variant_{tag,init,field,extract}`** (`E0523`) enable 100% zero-`unsafe` sum-type reflection across niche-optimized, `@linear`, and `@repr(C)` enums.
 
 ### 3.6 Python-Grade Ergonomics With Zero Runtime Cost (`[Live]`)
 
 CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swift, and modern ML languages – redesigned to compile to 100% static, zero-allocation machine code:
 
--   **Flow-Sensitive `is` / `is not` & Positive-Spine Walrus `:=` (`SE-01`, `SE-02`):** `if (pkt := next_packet()) is .Some(header) and header.tag == 1 { … }` binds and narrows types down positive `and` chains with automatic reverse-LIFO cleanup before `else` – retiring `if let` / `while let` and `let … else` ceremony.
--   **Universal `: ReturnType`, `=>` Expression Functions & `/` / `*` Parameter Zones (`SE-07`, `SE-11`, `DR-26`, `DR-29`):** Every declaration, callable type (`fn(A): B`, `|A|: B`), and typed closure (`|x: i32|: i32 => x + 1`) uses one uniform `: ReturnType` sigil (retiring `->`), single-expression value functions write `pub fn len(&self): usize => self.count;`, and `pub fn open(path: str, /, *, read: bool = true, create: bool = false): File!IoError` prevents boolean-trap call sites (`open("a.txt", read: true)`) while keeping positional-only parameters free to rename without breaking callers.
+-   **Flow-Sensitive `is` / `is not` & Strict Left-to-Right Bounded `:=` (`SE-01`, `SE-02`, `SW-035`):** `if (pkt := next_packet()) is .Some(header) and header.tag == 1 { … }` binds and narrows types in strict written left-to-right order across `if`/`while` conditions, standalone positive `and` chains, `match (x := expr) { … }` headers, `f"…"` holes (`{x := expr}`), and call/initializer lists – with zero outer-scope leakage and automatic reverse-LIFO `AutoDrop` cleanup (`E0304` on unconsumed `@linear`).
+-   **Universal `: ReturnType`, `=>` Expression Functions, Explicit Braced `return` & `/` / `*` Parameter Zones (`SE-07`, `SE-11`, `DR-26`, `DR-29`, `SW-033`):** Every declaration, callable type (`fn(A): B`, `|A|: B`), and typed closure (`|x: i32|: i32 => x + 1`) uses one uniform `: ReturnType` sigil (retiring `->`), single-expression value functions write `pub fn len(&self): usize => self.count;`, braced `{ … }` non-`unit` functions state explicit `return expr;` (keeping value tail expressions inside `if`/`else`, `match` arms, closures, and `let x = { … };`), and `pub fn open(path: str, /, *, read: bool = true, create: bool = false): File!IoError` prevents boolean-trap call sites (`open("a.txt", read: true)`).
 -   **`1 File == 1 Module` Topology & Dual-Axis `/` + `.` `use` Headers (`DR-30`):** Every `.cx` file is automatically a module (`0` `mod` declarations, `0` `mod.cx` / `index.cx` barrels, file-top `@cfg(expr);` Early-Cutoff OS pruning). Header-only `use` separates filesystem/package navigation (`/`, `./`, `../`, `pkg/`) from in-module symbol projection (`.`, e.g., `use cx/fs as fs.{BufReader, File};`, retiring `{self}` and `*` globs), while compiler-enforced `**/internal/**` directory jailing seals SemVer surfaces (`E0025`, `W0216`–`W0217`).
 -   **Plain `"…"` Literals, Explicit `f"{expr=}"` / `f#"…"#` Formatting & `"<newline> … "` Multiline Strings (`SE-12`, `SE-13`, `DR-24`):** Unprefixed `"…"` is 100% plain `Copy` `str` (so JSON, SQL, regexes, and C codegen need zero `{{`/`}}` escaping), while `f"state: {count=}, {mask=:#010x}"` and `#`-guarded `f#"…"#` compile format specs into 8-byte `FmtSpec` descriptors (`0` heap allocations when passed to `FmtArgs` sinks like `@panic(f"bad {code=:#06x}")` or `Writer.print`). Any string form spans multiple dedented lines simply by following its opening `"` with a newline (`"<newline> … "`), retiring `"""` clutter.
 -   **Fat-Arrow `if cond => a else b`, Consolidated `@repr` / `@link` & 2-Character `/#` / `/|` Docstrings (`DR-24`, `DR-29`):** Condition-first `if cond => a else b` supports full `SE-01` `is` and `SE-02` `:=` narrowing without `{ }` noise; `@repr(C, packed: true, align: 64, zero_pad: true)` and `@link(name: "…", section: "…")` pack horizontally on one `<= 100`-column line while solving Rust's `packed` + `align` conflict (`E0587`); and `/#` (module) + `/|` (item, with `/| =>` return docs) + `//` (comment) form a clean 2-character line-only comment family.
--   **Zero-Call `subscript` + `yield` Accessors & First-Class `@soa` Views (`SE-21`, `DR-31`):** `pub subscript(row: usize, col: usize): T { let { yield … } inout { yield &mut … } }` compiles multi-dimensional indexing (`grid[r, c] += 1`) directly into inlined pointer projections with SAST post-`yield` writeback safety, while `@soa Vec[T]` and `&[mut] @soa [T]` transpose structs into contiguous SIMD-friendly columns with zero proc-macro boilerplate.
+-   **Zero-Call MVS `subscript` Accessors & First-Class `@soa` Views (`SE-21`, `DR-31`):** `pub subscript(row: usize, col: usize): T { & => …, &mut => &mut … }` (plus braced `& { … yield …; }` / `&mut { … yield &mut …; }` virtual projections) compiles multi-dimensional indexing (`grid[r, c] += 1`) directly into inlined pointer projections with SAST post-`yield` writeback safety, while `@soa Vec[T]` and `&[mut] @soa [T]` transpose structs into contiguous SIMD-friendly columns with zero proc-macro boilerplate.
 -   **`@constructor` & `@builder` Trailing Blocks (`SE-22`):** Enables SwiftUI/Kotlin-clean declarative DSLs (`Row(gap: 8) { Button("Save"); }`) that desugar to flat sequential `&mut Scope` calls with zero vtables or temporary VDOM heap trees.
 -   **Symmetric `^label` Jumps, `^fsm match` State Machines & Unified Pattern Ergonomics (`SE-23`, `DR-32`):** `^fsm match state { .Idle => continue ^fsm .Header, … }` and `^search for item in own queue { … break ^search; }` pair symmetric byte-adjacent `^label` anchors with `whole := [0x43, ..&body, crc]` sub-pattern & borrowed slice-rest bindings, `Pat where cond =>` match guards, and braceless `defer handle.close();` cleanup.
 -   **Simultaneous Tuple Swaps, Multi-Target `impl` & Explicit Overflow Assignments (`SE-14`, `SE-15`, `DR-26`):** `(left, right) = (right, left);` executes in 3 interference-free phases, `Config { port: 8080, ..base_cfg }` and `Packet { header: h, ..own prev_pkt }` enforce MVS partial-move and `@linear` leak laws statically, `impl Trait for u8 | u16 | u32 | u64` eliminates macro repetition, and `+%=` / `-%=` / `*%=` / `+|=` / `-|=` / `*|=` make wrapping and saturating updates explicit in place.
@@ -94,7 +96,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 ### 3.7 Zero-`libclang` C11/C23 Interop, FFI SAST Contracts & 11-Target Cross-Compilation (`[Live]`)
 
 -   **In-House C11/C23 Translator (`corex translate-c` & `@c_import`):** Preprocesses and translates C11/C23 headers directly into canonical `.cx` without bundling `libclang`, lowering `MSVC` vs. `SysV` / `AAPCS64` / `Wasm32` C bitfields into byte-exact `Prune-06` storage wrappers.
--   **Declarative FFI SAST Contracts:** `@null_terminated` (`E0308`), `@owned_by_caller` / `@free_with` / `@consumes` (`E0310`), `@may_be_null` / `@non_null` (`E0311`), `@slice_len` / `@byte_len` (`E0312` / `E0307` Pentagon proofs), and `@escapes` (`E0306`) turn unsafe C boundaries into compile-time-verified contracts.
+-   **Declarative FFI SAST Contracts & `static_mut_refs`-Safe Foreign Globals (`DR-10`, `ADR-31D`):** `@null_terminated` (`E0308`), `@owned_by_caller` / `@free_with` / `@consumes` (`E0310`), `@may_be_null` / `@non_null` (`E0311`), `@slice_len` / `@byte_len` (`E0312` / `E0307` Pentagon proofs), `@escapes` (`E0306`), and `extern "C" { [@trusted] let a: T; var b: T; }` (where mutable `extern var` bans `@trusted` and MVS `&`/`&mut` borrows via `E0455` to eliminate `static_mut_refs` aliasing UB) turn unsafe C boundaries into compile-time-verified contracts.
 -   **SDK-Less 11-Target Linking & `< 10 KB` Freestanding `wasm32`:** Emits Linux (`gnu`/`musl`), macOS (`x86_64`/`aarch64`), Windows (`msvc`/`gnu` with programmatic PE/COFF `.def` → Short-Import `.lib` synthesis), `wasm32-unknown-wasi`, and `< 10 KB` `wasm32-unknown-freestanding` artifacts with deterministic `K_GNU`/`K_BSD`/`K_COFF` archives.
 
 ### 3.8 `Pin`-Free `16 KiB` Stackless `async`/`await`, `@linear` `TaskGroup`, `4 B` OS Futexes & Zero-`libssl` Verified HTTPS (`[Live]`)
@@ -106,7 +108,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 ### 3.9 Built-In `< 10 ms` Language Server, Capability Auditor & Zero-Legacy Migration Suite (`[Live]`)
 
 -   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, completion, semantic-token delta, hygienic cross-file rename, and `DR-17` hover cards showing inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
--   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`, `DR-26`–`DR-32`):** Evaluates 49 zero-false-positive warning-only rules (`W00xx`–`W05xx`, bijectively mapped to `kebab-case` names) in the single shared `CompilerDb` pass with `31` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason: "…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
+-   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`, `DR-26`–`DR-32`):** Evaluates 54 zero-false-positive warning-only rules (`W00xx`–`W05xx`, bijectively mapped to `kebab-case` names) in the single shared `CompilerDb` pass with `34` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason: "…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
 -   **4-Tier Zero-Legacy `corex upgrade` Engine (`DR-14`, `UR-21-00`–`UR-32-05`, `49` rules):** Automatically relocates retired `mod.cx` / `root.cx` hubs and extracts inline `mod` blocks (`Tier 0`), upgrades lexical tokens and docstrings (`Tier 1`), rewrites lossless CST surface constructs (`Tier 2`), and modernizes `TypeId`-resolved idioms, `@deprecated` / `@fix_inline` library calls, and `corex.toml` / `corex.lock` manifests (`Tier 3`, `--accept-caps` without ever overriding `deny_caps`) while preserving 100% of comments and rolling back atomically if syntax errors increase.
 -   **Zero-Dependency `< 25 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` docstrings, `/` + `.` dual-axis `use` headers, `@soa`, symmetric `^label`s, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring full `f"…"` hole IntelliSense, `▸ Run test` / `▸ Run bench` CodeLens, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
 
@@ -137,7 +139,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 -   **Where C / C++ Hurt:** Silent Use-After-Free, double-free, uninitialized stack reads, spatial buffer overflows, signed overflow UB, preprocessor macro traps, sluggish C++ header/template compilation, implicit copy-constructor landmines, and lack of a built-in package manager, formatter, test runner, or fuzz/sim harness.
 -   **How CoreX Wins:**
-    -   **Eliminates UAF, double-free, uninitialized reads (`&out` `E0422`), exclusivity bugs (`E0305`), misaligned packed borrows (`E0441`), and static OOB (`E0307`) at compile time** while keeping C-identical struct layout control (`@repr(C, packed: true, align: 64, zero_pad: true)`, `bit_field Name: u32 | [u8; N]`, `enum Name: u8`, `*opaque`) (`[Live]`).
+    -   **Eliminates UAF, double-free, uninitialized reads (`&out` `E0422`), exclusivity bugs (`E0305`), misaligned packed borrows (`E0441`), silent `CWE-195`/`CWE-197` cast truncation (`E0451`), and static OOB (`E0307`) at compile time** while keeping C-identical struct layout control (`@repr(C, packed: true, align: 64, zero_pad: true)`, auto-width `bit_field Name: u32` / `[u8; N]` with `Int[W]` & `_: W = 0`, `enum Name: u8`, `*opaque`) (`[Live]`).
     -   **Explicit `own` moves and `Copy`-gated value parameters (`E0420`, `E0421`)** eliminate hidden C++ copy constructors (`[Live]`).
     -   **All-in-one `< 1 MB` binary** (`build`, `run`, `test`, `bench`, `fmt`, `check`, `lsp`, `upgrade`, `translate-c`) replacing CMake + Ninja + clang-format + clang-tidy + AddressSanitizer + GoogleTest (`[Live]` / `[v0.0.1]`).
 
@@ -146,7 +148,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 -   **Where Zig Hurts:** No static memory/lifetime/UAF safety (spatial/temporal checks rely on runtime debug allocators and vanish in `ReleaseFast`), verbose `comptime T: type` generics with duck-typed instantiation errors, no operator overloading or `subscript` accessors for math/SIMD/matrix code, no closures, no default/named function arguments, and a `~45–50 MB` compiler archive due to bundled `libclang`/LLVM C++ headers.
 -   **How CoreX Wins:**
     -   **Full compile-time memory, borrow, `@linear`, and Pentagon bounds verification** (`Release` builds stay memory-safe without runtime overhead) (`[Live]`).
-    -   **Checked generics via Constrained Type Groups** (`[T: Float]`, `[Data: str | &[u8]]`) + **3-tier closures** (`fn`, `|…|`, `own |…|`) + **`subscript`/`yield`** + **named/default arguments** (`[Live]`).
+    -   **Checked generics via symmetric `&`/`|` lattice bounds & Constrained Type Groups** (`[K: Equatable & Hash, D: str | &[u8], I: Iterator[Item = T]]`) + **`&dyn Trait`** + **3-tier closures** (`fn`, `|…|`, `own |…|`) + **MVS `subscript` (`& =>`, `&mut =>`)** + **named/default arguments** (`[Live]`).
     -   **In-house zero-`libclang` C11/C23 translator** (`[Live]`) keeping the entire CoreX toolchain **`< 1 MB`** (`[v0.0.1]`).
     -   **Implicit `context` (`context.allocator`, `context.rng_seed`, `context.logger`) + `with context.allocator = arena.as_handle() { … }`** (`SE-08`, `STD-01`) giving explicit allocator control and zero-instruction `TrivialDrop` arena destructor elision without threading `allocator: Allocator` through every single function signature (`[Live]`).
 
@@ -191,12 +193,11 @@ pub fn longest_non_empty<'a>(primary: &'a str, fallback: &'a str) -> Option<&'a 
 /| Returns the first non-empty borrowed `str` with zero lifetime annotations.
 pub fn longest_non_empty(primary: str, fallback: str): str? {
     if not primary.is_empty() {
-        .Some(primary)
+        return .Some(primary);
     } else if not fallback.is_empty() {
-        .Some(fallback)
-    } else {
-        .None
+        return .Some(fallback);
     }
+    return .None;
 }
 ```
 
@@ -236,7 +237,7 @@ pub fn process_frame(buf: &[u8], out_crc: &out u32): u32!IoError {
     }
     let tail = buf[$-1];  // Statically proven `< buf.len()`; zero runtime bounds check!
     out_crc.* = tail as u32;  // Omitting `&out` initialization on any path triggers `E0422`!
-    .Ok(out_crc.*)
+    return .Ok(out_crc.*);
 }
 ```
 
@@ -256,11 +257,11 @@ pub fn load_endpoint(raw_env: str?, /, *, default_port: u16 = 8080): u16!ConfigE
     if port == 0 {
         return .Err(.InvalidPort(port));
     }
-    .Ok(port)
+    return .Ok(port);
 }
 ```
 
-### Showcase 4: `@no_alloc` + `@max_stack` + Zero-Alloc `f"{x=}"` Diagnostics (`[Live]`)
+### Showcase 4: `@no_alloc` + `@max_stack` + Modal `as%` + Zero-Alloc `f"{x=}"` Diagnostics (`[Live]`)
 
 ```cx
 // Statically proven: 0 heap allocations, <= 512 bytes stack across entire call graph:
@@ -271,17 +272,18 @@ pub fn decode_register(raw_word: u32): u16 {
         // Formatted `f"{magic=:#06x}"` builds `FmtArgs` on the stack with ZERO heap allocation:
         @panic(f"corrupt hardware register header: {magic=:#06x}");
     }
-    raw_word as u16
+    return raw_word as% u16;
 }
 ```
 
-### Showcase 5: Bit-Exact `bit_field` (`uN` & `[u8; N]`), `subscript`/`yield` & `^fsm match` (`[Live]`)
+### Showcase 5: Auto-Width `bit_field` (`Int[W]` & `_: W = 0`), MVS `subscript` & `^fsm match` (`[Live]`)
 
 ```cx
 pub bit_field MacHeader: [u8; 6] {
-    pub oui: u32 | 24,
-    pub flags: u8 | 4,
-    pub nic: u32 | 20,
+    pub oui: u32[24],
+    pub is_local: bool,
+    _: 3 = 0,
+    pub nic: u32[20],
 }
 
 pub struct Ring4[T = i32] {
@@ -290,14 +292,7 @@ pub struct Ring4[T = i32] {
 
 impl[T] Ring4[T] {
     // Zero-call projected accessor supporting both `ring[i]` reads and `ring[i] += 1` RMW:
-    pub subscript(idx: usize): T {
-        let {
-            yield self.slots[idx % 4];
-        }
-        inout {
-            yield &mut self.slots[idx % 4];
-        }
-    }
+    pub subscript(idx: usize): T { & => self.slots[idx % 4], &mut => &mut self.slots[idx % 4] }
 }
 
 pub enum State: u8 {
@@ -309,7 +304,7 @@ pub enum State: u8 {
 pub fn scan_frames(bytes: &[u8]): usize {
     var cursor: usize = 0;
     var frames: usize = 0;
-    ^fsm match State.Start {
+    return ^fsm match State.Start {
         .Start => {
             if cursor >= bytes.len() {
                 continue ^fsm .Done;
@@ -322,7 +317,7 @@ pub fn scan_frames(bytes: &[u8]): usize {
             continue ^fsm .Start;
         },
         .Done => frames,
-    }
+    };
 }
 ```
 
@@ -349,16 +344,16 @@ pub fn Section(
     _ = title;
     var state = UiList { .. };
     build_children(&mut state);
-    state
+    return state;
 }
 
 pub fn build_toolbar(): UiList {
     // Compiles to flat sequential stack mutations (`state.count == 3`, `total_weight == 7`):
-    Section("Actions") {
+    return Section("Actions") {
         Item(weight: 4);
         Item(weight: 2);
         Item();
-    }
+    };
 }
 ```
 
@@ -375,7 +370,7 @@ extern "C" {
 }
 
 pub async fn parallel_digest(label: CStr, payload: &[u8]): i32 {
-    task_group(|grp| {
+    return task_group(|grp| {
         // `spawn_local` runs on the current thread (`CStr` + `&[u8]` safe); dual `&mut` or cross-thread `spawn` fails with `E0309`:
         let left = grp.spawn_local(
             own async {
@@ -389,7 +384,7 @@ pub async fn parallel_digest(label: CStr, payload: &[u8]): i32 {
             },
         );
         left.join().await + right.join().await
-    }).await
+    }).await;
 }
 ```
 
@@ -434,7 +429,7 @@ pub fn connect_host(endpoint: str): i32 => connect_timeout(endpoint, timeout_ms:
 
 pub fn connect_timeout(endpoint: str, *, timeout_ms: u32 = 5000): i32 {
     _ = endpoint;
-    timeout_ms as i32
+    return timeout_ms as| i32;
 }
 
 // Running `corex check --fix` or `corex upgrade` rewrites `connect_host(addr)` →
@@ -468,7 +463,7 @@ pub fn summarize_tokens(tokens: &[str]): String!AllocError {
     })?;
 
     // `<= 23`-byte UTF-8 stays 100% inline on the stack (`24B` SSO; `String?` is also `24B`):
-    .Ok(String.fmt(f"u={counts.len()},n={seen_len}"))
+    return .Ok(String.fmt(f"u={counts.len()},n={seen_len}"));
 }
 ```
 
@@ -502,11 +497,11 @@ pub fn write_status(out: &mut Writer, hdr: FrameHeader?, node: str): unit!IoErro
     _ = EMPTY_META_SQL;
     let state = if hdr is .Some(active) and (active.flags & 1_u32) != 0_u32 => "UP" else "DOWN";
     let seq_num = if hdr is .Some(active) => active.seq else 0_u64;
-    out.print(
+    return out.print(
         f#"
             {{"node": "{node}", "state": "{state}", "seq": {seq_num}}}
             "#,
-    )
+    );
 }
 ```
 
@@ -518,7 +513,7 @@ pub fn write_status(out: &mut Writer, hdr: FrameHeader?, node: str): unit!IoErro
 /| Reserves an internal cross-module hook until sibling `cx/io` lands; once called outside this module,
 /| `corex check` automatically flags the stale `@expect` via `W0002` with a 1-click removal fix!
 @expect(unused-pkg-visibility, reason: "reserved for sibling wire codec")
-pub(pkg) fn encode_varint_tail(word: u64): u8 => (word & 0x7F_u64) as u8;
+pub(pkg) fn encode_varint_tail(word: u64): u8 => (word & 0x7F_u64) as% u8;
 ```
 
 ### Showcase 13: Zero-Memset `OutBuf`, Capability-Jailed `Dir` & `BatBadBut`-Safe `Command` (`[Live]`)
@@ -544,11 +539,11 @@ pub fn run_sandboxed_tool(sandbox_root: Path, rel_cfg: str, tool_exe: Path): Out
     var reader = BufReader.over_uninit(cfg_file.as_reader(), &out raw_buf);
     let flag_line = reader.next_line()? orelse "--check";
 
-    Command
+    return Command
         .new(tool_exe)
         .arg(flag_line)
         .stdout(Stdio.piped())
-        .output()
+        .output();
 }
 ```
 
@@ -580,10 +575,10 @@ use cx/test.assert_eq;
 @cli_command(name: "cx-serve", version: "0.1.0", about: "Zero-alloc CLI demo")
 pub struct ServeOpts {
     /| Worker thread count (`-j` / `--jobs`).
-    @arg(short: .Some('j'), long: "jobs", value_name: "N", help: "Worker threads")
+    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker threads")
     pub jobs: u16 = 4,
     /| Suppresses startup status banner (`-q` / `--quiet` / `--no-quiet`).
-    @flag(short: .Some('q'), long: "quiet", help: "Suppress banner", negatable: true)
+    @flag(short: 'q', long: "quiet", help: "Suppress banner", negatable: true)
     pub quiet: bool = false,
 }
 
@@ -591,7 +586,7 @@ pub struct ServeOpts {
 @derive(Equatable, Debug, Serialize, Deserialize, Arbitrary) @serde(deny_unknown_fields: true)
 pub struct ServiceConfig {
     /| Logical service identifier mapped from `"service-name"`.
-    @serde(rename: .Some("service-name"))
+    @serde(rename: "service-name")
     pub name: String,
     /| Bound TCP listener port.
     pub port: u16 = 8080,
@@ -666,13 +661,13 @@ pub fn step_and_scan(particles: &mut @soa [Particle], batches: own Vec[&[u8]], /
         match batch {
             whole := [0x43_u8, ..&body, checksum] where not body.is_empty() => {
                 matched_crc = checksum;
-                matched_crc +%= whole.len() as u8;
+                matched_crc +%= whole.len() as% u8;
                 break ^search;
             },
             [0x00_u8, ..] => continue ^search,
             _ => {},
         }
     }
-    matched_crc
+    return matched_crc;
 }
 ```

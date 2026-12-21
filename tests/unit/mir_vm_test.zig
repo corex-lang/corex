@@ -157,12 +157,12 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
         "    Wide(u128),\n" ++
         "}\n" ++
         "pub bit_field CompactFlags : u16 {\n" ++
-        "    pub is_live: bool | 1,\n" ++
-        "    pub code: u16 | 15,\n" ++
+        "    pub is_live: bool,\n" ++
+        "    pub code: u16[15],\n" ++
         "}\n" ++
         "pub bit_field WideFlags : u128 {\n" ++
-        "    pub low_half: u64 | 64,\n" ++
-        "    pub high_half: u64 | 64,\n" ++
+        "    pub low_half: u64,\n" ++
+        "    pub high_half: u64,\n" ++
         "}\n" ++
         "pub fn make_wide_u128(seed: u128): u128 {\n" ++
         "    let shift_bits: u128 = 64;\n" ++
@@ -183,7 +183,7 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
         "    let wrapped: SampleOpt = .Wide(big_val);\n" ++
         "    let high_part: i64 = match wrapped {\n" ++
         "        .Empty => 0,\n" ++
-        "        .Wide(payload) => ((payload >> shift_bits) as i64) + ((payload & low_mask) as i64),\n" ++
+        "        .Wide(payload) => ((payload >> shift_bits) as% i64) + ((payload & low_mask) as% i64),\n" ++
         "    };\n" ++
         "    let tup: (i64, str) = (11, \"corex\");\n" ++
         "    var soa_arr: @soa [SampleNode; 2] = @default_init[@soa [SampleNode; 2]]();\n" ++
@@ -203,7 +203,7 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
         "    let fixed_i64: [i64; 2] = [6, 9];\n" ++
         "    let slice_first = read_slice_head(&fixed_i64);\n" ++
         "    return high_part + tup.0 + soa_arr[1].weight + (compact.code as i64) +\n" ++
-        "        (wide_bf.high_half as i64) + via_ref + slice_first + (tup.1.len() as i64);\n" ++
+        "        (wide_bf.high_half as% i64) + via_ref + slice_first + (tup.1.len() as% i64);\n" ++
         "}\n";
 
     const layouts = [_]TargetLayout{ TargetLayout.NATIVE_64, TargetLayout.WASM32 };
@@ -616,14 +616,14 @@ test "test_mir_vm_comptime_diagnostics_e0504_spatial_oob_and_negative_index" {
         "pub fn trigger_oob_inner(kind: i32, raw_idx: i32): i32 {\n" ++
         "    let fixed_arr: [i32; 3] = [10, 20, 30];\n" ++
         "    if kind == 0 {\n" ++
-        "        return fixed_arr[raw_idx as usize];\n" ++
+        "        return fixed_arr[(raw_idx as isize) as% usize];\n" ++
         "    } else if kind == 1 {\n" ++
-        "        return slice_read_oob(&fixed_arr, raw_idx as usize);\n" ++
+        "        return slice_read_oob(&fixed_arr, (raw_idx as isize) as% usize);\n" ++
         "    }\n" ++
         "    var soa_cells: @soa [Cell; 2] = @default_init[@soa [Cell; 2]]();\n" ++
         "    soa_cells[0].val = 1;\n" ++
         "    soa_cells[1].val = 2;\n" ++
-        "    return soa_cells[raw_idx as usize].val;\n" ++
+        "    return soa_cells[(raw_idx as isize) as% usize].val;\n" ++
         "}\n" ++
         "pub fn trigger_oob_outer(kind: i32, raw_idx: i32): i32 {\n" ++
         "    return trigger_oob_inner(kind, raw_idx);\n" ++
@@ -1025,7 +1025,7 @@ test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
         "        1,\n" ++
         "    );\n" ++
         "    let attr_val: usize = match meta_opt {\n" ++
-        "        .Some(meta) => meta.slot_id as usize,\n" ++
+        "        .Some(meta) => meta.slot_id as| usize,\n" ++
         "        .None => 0,\n" ++
         "    };\n" ++
         "    let blob = @embed_bytes(\"assets/header.bin\");\n" ++
@@ -1305,7 +1305,7 @@ test "test_mir_vm_standalone_pure_memo_structural_body_identity_without_db" {
 test "test_mir_vm_dr22_byte_literals_raw_ptr_deref_and_caller_location" {
     const dr22_vm_src =
         "pub fn caller_line(loc: SourceLoc = @caller_location()): i64 {\n" ++
-        "    return (loc.line as i64) + (loc.fn_name.len() as i64);\n" ++
+        "    return (loc.line as i64) + (loc.fn_name.len() as% i64);\n" ++
         "}\n" ++
         "pub fn eval_dr22_vm(): i64 {\n" ++
         "    let magic: &[u8] = b\"CX\";\n" ++
@@ -1361,7 +1361,7 @@ test "test_mir_vm_dr24_plain_literal_braces_fmt_strings_cache_line_and_inline_if
         "pub struct CacheAlignedSlot {\n" ++
         "    pub word: u64,\n" ++
         "}\n" ++
-        "pub fn eval_dr24_vm(seed: i64): usize {\n" ++
+        "pub comptime fn eval_dr24_vm(seed: i64): usize {\n" ++
         "    let x: i64 = 77;\n" ++
         "    let plain_three: str = \"{x}\";\n" ++
         "    let plain_four: str = \"{{}}\";\n" ++
@@ -1415,4 +1415,240 @@ test "test_mir_vm_dr24_plain_literal_braces_fmt_strings_cache_line_and_inline_if
         const eval_res = try vm_engine.evalBody(entry_body, &.{.{ .scalar_i64 = 7 }});
         try std.testing.expectEqual(case_item.expected, eval_res.slot.scalar_u64);
     }
+}
+
+// ---- Phase 11.4b Reflection, StrBuilder, Rodata & Slices -----
+
+test "test_mir_vm_phase114b_variant_intrinsics_enum_reflection_comptime_str_builder_and_e0523" {
+    const vm_refl_src =
+        \\use cx/meta.{ComptimeStrBuilder, MetaTypeId};
+        \\
+        \\@attribute_schema(targets: [.EnumVariant])
+        \\pub struct WireOp {
+        \\    pub opcode: u32 = 0,
+        \\}
+        \\
+        \\pub enum FrameKind {
+        \\    @WireOp(opcode: 11)
+        \\    Ping,
+        \\    @WireOp(opcode: 22)
+        \\    Data(u32),
+        \\    @WireOp(opcode: 33)
+        \\    Pair(u32, u16),
+        \\}
+        \\
+        \\pub comptime fn eval_reflection_and_builder(): i64 {
+        \\    let enum_info = match @type_info[FrameKind]().kind {
+        \\        .Enum(info) => info,
+        \\        _ => unreachable,
+        \\    };
+        \\    let var_count: i64 = enum_info.variants.len() as% i64;
+        \\    let ping_unit: i64 = if enum_info.variants[0].is_unit() => 1 else 0;
+        \\    let pair_not_unit: i64 = if enum_info.variants[2].is_unit() => 1000 else 2;
+        \\    let attr_code: i64 = match enum_info.variants[1].get_attr[WireOp]() {
+        \\        .Some(op_meta) => op_meta.opcode as i64,
+        \\        .None => 0,
+        \\    };
+        \\
+        \\    var pkt = @variant_init[FrameKind, 2]((40_u32, 7_u16));
+        \\    let init_tag: i64 = @variant_tag(&pkt) as i64;
+        \\    if @variant_field[2, 0](&mut pkt) is .Some(first_slot) {
+        \\        first_slot.* += 5_u32;
+        \\    }
+        \\    let extracted_sum: i64 = match @variant_extract[2](own pkt) {
+        \\        .Ok(pair_tup) => (@field(pair_tup, 0) as i64) + (@field(pair_tup, 1) as i64),
+        \\        .Err(_) => 0,
+        \\    };
+        \\
+        \\    var sb = ComptimeStrBuilder.with_capacity(32);
+        \\    sb.push_str("cx");
+        \\    sb.push_char('-');
+        \\    sb.print(f"n={extracted_sum}");
+        \\    let built_str: str = sb.finish();
+        \\
+        \\    var tail_acc: str = "a";
+        \\    var iter_idx: i64 = 0;
+        \\    while iter_idx < 4 {
+        \\        tail_acc = f"{tail_acc}b";
+        \\        iter_idx += 1;
+        \\    }
+        \\
+        \\    return var_count * 1000 + (ping_unit + pair_not_unit) * 100 + attr_code +
+        \\        init_tag * 10 + extracted_sum + (built_str.len() as% i64) + (tail_acc.len() as% i64);
+        \\}
+        \\
+        \\pub const REFL_SCORE: i64 = eval_reflection_and_builder();
+        \\
+        \\pub comptime fn trigger_forged_meta_id(): usize {
+        \\    let forged = MetaTypeId { raw_id: 999999_u32 };
+        \\    return forged.type_info().size;
+        \\}
+        \\
+        \\pub const FORGED_SIZE: usize = trigger_forged_meta_id();
+    ;
+
+    var db = try query_db.CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+    const refl_file = FileId.fromInt(71);
+    _ = try db.setInput(refl_file, vm_refl_src, .low);
+    const item_tree = try db.extractItemTree(refl_file);
+
+    const score_def = item_tree.findByName("REFL_SCORE").?.def_id;
+    const score_art = try db.evalComptimeDef(score_def);
+    try std.testing.expect(!score_art.has_errors);
+    // `var_count = 3` (`3000`) + `3 * 100` (`300`) + `attr_code = 22` + `init_tag = 2` (`20`) +
+    // `extracted_sum = 45 + 7 = 52` + `built_str = "cx-n=52"` (`7`) + `tail_acc = "abbbb"` (`5`) = `3406`:
+    try std.testing.expectEqual(@as(i128, 3406), score_art.value.int_val);
+
+    // Forged `MetaTypeId` in `forged.type_info()` must trap with `E0523`:
+    const forged_def = item_tree.findByName("FORGED_SIZE").?.def_id;
+    const forged_art = try db.evalComptimeDef(forged_def);
+    try std.testing.expect(forged_art.has_errors);
+    try std.testing.expect(hasDiag(db.getComptimeDiagnostics(forged_def).?, .e0523_invalid_comptime_reflection));
+}
+
+test "test_mir_vm_phase114b_rodata_reloc_interior_offset_and_fn_targets_after_vm_deinit" {
+    const rodata_src =
+        \\pub struct DispatchEntry {
+        \\    pub window: &[u64],
+        \\    pub callback: fn(i64): i64,
+        \\}
+        \\
+        \\pub fn double_cb(input: i64): i64 {
+        \\    return input * 2;
+        \\}
+        \\
+        \\pub const BACKING_WORDS: [u64; 4] = [10, 20, 30, 40];
+        \\
+        \\pub comptime fn build_dispatch_entry(): DispatchEntry {
+        \\    return DispatchEntry {
+        \\        window: BACKING_WORDS[1..3],
+        \\        callback: double_cb,
+        \\    };
+        \\}
+        \\
+        \\pub const DISPATCH_CONST: DispatchEntry = build_dispatch_entry();
+    ;
+
+    var db = try query_db.CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+    const rodata_file = FileId.fromInt(72);
+    _ = try db.setInput(rodata_file, rodata_src, .low);
+    const item_tree = try db.extractItemTree(rodata_file);
+    const dispatch_def = item_tree.findByName("DISPATCH_CONST").?.def_id;
+    const dispatch_art = try db.evalComptimeDef(dispatch_def);
+    try std.testing.expect(!dispatch_art.has_errors);
+
+    // Critic Hazard 9 (`ADR-26D`): `db.evalComptimeDef` destroys its transient `MirVm` before returning,
+    // so `db.rodata_pool` must preserve both `target_byte_offset == 8` and `fn_targets` on its own!
+    const promoted_alloc = dispatch_art.rodata_id;
+    try std.testing.expectEqual(AllocDomain.rodata_blob, promoted_alloc.domain());
+    const blob = db.rodata_pool.getBlob(promoted_alloc.payloadIndex()).?;
+    try std.testing.expectEqual(@as(usize, 2), blob.relocs.len);
+
+    var saw_interior_offset_eight = false;
+    var saw_remapped_fn_target = false;
+    for (blob.relocs) |reloc| {
+        if (reloc.target_alloc.domain() == .rodata_blob and reloc.target_byte_offset == 8) {
+            saw_interior_offset_eight = true;
+        }
+        if (reloc.target_alloc.isFnAddr()) {
+            const fn_idx = reloc.target_alloc.payloadIndex();
+            try std.testing.expect(fn_idx < db.rodata_pool.fn_targets.items.len);
+            const fn_target = db.rodata_pool.fn_targets.items[fn_idx];
+            try std.testing.expect(!fn_target.sym_idx.isNone());
+            try std.testing.expectEqualStrings(
+                "double_cb",
+                db.symbol_table.getSymbol(fn_target.sym_idx).name_text,
+            );
+            saw_remapped_fn_target = true;
+        }
+    }
+    try std.testing.expect(saw_interior_offset_eight);
+    try std.testing.expect(saw_remapped_fn_target);
+}
+
+test "test_mir_vm_phase114b_ptr_provenance_e0503_slice_chunks_and_endian_bytes" {
+    const slice_ptr_src =
+        \\pub fn eval_slices_and_ptrs(): i64 {
+        \\    var buf: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+        \\    let bytes: &mut [u8] = buf[0..8];
+        \\    _ = bytes.write_le_u32(0, 0x04030201_u32);
+        \\    _ = bytes.write_be_u16(4, 0x0506_u16);
+        \\    let oob_write: i64 = if bytes.write_le_u32(6, 1_u32) is .None => 1 else 900;
+        \\    let le_val: i64 = (bytes.read_le_u16(0) orelse 0_u16) as i64;
+        \\    let be_val: i64 = (bytes.read_be_u16(4) orelse 0_u16) as i64;
+        \\    let max_off: usize = (-1_isize) as% usize;
+        \\    let overflow_safe: i64 = if bytes.read_le_u32(max_off) is .None => 2 else 900;
+        \\
+        \\    let head_pair: i64 = if bytes.first_chunk[2]() is .Some(ch) => (ch.*[0] as i64) + (ch.*[1] as i64) else 0;
+        \\    let mid_chunk: i64 = if bytes.chunk_at[2](4) is .Some(mc) => (mc.*[0] as i64) * 10 + (mc.*[1] as i64) else 0;
+        \\    let empty_ref: &[i64] = &[];
+        \\    let empty_ok: i64 = if empty_ref.get_copy(0) is .None => 4 else 900;
+        \\
+        \\    var pair_words: [i64; 2] = [30, 70];
+        \\    let base_ptr: *mut i64 = &raw mut pair_words[0];
+        \\    let same_alloc_second: *mut i64 = unsafe { base_ptr.with_addr(8_usize) };
+        \\    let read_via_prov: i64 = unsafe { same_alloc_second.* };
+        \\    let eq_refs: i64 = if (&pair_words[0] == &30_i64) and not @ptr_eq(&pair_words[0], &pair_words[1]) => 8 else 0;
+        \\
+        \\    return oob_write + le_val + be_val + overflow_safe + head_pair + mid_chunk + empty_ok + read_via_prov + eq_refs;
+        \\}
+        \\
+        \\pub comptime fn symbolic_addr_trap(): usize {
+        \\    let stack_val: i64 = 123;
+        \\    let raw_p: *i64 = &raw stack_val;
+        \\    return unsafe { raw_p.addr() };
+        \\}
+    ;
+
+    var bundle = try mir.lowerSourceToMir(
+        std.testing.allocator,
+        FileId.fromInt(1),
+        slice_ptr_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.hir_bundle.diagnostics.hasErrors());
+
+    var rodata_pool = RodataPool.init(std.testing.allocator);
+    defer rodata_pool.deinit();
+    var vm_engine = try MirVm.init(
+        std.testing.allocator,
+        &bundle.hir_bundle.interner,
+        &bundle.hir_bundle.pool,
+        &bundle.hir_bundle.sym_table,
+        &rodata_pool,
+        null,
+        &bundle.hir_bundle.diagnostics,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer vm_engine.deinit();
+    try registerAllBodies(&vm_engine, &bundle);
+
+    const ok_body = bundle.mir_bundle.findBodyByName(&bundle.hir_bundle.interner, "eval_slices_and_ptrs").?;
+    const eval_res = try vm_engine.evalBody(ok_body, &.{});
+    // `oob_write = 1`, `le_val = 0x0201 = 513`, `be_val = 0x0506 = 1286`, `overflow_safe = 2`,
+    // `head_pair = 1 + 2 = 3`, `mid_chunk = 5 * 10 + 6 = 56`, `empty_ok = 4`, `read_via_prov = 70`, `eq_refs = 8` -> `1943`:
+    try std.testing.expectEqual(@as(i64, 1943), eval_res.slot.scalar_i64);
+
+    // Calling `.addr()` on a symbolic stack pointer at `comptime` must trap with `E0503`:
+    var addr_sink = DiagnosticSink.init(std.testing.allocator);
+    defer addr_sink.deinit();
+    var addr_vm = try MirVm.init(
+        std.testing.allocator,
+        &bundle.hir_bundle.interner,
+        &bundle.hir_bundle.pool,
+        &bundle.hir_bundle.sym_table,
+        &rodata_pool,
+        null,
+        &addr_sink,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer addr_vm.deinit();
+    try registerAllBodies(&addr_vm, &bundle);
+    const trap_body = bundle.mir_bundle.findBodyByName(&bundle.hir_bundle.interner, "symbolic_addr_trap").?;
+    try std.testing.expectError(error.ForbiddenOperation, addr_vm.evalBody(trap_body, &.{}));
+    try std.testing.expect(hasDiag(&addr_sink, .e0503_forbidden_comptime_operation));
 }

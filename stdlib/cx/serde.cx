@@ -14,7 +14,7 @@ pub use ./serde/bin;
 pub use ./serde/json;
 pub use ./serde/toml;
 
-use cx/meta.{EnumInfo, MetaId, PrimKind, TypeInfo};
+use cx/meta.{ComptimeStrBuilder, MetaTypeId, TypeInfo, VariantKind};
 
 @cfg(test)
 use ./cli.ByteTextEdit;
@@ -330,101 +330,35 @@ pub trait Deserialize {
 }
 
 // ------------ Internal Reflection Helper Wrappers -------------
-/| Compile-time stack buffer holding a case-converted field or variant identifier (`<= 128` ASCII bytes).
-@derive(Copy)
-struct IdentBuf {
-    /| Converted UTF-8/ASCII identifier bytes.
-    bytes: [u8; 128],
-    /| Active byte length in `0..=128`.
-    len: usize,
-}
-
-/| Runtime descriptor for a single field or tuple element of an enum variant payload (`DR-05` §3.4 Tier-2).
-@derive(Copy)
-struct MetaFieldRt {
-    /| Wire field name (`""` for positional tuple elements).
-    name: str,
-    /| Payload-relative byte offset.
-    byte_offset: usize,
-    /| Leaf/array `META_TAG_*` discriminant.
-    tag_code: u8,
-    /| Element `META_TAG_*` when `tag_code == META_TAG_ARRAY`.
-    elem_tag: u8,
-    /| `@serde(skip: true)` flag.
-    is_skipped: bool,
-    /| `true` when missing wire key is permitted (`Option[T]` or defaultable).
-    is_opt: bool,
-    /| Element byte stride when `tag_code == META_TAG_ARRAY`.
-    elem_stride: u32,
-    /| Element count when `tag_code == META_TAG_ARRAY`.
-    arr_len: u32,
+/| Internal enum wire-tagging dispatch mode used by `deserialize_enum_variant_by_ord`.
+@derive(Copy, Equatable)
+enum EnumWireMode: u8 {
+    /| Positional binary ordinal + payload (`cx.serde.bin`).
+    Binary = 0,
+    /| Default externally tagged `"Unit"` or `{"Variant": payload}`.
+    External = 1,
+    /| Internally tagged `{"tag": "Variant", …fields…}`.
+    Internal = 2,
+    /| Adjacently tagged `{"tag": "Variant", "content": payload}`.
+    Adjacent = 3,
+    /| Untagged structural trial-and-rewind (`@serde(untagged: true)`).
+    Untagged = 4,
 }
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| Maximum pre-allocated container capacity (`1,024`) from untrusted wire length hints before incremental growth.
 const MAX_PREALLOC_ELEMS: usize = 1_024_usize;
 
-/| Runtime payload tag for `unit` (`()`).
-const META_TAG_UNIT: u8 = 0_u8;
-/| Runtime payload tag for `bool`.
-const META_TAG_BOOL: u8 = 1_u8;
-/| Runtime payload tag for `i8`.
-const META_TAG_I8: u8 = 2_u8;
-/| Runtime payload tag for `i16`.
-const META_TAG_I16: u8 = 3_u8;
-/| Runtime payload tag for `i32`.
-const META_TAG_I32: u8 = 4_u8;
-/| Runtime payload tag for `i64`.
-const META_TAG_I64: u8 = 5_u8;
-/| Runtime payload tag for `i128`.
-const META_TAG_I128: u8 = 6_u8;
-/| Runtime payload tag for `isize`.
-const META_TAG_ISIZE: u8 = 7_u8;
-/| Runtime payload tag for `u8`.
-const META_TAG_U8: u8 = 8_u8;
-/| Runtime payload tag for `u16`.
-const META_TAG_U16: u8 = 9_u8;
-/| Runtime payload tag for `u32`.
-const META_TAG_U32: u8 = 10_u8;
-/| Runtime payload tag for `u64`.
-const META_TAG_U64: u8 = 11_u8;
-/| Runtime payload tag for `u128`.
-const META_TAG_U128: u8 = 12_u8;
-/| Runtime payload tag for `usize`.
-const META_TAG_USIZE: u8 = 13_u8;
-/| Runtime payload tag for `f32`.
-const META_TAG_F32: u8 = 14_u8;
-/| Runtime payload tag for `f64`.
-const META_TAG_F64: u8 = 15_u8;
-/| Runtime payload tag for `char`.
-const META_TAG_CHAR: u8 = 16_u8;
-/| Runtime payload tag for borrowed `str`.
-const META_TAG_STR: u8 = 17_u8;
-/| Runtime payload tag for owned `cx.str.String`.
-const META_TAG_STRING: u8 = 18_u8;
-/| Runtime payload tag for `cx.str.CowStr`.
-const META_TAG_COW_STR: u8 = 19_u8;
-/| Runtime payload tag for `cx.path.PathBuf`.
-const META_TAG_PATH_BUF: u8 = 20_u8;
-/| Runtime payload tag for `cx.time.Duration`.
-const META_TAG_DURATION: u8 = 21_u8;
-/| Runtime payload tag for fixed-size `[E; N]` array.
-const META_TAG_ARRAY: u8 = 22_u8;
-/| Runtime payload tag for nested nominal `struct`.
-const META_TAG_STRUCT: u8 = 23_u8;
-/| Unsupported reflection payload sentinel.
-const META_TAG_UNSUPPORTED: u8 = 255_u8;
-
 // -------------------------------------- INTERNALS --------------------------------------
 // -------------- Identifier Case Transformations ---------------
 /| Converts ASCII uppercase `byte_val` (`'A'..'Z'`) to lowercase (`'a'..'z'`).
 pub(super) fn ascii_to_lower(byte_val: u8, /): u8 {
-    if byte_val >= b'A' and byte_val <= b'Z' => byte_val + 32_u8 else byte_val
+    return if byte_val >= b'A' and byte_val <= b'Z' => byte_val + 32_u8 else byte_val;
 }
 
 /| Converts ASCII lowercase `byte_val` (`'a'..'z'`) to uppercase (`'A'..'Z'`).
 fn ascii_to_upper(byte_val: u8, /): u8 {
-    if byte_val >= b'a' and byte_val <= b'z' => byte_val - 32_u8 else byte_val
+    return if byte_val >= b'a' and byte_val <= b'z' => byte_val - 32_u8 else byte_val;
 }
 
 /| Returns `true` when `byte_val` is an ASCII uppercase letter (`'A'..'Z'`).
@@ -435,7 +369,9 @@ fn is_ascii_lower(byte_val: u8, /): bool => byte_val >= b'a' and byte_val <= b'z
 
 /| Returns `true` when `byte_val` is an ASCII alphanumeric character.
 fn is_ascii_alnum(byte_val: u8, /): bool {
-    is_ascii_lower(byte_val) or is_ascii_upper(byte_val) or (byte_val >= b'0' and byte_val <= b'9')
+    return is_ascii_lower(byte_val)
+        or is_ascii_upper(byte_val)
+        or (byte_val >= b'0' and byte_val <= b'9');
 }
 
 /| Reads `slice[idx]` with a statically discharged bounds check (`returns .None` when `idx >= slice.len()`).
@@ -443,95 +379,83 @@ pub(super) fn read_byte_at(slice: &[u8], idx: usize, /): u8? {
     if idx < slice.len() {
         return .Some(slice[idx]);
     }
-    .None
+    return .None;
 }
 
-/| Applies `rule` (`RenameRule`) to `ident` into a fixed `128 B` `IdentBuf` suitable for `comptime` folding.
-fn transform_ident_case(ident: str, rule: RenameRule, /): IdentBuf {
-    var out = IdentBuf { bytes: [0_u8; 128], len: 0_usize };
-    let src: &[u8] = ident.as_bytes();
-    let src_len: usize = src.len();
-    if src_len == 0_usize {
-        return out;
+/| Resolves a field or variant wire name at `comptime` into a `.rodata` `str` literal (`ADR-26D`).
+comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule, /): str {
+    if rename_opt is .Some(explicit_name) and not explicit_name.is_empty() {
+        return explicit_name;
     }
-    var pos = 0_usize;
+    if rule == .None or base_name.is_empty() {
+        return base_name;
+    }
+    let src: &[u8] = base_name.as_bytes();
+    let src_len: usize = src.len();
+    var builder = ComptimeStrBuilder.with_capacity(src_len + 8_usize);
 
     match rule {
-        .None => {
-            var i = 0_usize;
-            while i < src_len and pos < 128_usize {
-                out.bytes[pos & 127_usize] = src[i];
-                pos += 1_usize;
-                i += 1_usize;
-            }
-        },
+        .None => return base_name,
         .LowerCase => {
             var i = 0_usize;
-            while i < src_len and pos < 128_usize {
+            while i < src_len {
                 let ch_b: u8 = src[i];
                 if ch_b != b'_' and ch_b != b'-' {
-                    out.bytes[pos & 127_usize] = ascii_to_lower(ch_b);
-                    pos += 1_usize;
+                    builder.push_char(ascii_to_lower(ch_b) as char);
                 }
                 i += 1_usize;
             }
         },
         .UpperCase => {
             var i = 0_usize;
-            while i < src_len and pos < 128_usize {
+            while i < src_len {
                 let ch_b: u8 = src[i];
                 if ch_b != b'_' and ch_b != b'-' {
-                    out.bytes[pos & 127_usize] = ascii_to_upper(ch_b);
-                    pos += 1_usize;
+                    builder.push_char(ascii_to_upper(ch_b) as char);
                 }
                 i += 1_usize;
             }
         },
         .SnakeCase | .ScreamingSnakeCase | .KebabCase => {
-            let sep_byte: u8 = if rule == .KebabCase => b'-' else b'_';
+            let sep_char: char = if rule == .KebabCase => '-' else '_';
             let use_upper: bool = rule == .ScreamingSnakeCase;
-            var prev_was_sep = true;
+            var seen_char = false;
+            var pending_sep = false;
             var i = 0_usize;
-            while i < src_len and pos < 128_usize {
+            while i < src_len {
                 let ch_b: u8 = src[i];
                 if ch_b == b'_' or ch_b == b'-' {
-                    if not prev_was_sep and pos < 128_usize {
-                        out.bytes[pos & 127_usize] = sep_byte;
-                        pos += 1_usize;
-                        prev_was_sep = true;
+                    if seen_char {
+                        pending_sep = true;
                     }
                 } else {
                     let prev_b: u8 = if i > 0_usize => src[i - 1_usize] else 0_u8;
                     let next_idx: usize = i + 1_usize;
                     let next_b: u8 = if next_idx < src_len => src[next_idx] else 0_u8;
-                    let prev_lower: bool = is_ascii_lower(prev_b);
-                    let next_lower: bool = is_ascii_lower(next_b);
-                    let prev_upper: bool = is_ascii_upper(prev_b);
-                    if is_ascii_upper(ch_b)
-                        and not prev_was_sep
-                        and (prev_lower or (prev_upper and next_lower))
-                        and pos < 128_usize {
-                        out.bytes[pos & 127_usize] = sep_byte;
-                        pos += 1_usize;
+                    if pending_sep
+                        or (
+                            is_ascii_upper(ch_b)
+                                and seen_char
+                                and (
+                                    is_ascii_lower(prev_b)
+                                        or (is_ascii_upper(prev_b) and is_ascii_lower(next_b))
+                                )
+                        ) {
+                        builder.push_char(sep_char);
+                        pending_sep = false;
                     }
-                    if pos < 128_usize {
-                        out.bytes[pos & 127_usize] = if use_upper => ascii_to_upper(ch_b)
-                            else ascii_to_lower(ch_b);
-                        pos += 1_usize;
-                        prev_was_sep = false;
-                    }
+                    let out_b: u8 = if use_upper => ascii_to_upper(ch_b) else ascii_to_lower(ch_b);
+                    builder.push_char(out_b as char);
+                    seen_char = true;
                 }
                 i += 1_usize;
-            }
-            if pos > 0_usize and out.bytes[(pos - 1_usize) & 127_usize] == sep_byte {
-                pos -= 1_usize;
             }
         },
         .CamelCase | .PascalCase => {
             var cap_next: bool = rule == .PascalCase;
             var seen_word = false;
             var i = 0_usize;
-            while i < src_len and pos < 128_usize {
+            while i < src_len {
                 let ch_b: u8 = src[i];
                 if not is_ascii_alnum(ch_b) {
                     if seen_word {
@@ -541,14 +465,13 @@ fn transform_ident_case(ident: str, rule: RenameRule, /): IdentBuf {
                     let prev_b: u8 = if i > 0_usize => src[i - 1_usize] else 0_u8;
                     let next_idx: usize = i + 1_usize;
                     let next_b: u8 = if next_idx < src_len => src[next_idx] else 0_u8;
-                    let prev_upper: bool = is_ascii_upper(prev_b);
-                    let next_lower: bool = is_ascii_lower(next_b);
-                    if is_ascii_upper(ch_b) and seen_word and (not prev_upper or next_lower) {
+                    if is_ascii_upper(ch_b)
+                        and seen_word
+                        and (not is_ascii_upper(prev_b) or is_ascii_lower(next_b)) {
                         cap_next = true;
                     }
-                    out.bytes[pos & 127_usize] = if cap_next => ascii_to_upper(ch_b)
-                        else ascii_to_lower(ch_b);
-                    pos += 1_usize;
+                    let out_b: u8 = if cap_next => ascii_to_upper(ch_b) else ascii_to_lower(ch_b);
+                    builder.push_char(out_b as char);
                     cap_next = false;
                     seen_word = true;
                 }
@@ -556,37 +479,11 @@ fn transform_ident_case(ident: str, rule: RenameRule, /): IdentBuf {
             }
         },
     }
-    out.len = pos;
-    out
+    return builder.finish();
 }
 
-/| Borrows `buf.bytes[0..buf.len]` as a valid ASCII/UTF-8 `str` view.
-@std_cap_boundary(clears: [unsafe_op])
-fn ident_buf_as_str(buf: &IdentBuf, /): str {
-    unsafe {
-        @str_from_utf8_unchecked(@slice_from_raw_parts(buf.bytes.as_ptr(), buf.len))
-    }
-}
-
-// --------------- Checked Narrow Integer Helpers ---------------
-/| Converts `raw` (`i64`) into `T`, returning `SerdeErrorKind.InvalidNumber` if out of `[min_v, max_v]`.
-fn narrow_signed_serde[T](raw: i64, min_v: i64, max_v: i64, /): T!SerdeError {
-    if raw < min_v or raw > max_v {
-        return .Err(SerdeError { kind: .InvalidNumber, .. });
-    }
-    .Ok(raw as T)
-}
-
-/| Converts `raw` (`u64`) into `T`, returning `SerdeErrorKind.InvalidNumber` if `raw > max_v`.
-fn narrow_unsigned_serde[T](raw: u64, max_v: u64, /): T!SerdeError {
-    if raw > max_v {
-        return .Err(SerdeError { kind: .InvalidNumber, .. });
-    }
-    .Ok(raw as T)
-}
-
+// --------------- Checked Unicode Scalar Helper ----------------
 /| Decodes Unicode scalar `cp_u64` into `char`, rejecting surrogates and `> 0x10_FFFF`.
-@std_cap_boundary(clears: [unsafe_op])
 pub(super) fn char_from_u64_serde(cp_u64: u64, /): char!SerdeError {
     if cp_u64 > 0x10_FFFF_u64 {
         return .Err(SerdeError { kind: .InvalidEscape, .. });
@@ -594,27 +491,22 @@ pub(super) fn char_from_u64_serde(cp_u64: u64, /): char!SerdeError {
     if cp_u64 >= 0xD800_u64 and cp_u64 <= 0xDFFF_u64 {
         return .Err(SerdeError { kind: .InvalidUnicodeSurrogate, .. });
     }
-    let cp_u32 = cp_u64 as u32;
-    if cp_u32 < 0x80_u32 {
-        return .Ok((cp_u32 as u8) as char);
+    if (cp_u64 as? char) is .Some(scalar) {
+        return .Ok(scalar);
     }
-    .Ok(
-        unsafe {
-            @ptr_read((&raw cp_u32) as *char)
-        },
-    )
+    return .Err(SerdeError { kind: .InvalidEscape, .. });
 }
 
 // --------- Struct Field & Flatten Comptime Reflection ---------
 /| Serializes a struct field reference `slot` (`&F`) into `ser`.
 fn serialize_field_slot[F: Serialize](slot: &F, ser: &mut Serializer, /): unit!SerdeError {
-    serialize_value[F](slot, ser)
+    return serialize_value[F](slot, ser);
 }
 
 /| Assigns a freshly deserialized `F` into `slot`.
 fn deserialize_field_slot[F: Deserialize](slot: &mut F, de: &mut Deserializer, /): unit!SerdeError {
     slot.* = deserialize_value[F](de)?;
-    .Ok(())
+    return .Ok(());
 }
 
 /| Counts how many map entries `val` (`struct T`) will emit dynamically (accounting for `skip`, `skip_if_none`, and `flatten`).
@@ -639,16 +531,16 @@ fn count_active_struct_entries[T](val: &T, is_toml_fmt: bool, /): usize {
             }
         }
     }
-    count
+    return count;
 }
 
 /| Helper forwarding `count_active_struct_entries` for a flattened struct field `&F`.
 fn count_active_flattened_field[F](sub_val: &F, is_toml_fmt: bool, /): usize {
-    comptime if @type_info[F]().kind is .Struct(_) {
+    return comptime if @type_info[F]().kind is .Struct(_) {
         count_active_struct_entries[F](sub_val, is_toml_fmt)
     } else {
         0_usize
-    }
+    };
 }
 
 /| Emits all active fields of `struct T` into an already-opened map on `ser`, advancing `entry_idx`.
@@ -667,33 +559,26 @@ fn serialize_struct_fields_into_map[T](
             comptime if F_ATTR.flatten {
                 serialize_flattened_field(&@field(val, fld), ser, entry_idx)?;
             } else {
-                const RENAME_STR: str = F_ATTR.rename orelse "";
-                const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
+                const KEY_STR: str = compute_wire_name(
+                    fld.name,
+                    F_ATTR.rename,
+                    CONT_ATTR.rename_all,
+                );
                 const SKIP_IF_NONE: bool = F_ATTR.skip_if_none;
-                const NEEDS_CASE_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-                const CASE_BUF: IdentBuf = comptime if NEEDS_CASE_XFORM {
-                    transform_ident_case(fld.name, CONT_ATTR.rename_all)
-                } else {
-                    IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                };
-                let local_buf: IdentBuf = CASE_BUF;
-                let key_str: str = if HAS_RENAME => RENAME_STR
-                    else if NEEDS_CASE_XFORM => ident_buf_as_str(&local_buf)
-                    else fld.name;
 
                 const IS_OPT: bool = @type_info_id(fld.ty_id).kind is .Option(_);
                 comptime if IS_OPT {
                     let is_none_val: bool = @field(val, fld) is .None;
                     if not ((SKIP_IF_NONE or is_toml_fmt) and is_none_val) {
                         ser.map_key(entry_idx.*)?;
-                        ser.write_str(key_str)?;
+                        ser.write_str(KEY_STR)?;
                         ser.map_val()?;
                         serialize_field_slot(&@field(val, fld), ser)?;
                         entry_idx.* += 1_usize;
                     }
                 } else {
                     ser.map_key(entry_idx.*)?;
-                    ser.write_str(key_str)?;
+                    ser.write_str(KEY_STR)?;
                     ser.map_val()?;
                     serialize_field_slot(&@field(val, fld), ser)?;
                     entry_idx.* += 1_usize;
@@ -701,7 +586,7 @@ fn serialize_struct_fields_into_map[T](
             }
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Helper forwarding `serialize_struct_fields_into_map` onto a flattened struct field `&F`.
@@ -711,11 +596,11 @@ fn serialize_flattened_field[F: Serialize](
     entry_idx: &mut usize,
     /,
 ): unit!SerdeError {
-    comptime if @type_info[F]().kind is .Struct(_) {
+    return comptime if @type_info[F]().kind is .Struct(_) {
         serialize_struct_fields_into_map[F](sub_val, ser, entry_idx)
     } else {
         serialize_value[F](sub_val, ser)
-    }
+    };
 }
 
 /| Attempts to match `incoming_key` against a direct or nested flattened field of `out` (`struct T`), updating `seen_lo`/`seen_hi`.
@@ -747,20 +632,13 @@ fn try_match_struct_key[T](
                     return .Ok(true);
                 }
             } else {
-                const RENAME_STR: str = F_ATTR.rename orelse "";
-                const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
-                const NEEDS_CASE_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-                const CASE_BUF: IdentBuf = comptime if NEEDS_CASE_XFORM {
-                    transform_ident_case(fld.name, CONT_ATTR.rename_all)
-                } else {
-                    IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                };
-                let local_buf: IdentBuf = CASE_BUF;
-                let expected_key: str = if HAS_RENAME => RENAME_STR
-                    else if NEEDS_CASE_XFORM => ident_buf_as_str(&local_buf)
-                    else fld.name;
+                const EXPECTED_KEY: str = compute_wire_name(
+                    fld.name,
+                    F_ATTR.rename,
+                    CONT_ATTR.rename_all,
+                );
 
-                if incoming_key == expected_key {
+                if incoming_key == EXPECTED_KEY {
                     deserialize_field_slot(&mut @field(out, fld), de)?;
                     const ORD: u32 = fld.index;
                     comptime if ORD < 64_u32 {
@@ -773,7 +651,7 @@ fn try_match_struct_key[T](
             }
         }
     }
-    .Ok(false)
+    return .Ok(false);
 }
 
 /| Helper forwarding `try_match_struct_key` into a flattened struct field `&mut F`.
@@ -784,7 +662,7 @@ fn try_match_flattened_key[F](
     sub_seen_lo: &mut u64,
     /,
 ): bool!SerdeError {
-    comptime if @type_info[F]().kind is .Struct(_) {
+    return comptime if @type_info[F]().kind is .Struct(_) {
         var dummy_hi = 0_u64;
         var nested_flat: [u64; 8] = [0_u64; 8];
         try_match_struct_key[F](
@@ -798,7 +676,7 @@ fn try_match_flattened_key[F](
         )
     } else {
         .Ok(false)
-    }
+    };
 }
 
 /| Validates that all required fields of `struct T` (and its flattened sub-structs) were seen in `seen_lo`/`seen_hi`.
@@ -841,11 +719,11 @@ fn verify_required_struct_fields[T](
             }
         }
     }
-    .Ok(())
+    return .Ok(());
 }
 
 /| Computes the 64-field bitmask of required non-skipped fields on flattened `struct` `sub_id` at `comptime`.
-comptime fn compute_struct_required_mask_lo(sub_id: MetaId, /): u64 {
+comptime fn compute_struct_required_mask_lo(sub_id: MetaTypeId, /): u64 {
     let sub_info: TypeInfo = @type_info_id(sub_id);
     var req_mask = 0_u64;
     if sub_info.kind is .Struct(s_info) {
@@ -866,1204 +744,322 @@ comptime fn compute_struct_required_mask_lo(sub_id: MetaId, /): u64 {
             }
         }
     }
-    req_mask
+    return req_mask;
 }
 
-// -------- Enum Tag & Payload MetaId Reflection Engine ---------
-/| Returns the byte size of an `EnumInfo.tag_ty` primitive integer at `comptime`.
-comptime fn prim_tag_byte_size(tag_kind: PrimKind, /): usize {
-    match tag_kind {
-        .Bool | .I8 | .U8 => 1_usize,
-        .I16 | .U16 => 2_usize,
-        .I32 | .U32 => 4_usize,
-        .I64 | .U64 => 8_usize,
-        .I128 | .U128 => 16_usize,
-        .Isize | .Usize => @size_of[usize](),
-        _ => 4_usize,
-    }
-}
-
-/| Extracts the fixed element count `N` of an `.Array` type at `comptime`.
-comptime fn meta_array_len(meta_id: MetaId, /): usize {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.kind is .Array(arr_pair) {
-        return arr_pair.1;
-    }
-    0_usize
-}
-
-/| Computes the canonical `SumMemoryLayout` payload byte offset of `enum_id` at `comptime` (`type_system.zig:4904`).
-comptime fn compute_enum_payload_offset(enum_id: MetaId, /): usize {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let tag_bytes: usize = prim_tag_byte_size(enum_info.tag_ty);
-    var max_pay_align = 1_usize;
-    for vinfo in enum_info.variants {
-        if vinfo.payload_ty_id is .Some(pay_id) {
-            let pay_info: TypeInfo = @type_info_id(pay_id);
-            let pay_align: usize = pay_info.alignment;
-            if pay_align > max_pay_align {
-                max_pay_align = pay_align;
-            }
-        }
-    }
-    let mask: usize = max_pay_align - 1_usize;
-    (tag_bytes + mask) & (~mask)
-}
-
-/| Returns the number of `FieldInfo` entries on variant `variant_idx` of `enum_id` (`0` for unit/newtype, `>= 1` for struct or multi-tuple variants).
-comptime fn enum_variant_field_count(enum_id: MetaId, variant_idx: u32, /): usize {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return 0_usize;
-    }
-    variants[v_idx].fields.len()
-}
-
-/| Returns `true` when variant `variant_idx` of `enum_id` is a named-field struct variant (`Variant { field: T, … }`).
-comptime fn is_enum_struct_variant(enum_id: MetaId, variant_idx: u32, /): bool {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return false;
-    }
-    let fields = variants[v_idx].fields;
-    fields.len() > 0_usize and fields[0_usize].name.len() > 0_usize
-}
-
-/| Returns the wire field name of field `field_idx` inside named struct variant `variant_idx` on `enum_id`.
-comptime fn enum_variant_field_wire_name(
-    enum_id: MetaId,
-    variant_idx: u32,
-    field_idx: usize,
-    /,
-): str {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return "";
-    }
-    let fields = variants[v_idx].fields;
-    if field_idx >= fields.len() {
-        return "";
-    }
-    if fields[field_idx].get_attr[SerdeAttr]() is .Some(f_attr) and f_attr.rename is .Some(renamed) {
-        return renamed;
-    }
-    fields[field_idx].name
-}
-
-/| Returns the `MetaId` of field `field_idx` on variant `variant_idx` of `enum_id`.
-comptime fn enum_variant_field_ty_id(
-    enum_id: MetaId,
-    variant_idx: u32,
-    field_idx: usize,
-    /,
-): MetaId {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return enum_id;
-    }
-    let fields = variants[v_idx].fields;
-    if field_idx >= fields.len() {
-        return enum_id;
-    }
-    fields[field_idx].ty_id
-}
-
-/| Returns the payload-relative `byte_offset` of field `field_idx` on variant `variant_idx` of `enum_id`.
-comptime fn enum_variant_field_offset(
-    enum_id: MetaId,
-    variant_idx: u32,
-    field_idx: usize,
-    /,
-): usize {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return 0_usize;
-    }
-    let fields = variants[v_idx].fields;
-    if field_idx >= fields.len() {
-        return 0_usize;
-    }
-    fields[field_idx].byte_offset
-}
-
-/| Returns `true` if field `field_idx` of named struct variant `variant_idx` on `enum_id` carries `@serde(skip: true)`.
-comptime fn is_enum_variant_field_skipped(
-    enum_id: MetaId,
-    variant_idx: u32,
-    field_idx: usize,
-    /,
-): bool {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return false;
-    }
-    let fields = variants[v_idx].fields;
-    if field_idx >= fields.len() {
-        return false;
-    }
-    if fields[field_idx].get_attr[SerdeAttr]() is .Some(f_attr) {
-        return f_attr.skip;
-    }
-    false
-}
-
-/| Returns `true` if field `field_idx` of named struct variant `variant_idx` on `enum_id` is optional on the wire.
-comptime fn is_enum_variant_field_optional(
-    enum_id: MetaId,
-    variant_idx: u32,
-    field_idx: usize,
-    /,
-): bool {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    let v_idx = variant_idx as usize;
-    let variants = enum_info.variants;
-    if v_idx >= variants.len() {
-        return false;
-    }
-    let fields = variants[v_idx].fields;
-    if field_idx >= fields.len() {
-        return false;
-    }
-    let f_ty_info: TypeInfo = @type_info_id(fields[field_idx].ty_id);
-    let is_opt: bool = f_ty_info.kind is .Option(_);
-    var is_def_missing = false;
-    if fields[field_idx].get_attr[SerdeAttr]() is .Some(f_attr) {
-        is_def_missing = f_attr.default_if_missing;
-    }
-    is_opt or is_def_missing or fields[field_idx].has_default
-}
-
-/| Classifies `meta_id` (`MetaId`) into a compact `META_TAG_*` code at `comptime` (`DR-05` §3.4 Tier-2).
-comptime fn classify_meta_tag(meta_id: MetaId, /): u8 {
-    let str_ti: TypeInfo = @type_info[String]();
-    let cow_ti: TypeInfo = @type_info[CowStr]();
-    let path_ti: TypeInfo = @type_info[PathBuf]();
-    let dur_ti: TypeInfo = @type_info[Duration]();
-    if meta_id.raw_id == str_ti.id.raw_id {
-        return META_TAG_STRING;
-    } else if meta_id.raw_id == cow_ti.id.raw_id {
-        return META_TAG_COW_STR;
-    } else if meta_id.raw_id == path_ti.id.raw_id {
-        return META_TAG_PATH_BUF;
-    } else if meta_id.raw_id == dur_ti.id.raw_id {
-        return META_TAG_DURATION;
-    }
-    let info: TypeInfo = @type_info_id(meta_id);
-    match info.kind {
-        .Primitive(pk) => match pk {
-            .Unit => META_TAG_UNIT,
-            .Bool => META_TAG_BOOL,
-            .I8 => META_TAG_I8,
-            .I16 => META_TAG_I16,
-            .I32 => META_TAG_I32,
-            .I64 => META_TAG_I64,
-            .I128 => META_TAG_I128,
-            .Isize => META_TAG_ISIZE,
-            .U8 => META_TAG_U8,
-            .U16 => META_TAG_U16,
-            .U32 => META_TAG_U32,
-            .U64 => META_TAG_U64,
-            .U128 => META_TAG_U128,
-            .Usize => META_TAG_USIZE,
-            .F32 => META_TAG_F32,
-            .F64 => META_TAG_F64,
-            .Char => META_TAG_CHAR,
-            .Str => META_TAG_STR,
-            _ => META_TAG_UNSUPPORTED,
-        },
-        .Array(_) => META_TAG_ARRAY,
-        .Struct(_) => META_TAG_STRUCT,
-        _ => META_TAG_UNSUPPORTED,
-    }
-}
-
-/| Returns the element `META_TAG_*` when `meta_id` is `.Array`, else `0`.
-comptime fn meta_array_elem_tag(meta_id: MetaId, /): u8 {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.kind is .Array(arr_pair) {
-        return classify_meta_tag(arr_pair.0);
-    }
-    0_u8
-}
-
-/| Returns the element byte stride (`u32`) when `meta_id` is `.Array`, else `0`.
-comptime fn meta_array_elem_stride(meta_id: MetaId, /): u32 {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.kind is .Array(arr_pair) {
-        let elem_info: TypeInfo = @type_info_id(arr_pair.0);
-        return elem_info.size as u32;
-    }
-    0_u32
-}
-
-/| Returns the number of fields when `meta_id` is `.Struct`, else `0`.
-comptime fn meta_struct_field_count(meta_id: MetaId, /): usize {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.kind is .Struct(s_info) {
-        return s_info.fields.len();
-    }
-    0_usize
-}
-
-/| Returns `ty_id` of field `f_idx` on `.Struct` `meta_id` at `comptime`.
-comptime fn meta_struct_field_ty_id(meta_id: MetaId, f_idx: usize, /): MetaId {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return meta_id;
-    }
-    fields[f_idx].ty_id
-}
-
-/| Returns `byte_offset` of field `f_idx` on `.Struct` `meta_id` at `comptime`.
-comptime fn meta_struct_field_offset(meta_id: MetaId, f_idx: usize, /): usize {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return 0_usize;
-    }
-    fields[f_idx].byte_offset
-}
-
-/| Returns any `@serde(rename: …)` override or raw name on field `f_idx` of `.Struct` `meta_id`.
-comptime fn meta_struct_field_base_name(meta_id: MetaId, f_idx: usize, /): str {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return "";
-    }
-    if fields[f_idx].get_attr[SerdeAttr]() is .Some(f_attr) and f_attr.rename is .Some(renamed) {
-        return renamed;
-    }
-    fields[f_idx].name
-}
-
-/| Returns `true` if field `f_idx` of `.Struct` `meta_id` has an explicit `@serde(rename: …)`.
-comptime fn has_meta_struct_field_rename(meta_id: MetaId, f_idx: usize, /): bool {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return false;
-    }
-    if fields[f_idx].get_attr[SerdeAttr]() is .Some(f_attr) and f_attr.rename is .Some(_) {
-        return true;
-    }
-    false
-}
-
-/| Returns container `rename_all` rule on `.Struct` `meta_id`.
-comptime fn meta_struct_rename_rule(meta_id: MetaId, /): RenameRule {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.get_attr[SerdeAttr]() is .Some(c_attr) {
-        return c_attr.rename_all;
-    }
-    .None
-}
-
-/| Returns container `deny_unknown_fields` on `.Struct` `meta_id`.
-comptime fn is_meta_struct_deny_unknown(meta_id: MetaId, /): bool {
-    let info: TypeInfo = @type_info_id(meta_id);
-    if info.get_attr[SerdeAttr]() is .Some(c_attr) {
-        return c_attr.deny_unknown_fields;
-    }
-    false
-}
-
-/| Returns `true` if field `f_idx` on `.Struct` `meta_id` has `@serde(skip: true)`.
-comptime fn is_meta_struct_field_skipped(meta_id: MetaId, f_idx: usize, /): bool {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return false;
-    }
-    if fields[f_idx].get_attr[SerdeAttr]() is .Some(f_attr) {
-        return f_attr.skip;
-    }
-    false
-}
-
-/| Returns `true` if field `f_idx` on `.Struct` `meta_id` is optional on the wire.
-comptime fn is_meta_struct_field_optional(meta_id: MetaId, f_idx: usize, /): bool {
-    let info: TypeInfo = @type_info_id(meta_id);
-    let s_info: StructInfo = info.as_struct();
-    let fields = s_info.fields;
-    if f_idx >= fields.len() {
-        return false;
-    }
-    let f_ty_info: TypeInfo = @type_info_id(fields[f_idx].ty_id);
-    let is_opt: bool = f_ty_info.kind is .Option(_);
-    var is_def_missing = false;
-    if fields[f_idx].get_attr[SerdeAttr]() is .Some(f_attr) {
-        is_def_missing = f_attr.default_if_missing;
-    }
-    is_opt or is_def_missing or fields[f_idx].has_default
-}
-
-/| Queries the exact `SumMemoryLayout` discriminant `PrimKind` of `enum_id` via `MirVm` (`mir_vm.zig:14835`).
-comptime fn enum_tag_prim_kind(enum_id: MetaId, /): PrimKind {
-    let t_info: TypeInfo = @type_info_id(enum_id);
-    let enum_info: EnumInfo = t_info.as_enum();
-    enum_info.tag_ty
-}
-
-/| Reads the in-memory `_tag` discriminant of `enum T` at `base_ptr` as `i128` across all 4 execution tiers.
-@std_cap_boundary(clears: [unsafe_op])
-fn read_enum_discriminant_raw[T](base_ptr: *u8, /): i128 {
-    const TAG_KIND: PrimKind = enum_tag_prim_kind(@type_info[T]().id);
-    comptime match TAG_KIND {
-        .I8 => (
-            unsafe {
-                @ptr_read(base_ptr as *i8)
-            }
-        ) as i128,
-        .I16 => (
-            unsafe {
-                @ptr_read(base_ptr as *i16)
-            }
-        ) as i128,
-        .I32 => (
-            unsafe {
-                @ptr_read(base_ptr as *i32)
-            }
-        ) as i128,
-        .I64 => (
-            unsafe {
-                @ptr_read(base_ptr as *i64)
-            }
-        ) as i128,
-        .I128 => unsafe {
-            @ptr_read(base_ptr as *i128)
-        },
-        .Isize => (
-            unsafe {
-                @ptr_read(base_ptr as *isize)
-            }
-        ) as i128,
-        .U8 => (
-            unsafe {
-                @ptr_read(base_ptr as *u8)
-            }
-        ) as i128,
-        .U16 => (
-            unsafe {
-                @ptr_read(base_ptr as *u16)
-            }
-        ) as i128,
-        .U32 => (
-            unsafe {
-                @ptr_read(base_ptr as *u32)
-            }
-        ) as i128,
-        .U64 => (
-            unsafe {
-                @ptr_read(base_ptr as *u64)
-            }
-        ) as i128,
-        .U128 => @bit_cast[i128](
-            unsafe {
-                @ptr_read(base_ptr as *u128)
-            },
-        ),
-        .Usize => (
-            unsafe {
-                @ptr_read(base_ptr as *usize)
-            }
-        ) as i128,
-        _ => (
-            unsafe {
-                @ptr_read(base_ptr as *u32)
-            }
-        ) as i128,
-    }
-}
-
-/| Writes the `_tag` discriminant `disc` (`i128`) of `enum T` into `dst_ptr` at offset `0`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_enum_discriminant_raw[T](dst_ptr: *mut u8, disc: i128, /) {
-    const TAG_KIND: PrimKind = enum_tag_prim_kind(@type_info[T]().id);
-    unsafe {
-        comptime match TAG_KIND {
-            .I8 => @ptr_write(dst_ptr as *mut i8, disc as i8),
-            .I16 => @ptr_write(dst_ptr as *mut i16, disc as i16),
-            .I32 => @ptr_write(dst_ptr as *mut i32, disc as i32),
-            .I64 => @ptr_write(dst_ptr as *mut i64, disc as i64),
-            .I128 => @ptr_write(dst_ptr as *mut i128, disc),
-            .Isize => @ptr_write(dst_ptr as *mut isize, disc as isize),
-            .U8 => @ptr_write(dst_ptr as *mut u8, disc as u8),
-            .U16 => @ptr_write(dst_ptr as *mut u16, disc as u16),
-            .U32 => @ptr_write(dst_ptr as *mut u32, disc as u32),
-            .U64 => @ptr_write(dst_ptr as *mut u64, disc as u64),
-            .U128 => @ptr_write(dst_ptr as *mut u128, @bit_cast[u128](disc)),
-            .Usize => @ptr_write(dst_ptr as *mut usize, disc as usize),
-            _ => @ptr_write(dst_ptr as *mut u32, disc as u32),
-        }
-    }
-}
-
-/| Shared Tier-2 runtime serializer for leaf/array variant payloads (`DR-05` §3.4).
-@std_cap_boundary(clears: [unsafe_op])
-fn serialize_leaf_rt(
-    tag_code: u8,
-    elem_tag: u8,
-    elem_stride: usize,
-    arr_len: usize,
-    pay_ptr: *u8,
-    ser: &mut Serializer,
-    /,
-): unit!SerdeError {
-    match tag_code {
-        META_TAG_UNIT => ser.write_none(),
-        META_TAG_BOOL => ser.write_bool(
-            unsafe {
-                @ptr_read(pay_ptr as *bool)
-            },
-        ),
-        META_TAG_I8 => ser.write_i64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *i8)
-                }
-            ) as i64,
-        ),
-        META_TAG_I16 => ser.write_i64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *i16)
-                }
-            ) as i64,
-        ),
-        META_TAG_I32 => ser.write_i64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *i32)
-                }
-            ) as i64,
-        ),
-        META_TAG_I64 => ser.write_i64(
-            unsafe {
-                @ptr_read(pay_ptr as *i64)
-            },
-        ),
-        META_TAG_I128 => ser.write_i128(
-            unsafe {
-                @ptr_read(pay_ptr as *i128)
-            },
-        ),
-        META_TAG_ISIZE => ser.write_i64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *isize)
-                }
-            ) as i64,
-        ),
-        META_TAG_U8 => ser.write_u64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *u8)
-                }
-            ) as u64,
-        ),
-        META_TAG_U16 => ser.write_u64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *u16)
-                }
-            ) as u64,
-        ),
-        META_TAG_U32 => ser.write_u64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *u32)
-                }
-            ) as u64,
-        ),
-        META_TAG_U64 => ser.write_u64(
-            unsafe {
-                @ptr_read(pay_ptr as *u64)
-            },
-        ),
-        META_TAG_U128 => ser.write_u128(
-            unsafe {
-                @ptr_read(pay_ptr as *u128)
-            },
-        ),
-        META_TAG_USIZE => ser.write_u64(
-            (
-                unsafe {
-                    @ptr_read(pay_ptr as *usize)
-                }
-            ) as u64,
-        ),
-        META_TAG_F32 => ser.write_f32(
-            unsafe {
-                @ptr_read(pay_ptr as *f32)
-            },
-        ),
-        META_TAG_F64 => ser.write_f64(
-            unsafe {
-                @ptr_read(pay_ptr as *f64)
-            },
-        ),
-        META_TAG_CHAR => ser.write_char(
-            unsafe {
-                @ptr_read(pay_ptr as *char)
-            },
-        ),
-        META_TAG_STR => ser.write_str(
-            unsafe {
-                @ptr_read(pay_ptr as *str)
-            },
-        ),
-        META_TAG_STRING => {
-            let str_ptr = pay_ptr as *String;
-            if str_ptr == (0_usize as *String) {
-                return .Err(SerdeError { kind: .TypeMismatch, .. });
-            }
-            unsafe {
-                Serialize.serialize(&(str_ptr.*), ser)
-            }
-        },
-        META_TAG_COW_STR => {
-            let cow_ptr = pay_ptr as *CowStr;
-            if cow_ptr == (0_usize as *CowStr) {
-                return .Err(SerdeError { kind: .TypeMismatch, .. });
-            }
-            unsafe {
-                Serialize.serialize(&(cow_ptr.*), ser)
-            }
-        },
-        META_TAG_PATH_BUF => {
-            let path_ptr = pay_ptr as *PathBuf;
-            if path_ptr == (0_usize as *PathBuf) {
-                return .Err(SerdeError { kind: .TypeMismatch, .. });
-            }
-            unsafe {
-                Serialize.serialize(&(path_ptr.*), ser)
-            }
-        },
-        META_TAG_DURATION => {
-            let dur_ptr = pay_ptr as *Duration;
-            if dur_ptr == (0_usize as *Duration) {
-                return .Err(SerdeError { kind: .TypeMismatch, .. });
-            }
-            unsafe {
-                Serialize.serialize(&(dur_ptr.*), ser)
-            }
-        },
-        META_TAG_ARRAY => {
-            ser.seq_begin(.Some(arr_len))?;
-            var i = 0_usize;
-            while i < arr_len {
-                ser.seq_elem(i)?;
-                let elem_ptr: *u8 = unsafe {
-                    pay_ptr.add(i * elem_stride)
-                };
-                serialize_leaf_rt(elem_tag, 0_u8, 0_usize, 0_usize, elem_ptr, ser)?;
-                i += 1_usize;
-            }
-            ser.seq_end()
-        },
-        _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-    }
-}
-
-/| Shared Tier-2 runtime deserializer for leaf/array variant payloads (`DR-05` §3.4).
-@std_cap_boundary(clears: [unsafe_op])
-fn deserialize_leaf_rt(
-    tag_code: u8,
-    elem_tag: u8,
-    elem_stride: usize,
-    arr_len: usize,
-    dst_ptr: *mut u8,
+/| Deserializes `struct S` from an active map on `de`, optionally ignoring an internal enum `tag_key_opt`.
+fn deserialize_struct_from_map[S](
+    tag_key_opt: str?,
+    outer_deny_unknown: bool,
     de: &mut Deserializer,
     /,
-): unit!SerdeError {
-    match tag_code {
-        META_TAG_UNIT => {
-            if de.read_is_some()? {
-                return .Err(SerdeError { kind: .TypeMismatch, .. });
-            }
-            .Ok(())
-        },
-        META_TAG_BOOL => {
-            let parsed: bool = de.read_bool()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut bool, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_I8 => {
-            let parsed: i8 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut i8, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_I16 => {
-            let parsed: i16 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut i16, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_I32 => {
-            let parsed: i32 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut i32, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_I64 => {
-            let parsed: i64 = de.read_i64()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut i64, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_I128 => {
-            let parsed: i128 = de.read_i128()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut i128, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_ISIZE => {
-            let parsed: isize = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut isize, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_U8 => {
-            let parsed: u8 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut u8, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_U16 => {
-            let parsed: u16 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut u16, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_U32 => {
-            let parsed: u32 = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut u32, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_U64 => {
-            let parsed: u64 = de.read_u64()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut u64, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_U128 => {
-            let parsed: u128 = de.read_u128()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut u128, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_USIZE => {
-            let parsed: usize = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut usize, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_F32 => {
-            let parsed: f32 = de.read_f32()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut f32, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_F64 => {
-            let parsed: f64 = de.read_f64()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut f64, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_CHAR => {
-            let parsed: char = de.read_char()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut char, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_STR => {
-            let parsed: str = de.read_str()?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut str, parsed);
-            }
-            .Ok(())
-        },
-        META_TAG_STRING => {
-            let val_s: String = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut String, own val_s);
-            }
-            .Ok(())
-        },
-        META_TAG_COW_STR => {
-            let val_c: CowStr = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut CowStr, own val_c);
-            }
-            .Ok(())
-        },
-        META_TAG_PATH_BUF => {
-            let val_p: PathBuf = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut PathBuf, own val_p);
-            }
-            .Ok(())
-        },
-        META_TAG_DURATION => {
-            let val_d: Duration = Deserialize.deserialize(de)?;
-            unsafe {
-                @ptr_write(dst_ptr as *mut Duration, val_d);
-            }
-            .Ok(())
-        },
-        META_TAG_ARRAY => {
-            _ = de.seq_begin()?;
-            var i = 0_usize;
-            while i < arr_len {
-                if not de.seq_has_next()? {
-                    drop_owned_leaf_slot_rt(META_TAG_ARRAY, elem_tag, elem_stride, i, dst_ptr);
-                    return .Err(SerdeError { kind: .UnexpectedToken, .. });
-                }
-                let elem_ptr: *mut u8 = unsafe {
-                    dst_ptr.add(i * elem_stride)
-                };
-                if deserialize_leaf_rt(elem_tag, 0_u8, 0_usize, 0_usize, elem_ptr, de) is .Err(err) {
-                    drop_owned_leaf_slot_rt(META_TAG_ARRAY, elem_tag, elem_stride, i, dst_ptr);
-                    return .Err(err);
-                }
-                i += 1_usize;
-            }
-            if de.seq_has_next()? {
-                drop_owned_leaf_slot_rt(META_TAG_ARRAY, elem_tag, elem_stride, arr_len, dst_ptr);
-                return .Err(SerdeError { kind: .TrailingCharacters, .. });
-            }
-            if de.seq_end() is .Err(err) {
-                drop_owned_leaf_slot_rt(META_TAG_ARRAY, elem_tag, elem_stride, arr_len, dst_ptr);
-                return .Err(err);
-            }
-            .Ok(())
-        },
-        _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
-    }
-}
+): S!SerdeError {
+    const CONT_ATTR: SerdeAttr = @type_info[S]().get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+    let deny_unknown: bool = CONT_ATTR.deny_unknown_fields or outer_deny_unknown;
+    var out: S = @default_init[S]();
+    var seen_lo = 0_u64;
+    var seen_hi = 0_u64;
+    var flat_seen: [u64; 8] = [0_u64; 8];
 
-/| Drops an already-initialized owned `String`, `CowStr`, or `PathBuf` (or fixed array prefix) in place and zeroes the slot.
-@std_cap_boundary(clears: [unsafe_op])
-fn drop_owned_leaf_slot_rt(
-    tag_code: u8,
-    elem_tag: u8,
-    elem_stride: usize,
-    arr_len: usize,
-    slot_ptr: *mut u8,
-    /,
-) {
-    if slot_ptr.is_null() {
-        return;
-    }
-    match tag_code {
-        META_TAG_STRING => {
-            unsafe {
-                let prev_str: String = @ptr_read(slot_ptr as *String);
-                @ptr_write(slot_ptr as *mut String, @default_init[String]());
-                _ = own prev_str;
-            }
-        },
-        META_TAG_COW_STR => {
-            unsafe {
-                let prev_cow: CowStr = @ptr_read(slot_ptr as *CowStr);
-                @ptr_write(slot_ptr as *mut CowStr, @default_init[CowStr]());
-                _ = own prev_cow;
-            }
-        },
-        META_TAG_PATH_BUF => {
-            unsafe {
-                let prev_path: PathBuf = @ptr_read(slot_ptr as *PathBuf);
-                @ptr_write(slot_ptr as *mut PathBuf, @default_init[PathBuf]());
-                _ = own prev_path;
-            }
-        },
-        META_TAG_ARRAY => {
-            if elem_tag == META_TAG_STRING
-                or elem_tag == META_TAG_COW_STR
-                or elem_tag == META_TAG_PATH_BUF {
-                var i = 0_usize;
-                while i < arr_len {
-                    let elem_ptr: *mut u8 = unsafe {
-                        slot_ptr.add(i * elem_stride)
-                    };
-                    drop_owned_leaf_slot_rt(elem_tag, 0_u8, 0_usize, 0_usize, elem_ptr);
-                    i += 1_usize;
-                }
-            }
-        },
-        _ => {},
-    }
-}
-
-/| Drops and zeroes every owned field in `fields` whose bit is set in `init_mask`.
-@std_cap_boundary(clears: [unsafe_op])
-fn cleanup_init_fields_rt(fields: &[MetaFieldRt], init_mask: u64, dst_pay: *mut u8, /) {
-    if init_mask == 0_u64 or dst_pay.is_null() {
-        return;
-    }
-    var idx = 0_usize;
-    while idx < fields.len() and idx < 64_usize {
-        if (init_mask & (1_u64 << (idx as u64))) != 0_u64 {
-            let f_ptr: *mut u8 = unsafe {
-                dst_pay.add(fields[idx].byte_offset)
-            };
-            drop_owned_leaf_slot_rt(
-                fields[idx].tag_code,
-                fields[idx].elem_tag,
-                fields[idx].elem_stride as usize,
-                fields[idx].arr_len as usize,
-                f_ptr,
-            );
-        }
-        idx += 1_usize;
-    }
-}
-
-/| Zeroes `byte_len` bytes starting at `dst_ptr`.
-@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn zero_raw_bytes(dst_ptr: *mut u8, byte_len: usize, /) {
-    if dst_ptr.is_null() {
-        return;
-    }
-    var idx = 0_usize;
-    while idx < byte_len {
-        unsafe {
-            @ptr_write(dst_ptr.add(idx), 0_u8);
-        }
-        idx += 1_usize;
-    }
-}
-
-/| Shared Tier-2 runtime serializer for named-field struct variants or positional multi-tuple variants (`DR-05` §3.4).
-@std_cap_boundary(clears: [unsafe_op])
-fn serialize_fields_rt(
-    fields: &[MetaFieldRt],
-    is_named: bool,
-    open_map: bool,
-    pay_base: *u8,
-    ser: &mut Serializer,
-    entry_idx: &mut usize,
-    /,
-): unit!SerdeError {
-    let is_bin: bool = ser.format() == .Binary;
-    if is_named {
-        if is_bin {
-            var i = 0_usize;
-            while i < fields.len() {
-                if not fields[i].is_skipped {
-                    let f_ptr: *u8 = unsafe {
-                        pay_base.add(fields[i].byte_offset)
-                    };
-                    serialize_leaf_rt(
-                        fields[i].tag_code,
-                        fields[i].elem_tag,
-                        fields[i].elem_stride as usize,
-                        fields[i].arr_len as usize,
-                        f_ptr,
-                        ser,
-                    )?;
-                }
-                i += 1_usize;
-            }
-            return .Ok(());
-        }
-        if open_map {
-            ser.map_begin(.None)?;
-        }
-        var i = 0_usize;
-        while i < fields.len() {
-            if not fields[i].is_skipped {
-                ser.map_key(entry_idx.*)?;
-                ser.write_str(fields[i].name)?;
-                ser.map_val()?;
-                let f_ptr: *u8 = unsafe {
-                    pay_base.add(fields[i].byte_offset)
-                };
-                serialize_leaf_rt(
-                    fields[i].tag_code,
-                    fields[i].elem_tag,
-                    fields[i].elem_stride as usize,
-                    fields[i].arr_len as usize,
-                    f_ptr,
-                    ser,
-                )?;
-                entry_idx.* += 1_usize;
-            }
-            i += 1_usize;
-        }
-        if open_map {
-            return ser.map_end();
-        }
-        return .Ok(());
-    }
-
-    // Positional multi-element tuple variant (`Pair(i32, bool)`):
-    if is_bin {
-        var i = 0_usize;
-        while i < fields.len() {
-            let f_ptr: *u8 = unsafe {
-                pay_base.add(fields[i].byte_offset)
-            };
-            serialize_leaf_rt(
-                fields[i].tag_code,
-                fields[i].elem_tag,
-                fields[i].elem_stride as usize,
-                fields[i].arr_len as usize,
-                f_ptr,
-                ser,
-            )?;
-            i += 1_usize;
-        }
-        return .Ok(());
-    }
-    ser.seq_begin(.Some(fields.len()))?;
-    var i = 0_usize;
-    while i < fields.len() {
-        ser.seq_elem(i)?;
-        let f_ptr: *u8 = unsafe {
-            pay_base.add(fields[i].byte_offset)
-        };
-        serialize_leaf_rt(
-            fields[i].tag_code,
-            fields[i].elem_tag,
-            fields[i].elem_stride as usize,
-            fields[i].arr_len as usize,
-            f_ptr,
-            ser,
-        )?;
-        i += 1_usize;
-    }
-    ser.seq_end()
-}
-
-/| Fallible inner body of `deserialize_fields_rt`, recording initialized field slots into `init_mask`.
-@std_cap_boundary(clears: [unsafe_op])
-fn deserialize_fields_rt_inner(
-    fields: &[MetaFieldRt],
-    is_named: bool,
-    deny_unknown: bool,
-    has_ignored_tag: bool,
-    ignored_tag_key: str,
-    dst_pay: *mut u8,
-    de: &mut Deserializer,
-    init_mask: &mut u64,
-    /,
-): unit!SerdeError {
-    let is_bin: bool = de.format() == .Binary;
-    if is_named {
-        if is_bin {
-            var i = 0_usize;
-            while i < fields.len() {
-                if not fields[i].is_skipped {
-                    let f_dst: *mut u8 = unsafe {
-                        dst_pay.add(fields[i].byte_offset)
-                    };
-                    deserialize_leaf_rt(
-                        fields[i].tag_code,
-                        fields[i].elem_tag,
-                        fields[i].elem_stride as usize,
-                        fields[i].arr_len as usize,
-                        f_dst,
-                        de,
-                    )?;
-                    if i < 64_usize {
-                        init_mask.* |= 1_u64 << (i as u64);
-                    }
-                }
-                i += 1_usize;
-            }
-            return .Ok(());
-        }
-
-        var seen_lo = 0_u64;
-        _ = de.map_begin()?;
-        while de.map_next_key()? is .Some(key) {
-            if has_ignored_tag and key == ignored_tag_key {
-                de.skip_value()?;
-                continue;
-            }
-            var matched = false;
-            var i = 0_usize;
-            while i < fields.len() {
-                if not fields[i].is_skipped and key == fields[i].name {
-                    let f_dst: *mut u8 = unsafe {
-                        dst_pay.add(fields[i].byte_offset)
-                    };
-                    if i < 64_usize and (init_mask.* & (1_u64 << (i as u64))) != 0_u64 {
-                        drop_owned_leaf_slot_rt(
-                            fields[i].tag_code,
-                            fields[i].elem_tag,
-                            fields[i].elem_stride as usize,
-                            fields[i].arr_len as usize,
-                            f_dst,
-                        );
-                        init_mask.* &= ~(1_u64 << (i as u64));
-                    }
-                    deserialize_leaf_rt(
-                        fields[i].tag_code,
-                        fields[i].elem_tag,
-                        fields[i].elem_stride as usize,
-                        fields[i].arr_len as usize,
-                        f_dst,
-                        de,
-                    )?;
-                    if i < 64_usize {
-                        let bit: u64 = 1_u64 << (i as u64);
-                        seen_lo |= bit;
-                        init_mask.* |= bit;
-                    }
-                    matched = true;
-                    break;
-                }
-                i += 1_usize;
-            }
-            if not matched {
-                if deny_unknown {
-                    return .Err(SerdeError { kind: .UnknownField, .. });
-                }
-                de.skip_value()?;
-            }
-        }
-        de.map_end()?;
-        var req_i = 0_usize;
-        while req_i < fields.len() and req_i < 64_usize {
-            if not fields[req_i].is_skipped
-                and not fields[req_i].is_opt
-                and (seen_lo & (1_u64 << (req_i as u64))) == 0_u64 {
-                return .Err(SerdeError { kind: .MissingRequiredField, .. });
-            }
-            req_i += 1_usize;
-        }
-        return .Ok(());
-    }
-
-    // Positional multi-element tuple variant (`Pair(i32, bool)`):
-    if is_bin {
-        var i = 0_usize;
-        while i < fields.len() {
-            let f_dst: *mut u8 = unsafe {
-                dst_pay.add(fields[i].byte_offset)
-            };
-            deserialize_leaf_rt(
-                fields[i].tag_code,
-                fields[i].elem_tag,
-                fields[i].elem_stride as usize,
-                fields[i].arr_len as usize,
-                f_dst,
-                de,
-            )?;
-            if i < 64_usize {
-                init_mask.* |= 1_u64 << (i as u64);
-            }
-            i += 1_usize;
-        }
-        return .Ok(());
-    }
-    _ = de.seq_begin()?;
-    var i = 0_usize;
-    while i < fields.len() {
-        if not de.seq_has_next()? {
-            return .Err(SerdeError { kind: .UnexpectedToken, .. });
-        }
-        let f_dst: *mut u8 = unsafe {
-            dst_pay.add(fields[i].byte_offset)
-        };
-        deserialize_leaf_rt(
-            fields[i].tag_code,
-            fields[i].elem_tag,
-            fields[i].elem_stride as usize,
-            fields[i].arr_len as usize,
-            f_dst,
+    _ = de.map_begin()?;
+    while de.map_next_key()? is .Some(incoming_key) {
+        if tag_key_opt is .Some(tag_key) and incoming_key == tag_key {
+            de.skip_value()?;
+        } else if not try_match_struct_key[S](
+            &mut out,
+            incoming_key,
             de,
-        )?;
-        if i < 64_usize {
-            init_mask.* |= 1_u64 << (i as u64);
+            &mut seen_lo,
+            &mut seen_hi,
+            &mut flat_seen,
+            0_usize,
+        )? {
+            if deny_unknown {
+                return .Err(SerdeError { kind: .UnknownField, .. });
+            }
+            de.skip_value()?;
         }
-        i += 1_usize;
     }
-    if de.seq_has_next()? {
-        return .Err(SerdeError { kind: .TrailingCharacters, .. });
-    }
-    de.seq_end()
+    de.map_end()?;
+    verify_required_struct_fields[S](seen_lo, seen_hi, &flat_seen, 0_usize)?;
+    return .Ok(own out);
 }
 
-/| Shared Tier-2 runtime deserializer for named-field struct variants or positional multi-tuple variants (`DR-05` §3.4).
-@std_cap_boundary(clears: [unsafe_op])
-fn deserialize_fields_rt(
-    fields: &[MetaFieldRt],
-    is_named: bool,
+// -------- Zero-Unsafe Enum Comptime Reflection Engine ---------
+/| Resolves wire variant name `wire_name` to `(variant_ordinal, is_unit_variant)` on `enum T`.
+fn resolve_enum_variant_by_name[T](wire_name: str, /): (u32, bool)!SerdeError {
+    const INFO: TypeInfo = @type_info[T]();
+    const CONT_ATTR: SerdeAttr = INFO.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+    comptime for vinfo in INFO.as_enum().variants {
+        const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+        comptime if not V_ATTR.skip {
+            const VAR_NAME: str = compute_wire_name(
+                vinfo.name,
+                V_ATTR.rename,
+                CONT_ATTR.rename_all,
+            );
+            if wire_name == VAR_NAME {
+                const IS_UNIT: bool = vinfo.kind is .Unit;
+                return .Ok((vinfo.index, IS_UNIT));
+            }
+        }
+    }
+    return .Err(SerdeError { kind: .UnknownVariant, .. });
+}
+
+/| Reconstructs variant `target_ord` of `enum T` under `mode` with zero `unsafe` and automatic `AutoDrop` unwind safety.
+fn deserialize_enum_variant_by_ord[T](
+    target_ord: u32,
+    mode: EnumWireMode,
+    has_wrap: bool,
+    tag_key: str,
     deny_unknown: bool,
-    has_ignored_tag: bool,
-    ignored_tag_key: str,
-    dst_pay: *mut u8,
     de: &mut Deserializer,
     /,
-): unit!SerdeError {
-    var init_mask = 0_u64;
-    if deserialize_fields_rt_inner(
-        fields,
-        is_named,
-        deny_unknown,
-        has_ignored_tag,
-        ignored_tag_key,
-        dst_pay,
-        de,
-        &mut init_mask,
-    ) is .Err(err) {
-        cleanup_init_fields_rt(fields, init_mask, dst_pay);
-        return .Err(err);
+): T!SerdeError {
+    const INFO: TypeInfo = @type_info[T]();
+    const CONT_ATTR: SerdeAttr = INFO.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+
+    comptime for vinfo in INFO.as_enum().variants {
+        const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+        comptime if not V_ATTR.skip {
+            if target_ord == vinfo.index {
+                const VAR_KIND: VariantKind = vinfo.kind;
+
+                comptime if VAR_KIND is .Unit {
+                    if mode == .External and has_wrap {
+                        return .Err(SerdeError { kind: .TypeMismatch, .. });
+                    }
+                    if mode == .Untagged {
+                        const VAR_NAME: str = compute_wire_name(
+                            vinfo.name,
+                            V_ATTR.rename,
+                            CONT_ATTR.rename_all,
+                        );
+                        if de.read_str()? == VAR_NAME {
+                            return .Ok(@variant_init[T, vinfo.index]());
+                        }
+                        return .Err(SerdeError { kind: .UnknownVariant, .. });
+                    }
+                    return .Ok(@variant_init[T, vinfo.index]());
+                } else if VAR_KIND is .Tuple {
+                    if mode == .External and not has_wrap {
+                        return .Err(SerdeError { kind: .TypeMismatch, .. });
+                    }
+                    comptime if vinfo.fields.len() == 0_usize {
+                        return .Ok(@variant_init[T, vinfo.index]());
+                    } else if vinfo.fields.len() == 1_usize {
+                        const F0_ID: MetaTypeId = vinfo.fields[0_usize].ty_id;
+                        if mode == .Internal {
+                            comptime if F0_ID.type_info().kind is .Struct(_) {
+                                let sub_out: @Type(F0_ID) = deserialize_struct_from_map[@Type(F0_ID)](
+                                    .Some(tag_key),
+                                    deny_unknown,
+                                    de,
+                                )?;
+                                return .Ok(@variant_init[T, vinfo.index](own sub_out));
+                            } else {
+                                return .Err(SerdeError { kind: .TypeMismatch, .. });
+                            }
+                        }
+                        let val0: @Type(F0_ID) = deserialize_value[@Type(F0_ID)](de)?;
+                        return .Ok(@variant_init[T, vinfo.index](own val0));
+                    } else {
+                        if mode == .Internal {
+                            return .Err(SerdeError { kind: .TypeMismatch, .. });
+                        }
+                        if mode == .Binary {
+                            var pay: @Type(vinfo.payload_ty_id) = @default_init[
+                                @Type(vinfo.payload_ty_id),
+                            ]();
+                            comptime for fld in vinfo.fields {
+                                @field(pay, fld.index) = deserialize_value[@Type(fld.ty_id)](de)?;
+                            }
+                            return .Ok(@variant_init[T, vinfo.index](own pay));
+                        }
+                        _ = de.seq_begin()?;
+                        var pay: @Type(vinfo.payload_ty_id) = @default_init[
+                            @Type(vinfo.payload_ty_id),
+                        ]();
+                        comptime for fld in vinfo.fields {
+                            if not de.seq_has_next()? {
+                                return .Err(SerdeError { kind: .UnexpectedToken, .. });
+                            }
+                            @field(pay, fld.index) = deserialize_value[@Type(fld.ty_id)](de)?;
+                        }
+                        if de.seq_has_next()? {
+                            return .Err(SerdeError { kind: .TrailingCharacters, .. });
+                        }
+                        de.seq_end()?;
+                        return .Ok(@variant_init[T, vinfo.index](own pay));
+                    }
+                } else {
+                    if mode == .External and not has_wrap {
+                        return .Err(SerdeError { kind: .TypeMismatch, .. });
+                    }
+                    if mode == .Binary {
+                        comptime if vinfo.fields.len() == 0_usize {
+                            return .Ok(@variant_init[T, vinfo.index]());
+                        } else if vinfo.fields.len() == 1_usize {
+                            const FLD0 = vinfo.fields[0_usize];
+                            const F0_ATTR: SerdeAttr = FLD0.get_attr[SerdeAttr]()
+                                orelse SerdeAttr { .. };
+                            let val0: @Type(FLD0.ty_id) = comptime if F0_ATTR.skip {
+                                @default_init[@Type(FLD0.ty_id)]()
+                            } else {
+                                deserialize_value[@Type(FLD0.ty_id)](de)?
+                            };
+                            return .Ok(@variant_init[T, vinfo.index](own val0));
+                        } else {
+                            var pay: @Type(vinfo.payload_ty_id) = @default_init[
+                                @Type(vinfo.payload_ty_id),
+                            ]();
+                            comptime for fld in vinfo.fields {
+                                const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]()
+                                    orelse SerdeAttr { .. };
+                                comptime if not F_ATTR.skip {
+                                    @field(pay, fld.index) = deserialize_value[@Type(fld.ty_id)](
+                                        de,
+                                    )?;
+                                }
+                            }
+                            return .Ok(@variant_init[T, vinfo.index](own pay));
+                        }
+                    }
+
+                    let ignore_tag: bool = mode == .Internal;
+                    let eff_deny: bool = V_ATTR.deny_unknown_fields or deny_unknown;
+
+                    comptime if vinfo.fields.len() == 0_usize {
+                        _ = de.map_begin()?;
+                        while de.map_next_key()? is .Some(incoming_key) {
+                            if ignore_tag and incoming_key == tag_key {
+                                de.skip_value()?;
+                            } else if eff_deny {
+                                return .Err(SerdeError { kind: .UnknownField, .. });
+                            } else {
+                                de.skip_value()?;
+                            }
+                        }
+                        de.map_end()?;
+                        return .Ok(@variant_init[T, vinfo.index]());
+                    } else if vinfo.fields.len() == 1_usize {
+                        const FLD0 = vinfo.fields[0_usize];
+                        const F0_ATTR: SerdeAttr = FLD0.get_attr[SerdeAttr]()
+                            orelse SerdeAttr { .. };
+                        const EXPECTED_KEY0: str = compute_wire_name(
+                            FLD0.name,
+                            F0_ATTR.rename,
+                            V_ATTR.rename_all,
+                        );
+
+                        var val0: @Type(FLD0.ty_id) = @default_init[@Type(FLD0.ty_id)]();
+                        var saw_field0 = false;
+                        _ = de.map_begin()?;
+                        while de.map_next_key()? is .Some(incoming_key) {
+                            if ignore_tag and incoming_key == tag_key {
+                                de.skip_value()?;
+                            } else if (not F0_ATTR.skip) and incoming_key == EXPECTED_KEY0 {
+                                val0 = deserialize_value[@Type(FLD0.ty_id)](de)?;
+                                saw_field0 = true;
+                            } else if eff_deny {
+                                return .Err(SerdeError { kind: .UnknownField, .. });
+                            } else {
+                                de.skip_value()?;
+                            }
+                        }
+                        de.map_end()?;
+                        const IS_OPT0: bool = FLD0.ty_id.type_info().kind is .Option(_);
+                        const CAN_DEF0: bool = F0_ATTR.skip
+                            or IS_OPT0
+                            or F0_ATTR.default_if_missing
+                            or FLD0.has_default;
+                        comptime if not CAN_DEF0 {
+                            if not saw_field0 {
+                                return .Err(SerdeError { kind: .MissingRequiredField, .. });
+                            }
+                        }
+                        return .Ok(@variant_init[T, vinfo.index](own val0));
+                    } else {
+                        var pay: @Type(vinfo.payload_ty_id) = @default_init[
+                            @Type(vinfo.payload_ty_id),
+                        ]();
+                        var seen_lo = 0_u64;
+                        var seen_hi = 0_u64;
+                        _ = de.map_begin()?;
+                        while de.map_next_key()? is .Some(incoming_key) {
+                            if ignore_tag and incoming_key == tag_key {
+                                de.skip_value()?;
+                            } else {
+                                var matched_field = false;
+                                comptime for fld in vinfo.fields {
+                                    const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]()
+                                        orelse SerdeAttr { .. };
+                                    comptime if not F_ATTR.skip {
+                                        if not matched_field {
+                                            const EXPECTED_KEY: str = compute_wire_name(
+                                                fld.name,
+                                                F_ATTR.rename,
+                                                V_ATTR.rename_all,
+                                            );
+
+                                            if incoming_key == EXPECTED_KEY {
+                                                @field(pay, fld.index) = deserialize_value[
+                                                    @Type(fld.ty_id),
+                                                ](de)?;
+                                                const ORD: u32 = fld.index;
+                                                comptime if ORD < 64_u32 {
+                                                    seen_lo |= 1_u64 << (ORD as u64);
+                                                } else if ORD < 128_u32 {
+                                                    seen_hi |= 1_u64 << ((ORD - 64_u32) as u64);
+                                                }
+                                                matched_field = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if not matched_field {
+                                    if eff_deny {
+                                        return .Err(SerdeError { kind: .UnknownField, .. });
+                                    }
+                                    de.skip_value()?;
+                                }
+                            }
+                        }
+                        de.map_end()?;
+                        comptime for fld in vinfo.fields {
+                            const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]()
+                                orelse SerdeAttr { .. };
+                            comptime if not F_ATTR.skip {
+                                const IS_OPT: bool = fld.ty_id.type_info().kind is .Option(_);
+                                const IS_OPTIONAL_ON_WIRE: bool = IS_OPT
+                                    or F_ATTR.default_if_missing
+                                    or fld.has_default;
+                                comptime if not IS_OPTIONAL_ON_WIRE {
+                                    const ORD: u32 = fld.index;
+                                    let was_seen: bool = comptime if ORD < 64_u32 {
+                                        (seen_lo & (1_u64 << (ORD as u64))) != 0_u64
+                                    } else if ORD < 128_u32 {
+                                        (seen_hi & (1_u64 << ((ORD - 64_u32) as u64))) != 0_u64
+                                    } else {
+                                        true
+                                    };
+                                    if not was_seen {
+                                        return .Err(SerdeError { kind: .MissingRequiredField, .. });
+                                    }
+                                }
+                            }
+                        }
+                        return .Ok(@variant_init[T, vinfo.index](own pay));
+                    }
+                }
+            }
+        }
     }
-    .Ok(())
+    return .Err(SerdeError { kind: .UnknownVariant, .. });
 }
 
-/| Serializes an `enum T` value via `External`, `tag`, `tag`+`content`, or `untagged` representation (`DR-05` §3.4 Tier-2).
-@std_cap_boundary(clears: [unsafe_op])
+/| Serializes an `enum T` value across `Binary`, `External`, `tag`, `tag`+`content`, and `untagged` representations (`ADR-26C`).
 fn derive_serialize_enum[T](val: &T, ser: &mut Serializer, /): unit!SerdeError {
     const INFO: TypeInfo = @type_info[T]();
     const CONT_ATTR: SerdeAttr = INFO.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
@@ -2072,265 +1068,255 @@ fn derive_serialize_enum[T](val: &T, ser: &mut Serializer, /): unit!SerdeError {
     const HAS_TAG: bool = TAG_KEY.len() > 0_usize;
     const CONTENT_KEY: str = CONT_ATTR.content orelse "";
     const HAS_CONTENT: bool = CONTENT_KEY.len() > 0_usize;
-    const ENUM_ID: MetaId = INFO.id;
-    const PAY_OFFSET: usize = compute_enum_payload_offset(ENUM_ID);
-    let base_ptr = (&raw val.*) as *u8;
-    let active_disc: i128 = read_enum_discriminant_raw[T](base_ptr);
-    var fields_buf: [MetaFieldRt; 32] = @default_init[[MetaFieldRt; 32]]();
-    var sf_case_bufs: [IdentBuf; 32] = @default_init[[IdentBuf; 32]]();
+    let active_ord: u32 = @variant_tag(val);
 
     comptime for vinfo in INFO.as_enum().variants {
-        const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
-        if active_disc == vinfo.discriminant {
+        if active_ord == vinfo.index {
+            const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
             comptime if V_ATTR.skip {
                 return .Err(SerdeError { kind: .UnknownVariant, .. });
             }
-            const RENAME_STR: str = V_ATTR.rename orelse "";
-            const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
-            const NEEDS_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-            const CASE_BUF: IdentBuf = comptime if NEEDS_XFORM {
-                transform_ident_case(vinfo.name, CONT_ATTR.rename_all)
-            } else {
-                IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-            };
-            let local_buf: IdentBuf = CASE_BUF;
-            let var_name: str = if HAS_RENAME => RENAME_STR
-                else if NEEDS_XFORM => ident_buf_as_str(&local_buf)
-                else vinfo.name;
+            const VAR_NAME: str = compute_wire_name(
+                vinfo.name,
+                V_ATTR.rename,
+                CONT_ATTR.rename_all,
+            );
+            const VAR_KIND: VariantKind = vinfo.kind;
 
-            comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                const VF_COUNT: usize = enum_variant_field_count(ENUM_ID, vinfo.index);
-                const IS_NAMED_VAR: bool = is_enum_struct_variant(ENUM_ID, vinfo.index);
-                const PAY_TAG: u8 = classify_meta_tag(pay_id);
-                const PAY_ELEM_TAG: u8 = meta_array_elem_tag(pay_id);
-                const PAY_ELEM_STRIDE: usize = meta_array_elem_stride(pay_id) as usize;
-                const PAY_ARR_LEN: usize = meta_array_len(pay_id);
-                const SF_COUNT: usize = meta_struct_field_count(pay_id);
-
-                let pay_ptr: *u8 = unsafe {
-                    base_ptr.add(PAY_OFFSET)
-                };
-
-                comptime if VF_COUNT > 0_usize and VF_COUNT <= 32_usize {
-                    comptime for f_idx in 0_usize..VF_COUNT {
-                        const VF_KEY: str = enum_variant_field_wire_name(ENUM_ID, vinfo.index, f_idx);
-                        const VF_TY_ID: MetaId = enum_variant_field_ty_id(
-                            ENUM_ID,
-                            vinfo.index,
-                            f_idx,
-                        );
-                        const VF_OFF: usize = enum_variant_field_offset(ENUM_ID, vinfo.index, f_idx);
-                        const VF_SKIP: bool = is_enum_variant_field_skipped(
-                            ENUM_ID,
-                            vinfo.index,
-                            f_idx,
-                        );
-                        const VF_OPT: bool = is_enum_variant_field_optional(
-                            ENUM_ID,
-                            vinfo.index,
-                            f_idx,
-                        );
-                        const VF_TAG: u8 = classify_meta_tag(VF_TY_ID);
-                        const VF_ETAG: u8 = meta_array_elem_tag(VF_TY_ID);
-                        const VF_ESTRIDE: u32 = meta_array_elem_stride(VF_TY_ID);
-                        const VF_ALEN: u32 = meta_array_len(VF_TY_ID) as u32;
-                        fields_buf[f_idx] = MetaFieldRt {
-                            name: VF_KEY,
-                            byte_offset: VF_OFF,
-                            tag_code: VF_TAG,
-                            elem_tag: VF_ETAG,
-                            is_skipped: VF_SKIP,
-                            is_opt: VF_OPT,
-                            elem_stride: VF_ESTRIDE,
-                            arr_len: VF_ALEN,
-                        };
-                    }
-                } else if PAY_TAG == META_TAG_STRUCT and SF_COUNT <= 32_usize {
-                    const SF_RULE: RenameRule = meta_struct_rename_rule(pay_id);
-                    comptime for f_idx in 0_usize..SF_COUNT {
-                        const SF_BASE: str = meta_struct_field_base_name(pay_id, f_idx);
-                        const SF_HAS_RENAME: bool = has_meta_struct_field_rename(pay_id, f_idx);
-                        const SF_NEEDS_XFORM: bool = (not SF_HAS_RENAME) and SF_RULE != .None;
-                        const SF_CBUF: IdentBuf = comptime if SF_NEEDS_XFORM {
-                            transform_ident_case(SF_BASE, SF_RULE)
+            comptime if VAR_KIND is .Unit {
+                if ser.format() == .Binary {
+                    return ser.enum_unit(vinfo.index, VAR_NAME);
+                }
+                comptime if IS_UNTAGGED {
+                    return ser.write_str(VAR_NAME);
+                } else if HAS_TAG {
+                    ser.map_begin(.Some(1_usize))?;
+                    ser.map_key(0_usize)?;
+                    ser.write_str(TAG_KEY)?;
+                    ser.map_val()?;
+                    ser.write_str(VAR_NAME)?;
+                    return ser.map_end();
+                } else {
+                    return ser.enum_unit(vinfo.index, VAR_NAME);
+                }
+            } else if VAR_KIND is .Tuple {
+                comptime if vinfo.fields.len() == 0_usize {
+                    return ser.enum_unit(vinfo.index, VAR_NAME);
+                } else if vinfo.fields.len() == 1_usize {
+                    if @variant_field[vinfo.index, 0_u32](val) is .Some(field_ref) {
+                        if ser.format() == .Binary {
+                            ser.enum_newtype_begin(vinfo.index, VAR_NAME)?;
+                            serialize_field_slot(field_ref, ser)?;
+                            return ser.enum_newtype_end();
+                        }
+                        comptime if IS_UNTAGGED {
+                            return serialize_field_slot(field_ref, ser);
+                        } else if HAS_TAG {
+                            comptime if HAS_CONTENT {
+                                ser.map_begin(.Some(2_usize))?;
+                                ser.map_key(0_usize)?;
+                                ser.write_str(TAG_KEY)?;
+                                ser.map_val()?;
+                                ser.write_str(VAR_NAME)?;
+                                ser.map_key(1_usize)?;
+                                ser.write_str(CONTENT_KEY)?;
+                                ser.map_val()?;
+                                serialize_field_slot(field_ref, ser)?;
+                                return ser.map_end();
+                            } else {
+                                const F0_ID: MetaTypeId = vinfo.fields[0_usize].ty_id;
+                                comptime if F0_ID.type_info().kind is .Struct(_) {
+                                    ser.map_begin(
+                                        .Some(
+                                            1_usize
+                                                + count_active_struct_entries[@Type(F0_ID)](
+                                                    field_ref,
+                                                    ser.format() == .Toml,
+                                                ),
+                                        ),
+                                    )?;
+                                    ser.map_key(0_usize)?;
+                                    ser.write_str(TAG_KEY)?;
+                                    ser.map_val()?;
+                                    ser.write_str(VAR_NAME)?;
+                                    var entry_idx = 1_usize;
+                                    serialize_struct_fields_into_map[@Type(F0_ID)](
+                                        field_ref,
+                                        ser,
+                                        &mut entry_idx,
+                                    )?;
+                                    return ser.map_end();
+                                } else {
+                                    return .Err(SerdeError { kind: .TypeMismatch, .. });
+                                }
+                            }
                         } else {
-                            IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                        };
-                        sf_case_bufs[f_idx] = SF_CBUF;
-                        let sf_key: str = if SF_NEEDS_XFORM => ident_buf_as_str(&sf_case_bufs[f_idx])
-                            else SF_BASE;
-                        const SF_TY_ID: MetaId = meta_struct_field_ty_id(pay_id, f_idx);
-                        const SF_OFF: usize = meta_struct_field_offset(pay_id, f_idx);
-                        const SF_SKIP: bool = is_meta_struct_field_skipped(pay_id, f_idx);
-                        const SF_OPT: bool = is_meta_struct_field_optional(pay_id, f_idx);
-                        const SF_TAG: u8 = classify_meta_tag(SF_TY_ID);
-                        const SF_ETAG: u8 = meta_array_elem_tag(SF_TY_ID);
-                        const SF_ESTRIDE: u32 = meta_array_elem_stride(SF_TY_ID);
-                        const SF_ALEN: u32 = meta_array_len(SF_TY_ID) as u32;
-                        fields_buf[f_idx] = MetaFieldRt {
-                            name: sf_key,
-                            byte_offset: SF_OFF,
-                            tag_code: SF_TAG,
-                            elem_tag: SF_ETAG,
-                            is_skipped: SF_SKIP,
-                            is_opt: SF_OPT,
-                            elem_stride: SF_ESTRIDE,
-                            arr_len: SF_ALEN,
-                        };
+                            ser.enum_newtype_begin(vinfo.index, VAR_NAME)?;
+                            serialize_field_slot(field_ref, ser)?;
+                            return ser.enum_newtype_end();
+                        }
+                    }
+                    return .Err(SerdeError { kind: .UnknownVariant, .. });
+                } else {
+                    if ser.format() == .Binary {
+                        ser.enum_newtype_begin(vinfo.index, VAR_NAME)?;
+                        comptime for fld in vinfo.fields {
+                            if @variant_field[vinfo.index, fld.index](val) is .Some(field_ref) {
+                                serialize_field_slot(field_ref, ser)?;
+                            }
+                        }
+                        return ser.enum_newtype_end();
+                    }
+                    comptime if IS_UNTAGGED {
+                        ser.seq_begin(.Some(vinfo.fields.len()))?;
+                    } else if HAS_TAG {
+                        comptime if HAS_CONTENT {
+                            ser.map_begin(.Some(2_usize))?;
+                            ser.map_key(0_usize)?;
+                            ser.write_str(TAG_KEY)?;
+                            ser.map_val()?;
+                            ser.write_str(VAR_NAME)?;
+                            ser.map_key(1_usize)?;
+                            ser.write_str(CONTENT_KEY)?;
+                            ser.map_val()?;
+                            ser.seq_begin(.Some(vinfo.fields.len()))?;
+                        } else {
+                            return .Err(SerdeError { kind: .TypeMismatch, .. });
+                        }
+                    } else {
+                        ser.enum_newtype_begin(vinfo.index, VAR_NAME)?;
+                        ser.seq_begin(.Some(vinfo.fields.len()))?;
+                    }
+                    var elem_idx = 0_usize;
+                    comptime for fld in vinfo.fields {
+                        if @variant_field[vinfo.index, fld.index](val) is .Some(field_ref) {
+                            ser.seq_elem(elem_idx)?;
+                            serialize_field_slot(field_ref, ser)?;
+                            elem_idx += 1_usize;
+                        }
+                    }
+                    comptime if IS_UNTAGGED {
+                        return ser.seq_end();
+                    } else if HAS_TAG {
+                        ser.seq_end()?;
+                        return ser.map_end();
+                    } else {
+                        ser.seq_end()?;
+                        return ser.enum_newtype_end();
                     }
                 }
-
-                const ACTIVE_FIELDS: usize = comptime if VF_COUNT > 0_usize => VF_COUNT
-                    else if PAY_TAG == META_TAG_STRUCT => SF_COUNT
-                    else 0_usize;
-                const HAS_COMPOSITE_FIELDS: bool = VF_COUNT > 0_usize or PAY_TAG == META_TAG_STRUCT;
-                const IS_NAMED_COMPOSITE: bool = IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT;
-
+            } else {
                 if ser.format() == .Binary {
-                    ser.enum_newtype_begin(vinfo.index, var_name)?;
-                    var bin_idx = 0_usize;
-                    if HAS_COMPOSITE_FIELDS {
-                        serialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            IS_NAMED_COMPOSITE,
-                            false,
-                            pay_ptr,
-                            ser,
-                            &mut bin_idx,
-                        )?;
-                    } else {
-                        serialize_leaf_rt(
-                            PAY_TAG,
-                            PAY_ELEM_TAG,
-                            PAY_ELEM_STRIDE,
-                            PAY_ARR_LEN,
-                            pay_ptr,
-                            ser,
-                        )?;
+                    ser.enum_newtype_begin(vinfo.index, VAR_NAME)?;
+                    comptime for fld in vinfo.fields {
+                        const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]()
+                            orelse SerdeAttr { .. };
+                        comptime if not F_ATTR.skip {
+                            if @variant_field[vinfo.index, fld.index](val) is .Some(field_ref) {
+                                serialize_field_slot(field_ref, ser)?;
+                            }
+                        }
                     }
                     return ser.enum_newtype_end();
                 }
 
-                comptime if IS_UNTAGGED {
-                    var untag_idx = 0_usize;
-                    if HAS_COMPOSITE_FIELDS {
-                        return serialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            IS_NAMED_COMPOSITE,
-                            true,
-                            pay_ptr,
-                            ser,
-                            &mut untag_idx,
-                        );
+                let is_toml_fmt: bool = ser.format() == .Toml;
+                var active_fields = 0_usize;
+                comptime for fld in vinfo.fields {
+                    const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+                    comptime if not F_ATTR.skip {
+                        const IS_OPT: bool = fld.ty_id.type_info().kind is .Option(_);
+                        comptime if IS_OPT {
+                            if @variant_field[vinfo.index, fld.index](val) is .Some(field_ref) {
+                                if not (
+                                    (F_ATTR.skip_if_none or is_toml_fmt) and (field_ref.* is .None)
+                                ) {
+                                    active_fields += 1_usize;
+                                }
+                            }
+                        } else {
+                            active_fields += 1_usize;
+                        }
                     }
-                    return serialize_leaf_rt(
-                        PAY_TAG,
-                        PAY_ELEM_TAG,
-                        PAY_ELEM_STRIDE,
-                        PAY_ARR_LEN,
-                        pay_ptr,
-                        ser,
-                    );
+                }
+
+                var entry_idx = 0_usize;
+                comptime if IS_UNTAGGED {
+                    ser.map_begin(.Some(active_fields))?;
                 } else if HAS_TAG {
                     comptime if HAS_CONTENT {
                         ser.map_begin(.Some(2_usize))?;
                         ser.map_key(0_usize)?;
                         ser.write_str(TAG_KEY)?;
                         ser.map_val()?;
-                        ser.write_str(var_name)?;
+                        ser.write_str(VAR_NAME)?;
                         ser.map_key(1_usize)?;
                         ser.write_str(CONTENT_KEY)?;
                         ser.map_val()?;
-                        var adj_idx = 0_usize;
-                        if HAS_COMPOSITE_FIELDS {
-                            serialize_fields_rt(
-                                fields_buf[0_usize..ACTIVE_FIELDS],
-                                IS_NAMED_COMPOSITE,
-                                true,
-                                pay_ptr,
-                                ser,
-                                &mut adj_idx,
-                            )?;
-                        } else {
-                            serialize_leaf_rt(
-                                PAY_TAG,
-                                PAY_ELEM_TAG,
-                                PAY_ELEM_STRIDE,
-                                PAY_ARR_LEN,
-                                pay_ptr,
-                                ser,
-                            )?;
-                        }
-                        return ser.map_end();
+                        ser.map_begin(.Some(active_fields))?;
                     } else {
-                        if not IS_NAMED_COMPOSITE {
-                            return .Err(SerdeError { kind: .TypeMismatch, .. });
-                        }
-                        ser.map_begin(.None)?;
-                        var int_idx = 0_usize;
-                        ser.map_key(int_idx)?;
+                        ser.map_begin(.Some(1_usize + active_fields))?;
+                        ser.map_key(0_usize)?;
                         ser.write_str(TAG_KEY)?;
                         ser.map_val()?;
-                        ser.write_str(var_name)?;
-                        int_idx = 1_usize;
-                        serialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            true,
-                            false,
-                            pay_ptr,
-                            ser,
-                            &mut int_idx,
-                        )?;
+                        ser.write_str(VAR_NAME)?;
+                        entry_idx = 1_usize;
+                    }
+                } else {
+                    ser.enum_struct_begin(vinfo.index, VAR_NAME, .Some(active_fields))?;
+                }
+
+                comptime for fld in vinfo.fields {
+                    const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
+                    comptime if not F_ATTR.skip {
+                        const KEY_STR: str = compute_wire_name(
+                            fld.name,
+                            F_ATTR.rename,
+                            V_ATTR.rename_all,
+                        );
+
+                        if @variant_field[vinfo.index, fld.index](val) is .Some(field_ref) {
+                            const IS_OPT: bool = fld.ty_id.type_info().kind is .Option(_);
+                            comptime if IS_OPT {
+                                if not (
+                                    (F_ATTR.skip_if_none or is_toml_fmt) and (field_ref.* is .None)
+                                ) {
+                                    ser.map_key(entry_idx)?;
+                                    ser.write_str(KEY_STR)?;
+                                    ser.map_val()?;
+                                    serialize_field_slot(field_ref, ser)?;
+                                    entry_idx += 1_usize;
+                                }
+                            } else {
+                                ser.map_key(entry_idx)?;
+                                ser.write_str(KEY_STR)?;
+                                ser.map_val()?;
+                                serialize_field_slot(field_ref, ser)?;
+                                entry_idx += 1_usize;
+                            }
+                        }
+                    }
+                }
+
+                comptime if IS_UNTAGGED {
+                    return ser.map_end();
+                } else if HAS_TAG {
+                    comptime if HAS_CONTENT {
+                        ser.map_end()?;
+                        return ser.map_end();
+                    } else {
                         return ser.map_end();
                     }
                 } else {
-                    ser.enum_newtype_begin(vinfo.index, var_name)?;
-                    var ext_idx = 0_usize;
-                    if HAS_COMPOSITE_FIELDS {
-                        serialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            IS_NAMED_COMPOSITE,
-                            true,
-                            pay_ptr,
-                            ser,
-                            &mut ext_idx,
-                        )?;
-                    } else {
-                        serialize_leaf_rt(
-                            PAY_TAG,
-                            PAY_ELEM_TAG,
-                            PAY_ELEM_STRIDE,
-                            PAY_ARR_LEN,
-                            pay_ptr,
-                            ser,
-                        )?;
-                    }
-                    return ser.enum_newtype_end();
-                }
-            } else {
-                if ser.format() == .Binary {
-                    return ser.enum_unit(vinfo.index, var_name);
-                }
-                comptime if IS_UNTAGGED {
-                    return ser.write_str(var_name);
-                } else if HAS_TAG {
-                    ser.map_begin(.Some(1_usize))?;
-                    ser.map_key(0_usize)?;
-                    ser.write_str(TAG_KEY)?;
-                    ser.map_val()?;
-                    ser.write_str(var_name)?;
-                    return ser.map_end();
-                } else {
-                    return ser.enum_unit(vinfo.index, var_name);
+                    return ser.enum_struct_end();
                 }
             }
         }
     }
-    .Err(SerdeError { kind: .UnknownVariant, .. })
+    return .Err(SerdeError { kind: .UnknownVariant, .. });
 }
 
-/| Deserializes an `enum T` value via `External`, `tag`, `tag`+`content`, or `untagged` representation (`DR-05` §3.4 Tier-2).
-@std_cap_boundary(clears: [unsafe_op])
+/| Deserializes an `enum T` value across `Binary`, `External`, `tag`, `tag`+`content`, and `untagged` representations (`ADR-26C`).
 fn derive_deserialize_enum[T](de: &mut Deserializer, /): T!SerdeError {
     const INFO: TypeInfo = @type_info[T]();
     const CONT_ATTR: SerdeAttr = INFO.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
@@ -2340,14 +1326,6 @@ fn derive_deserialize_enum[T](de: &mut Deserializer, /): T!SerdeError {
     const CONTENT_KEY: str = CONT_ATTR.content orelse "";
     const HAS_CONTENT: bool = CONTENT_KEY.len() > 0_usize;
     const DENY_UNKNOWN: bool = CONT_ATTR.deny_unknown_fields;
-    const ENUM_ID: MetaId = INFO.id;
-    const PAY_OFFSET: usize = compute_enum_payload_offset(ENUM_ID);
-    const PAY_BYTES: usize = @size_of[T]() -| PAY_OFFSET;
-
-    var out: T = @default_init[T]();
-    let dst_base = (&raw mut out) as *mut u8;
-    var fields_buf: [MetaFieldRt; 32] = @default_init[[MetaFieldRt; 32]]();
-    var sf_case_bufs: [IdentBuf; 32] = @default_init[[IdentBuf; 32]]();
 
     // [1] Compact Binary wire representation (positional ordinal + fields):
     if de.format() == .Binary {
@@ -2356,280 +1334,59 @@ fn derive_deserialize_enum[T](de: &mut Deserializer, /): T!SerdeError {
             .Index(ord) => ord,
             .Name(_) => return .Err(SerdeError { kind: .TypeMismatch, .. }),
         };
-        comptime for vinfo in INFO.as_enum().variants {
-            const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
-            comptime if not V_ATTR.skip {
-                if target_ord == vinfo.index {
-                    comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                        const VF_COUNT: usize = enum_variant_field_count(ENUM_ID, vinfo.index);
-                        const IS_NAMED_VAR: bool = is_enum_struct_variant(ENUM_ID, vinfo.index);
-                        const PAY_TAG: u8 = classify_meta_tag(pay_id);
-                        const PAY_ELEM_TAG: u8 = meta_array_elem_tag(pay_id);
-                        const PAY_ELEM_STRIDE: usize = meta_array_elem_stride(pay_id) as usize;
-                        const PAY_ARR_LEN: usize = meta_array_len(pay_id);
-                        const SF_COUNT: usize = meta_struct_field_count(pay_id);
-                        let pay_dst: *mut u8 = unsafe {
-                            dst_base.add(PAY_OFFSET)
-                        };
-                        comptime if VF_COUNT > 0_usize and VF_COUNT <= 32_usize {
-                            comptime for f_idx in 0_usize..VF_COUNT {
-                                const VF_TY_ID: MetaId = enum_variant_field_ty_id(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_OFF: usize = enum_variant_field_offset(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_SKIP: bool = is_enum_variant_field_skipped(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_TAG: u8 = classify_meta_tag(VF_TY_ID);
-                                const VF_ETAG: u8 = meta_array_elem_tag(VF_TY_ID);
-                                const VF_ESTRIDE: u32 = meta_array_elem_stride(VF_TY_ID);
-                                const VF_ALEN: u32 = meta_array_len(VF_TY_ID) as u32;
-                                fields_buf[f_idx] = MetaFieldRt {
-                                    name: "",
-                                    byte_offset: VF_OFF,
-                                    tag_code: VF_TAG,
-                                    elem_tag: VF_ETAG,
-                                    is_skipped: VF_SKIP,
-                                    is_opt: false,
-                                    elem_stride: VF_ESTRIDE,
-                                    arr_len: VF_ALEN,
-                                };
-                            }
-                        } else if PAY_TAG == META_TAG_STRUCT and SF_COUNT <= 32_usize {
-                            comptime for f_idx in 0_usize..SF_COUNT {
-                                const SF_TY_ID: MetaId = meta_struct_field_ty_id(pay_id, f_idx);
-                                const SF_OFF: usize = meta_struct_field_offset(pay_id, f_idx);
-                                const SF_SKIP: bool = is_meta_struct_field_skipped(pay_id, f_idx);
-                                const SF_TAG: u8 = classify_meta_tag(SF_TY_ID);
-                                const SF_ETAG: u8 = meta_array_elem_tag(SF_TY_ID);
-                                const SF_ESTRIDE: u32 = meta_array_elem_stride(SF_TY_ID);
-                                const SF_ALEN: u32 = meta_array_len(SF_TY_ID) as u32;
-                                fields_buf[f_idx] = MetaFieldRt {
-                                    name: "",
-                                    byte_offset: SF_OFF,
-                                    tag_code: SF_TAG,
-                                    elem_tag: SF_ETAG,
-                                    is_skipped: SF_SKIP,
-                                    is_opt: false,
-                                    elem_stride: SF_ESTRIDE,
-                                    arr_len: SF_ALEN,
-                                };
-                            }
-                        }
-                        const ACTIVE_FIELDS: usize = comptime if VF_COUNT > 0_usize => VF_COUNT
-                            else if PAY_TAG == META_TAG_STRUCT => SF_COUNT
-                            else 0_usize;
-                        let bin_pay_res: unit!SerdeError = if VF_COUNT > 0_usize
-                            or PAY_TAG == META_TAG_STRUCT {
-                            deserialize_fields_rt(
-                                fields_buf[0_usize..ACTIVE_FIELDS],
-                                IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT,
-                                false,
-                                false,
-                                "",
-                                pay_dst,
-                                de,
-                            )
-                        } else {
-                            deserialize_leaf_rt(
-                                PAY_TAG,
-                                PAY_ELEM_TAG,
-                                PAY_ELEM_STRIDE,
-                                PAY_ARR_LEN,
-                                pay_dst,
-                                de,
-                            )
-                        };
-                        if bin_pay_res is .Err(err) {
-                            zero_raw_bytes(pay_dst, PAY_BYTES);
-                            return .Err(err);
-                        }
-                    }
-                    write_enum_discriminant_raw[T](dst_base, vinfo.discriminant);
-                    de.enum_end(has_wrap)?;
-                    return .Ok(own out);
-                }
-            }
-        }
-        return .Err(SerdeError { kind: .UnknownVariant, .. });
+        let bin_val: T = deserialize_enum_variant_by_ord[T](
+            target_ord,
+            .Binary,
+            has_wrap,
+            "",
+            false,
+            de,
+        )?;
+        de.enum_end(has_wrap)?;
+        return .Ok(own bin_val);
     }
 
-    // [2] Untagged representation (`O(1)` cursor save & replay across variants in declaration order):
+    // [2] Untagged representation (O(1) cursor save & replay across variants in declaration order):
     comptime if IS_UNTAGGED {
         let saved_pos: usize = de.save_cursor();
         comptime for vinfo in INFO.as_enum().variants {
             const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
             comptime if not V_ATTR.skip {
                 de.restore_cursor(saved_pos);
-                comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                    const VF_COUNT: usize = enum_variant_field_count(ENUM_ID, vinfo.index);
-                    const IS_NAMED_VAR: bool = is_enum_struct_variant(ENUM_ID, vinfo.index);
-                    const PAY_TAG: u8 = classify_meta_tag(pay_id);
-                    const PAY_ELEM_TAG: u8 = meta_array_elem_tag(pay_id);
-                    const PAY_ELEM_STRIDE: usize = meta_array_elem_stride(pay_id) as usize;
-                    const PAY_ARR_LEN: usize = meta_array_len(pay_id);
-                    const SF_COUNT: usize = meta_struct_field_count(pay_id);
-                    const PAY_DENY: bool = is_meta_struct_deny_unknown(pay_id);
-                    const DENY_U: bool = comptime if PAY_TAG == META_TAG_STRUCT => PAY_DENY
-                        else DENY_UNKNOWN;
-                    let pay_dst: *mut u8 = unsafe {
-                        dst_base.add(PAY_OFFSET)
-                    };
-                    comptime if VF_COUNT > 0_usize and VF_COUNT <= 32_usize {
-                        comptime for f_idx in 0_usize..VF_COUNT {
-                            const VF_KEY: str = enum_variant_field_wire_name(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_TY_ID: MetaId = enum_variant_field_ty_id(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_OFF: usize = enum_variant_field_offset(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_SKIP: bool = is_enum_variant_field_skipped(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_OPT: bool = is_enum_variant_field_optional(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_TAG: u8 = classify_meta_tag(VF_TY_ID);
-                            const VF_ETAG: u8 = meta_array_elem_tag(VF_TY_ID);
-                            const VF_ESTRIDE: u32 = meta_array_elem_stride(VF_TY_ID);
-                            const VF_ALEN: u32 = meta_array_len(VF_TY_ID) as u32;
-                            fields_buf[f_idx] = MetaFieldRt {
-                                name: VF_KEY,
-                                byte_offset: VF_OFF,
-                                tag_code: VF_TAG,
-                                elem_tag: VF_ETAG,
-                                is_skipped: VF_SKIP,
-                                is_opt: VF_OPT,
-                                elem_stride: VF_ESTRIDE,
-                                arr_len: VF_ALEN,
-                            };
-                        }
-                    } else if PAY_TAG == META_TAG_STRUCT and SF_COUNT <= 32_usize {
-                        const SF_RULE: RenameRule = meta_struct_rename_rule(pay_id);
-                        comptime for f_idx in 0_usize..SF_COUNT {
-                            const SF_BASE: str = meta_struct_field_base_name(pay_id, f_idx);
-                            const SF_HAS_RENAME: bool = has_meta_struct_field_rename(pay_id, f_idx);
-                            const SF_NEEDS_XFORM: bool = (not SF_HAS_RENAME) and SF_RULE != .None;
-                            const SF_CBUF: IdentBuf = comptime if SF_NEEDS_XFORM {
-                                transform_ident_case(SF_BASE, SF_RULE)
-                            } else {
-                                IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                            };
-                            sf_case_bufs[f_idx] = SF_CBUF;
-                            let xformed: str = ident_buf_as_str(&sf_case_bufs[f_idx]);
-                            let sf_key: str = if SF_NEEDS_XFORM => xformed else SF_BASE;
-                            const SF_TY_ID: MetaId = meta_struct_field_ty_id(pay_id, f_idx);
-                            const SF_OFF: usize = meta_struct_field_offset(pay_id, f_idx);
-                            const SF_SKIP: bool = is_meta_struct_field_skipped(pay_id, f_idx);
-                            const SF_OPT: bool = is_meta_struct_field_optional(pay_id, f_idx);
-                            const SF_TAG: u8 = classify_meta_tag(SF_TY_ID);
-                            const SF_ETAG: u8 = meta_array_elem_tag(SF_TY_ID);
-                            const SF_ESTRIDE: u32 = meta_array_elem_stride(SF_TY_ID);
-                            const SF_ALEN: u32 = meta_array_len(SF_TY_ID) as u32;
-                            fields_buf[f_idx] = MetaFieldRt {
-                                name: sf_key,
-                                byte_offset: SF_OFF,
-                                tag_code: SF_TAG,
-                                elem_tag: SF_ETAG,
-                                is_skipped: SF_SKIP,
-                                is_opt: SF_OPT,
-                                elem_stride: SF_ESTRIDE,
-                                arr_len: SF_ALEN,
-                            };
-                        }
-                    }
-                    const ACTIVE_FIELDS: usize = comptime if VF_COUNT > 0_usize => VF_COUNT
-                        else if PAY_TAG == META_TAG_STRUCT => SF_COUNT
-                        else 0_usize;
-                    let trial_res: unit!SerdeError = if VF_COUNT > 0_usize
-                        or PAY_TAG == META_TAG_STRUCT {
-                        deserialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT,
-                            DENY_U,
-                            false,
-                            "",
-                            pay_dst,
-                            de,
-                        )
-                    } else {
-                        deserialize_leaf_rt(
-                            PAY_TAG,
-                            PAY_ELEM_TAG,
-                            PAY_ELEM_STRIDE,
-                            PAY_ARR_LEN,
-                            pay_dst,
-                            de,
-                        )
-                    };
-                    if trial_res is .Ok(()) {
-                        write_enum_discriminant_raw[T](dst_base, vinfo.discriminant);
-                        return .Ok(own out);
-                    }
-                    zero_raw_bytes(pay_dst, PAY_BYTES);
-                } else {
-                    const RENAME_STR: str = V_ATTR.rename orelse "";
-                    const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
-                    const NEEDS_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-                    const CASE_BUF: IdentBuf = comptime if NEEDS_XFORM {
-                        transform_ident_case(vinfo.name, CONT_ATTR.rename_all)
-                    } else {
-                        IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                    };
-                    let local_buf: IdentBuf = CASE_BUF;
-                    let var_name: str = if HAS_RENAME => RENAME_STR
-                        else if NEEDS_XFORM => ident_buf_as_str(&local_buf)
-                        else vinfo.name;
-                    if de.read_str() is .Ok(in_str) and in_str == var_name {
-                        write_enum_discriminant_raw[T](dst_base, vinfo.discriminant);
-                        return .Ok(own out);
-                    }
+                if deserialize_enum_variant_by_ord[T](
+                    vinfo.index,
+                    .Untagged,
+                    false,
+                    "",
+                    DENY_UNKNOWN,
+                    de,
+                ) is .Ok(matched_val) {
+                    return .Ok(own matched_val);
                 }
             }
         }
         de.restore_cursor(saved_pos);
         return .Err(SerdeError { kind: .UnknownVariant, .. });
-    }
-
-    // [3] Internally or Adjacently Tagged (`@serde(tag: "…", [content: "…"])`):
-    comptime if HAS_TAG {
+    } else if HAS_TAG {
+        // [3] Internally or Adjacently Tagged (`@serde(tag: "…", [content: "…"])`):
         let map_start_pos: usize = de.save_cursor();
         _ = de.map_begin()?;
         var has_found_tag = false;
         var found_tag_str = "";
         var has_saved_content = false;
         var saved_content_off = 0_usize;
+        var saw_extra_key = false;
 
-        while de.map_next_key()? is .Some(key) {
-            if key == TAG_KEY {
+        while de.map_next_key()? is .Some(incoming_key) {
+            if incoming_key == TAG_KEY {
                 found_tag_str = de.read_str()?;
                 has_found_tag = true;
-            } else if HAS_CONTENT and key == CONTENT_KEY {
+            } else if HAS_CONTENT and incoming_key == CONTENT_KEY {
                 saved_content_off = de.save_cursor();
                 has_saved_content = true;
                 de.skip_value()?;
             } else {
+                saw_extra_key = true;
                 if HAS_CONTENT and DENY_UNKNOWN {
                     return .Err(SerdeError { kind: .UnknownField, .. });
                 }
@@ -2642,337 +1399,78 @@ fn derive_deserialize_enum[T](de: &mut Deserializer, /): T!SerdeError {
         if not has_found_tag {
             return .Err(SerdeError { kind: .MissingRequiredField, .. });
         }
-        let matched_tag_name: str = found_tag_str;
+        let (target_ord, is_unit_var) = resolve_enum_variant_by_name[T](found_tag_str)?;
 
-        comptime for vinfo in INFO.as_enum().variants {
-            const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
-            comptime if not V_ATTR.skip {
-                const RENAME_STR: str = V_ATTR.rename orelse "";
-                const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
-                const NEEDS_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-                const CASE_BUF: IdentBuf = comptime if NEEDS_XFORM {
-                    transform_ident_case(vinfo.name, CONT_ATTR.rename_all)
-                } else {
-                    IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                };
-                let local_buf: IdentBuf = CASE_BUF;
-                let var_name: str = if HAS_RENAME => RENAME_STR
-                    else if NEEDS_XFORM => ident_buf_as_str(&local_buf)
-                    else vinfo.name;
-
-                if matched_tag_name == var_name {
-                    comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                        const VF_COUNT: usize = enum_variant_field_count(ENUM_ID, vinfo.index);
-                        const IS_NAMED_VAR: bool = is_enum_struct_variant(ENUM_ID, vinfo.index);
-                        const PAY_TAG: u8 = classify_meta_tag(pay_id);
-                        const PAY_ELEM_TAG: u8 = meta_array_elem_tag(pay_id);
-                        const PAY_ELEM_STRIDE: usize = meta_array_elem_stride(pay_id) as usize;
-                        const PAY_ARR_LEN: usize = meta_array_len(pay_id);
-                        const SF_COUNT: usize = meta_struct_field_count(pay_id);
-                        const PAY_DENY: bool = is_meta_struct_deny_unknown(pay_id);
-                        const DENY_U: bool = comptime if PAY_TAG == META_TAG_STRUCT => PAY_DENY
-                            else DENY_UNKNOWN;
-                        let pay_dst: *mut u8 = unsafe {
-                            dst_base.add(PAY_OFFSET)
-                        };
-                        comptime if VF_COUNT > 0_usize and VF_COUNT <= 32_usize {
-                            comptime for f_idx in 0_usize..VF_COUNT {
-                                const VF_KEY: str = enum_variant_field_wire_name(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_TY_ID: MetaId = enum_variant_field_ty_id(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_OFF: usize = enum_variant_field_offset(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_SKIP: bool = is_enum_variant_field_skipped(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_OPT: bool = is_enum_variant_field_optional(
-                                    ENUM_ID,
-                                    vinfo.index,
-                                    f_idx,
-                                );
-                                const VF_TAG: u8 = classify_meta_tag(VF_TY_ID);
-                                const VF_ETAG: u8 = meta_array_elem_tag(VF_TY_ID);
-                                const VF_ESTRIDE: u32 = meta_array_elem_stride(VF_TY_ID);
-                                const VF_ALEN: u32 = meta_array_len(VF_TY_ID) as u32;
-                                fields_buf[f_idx] = MetaFieldRt {
-                                    name: VF_KEY,
-                                    byte_offset: VF_OFF,
-                                    tag_code: VF_TAG,
-                                    elem_tag: VF_ETAG,
-                                    is_skipped: VF_SKIP,
-                                    is_opt: VF_OPT,
-                                    elem_stride: VF_ESTRIDE,
-                                    arr_len: VF_ALEN,
-                                };
-                            }
-                        } else if PAY_TAG == META_TAG_STRUCT and SF_COUNT <= 32_usize {
-                            const SF_RULE: RenameRule = meta_struct_rename_rule(pay_id);
-                            comptime for f_idx in 0_usize..SF_COUNT {
-                                const SF_BASE: str = meta_struct_field_base_name(pay_id, f_idx);
-                                const SF_HAS_RENAME: bool = has_meta_struct_field_rename(
-                                    pay_id,
-                                    f_idx,
-                                );
-                                const SF_NEEDS_XFORM: bool = (not SF_HAS_RENAME)
-                                    and SF_RULE != .None;
-                                const SF_CBUF: IdentBuf = comptime if SF_NEEDS_XFORM {
-                                    transform_ident_case(SF_BASE, SF_RULE)
-                                } else {
-                                    IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                                };
-                                sf_case_bufs[f_idx] = SF_CBUF;
-                                let xformed: str = ident_buf_as_str(&sf_case_bufs[f_idx]);
-                                let sf_key: str = if SF_NEEDS_XFORM => xformed else SF_BASE;
-                                const SF_TY_ID: MetaId = meta_struct_field_ty_id(pay_id, f_idx);
-                                const SF_OFF: usize = meta_struct_field_offset(pay_id, f_idx);
-                                const SF_SKIP: bool = is_meta_struct_field_skipped(pay_id, f_idx);
-                                const SF_OPT: bool = is_meta_struct_field_optional(pay_id, f_idx);
-                                const SF_TAG: u8 = classify_meta_tag(SF_TY_ID);
-                                const SF_ETAG: u8 = meta_array_elem_tag(SF_TY_ID);
-                                const SF_ESTRIDE: u32 = meta_array_elem_stride(SF_TY_ID);
-                                const SF_ALEN: u32 = meta_array_len(SF_TY_ID) as u32;
-                                fields_buf[f_idx] = MetaFieldRt {
-                                    name: sf_key,
-                                    byte_offset: SF_OFF,
-                                    tag_code: SF_TAG,
-                                    elem_tag: SF_ETAG,
-                                    is_skipped: SF_SKIP,
-                                    is_opt: SF_OPT,
-                                    elem_stride: SF_ESTRIDE,
-                                    arr_len: SF_ALEN,
-                                };
-                            }
-                        }
-                        const ACTIVE_FIELDS: usize = comptime if VF_COUNT > 0_usize => VF_COUNT
-                            else if PAY_TAG == META_TAG_STRUCT => SF_COUNT
-                            else 0_usize;
-
-                        comptime if HAS_CONTENT {
-                            if not has_saved_content {
-                                return .Err(SerdeError { kind: .MissingRequiredField, .. });
-                            }
-                            de.restore_cursor(saved_content_off);
-                            let adj_res: unit!SerdeError = if VF_COUNT > 0_usize
-                                or PAY_TAG == META_TAG_STRUCT {
-                                deserialize_fields_rt(
-                                    fields_buf[0_usize..ACTIVE_FIELDS],
-                                    IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT,
-                                    DENY_U,
-                                    false,
-                                    "",
-                                    pay_dst,
-                                    de,
-                                )
-                            } else {
-                                deserialize_leaf_rt(
-                                    PAY_TAG,
-                                    PAY_ELEM_TAG,
-                                    PAY_ELEM_STRIDE,
-                                    PAY_ARR_LEN,
-                                    pay_dst,
-                                    de,
-                                )
-                            };
-                            if adj_res is .Err(err) {
-                                zero_raw_bytes(pay_dst, PAY_BYTES);
-                                return .Err(err);
-                            }
-                            de.restore_cursor(end_after_map);
-                        } else {
-                            if not (IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT) {
-                                return .Err(SerdeError { kind: .TypeMismatch, .. });
-                            }
-                            de.restore_cursor(map_start_pos);
-                            if deserialize_fields_rt(
-                                fields_buf[0_usize..ACTIVE_FIELDS],
-                                true,
-                                DENY_U,
-                                true,
-                                TAG_KEY,
-                                pay_dst,
-                                de,
-                            ) is .Err(err) {
-                                zero_raw_bytes(pay_dst, PAY_BYTES);
-                                return .Err(err);
-                            }
-                        }
-                    }
-                    write_enum_discriminant_raw[T](dst_base, vinfo.discriminant);
-                    return .Ok(own out);
+        comptime if HAS_CONTENT {
+            if is_unit_var {
+                if has_saved_content and DENY_UNKNOWN {
+                    return .Err(SerdeError { kind: .UnknownField, .. });
                 }
+                return deserialize_enum_variant_by_ord[T](
+                    target_ord,
+                    .Adjacent,
+                    false,
+                    "",
+                    DENY_UNKNOWN,
+                    de,
+                );
             }
-        }
-        return .Err(SerdeError { kind: .UnknownVariant, .. });
-    }
-
-    // [4] Default Externally Tagged (`"Variant"` or `{"Variant": payload}`):
-    let (etag, has_wrap) = de.enum_begin()?;
-    comptime for vinfo in INFO.as_enum().variants {
-        const V_ATTR: SerdeAttr = vinfo.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
-        comptime if not V_ATTR.skip {
-            const RENAME_STR: str = V_ATTR.rename orelse "";
-            const HAS_RENAME: bool = RENAME_STR.len() > 0_usize;
-            const NEEDS_XFORM: bool = (not HAS_RENAME) and CONT_ATTR.rename_all != .None;
-            const CASE_BUF: IdentBuf = comptime if NEEDS_XFORM {
-                transform_ident_case(vinfo.name, CONT_ATTR.rename_all)
-            } else {
-                IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-            };
-            let local_buf: IdentBuf = CASE_BUF;
-            let var_name: str = if HAS_RENAME => RENAME_STR
-                else if NEEDS_XFORM => ident_buf_as_str(&local_buf)
-                else vinfo.name;
-
-            let is_match: bool = match etag {
-                .Index(ord) => ord == vinfo.index,
-                .Name(in_name) => in_name == var_name,
-            };
-            if is_match {
-                comptime if vinfo.payload_ty_id is .Some(pay_id) {
-                    if not has_wrap and de.format() != .Binary {
-                        return .Err(SerdeError { kind: .TypeMismatch, .. });
-                    }
-                    const VF_COUNT: usize = enum_variant_field_count(ENUM_ID, vinfo.index);
-                    const IS_NAMED_VAR: bool = is_enum_struct_variant(ENUM_ID, vinfo.index);
-                    const PAY_TAG: u8 = classify_meta_tag(pay_id);
-                    const PAY_ELEM_TAG: u8 = meta_array_elem_tag(pay_id);
-                    const PAY_ELEM_STRIDE: usize = meta_array_elem_stride(pay_id) as usize;
-                    const PAY_ARR_LEN: usize = meta_array_len(pay_id);
-                    const SF_COUNT: usize = meta_struct_field_count(pay_id);
-                    const PAY_DENY: bool = is_meta_struct_deny_unknown(pay_id);
-                    const DENY_U: bool = comptime if PAY_TAG == META_TAG_STRUCT => PAY_DENY
-                        else DENY_UNKNOWN;
-                    let pay_dst: *mut u8 = unsafe {
-                        dst_base.add(PAY_OFFSET)
-                    };
-                    comptime if VF_COUNT > 0_usize and VF_COUNT <= 32_usize {
-                        comptime for f_idx in 0_usize..VF_COUNT {
-                            const VF_KEY: str = enum_variant_field_wire_name(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_TY_ID: MetaId = enum_variant_field_ty_id(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_OFF: usize = enum_variant_field_offset(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_SKIP: bool = is_enum_variant_field_skipped(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_OPT: bool = is_enum_variant_field_optional(
-                                ENUM_ID,
-                                vinfo.index,
-                                f_idx,
-                            );
-                            const VF_TAG: u8 = classify_meta_tag(VF_TY_ID);
-                            const VF_ETAG: u8 = meta_array_elem_tag(VF_TY_ID);
-                            const VF_ESTRIDE: u32 = meta_array_elem_stride(VF_TY_ID);
-                            const VF_ALEN: u32 = meta_array_len(VF_TY_ID) as u32;
-                            fields_buf[f_idx] = MetaFieldRt {
-                                name: VF_KEY,
-                                byte_offset: VF_OFF,
-                                tag_code: VF_TAG,
-                                elem_tag: VF_ETAG,
-                                is_skipped: VF_SKIP,
-                                is_opt: VF_OPT,
-                                elem_stride: VF_ESTRIDE,
-                                arr_len: VF_ALEN,
-                            };
-                        }
-                    } else if PAY_TAG == META_TAG_STRUCT and SF_COUNT <= 32_usize {
-                        const SF_RULE: RenameRule = meta_struct_rename_rule(pay_id);
-                        comptime for f_idx in 0_usize..SF_COUNT {
-                            const SF_BASE: str = meta_struct_field_base_name(pay_id, f_idx);
-                            const SF_HAS_RENAME: bool = has_meta_struct_field_rename(pay_id, f_idx);
-                            const SF_NEEDS_XFORM: bool = (not SF_HAS_RENAME) and SF_RULE != .None;
-                            const SF_CBUF: IdentBuf = comptime if SF_NEEDS_XFORM {
-                                transform_ident_case(SF_BASE, SF_RULE)
-                            } else {
-                                IdentBuf { bytes: [0_u8; 128], len: 0_usize }
-                            };
-                            sf_case_bufs[f_idx] = SF_CBUF;
-                            let xformed: str = ident_buf_as_str(&sf_case_bufs[f_idx]);
-                            let sf_key: str = if SF_NEEDS_XFORM => xformed else SF_BASE;
-                            const SF_TY_ID: MetaId = meta_struct_field_ty_id(pay_id, f_idx);
-                            const SF_OFF: usize = meta_struct_field_offset(pay_id, f_idx);
-                            const SF_SKIP: bool = is_meta_struct_field_skipped(pay_id, f_idx);
-                            const SF_OPT: bool = is_meta_struct_field_optional(pay_id, f_idx);
-                            const SF_TAG: u8 = classify_meta_tag(SF_TY_ID);
-                            const SF_ETAG: u8 = meta_array_elem_tag(SF_TY_ID);
-                            const SF_ESTRIDE: u32 = meta_array_elem_stride(SF_TY_ID);
-                            const SF_ALEN: u32 = meta_array_len(SF_TY_ID) as u32;
-                            fields_buf[f_idx] = MetaFieldRt {
-                                name: sf_key,
-                                byte_offset: SF_OFF,
-                                tag_code: SF_TAG,
-                                elem_tag: SF_ETAG,
-                                is_skipped: SF_SKIP,
-                                is_opt: SF_OPT,
-                                elem_stride: SF_ESTRIDE,
-                                arr_len: SF_ALEN,
-                            };
-                        }
-                    }
-                    const ACTIVE_FIELDS: usize = comptime if VF_COUNT > 0_usize => VF_COUNT
-                        else if PAY_TAG == META_TAG_STRUCT => SF_COUNT
-                        else 0_usize;
-                    let ext_pay_res: unit!SerdeError = if VF_COUNT > 0_usize
-                        or PAY_TAG == META_TAG_STRUCT {
-                        deserialize_fields_rt(
-                            fields_buf[0_usize..ACTIVE_FIELDS],
-                            IS_NAMED_VAR or PAY_TAG == META_TAG_STRUCT,
-                            DENY_U,
-                            false,
-                            "",
-                            pay_dst,
-                            de,
-                        )
-                    } else {
-                        deserialize_leaf_rt(
-                            PAY_TAG,
-                            PAY_ELEM_TAG,
-                            PAY_ELEM_STRIDE,
-                            PAY_ARR_LEN,
-                            pay_dst,
-                            de,
-                        )
-                    };
-                    if ext_pay_res is .Err(err) {
-                        zero_raw_bytes(pay_dst, PAY_BYTES);
-                        return .Err(err);
-                    }
-                } else {
-                    if has_wrap {
-                        return .Err(SerdeError { kind: .TypeMismatch, .. });
-                    }
+            if not has_saved_content {
+                return .Err(SerdeError { kind: .MissingRequiredField, .. });
+            }
+            de.restore_cursor(saved_content_off);
+            let adj_val: T = deserialize_enum_variant_by_ord[T](
+                target_ord,
+                .Adjacent,
+                true,
+                "",
+                DENY_UNKNOWN,
+                de,
+            )?;
+            de.restore_cursor(end_after_map);
+            return .Ok(own adj_val);
+        } else {
+            if is_unit_var {
+                if saw_extra_key and DENY_UNKNOWN {
+                    return .Err(SerdeError { kind: .UnknownField, .. });
                 }
-                write_enum_discriminant_raw[T](dst_base, vinfo.discriminant);
-                de.enum_end(has_wrap)?;
-                return .Ok(own out);
+                return deserialize_enum_variant_by_ord[T](
+                    target_ord,
+                    .Internal,
+                    false,
+                    TAG_KEY,
+                    DENY_UNKNOWN,
+                    de,
+                );
             }
+            de.restore_cursor(map_start_pos);
+            return deserialize_enum_variant_by_ord[T](
+                target_ord,
+                .Internal,
+                true,
+                TAG_KEY,
+                DENY_UNKNOWN,
+                de,
+            );
         }
+    } else {
+        // [4] Default Externally Tagged (`"Variant"` or `{"Variant": payload}`):
+        let (etag, has_wrap) = de.enum_begin()?;
+        let target_ord: u32 = match etag {
+            .Index(ord) => ord,
+            .Name(wire_name) => resolve_enum_variant_by_name[T](wire_name)?.0,
+        };
+        let ext_val: T = deserialize_enum_variant_by_ord[T](
+            target_ord,
+            .External,
+            has_wrap,
+            "",
+            DENY_UNKNOWN,
+            de,
+        )?;
+        de.enum_end(has_wrap)?;
+        return .Ok(own ext_val);
     }
-    .Err(SerdeError { kind: .UnknownVariant, .. })
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -2981,7 +1479,7 @@ impl SerdeError {
     /| Returns a human-readable static description of `self.kind`.
     @no_alloc @no_panic
     pub fn message(&self): str {
-        match self.kind {
+        return match self.kind {
             .PayloadTooLarge => "payload exceeds maximum byte limit",
             .DepthLimitExceeded => "nesting depth exceeds maximum limit (64)",
             .InvalidUtf8 => "invalid UTF-8 byte sequence",
@@ -3002,7 +1500,7 @@ impl SerdeError {
             .TypeMismatch => "wire value type does not match expected type",
             .BufferTooSmall => "destination buffer too small",
             .IoFailure => "underlying stream I/O failure",
-        }
+        };
     }
 }
 
@@ -3012,13 +1510,13 @@ impl Display for SerdeError {
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let msg: str = self.message();
-        if self.line > 0_u32 {
+        return if self.line > 0_u32 {
             @fmt_write(out, f"{msg} (line {self.line}, byte {self.byte_offset})")
         } else if self.byte_offset > 0_usize {
             @fmt_write(out, f"{msg} (byte {self.byte_offset})")
         } else {
             out.write_str(msg)
-        }
+        };
     }
 }
 
@@ -3027,207 +1525,207 @@ impl Serializer {
     /| Constructs a `Serializer` from caller-managed `ctx` and static/scoped `vtable`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *SerializerVTable, /): Serializer {
-        Serializer { ctx, vtable }
+        return Serializer { ctx, vtable };
     }
 
     /| Returns the active `SerdeFormat` of this serializer.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
     pub fn format(&self): SerdeFormat {
-        unsafe {
+        return unsafe {
             self.vtable.*.format
-        }
+        };
     }
 
     /| Writes `val` (`bool`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_bool(&mut self, val: bool, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_bool)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`i64`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_i64(&mut self, val: i64, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_i64)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`i128`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_i128(&mut self, val: i128, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_i128)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`u64`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_u64(&mut self, val: u64, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_u64)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`u128`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_u128(&mut self, val: u128, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_u128)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`f32`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_f32(&mut self, val: f32, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_f32)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`f64`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_f64(&mut self, val: f64, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_f64)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`char`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_char(&mut self, val: char, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_char)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`str`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_str(&mut self, val: str, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_str)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes `val` (`&[u8]`) into the underlying codec sink.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_bytes(&mut self, val: &[u8], /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_bytes)(self.ctx, val)
-        }
+        };
     }
 
     /| Writes an absent `Option.None` marker.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_none(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_none)(self.ctx)
-        }
+        };
     }
 
     /| Writes an `Option.Some` prefix marker before serializing the inner value.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn write_some_begin(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.write_some_begin)(self.ctx)
-        }
+        };
     }
 
     /| Opens a sequence with optional known element count `len`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_begin(&mut self, len: usize?, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_begin)(self.ctx, len)
-        }
+        };
     }
 
     /| Marks the start of sequence element `idx`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_elem(&mut self, idx: usize, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_elem)(self.ctx, idx)
-        }
+        };
     }
 
     /| Closes the active sequence.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_end)(self.ctx)
-        }
+        };
     }
 
     /| Opens a map/object with optional known entry count `len`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_begin(&mut self, len: usize?, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_begin)(self.ctx, len)
-        }
+        };
     }
 
     /| Marks the start of map entry key `idx`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_key(&mut self, idx: usize, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_key)(self.ctx, idx)
-        }
+        };
     }
 
     /| Transitions from map entry key to map entry value.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_val(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_val)(self.ctx)
-        }
+        };
     }
 
     /| Closes the active map/object.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_end)(self.ctx)
-        }
+        };
     }
 
     /| Writes an externally tagged unit enum variant `(ordinal, name)`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_unit(&mut self, ordinal: u32, name: str, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_unit)(self.ctx, ordinal, name)
-        }
+        };
     }
 
     /| Opens an externally tagged newtype/tuple enum variant `(ordinal, name)`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_newtype_begin(&mut self, ordinal: u32, name: str, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_newtype_begin)(self.ctx, ordinal, name)
-        }
+        };
     }
 
     /| Closes an externally tagged newtype/tuple enum variant.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_newtype_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_newtype_end)(self.ctx)
-        }
+        };
     }
 
     /| Opens an externally tagged struct enum variant `(ordinal, name, len)`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_struct_begin(&mut self, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_struct_begin)(self.ctx, ordinal, name, len)
-        }
+        };
     }
 
     /| Closes an externally tagged struct enum variant.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_struct_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_struct_end)(self.ctx)
-        }
+        };
     }
 }
 
@@ -3235,207 +1733,207 @@ impl Deserializer {
     /| Constructs a `Deserializer` from caller-managed `ctx` and static/scoped `vtable`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *DeserializerVTable, /): Deserializer {
-        Deserializer { ctx, vtable }
+        return Deserializer { ctx, vtable };
     }
 
     /| Returns the active `SerdeFormat` of this deserializer.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
     pub fn format(&self): SerdeFormat {
-        unsafe {
+        return unsafe {
             self.vtable.*.format
-        }
+        };
     }
 
     /| Reads a `bool` scalar.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_bool(&mut self): bool!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_bool)(self.ctx)
-        }
+        };
     }
 
     /| Reads a signed 64-bit integer.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_i64(&mut self): i64!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_i64)(self.ctx)
-        }
+        };
     }
 
     /| Reads a signed 128-bit integer.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_i128(&mut self): i128!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_i128)(self.ctx)
-        }
+        };
     }
 
     /| Reads an unsigned 64-bit integer.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_u64(&mut self): u64!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_u64)(self.ctx)
-        }
+        };
     }
 
     /| Reads an unsigned 128-bit integer.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_u128(&mut self): u128!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_u128)(self.ctx)
-        }
+        };
     }
 
     /| Reads an `f32` scalar.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_f32(&mut self): f32!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_f32)(self.ctx)
-        }
+        };
     }
 
     /| Reads an `f64` scalar.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_f64(&mut self): f64!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_f64)(self.ctx)
-        }
+        };
     }
 
     /| Reads a `char` Unicode scalar.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_char(&mut self): char!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_char)(self.ctx)
-        }
+        };
     }
 
     /| Reads a UTF-8 `str` slice.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_str(&mut self): str!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_str)(self.ctx)
-        }
+        };
     }
 
     /| Reads `(str, is_borrowed_from_input)` for zero-copy `CowStr` construction.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_str_borrowed_flag(&mut self): (str, bool)!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_str_borrowed_flag)(self.ctx)
-        }
+        };
     }
 
     /| Reads a raw byte slice `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_bytes(&mut self): (&[u8])!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_bytes)(self.ctx)
-        }
+        };
     }
 
     /| Checks whether an `Option` wire value is `.Some` (`true`) or `.None` (`false`).
     @std_cap_boundary(clears: [unsafe_op])
     pub fn read_is_some(&mut self): bool!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.read_is_some)(self.ctx)
-        }
+        };
     }
 
     /| Opens a sequence and returns an optional wire-bounded element count hint.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_begin(&mut self): usize?!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_begin)(self.ctx)
-        }
+        };
     }
 
     /| Returns `true` if another element remains in the active sequence.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_has_next(&mut self): bool!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_has_next)(self.ctx)
-        }
+        };
     }
 
     /| Closes the active sequence.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn seq_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.seq_end)(self.ctx)
-        }
+        };
     }
 
     /| Opens a map/object and returns an optional wire-bounded entry count hint.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_begin(&mut self): usize?!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_begin)(self.ctx)
-        }
+        };
     }
 
     /| Returns `true` if another entry remains in the active map.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_has_next(&mut self): bool!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_has_next)(self.ctx)
-        }
+        };
     }
 
     /| Reads the next string key in the active map, or `.None` at map end.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_next_key(&mut self): str?!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_next_key)(self.ctx)
-        }
+        };
     }
 
     /| Advances from map key to map value.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_val(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_val)(self.ctx)
-        }
+        };
     }
 
     /| Closes the active map/object.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn map_end(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.map_end)(self.ctx)
-        }
+        };
     }
 
     /| Reads an externally tagged enum header `(EnumTag, has_wrapper)`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_begin(&mut self): (EnumTag, bool)!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_begin)(self.ctx)
-        }
+        };
     }
 
     /| Closes an externally tagged enum wrapper.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn enum_end(&mut self, has_wrapper: bool, /): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.enum_end)(self.ctx, has_wrapper)
-        }
+        };
     }
 
     /| Skips the next complete wire value.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn skip_value(&mut self): unit!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.skip_value)(self.ctx)
-        }
+        };
     }
 
     /| Saves the current cursor offset in $O(1)$.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn save_cursor(&mut self): usize {
-        unsafe {
+        return unsafe {
             (self.vtable.*.save_cursor)(self.ctx)
-        }
+        };
     }
 
     /| Restores a saved cursor offset in $O(1)$.
@@ -3449,9 +1947,9 @@ impl Deserializer {
     /| Allocates `layout` bytes inside the deserializer's backing `Arena`.
     @std_cap_boundary(clears: [unsafe_op])
     pub fn alloc_arena(&mut self, layout: Layout, /): *mut u8!SerdeError {
-        unsafe {
+        return unsafe {
             (self.vtable.*.alloc_arena)(self.ctx, layout)
-        }
+        };
     }
 }
 
@@ -3460,7 +1958,7 @@ impl Serialize for unit {
     /| Serializes `unit` (`()`) via `write_none`.
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         _ = self;
-        ser.write_none()
+        return ser.write_none();
     }
 }
 
@@ -3470,7 +1968,7 @@ impl Deserialize for unit {
         if de.read_is_some()? {
             return .Err(SerdeError { kind: .TypeMismatch, .. });
         }
-        .Ok(())
+        return .Ok(());
     }
 }
 
@@ -3493,7 +1991,10 @@ impl Serialize for i8 {
 impl Deserialize for i8 {
     /| Deserializes an `i8` with strict `[-128, 127]` range checking.
     pub fn deserialize(de: &mut Deserializer, /): i8!SerdeError {
-        narrow_signed_serde[i8](de.read_i64()?, i8.MIN as i64, i8.MAX as i64)
+        if (de.read_i64()? as? i8) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3506,7 +2007,10 @@ impl Serialize for i16 {
 impl Deserialize for i16 {
     /| Deserializes an `i16` with strict `[-32_768, 32_767]` range checking.
     pub fn deserialize(de: &mut Deserializer, /): i16!SerdeError {
-        narrow_signed_serde[i16](de.read_i64()?, i16.MIN as i64, i16.MAX as i64)
+        if (de.read_i64()? as? i16) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3519,7 +2023,10 @@ impl Serialize for i32 {
 impl Deserialize for i32 {
     /| Deserializes an `i32` with strict `[i32.MIN, i32.MAX]` range checking.
     pub fn deserialize(de: &mut Deserializer, /): i32!SerdeError {
-        narrow_signed_serde[i32](de.read_i64()?, i32.MIN as i64, i32.MAX as i64)
+        if (de.read_i64()? as? i32) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3552,7 +2059,10 @@ impl Serialize for isize {
 impl Deserialize for isize {
     /| Deserializes an `isize` with target-width `[isize.MIN, isize.MAX]` range checking.
     pub fn deserialize(de: &mut Deserializer, /): isize!SerdeError {
-        narrow_signed_serde[isize](de.read_i64()?, isize.MIN as i64, isize.MAX as i64)
+        if (de.read_i64()? as? isize) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3565,7 +2075,10 @@ impl Serialize for u8 {
 impl Deserialize for u8 {
     /| Deserializes a `u8` with strict `0..=255` range checking.
     pub fn deserialize(de: &mut Deserializer, /): u8!SerdeError {
-        narrow_unsigned_serde[u8](de.read_u64()?, u8.MAX as u64)
+        if (de.read_u64()? as? u8) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3578,7 +2091,10 @@ impl Serialize for u16 {
 impl Deserialize for u16 {
     /| Deserializes a `u16` with strict `0..=65_535` range checking.
     pub fn deserialize(de: &mut Deserializer, /): u16!SerdeError {
-        narrow_unsigned_serde[u16](de.read_u64()?, u16.MAX as u64)
+        if (de.read_u64()? as? u16) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3591,7 +2107,10 @@ impl Serialize for u32 {
 impl Deserialize for u32 {
     /| Deserializes a `u32` with strict `0..=u32.MAX` range checking.
     pub fn deserialize(de: &mut Deserializer, /): u32!SerdeError {
-        narrow_unsigned_serde[u32](de.read_u64()?, u32.MAX as u64)
+        if (de.read_u64()? as? u32) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3624,7 +2143,10 @@ impl Serialize for usize {
 impl Deserialize for usize {
     /| Deserializes a `usize` with target-width `0..=usize.MAX` range checking.
     pub fn deserialize(de: &mut Deserializer, /): usize!SerdeError {
-        narrow_unsigned_serde[usize](de.read_u64()?, usize.MAX as u64)
+        if (de.read_u64()? as? usize) is .Some(val) {
+            return .Ok(val);
+        }
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
     }
 }
 
@@ -3677,7 +2199,7 @@ impl Serialize for String {
 impl Deserialize for String {
     /| Deserializes an owned 24-byte SSO `String` (`0` heap allocs when `<= 23` bytes).
     pub fn deserialize(de: &mut Deserializer, /): String!SerdeError {
-        .Ok(String.from_str(de.read_str()?))
+        return .Ok(String.from_str(de.read_str()?));
     }
 }
 
@@ -3694,7 +2216,7 @@ impl Deserialize for CowStr {
         if is_borrowed {
             return .Ok(CowStr.from_borrowed(view));
         }
-        .Ok(CowStr.from_owned(String.from_str(view)))
+        return .Ok(CowStr.from_owned(String.from_str(view)));
     }
 }
 
@@ -3704,14 +2226,14 @@ impl Serialize for PathBuf {
         if self.as_path().to_str() is .Some(text) {
             return ser.write_str(text);
         }
-        .Err(SerdeError { kind: .InvalidUtf8, .. })
+        return .Err(SerdeError { kind: .InvalidUtf8, .. });
     }
 }
 
 impl Deserialize for PathBuf {
     /| Deserializes a `PathBuf` from a UTF-8 string (`0` heap allocs when `<= 23` bytes).
     pub fn deserialize(de: &mut Deserializer, /): PathBuf!SerdeError {
-        .Ok(PathBuf.from(de.read_str()?))
+        return .Ok(PathBuf.from(de.read_str()?));
     }
 }
 
@@ -3724,7 +2246,7 @@ impl Serialize for Duration {
 impl Deserialize for Duration {
     /| Deserializes `Duration` from total nanoseconds (`u64`).
     pub fn deserialize(de: &mut Deserializer, /): Duration!SerdeError {
-        .Ok(Duration.from_nanos(de.read_u64()?))
+        return .Ok(Duration.from_nanos(de.read_u64()?));
     }
 }
 
@@ -3739,7 +2261,7 @@ impl[T: Serialize] Serialize for Vec[T] {
             Serialize.serialize(&items[i], ser)?;
             i += 1_usize;
         }
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -3758,7 +2280,7 @@ impl[T: Deserialize] Deserialize for Vec[T] {
             out.try_push(own elem) catch return .Err(SerdeError { kind: .BufferTooSmall, .. });
         }
         de.seq_end()?;
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -3773,7 +2295,7 @@ impl[T: Serialize, const N: usize] Serialize for SmallVec[T, N] {
             Serialize.serialize(&items[i], ser)?;
             i += 1_usize;
         }
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -3787,11 +2309,11 @@ impl[T: Deserialize, const N: usize] Deserialize for SmallVec[T, N] {
             out.try_push(own elem) catch return .Err(SerdeError { kind: .BufferTooSmall, .. });
         }
         de.seq_end()?;
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
-impl[K: Equatable + Hash + Serialize, V: Serialize, H: Hasher] Serialize for Map[K, V, H] {
+impl[K: Equatable & Hash & Serialize, V: Serialize, H: Hasher] Serialize for Map[K, V, H] {
     /| Serializes all `(key, val)` entries of `self` into a map of known length `self.len()`.
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         ser.map_begin(.Some(self.len()))?;
@@ -3804,11 +2326,11 @@ impl[K: Equatable + Hash + Serialize, V: Serialize, H: Hasher] Serialize for Map
             Serialize.serialize(pair.1, ser)?;
             idx += 1_usize;
         }
-        ser.map_end()
+        return ser.map_end();
     }
 }
 
-impl[K: Equatable + Hash + Deserialize, V: Deserialize, H: Hasher] Deserialize for Map[K, V, H] {
+impl[K: Equatable & Hash & Deserialize, V: Deserialize, H: Hasher] Deserialize for Map[K, V, H] {
     /| Deserializes a `Map[K, V, H]` with bounded initial capacity.
     pub fn deserialize(de: &mut Deserializer, /): Map[K, V, H]!SerdeError {
         let hint_opt: usize? = de.map_begin()?;
@@ -3826,11 +2348,11 @@ impl[K: Equatable + Hash + Deserialize, V: Deserialize, H: Hasher] Deserialize f
             _ = out.insert(own key, own val);
         }
         de.map_end()?;
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
-impl[T: Equatable + Hash + Serialize, H: Hasher] Serialize for Set[T, H] {
+impl[T: Equatable & Hash & Serialize, H: Hasher] Serialize for Set[T, H] {
     /| Serializes `self` as a sequence of `self.len()` unique elements.
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         ser.seq_begin(.Some(self.len()))?;
@@ -3841,11 +2363,11 @@ impl[T: Equatable + Hash + Serialize, H: Hasher] Serialize for Set[T, H] {
             Serialize.serialize(item_ref, ser)?;
             idx += 1_usize;
         }
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
-impl[T: Equatable + Hash + Deserialize, H: Hasher] Deserialize for Set[T, H] {
+impl[T: Equatable & Hash & Deserialize, H: Hasher] Deserialize for Set[T, H] {
     /| Deserializes a `Set[T, H]` from a wire sequence.
     pub fn deserialize(de: &mut Deserializer, /): Set[T, H]!SerdeError {
         let hint_opt: usize? = de.seq_begin()?;
@@ -3861,7 +2383,7 @@ impl[T: Equatable + Hash + Deserialize, H: Hasher] Deserialize for Set[T, H] {
             _ = out.insert(own elem);
         }
         de.seq_end()?;
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -3873,7 +2395,7 @@ impl[T: Serialize] Serialize for T? {
             ser.write_some_begin()?;
             return Serialize.serialize(inner_val, ser);
         }
-        ser.write_none()
+        return ser.write_none();
     }
 }
 
@@ -3884,7 +2406,7 @@ impl[T: Deserialize] Deserialize for T? {
             return .Ok(.None);
         }
         let inner_val: T = Deserialize.deserialize(de)?;
-        .Ok(.Some(own inner_val))
+        return .Ok(.Some(own inner_val));
     }
 }
 
@@ -3896,7 +2418,7 @@ impl[T: Serialize] Serialize for &[T] {
         comptime if @type_info[T]().kind is .Primitive(.U8) {
             if ser.format() == .Binary {
                 let byte_slice: &[u8] = unsafe {
-                    @slice_from_raw_parts(items.as_ptr() as *u8, items.len())
+                    @slice_from_raw_parts(items.as_ptr().cast[u8](), items.len())
                 };
                 return ser.write_bytes(byte_slice);
             }
@@ -3908,7 +2430,7 @@ impl[T: Serialize] Serialize for &[T] {
             Serialize.serialize(&items[i], ser)?;
             i += 1_usize;
         }
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -3921,7 +2443,7 @@ impl[T: Deserialize] Deserialize for &[T] {
                 let raw_bytes: &[u8] = de.read_bytes()?;
                 return .Ok(
                     unsafe {
-                        @slice_from_raw_parts(raw_bytes.as_ptr() as *T, raw_bytes.len())
+                        @slice_from_raw_parts(raw_bytes.as_ptr().cast[T](), raw_bytes.len())
                     },
                 );
             }
@@ -3935,19 +2457,19 @@ impl[T: Deserialize] Deserialize for &[T] {
             return .Err(SerdeError { kind: .PayloadTooLarge, .. });
         };
         let dst_raw: *mut u8 = de.alloc_arena(arr_layout)?;
-        let dst_typed = dst_raw as *mut T;
+        let dst_typed = dst_raw.cast[T]();
         let (src_ptr, _, src_cap, src_alloc) = (own staging).into_raw_parts();
         unsafe {
             @ptr_copy_nonoverlapping(src_ptr as *T, dst_typed, count);
         }
         if src_cap > 0_usize and Layout.array[T](src_cap) is .Ok(cap_layout) {
-            src_alloc.dealloc(src_ptr as *mut u8, cap_layout);
+            src_alloc.dealloc(src_ptr.cast[u8](), cap_layout);
         }
-        .Ok(
+        return .Ok(
             unsafe {
                 @slice_from_raw_parts(dst_typed as *T, count)
             },
-        )
+        );
     }
 }
 
@@ -3973,7 +2495,7 @@ impl[T: Serialize, const N: usize] Serialize for [T; N] {
                 i += 1_usize;
             }
         }
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -4006,7 +2528,7 @@ impl[T: Deserialize, const N: usize] Deserialize for [T; N] {
             return .Err(SerdeError { kind: .TrailingCharacters, .. });
         }
         de.seq_end()?;
-        .Ok(own out)
+        return .Ok(own out);
     }
 }
 
@@ -4018,7 +2540,7 @@ impl[T0: Serialize] Serialize for (
         ser.seq_begin(.Some(1_usize))?;
         ser.seq_elem(0_usize)?;
         Serialize.serialize(&self.*.0, ser)?;
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -4038,11 +2560,11 @@ impl[T0: Deserialize] Deserialize for (
             return .Err(SerdeError { kind: .TrailingCharacters, .. });
         }
         de.seq_end()?;
-        .Ok(
+        return .Ok(
             (
                 own v0,
             ),
-        )
+        );
     }
 }
 
@@ -4054,7 +2576,7 @@ impl[T0: Serialize, T1: Serialize] Serialize for (T0, T1) {
         Serialize.serialize(&self.*.0, ser)?;
         ser.seq_elem(1_usize)?;
         Serialize.serialize(&self.*.1, ser)?;
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -4074,7 +2596,7 @@ impl[T0: Deserialize, T1: Deserialize] Deserialize for (T0, T1) {
             return .Err(SerdeError { kind: .TrailingCharacters, .. });
         }
         de.seq_end()?;
-        .Ok((own v0, own v1))
+        return .Ok((own v0, own v1));
     }
 }
 
@@ -4088,7 +2610,7 @@ impl[T0: Serialize, T1: Serialize, T2: Serialize] Serialize for (T0, T1, T2) {
         Serialize.serialize(&self.*.1, ser)?;
         ser.seq_elem(2_usize)?;
         Serialize.serialize(&self.*.2, ser)?;
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -4112,7 +2634,7 @@ impl[T0: Deserialize, T1: Deserialize, T2: Deserialize] Deserialize for (T0, T1,
             return .Err(SerdeError { kind: .TrailingCharacters, .. });
         }
         de.seq_end()?;
-        .Ok((own v0, own v1, own v2))
+        return .Ok((own v0, own v1, own v2));
     }
 }
 
@@ -4128,7 +2650,7 @@ impl[T0: Serialize, T1: Serialize, T2: Serialize, T3: Serialize] Serialize for (
         Serialize.serialize(&self.*.2, ser)?;
         ser.seq_elem(3_usize)?;
         Serialize.serialize(&self.*.3, ser)?;
-        ser.seq_end()
+        return ser.seq_end();
     }
 }
 
@@ -4161,26 +2683,26 @@ impl[T0: Deserialize, T1: Deserialize, T2: Deserialize, T3: Deserialize] Deseria
             return .Err(SerdeError { kind: .TrailingCharacters, .. });
         }
         de.seq_end()?;
-        .Ok((own v0, own v1, own v2, own v3))
+        return .Ok((own v0, own v1, own v2, own v3));
     }
 }
 
 // -------- Structural & @derive Delegation Entrypoints ---------
 /| Dispatches `val` (`&T`) over `Option`, `Slice`, `Array`, `Tuple`, and nominal/primitive `Serialize` implementations.
 pub fn serialize_value[T: Serialize](val: &T, ser: &mut Serializer, /): unit!SerdeError {
-    Serialize.serialize(val, ser)
+    return Serialize.serialize(val, ser);
 }
 
 /| Dispatches `T` reconstruction over `Option`, `Slice`, `Array`, `Tuple`, and nominal/primitive `Deserialize` implementations.
 pub fn deserialize_value[T: Deserialize](de: &mut Deserializer, /): T!SerdeError {
     let out_val: T = Deserialize.deserialize(de)?;
-    .Ok(own out_val)
+    return .Ok(own out_val);
 }
 
 /| Compiler `@derive(Serialize)` delegation entrypoint invoked by `hir.zig` (`synthDeriveStdHelperCall`).
 pub fn derive_serialize[T](val: &T, ser: &mut Serializer, /): unit!SerdeError {
     const INFO: TypeInfo = @type_info[T]();
-    comptime if INFO.kind is .Struct(_) {
+    return comptime if INFO.kind is .Struct(_) {
         // Binary codec writes non-skipped fields positionally (`0x00` sentinel on 0-field structs):
         if ser.format() == .Binary {
             var wrote_any = false;
@@ -4207,17 +2729,16 @@ pub fn derive_serialize[T](val: &T, ser: &mut Serializer, /): unit!SerdeError {
         derive_serialize_enum[T](val, ser)
     } else {
         @compile_error("`@derive(Serialize)` requires a `struct` or `enum` type");
-    }
+    };
 }
 
 /| Compiler `@derive(Deserialize)` delegation entrypoint invoked by `hir.zig` (`synthDeriveStdHelperCall`).
 pub fn derive_deserialize[T](de: &mut Deserializer, /): T!SerdeError {
     const INFO: TypeInfo = @type_info[T]();
-    comptime if INFO.kind is .Struct(_) {
-        var out: T = @default_init[T]();
-
+    return comptime if INFO.kind is .Struct(_) {
         // Binary codec reads non-skipped fields positionally in canonical declaration order:
         if de.format() == .Binary {
+            var out: T = @default_init[T]();
             var read_any = false;
             comptime for fld in INFO.as_struct().fields {
                 const F_ATTR: SerdeAttr = fld.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
@@ -4232,37 +2753,12 @@ pub fn derive_deserialize[T](de: &mut Deserializer, /): T!SerdeError {
             return .Ok(own out);
         }
 
-        const CONT_ATTR: SerdeAttr = INFO.get_attr[SerdeAttr]() orelse SerdeAttr { .. };
-        const DENY_UNKNOWN: bool = CONT_ATTR.deny_unknown_fields;
-        var seen_lo = 0_u64;
-        var seen_hi = 0_u64;
-        var flat_seen: [u64; 8] = [0_u64; 8];
-
-        _ = de.map_begin()?;
-        while de.map_next_key()? is .Some(incoming_key) {
-            if not try_match_struct_key[T](
-                &mut out,
-                incoming_key,
-                de,
-                &mut seen_lo,
-                &mut seen_hi,
-                &mut flat_seen,
-                0_usize,
-            )? {
-                if DENY_UNKNOWN {
-                    return .Err(SerdeError { kind: .UnknownField, .. });
-                }
-                de.skip_value()?;
-            }
-        }
-        de.map_end()?;
-        verify_required_struct_fields[T](seen_lo, seen_hi, &flat_seen, 0_usize)?;
-        .Ok(own out)
+        deserialize_struct_from_map[T](.None, false, de)
     } else if INFO.kind is .Enum(_) {
         derive_deserialize_enum[T](de)
     } else {
         @compile_error("`@derive(Deserialize)` requires a `struct` or `enum` type");
-    }
+    };
 }
 
 // ---------------------------------------- TESTS ----------------------------------------
@@ -4282,7 +2778,7 @@ struct TestFlatMeta {
 @serde(rename_all: .KebabCase, deny_unknown_fields: true)
 struct TestPkgConfig {
     /| Explicit field rename overriding container `KebabCase`.
-    @serde(rename: .Some("pkg_id"))
+    @serde(rename: "pkg_id")
     package_id: u64,
     /| Converted via `KebabCase` to `"build-target"`.
     build_target: String,
@@ -4327,8 +2823,8 @@ enum TestExtEvent {
     },
 }
 
-/| Internally tagged enum (`@serde(tag: .Some("kind"))`).
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: .Some("kind"), rename_all: .SnakeCase)
+/| Internally tagged enum (`@serde(tag: "kind")`).
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: "kind", rename_all: .SnakeCase)
 enum TestInternalCmd {
     /| Unit variant (`{"kind": "stop_all"}`).
     StopAll,
@@ -4341,8 +2837,8 @@ enum TestInternalCmd {
     },
 }
 
-/| Adjacently tagged enum (`@serde(tag: .Some("t"), content: .Some("c"))`).
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: .Some("t"), content: .Some("c"))
+/| Adjacently tagged enum (`@serde(tag: "t", content: "c")`).
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: "t", content: "c")
 enum TestAdjMsg {
     /| Unit variant (`{"t": "Heartbeat"}`).
     Heartbeat,
@@ -4657,7 +3153,7 @@ test "serde derive enum representations external, internal, adjacent, and untagg
         idx += 1_usize;
     }
 
-    // [2] Internal tagging (`@serde(tag: .Some("kind"))`) across JSON & TOML:
+    // [2] Internal tagging (`@serde(tag: "kind")`) across JSON & TOML:
     let cmd1 = TestInternalCmd.StopAll;
     let cmd1_j: String = json.to_string(&cmd1) catch unreachable;
     assert(cmd1_j.as_str() == "{\"kind\":\"stop_all\"}");
@@ -4677,7 +3173,7 @@ test "serde derive enum representations external, internal, adjacent, and untagg
         catch unreachable;
     assert(cmd2_rt_t == cmd2);
 
-    // [3] Adjacent tagging (`@serde(tag: .Some("t"), content: .Some("c"))`) across JSON & TOML:
+    // [3] Adjacent tagging (`@serde(tag: "t", content: "c")`) across JSON & TOML:
     let adj1 = TestAdjMsg.Heartbeat;
     let adj1_j: String = json.to_string(&adj1) catch unreachable;
     assert(adj1_j.as_str() == "{\"t\":\"Heartbeat\"}");
