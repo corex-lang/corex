@@ -4146,6 +4146,9 @@ fn findHeaderIdentSpanInCst(
                 {
                     break;
                 }
+                if (tok_rec.kind == .kw_subscript and std.mem.eql(u8, wanted_name, "subscript")) {
+                    return token_buffer.getTokenSpan(file_id, sub.token);
+                }
                 if (isIdentifierTokenKind(tok_rec.kind) or
                     tok_rec.kind == .kw_self_val or
                     symbol_resolver.isModuleSegmentExtraToken(tok_rec.kind))
@@ -4199,7 +4202,10 @@ fn findMemberIdentSpanInOwnerCst(
             .enum_variant_sym => sub.kind == .enum_variant,
             .param_sym => sub.kind == .fn_param or sub.kind == .variadic_param or sub.kind == .closure_param,
             .type_param_sym, .const_param_sym => sub.kind == .type_param,
-            .fn_sym => sub.kind == .fn_item or sub.kind == .trait_member or sub.kind == .impl_member,
+            .fn_sym => if (std.mem.eql(u8, wanted_name, "subscript"))
+                (sub.kind == .subscript_item or sub.kind == .trait_member or sub.kind == .impl_member)
+            else
+                (sub.kind == .fn_item or sub.kind == .trait_member or sub.kind == .impl_member),
             .const_sym => sub.kind == .const_item or sub.kind == .trait_member or sub.kind == .impl_member,
             .type_alias_sym,
             .type_group_sym,
@@ -9587,29 +9593,31 @@ pub const CompilerDb = struct {
             }
             if (!owner_def.isNone()) {
                 if (try self.getDefSideTables(owner_def)) |st| {
+                    const live_parsed = try self.parseCst(decl_fid);
+                    const live_tok_count = live_parsed.token_buffer.countTokens();
                     for (st.binder_tokens) |bt| {
                         if (bt.sym_idx != sym_idx) continue;
-                        if (st.resolveBinderToken(&parsed.ast_arena, tok_count, bt)) |bt_tok| {
+                        if (st.resolveBinderToken(&live_parsed.ast_arena, live_tok_count, bt)) |bt_tok| {
                             if (std.mem.eql(
                                 u8,
-                                symbol_resolver.extractTokenSlice(src, &parsed.token_buffer, bt_tok),
+                                symbol_resolver.extractTokenSlice(src, &live_parsed.token_buffer, bt_tok),
                                 sym.name_text,
                             )) {
-                                return parsed.token_buffer.getTokenSpan(decl_fid, bt_tok);
+                                return live_parsed.token_buffer.getTokenSpan(decl_fid, bt_tok);
                             }
                         }
                     }
                     for (st.node_symbols, 0..) |recorded_sym, rel_idx| {
                         if (recorded_sym != sym_idx) continue;
                         const live_ast = NodeIndex.fromInt(st.ast_start + @as(u32, @intCast(rel_idx)));
-                        if (live_ast.asInt() >= parsed.ast_arena.countNodes()) continue;
-                        const live_cst = parsed.ast_arena.getCstOrigin(live_ast);
+                        if (live_ast.asInt() >= live_parsed.ast_arena.countNodes()) continue;
+                        const live_cst = live_parsed.ast_arena.getCstOrigin(live_ast);
                         if (!live_cst.isNone()) {
                             if (findHeaderIdentSpanInCst(
                                 src,
                                 decl_fid,
-                                &parsed.token_buffer,
-                                &parsed.cst_arena,
+                                &live_parsed.token_buffer,
+                                &live_parsed.cst_arena,
                                 live_cst,
                                 sym.name_text,
                                 true,
@@ -9617,23 +9625,94 @@ pub const CompilerDb = struct {
                                 return binder_span;
                             }
                         }
-                        const main_tok = parsed.ast_arena.getNode(live_ast).main_token;
-                        if (!main_tok.isNone() and main_tok.asInt() < tok_count and
+                        const main_tok = live_parsed.ast_arena.getNode(live_ast).main_token;
+                        if (!main_tok.isNone() and main_tok.asInt() < live_tok_count and
                             std.mem.eql(
                                 u8,
-                                symbol_resolver.extractTokenSlice(src, &parsed.token_buffer, main_tok),
+                                symbol_resolver.extractTokenSlice(src, &live_parsed.token_buffer, main_tok),
                                 sym.name_text,
                             ))
                         {
-                            return parsed.token_buffer.getTokenSpan(decl_fid, main_tok);
+                            return live_parsed.token_buffer.getTokenSpan(decl_fid, main_tok);
                         }
+                    }
+                    if (resolveLiveInterpHoleDeclSpanInSideTables(
+                        decl_fid,
+                        src,
+                        live_parsed,
+                        st,
+                        sym_idx,
+                        sym.name_text,
+                    )) |hole_decl_span| {
+                        return hole_decl_span;
                     }
                 }
             }
         }
 
         const tree = try self.extractItemTree(decl_fid);
-        return self.resolveSigSymbolDeclSpanWithTree(decl_fid, src, parsed, tree, sym);
+        if (sym.kind == .local_let_sym or sym.kind == .local_var_sym or
+            (sym.kind == .param_sym and !sym.scope_id.isNone()))
+        {
+            for (tree.entries) |entry| {
+                if (entry.def_id == sym.owner_def_id) continue;
+                switch (entry.kind) {
+                    .file_cfg_decl, .use_decl, .ffi_extern_block => continue,
+                    else => {},
+                }
+                if (try self.getDefSideTables(entry.def_id)) |entry_st| {
+                    const live_parsed = try self.parseCst(decl_fid);
+                    if (resolveLiveInterpHoleDeclSpanInSideTables(
+                        decl_fid,
+                        src,
+                        live_parsed,
+                        entry_st,
+                        sym_idx,
+                        sym.name_text,
+                    )) |hole_decl_span| {
+                        return hole_decl_span;
+                    }
+                }
+            }
+        }
+        const refreshed_parsed = try self.parseCst(decl_fid);
+        return self.resolveSigSymbolDeclSpanWithTree(decl_fid, src, refreshed_parsed, tree, sym);
+    }
+
+    /// Scans `st.string_interps` for an `SW-035` hole binder (`htok.is_decl`) matching `sym_idx` against live `parsed`.
+    fn resolveLiveInterpHoleDeclSpanInSideTables(
+        file_id: FileId,
+        src: []const u8,
+        parsed: *const ParsedCstArtifact,
+        st: *const BodySemanticSideTables,
+        sym_idx: SymbolIndex,
+        wanted_name: []const u8,
+    ) ?Span {
+        const live_tok_count = parsed.token_buffer.countTokens();
+        const ast_limit = @min(st.ast_end, @as(u32, @intCast(parsed.ast_arena.countNodes())));
+        var interp_it = st.string_interps.iterator();
+        while (interp_it.next()) |interp_kv| {
+            const fmt_ast_raw = st.ast_start + interp_kv.key_ptr.*;
+            if (fmt_ast_raw >= ast_limit) continue;
+            const fmt_main_tok = parsed.ast_arena.getNode(NodeIndex.fromInt(fmt_ast_raw)).main_token;
+            if (fmt_main_tok.isNone() or fmt_main_tok.asInt() >= live_tok_count) continue;
+            const fmt_tok_rec = parsed.token_buffer.getToken(fmt_main_tok);
+            if (fmt_tok_rec.kind != .fmt_string_lit) continue;
+            const fmt_tok_base = fmt_tok_rec.byte_offset;
+            for (interp_kv.value_ptr.holes) |hole| {
+                for (hole.tokens) |htok| {
+                    if (!htok.is_decl or htok.symbol_index != sym_idx or htok.byte_len == 0) continue;
+                    const htok_start = fmt_tok_base +| htok.rel_byte;
+                    const htok_end = htok_start +| @as(u32, htok.byte_len);
+                    if (htok_end <= src.len and htok_start < htok_end and
+                        std.mem.eql(u8, src[htok_start..htok_end], wanted_name))
+                    {
+                        return Span.init(file_id, htok_start, htok_end);
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /// Resolves the type-directed `not` vs `~` `SuggestedFix` for a retired `!expr` (`E0220`) at `bang_span`.
@@ -15051,7 +15130,7 @@ pub const CompilerDb = struct {
             const matches_kind = switch (sym_kind) {
                 .field_sym => crec.kind == .struct_field,
                 .enum_variant_sym => crec.kind == .enum_variant,
-                .fn_sym => crec.kind == .fn_item,
+                .fn_sym => crec.kind == .fn_item or crec.kind == .subscript_item,
                 else => false,
             };
             if (!matches_kind) continue;
@@ -19681,7 +19760,8 @@ pub const CompilerDb = struct {
                     for (ikv.value_ptr.holes) |hole| {
                         if (!hole.expr_type_id.isError()) self.replayTypeNominalUsage(caller_scope, hole.expr_type_id, 0);
                         for (hole.tokens) |htok| {
-                            if (htok.byte_len == 0 or htok.symbol_index.isNone() or htok.symbol_index.asInt() >= cur_sym_total) continue;
+                            if (htok.is_decl or htok.byte_len == 0 or
+                                htok.symbol_index.isNone() or htok.symbol_index.asInt() >= cur_sym_total) continue;
                             const hs: usize = @min(@as(usize, fmt_base +| htok.rel_byte), scan_src.len);
                             const he: usize = @min(@as(usize, fmt_base +| htok.rel_byte +| htok.byte_len), scan_src.len);
                             const h_lex = scan_src[hs..he];

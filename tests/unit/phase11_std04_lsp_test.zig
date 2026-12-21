@@ -1504,3 +1504,151 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         }
     }
 }
+
+test "test_lsp_phase114b_audit_fmt_walrus_rename_subscript_hover_and_reified_type" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "phase114b_audit_lsp");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase114b-audit\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    const main_cx =
+        "/# Phase 11.4b LSP Audit Regression Fixture\n" ++
+        "/#\n" ++
+        "/# Exercises `SW-035` `:=` rename/references in `f\"…\"`, `subscript` hover & completions, and `@Type` hover.\n\n" ++
+        "/| Transparent handle wrapper.\n" ++
+        "@repr(transparent) @derive(Copy, Equatable, Debug)\n" ++
+        "pub struct SlotId(pub u32);\n\n" ++
+        "/| Fixed two-slot buffer supporting MVS `subscript`.\n" ++
+        "pub struct TwoSlots {\n" ++
+        "    /| Backing slots.\n" ++
+        "    pub items: [u8; 2],\n" ++
+        "}\n\n" ++
+        "impl TwoSlots {\n" ++
+        "    /| Projects slot `idx` by shared or mutable reference.\n" ++
+        "    pub subscript(idx: usize): u8 { & => self.items[idx], &mut => &mut self.items[idx] }\n" ++
+        "}\n\n" ++
+        "/| Exercises `f\"…\"` `:=` binding rename, `@Type` hover in `f\"…\"`, and `TwoSlots.` dot completion.\n" ++
+        "pub fn inspect(slots: &TwoSlots): str {\n" ++
+        "    const META_ID = @type_info[SlotId]().id;\n" ++
+        "    let handle = SlotId(7_u32);\n" ++
+        "    let first_byte = slots[0_usize];\n" ++
+        "    _ = slots.;\n" ++
+        "    return f\"{first_val := handle.0}:{first_val}:{@size_of[@Type(META_ID)]()}:{first_byte}\";\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, main_cx);
+
+    // [1] Hover on `subscript`: must render `pub subscript(…)` (never `pub fn subscript(…)`):
+    const sub_pos = locateOffset(main_cx, "pub subscript(idx:", "pub ".len + 2);
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ main_uri, sub_pos.line, sub_pos.character },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+
+    // [2] Hover on `@Type(META_ID)` inside `f"…"` hole:
+    const reify_pos = locateOffset(main_cx, "@Type(META_ID)", 2);
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ main_uri, reify_pos.line, reify_pos.character },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+
+    // [3] Rename on `{first_val}` reference inside `f"…"` hole -> must rename BOTH `first_val :=` and `{first_val}`:
+    const walrus_use_pos = locateOffset(main_cx, ":{first_val}:", 3);
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}},\"newName\":\"slot_num\"}}}}",
+            .{ main_uri, walrus_use_pos.line, walrus_use_pos.character },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+
+    // [4] Dot completion on `slots.` -> must include `items` and NEVER offer `subscript`:
+    const dot_pos = locateOffset(main_cx, "_ = slots.;\n", "_ = slots.".len);
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ main_uri, dot_pos.line, dot_pos.character },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    for (out.frames) |frame_json| {
+        try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
+    }
+
+    const sub_hover = findFrameByIdFragment(out.frames, "\"id\":10").?;
+    try std.testing.expect(std.mem.indexOf(u8, sub_hover, "pub subscript(idx: usize)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sub_hover, "fn subscript") == null);
+
+    const reify_hover = findFrameByIdFragment(out.frames, "\"id\":11").?;
+    try std.testing.expect(std.mem.indexOf(u8, reify_hover, "@Type") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reify_hover, "SlotId") != null);
+
+    const rename_frame = findFrameByIdFragment(out.frames, "\"id\":12").?;
+    try std.testing.expectEqual(@as(usize, 2), countOccurrences(rename_frame, "\"newText\":\"slot_num\""));
+
+    const comp_frame = findFrameByIdFragment(out.frames, "\"id\":13").?;
+    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"label\":\"items\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"label\":\"subscript\"") == null);
+}

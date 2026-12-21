@@ -1050,6 +1050,341 @@ const PHASE114B_COMPILE_FAIL_CASES = [_]CompileFailCase{
         \\pub unsafe fn wrap_validated_raw(non_zero_ptr: *u8): NonNullBox => NonNullBox { ptr: non_zero_ptr };
         ++ "\n",
     },
+    .{
+        .case_name = "Audit_F01_E0401_tuple_destructure_unit_no_oob_panic",
+        .expected_code = .e0401_type_mismatch,
+        .negative_src =
+        \\pub fn bad_unit_tuple_destructure(): u32 {
+        \\    let (first_el, second_el) = ();
+        \\    _ = (first_el, second_el);
+        \\    return 0_u32;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\pub fn ok_pair_tuple_destructure(): u32 {
+        \\    let (first_el, second_el) = (1_u32, 2_u32);
+        \\    return first_el + second_el;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F01_E0414_tuple_second_slot_wildcard_discard_of_result",
+        .expected_code = .e0414_bare_wildcard_result_discard,
+        .negative_src =
+        \\pub fn may_fail(flag: bool): u32!u8 => if flag => .Ok(7_u32) else .Err(1_u8);
+        \\
+        \\pub fn bad_tuple_second_result_discard(flag: bool): u32 {
+        \\    let (ok_num, _) = (1_u32, may_fail(flag));
+        \\    return ok_num;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\pub fn may_fail(flag: bool): u32!u8 => if flag => .Ok(7_u32) else .Err(1_u8);
+        \\
+        \\pub fn ok_tuple_second_result_bound(flag: bool): u32 {
+        \\    let (ok_num, res_val) = (1_u32, may_fail(flag));
+        \\    return ok_num + (res_val catch 0_u32);
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F02_E0403_sw035_two_pass_closure_cannot_capture_later_arg_walrus",
+        .expected_code = .e0403_unresolved_symbol,
+        .negative_src =
+        \\pub fn apply_cb[T](cb: |T|: T, seed: T): T => cb(seed);
+        \\
+        \\pub fn bad_forward_walrus_capture(): i32 => apply_cb(|val| val + future_x, (future_x := 10_i32));
+        ++ "\n",
+        .positive_src =
+        \\pub fn apply_seed_first[T](seed: T, cb: |T|: T): T => cb(seed);
+        \\
+        \\pub fn ok_left_to_right_walrus_capture(): i32 => apply_seed_first((early_x := 10_i32), |val| val + early_x);
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F02_E0403_sw035_keyword_reordered_arg_respects_written_order",
+        .expected_code = .e0403_unresolved_symbol,
+        .negative_src =
+        \\pub fn apply_kw[T](init: T, cb: |T|: T): T => cb(init);
+        \\
+        \\pub fn bad_kw_forward_walrus(): i32 => apply_kw(cb: |val| val + future_kw, init: (future_kw := 5_i32));
+        ++ "\n",
+        .positive_src =
+        \\pub fn apply_kw[T](cb: |T|: T, init: T): T => cb(init);
+        \\
+        \\pub fn ok_kw_written_left_to_right_walrus(): i32 => apply_kw(init: (early_kw := 5_i32), cb: |val| val + early_kw);
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F02_E0403_sw035_contextual_variant_cannot_read_later_arg_walrus",
+        .expected_code = .e0403_unresolved_symbol,
+        .negative_src =
+        \\pub fn pick_opt[T](opt_val: T?, fallback: T): T => opt_val orelse fallback;
+        \\
+        \\pub fn bad_forward_variant_walrus(): i32 => pick_opt(.Some(future_y), (future_y := 9_i32));
+        ++ "\n",
+        .positive_src =
+        \\pub fn pick_opt_rev[T](fallback: T, opt_val: T?): T => opt_val orelse fallback;
+        \\
+        \\pub fn ok_left_to_right_variant_walrus(): i32 => pick_opt_rev((early_y := 9_i32), .Some(early_y));
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F06_E0451_untyped_int_exceeding_f32_exact_mantissa",
+        .expected_code = .e0451_invalid_modal_cast,
+        .negative_src =
+        \\pub fn lossy_lit_f32(): f32 => 16_777_217 as f32;
+        ++ "\n",
+        .positive_src =
+        \\pub fn exact_int_lit_float_casts(): f64 {
+        \\    let zero_f64 = 0 as f64;
+        \\    let small_f32 = 42 as f32;
+        \\    let max_exact_f32 = 16_777_216 as f32;
+        \\    let max_exact_f64 = 9_007_199_254_740_992 as f64;
+        \\    return zero_f64 + (small_f32 as f64) + (max_exact_f32 as f64) + max_exact_f64;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F06_E0451_generic_instantiated_modal_cast_non_portable_usize",
+        .expected_code = .e0451_invalid_modal_cast,
+        .negative_src =
+        \\pub fn cast_big_lit[D](): D => 5_000_000_000 as D;
+        \\
+        \\pub fn non_portable_usize_lit(): usize => cast_big_lit[usize]();
+        ++ "\n",
+        .positive_src =
+        \\pub fn cast_portable_lit[D](): D => 42 as D;
+        \\
+        \\pub fn portable_generic_lit(): usize {
+        \\    let exact_f = cast_portable_lit[f64]();
+        \\    _ = exact_f;
+        \\    return cast_portable_lit[usize]();
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F06_E0451_generic_instantiated_modal_cast_lossy_f32_mantissa",
+        .expected_code = .e0451_invalid_modal_cast,
+        .negative_src =
+        \\pub fn cast_mantissa_lit[D](): D => 16_777_217 as D;
+        \\
+        \\pub fn lossy_generic_f32_lit(): f32 => cast_mantissa_lit[f32]();
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F07a_E0454_explicit_call_type_arg_rejects_bare_dyn",
+        .expected_code = .e0454_invalid_dyn_existential,
+        .negative_src =
+        \\pub trait Speak {
+        \\    fn code(&self): u32;
+        \\}
+        \\
+        \\pub fn accept_tag[T](): u32 => 1_u32;
+        \\
+        \\pub fn bad_bare_dyn_call_arg(): u32 => accept_tag[dyn Speak]();
+        ++ "\n",
+        .positive_src =
+        \\pub trait Speak {
+        \\    fn code(&self): u32;
+        \\}
+        \\
+        \\pub fn accept_ref_tag[T](): u32 => 1_u32;
+        \\
+        \\pub fn ok_ref_dyn_call_arg(): u32 => accept_ref_tag[&dyn Speak]();
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F07b_E0454_dyn_rejects_out_ref_self_receiver",
+        .expected_code = .e0454_invalid_dyn_existential,
+        .negative_src =
+        \\pub trait OutReceiver {
+        \\    fn init_into(&out self, seed: u32);
+        \\}
+        \\
+        \\pub fn bad_out_self_dyn(handle: &dyn OutReceiver): u32 {
+        \\    _ = handle;
+        \\    return 0_u32;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F07b_E0454_dyn_rejects_raw_ptr_self_receiver",
+        .expected_code = .e0454_invalid_dyn_existential,
+        .negative_src =
+        \\pub trait RawPtrReceiver {
+        \\    fn inspect_raw(self_ptr: *Self): u32;
+        \\}
+        \\
+        \\pub fn bad_raw_ptr_self_dyn(handle: &dyn RawPtrReceiver): u32 {
+        \\    _ = handle;
+        \\    return 0_u32;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F07c_E0454_dyn_recursively_validates_non_object_safe_supertrait",
+        .expected_code = .e0454_invalid_dyn_existential,
+        .negative_src =
+        \\pub trait NonSafeBase {
+        \\    const MAGIC: u32 = 9_u32;
+        \\    fn base_val(&self): u32;
+        \\}
+        \\
+        \\pub trait SubService: NonSafeBase {
+        \\    fn sub_val(&self): u32;
+        \\}
+        \\
+        \\pub fn bad_supertrait_dyn(svc: &dyn SubService): u32 => svc.sub_val();
+        ++ "\n",
+        .positive_src =
+        \\pub trait SafeBase {
+        \\    fn base_val(&self): u32;
+        \\}
+        \\
+        \\pub trait SubService: SafeBase {
+        \\    fn sub_val(&self): u32;
+        \\}
+        \\
+        \\pub fn ok_supertrait_dyn(svc: &dyn SubService): u32 => svc.base_val() + svc.sub_val();
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F07d_E0401_generic_dyn_trait_enforces_type_arg_and_dispatches_cleanly",
+        .expected_code = .e0401_type_mismatch,
+        .negative_src =
+        \\pub trait Handler[T] {
+        \\    fn handle(&self, input: T): T;
+        \\}
+        \\
+        \\pub struct ByteEcho {
+        \\    pub bias: u8,
+        \\}
+        \\
+        \\impl Handler[u8] for ByteEcho {
+        \\    pub fn handle(&self, input: u8): u8 => input +% self.bias;
+        \\}
+        \\
+        \\pub fn bad_wrong_generic_dyn(echo_ref: &ByteEcho): u16 {
+        \\    let dyn_h: &dyn Handler[u16] = echo_ref;
+        \\    return dyn_h.handle(1_u16);
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\pub trait Handler[T] {
+        \\    fn handle(&self, input: T): T;
+        \\}
+        \\
+        \\pub struct ByteEcho {
+        \\    pub bias: u8,
+        \\}
+        \\
+        \\impl Handler[u8] for ByteEcho {
+        \\    pub fn handle(&self, input: u8): u8 => input +% self.bias;
+        \\}
+        \\
+        \\pub fn ok_generic_dyn_dispatch(echo_val: ByteEcho): u8 {
+        \\    let dyn_h: &dyn Handler[u8] = &echo_val;
+        \\    return dyn_h.handle(7_u8);
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F09_E0451_backed_enum_forbidden_as_trunc_wrap_source",
+        .expected_code = .e0451_invalid_modal_cast,
+        .negative_src =
+        \\@derive(Copy)
+        \\pub enum OpCode: u32 {
+        \\    Nop = 0,
+        \\    Halt = 1,
+        \\}
+        \\
+        \\pub fn bad_enum_trunc(op: OpCode): u8 => op as% u8;
+        ++ "\n",
+        .positive_src =
+        \\@derive(Copy)
+        \\pub enum OpCode: u32 {
+        \\    Nop = 0,
+        \\    Halt = 1,
+        \\}
+        \\
+        \\pub fn ok_enum_lossless_and_checked(op: OpCode, raw_code: u32): u32 {
+        \\    let decoded = (raw_code as? OpCode) orelse OpCode.Nop;
+        \\    return (op as u32) + (decoded as u32);
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F10_E0401_tuple_struct_pattern_rejects_leading_dot",
+        .expected_code = .e0401_type_mismatch,
+        .negative_src =
+        \\@derive(Copy)
+        \\pub struct WatchId(pub u32);
+        \\
+        \\pub fn bad_leading_dot_tuple_struct(watch_id: WatchId): u32 {
+        \\    let .WatchId(inner_val) = watch_id;
+        \\    return inner_val;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\@derive(Copy)
+        \\pub struct WatchId(pub u32);
+        \\
+        \\pub fn ok_explicit_tuple_struct(watch_id: WatchId): u32 {
+        \\    let WatchId(inner_val) = watch_id;
+        \\    return inner_val;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F10_E0401_tuple_struct_pattern_rejects_wrong_type_path",
+        .expected_code = .e0401_type_mismatch,
+        .negative_src =
+        \\@derive(Copy)
+        \\pub struct WatchIdA(pub u32);
+        \\
+        \\@derive(Copy)
+        \\pub struct WatchIdB(pub u32);
+        \\
+        \\pub fn bad_wrong_tuple_struct_pat(watch_a: WatchIdA): u32 {
+        \\    let WatchIdB(inner_val) = watch_a;
+        \\    return inner_val;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\@derive(Copy)
+        \\pub struct WatchIdA(pub u32);
+        \\
+        \\@derive(Copy)
+        \\pub struct WatchIdB(pub u32);
+        \\
+        \\pub fn ok_matching_tuple_struct_pat(watch_a: WatchIdA, watch_b: WatchIdB): u32 {
+        \\    let WatchIdA(val_a) = watch_a;
+        \\    let WatchIdB(val_b) = watch_b;
+        \\    return val_a + val_b;
+        \\}
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F11_E0201_zero_field_tuple_struct_rejected",
+        .expected_code = .e0201_unexpected_token,
+        .negative_src =
+        \\pub struct EmptyTuple();
+        ++ "\n",
+        .positive_src =
+        \\pub struct UnitMarker;
+        ++ "\n",
+    },
+    .{
+        .case_name = "Audit_F12_E0403_retired_cast_intrinsics_hint",
+        .expected_code = .e0403_unresolved_symbol,
+        .negative_src =
+        \\pub fn bad_retired_int_cast(val: u32): u64 => @int_cast[u64](val);
+        ++ "\n",
+        .positive_src =
+        \\pub fn ok_modal_widen(val: u32): u64 => val as u64;
+        ++ "\n",
+    },
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -1129,6 +1464,9 @@ test "test_phase114b_compile_fail_e0255_to_e0259_e0444_to_e0455_and_e0523" {
             }
 
             const neg_sink = try neg_db.projectFileDiagnostics(neg_fid);
+            if (neg_sink.error_count == 0) {
+                std.debug.print("Zero errors emitted for negative case `{s}`\n", .{spec.case_name});
+            }
             try std.testing.expect(neg_sink.error_count >= 1);
 
             var hit_expected = false;
@@ -1341,5 +1679,330 @@ test "test_phase114b_rt_bug9_cross_module_and_pkg_tuple_struct_bit_cast_encapsul
             }
         }
         try std.testing.expect(hit_e0452);
+    }
+}
+
+test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_and_hints" {
+    const allocator = std.testing.allocator;
+
+    // [1] F-05: Synthesis-safe `W0218` `MachineApplicable` autofix emits `(u64?).Some(…)` and re-checks cleanly:
+    {
+        const w0218_src =
+            \\pub fn synth_checked_widen(val: u32, extra: u32): u64 {
+            \\    let opt_a = val as? u64;
+            \\    let opt_b = ((val +% extra) as? u64) orelse 0_u64;
+            \\    return (opt_a orelse 0_u64) + opt_b;
+            \\}
+            ++ "\n";
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            w0218_src,
+            "D:/ws/src/f05_w0218.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+
+        const sink = try db.projectFileDiagnostics(fid);
+        try std.testing.expectEqual(@as(u32, 0), sink.error_count);
+        var w0218_count: usize = 0;
+        var saw_plain_some = false;
+        var saw_paren_some = false;
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .w0218_redundant_modal_cast) {
+                w0218_count += 1;
+                try std.testing.expect(diag_item.suggestions.len >= 1);
+                const fix_item = diag_item.suggestions[0];
+                try std.testing.expectEqual(@as(usize, 1), fix_item.edits.len);
+                const repl_txt = db.interner.get(fix_item.edits[0].replacement_id);
+                if (std.mem.eql(u8, repl_txt, "Option[u64].Some(val as u64)")) saw_plain_some = true;
+                if (std.mem.eql(u8, repl_txt, "Option[u64].Some((val +% extra) as u64)")) saw_paren_some = true;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), w0218_count);
+        try std.testing.expect(saw_plain_some);
+        try std.testing.expect(saw_paren_some);
+
+        const fixed_src =
+            \\pub fn synth_checked_widen(val: u32, extra: u32): u64 {
+            \\    let opt_a = Option[u64].Some(val as u64);
+            \\    if opt_a is .Some(a_val) {
+            \\        return a_val + (Option[u64].Some((val +% extra) as u64) orelse 0_u64);
+            \\    }
+            \\    return opt_a orelse 0_u64;
+            \\}
+            ++ "\n";
+        var ok_interner: StringInterner = undefined;
+        var ok_vfs: VfsSourceMap = undefined;
+        var ok_db: CompilerDb = undefined;
+        const ok_fid = try initCompileFailDb(
+            allocator,
+            fixed_src,
+            "D:/ws/src/f05_w0218_fixed.cx",
+            &ok_interner,
+            &ok_vfs,
+            &ok_db,
+        );
+        defer {
+            ok_db.deinit();
+            ok_vfs.deinit(std.testing.io);
+            ok_interner.deinit();
+        }
+        const ok_sink = try ok_db.projectFileDiagnostics(ok_fid);
+        if (ok_sink.countDiagnostics() != 0) {
+            for (ok_sink.asSlice()) |unexpected_diag| {
+                std.debug.print(
+                    "Unexpected ok_sink diagnostic: [{s}] {s}\n",
+                    .{ unexpected_diag.code.asCodeStr(), unexpected_diag.message },
+                );
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), ok_sink.countDiagnostics());
+    }
+
+    // [2] F-08 & LSP-1: `f"…"` hole warning forwarding, single `W0402`, nested `decl_span` rebasing, & `InterpHoleTokenInfo.is_decl`:
+    {
+        const fmt_src =
+            \\pub fn sum_pair(left_v: u32, right_v: u32): u32 => left_v + right_v;
+            \\
+            \\pub fn check_fmt_holes(raw_b: u8): bool {
+            \\    let msg = f"hdr {(unused_top := 3_u32)} {sum_pair((nested_bind := 5_u32), nested_bind)} {(raw_b as% u32)}";
+            \\    _ = msg;
+            \\    return true;
+            \\}
+            ++ "\n";
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            fmt_src,
+            "D:/ws/src/f08_fmt.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+
+        const sink = try db.projectFileDiagnostics(fid);
+        try std.testing.expectEqual(@as(u32, 0), sink.error_count);
+
+        const expected_unused_off: u32 = @intCast(std.mem.indexOf(u8, fmt_src, "unused_top").?);
+        const expected_nested_off: u32 = @intCast(std.mem.indexOf(u8, fmt_src, "nested_bind := 5_u32").?);
+        const expected_cast_op_off: u32 = @intCast(std.mem.indexOf(u8, fmt_src, "as%").?);
+
+        var w0402_count: usize = 0;
+        var w0218_count: usize = 0;
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .w0402_unused_binding) {
+                w0402_count += 1;
+                try std.testing.expectEqual(expected_unused_off, diag_item.primary_span.start_byte);
+            } else if (diag_item.code == .w0218_redundant_modal_cast) {
+                w0218_count += 1;
+                try std.testing.expectEqual(expected_cast_op_off, diag_item.primary_span.start_byte);
+                try std.testing.expect(diag_item.suggestions.len >= 1);
+                try std.testing.expectEqual(expected_cast_op_off, diag_item.suggestions[0].edits[0].start_byte);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), w0402_count);
+        try std.testing.expectEqual(@as(usize, 1), w0218_count);
+
+        var found_nested_sym = false;
+        for (db.symbol_table.symbols.items) |sym_rec| {
+            if (std.mem.eql(u8, sym_rec.name_text, "nested_bind")) {
+                found_nested_sym = true;
+                try std.testing.expectEqual(fid, sym_rec.decl_span.file_id);
+                try std.testing.expectEqual(expected_nested_off, sym_rec.decl_span.start_byte);
+            }
+        }
+        try std.testing.expect(found_nested_sym);
+
+        var decl_binder_hits: usize = 0;
+        var ref_use_hits: usize = 0;
+        var st_iter = db.def_side_tables.valueIterator();
+        while (st_iter.next()) |st_ptr| {
+            var interp_iter = st_ptr.string_interps.valueIterator();
+            while (interp_iter.next()) |interp_meta| {
+                for (interp_meta.holes) |hole_spec| {
+                    for (hole_spec.tokens) |tok_info| {
+                        if (tok_info.symbol_index.isNone()) continue;
+                        const sym_name = db.symbol_table.getSymbol(tok_info.symbol_index).name_text;
+                        if (std.mem.eql(u8, sym_name, "nested_bind")) {
+                            if (tok_info.is_decl) {
+                                decl_binder_hits += 1;
+                            } else {
+                                ref_use_hits += 1;
+                            }
+                        } else if (std.mem.eql(u8, sym_name, "unused_top")) {
+                            try std.testing.expect(tok_info.is_decl);
+                            decl_binder_hits += 1;
+                        }
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), decl_binder_hits);
+        try std.testing.expectEqual(@as(usize, 1), ref_use_hits);
+    }
+
+    // [3] F-09: `E0451` on narrowing backed `enum` `as` / `as%` never suggests invalid `as%`:
+    {
+        const enum_cast_src =
+            \\@derive(Copy)
+            \\pub enum WideOp: u32 {
+            \\    Nop = 0,
+            \\    Stop = 1,
+            \\}
+            \\
+            \\pub fn bad_enum_narrow(op: WideOp): u8 => op as u8;
+            ++ "\n";
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            enum_cast_src,
+            "D:/ws/src/f09_enum.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+        const sink = try db.projectFileDiagnostics(fid);
+        try std.testing.expect(sink.error_count >= 1);
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0451_invalid_modal_cast) {
+                for (diag_item.suggestions) |fix_item| {
+                    for (fix_item.edits) |edit_item| {
+                        try std.testing.expect(!std.mem.eql(u8, db.interner.get(edit_item.replacement_id), "as%"));
+                    }
+                }
+            }
+        }
+    }
+
+    // [4] F-11, F-12 & F-16: `struct Empty();` `()` deletion fix, retired cast intrinsics hints, & `E0304` `:=` prose:
+    {
+        const f11_src = "pub struct EmptyUnit();\n";
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            f11_src,
+            "D:/ws/src/f11_empty_tuple.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+        const sink = try db.projectFileDiagnostics(fid);
+        var hit_f11_fix = false;
+        const parens_off: u32 = @intCast(std.mem.indexOf(u8, f11_src, "()").?);
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0201_unexpected_token and diag_item.suggestions.len >= 1) {
+                const edit_item = diag_item.suggestions[0].edits[0];
+                try std.testing.expectEqual(parens_off, edit_item.start_byte);
+                try std.testing.expectEqual(parens_off + 2, edit_item.end_byte);
+                try std.testing.expectEqualStrings("", db.interner.get(edit_item.replacement_id));
+                hit_f11_fix = true;
+            }
+        }
+        try std.testing.expect(hit_f11_fix);
+    }
+
+    for ([_][]const u8{
+        "pub fn c1(val: u32): u64 => @int_cast[u64](val);\n",
+        "pub fn c2(val: f32): f64 => @float_cast[f64](val);\n",
+        "pub fn c3(val: u32): f64 => @int_to_float[f64](val);\n",
+        "pub fn c4(val: f64): i32 => @float_to_int[i32](val);\n",
+    }) |retired_src| {
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            retired_src,
+            "D:/ws/src/f12_retired_intr.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+        const sink = try db.projectFileDiagnostics(fid);
+        var hit_hint = false;
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0403_unresolved_symbol) {
+                try std.testing.expect(std.mem.indexOf(u8, diag_item.message, "retired") != null);
+                try std.testing.expect(std.mem.indexOf(u8, diag_item.message, "as%") != null);
+                hit_hint = true;
+            }
+        }
+        try std.testing.expect(hit_hint);
+    }
+
+    {
+        const f16_src =
+            \\@linear
+            \\pub struct GuardToken {
+            \\    pub id: u32,
+            \\}
+            \\
+            \\pub fn bad_walrus_linear(): bool {
+            \\    if (tok := GuardToken { id: 1_u32 }).id == 1_u32 {
+            \\        return true;
+            \\    }
+            \\    return false;
+            \\}
+            ++ "\n";
+        var interner: StringInterner = undefined;
+        var vfs: VfsSourceMap = undefined;
+        var db: CompilerDb = undefined;
+        const fid = try initCompileFailDb(
+            allocator,
+            f16_src,
+            "D:/ws/src/f16_e0304.cx",
+            &interner,
+            &vfs,
+            &db,
+        );
+        defer {
+            db.deinit();
+            vfs.deinit(std.testing.io);
+            interner.deinit();
+        }
+        const sink = try db.projectFileDiagnostics(fid);
+        var hit_f16 = false;
+        for (sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0304_resource_or_memory_leak) {
+                try std.testing.expect(std.mem.indexOf(u8, diag_item.message, "inline via `:=`") != null);
+                hit_f16 = true;
+            }
+        }
+        try std.testing.expect(hit_f16);
     }
 }

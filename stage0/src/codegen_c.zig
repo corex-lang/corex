@@ -2594,38 +2594,62 @@ fn registerFmtTypeRecursive(emitter: *CModuleEmitter, raw_ty: TypeId, depth: u32
     try emitter.ordered_fmt_types.append(emitter.allocator, ty);
 }
 
-/// Extracts a compile-time `usize` integer constant from SSA `val_raw` in `body` (`null` if dynamic).
+/// Extracts a compile-time `usize` integer constant from SSA `val_raw` in `body` (walking `.copy_val` chains).
 fn extractConstUsizeFromBody(body: *const MirBody, val_raw: u32) ?usize {
-    if (val_raw >= body.insts.len) return null;
-    const inst = body.insts.get(val_raw);
-    if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
-    return switch (body.consts.items[inst.operands.lhs]) {
-        .int_val => |ival| if (ival >= 0) @intCast(@as(u128, @bitCast(ival))) else null,
-        else => null,
-    };
+    var cur_raw = val_raw;
+    var hops: u32 = 0;
+    while (cur_raw < body.insts.len and hops < 16) : (hops += 1) {
+        const inst = body.insts.get(cur_raw);
+        if (inst.op == .copy_val) {
+            cur_raw = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
+        return switch (body.consts.items[inst.operands.lhs]) {
+            .int_val => |ival| if (ival >= 0 and ival <= std.math.maxInt(usize)) @intCast(ival) else null,
+            else => null,
+        };
+    }
+    return null;
 }
 
-/// Extracts a compile-time boolean / non-zero `is_weak` flag from SSA `val_raw` (`null` if dynamic).
+/// Extracts a compile-time boolean / non-zero `is_weak` flag from SSA `val_raw` (walking `.copy_val` chains).
 fn extractConstWeakFromBody(body: *const MirBody, val_raw: u32) ?bool {
-    if (val_raw >= body.insts.len) return null;
-    const inst = body.insts.get(val_raw);
-    if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
-    return switch (body.consts.items[inst.operands.lhs]) {
-        .bool_val => |bval| bval,
-        .int_val => |ival| ival != 0,
-        else => null,
-    };
+    var cur_raw = val_raw;
+    var hops: u32 = 0;
+    while (cur_raw < body.insts.len and hops < 16) : (hops += 1) {
+        const inst = body.insts.get(cur_raw);
+        if (inst.op == .copy_val) {
+            cur_raw = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
+        return switch (body.consts.items[inst.operands.lhs]) {
+            .bool_val => |bval| bval,
+            .int_val => |ival| ival != 0,
+            else => null,
+        };
+    }
+    return null;
 }
 
-/// Extracts a compile-time `.str_val` `SymbolId` from SSA `val_raw` in `body` (`null` if non-literal).
+/// Extracts a compile-time `.str_val` `SymbolId` from SSA `val_raw` in `body` (walking `.copy_val` chains).
 fn extractConstStrSymFromBody(body: *const MirBody, val_raw: u32) ?SymbolId {
-    if (val_raw >= body.insts.len) return null;
-    const inst = body.insts.get(val_raw);
-    if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
-    return switch (body.consts.items[inst.operands.lhs]) {
-        .str_val => |sym_id| sym_id,
-        else => null,
-    };
+    var cur_raw = val_raw;
+    var hops: u32 = 0;
+    while (cur_raw < body.insts.len and hops < 16) : (hops += 1) {
+        const inst = body.insts.get(cur_raw);
+        if (inst.op == .copy_val) {
+            cur_raw = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op != .const_scalar or inst.operands.lhs >= body.consts.items.len) return null;
+        return switch (body.consts.items[inst.operands.lhs]) {
+            .str_val => |sym_id| sym_id,
+            else => null,
+        };
+    }
+    return null;
 }
 
 /// Extracts resolved FFI, TLS, linker-section, and Wasm import/export metadata for `sym_idx`.
@@ -3245,10 +3269,15 @@ fn internDynVtableSpecC(
     var tmp_slots = try emitter.allocator.alloc(?u32, slot_count);
     errdefer emitter.allocator.free(tmp_slots);
     for (0..slot_count) |slot_i| {
-        const slot_val_raw = dyn_args[4 + slot_i];
+        var cur_slot_raw = dyn_args[4 + slot_i];
         var resolved_b: ?u32 = null;
-        if (slot_val_raw < body.insts.len) {
-            const slot_inst = body.insts.get(slot_val_raw);
+        var hops: u32 = 0;
+        while (cur_slot_raw < body.insts.len and hops < 16) : (hops += 1) {
+            const slot_inst = body.insts.get(cur_slot_raw);
+            if (slot_inst.op == .copy_val) {
+                cur_slot_raw = slot_inst.operands.lhs;
+                continue;
+            }
             if (slot_inst.op == .fn_addr) {
                 resolved_b = resolveBodyIndex(
                     emitter,
@@ -3261,6 +3290,7 @@ fn internDynVtableSpecC(
                     }
                 }
             }
+            break;
         }
         tmp_slots[slot_i] = resolved_b;
     }
@@ -9351,6 +9381,12 @@ fn emitMirInstC(
                     "    _v_{d} = ({s})(_v_{d}.{s});\n",
                     .{ dst_raw, dst_c, inst.operands.lhs, fld_name },
                 );
+            } else if (emitter.input.pool.isDynTraitPointee(agg_ty) or agg_tag == .dyn_trait_ty) {
+                const dyn_fld = if (inst.operands.rhs == 0) "data_ptr" else "vtable_ptr";
+                try emitter.print(
+                    "    memcpy(&_v_{d}, &(_v_{d}.{s}), sizeof(_v_{d}));\n",
+                    .{ dst_raw, inst.operands.lhs, dyn_fld, dst_raw },
+                );
             } else if (agg_ty == .str_ty or agg_tag == .slice_ty or agg_tag == .soa_slice_ty or
                 emitter.input.pool.isSliceRefType(agg_ty))
             {
@@ -9387,7 +9423,13 @@ fn emitMirInstC(
             if (!(try isZeroSizedType(emitter, elem_ty))) {
                 const agg_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
                 const agg_tag = emitter.input.pool.getNode(agg_ty).tag;
-                if (agg_ty == .str_ty or agg_tag == .slice_ty or agg_tag == .soa_slice_ty or
+                if (emitter.input.pool.isDynTraitPointee(agg_ty) or agg_tag == .dyn_trait_ty) {
+                    const dyn_fld = if (ord == 0) "data_ptr" else "vtable_ptr";
+                    try emitter.print(
+                        "    memcpy(&(_v_{d}.{s}), &_v_{d}, sizeof(_v_{d}.{s}));\n",
+                        .{ dst_raw, dyn_fld, new_val, dst_raw, dyn_fld },
+                    );
+                } else if (agg_ty == .str_ty or agg_tag == .slice_ty or agg_tag == .soa_slice_ty or
                     emitter.input.pool.isSliceRefType(agg_ty))
                 {
                     if (ord == 0) {
@@ -9506,6 +9548,12 @@ fn emitMirInstC(
                 }
             } else if (emitter.input.pool.unwrapUnderlyingType(inst.type_id) == .bool_ty) {
                 try emitter.print("    _v_{d} = (_cx_u128_lo(_bf_{d}) & 1ull) ? 1u : 0u;\n", .{ dst_raw, tmp_id });
+            } else if (dst_info.is_signed) {
+                const u_dst = resolveUnsignedCTypeForBits(dst_info.bits);
+                try emitter.print(
+                    "    {{ {s} _bft_{d} = ({s})_cx_u128_lo(_bf_{d}); memcpy(&_v_{d}, &_bft_{d}, sizeof(_v_{d})); }}\n",
+                    .{ u_dst, tmp_id, u_dst, tmp_id, dst_raw, tmp_id, dst_raw },
+                );
             } else {
                 const dst_c = try formatCType(emitter, inst.type_id);
                 defer emitter.allocator.free(dst_c);
@@ -9640,6 +9688,7 @@ fn emitMirInstC(
             }
         },
         .fn_addr => {
+            if (try isZeroSizedType(emitter, inst.type_id)) return;
             const target_def = DefId.fromInt(inst.operands.lhs);
             const target_sym = SymbolIndex.fromInt(inst.operands.rhs);
             const fn_c = try formatCType(emitter, inst.type_id);
@@ -10584,14 +10633,29 @@ fn emitUnaryOpC(
         },
         .int_trunc => {
             const src_info = (try resolveIntegerInfo(emitter, src_ty)) orelse return;
+            const dst_info = (try resolveIntegerInfo(emitter, dst_ty)) orelse return;
             if (src_info.bits == 128) {
                 if (unwrapped_dst == .bool_ty) {
                     try emitter.print("    _v_{d} = (_cx_u128_lo(_v_{d}) & 1ull) ? 1u : 0u;\n", .{ dst_raw, s_raw });
+                } else if (dst_info.is_signed) {
+                    const u_dst = resolveUnsignedCTypeForBits(dst_info.bits);
+                    const tmp_id = emitter.nextTempId();
+                    try emitter.print(
+                        "    {{ {s} _tr_{d} = ({s})_cx_u128_lo(_v_{d}); memcpy(&_v_{d}, &_tr_{d}, sizeof(_v_{d})); }}\n",
+                        .{ u_dst, tmp_id, u_dst, s_raw, dst_raw, tmp_id, dst_raw },
+                    );
                 } else {
                     try emitter.print("    _v_{d} = ({s})_cx_u128_lo(_v_{d});\n", .{ dst_raw, dst_c, s_raw });
                 }
             } else if (unwrapped_dst == .bool_ty) {
                 try emitter.print("    _v_{d} = (_v_{d} & 1u) ? 1u : 0u;\n", .{ dst_raw, s_raw });
+            } else if (dst_info.is_signed) {
+                const u_dst = resolveUnsignedCTypeForBits(dst_info.bits);
+                const tmp_id = emitter.nextTempId();
+                try emitter.print(
+                    "    {{ {s} _tr_{d} = ({s})_v_{d}; memcpy(&_v_{d}, &_tr_{d}, sizeof(_v_{d})); }}\n",
+                    .{ u_dst, tmp_id, u_dst, s_raw, dst_raw, tmp_id, dst_raw },
+                );
             } else {
                 try emitter.print("    _v_{d} = ({s})_v_{d};\n", .{ dst_raw, dst_c, s_raw });
             }
@@ -11131,7 +11195,8 @@ fn emitAggregateMakeC(
                 const is_ptr_arg = (hole_node.tag == .ref_ty or
                     hole_node.tag == .mut_ref_ty or
                     hole_node.tag == .raw_ptr_ty) and
-                    !emitter.input.pool.isSliceRefType(hole_ref_ty);
+                    !emitter.input.pool.isSliceRefType(hole_ref_ty) and
+                    !emitter.input.pool.isDynTraitPointee(hole_ref_ty);
                 const hole_ty = if (is_ptr_arg)
                     emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(hole_node.lhs))
                 else
@@ -14018,19 +14083,12 @@ fn emitStd01IntrinsicOpC(
                 .const_len => {},
                 .lvalue_expr => |lv| {
                     defer emitter.allocator.free(lv.expr_str);
-                    const place_c = try formatCType(emitter, lv.pointee_ty);
-                    defer emitter.allocator.free(place_c);
-                    const tmp_id = emitter.nextTempId();
-                    try emitter.print("    {{ {s} *_pr_{d} = &({s});\n", .{ place_c, tmp_id, lv.expr_str });
                     const dst_s = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{dst_raw});
                     defer emitter.allocator.free(dst_s);
-                    const deref_s = try std.fmt.allocPrint(emitter.allocator, "(*_pr_{d})", .{tmp_id});
-                    defer emitter.allocator.free(deref_s);
                     const new_s = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{new_val.asInt()});
                     defer emitter.allocator.free(new_s);
-                    try emitTypedValueAssignC(emitter, "      ", dst_s, inst.type_id, deref_s, lv.pointee_ty);
-                    try emitTypedValueAssignC(emitter, "      ", deref_s, lv.pointee_ty, new_s, new_ty);
-                    try emitter.writeAll("    }\n");
+                    try emitTypedValueAssignC(emitter, "    ", dst_s, inst.type_id, lv.expr_str, lv.pointee_ty);
+                    try emitTypedValueAssignC(emitter, "    ", lv.expr_str, lv.pointee_ty, new_s, new_ty);
                 },
             }
         },
@@ -14095,11 +14153,19 @@ fn emitStd01IntrinsicOpC(
             if (args.len < 2) return;
             const lhs_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id);
             const rhs_ty = emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[1])).type_id);
+            const lhs_is_dyn = emitter.input.pool.isDynTraitPointee(lhs_ty) or
+                (!lhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(lhs_ty).tag == .dyn_trait_ty);
+            const rhs_is_dyn = emitter.input.pool.isDynTraitPointee(rhs_ty) or
+                (!rhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(rhs_ty).tag == .dyn_trait_ty);
             const lhs_is_slice = lhs_ty == .str_ty or
-                (!lhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(lhs_ty).tag == .slice_ty) or
+                (!lhs_ty.isPrimitiveOrSentinel() and
+                    (emitter.input.pool.getNode(lhs_ty).tag == .slice_ty or
+                        emitter.input.pool.getNode(lhs_ty).tag == .soa_slice_ty)) or
                 emitter.input.pool.isSliceRefType(lhs_ty);
             const rhs_is_slice = rhs_ty == .str_ty or
-                (!rhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(rhs_ty).tag == .slice_ty) or
+                (!rhs_ty.isPrimitiveOrSentinel() and
+                    (emitter.input.pool.getNode(rhs_ty).tag == .slice_ty or
+                        emitter.input.pool.getNode(rhs_ty).tag == .soa_slice_ty)) or
                 emitter.input.pool.isSliceRefType(rhs_ty);
             if (lhs_is_slice and rhs_is_slice) {
                 try emitter.print(
@@ -14107,20 +14173,24 @@ fn emitStd01IntrinsicOpC(
                         "(_v_{d}.len == 0u || (const uint8_t *)_v_{d}.ptr == (const uint8_t *)_v_{d}.ptr)) ? 1u : 0u;\n",
                     .{ dst_raw, args[0], args[1], args[0], args[0], args[1] },
                 );
-            } else if (emitter.input.pool.isDynTraitPointee(lhs_ty) and emitter.input.pool.isDynTraitPointee(rhs_ty)) {
+            } else if (lhs_is_dyn and rhs_is_dyn) {
                 try emitter.print(
                     "    _v_{d} = (_v_{d}.data_ptr == _v_{d}.data_ptr && " ++
                         "_v_{d}.vtable_ptr == _v_{d}.vtable_ptr) ? 1u : 0u;\n",
                     .{ dst_raw, args[0], args[1], args[0], args[1] },
                 );
             } else {
-                const lhs_e = if (emitter.input.pool.isDynTraitPointee(lhs_ty))
+                const lhs_e = if (lhs_is_dyn)
                     try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.data_ptr)", .{args[0]})
+                else if (lhs_is_slice)
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.ptr)", .{args[0]})
                 else
                     try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d})", .{args[0]});
                 defer emitter.allocator.free(lhs_e);
-                const rhs_e = if (emitter.input.pool.isDynTraitPointee(rhs_ty))
+                const rhs_e = if (rhs_is_dyn)
                     try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.data_ptr)", .{args[1]})
+                else if (rhs_is_slice)
+                    try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d}.ptr)", .{args[1]})
                 else
                     try std.fmt.allocPrint(emitter.allocator, "((uintptr_t)_v_{d})", .{args[1]});
                 defer emitter.allocator.free(rhs_e);

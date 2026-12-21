@@ -440,9 +440,14 @@ pub fn bootstrap_client(addr: str): i32 => connect_timeout(addr, timeout_ms: 500
 ### Showcase 10: Zero-Instruction Arena Drop Elision, `with_scratch` (`E0328`) & `24B` SSO `String` (`[Live]`)
 
 ```cx
-use cx/mem.{AllocError, Arena, with_scratch};
+/# Zero-Instruction Arena Drop Elision and Scratch Token Summarizer
 
-pub fn summarize_tokens(tokens: &[str]): String!AllocError {
+use cx/col.{Map, Vec};
+use cx/mem.{AllocError, Arena, with_scratch};
+use cx/str.String;
+
+/| Summarizes unique and total token counts using stack-SSO strings and zero-drop arenas.
+pub fn summarize_tokens(tokens: &[str], /): String!AllocError {
     var arena = Arena.new();
     defer arena.release();
 
@@ -490,7 +495,6 @@ pub struct FrameHeader {
 /| : out: Destination writer receiving the JSON status line.
 /| : hdr: Optional wire frame header (`None` marks the node offline).
 /| : node: Logical node name rendered into `"node"`.
-/| => `unit` on successful write, or `IoError` on sink failure.
 @no_alloc
 pub fn write_status(out: &mut Writer, hdr: FrameHeader?, node: str): unit!IoError {
     const EMPTY_META_SQL: str = "SELECT id FROM nodes WHERE meta != '{}'";

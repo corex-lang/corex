@@ -1328,7 +1328,7 @@ test "test_fmt_phase11_4b_dr31_dr26_sw035_idempotency" {
         "}\n\n" ++
         "@repr(transparent)\n" ++
         "pub struct WatchId(pub(pkg) u32);\n\n" ++
-        "pub struct Empty();\n\n" ++
+        "pub struct Empty;\n\n" ++
         "pub struct Pair[A, B](pub A, pub B);\n\n" ++
         "pub struct WidePacketTuple(" ++
         "@align(8) pub(pkg) u64, pub(super) u64, pub u32, pub u32, pub u16, pub u16);\n";
@@ -1348,7 +1348,7 @@ test "test_fmt_phase11_4b_dr31_dr26_sw035_idempotency" {
         "}\n\n" ++
         "@repr(transparent)\n" ++
         "pub struct WatchId(pub(pkg) u32);\n\n" ++
-        "pub struct Empty();\n\n" ++
+        "pub struct Empty;\n\n" ++
         "pub struct Pair[A, B](pub A, pub B);\n\n" ++
         "pub struct WidePacketTuple(\n" ++
         "    @align(8) pub(pkg) u64,\n" ++
@@ -1419,4 +1419,21 @@ test "test_fmt_phase11_4b_dr31_dr26_sw035_idempotency" {
         "    return (@Type(ty_id)).default_val();\n" ++
         "}\n";
     try expectCanonicalFormat(reified_and_fmt_raw, reified_and_fmt_raw, .{});
+
+    // [6] Modal cast `NonCallablePrimaryType` parenthesization on normalized `Option`/`Result` targets (`CG-04`):
+    const modal_cast_sugar_raw =
+        "pub fn cast_wrappers(opt_val: Option[i32], res_val: Result[i32, u32], ref_opt: &Option[i32]) {\n" ++
+        "    let a = opt_val as Option[i32];\n" ++
+        "    let b = res_val as Result[i32, u32];\n" ++
+        "    let c = ref_opt as &Option[i32];\n" ++
+        "    _ = (a, b, c);\n" ++
+        "}\n";
+    const modal_cast_sugar_expected =
+        "pub fn cast_wrappers(opt_val: i32?, res_val: i32!u32, ref_opt: &i32?) {\n" ++
+        "    let a = opt_val as (i32?);\n" ++
+        "    let b = res_val as (i32!u32);\n" ++
+        "    let c = ref_opt as &(i32?);\n" ++
+        "    _ = (a, b, c);\n" ++
+        "}\n";
+    try expectCanonicalFormat(modal_cast_sugar_raw, modal_cast_sugar_expected, .{});
 }

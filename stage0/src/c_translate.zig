@@ -100,6 +100,8 @@ const BitfieldAccessorSpec = struct {
     field_cx_name: []const u8,
     /// Lowered `.cx` scalar return/parameter type text (`c_int`, `u32`, `bool`, etc.).
     field_cx_type: []const u8,
+    /// Canonical underlying CoreX integer primitive (`i8`..`u128`, `isize`, `usize`).
+    canon_int_ty: []const u8,
     /// Backing `_bf_N` byte-array field identifier on `self`.
     storage_field_name: []const u8,
     /// Bit offset relative to byte `0` of `storage_field_name`.
@@ -706,18 +708,34 @@ const CTranslator = struct {
         return self.unit.computeRecordByteLayout(rec_id, depth);
     }
 
-    /// Resolves the synthesized `.cx` integer/bool type and signedness for a bitfield accessor (`E0423`-safe).
+    /// Resolves the synthesized `.cx` integer/bool type, canonical primitive, and signedness for a bitfield accessor (`E0423`-safe).
     fn lowerBitfieldAccessorType(
         self: *CTranslator,
         type_id: CTypeId,
-    ) !struct { cx_type: []const u8, is_bool: bool, is_signed: bool } {
-        return switch (self.unit.getType(self.unit.unwrapTypedefs(type_id))) {
+    ) !struct { cx_type: []const u8, canon_int_ty: []const u8, is_bool: bool, is_signed: bool } {
+        var unwrapped_id = self.unit.unwrapTypedefs(type_id);
+        var hops: u32 = 0;
+        while (hops < 16) : (hops += 1) {
+            const cur_node = self.unit.getType(unwrapped_id);
+            if (cur_node == .atomic_val) {
+                unwrapped_id = self.unit.unwrapTypedefs(cur_node.atomic_val);
+            } else {
+                break;
+            }
+        }
+        return switch (self.unit.getType(unwrapped_id)) {
             .primitive => |prim| {
                 if (prim == .c_bool) {
-                    return .{ .cx_type = "bool", .is_bool = true, .is_signed = false };
+                    return .{
+                        .cx_type = "bool",
+                        .canon_int_ty = "u8",
+                        .is_bool = true,
+                        .is_signed = false,
+                    };
                 }
                 return .{
                     .cx_type = try self.lowerType(type_id, .unspecified, false, 0),
+                    .canon_int_ty = self.lowerEnumBackingIntPrimitive(prim),
                     .is_bool = false,
                     .is_signed = prim.isSignedInteger(self.unit.target),
                 };
@@ -727,6 +745,7 @@ const CTranslator = struct {
                 if (en_item.underlying_prim) |up| {
                     return .{
                         .cx_type = self.lowerPrimitiveType(up),
+                        .canon_int_ty = self.lowerEnumBackingIntPrimitive(up),
                         .is_bool = up == .c_bool,
                         .is_signed = up.isSignedInteger(self.unit.target),
                     };
@@ -740,32 +759,51 @@ const CTranslator = struct {
                 }
                 if (min_v < 0) {
                     if (min_v >= std.math.minInt(i32) and max_v <= std.math.maxInt(i32)) {
-                        return .{ .cx_type = self.lowerPrimitiveType(.c_int), .is_bool = false, .is_signed = true };
+                        return .{
+                            .cx_type = self.lowerPrimitiveType(.c_int),
+                            .canon_int_ty = self.lowerEnumBackingIntPrimitive(.c_int),
+                            .is_bool = false,
+                            .is_signed = true,
+                        };
                     }
                     if (min_v >= std.math.minInt(i64) and max_v <= std.math.maxInt(i64)) {
-                        return .{ .cx_type = "i64", .is_bool = false, .is_signed = true };
+                        return .{ .cx_type = "i64", .canon_int_ty = "i64", .is_bool = false, .is_signed = true };
                     }
-                    return .{ .cx_type = "i128", .is_bool = false, .is_signed = true };
+                    return .{ .cx_type = "i128", .canon_int_ty = "i128", .is_bool = false, .is_signed = true };
                 }
                 if (variants.len == 0 or
                     (self.unit.target.os == .windows and
                         self.unit.target.abi == .msvc and
                         max_v <= std.math.maxInt(i32)))
                 {
-                    return .{ .cx_type = self.lowerPrimitiveType(.c_int), .is_bool = false, .is_signed = true };
+                    return .{
+                        .cx_type = self.lowerPrimitiveType(.c_int),
+                        .canon_int_ty = self.lowerEnumBackingIntPrimitive(.c_int),
+                        .is_bool = false,
+                        .is_signed = true,
+                    };
                 }
                 if (max_v <= std.math.maxInt(u32)) {
-                    return .{ .cx_type = self.lowerPrimitiveType(.c_uint), .is_bool = false, .is_signed = false };
+                    return .{
+                        .cx_type = self.lowerPrimitiveType(.c_uint),
+                        .canon_int_ty = self.lowerEnumBackingIntPrimitive(.c_uint),
+                        .is_bool = false,
+                        .is_signed = false,
+                    };
                 }
                 if (max_v <= std.math.maxInt(i64)) {
-                    return .{ .cx_type = "i64", .is_bool = false, .is_signed = true };
+                    return .{ .cx_type = "i64", .canon_int_ty = "i64", .is_bool = false, .is_signed = true };
                 }
-                return .{ .cx_type = "u64", .is_bool = false, .is_signed = false };
+                return .{ .cx_type = "u64", .canon_int_ty = "u64", .is_bool = false, .is_signed = false };
             },
-            else => .{
-                .cx_type = try self.lowerType(type_id, .unspecified, false, 0),
-                .is_bool = false,
-                .is_signed = false,
+            else => blk_other: {
+                const lowered_cx = try self.lowerType(type_id, .unspecified, false, 0);
+                break :blk_other .{
+                    .cx_type = lowered_cx,
+                    .canon_int_ty = lowered_cx,
+                    .is_bool = false,
+                    .is_signed = false,
+                };
             },
         };
     }
@@ -961,6 +999,7 @@ const CTranslator = struct {
                 try accessors.append(self.allocator, .{
                     .field_cx_name = try self.dedupMemberName(raw_acc_name, &used_field_names),
                     .field_cx_type = acc_info.cx_type,
+                    .canon_int_ty = acc_info.canon_int_ty,
                     .storage_field_name = raw_storage_name,
                     .rel_bit_offset = 0,
                     .bit_width = bw,
@@ -1241,6 +1280,7 @@ const CTranslator = struct {
                         try accessors.append(self.allocator, .{
                             .field_cx_name = try self.dedupMemberName(raw_acc_name, &used_field_names),
                             .field_cx_type = acc_info.cx_type,
+                            .canon_int_ty = acc_info.canon_int_ty,
                             .storage_field_name = bf_field_name,
                             .rel_bit_offset = bf.global_bit_offset - bf_base_byte * 8,
                             .bit_width = bf.bit_width,
@@ -1372,20 +1412,18 @@ const CTranslator = struct {
                 try writer.writeAll("_u64;\n");
             }
 
-            const is_lp64 = self.unit.target.os != .windows and self.unit.target.arch != .wasm32;
-            const is_64bit_signed = std.mem.eql(u8, acc.field_cx_type, "i64") or
-                (is_lp64 and std.mem.eql(u8, acc.field_cx_type, "c_long"));
-            const is_64bit_unsigned = std.mem.eql(u8, acc.field_cx_type, "u64") or
-                (is_lp64 and (std.mem.eql(u8, acc.field_cx_type, "c_ulong") or
-                    std.mem.eql(u8, acc.field_cx_type, "usize")));
+            const is_canon_i64 = std.mem.eql(u8, acc.canon_int_ty, "i64");
+            const is_canon_u64 = std.mem.eql(u8, acc.canon_int_ty, "u64");
+            const is_canon_i128 = std.mem.eql(u8, acc.canon_int_ty, "i128");
+            const is_canon_u128 = std.mem.eql(u8, acc.canon_int_ty, "u128");
 
             if (acc.is_bool) {
                 try writer.writeAll("        return raw_bits != 0_u64;\n    }\n\n");
             } else if (acc.is_signed) {
                 if (acc.bit_width >= 64) {
-                    if (is_64bit_signed) {
+                    if (is_canon_i64) {
                         try writer.writeAll("        return raw_bits as% i64;\n    }\n\n");
-                    } else if (std.mem.eql(u8, acc.field_cx_type, "i128")) {
+                    } else if (is_canon_i128) {
                         try writer.writeAll("        return (raw_bits as% i64) as i128;\n    }\n\n");
                     } else {
                         try writer.writeSlices(&.{
@@ -1401,9 +1439,9 @@ const CTranslator = struct {
                     try writer.writeAll("_u64) -% ");
                     try writer.writeUnsigned(sign_bit);
                     try writer.writeAll("_u64) as% i64;\n");
-                    if (is_64bit_signed) {
+                    if (is_canon_i64) {
                         try writer.writeAll("        return signed_bits;\n    }\n\n");
-                    } else if (std.mem.eql(u8, acc.field_cx_type, "i128")) {
+                    } else if (is_canon_i128) {
                         try writer.writeAll("        return signed_bits as i128;\n    }\n\n");
                     } else {
                         try writer.writeSlices(&.{
@@ -1414,9 +1452,9 @@ const CTranslator = struct {
                     }
                 }
             } else {
-                if (is_64bit_unsigned) {
+                if (is_canon_u64) {
                     try writer.writeAll("        return raw_bits;\n    }\n\n");
-                } else if (std.mem.eql(u8, acc.field_cx_type, "u128")) {
+                } else if (is_canon_u128) {
                     try writer.writeAll("        return raw_bits as u128;\n    }\n\n");
                 } else {
                     try writer.writeSlices(&.{
@@ -1445,14 +1483,14 @@ const CTranslator = struct {
                 ") {\n",
             });
             const val_to_u64_expr: []const u8 = if (acc.is_signed)
-                (if (is_64bit_signed or std.mem.eql(u8, acc.field_cx_type, "i128"))
+                (if (is_canon_i64 or is_canon_i128)
                     "(value as% u64)"
                 else
                     "((value as i64) as% u64)")
             else
-                (if (is_64bit_unsigned)
+                (if (is_canon_u64)
                     "value"
-                else if (std.mem.eql(u8, acc.field_cx_type, "u128"))
+                else if (is_canon_u128)
                     "(value as% u64)"
                 else
                     "(value as u64)");

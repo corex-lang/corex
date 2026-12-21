@@ -2406,8 +2406,8 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "W0209",
         .default_severity = .warning,
         .title = "needless trailing 'return' at end of body",
-        .explanation = "Omit redundant trailing `return;` at the end of `unit`-returning function/closure blocks " ++
-            "and write tail `expr` directly instead of `return expr;`.",
+        .explanation = "Omit redundant trailing `return;` at the end of `unit`-returning blocks " ++
+            "(value-returning `{ … }` functions require explicit `return expr;`, while single-expression functions use `=> expr;`).",
     },
     .{
         .code = .w0210_manual_assign_or_swap,
@@ -3063,7 +3063,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .typecheck,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .unreachable_errdefer,
@@ -3072,7 +3072,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .suspicious,
         .stage = .mir_sast,
         .default_applicability = .unspecified,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .noncanonical_import_locality,
@@ -3099,7 +3099,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .typecheck,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .redundant_bit_field_subwidth,
@@ -3108,7 +3108,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .typecheck,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .exclusive_char_range_pattern,

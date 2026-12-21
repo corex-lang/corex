@@ -1728,4 +1728,27 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
     try std.testing.expect(def_parsed.exports[0].ext_name == null);
     try std.testing.expectEqualStrings("ImportAlias", def_parsed.exports[1].sym_name);
     try std.testing.expectEqualStrings("ActualDllSym", def_parsed.exports[1].ext_name.?);
+
+    // [5] `CG-03`: C bitfield accessor modal cast generation for `size_t`, `long long`, & user `typedef`s (`0` warnings):
+    var c_bf_sink = DiagnosticSink.init(allocator);
+    defer c_bf_sink.deinit();
+    const c_bf_cx = try c_translate.translateHeaderSource(
+        allocator,
+        "#include <stddef.h>\n" ++
+            "typedef unsigned long long MyU64;\n" ++
+            "struct BitMix {\n" ++
+            "    size_t span_len : 12;\n" ++
+            "    unsigned long long raw_id : 20;\n" ++
+            "    long long signed_delta : 12;\n" ++
+            "    MyU64 custom_flags : 16;\n" ++
+            "};\n",
+        "bitmix.h",
+        .none,
+        .{ .target = TargetSpec.X86_64_LINUX_GNU },
+        .{ .has_header_comment = true },
+        &c_bf_sink,
+    );
+    defer allocator.free(c_bf_cx);
+    try std.testing.expectEqual(@as(u32, 0), c_bf_sink.error_count);
+    try expectZeroCompileDiagnostics(allocator, c_bf_cx);
 }

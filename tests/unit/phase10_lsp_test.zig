@@ -8359,6 +8359,12 @@ test "test_lsp_phase11_4b_hover_navigation_completions_quickfixes_and_sw035_unus
             .{ binder_pos.line, binder_pos.character, binder_pos.line, binder_pos.character + @as(u32, @intCast(binder_name.len)) },
         );
         defer allocator.free(expected_rng);
+        if (std.mem.indexOf(u8, unused_section, expected_rng) == null) {
+            std.debug.print(
+                "[phase10_lsp_11_4b] missing `{s}` expected_rng={s} in unused_section={s}\n",
+                .{ binder_name, expected_rng, unused_section },
+            );
+        }
         try std.testing.expect(std.mem.indexOf(u8, unused_section, expected_rng) != null);
         try std.testing.expect(std.mem.indexOf(u8, unused_diag[0..unused_section_idx], expected_rng) != null);
     }

@@ -6363,7 +6363,28 @@ const HirLowerer = struct {
         const ret_ty_node = self.pool.getNode(self.pool.unwrapUnderlyingType(fn_ret_ty));
         if (ret_ty_node.tag != .result_ty and ret_ty_node.tag != .optional_ty) return .normal;
 
-        const val_node = self.store.getNode(val_hir);
+        var cur_hir = val_hir;
+        var peel_depth: u32 = 0;
+        while (peel_depth < 32 and !cur_hir.isNone()) : (peel_depth += 1) {
+            const cur_node = self.store.getNode(cur_hir);
+            if (cur_node.tag == .hir_block) {
+                const tail_id = HirIndex.fromInt(cur_node.data.rhs);
+                if (tail_id.isNone()) return .normal;
+                cur_hir = tail_id;
+                continue;
+            }
+            if (cur_node.tag == .hir_cast) {
+                const cast_kind: HirCastKind = @fromBackingInt(@as(u8, @truncate(cur_node.data.rhs)));
+                if (cast_kind == .distinct_wrap or cast_kind == .distinct_unwrap or cast_kind == .noop) {
+                    cur_hir = HirIndex.fromInt(cur_node.data.lhs);
+                    continue;
+                }
+            }
+            break;
+        }
+        if (cur_hir.isNone()) return .normal;
+
+        const val_node = self.store.getNode(cur_hir);
         if (val_node.tag == .hir_construct) {
             const construct_kind: HirConstructKind = @fromBackingInt(@intCast(@as(u8, @truncate(val_node.data.lhs))));
             return switch (construct_kind) {
@@ -10375,27 +10396,44 @@ const HirLowerer = struct {
         }
         defer self.leaveDepth();
 
-        const has_side_table_ty = if (self.side_tables) |tables|
-            !tables.getNodeType(expr_id).isError()
+        const raw_side_ty = if (self.side_tables) |tables|
+            tables.getNodeType(expr_id)
         else
-            false;
+            .err_ty;
+        const has_concrete_side_ty = !raw_side_ty.isError() and
+            raw_side_ty != .untyped_int_ty and
+            raw_side_ty != .untyped_float_ty;
         const recorded_ty = self.nodeType(expr_id);
         const target_ty = blk_target: {
-            if (!has_side_table_ty and !expected_ty.isError() and
-                (ast_node.tag == .int_lit or ast_node.tag == .float_lit))
-            {
-                const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, ast_node.main_token);
-                const has_explicit_suffix = if (lexer.extractNumericSuffix(lexeme)) |parsed_num|
-                    parsed_num.suffix_type != null
-                else |_|
-                    false;
-                if (!has_explicit_suffix) {
-                    const conc_exp = self.concreteType(expected_ty);
-                    const base_exp = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(conc_exp));
-                    if ((ast_node.tag == .int_lit and base_exp.isIntegerPrimitive()) or
-                        (ast_node.tag == .float_lit and base_exp.isFloatPrimitive()))
-                    {
-                        break :blk_target conc_exp;
+            if (!has_concrete_side_ty and !expected_ty.isError()) {
+                const conc_exp = self.concreteType(expected_ty);
+                const base_exp = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(conc_exp));
+                if (ast_node.tag == .int_lit or ast_node.tag == .float_lit) {
+                    const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, ast_node.main_token);
+                    const has_explicit_suffix = if (lexer.extractNumericSuffix(lexeme)) |parsed_num|
+                        parsed_num.suffix_type != null
+                    else |_|
+                        false;
+                    if (!has_explicit_suffix) {
+                        if ((ast_node.tag == .int_lit and base_exp.isIntegerPrimitive()) or
+                            (ast_node.tag == .float_lit and base_exp.isFloatPrimitive()))
+                        {
+                            break :blk_target conc_exp;
+                        }
+                    }
+                } else if (ast_node.tag == .unary_expr and ast_node.lhs.tag == .node and
+                    !ast_node.main_token.isNone() and
+                    self.tokens.getToken(ast_node.main_token).kind == .minus and
+                    base_exp.isIntegerPrimitive())
+                {
+                    const inner_lit = self.ast_arena.getNode(NodeIndex.fromInt(ast_node.lhs.payload));
+                    if (inner_lit.tag == .int_lit) {
+                        const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, inner_lit.main_token);
+                        const has_explicit_suffix = if (lexer.extractNumericSuffix(lexeme)) |parsed_num|
+                            parsed_num.suffix_type != null
+                        else |_|
+                            false;
+                        if (!has_explicit_suffix) break :blk_target conc_exp;
                     }
                 }
             }
@@ -10407,22 +10445,49 @@ const HirLowerer = struct {
                 .err_ty;
         };
 
-        const is_bounded_walrus_construct = switch (ast_node.tag) {
+        const is_grouping_paren = if (ast_node.tag == .tuple_lit) blk_grp: {
+            const tup_elems = self.getAstExtraSlice(expr_id, false);
+            break :blk_grp tup_elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                self.cst_arena,
+                self.tokens,
+                self.ast_arena.getCstOrigin(expr_id),
+            );
+        } else false;
+        const is_dot_incomplete_call = ast_node.tag == .incomplete_call and
+            ast_node.lhs.tag == .node and
+            !ast_node.main_token.isNone() and
+            ast_node.main_token.asInt() < self.tokens.countTokens() and
+            self.tokens.getToken(ast_node.main_token).kind == .dot;
+        const is_method_or_pipe_construct = ast_node.tag == .method_call or
+            ast_node.tag == .pipe_expr or
+            is_dot_incomplete_call;
+        const is_globally_bounded_construct = switch (ast_node.tag) {
             .fmt_string_lit,
-            .contextual_variant,
-            .tuple_lit,
             .array_lit,
             .struct_lit,
-            .pipe_expr,
             .call_expr,
             .generic_call,
-            .incomplete_call,
-            .method_call,
             => true,
+            .tuple_lit => !is_grouping_paren,
+            .incomplete_call => !is_dot_incomplete_call and ast_node.lhs.tag != .token,
             else => false,
         };
+        const is_stmt_only_variant_construct = (ast_node.tag == .contextual_variant or
+            (ast_node.tag == .incomplete_call and ast_node.lhs.tag == .token)) and
+            !self.is_in_cond_scope;
+        const is_bounded_walrus_construct = is_globally_bounded_construct or
+            is_method_or_pipe_construct or
+            is_stmt_only_variant_construct;
+        const was_in_cond_scope = self.is_in_cond_scope;
+        if (is_globally_bounded_construct) {
+            self.is_in_cond_scope = false;
+        }
+        defer self.is_in_cond_scope = was_in_cond_scope;
+        const should_pop_construct_locals = is_globally_bounded_construct or
+            is_stmt_only_variant_construct or
+            (is_method_or_pipe_construct and !was_in_cond_scope);
         const construct_local_checkpoint = self.local_shadow_log.items.len;
-        defer if (is_bounded_walrus_construct) self.popLexicalLocalsTo(construct_local_checkpoint);
+        defer if (should_pop_construct_locals) self.popLexicalLocalsTo(construct_local_checkpoint);
         const saved_walrus_count = self.walrus_decl_count;
 
         const raw_hir: HirIndex = switch (ast_node.tag) {
@@ -11266,13 +11331,21 @@ const HirLowerer = struct {
             }
         }
         if (act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty) {
-            const inner_tag = self.pool.getTag(TypeId.fromInt(act_node.lhs));
-            const is_arr_inner = inner_tag == .array_ty or inner_tag == .soa_array_ty;
-            const is_slice_exp = exp_node.tag == .slice_ty or exp_node.tag == .soa_slice_ty or
-                ((exp_node.tag == .ref_ty or exp_node.tag == .mut_ref_ty) and
-                    (self.pool.getTag(TypeId.fromInt(exp_node.lhs)) == .slice_ty or
-                        self.pool.getTag(TypeId.fromInt(exp_node.lhs)) == .soa_slice_ty));
-            if (is_arr_inner and is_slice_exp) {
+            const act_inner_ty = TypeId.fromInt(act_node.lhs);
+            const act_inner_node = self.pool.getNode(act_inner_ty);
+            const is_arr_inner = act_inner_node.tag == .array_ty or act_inner_node.tag == .soa_array_ty;
+            const exp_slice_ty: TypeId = if (exp_node.tag == .slice_ty or exp_node.tag == .soa_slice_ty)
+                concrete_exp
+            else if (exp_node.tag == .ref_ty or exp_node.tag == .mut_ref_ty) blk_exp_sl: {
+                const exp_pt = TypeId.fromInt(exp_node.lhs);
+                const exp_pt_tag = self.pool.getTag(exp_pt);
+                break :blk_exp_sl if (exp_pt_tag == .slice_ty or exp_pt_tag == .soa_slice_ty) exp_pt else .err_ty;
+            } else .err_ty;
+            const is_mut_ok = exp_node.tag != .mut_ref_ty or act_node.tag == .mut_ref_ty;
+            if (is_arr_inner and !exp_slice_ty.isError() and is_mut_ok and
+                self.concreteType(TypeId.fromInt(act_inner_node.lhs)) ==
+                    self.concreteType(TypeId.fromInt(self.pool.getNode(exp_slice_ty).lhs)))
+            {
                 const src_node = self.store.getNode(hir_id);
                 if (src_node.tag == .hir_const_val and src_node.data.lhs < self.store.const_pool.items.len and
                     self.store.const_pool.items[src_node.data.lhs] == .bytes_val and
@@ -13469,6 +13542,62 @@ const HirLowerer = struct {
         }
     }
 
+    /// Picks the narrowest lossless integer hint (`i32` -> `i64` -> `i128` -> `u128`) for an unsuffixed integer literal (`IR-01`).
+    fn inferLosslessUntypedIntLitHint(self: *const HirLowerer, raw_lhs_id: NodeIndex) TypeId {
+        var cur_id = raw_lhs_id;
+        var peel_depth: u32 = 0;
+        while (peel_depth < 16 and !cur_id.isNone() and cur_id.asInt() < self.ast_arena.countNodes()) : (peel_depth += 1) {
+            const cur_node = self.ast_arena.getNode(cur_id);
+            if (cur_node.tag == .tuple_lit) {
+                const elems = self.getAstExtraSlice(cur_id, false);
+                if (elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.tokens,
+                    self.ast_arena.getCstOrigin(cur_id),
+                )) {
+                    cur_id = NodeIndex.fromInt(elems[0]);
+                    continue;
+                }
+            }
+            break;
+        }
+        if (cur_id.isNone() or cur_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
+        const raw_side_ty = if (self.side_tables) |tables| tables.getNodeType(cur_id) else .err_ty;
+        if (!raw_side_ty.isError() and raw_side_ty != .untyped_int_ty) return .err_ty;
+
+        var is_negated = false;
+        var lit_id = cur_id;
+        const lhs_node = self.ast_arena.getNode(cur_id);
+        if (lhs_node.tag == .unary_expr and lhs_node.lhs.tag == .node and !lhs_node.main_token.isNone() and
+            self.tokens.getToken(lhs_node.main_token).kind == .minus)
+        {
+            is_negated = true;
+            lit_id = NodeIndex.fromInt(lhs_node.lhs.payload);
+        }
+        if (lit_id.isNone() or lit_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
+        const lit_node = self.ast_arena.getNode(lit_id);
+        if (lit_node.tag != .int_lit) return .err_ty;
+
+        const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, lit_node.main_token);
+        const has_suffix = if (lexer.extractNumericSuffix(lexeme)) |parsed_num|
+            parsed_num.suffix_type != null
+        else |_|
+            false;
+        if (has_suffix) return .err_ty;
+
+        if (is_negated) {
+            const neg_val = extractNegatedIntValue(lexeme) orelse return .i128_ty;
+            if (neg_val >= std.math.minInt(i32) and neg_val <= std.math.maxInt(i32)) return .i32_ty;
+            if (neg_val >= std.math.minInt(i64) and neg_val <= std.math.maxInt(i64)) return .i64_ty;
+            return .i128_ty;
+        }
+        const parsed = type_system.extractIntLiteralValue(lexeme) orelse return .err_ty;
+        if (parsed.is_above_i128_max) return .u128_ty;
+        if (parsed.value <= std.math.maxInt(i32)) return .i32_ty;
+        if (parsed.value <= std.math.maxInt(i64)) return .i64_ty;
+        return .i128_ty;
+    }
+
     /// Lowers modal casts (`as`, `as%`, `as|`, `as?`, `ADR-31A`) with exact non-trapping 128-bit & IEEE-754 bounds.
     fn lowerCastExpr(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
@@ -13492,7 +13621,7 @@ const HirLowerer = struct {
             self.ast_arena.getNode(lhs_id).tag == .contextual_variant)
             self.pool.unwrapUnderlyingType(resolved_dst_ty)
         else
-            TypeId.err_ty;
+            self.inferLosslessUntypedIntLitHint(lhs_id);
         const src_hir = try self.lowerExpr(lhs_id, lhs_hint_ty);
 
         const src_ty = self.store.getNode(src_hir).type_id;
@@ -13502,11 +13631,13 @@ const HirLowerer = struct {
             !self.pool.getFlags(src_ty).has_type_vars and !self.pool.getFlags(dst_ty).has_type_vars)
         {
             var inner_lit_id = lhs_id;
+            var is_neg_cast_lit = false;
             if (!inner_lit_id.isNone() and inner_lit_id.asInt() < self.ast_arena.countNodes()) {
                 const maybe_un = self.ast_arena.getNode(inner_lit_id);
                 if (maybe_un.tag == .unary_expr and !maybe_un.main_token.isNone() and
                     self.tokens.getToken(maybe_un.main_token).kind == .minus and maybe_un.lhs.tag == .node)
                 {
+                    is_neg_cast_lit = true;
                     inner_lit_id = NodeIndex.fromInt(maybe_un.lhs.payload);
                 }
             }
@@ -13518,9 +13649,13 @@ const HirLowerer = struct {
                     const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, lit_node.main_token);
                     const has_suffix = if (lexer.extractNumericSuffix(lexeme)) |pn| pn.suffix_type != null else |_| false;
                     if (!has_suffix) {
-                        eff_check_src = .untyped_int_ty;
-                        if (self.tryEvalAstComptime(lhs_id, .err_ty) catch null) |cv| {
-                            if (cv == .int_val) const_int_val = cv.int_val;
+                        if (!is_neg_cast_lit and src_ty == .u128_ty) {
+                            eff_check_src = .u128_ty;
+                        } else {
+                            eff_check_src = .untyped_int_ty;
+                            if (self.tryEvalAstComptime(lhs_id, .err_ty) catch null) |cv| {
+                                if (cv == .int_val) const_int_val = cv.int_val;
+                            }
                         }
                     }
                 } else if (lit_node.tag == .float_lit) {
@@ -14166,6 +14301,56 @@ const HirLowerer = struct {
                     return self.emitSyntheticBlock(&[1]u32{decl_val.asInt()}, tail_hir, dst_ty, tok);
                 }
             }
+
+            // [2f] Lossless or identity non-integer `as?` fallback (`1.5_f32 as? f64`, `42_i32 as? f64`, `1.5_f64 as? f64`, `F-03`):
+            const converted_inner = if (src_ty == inner_dst_ty)
+                src_hir
+            else blk_conv_inner: {
+                const src_inner_tag = self.pool.getTag(self.pool.unwrapRefinementBase(src_ty));
+                const dst_inner_tag = self.pool.getTag(self.pool.unwrapRefinementBase(inner_dst_ty));
+                const src_inner_var = self.classifyTypeVarNumericInfo(base_src_ty);
+                const dst_inner_var = self.classifyTypeVarNumericInfo(base_inner_dst);
+                const is_src_bf = src_inner_tag == .bit_field_ty and
+                    self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(
+                        self.pool.getNode(base_src_ty).lhs,
+                    ))) != .array_ty;
+                const is_dst_bf = dst_inner_tag == .bit_field_ty and
+                    self.pool.getTag(self.pool.unwrapUnderlyingType(TypeId.fromInt(
+                        self.pool.getNode(base_inner_dst).lhs,
+                    ))) != .array_ty;
+                const is_src_int = base_src_ty.isIntegerPrimitive() or base_src_ty == .bool_ty or
+                    base_src_ty == .char_ty or is_src_bf or
+                    self.pool.getEnumBackingIntType(base_src_ty) != null or src_inner_var.has_int;
+                const is_dst_int = base_inner_dst.isIntegerPrimitive() or base_inner_dst == .char_ty or
+                    is_dst_bf or self.pool.getEnumBackingIntType(base_inner_dst) != null or dst_inner_var.has_int;
+                const is_src_flt = base_src_ty.isFloatPrimitive() or src_inner_var.has_float;
+                const is_dst_flt = base_inner_dst.isFloatPrimitive() or dst_inner_var.has_float;
+                const inner_cast_kind: HirCastKind = if (base_src_ty == base_inner_dst)
+                    (if (src_inner_tag == .distinct_ty and dst_inner_tag != .distinct_ty)
+                        .distinct_unwrap
+                    else if (src_inner_tag != .distinct_ty and dst_inner_tag == .distinct_ty)
+                        .distinct_wrap
+                    else
+                        .noop)
+                else if (is_src_int and is_dst_int)
+                    .int_to_int
+                else if (is_src_int and is_dst_flt)
+                    .int_to_float
+                else if (is_src_flt and is_dst_int)
+                    .float_to_int
+                else if (is_src_flt and is_dst_flt)
+                    .float_to_float
+                else
+                    .noop;
+                break :blk_conv_inner try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = inner_dst_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = src_hir.asInt(), .rhs = @backingInt(inner_cast_kind) },
+                }, .none);
+            };
+            return self.emitOptionalSomeConstruct(converted_inner, dst_ty, tok);
         }
 
         // [3] Lossless `as` and truncating/wrapping `as%` (`ADR-31A`):
@@ -17935,6 +18120,18 @@ const HirLowerer = struct {
         const sig_view = self.pool.getFnSignatureView(callee_sig_ty);
         const param_offset: usize = if (has_self_receiver) 1 else 0;
         const call_ast = self.ast_arena.getNode(call_ast_id);
+        const pipe_lhs_ast: NodeIndex = if (call_ast.tag == .pipe_expr and call_ast.lhs.tag == .node)
+            NodeIndex.fromInt(call_ast.lhs.payload)
+        else
+            .none;
+        const saved_cond_scope = self.is_in_cond_scope;
+        var bounded_args_cp: ?usize = null;
+        defer {
+            if (bounded_args_cp) |cp| {
+                self.popLexicalLocalsTo(cp);
+            }
+            self.is_in_cond_scope = saved_cond_scope;
+        }
         const is_incomplete_call = call_ast.tag == .incomplete_call or
             (call_ast.tag == .pipe_expr and call_ast.rhs.tag == .node and
                 self.ast_arena.getNode(NodeIndex.fromInt(call_ast.rhs.payload)).tag == .incomplete_call);
@@ -17976,6 +18173,10 @@ const HirLowerer = struct {
                         .let_mode;
 
                     const is_mut_arg = p_mode == .inout_mode or p_mode == .set_mode;
+                    if (slot.arg_ast_node != pipe_lhs_ast and bounded_args_cp == null) {
+                        bounded_args_cp = self.local_shadow_log.items.len;
+                        self.is_in_cond_scope = false;
+                    }
                     const unwrapped_arg_ast = self.unwrapCallArgAst(slot.arg_ast_node);
                     const eff_arg_target_ty: TypeId = if (self.typeHasTraitSelfOrTypeVars(p_ty, 0))
                         .err_ty
@@ -18106,6 +18307,10 @@ const HirLowerer = struct {
         const is_seq_fallback_required = has_self_receiver or has_any_named or has_omitted_fallback;
 
         for (raw_val_args, 0..) |raw_arg, call_i| {
+            if (raw_arg != pipe_lhs_ast and bounded_args_cp == null) {
+                bounded_args_cp = self.local_shadow_log.items.len;
+                self.is_in_cond_scope = false;
+            }
             var target_rel: usize = call_i;
             if (!raw_arg.isNone() and raw_arg.asInt() < self.ast_arena.countNodes()) {
                 const raw_node = self.ast_arena.getNode(raw_arg);
@@ -19312,7 +19517,11 @@ const HirLowerer = struct {
                         }
                     }
                 }
-                const fb_ty = self.resolveSimpleTypeAstFallback(t_node_id);
+                const fb_ty = self.resolveSimpleTypeAstFallbackWithAllow(
+                    t_node_id,
+                    intr_kind == .type_info or intr_kind == .type_name,
+                    intr_kind == .type_info or intr_kind == .type_name,
+                );
                 if (!fb_ty.isError()) {
                     type_args[i] = self.concreteType(fb_ty);
                     continue;
@@ -19817,6 +20026,21 @@ const HirLowerer = struct {
         return null;
     }
 
+    /// Returns `true` when `self.diagnostic_sink` already records an `.err` diagnostic overlapping `span`.
+    fn hasErrorInSpan(self: *const HirLowerer, span: Span) bool {
+        const sink = self.diagnostic_sink orelse return false;
+        for (sink.diagnostics.items) |diag_item| {
+            if (diag_item.severity != .err) continue;
+            if (diag_item.primary_span.file_id != span.file_id) continue;
+            if (diag_item.primary_span.start_byte <= span.end_byte and
+                span.start_byte <= diag_item.primary_span.end_byte)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Counts payload fields of `var_sym_idx` (`0` for unit, `1` for single-field/1-tuple-field, `>= 2` for multi-field).
     fn countVariantPayloadFieldArity(self: *const HirLowerer, var_sym_idx: SymbolIndex) usize {
         const var_sym = self.sym_table.getSymbol(var_sym_idx).*;
@@ -19831,6 +20055,9 @@ const HirLowerer = struct {
         }
         const decl_fid = var_sym.decl_span.file_id;
         if (decl_fid.isNone() or decl_fid == self.store.file_id) {
+            if (countEnumVariantTupleArityFromCst(var_sym, self.cst_arena, self.tokens)) |cst_arity| {
+                return cst_arity;
+            }
             if (!var_sym.ast_node.isNone() and var_sym.ast_node.asInt() < self.ast_arena.countNodes()) {
                 const var_ast = self.ast_arena.getNode(var_sym.ast_node);
                 if (var_ast.lhs.tag == .node) return 1;
@@ -19841,6 +20068,13 @@ const HirLowerer = struct {
             }
         } else if (self.eval_hook.compiler_db) |db| {
             if (db.parsed_artifacts.getPtr(decl_fid.asInt())) |ext_parsed| {
+                if (countEnumVariantTupleArityFromCst(
+                    var_sym,
+                    &ext_parsed.cst_arena,
+                    &ext_parsed.token_buffer,
+                )) |cst_arity| {
+                    return cst_arity;
+                }
                 if (!var_sym.ast_node.isNone() and var_sym.ast_node.asInt() < ext_parsed.ast_arena.countNodes()) {
                     const var_ast = ext_parsed.ast_arena.getNode(var_sym.ast_node);
                     if (var_ast.lhs.tag == .node) return 1;
@@ -20098,10 +20332,38 @@ const HirLowerer = struct {
                 defer stmts.deinit(self.allocator);
                 var arg_hirs: std.ArrayListUnmanaged(u32) = .empty;
                 defer arg_hirs.deinit(self.allocator);
+                const call_span = self.astSpan(call_id);
 
                 if (field_arity == 0) {
-                    if (val_args.len >= 1) {
-                        const unit_arg = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .unit_ty);
+                    if (val_args.len > 1) {
+                        if (!self.is_in_unspecialized_generic_fn and !self.hasErrorInSpan(call_span)) {
+                            try self.emitDiagnostic(
+                                .e0523_invalid_comptime_reflection,
+                                call_span,
+                                "unit enum variant expects 0 arguments (or `()`) in `@variant_init` (`ADR-26C`)",
+                                "unexpected payload arguments for unit enum variant",
+                            );
+                        }
+                        return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                    }
+                    if (val_args.len == 1) {
+                        const arg0_ast = self.unwrapCallArgAst(val_args[0]);
+                        const unit_arg = try self.lowerExpr(arg0_ast, .unit_ty);
+                        const unit_arg_ty = self.concreteType(self.store.getNode(unit_arg).type_id);
+                        if (!self.is_in_unspecialized_generic_fn and
+                            !unit_arg_ty.isError() and unit_arg_ty != .never_ty and
+                            !self.hasUnresolvedTypeVars(unit_arg_ty) and unit_arg_ty != .unit_ty)
+                        {
+                            if (!self.hasErrorInSpan(call_span)) {
+                                try self.emitDiagnostic(
+                                    .e0401_type_mismatch,
+                                    self.astSpan(arg0_ast),
+                                    "unit enum variant in `@variant_init` only accepts `unit` (`()`)",
+                                    "expected `unit` payload here",
+                                );
+                            }
+                            return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                        }
                         const tmp_u = try self.allocTempLocal(.unit_ty, intr_tok, false);
                         try stmts.append(
                             self.allocator,
@@ -20109,19 +20371,69 @@ const HirLowerer = struct {
                         );
                     }
                 } else if (field_arity == 1) {
-                    if (val_args.len >= 1) {
-                        const pay_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), subst_pay_ty);
-                        try arg_hirs.append(self.allocator, pay_hir.asInt());
-                    } else {
-                        try arg_hirs.append(
-                            self.allocator,
-                            (try self.emitErrorHole(intr_tok, .none, subst_pay_ty)).asInt(),
-                        );
+                    if (val_args.len != 1) {
+                        if (!self.is_in_unspecialized_generic_fn and !self.hasErrorInSpan(call_span)) {
+                            try self.emitDiagnostic(
+                                .e0523_invalid_comptime_reflection,
+                                call_span,
+                                "single-field enum variant expects 1 payload argument in `@variant_init` (`ADR-26C`)",
+                                "payload argument count mismatch in `@variant_init`",
+                            );
+                        }
+                        return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
                     }
+                    const arg0_ast = self.unwrapCallArgAst(val_args[0]);
+                    const pay_hir = try self.lowerExpr(arg0_ast, subst_pay_ty);
+                    const pay_ty = self.concreteType(self.store.getNode(pay_hir).type_id);
+                    if (!self.is_in_unspecialized_generic_fn and
+                        !pay_ty.isError() and !subst_pay_ty.isError() and pay_ty != .never_ty and
+                        !self.hasUnresolvedTypeVars(pay_ty) and !self.hasUnresolvedTypeVars(subst_pay_ty) and
+                        pay_ty != subst_pay_ty)
+                    {
+                        if (!self.hasErrorInSpan(call_span)) {
+                            try self.emitDiagnostic(
+                                .e0401_type_mismatch,
+                                self.astSpan(arg0_ast),
+                                "mismatched payload argument type in `@variant_init`",
+                                "argument type does not match enum variant payload",
+                            );
+                        }
+                        return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                    }
+                    try arg_hirs.append(self.allocator, pay_hir.asInt());
                 } else {
                     const tup_elems = self.pool.getTupleElements(self.pool.unwrapUnderlyingType(subst_pay_ty));
+                    if (val_args.len != 1 and val_args.len != field_arity) {
+                        if (!self.is_in_unspecialized_generic_fn and !self.hasErrorInSpan(call_span)) {
+                            try self.emitDiagnostic(
+                                .e0523_invalid_comptime_reflection,
+                                call_span,
+                                "multi-field enum variant expects 1 payload tuple or matching positional field " ++
+                                    "arguments in `@variant_init` (`ADR-26C`)",
+                                "payload argument count mismatch in `@variant_init`",
+                            );
+                        }
+                        return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                    }
                     if (val_args.len == 1) {
-                        const tup_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), subst_pay_ty);
+                        const arg0_ast = self.unwrapCallArgAst(val_args[0]);
+                        const tup_hir = try self.lowerExpr(arg0_ast, subst_pay_ty);
+                        const tup_ty = self.concreteType(self.store.getNode(tup_hir).type_id);
+                        if (!self.is_in_unspecialized_generic_fn and
+                            !tup_ty.isError() and !subst_pay_ty.isError() and tup_ty != .never_ty and
+                            !self.hasUnresolvedTypeVars(tup_ty) and !self.hasUnresolvedTypeVars(subst_pay_ty) and
+                            tup_ty != subst_pay_ty)
+                        {
+                            if (!self.hasErrorInSpan(call_span)) {
+                                try self.emitDiagnostic(
+                                    .e0401_type_mismatch,
+                                    self.astSpan(arg0_ast),
+                                    "mismatched tuple payload argument type in `@variant_init`",
+                                    "argument type does not match multi-field enum variant payload",
+                                );
+                            }
+                            return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
+                        }
                         const tup_local = try self.allocTempLocal(subst_pay_ty, intr_tok, false);
                         try stmts.append(
                             self.allocator,
@@ -20150,15 +20462,25 @@ const HirLowerer = struct {
                                 self.concreteType(TypeId.fromInt(tup_elems[fi]))
                             else
                                 .unit_ty;
-                            if (fi < val_args.len) {
-                                const f_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[fi]), f_ty);
-                                try arg_hirs.append(self.allocator, f_hir.asInt());
-                            } else {
-                                try arg_hirs.append(
-                                    self.allocator,
-                                    (try self.emitErrorHole(intr_tok, .none, f_ty)).asInt(),
-                                );
+                            const arg_ast = self.unwrapCallArgAst(val_args[fi]);
+                            const f_hir = try self.lowerExpr(arg_ast, f_ty);
+                            const f_act_ty = self.concreteType(self.store.getNode(f_hir).type_id);
+                            if (!self.is_in_unspecialized_generic_fn and
+                                !f_act_ty.isError() and !f_ty.isError() and f_act_ty != .never_ty and
+                                !self.hasUnresolvedTypeVars(f_act_ty) and !self.hasUnresolvedTypeVars(f_ty) and
+                                f_act_ty != f_ty)
+                            {
+                                if (!self.hasErrorInSpan(call_span)) {
+                                    try self.emitDiagnostic(
+                                        .e0401_type_mismatch,
+                                        self.astSpan(arg_ast),
+                                        "mismatched positional field argument type in `@variant_init`",
+                                        "argument type does not match variant field type",
+                                    );
+                                }
+                                return self.emitErrorHole(intr_tok, call_id, raw_enum_ty);
                             }
+                            try arg_hirs.append(self.allocator, f_hir.asInt());
                         }
                     }
                 }
@@ -20659,6 +20981,18 @@ const HirLowerer = struct {
         );
     }
 
+    /// Lowers a single bounded call argument with `self.is_in_cond_scope = false` and isolated lexical walrus bindings (`IR-08`).
+    fn lowerBoundedMethodValArg(self: *HirLowerer, arg_id: NodeIndex, expected_ty: TypeId) anyerror!HirIndex {
+        const was_in_cond = self.is_in_cond_scope;
+        const arg_local_cp = self.local_shadow_log.items.len;
+        self.is_in_cond_scope = false;
+        defer {
+            self.popLexicalLocalsTo(arg_local_cp);
+            self.is_in_cond_scope = was_in_cond;
+        }
+        return self.lowerExpr(arg_id, expected_ty);
+    }
+
     /// Lowers a method or Unified `.` static call given pre-extracted `recv_id`, `member_tok`, `type_arg_nodes`, and `val_args`.
     fn lowerMethodCallWithExplicitParts(
         self: *HirLowerer,
@@ -20674,6 +21008,15 @@ const HirLowerer = struct {
         const member_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, member_tok);
         const static_kind = self.resolveStaticDotTargetAst(recv_id);
         const is_static_dot_call = static_kind != .none;
+        const static_was_in_cond = self.is_in_cond_scope;
+        const static_args_cp = self.local_shadow_log.items.len;
+        if (is_static_dot_call) {
+            self.is_in_cond_scope = false;
+        }
+        defer if (is_static_dot_call) {
+            self.popLexicalLocalsTo(static_args_cp);
+            self.is_in_cond_scope = static_was_in_cond;
+        };
 
         // Built-in `.len()`, `.is_empty()`, `.as_ptr()`, and `.as_mut_ptr()` methods on slices, arrays, `#soa`, `str`, and `SE-09` bounds:
         if (!is_static_dot_call and val_args.len == 0) {
@@ -21257,7 +21600,7 @@ const HirLowerer = struct {
                             const pointee_ty = if (!arg_ty.isError())
                                 self.concreteType(arg_ty)
                             else
-                                self.concreteType(self.resolveSimpleTypeAstFallback(type_arg_nodes[0]));
+                                self.concreteType(self.resolveSimpleTypeAstFallbackWithAllow(type_arg_nodes[0], true, true));
                             break :blk_cast_ty try self.pool.internRawPtr(pointee_ty, is_mut_ptr);
                         } else self.store.getNode(ptr_hir).type_id;
                         return self.emitNode(.{
@@ -21300,7 +21643,7 @@ const HirLowerer = struct {
                         }, expr_id);
                     }
                     if (std.mem.eql(u8, member_name, "with_addr") and val_args.len == 1) {
-                        const addr_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                        const addr_hir = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), .usize_ty);
                         const ex = try self.store.appendExtraSlice(&[4]u32{
                             0,
                             2,
@@ -21329,7 +21672,7 @@ const HirLowerer = struct {
                         else
                             2;
                         const delta_ty: TypeId = if (mode_num == 2) .isize_ty else .usize_ty;
-                        const delta_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), delta_ty);
+                        const delta_hir = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), delta_ty);
                         const mode_c = try self.emitConstVal(.{ .int_val = mode_num }, .u32_ty, tok, .none, true);
                         const ex = try self.store.appendExtraSlice(&[5]u32{
                             0,
@@ -21364,7 +21707,7 @@ const HirLowerer = struct {
                     }
                     if (std.mem.eql(u8, member_name, "write") and val_args.len == 1) {
                         const pointee_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(unwrapped_raw_m).lhs));
-                        const val_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), pointee_ty);
+                        const val_hir = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), pointee_ty);
                         const ex = try self.store.appendExtraSlice(&[5]u32{
                             1,
                             2,
@@ -21397,8 +21740,13 @@ const HirLowerer = struct {
                     var stmts: std.ArrayListUnmanaged(u32) = .empty;
                     defer stmts.deinit(self.allocator);
 
+                    const pre_recv_place: ?HirIndex = if (val_args.len == 1 and self.hasDominatingWalrusAst(recv_id, 0))
+                        try self.lowerPlaceWithMutCtx(recv_id, .err_ty, true)
+                    else
+                        null;
+
                     const replacement_opt: HirIndex = if (val_args.len == 1) blk_some_rep: {
-                        const new_inner = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), inner_ty);
+                        const new_inner = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), inner_ty);
                         const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{new_inner.asInt()});
                         const some_hir = try self.emitNode(.{
                             .tag = .hir_construct,
@@ -21427,7 +21775,7 @@ const HirLowerer = struct {
                         }, .none);
                     };
 
-                    const raw_dst_place = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, true);
+                    const raw_dst_place = pre_recv_place orelse try self.lowerPlaceWithMutCtx(recv_id, .err_ty, true);
                     var dst_place = try self.autoDerefPlace(raw_dst_place, tok);
                     const dst_place_ty = self.store.getNode(dst_place).type_id;
                     if (self.pool.unwrapUnderlyingType(dst_place_ty) != dst_place_ty) {
@@ -21594,7 +21942,7 @@ const HirLowerer = struct {
                             true,
                         );
                         if (std.mem.eql(u8, member_name, "push") or std.mem.eql(u8, member_name, "try_push")) {
-                            const elem_h = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), elem_ty);
+                            const elem_h = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), elem_ty);
                             const ex = try self.store.appendExtraSlice(&[5]u32{
                                 0,
                                 3,
@@ -21614,7 +21962,7 @@ const HirLowerer = struct {
                             }, expr_id);
                         }
                         if (std.mem.eql(u8, member_name, "reserve") or std.mem.eql(u8, member_name, "try_reserve")) {
-                            const add_h = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                            const add_h = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), .usize_ty);
                             const ex = try self.store.appendExtraSlice(&[5]u32{
                                 0,
                                 3,
@@ -21695,7 +22043,7 @@ const HirLowerer = struct {
                                 .data = .{ .lhs = ref_arr.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
                             }, .none);
                         } else try self.emitSyntheticAddrOf(deref_sl, sl_ref_ty, want_mut, tok);
-                        const mid_h = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+                        const mid_h = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), .usize_ty);
                         const ex = try self.store.appendExtraSlice(&[4]u32{ 0, 2, sl_arg.asInt(), mid_h.asInt() });
                         const tup_ty = if (!expr_res_ty.isError())
                             expr_res_ty
@@ -21820,7 +22168,7 @@ const HirLowerer = struct {
                     (std.mem.eql(u8, member_name, "rotate_left") or std.mem.eql(u8, member_name, "rotate_right")))
                 {
                     const v_h = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
-                    const sh_h = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .u32_ty);
+                    const sh_h = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), .u32_ty);
                     const ik: HirInternalIntrinsic = if (std.mem.eql(u8, member_name, "rotate_left"))
                         .scalar_rotl
                     else
@@ -22029,7 +22377,7 @@ const HirLowerer = struct {
                                 .char_ty
                             else
                                 .fmt_args_ty;
-                            const raw_arg = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), expect_arg_ty);
+                            const raw_arg = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), expect_arg_ty);
                             const arg_slot = try self.allocTempLocal(self.store.getNode(raw_arg).type_id, tok, false);
                             try stmts.append(
                                 self.allocator,
@@ -22236,6 +22584,22 @@ const HirLowerer = struct {
         var ordered_args: std.ArrayListUnmanaged(HirIndex) = .empty;
         defer ordered_args.deinit(self.allocator);
 
+        // Pre-lower `recv_id` under the caller's `is_in_cond_scope` when `recv_id` binds a dominating `:=` (`IR-08`):
+        var prelowered_self_recv: ?HirIndex = null;
+        if (has_self_receiver and val_args.len > 0 and self.hasDominatingWalrusAst(recv_id, 0)) {
+            const self_mode_pre = if (sig_view) |sv|
+                (if (sv.paramCount() > 0) sv.getParamMode(0) else .let_mode)
+            else
+                .let_mode;
+            const sig_self_ty_pre = if (sig_view) |sv|
+                (if (sv.paramCount() > 0) sv.getParamType(0) else .err_ty)
+            else
+                .err_ty;
+            const is_mut_self_pre = self_mode_pre == .inout_mode or self_mode_pre == .set_mode or
+                (!sig_self_ty_pre.isError() and self.pool.getTag(sig_self_ty_pre) == .mut_ref_ty);
+            prelowered_self_recv = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_pre);
+        }
+
         // [1] Evaluate explicit and default arguments (`SE-07`) BEFORE projecting instance `receiver` (`DR-02` §2.2):
         try self.lowerMappedDirectArgs(
             expr_id,
@@ -22312,7 +22676,8 @@ const HirLowerer = struct {
                 .err_ty;
             const is_mut_self_needed = self_mode == .inout_mode or self_mode == .set_mode or
                 (!sig_self_ty.isError() and self.pool.getTag(sig_self_ty) == .mut_ref_ty);
-            const raw_recv_hir = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_needed);
+            const raw_recv_hir = prelowered_self_recv orelse
+                try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_needed);
             const self_param_ty = if (!sig_self_ty.isError())
                 sig_self_ty
             else
@@ -23675,36 +24040,57 @@ const HirLowerer = struct {
                 }
                 return false;
             },
-            .call_expr, .generic_call, .method_call => {
+            .call_expr,
+            .generic_call,
+            .struct_lit,
+            .array_lit,
+            .fmt_string_lit,
+            => return false,
+            .incomplete_call => {
+                if (node.lhs.tag == .node and !node.main_token.isNone() and
+                    node.main_token.asInt() < self.tokens.countTokens() and
+                    self.tokens.getToken(node.main_token).kind == .dot)
+                {
+                    return self.hasDominatingWalrusAst(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+                }
+                return false;
+            },
+            .method_call => {
+                if (node.lhs.tag == .node) {
+                    return self.hasDominatingWalrusAst(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+                }
+                return false;
+            },
+            .tuple_lit => {
+                const elems = self.getAstExtraSlice(expr_id, false);
+                const is_grouping = elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.tokens,
+                    self.ast_arena.getCstOrigin(expr_id),
+                );
+                if (!is_grouping) return false;
+                return self.hasDominatingWalrusAst(NodeIndex.fromInt(elems[0]), depth + 1);
+            },
+            .contextual_variant => {
+                for (self.getAstExtraSlice(expr_id, true)) |raw_elem| {
+                    const elem_id = self.unwrapCallArgAst(NodeIndex.fromInt(raw_elem));
+                    if (self.hasDominatingWalrusAst(elem_id, depth + 1)) return true;
+                }
+                return false;
+            },
+            .index_expr => {
                 if (node.lhs.tag == .node and
                     self.hasDominatingWalrusAst(NodeIndex.fromInt(node.lhs.payload), depth + 1))
                 {
                     return true;
                 }
-                const start_idx: usize = if (node.tag == .method_call) 1 else 0;
-                const items = self.getAstExtraSlice(expr_id, true);
-                if (items.len > start_idx) {
-                    for (items[start_idx..]) |raw_arg| {
-                        const arg_id = self.unwrapCallArgAst(NodeIndex.fromInt(raw_arg));
-                        if (!isTypeAstTag(self.ast_arena.getNode(arg_id).tag) and
-                            self.hasDominatingWalrusAst(arg_id, depth + 1))
-                        {
-                            return true;
-                        }
+                if (node.rhs.tag == .node) {
+                    return self.hasDominatingWalrusAst(NodeIndex.fromInt(node.rhs.payload), depth + 1);
+                }
+                if (node.rhs.tag == .extra) {
+                    for (self.getAstExtraSlice(expr_id, true)) |raw_idx| {
+                        if (self.hasDominatingWalrusAst(NodeIndex.fromInt(raw_idx), depth + 1)) return true;
                     }
-                }
-                return false;
-            },
-            .tuple_lit, .array_lit => {
-                for (self.getAstExtraSlice(expr_id, false)) |raw_elem| {
-                    if (self.hasDominatingWalrusAst(NodeIndex.fromInt(raw_elem), depth + 1)) return true;
-                }
-                return false;
-            },
-            .contextual_variant, .struct_lit => {
-                for (self.getAstExtraSlice(expr_id, true)) |raw_elem| {
-                    const elem_id = self.unwrapCallArgAst(NodeIndex.fromInt(raw_elem));
-                    if (self.hasDominatingWalrusAst(elem_id, depth + 1)) return true;
                 }
                 return false;
             },
@@ -28328,6 +28714,33 @@ const HirLowerer = struct {
         return folded_same;
     }
 
+    /// Helper wrapping an evaluated `ComptimeValue` (or `null`) into an `Option[T]` variant (`opt_ty`).
+    const makeCheckedOpt = struct {
+        /// Constructs `.Some(some_payload)` (`tag_ordinal = 1`) or `.None` (`tag_ordinal = 0`) in `lowerer.store`.
+        fn build(
+            lowerer: *HirLowerer,
+            opt_ty: TypeId,
+            some_val: ?ComptimeValue,
+        ) !ComptimeValue {
+            if (some_val) |some_payload| {
+                return .{
+                    .variant = .{
+                        .type_id = opt_ty,
+                        .tag_ordinal = 1,
+                        .payload_const_idx = try lowerer.store.appendConst(some_payload),
+                    },
+                };
+            }
+            return .{
+                .variant = .{
+                    .type_id = opt_ty,
+                    .tag_ordinal = 0,
+                    .payload_const_idx = NONE_U32,
+                },
+            };
+        }
+    };
+
     /// Evaluates modal `cast_expr` (`as`, `as%`, `as|`, `as?`) inside Tier-1 compile-time AST evaluation.
     fn tryEvalAstComptimeCast(
         self: *HirLowerer,
@@ -28338,7 +28751,9 @@ const HirLowerer = struct {
         if (ast_node.lhs.tag != .node) return null;
         const cast_mode = self.ast_arena.getCastMode(self.tokens, expr_id);
         const src_ast = NodeIndex.fromInt(ast_node.lhs.payload);
-        const src_ty = self.pool.unwrapRefinementBase(self.pool.unwrapUnderlyingType(self.nodeType(src_ast)));
+        const src_ty = self.pool.unwrapRefinementBase(
+            self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(src_ast))),
+        );
         const raw_dst_ty = self.concreteType(
             if (cast_mode != .checked and !expected_ty.isError()) expected_ty else self.nodeType(expr_id),
         );
@@ -28352,31 +28767,6 @@ const HirLowerer = struct {
             dst_unwrapped;
         const src_val = (try self.tryEvalAstComptime(src_ast, .err_ty)) orelse return null;
 
-        const makeCheckedOpt = struct {
-            fn build(
-                lowerer: *HirLowerer,
-                opt_ty: TypeId,
-                some_val: ?ComptimeValue,
-            ) !ComptimeValue {
-                if (some_val) |sv| {
-                    return .{
-                        .variant = .{
-                            .type_id = opt_ty,
-                            .tag_ordinal = 1,
-                            .payload_const_idx = try lowerer.store.appendConst(sv),
-                        },
-                    };
-                }
-                return .{
-                    .variant = .{
-                        .type_id = opt_ty,
-                        .tag_ordinal = 0,
-                        .payload_const_idx = NONE_U32,
-                    },
-                };
-            }
-        }.build;
-
         const src_int_opt: ?i128 = switch (src_val) {
             .int_val => |iv| iv,
             .bool_val => |bv| if (bv) 1 else 0,
@@ -28385,7 +28775,27 @@ const HirLowerer = struct {
                 @as(i128, vv.tag_ordinal),
             else => null,
         };
-        const src_is_u128 = (src_ty == .u128_ty);
+        const is_above_i128_int_lit = blk_u128_lit: {
+            var cur_src = src_ast;
+            var peel_depth: u32 = 0;
+            while (peel_depth < 16 and !cur_src.isNone() and cur_src.asInt() < self.ast_arena.countNodes()) : (peel_depth += 1) {
+                const cur_node = self.ast_arena.getNode(cur_src);
+                if (cur_node.tag == .tuple_lit) {
+                    const elems = self.getAstExtraSlice(cur_src, false);
+                    if (elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                        self.cst_arena,
+                        self.tokens,
+                        self.ast_arena.getCstOrigin(cur_src),
+                    )) {
+                        cur_src = NodeIndex.fromInt(elems[0]);
+                        continue;
+                    }
+                }
+                break :blk_u128_lit cur_node.tag == .int_lit and src_int_opt != null and src_int_opt.? < 0;
+            }
+            break :blk_u128_lit false;
+        };
+        const src_is_u128 = (src_ty == .u128_ty) or is_above_i128_int_lit;
 
         if (dst_ty == .char_ty and src_int_opt != null) {
             const iv = src_int_opt.?;
@@ -28398,7 +28808,7 @@ const HirLowerer = struct {
                     .{ .char_val = @intCast(@as(u128, @bitCast(iv)) & 0x1FFFFF) }
                 else
                     null;
-                return try makeCheckedOpt(self, raw_dst_ty, hit);
+                return try makeCheckedOpt.build(self, raw_dst_ty, hit);
             }
             if (is_valid_char or u128_valid) {
                 return .{ .char_val = @intCast(@as(u128, @bitCast(iv)) & 0x1FFFFF) };
@@ -28436,7 +28846,7 @@ const HirLowerer = struct {
                     ord += 1;
                 }
             }
-            return try makeCheckedOpt(self, raw_dst_ty, matched_var);
+            return try makeCheckedOpt.build(self, raw_dst_ty, matched_var);
         }
 
         if (self.getScalarIntBoundInfo(dst_ty)) |dst_b| {
@@ -28471,7 +28881,7 @@ const HirLowerer = struct {
                         .{ .int_val = if (iv < dst_b.min_signed) dst_b.min_signed else dst_signed_max }
                     else
                         .{ .int_val = if (iv < 0) 0 else @bitCast(dst_b.max_unsigned) },
-                    .checked => try makeCheckedOpt(
+                    .checked => try makeCheckedOpt.build(
                         self,
                         raw_dst_ty,
                         if (fits) .{ .int_val = trunc_i } else null,
@@ -28520,22 +28930,34 @@ const HirLowerer = struct {
                         }
                     else
                         null;
-                    return try makeCheckedOpt(self, raw_dst_ty, hit);
+                    return try makeCheckedOpt.build(self, raw_dst_ty, hit);
                 }
             }
         }
         if (dst_ty.isFloatPrimitive()) {
             if (src_int_opt) |iv| {
-                const raw_f64: f64 = if (src_is_u128)
-                    @floatFromInt(@as(u128, @bitCast(iv)))
+                const out_f64: f64 = if (dst_ty == .f32_ty)
+                    @as(f64, if (src_is_u128)
+                        @as(f32, @floatFromInt(@as(u128, @bitCast(iv))))
+                    else
+                        @as(f32, @floatFromInt(iv)))
+                else if (src_is_u128)
+                    @as(f64, @floatFromInt(@as(u128, @bitCast(iv))))
                 else
-                    @floatFromInt(iv);
-                const out_f64: f64 = if (dst_ty == .f32_ty) @as(f64, @as(f32, @floatCast(raw_f64))) else raw_f64;
+                    @as(f64, @floatFromInt(iv));
+                if (cast_mode == .checked) {
+                    return try makeCheckedOpt.build(self, raw_dst_ty, .{ .float_val = out_f64 });
+                }
                 return .{ .float_val = out_f64 };
             }
             if (src_val == .float_val) {
                 const fv = src_val.float_val;
-                if (dst_ty == .f64_ty) return .{ .float_val = fv };
+                if (dst_ty == .f64_ty) {
+                    if (cast_mode == .checked) {
+                        return try makeCheckedOpt.build(self, raw_dst_ty, .{ .float_val = fv });
+                    }
+                    return .{ .float_val = fv };
+                }
                 const f32_max: f64 = @as(f64, std.math.floatMax(f32));
                 return switch (cast_mode) {
                     .lossless, .trunc_wrap => .{ .float_val = @as(f64, @as(f32, @floatCast(fv))) },
@@ -28545,7 +28967,7 @@ const HirLowerer = struct {
                         .{ .float_val = -f32_max }
                     else
                         .{ .float_val = @as(f64, @as(f32, @floatCast(fv))) },
-                    .checked => try makeCheckedOpt(
+                    .checked => try makeCheckedOpt.build(
                         self,
                         raw_dst_ty,
                         if (std.math.isFinite(fv) and @abs(fv) <= f32_max)
@@ -30892,6 +31314,7 @@ const HirLowerer = struct {
         if (node.flags.has_error or node.flags.has_type_vars) return false;
         return switch (node.tag) {
             .primitive => self.pool.isTaskGroupType(cand_ty) or self.pool.isTaskHandleType(cand_ty),
+            .array_ty, .soa_array_ty => (node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0,
             .builtin_group,
             .user_group,
             .tilde_approx,
@@ -30905,8 +31328,18 @@ const HirLowerer = struct {
         };
     }
 
-    /// Lightweight fallback resolver for type AST arguments (including `@Type(…)` and local `type` aliases) during specialization.
+    /// Lightweight fallback resolver for value-position type AST arguments (including `@Type(…)` and local `type` aliases).
     fn resolveSimpleTypeAstFallback(self: *HirLowerer, type_node_id: NodeIndex) TypeId {
+        return self.resolveSimpleTypeAstFallbackWithAllow(type_node_id, false, false);
+    }
+
+    /// Lightweight fallback resolver for type AST arguments with explicit `allow_opaque` and `allow_unsized_pointee` context (`IR-05`).
+    fn resolveSimpleTypeAstFallbackWithAllow(
+        self: *HirLowerer,
+        type_node_id: NodeIndex,
+        allow_opaque: bool,
+        allow_unsized_pointee: bool,
+    ) TypeId {
         if (type_node_id.isNone() or type_node_id.asInt() >= self.ast_arena.countNodes()) return .err_ty;
         const type_node = self.ast_arena.getNode(type_node_id);
         const lexeme = symbol_resolver.extractTokenSlice(self.source, self.tokens, type_node.main_token);
@@ -30930,46 +31363,112 @@ const HirLowerer = struct {
             if (std.mem.eql(u8, lexeme, "str")) return .str_ty;
             if (std.mem.eql(u8, lexeme, "unit")) return .unit_ty;
             if (std.mem.eql(u8, lexeme, "never")) return .never_ty;
-            if (std.mem.eql(u8, lexeme, "opaque")) return .opaque_ty;
+            if (std.mem.eql(u8, lexeme, "opaque")) {
+                if (!allow_opaque) {
+                    const opq_span = self.astSpan(type_node_id);
+                    if (!self.hasErrorInSpan(opq_span)) {
+                        self.emitDiagnostic(
+                            .e0425_invalid_opaque_type_usage,
+                            opq_span,
+                            "`opaque` is unsized and may only appear behind a raw pointer (`*opaque` or `*mut opaque`)",
+                            "use `*opaque` or `*mut opaque` instead of bare `opaque`",
+                        ) catch {};
+                    }
+                    return .err_ty;
+                }
+                return .opaque_ty;
+            }
         }
         if (type_node.tag == .reified_type and type_node.lhs.tag == .node) {
             if (self.is_in_unspecialized_generic_fn) {
                 self.active_fn_has_reflective_comptime = true;
                 return .err_ty;
             }
+            const reified_span = self.astSpan(type_node_id);
             const arg_id = NodeIndex.fromInt(type_node.lhs.payload);
             const id_val_opt = self.tryEvalAstComptime(arg_id, .err_ty) catch null;
-            if (id_val_opt) |id_val| {
-                var raw_tid: ?u32 = null;
-                switch (id_val) {
-                    .int_val => |iv| {
-                        if (iv >= 0 and iv <= std.math.maxInt(u32)) raw_tid = @intCast(iv);
-                    },
-                    .aggregate => |agg| {
-                        if (agg.elem_len == 1 and agg.elem_start < self.store.const_elements.items.len) {
-                            const inner_c = self.store.const_pool.items[
-                                self.store.const_elements.items[agg.elem_start]
-                            ];
-                            if (inner_c == .int_val and inner_c.int_val >= 0 and
-                                inner_c.int_val <= std.math.maxInt(u32))
-                            {
-                                raw_tid = @intCast(inner_c.int_val);
-                            }
-                        }
-                    },
-                    else => {},
-                }
-                if (raw_tid) |tid_u32| {
-                    if (self.isValidReifiedPoolTypeId(tid_u32)) {
-                        return self.concreteType(TypeId.fromInt(tid_u32));
-                    }
+            if (id_val_opt == null) {
+                if (!self.hasErrorInSpan(reified_span)) {
                     self.emitDiagnostic(
                         .e0523_invalid_comptime_reflection,
-                        self.astSpan(type_node_id),
-                        "invalid or non-reifiable `MetaTypeId` passed to `@Type(…)` (`ADR-26C`)",
-                        "`@Type(…)` only reifies concrete value types minted by `@type_info`",
+                        self.astSpan(arg_id),
+                        "`@Type(…)` argument must evaluate at `comptime` to a valid `cx.meta.MetaTypeId` (`ADR-26C`)",
+                        "could not evaluate `MetaTypeId` handle at compile time",
                     ) catch {};
                 }
+                return .err_ty;
+            }
+            var raw_tid: ?u32 = null;
+            switch (id_val_opt.?) {
+                .int_val => |iv| {
+                    if (iv >= 0 and iv <= std.math.maxInt(u32)) raw_tid = @intCast(iv);
+                },
+                .aggregate => |agg| {
+                    if (agg.elem_len == 1 and agg.elem_start < self.store.const_elements.items.len) {
+                        const inner_c = self.store.const_pool.items[
+                            self.store.const_elements.items[agg.elem_start]
+                        ];
+                        if (inner_c == .int_val and inner_c.int_val >= 0 and
+                            inner_c.int_val <= std.math.maxInt(u32))
+                        {
+                            raw_tid = @intCast(inner_c.int_val);
+                        }
+                    }
+                },
+                else => {},
+            }
+            if (raw_tid) |tid_u32| {
+                if (self.isValidReifiedPoolTypeId(tid_u32)) {
+                    const cand_ty = self.concreteType(TypeId.fromInt(tid_u32));
+                    const unw_cand = self.pool.unwrapUnderlyingType(cand_ty);
+                    if ((cand_ty == .opaque_ty or unw_cand == .opaque_ty) and !allow_opaque) {
+                        if (!self.hasErrorInSpan(reified_span)) {
+                            self.emitDiagnostic(
+                                .e0425_invalid_opaque_type_usage,
+                                reified_span,
+                                "`opaque` is unsized and may only appear behind a raw pointer (`*opaque` or `*mut opaque`)",
+                                "use `*@Type(id)` or `*mut @Type(id)` instead of bare `opaque`",
+                            ) catch {};
+                        }
+                        return .err_ty;
+                    }
+                    if (!allow_unsized_pointee) {
+                        const cand_tag = self.pool.getTag(unw_cand);
+                        if (cand_tag == .dyn_trait_ty) {
+                            if (!self.hasErrorInSpan(reified_span)) {
+                                self.emitDiagnostic(
+                                    .e0454_invalid_dyn_existential,
+                                    reified_span,
+                                    "bare `dyn` existential is dynamically sized and must appear behind indirection " ++
+                                        "(`&dyn …`, `&mut dyn …`, `*dyn …`, or `OwnPtr[dyn …]`, `ADR-31B`)",
+                                    "place `@Type(id)` behind `&`, `&mut`, `*`, `*mut`, or `OwnPtr`",
+                                ) catch {};
+                            }
+                            return .err_ty;
+                        }
+                        if (cand_tag == .slice_ty or cand_tag == .soa_slice_ty) {
+                            if (!self.hasErrorInSpan(reified_span)) {
+                                self.emitDiagnostic(
+                                    .e0523_invalid_comptime_reflection,
+                                    reified_span,
+                                    "unsized slice `MetaTypeId` reified via `@Type(…)` must appear behind " ++
+                                        "indirection (`&@Type(id)` or `*@Type(id)`, `ADR-26C`)",
+                                    "unsized slice type cannot be instantiated by value",
+                                ) catch {};
+                            }
+                            return .err_ty;
+                        }
+                    }
+                    return cand_ty;
+                }
+            }
+            if (!self.hasErrorInSpan(reified_span)) {
+                self.emitDiagnostic(
+                    .e0523_invalid_comptime_reflection,
+                    reified_span,
+                    "invalid or non-reifiable `MetaTypeId` passed to `@Type(…)` (`ADR-26C`)",
+                    "`@Type(…)` only reifies concrete value types minted by `@type_info`",
+                ) catch {};
             }
             return .err_ty;
         }
@@ -31004,13 +31503,16 @@ const HirLowerer = struct {
                 {
                     const base_sym_idx = SymbolIndex.fromInt(base_node.rhs);
                     const base_sym = self.sym_table.getSymbol(base_sym_idx).*;
+                    const is_std_own_ptr = base_node.tag == .struct_ty and
+                        type_system.isStdCoreOrBuiltinSymbol(self.sym_table, base_sym) and
+                        std.mem.eql(u8, base_sym.name_text, "OwnPtr");
                     var resolved_gargs: [16]TypeId = undefined;
                     if (arg_nodes.len <= resolved_gargs.len) {
                         var all_ok = true;
                         for (arg_nodes, 0..) |raw_ga, gi| {
                             const ga_id = NodeIndex.fromInt(raw_ga);
                             var ga_ty = if (isTypeAstTag(self.ast_arena.getNode(ga_id).tag))
-                                self.resolveSimpleTypeAstFallback(ga_id)
+                                self.resolveSimpleTypeAstFallbackWithAllow(ga_id, false, is_std_own_ptr)
                             else
                                 .err_ty;
                             if (ga_ty.isError()) {
@@ -31047,7 +31549,6 @@ const HirLowerer = struct {
                                 if (!ga_fl.is_copy) args_all_copy = false;
                                 if (ga_fl.has_drop) args_any_drop = true;
                             }
-                            _ = base_sym;
                             return self.pool.internNominalInstantiation(
                                 base_unw,
                                 resolved_gargs[0..total_garg_len],
@@ -31088,14 +31589,24 @@ const HirLowerer = struct {
             }
         }
         if (type_node.tag == .ref_type and type_node.lhs.tag == .node) {
-            const pointee_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(type_node.lhs.payload));
+            const is_out_ref = self.hasModifierInCst(self.ast_arena.getCstOrigin(type_node_id), .ident, "out");
+            const pointee_ty = self.resolveSimpleTypeAstFallbackWithAllow(
+                NodeIndex.fromInt(type_node.lhs.payload),
+                false,
+                !is_out_ref,
+            );
             if (!pointee_ty.isError()) {
+                if (is_out_ref) return self.pool.internOutRef(pointee_ty) catch .err_ty;
                 const is_mut_ref = self.hasKeywordInCst(self.ast_arena.getCstOrigin(type_node_id), .kw_mut);
                 return self.pool.internRef(pointee_ty, is_mut_ref) catch .err_ty;
             }
         }
         if (type_node.tag == .ptr_type and type_node.lhs.tag == .node) {
-            const pointee_ty = self.resolveSimpleTypeAstFallback(NodeIndex.fromInt(type_node.lhs.payload));
+            const pointee_ty = self.resolveSimpleTypeAstFallbackWithAllow(
+                NodeIndex.fromInt(type_node.lhs.payload),
+                true,
+                true,
+            );
             if (!pointee_ty.isError()) {
                 const is_mut_ptr = self.hasKeywordInCst(self.ast_arena.getCstOrigin(type_node_id), .kw_mut);
                 return self.pool.internRawPtr(pointee_ty, is_mut_ptr) catch .err_ty;
@@ -31185,6 +31696,124 @@ fn isTypeAstTag(tag: AstTag) bool {
         => true,
         else => false,
     };
+}
+
+/// Returns `true` if `kind` is a syntactic type CST subtree kind inside an `.enum_variant` payload.
+fn isTypeCstNodeKind(kind: syntax_arenas.CstNodeKind) bool {
+    return switch (kind) {
+        .prim_type_node,
+        .named_type,
+        .ref_type,
+        .ptr_type,
+        .mode_type,
+        .slice_or_array_type,
+        .tuple_type,
+        .fn_type,
+        .optional_type,
+        .result_type,
+        .reified_type,
+        .bit_field_subwidth_type,
+        .closure_type,
+        .intersect_bound_type,
+        .union_bound_type,
+        => true,
+        else => false,
+    };
+}
+
+/// Counts syntactic tuple payload fields on `var_sym.cst_node` (`1` for `OnePair((i32, i64))`, `2` for `Two(i32, i64)`).
+pub fn countEnumVariantTupleArityFromCst(
+    var_sym: symbol_resolver.SymbolRecord,
+    cst_arena: *const syntax_arenas.LosslessCstArena,
+    tokens: ?*const TokenBuffer,
+) ?usize {
+    if (var_sym.cst_node.isNone() or var_sym.cst_node.asInt() >= cst_arena.countNodes()) return null;
+    const start_idx: usize = var_sym.cst_node.asInt();
+    const root_rec = cst_arena.getNode(var_sym.cst_node);
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    var tuple_field_count: usize = 0;
+    var child_idx: usize = start_idx + 1;
+    while (child_idx < end_idx) {
+        const child_rec = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(child_idx)));
+        const child_size = @max(@as(usize, child_rec.subtree_size), 1);
+        if (child_rec.subtree_size <= 1 and !child_rec.token.isNone()) {
+            if (tokens) |tok_buf| {
+                if (child_rec.token.asInt() < tok_buf.countTokens() and
+                    tok_buf.getToken(child_rec.token).kind == .eq)
+                {
+                    break;
+                }
+            }
+        }
+        if (isTypeCstNodeKind(child_rec.kind)) {
+            tuple_field_count += 1;
+        }
+        child_idx += child_size;
+    }
+    return if (tuple_field_count > 0) tuple_field_count else null;
+}
+
+/// Counts syntactic tuple payload fields after `var_sym.decl_span` in `tokens` when only `TokenBuffer` is available.
+pub fn countEnumVariantTupleArityFromTokens(
+    var_sym: symbol_resolver.SymbolRecord,
+    tokens: *const TokenBuffer,
+) ?usize {
+    const tok_count = tokens.countTokens();
+    var start_tok: u32 = 0;
+    var found_ident = false;
+    while (start_tok < tok_count) : (start_tok += 1) {
+        const tok_rec = tokens.getToken(TokenIndex.fromInt(start_tok));
+        if (tok_rec.byte_offset == var_sym.decl_span.start_byte and
+            @as(u32, tok_rec.byte_len) == (var_sym.decl_span.end_byte -| var_sym.decl_span.start_byte))
+        {
+            found_ident = true;
+            start_tok += 1;
+            break;
+        }
+    }
+    if (!found_ident or start_tok >= tok_count) return null;
+    if (tokens.getToken(TokenIndex.fromInt(start_tok)).kind != .lparen) return null;
+
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var field_count: usize = 0;
+    var has_current_field_tok = false;
+    var cur_tok = start_tok;
+    while (cur_tok < tok_count) : (cur_tok += 1) {
+        const kind = tokens.getToken(TokenIndex.fromInt(cur_tok)).kind;
+        if (kind == .lparen) {
+            if (paren_depth >= 1) has_current_field_tok = true;
+            paren_depth += 1;
+        } else if (kind == .rparen) {
+            if (paren_depth == 1 and bracket_depth == 0 and brace_depth == 0) {
+                if (has_current_field_tok) field_count += 1;
+                break;
+            }
+            paren_depth -|= 1;
+        } else if (kind == .lbracket) {
+            has_current_field_tok = true;
+            bracket_depth += 1;
+        } else if (kind == .rbracket) {
+            bracket_depth -|= 1;
+        } else if (kind == .lbrace) {
+            has_current_field_tok = true;
+            brace_depth += 1;
+        } else if (kind == .rbrace) {
+            brace_depth -|= 1;
+        } else if (kind == .comma and paren_depth == 1 and bracket_depth == 0 and brace_depth == 0) {
+            if (has_current_field_tok) {
+                field_count += 1;
+                has_current_field_tok = false;
+            }
+        } else if (paren_depth >= 1) {
+            has_current_field_tok = true;
+        }
+    }
+    return if (field_count > 0) field_count else null;
 }
 
 /// Parses an integer literal lexeme (`0x`, `0b`, `0o`, `_`, suffixes) into `i128`.

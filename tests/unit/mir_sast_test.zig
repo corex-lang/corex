@@ -91,6 +91,14 @@ fn verifyCleanSast(
         config,
     );
     errdefer bundle.deinit();
+    if (bundle.diagnostics.hasErrors()) {
+        for (bundle.diagnostics.asSlice()) |diag_item| {
+            std.debug.print(
+                "[verifyCleanSast fid={d}] [{s}] {s}\n",
+                .{ file_raw, diag_item.code.asCodeStr(), diag_item.message },
+            );
+        }
+    }
     try std.testing.expect(!bundle.diagnostics.hasErrors());
     return bundle;
 }
@@ -4039,4 +4047,503 @@ test "test_sast_adr31d_subscript_self_index_assign_rhs_before_mut_splice" {
         \\}
     ;
     try expectSastDiagnostic(allocator, 587, held_ref_conflict_src, .{}, .e0305_exclusivity_violation);
+}
+
+test "test_sast_ir09_mut_ref_enum_option_exclusivity_outside_nursery_and_sequential_reborrows" {
+    const allocator = std.testing.allocator;
+
+    // [1] `IR-09`: Matching `slot_ref: &mut Buf?` with `.Some(&payload_ref)` and calling `slot_ref.take()`
+    // while `payload_ref` remains live must be rejected with `E0305`:
+    const mut_ref_take_while_borrowed_src =
+        \\pub struct PayloadBuf {
+        \\    pub count: usize,
+        \\}
+        \\impl PayloadBuf {
+        \\    pub fn len(&self): usize => self.count;
+        \\    pub fn drop(&mut self) {}
+        \\}
+        \\pub fn reject_take_while_payload_borrowed(slot_ref: &mut PayloadBuf?): usize {
+        \\    match slot_ref {
+        \\        .Some(&payload_ref) => {
+        \\            _ = slot_ref.take();
+        \\            return payload_ref.len();
+        \\        },
+        \\        .None => return 0_usize,
+        \\    }
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 588, mut_ref_take_while_borrowed_src, .{}, .e0305_exclusivity_violation);
+
+    // [2] Direct overwrite `slot_ref.* = .None` while `.Some(&payload_ref)` is live must also emit `E0305`:
+    const mut_ref_assign_while_borrowed_src =
+        \\pub struct PayloadBuf {
+        \\    pub count: usize,
+        \\}
+        \\impl PayloadBuf {
+        \\    pub fn len(&self): usize => self.count;
+        \\}
+        \\pub fn reject_assign_while_payload_borrowed(slot_ref: &mut PayloadBuf?): usize {
+        \\    match slot_ref {
+        \\        .Some(&payload_ref) => {
+        \\            slot_ref.* = .None;
+        \\            return payload_ref.len();
+        \\        },
+        \\        .None => return 0_usize,
+        \\    }
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 589, mut_ref_assign_while_borrowed_src, .{}, .e0305_exclusivity_violation);
+
+    // [3] Matching shared `&PayloadBuf?` with `.Some(&mut payload_ref)` must be rejected with `E0446`:
+    const shared_ref_mut_bind_src =
+        \\pub struct PayloadBuf {
+        \\    pub count: usize,
+        \\}
+        \\pub fn reject_mut_bind_on_shared_option(slot_ref: &PayloadBuf?): usize {
+        \\    match slot_ref {
+        \\        .Some(&mut payload_ref) => {
+        \\            payload_ref.count = 9_usize;
+        \\            return payload_ref.count;
+        \\        },
+        \\        .None => return 0_usize,
+        \\    }
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 590, shared_ref_mut_bind_src, .{}, .e0446_invalid_match_ref_enum_binding);
+
+    // [4] Valid sequential reborrow & post-borrow `.take()` on `&mut PayloadBuf?` must pass with zero false positives:
+    const valid_seq_reborrow_src =
+        \\pub struct PayloadBuf {
+        \\    pub count: usize,
+        \\}
+        \\impl PayloadBuf {
+        \\    pub fn len(&self): usize => self.count;
+        \\}
+        \\pub fn accept_sequential_borrow_then_take(slot_ref: &mut PayloadBuf?): usize {
+        \\    let observed: usize = match slot_ref {
+        \\        .Some(&payload_ref) => payload_ref.len(),
+        \\        .None => 0_usize,
+        \\    };
+        \\    _ = slot_ref.take();
+        \\    return observed;
+        \\}
+    ;
+    var seq_bundle = try verifyCleanSast(allocator, 591, valid_seq_reborrow_src, .{});
+    defer seq_bundle.deinit();
+}
+
+test "test_sast_ir10_ir11_place_replace_region_escape_e0306_tls_across_await_and_borrow_cleanup" {
+    const allocator = std.testing.allocator;
+
+    // [1] `IR-10`: Interprocedural `stash_via_replace` (`param_flow_matrix` via `place_replace`) must emit `E0306`:
+    const stash_via_replace_escape_src =
+        \\pub fn stash_via_replace(dst_slot: &mut (&i64)?, src_ref: &i64) {
+        \\    _ = dst_slot.replace(src_ref);
+        \\}
+        \\pub fn escape_inner_ref_via_replace(): i64 {
+        \\    var outer_slot: (&i64)? = .None;
+        \\    {
+        \\        let inner_val: i64 = 77;
+        \\        stash_via_replace(&mut outer_slot, &inner_val);
+        \\    }
+        \\    match outer_slot {
+        \\        .Some(leaked_ref) => return leaked_ref.*,
+        \\        .None => return 0,
+        \\    }
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 592, stash_via_replace_escape_src, .{}, .e0306_region_escape_violation);
+
+    // [2] `IR-11`: `place_replace` storing `@thread_local` pointer across `.await` must emit `E0309`:
+    const tls_replace_across_await_src =
+        \\@thread_local
+        \\extern "C" {
+        \\    pub var TLS_COUNTER: i32;
+        \\}
+        \\async fn async_step(): i32 {
+        \\    return 5;
+        \\}
+        \\pub async fn hold_tls_via_replace_across_await(): i32 {
+        \\    var slot: (*mut i32)? = .None;
+        \\    _ = slot.replace(unsafe { &raw mut TLS_COUNTER });
+        \\    let step_delta = async_step().await;
+        \\    match slot {
+        \\        .Some(tls_ptr) => return unsafe { tls_ptr.* } + step_delta,
+        \\        .None => return step_delta,
+        \\    }
+        \\}
+    ;
+    try expectSastDiagnostic(
+        allocator,
+        593,
+        tls_replace_across_await_src,
+        .{},
+        .e0309_concurrent_exclusivity_or_escape,
+    );
+
+    // [3] `IR-11`: Transient shared borrow in `opt.replace(compute(&opt))` closes cleanly before `place_replace`:
+    const valid_replace_compute_src =
+        \\pub fn compute_next(view: &(i64?)): i64 {
+        \\    match view.* {
+        \\        .Some(cur_val) => return cur_val + 10,
+        \\        .None => return 1,
+        \\    }
+        \\}
+        \\pub fn run_replace_with_shared_compute(): i64 {
+        \\    var opt: i64? = .Some(32);
+        \\    let prev_opt = opt.replace(compute_next(&opt));
+        \\    let prev_val: i64 = match prev_opt {
+        \\        .Some(old_v) => old_v,
+        \\        .None => 0,
+        \\    };
+        \\    let cur_val: i64 = match opt {
+        \\        .Some(new_v) => new_v,
+        \\        .None => 0,
+        \\    };
+        \\    return prev_val * 100 + cur_val;
+        \\}
+    ;
+    var ok_rep_bundle = try verifyCleanSast(allocator, 594, valid_replace_compute_src, .{});
+    defer ok_rep_bundle.deinit();
+
+    var rodata = RodataPool.init(allocator);
+    defer rodata.deinit();
+    var vm_engine = try MirVm.init(
+        allocator,
+        &ok_rep_bundle.interner,
+        &ok_rep_bundle.pool,
+        &ok_rep_bundle.sym_table,
+        &rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer vm_engine.deinit();
+    for (ok_rep_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try vm_engine.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const rep_entry = ok_rep_bundle.mir_module.findBodyByName(
+        &ok_rep_bundle.interner,
+        "run_replace_with_shared_compute",
+    ).?;
+    const rep_eval = try vm_engine.evalBody(rep_entry, &.{});
+    try std.testing.expectEqual(@as(i64, 3242), rep_eval.slot.scalar_i64);
+}
+
+test "test_sast_ir07_ir12_staged_sibling_unwind_drops_linear_e0304_and_hir_block_errdefer" {
+    const allocator = std.testing.allocator;
+
+    // [1] `IR-07`: Non-`Copy` `AutoDrop` sibling evaluated before a failing `?` in tuple & call args drops in LIFO order:
+    const staged_autodrop_unwind_src =
+        \\pub enum StepErr { Boom }
+        \\pub struct TraceGuard {
+        \\    pub tag_id: i64,
+        \\}
+        \\impl TraceGuard {
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(self.tag_id);
+        \\    }
+        \\}
+        \\pub fn mk_guard(tag_id: i64): TraceGuard => TraceGuard { tag_id: tag_id };
+        \\pub fn fallible_int(should_fail: bool): i64 ! StepErr {
+        \\    if should_fail {
+        \\        return .Err(.Boom);
+        \\    }
+        \\    return .Ok(99);
+        \\}
+        \\pub fn consume_guard_and_int(guard_val: own TraceGuard, num: i64): i64 {
+        \\    return guard_val.tag_id + num;
+        \\}
+        \\pub fn unwind_tuple_sibling(should_fail: bool): i64 ! StepErr {
+        \\    let pair = ((bound_g := mk_guard(11)), fallible_int(should_fail)?);
+        \\    return .Ok(pair.0.tag_id + pair.1);
+        \\}
+        \\pub fn unwind_call_sibling(should_fail: bool): i64 ! StepErr {
+        \\    let total = consume_guard_and_int(own mk_guard(22), fallible_int(should_fail)?);
+        \\    return .Ok(total);
+        \\}
+        \\pub fn exercise_staged_unwinds(): i64 {
+        \\    let r1 = match unwind_tuple_sibling(true) {
+        \\        .Ok(val) => val,
+        \\        .Err(_) => 100,
+        \\    };
+        \\    @drop_trace(50);
+        \\    let r2 = match unwind_call_sibling(true) {
+        \\        .Ok(val) => val,
+        \\        .Err(_) => 200,
+        \\    };
+        \\    @drop_trace(60);
+        \\    let r3 = match unwind_call_sibling(false) {
+        \\        .Ok(val) => val,
+        \\        .Err(_) => 0,
+        \\    };
+        \\    return r1 + r2 + r3;
+        \\}
+    ;
+    var stage_bundle = try verifyCleanSast(allocator, 595, staged_autodrop_unwind_src, .{});
+    defer stage_bundle.deinit();
+
+    var stage_rodata = RodataPool.init(allocator);
+    defer stage_rodata.deinit();
+    var stage_vm = try MirVm.init(
+        allocator,
+        &stage_bundle.interner,
+        &stage_bundle.pool,
+        &stage_bundle.sym_table,
+        &stage_rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer stage_vm.deinit();
+    for (stage_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try stage_vm.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const stage_entry = stage_bundle.mir_module.findBodyByName(
+        &stage_bundle.interner,
+        "exercise_staged_unwinds",
+    ).?;
+    const stage_res = try stage_vm.evalBody(stage_entry, &.{});
+    // `100 + 200 + (22 + 99) = 421`:
+    try std.testing.expectEqual(@as(i64, 421), stage_res.slot.scalar_i64);
+    // `11` dropped on tuple `?` unwind before `50`; `22` dropped on call `?` unwind before `60`;
+    // `22` dropped once inside `consume_guard_and_int` on success path:
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 11, 50, 22, 60, 22 },
+        stage_vm.asDropTraceSlice(),
+    );
+
+    // [2] `IR-07`: Staged `@linear` sibling preceding a fallible `?` argument must be rejected with `E0304`:
+    const staged_linear_leak_src =
+        \\@linear
+        \\pub struct Permit {
+        \\    pub id_num: i64,
+        \\}
+        \\pub enum StepErr { Boom }
+        \\pub fn close_permit(p_in: own Permit): i64 {
+        \\    let Permit { id_num } = p_in;
+        \\    return id_num;
+        \\}
+        \\pub fn fallible_int(should_fail: bool): i64 ! StepErr {
+        \\    if should_fail {
+        \\        return .Err(.Boom);
+        \\    }
+        \\    return .Ok(1);
+        \\}
+        \\pub fn leak_linear_across_sibling_try(should_fail: bool): i64 ! StepErr {
+        \\    let pair = (Permit { id_num: 7 }, fallible_int(should_fail)?);
+        \\    return .Ok(close_permit(own pair.0) + pair.1);
+        \\}
+    ;
+    try expectSastDiagnostic(allocator, 596, staged_linear_leak_src, .{}, .e0304_resource_or_memory_leak);
+
+    // [3] `IR-12`: `.hir_block`-wrapped `return .Err(MyErr.Code((code := 400), code + 4))` classifies as `.explicit_err`
+    // and executes `errdefer` (without spurious `W0336` unreachable `errdefer` warning!):
+    const block_wrapped_err_return_src =
+        \\pub enum MyErr {
+        \\    Code(i64, i64),
+        \\}
+        \\pub fn fail_with_walrus_err(should_fail: bool): i64 ! MyErr {
+        \\    errdefer @drop_trace(404);
+        \\    defer @drop_trace(100);
+        \\    if should_fail {
+        \\        return .Err(MyErr.Code((code := 400), code + 4));
+        \\    }
+        \\    return .Ok(77);
+        \\}
+        \\pub fn run_walrus_errdefer_check(): i64 {
+        \\    let a_val = match fail_with_walrus_err(true) {
+        \\        .Ok(ok_v) => ok_v,
+        \\        .Err(err_val) => match err_val {
+        \\            .Code(_, err_c) => err_c,
+        \\        },
+        \\    };
+        \\    @drop_trace(999);
+        \\    let b_val = match fail_with_walrus_err(false) {
+        \\        .Ok(ok_v) => ok_v,
+        \\        .Err(err_val) => match err_val {
+        \\            .Code(_, err_c) => err_c,
+        \\        },
+        \\    };
+        \\    return a_val + b_val;
+        \\}
+    ;
+    var err_blk_bundle = try verifyCleanSast(allocator, 597, block_wrapped_err_return_src, .{});
+    defer err_blk_bundle.deinit();
+    try std.testing.expect(!hasDiagnosticCode(&err_blk_bundle.diagnostics, .w0336_unreachable_errdefer));
+
+    var err_rodata = RodataPool.init(allocator);
+    defer err_rodata.deinit();
+    var err_vm = try MirVm.init(
+        allocator,
+        &err_blk_bundle.interner,
+        &err_blk_bundle.pool,
+        &err_blk_bundle.sym_table,
+        &err_rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer err_vm.deinit();
+    for (err_blk_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try err_vm.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const err_entry = err_blk_bundle.mir_module.findBodyByName(
+        &err_blk_bundle.interner,
+        "run_walrus_errdefer_check",
+    ).?;
+    const err_res = try err_vm.evalBody(err_entry, &.{});
+    try std.testing.expectEqual(@as(i64, 481), err_res.slot.scalar_i64);
+    // On `should_fail == true`: LIFO runs `defer (100)` then `errdefer (404)`; on `false`: only `defer (100)`:
+    try std.testing.expectEqualSlices(
+        i64,
+        &[_]i64{ 100, 404, 999, 100 },
+        err_vm.asDropTraceSlice(),
+    );
+}
+
+test "test_sast_ir04_ir06_mir_vm_single_tuple_variant_arity_and_immutable_str_concat" {
+    const allocator = std.testing.allocator;
+
+    // [1] `IR-06`: Multiple coexisting `f"…"` strings, `Copy` prefix aliases across `$O(N)$` tail growth,
+    // self-concatenation `s = f"{s}{s}"`, and aggregate `.rodata` promotion of `(saved_prefix, full_str)`:
+    const str_concat_src =
+        \\pub comptime fn build_coexisting_and_self_aliased_strs(x_num: i64, y_num: i64): (str, str, str, str) {
+        \\    let first_chain: str = f"alpha={x_num}";
+        \\    let second_chain: str = f"b={y_num}";
+        \\    var growing: str = f"p{x_num}";
+        \\    let saved_prefix: str = growing;
+        \\    growing = f"{growing}-{growing}";
+        \\    return (first_chain, second_chain, saved_prefix, growing);
+        \\}
+    ;
+    var str_bundle = try verifyCleanSast(allocator, 598, str_concat_src, .{});
+    defer str_bundle.deinit();
+
+    var str_rodata = RodataPool.init(allocator);
+    defer str_rodata.deinit();
+    var str_vm = try MirVm.init(
+        allocator,
+        &str_bundle.interner,
+        &str_bundle.pool,
+        &str_bundle.sym_table,
+        &str_rodata,
+        null,
+        null,
+        .{
+            .target_layout = TargetLayout.NATIVE_64,
+            .cst_arena = &str_bundle.cst_arena,
+        },
+    );
+    defer str_vm.deinit();
+    for (str_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try str_vm.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const str_entry = str_bundle.mir_module.findBodyByName(
+        &str_bundle.interner,
+        "build_coexisting_and_self_aliased_strs",
+    ).?;
+    const str_eval = try str_vm.evalBody(str_entry, &[_]RegSlot{
+        .{ .scalar_i64 = 7 },
+        .{ .scalar_i64 = 9 },
+    });
+    const promoted_tup = try str_vm.promoteResultToRodata(str_eval);
+    const tup_blob = str_rodata.getBlob(promoted_tup.payloadIndex()).?;
+    try std.testing.expectEqual(@as(usize, 4), tup_blob.relocs.len);
+    const expected_strs = [4][]const u8{ "alpha=7", "b=9", "p7", "p7-p7" };
+    for (tup_blob.relocs, 0..) |reloc, idx| {
+        const target_blob = str_rodata.getBlob(reloc.target_alloc.payloadIndex()).?;
+        try std.testing.expectEqual(@as(u32, 0), reloc.target_byte_offset);
+        // `internNullTerminated` stores `len + 1` bytes with trailing NUL:
+        try std.testing.expectEqualStrings(expected_strs[idx], target_blob.bytes[0..expected_strs[idx].len]);
+    }
+
+    // [2] `IR-04`: `enum Wrap { OnePair((i32, i64)), Two(i32, i64) }` reports `1` field for `OnePair` and `2` for `Two` in `MirVm`:
+    const one_pair_refl_src =
+        \\pub enum Wrap {
+        \\    OnePair((i32, i64)),
+        \\    Two(i32, i64),
+        \\}
+        \\pub comptime fn check_wrap_variant_field_counts(which_ord: usize): usize {
+        \\    match @type_info[Wrap]().kind {
+        \\        .Enum(info) => return info.variants[which_ord].fields.len(),
+        \\        _ => return 99_usize,
+        \\    }
+        \\}
+    ;
+    var refl_bundle = try verifyCleanSast(allocator, 599, one_pair_refl_src, .{});
+    defer refl_bundle.deinit();
+
+    var refl_rodata = RodataPool.init(allocator);
+    defer refl_rodata.deinit();
+    var refl_vm = try MirVm.init(
+        allocator,
+        &refl_bundle.interner,
+        &refl_bundle.pool,
+        &refl_bundle.sym_table,
+        &refl_rodata,
+        null,
+        null,
+        .{
+            .target_layout = TargetLayout.NATIVE_64,
+            .cst_arena = &refl_bundle.cst_arena,
+        },
+    );
+    defer refl_vm.deinit();
+    for (refl_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try refl_vm.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const refl_entry = refl_bundle.mir_module.findBodyByName(
+        &refl_bundle.interner,
+        "check_wrap_variant_field_counts",
+    ).?;
+    const one_pair_len = try refl_vm.evalBody(refl_entry, &[_]RegSlot{.{ .scalar_u64 = 0 }});
+    const two_len = try refl_vm.evalBody(refl_entry, &[_]RegSlot{.{ .scalar_u64 = 1 }});
+    try std.testing.expectEqual(@as(u64, 1), one_pair_len.slot.scalar_u64);
+    try std.testing.expectEqual(@as(u64, 2), two_len.slot.scalar_u64);
+
+    // [3] `IR-01` & `IR-02`: Unsuffixed `3_000_000_000 as? i32` yields `.None` (no premature `i32` wrap)
+    // and `const OPT_F64: f64? = 42_i32 as? f64` folds to `.Some(42.0)`:
+    const cast_width_src =
+        \\pub const OPT_F64: f64? = 42_i32 as? f64;
+        \\pub fn check_unsuffixed_checked_casts(): i64 {
+        \\    let huge_as_i32: i32? = 3_000_000_000 as? i32;
+        \\    let neg_huge_as_i32: i32? = -5_000_000_000 as? i32;
+        \\    let sat_pos: i32 = 5_000_000_000 as| i32;
+        \\    let score_a: i64 = if huge_as_i32 is .None => 10 else 0;
+        \\    let score_b: i64 = if neg_huge_as_i32 is .None => 20 else 0;
+        \\    let score_c: i64 = if sat_pos == 2_147_483_647_i32 => 30 else 0;
+        \\    let score_d: i64 = match OPT_F64 {
+        \\        .Some(flt_v) => if flt_v == 42.0 => 4 else 0,
+        \\        .None => 0,
+        \\    };
+        \\    return score_a + score_b + score_c + score_d;
+        \\}
+    ;
+    var cast_bundle = try verifyCleanSast(allocator, 600, cast_width_src, .{});
+    defer cast_bundle.deinit();
+
+    var cast_rodata = RodataPool.init(allocator);
+    defer cast_rodata.deinit();
+    var cast_vm = try MirVm.init(
+        allocator,
+        &cast_bundle.interner,
+        &cast_bundle.pool,
+        &cast_bundle.sym_table,
+        &cast_rodata,
+        null,
+        null,
+        .{ .target_layout = TargetLayout.NATIVE_64 },
+    );
+    defer cast_vm.deinit();
+    for (cast_bundle.mir_module.bodies.items) |*body_ptr| {
+        _ = try cast_vm.registerBody(body_ptr, body_ptr.symbol_index);
+    }
+    const cast_entry = cast_bundle.mir_module.findBodyByName(
+        &cast_bundle.interner,
+        "check_unsuffixed_checked_casts",
+    ).?;
+    const cast_eval = try cast_vm.evalBody(cast_entry, &.{});
+    try std.testing.expectEqual(@as(i64, 64), cast_eval.slot.scalar_i64);
 }

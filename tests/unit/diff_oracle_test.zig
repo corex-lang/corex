@@ -2455,3 +2455,86 @@ test "test_diff_oracle_phase114b_slice_get_range_and_get_range_mut_four_tier_reg
     // `mid = [15, 20, 37]` -> `3 * 10 + 15 + 20 + 37 = 102`:
     try std.testing.expectEqual(@as(i64, 102), report.outcomes[0].return_scalar_i64);
 }
+
+test "test_diff_oracle_phase114b_audit_ptr_eq_dyn_fmt_packed_replace_and_unsuffixed_modal_casts" {
+    const allocator = std.testing.allocator;
+    const audit_src =
+        \\trait ScoreView {
+        \\    fn read_score(&self): i32;
+        \\}
+        \\
+        \\struct UnitTagA;
+        \\struct UnitTagB;
+        \\
+        \\impl ScoreView for UnitTagA {
+        \\    fn read_score(&self): i32 => 10;
+        \\}
+        \\
+        \\impl ScoreView for UnitTagB {
+        \\    fn read_score(&self): i32 => 20;
+        \\}
+        \\
+        \\@repr(C, packed: true)
+        \\struct PackedSlot {
+        \\    head_word: u32,
+        \\    maybe_num: u8?,
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    // [1] `@ptr_eq` fat-slice length & empty-slice identity parity (`CG-01`):
+        \\    let bytes: [u8; 4] = [1, 2, 3, 4];
+        \\    let slice_short: &[u8] = bytes[0..1];
+        \\    let slice_long: &[u8] = bytes[0..2];
+        \\    let empty_a: &[u8] = bytes[0..0];
+        \\    let empty_b: &[u8] = bytes[2..2];
+        \\    if @ptr_eq(slice_short, slice_long) { return -10; }
+        \\    if not @ptr_eq(empty_a, empty_b) { return -11; }
+        \\
+        \\    // [2] `&dyn Trait` vtable `@ptr_eq` & `f"{d:p}"` C99/LLVM parity (`CG-01`, `CG-02`):
+        \\    let tag_a = UnitTagA;
+        \\    let tag_b = UnitTagB;
+        \\    let dyn_a1: &dyn ScoreView = &tag_a;
+        \\    let dyn_a2: &dyn ScoreView = &tag_a;
+        \\    let dyn_b: &dyn ScoreView = &tag_b;
+        \\    if not @ptr_eq(dyn_a1, dyn_a2) { return -12; }
+        \\    if @ptr_eq(dyn_a1, dyn_b) { return -13; }
+        \\    let dyn_ptr_args: FmtArgs = f"{dyn_a1:p}";
+        \\    _ = dyn_ptr_args;
+        \\
+        \\    // [3] `@repr(C, packed: true)` field `take()` / `replace()` without unaligned C99 UB (`CG-05`):
+        \\    var packed_val = PackedSlot { head_word: 7_u32, maybe_num: .Some(33_u8) };
+        \\    let prev_taken = packed_val.maybe_num.take() orelse 0_u8;
+        \\    let prev_none = packed_val.maybe_num.replace(44_u8);
+        \\    let final_taken = packed_val.maybe_num.take() orelse 0_u8;
+        \\    if prev_none is .Some(_) { return -15; }
+        \\
+        \\    // [4] Unsuffixed >32-bit literals in `as|` / `as?` & lossless non-int `as?` (`IR-01`, `F-03`):
+        \\    let sat_wide: u32 = 3_000_000_000 as| u32;
+        \\    let chk_over: u32? = 5_000_000_000 as? u32;
+        \\    if sat_wide != 3_000_000_000_u32 or chk_over is .Some(_) { return -16; }
+        \\
+        \\    return (prev_taken as i32) + (final_taken as i32) + dyn_a1.read_score() + dyn_b.read_score();
+        \\}
+    ;
+
+    var diag_sink = corex.DiagnosticSink.init(allocator);
+    defer diag_sink.deinit();
+    var report = corex.runFourTierDiffOracle(
+        allocator,
+        audit_src,
+        .{ .io = std.testing.io, .diagnostic_sink = &diag_sink },
+    ) catch |err| {
+        for (diag_sink.asSlice()) |diag_item| {
+            std.debug.print(
+                "[diff_oracle_audit] [{s}] {s}\n",
+                .{ diag_item.code.asCodeStr(), diag_item.message },
+            );
+        }
+        return err;
+    };
+    defer report.deinit(allocator);
+    try std.testing.expect(report.is_all_matching);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    // `33 + 44 + 10 + 20 = 107`:
+    try std.testing.expectEqual(@as(i64, 107), report.outcomes[0].return_scalar_i64);
+}

@@ -3755,6 +3755,106 @@ const MirLowerer = struct {
         try self.markStorageInitAtDepth(local_id, self.scope_depth, tok);
     }
 
+    /// Temporary stack slot holding an evaluated non-`Copy` argument/element across later sibling evaluations (`IR-07`).
+    const StagedOwnedTemp = struct {
+        /// Argument or element index in the caller's lowered operand array.
+        slot_index: usize,
+        /// Allocated temporary `LocalId` registered in `storage_locals`.
+        local_id: LocalId,
+        /// Root `PlaceId` (`proj_len == 0`) for `local_id`.
+        place_id: PlaceId,
+        /// Concrete `TypeId` of the staged non-`Copy` value.
+        val_ty: TypeId,
+        /// Originating `TokenIndex` of the staged sub-expression.
+        origin_tok: TokenIndex,
+    };
+
+    /// Returns `true` when `val_ty` is non-`Copy` (`AutoDrop` or `@linear`) and must be staged across sibling evaluations.
+    fn shouldStageMovedSiblingValue(self: *const MirLowerer, val_ty: TypeId) bool {
+        return !val_ty.isError() and
+            type_system.classifyOwnershipTier(self.pool, self.sym_table, val_ty) != .copy_tier;
+    }
+
+    /// Spills an evaluated non-`Copy` SSA `moved_val` into an initialized temporary stack local so early `?` unwinds drop/check it.
+    fn stageMovedSiblingValue(
+        self: *MirLowerer,
+        slot_index: usize,
+        moved_val: MirValueId,
+        val_ty: TypeId,
+        origin_tok: TokenIndex,
+        staged_list: *std.ArrayListUnmanaged(StagedOwnedTemp),
+    ) !void {
+        const stage_lid = try self.allocTempLocal(val_ty, origin_tok, true, false);
+        const stage_place = try self.makePlace(stage_lid, &.{});
+        try self.markStorageInit(stage_lid, origin_tok);
+        _ = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .place_store,
+            .flags = .{ .has_side_effects = true, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .operands = .{ .lhs = stage_place.asInt(), .rhs = moved_val.asInt() },
+        }, origin_tok);
+        try staged_list.append(self.allocator, .{
+            .slot_index = slot_index,
+            .local_id = stage_lid,
+            .place_id = stage_place,
+            .val_ty = val_ty,
+            .origin_tok = origin_tok,
+        });
+    }
+
+    /// Prunes staged temporary locals from `self.storage_locals` after an unconditionally diverging sibling terminated `cur_bb`.
+    fn discardStagedLocalsOnDivergence(self: *MirLowerer, staged_items: []const StagedOwnedTemp) void {
+        var rev_idx = staged_items.len;
+        while (rev_idx > 0) {
+            rev_idx -= 1;
+            const target_lid = staged_items[rev_idx].local_id;
+            var scan_idx = self.storage_locals.items.len;
+            while (scan_idx > 0) {
+                scan_idx -= 1;
+                if (self.storage_locals.items[scan_idx].local_id == target_lid) {
+                    _ = self.storage_locals.orderedRemove(scan_idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reloads all staged non-`Copy` values via `loadPlaceValue(…, true)` and emits reverse-LIFO `ghost_storage_deinit`.
+    fn reloadAndDeinitStagedValues(
+        self: *MirLowerer,
+        staged_items: []const StagedOwnedTemp,
+        out_words: []u32,
+    ) !void {
+        for (staged_items) |staged| {
+            const reloaded_val = try self.loadPlaceValue(
+                staged.place_id,
+                staged.val_ty,
+                staged.origin_tok,
+                true,
+            );
+            out_words[staged.slot_index] = reloaded_val.asInt();
+        }
+        var rev_idx = staged_items.len;
+        while (rev_idx > 0) {
+            rev_idx -= 1;
+            const staged = staged_items[rev_idx];
+            _ = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .ghost_storage_deinit,
+                .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                .type_id = .unit_ty,
+                .operands = .{ .lhs = staged.local_id.asInt(), .rhs = 0 },
+            }, staged.origin_tok);
+            var scan_idx = self.storage_locals.items.len;
+            while (scan_idx > 0) {
+                scan_idx -= 1;
+                if (self.storage_locals.items[scan_idx].local_id == staged.local_id) {
+                    _ = self.storage_locals.orderedRemove(scan_idx);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Emits `ghost_storage_deinit` in reverse LIFO order for `storage_locals[from_floor .. to_ceil]`.
     fn emitStorageDeinitsInRange(
         self: *MirLowerer,
@@ -7089,6 +7189,8 @@ const MirLowerer = struct {
         defer call_borrows.deinit(self.allocator);
         var set_places: std.ArrayListUnmanaged(PlaceId) = .empty;
         defer set_places.deinit(self.allocator);
+        var staged_sink_args: std.ArrayListUnmanaged(StagedOwnedTemp) = .empty;
+        defer staged_sink_args.deinit(self.allocator);
 
         // [1] Evaluate arguments strictly left-to-right (`DR-02` Deliverable 2 §2):
         for (raw_args, 0..) |raw_arg, arg_i| {
@@ -7120,6 +7222,7 @@ const MirLowerer = struct {
                             });
                             try arg_words.append(self.allocator, loaded_val.asInt());
                             if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                                self.discardStagedLocalsOnDivergence(staged_sink_args.items);
                                 self.active_expr_borrows.items.len = call_expr_borrow_floor;
                                 return self.ssa.emitDefaultScalarInBlock(.fromInt(0), call_node.type_id);
                             }
@@ -7131,7 +7234,29 @@ const MirLowerer = struct {
                 },
                 .sink_mode => {
                     const moved_val = try self.lowerRValue(inner_hir);
+                    const slot_idx = arg_words.items.len;
                     try arg_words.append(self.allocator, moved_val.asInt());
+                    if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                        self.discardStagedLocalsOnDivergence(staged_sink_args.items);
+                        self.active_expr_borrows.items.len = call_expr_borrow_floor;
+                        return self.ssa.emitDefaultScalarInBlock(.fromInt(0), call_node.type_id);
+                    }
+                    const inner_node = if (!inner_hir.isNone())
+                        self.hir_store.getNode(inner_hir)
+                    else
+                        call_node;
+                    const has_subsequent_eval = arg_i + 1 < raw_args.len or callee_node.tag != .hir_global_ref;
+                    if (has_subsequent_eval and self.shouldStageMovedSiblingValue(inner_node.type_id)) {
+                        const arg_tok = if (!inner_node.origin_token.isNone()) inner_node.origin_token else tok;
+                        try self.stageMovedSiblingValue(
+                            slot_idx,
+                            moved_val,
+                            inner_node.type_id,
+                            arg_tok,
+                            &staged_sink_args,
+                        );
+                    }
+                    continue;
                 },
                 .inout_mode => {
                     const arg_place = try self.lowerMutPlace(inner_hir);
@@ -7152,6 +7277,7 @@ const MirLowerer = struct {
                 },
             }
             if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                self.discardStagedLocalsOnDivergence(staged_sink_args.items);
                 self.active_expr_borrows.items.len = call_expr_borrow_floor;
                 return self.ssa.emitDefaultScalarInBlock(.fromInt(0), call_node.type_id);
             }
@@ -7160,8 +7286,12 @@ const MirLowerer = struct {
         // [2] Evaluate callee AFTER all arguments (`DR-02` Post-Argument Callee Evaluation):
         const callee_val = try self.lowerRValue(callee_hir);
         if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+            self.discardStagedLocalsOnDivergence(staged_sink_args.items);
             self.active_expr_borrows.items.len = call_expr_borrow_floor;
             return self.ssa.emitDefaultScalarInBlock(.fromInt(0), call_node.type_id);
+        }
+        if (staged_sink_args.items.len > 0) {
+            try self.reloadAndDeinitStagedValues(staged_sink_args.items, arg_words.items);
         }
 
         // [2b] Open call-scoped Ghost tokens at the top of the Ghost stack right before `.call`:
@@ -7326,8 +7456,25 @@ const MirLowerer = struct {
             }
             const dst_hir = HirIndex.fromInt(self.hir_store.extra_data.items[val_start]);
             const new_val_hir = HirIndex.fromInt(self.hir_store.extra_data.items[val_start + 1]);
+            const new_val_borrow_floor = self.active_expr_borrows.items.len;
             const new_val = try self.lowerRValue(new_val_hir);
+            if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                self.active_expr_borrows.items.len = new_val_borrow_floor;
+                return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
+            }
+            const new_val_ty = if (!new_val_hir.isNone())
+                self.hir_store.getNode(new_val_hir).type_id
+            else
+                node.type_id;
+            if (!self.hasTypeRegions(new_val_ty)) {
+                try self.popAndCloseBorrowsTo(new_val_borrow_floor, tok);
+            }
+            const dst_borrow_floor = self.active_expr_borrows.items.len;
             const dst_place = try self.lowerMutPlace(dst_hir);
+            if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                self.active_expr_borrows.items.len = new_val_borrow_floor;
+                return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
+            }
             const mut_tok = try self.emitGhostOpen(.ghost_access_inout, dst_place, .scoped_projection, tok);
             const replaced_val = try self.ssa.emitInst(self.cur_bb, .{
                 .op = .intrinsic_op,
@@ -7337,6 +7484,9 @@ const MirLowerer = struct {
                 .operands = .{ .lhs = dst_place.asInt(), .rhs = new_val.asInt() },
             }, tok);
             try self.emitGhostEnd(mut_tok, tok);
+            if (!self.hasTypeRegions(node.type_id)) {
+                try self.popAndCloseBorrowsTo(dst_borrow_floor, tok);
+            }
             return replaced_val;
         }
         const is_async_future_make = is_internal_intr and
@@ -8046,8 +8196,34 @@ const MirLowerer = struct {
                 const raw_elems = self.hir_store.getLenPrefixedExtra(node.data.rhs);
                 var elem_vals = try self.allocator.alloc(u32, raw_elems.len);
                 defer self.allocator.free(elem_vals);
+                var staged_elems: std.ArrayListUnmanaged(StagedOwnedTemp) = .empty;
+                defer staged_elems.deinit(self.allocator);
+                const construct_borrow_floor = self.active_expr_borrows.items.len;
                 for (raw_elems, 0..) |raw_elem, i| {
-                    elem_vals[i] = (try self.lowerRValue(HirIndex.fromInt(raw_elem))).asInt();
+                    const elem_hir = HirIndex.fromInt(raw_elem);
+                    const lowered_elem = try self.lowerRValue(elem_hir);
+                    elem_vals[i] = lowered_elem.asInt();
+                    if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                        self.discardStagedLocalsOnDivergence(staged_elems.items);
+                        self.active_expr_borrows.items.len = construct_borrow_floor;
+                        return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
+                    }
+                    if (ckind != .str_interp and i + 1 < raw_elems.len and !elem_hir.isNone()) {
+                        const elem_node = self.hir_store.getNode(elem_hir);
+                        if (self.shouldStageMovedSiblingValue(elem_node.type_id)) {
+                            const elem_tok = if (!elem_node.origin_token.isNone()) elem_node.origin_token else tok;
+                            try self.stageMovedSiblingValue(
+                                i,
+                                lowered_elem,
+                                elem_node.type_id,
+                                elem_tok,
+                                &staged_elems,
+                            );
+                        }
+                    }
+                }
+                if (staged_elems.items.len > 0) {
+                    try self.reloadAndDeinitStagedValues(staged_elems.items, elem_vals);
                 }
                 const extra_start: u32 = @intCast(self.body.extra_args.items.len);
                 try self.body.extra_args.appendSlice(self.body.allocator, elem_vals);
@@ -8074,8 +8250,34 @@ const MirLowerer = struct {
                 const raw_elems = self.hir_store.getLenPrefixedExtra(node.data.rhs);
                 var elem_vals = try self.allocator.alloc(u32, raw_elems.len);
                 defer self.allocator.free(elem_vals);
+                var staged_elems: std.ArrayListUnmanaged(StagedOwnedTemp) = .empty;
+                defer staged_elems.deinit(self.allocator);
+                const construct_borrow_floor = self.active_expr_borrows.items.len;
                 for (raw_elems, 0..) |raw_elem, i| {
-                    elem_vals[i] = (try self.lowerRValue(HirIndex.fromInt(raw_elem))).asInt();
+                    const elem_hir = HirIndex.fromInt(raw_elem);
+                    const lowered_elem = try self.lowerRValue(elem_hir);
+                    elem_vals[i] = lowered_elem.asInt();
+                    if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                        self.discardStagedLocalsOnDivergence(staged_elems.items);
+                        self.active_expr_borrows.items.len = construct_borrow_floor;
+                        return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
+                    }
+                    if (i + 1 < raw_elems.len and !elem_hir.isNone()) {
+                        const elem_node = self.hir_store.getNode(elem_hir);
+                        if (self.shouldStageMovedSiblingValue(elem_node.type_id)) {
+                            const elem_tok = if (!elem_node.origin_token.isNone()) elem_node.origin_token else tok;
+                            try self.stageMovedSiblingValue(
+                                i,
+                                lowered_elem,
+                                elem_node.type_id,
+                                elem_tok,
+                                &staged_elems,
+                            );
+                        }
+                    }
+                }
+                if (staged_elems.items.len > 0) {
+                    try self.reloadAndDeinitStagedValues(staged_elems.items, elem_vals);
                 }
                 const extra_start: u32 = @intCast(self.body.extra_args.items.len);
                 try self.body.extra_args.appendSlice(self.body.allocator, elem_vals);

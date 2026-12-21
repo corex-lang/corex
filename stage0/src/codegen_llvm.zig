@@ -1694,7 +1694,7 @@ fn resolveFnBodyIdxFromValueLlvm(
 ) ?u32 {
     var cur_raw = raw_val;
     var step: u8 = 0;
-    while (step < 8 and cur_raw < body_ptr.insts.len) : (step += 1) {
+    while (step < 16 and cur_raw < body_ptr.insts.len) : (step += 1) {
         const cand_inst = body_ptr.insts.get(cur_raw);
         if (cand_inst.op == .copy_val) {
             cur_raw = cand_inst.operands.lhs;
@@ -13151,6 +13151,7 @@ fn emitMirInstLlvm(
                 src_ty == .str_ty or
                 src_ty == .bencher_ty or
                 src_node.tag == .soa_slice_ty or
+                src_node.tag == .dyn_trait_ty or
                 emitter.input.pool.isSliceRefType(src_ty) or
                 emitter.input.pool.isDynTraitPointee(src_ty))
             {
@@ -13222,6 +13223,7 @@ fn emitMirInstLlvm(
                 } else if (agg_node.tag == .slice_ty or
                     agg_ty == .str_ty or
                     agg_node.tag == .soa_slice_ty or
+                    agg_node.tag == .dyn_trait_ty or
                     emitter.input.pool.isSliceRefType(agg_ty) or
                     emitter.input.pool.isDynTraitPointee(agg_ty))
                 {
@@ -13557,6 +13559,10 @@ fn emitMirInstLlvm(
         },
 
         .fn_addr => {
+            if (try isZeroSizedType(emitter, inst.type_id)) {
+                try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
+                return;
+            }
             const def_id = DefId.fromInt(inst.operands.lhs);
             const sym_idx = SymbolIndex.fromInt(inst.operands.rhs);
             if (resolveBodyIndex(emitter, def_id, sym_idx)) |target_b| {
@@ -22836,50 +22842,97 @@ fn emitStd01IntrinsicOpLlvm(
             const lhs_ty = try unwrapTransparentType(emitter, body.getInst(MirValueId.fromInt(args[0])).type_id);
             const rhs_ty = try unwrapTransparentType(emitter, body.getInst(MirValueId.fromInt(args[1])).type_id);
             const t_id = state.nextTmp();
-            const lhs_ptr_ssa = blk_lp: {
-                if (emitter.input.pool.isDynTraitPointee(lhs_ty)) {
-                    try state.print("  %_peq_lp_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n", .{ t_id, args[0] });
-                    break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_peq_lp_{d}", .{t_id});
-                }
-                if (lhs_ty == .str_ty or
-                    (!lhs_ty.isPrimitiveOrSentinel() and
-                        (emitter.input.pool.getNode(lhs_ty).tag == .slice_ty or
-                            emitter.input.pool.getNode(lhs_ty).tag == .soa_slice_ty or
-                            emitter.input.pool.isSliceRefType(lhs_ty))))
-                {
-                    const sl_ty = try formatSliceLlvmStructType(emitter, lhs_ty);
-                    defer emitter.allocator.free(sl_ty);
-                    try state.print("  %_peq_lp_{d} = extractvalue {s} %_v_{d}, 0\n", .{ t_id, sl_ty, args[0] });
-                    break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_peq_lp_{d}", .{t_id});
-                }
-                break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[0]});
-            };
-            defer emitter.allocator.free(lhs_ptr_ssa);
 
-            const rhs_ptr_ssa = blk_rp: {
-                if (emitter.input.pool.isDynTraitPointee(rhs_ty)) {
-                    try state.print("  %_peq_rp_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n", .{ t_id, args[1] });
-                    break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_peq_rp_{d}", .{t_id});
-                }
-                if (rhs_ty == .str_ty or
-                    (!rhs_ty.isPrimitiveOrSentinel() and
-                        (emitter.input.pool.getNode(rhs_ty).tag == .slice_ty or
-                            emitter.input.pool.getNode(rhs_ty).tag == .soa_slice_ty or
-                            emitter.input.pool.isSliceRefType(rhs_ty))))
-                {
-                    const sl_ty = try formatSliceLlvmStructType(emitter, rhs_ty);
-                    defer emitter.allocator.free(sl_ty);
-                    try state.print("  %_peq_rp_{d} = extractvalue {s} %_v_{d}, 0\n", .{ t_id, sl_ty, args[1] });
-                    break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_peq_rp_{d}", .{t_id});
-                }
-                break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[1]});
-            };
-            defer emitter.allocator.free(rhs_ptr_ssa);
+            const lhs_is_dyn = emitter.input.pool.isDynTraitPointee(lhs_ty) or
+                (!lhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(lhs_ty).tag == .dyn_trait_ty);
+            const rhs_is_dyn = emitter.input.pool.isDynTraitPointee(rhs_ty) or
+                (!rhs_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(rhs_ty).tag == .dyn_trait_ty);
 
-            try state.print(
-                "  %_v_{d} = icmp eq ptr {s}, {s}\n",
-                .{ dst_raw, lhs_ptr_ssa, rhs_ptr_ssa },
-            );
+            const lhs_is_slice = lhs_ty == .str_ty or
+                (!lhs_ty.isPrimitiveOrSentinel() and
+                    (emitter.input.pool.getNode(lhs_ty).tag == .slice_ty or
+                        emitter.input.pool.getNode(lhs_ty).tag == .soa_slice_ty or
+                        emitter.input.pool.isSliceRefType(lhs_ty)));
+            const rhs_is_slice = rhs_ty == .str_ty or
+                (!rhs_ty.isPrimitiveOrSentinel() and
+                    (emitter.input.pool.getNode(rhs_ty).tag == .slice_ty or
+                        emitter.input.pool.getNode(rhs_ty).tag == .soa_slice_ty or
+                        emitter.input.pool.isSliceRefType(rhs_ty)));
+
+            if (lhs_is_slice and rhs_is_slice) {
+                const lhs_sl_ty = try formatSliceLlvmStructType(emitter, lhs_ty);
+                defer emitter.allocator.free(lhs_sl_ty);
+                const rhs_sl_ty = try formatSliceLlvmStructType(emitter, rhs_ty);
+                defer emitter.allocator.free(rhs_sl_ty);
+                try state.print(
+                    "  %_peq_lp_{d} = extractvalue {s} %_v_{d}, 0\n" ++
+                        "  %_peq_ll_{d} = extractvalue {s} %_v_{d}, 1\n" ++
+                        "  %_peq_rp_{d} = extractvalue {s} %_v_{d}, 0\n" ++
+                        "  %_peq_rl_{d} = extractvalue {s} %_v_{d}, 1\n" ++
+                        "  %_peq_leq_{d} = icmp eq {s} %_peq_ll_{d}, %_peq_rl_{d}\n" ++
+                        "  %_peq_lz_{d} = icmp eq {s} %_peq_ll_{d}, 0\n" ++
+                        "  %_peq_peq_{d} = icmp eq ptr %_peq_lp_{d}, %_peq_rp_{d}\n" ++
+                        "  %_peq_por_{d} = select i1 %_peq_lz_{d}, i1 true, i1 %_peq_peq_{d}\n" ++
+                        "  %_v_{d} = select i1 %_peq_leq_{d}, i1 %_peq_por_{d}, i1 false\n",
+                    .{
+                        t_id,    lhs_sl_ty, args[0], t_id,    lhs_sl_ty, args[0],
+                        t_id,    rhs_sl_ty, args[1], t_id,    rhs_sl_ty, args[1],
+                        t_id,    ptr_int,   t_id,    t_id,    t_id,      ptr_int,
+                        t_id,    t_id,      t_id,    t_id,    t_id,      t_id,
+                        t_id,    dst_raw,   t_id,    t_id,
+                    },
+                );
+            } else if (lhs_is_dyn and rhs_is_dyn) {
+                try state.print(
+                    "  %_peq_ld_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n" ++
+                        "  %_peq_lv_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 1\n" ++
+                        "  %_peq_rd_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n" ++
+                        "  %_peq_rv_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 1\n" ++
+                        "  %_peq_deq_{d} = icmp eq ptr %_peq_ld_{d}, %_peq_rd_{d}\n" ++
+                        "  %_peq_veq_{d} = icmp eq ptr %_peq_lv_{d}, %_peq_rv_{d}\n" ++
+                        "  %_v_{d} = select i1 %_peq_deq_{d}, i1 %_peq_veq_{d}, i1 false\n",
+                    .{
+                        t_id,    args[0], t_id, args[0], t_id, args[1], t_id, args[1],
+                        t_id,    t_id,    t_id, t_id,    t_id, t_id,    dst_raw,
+                        t_id,    t_id,
+                    },
+                );
+            } else {
+                const lhs_ptr_ssa = blk_lp: {
+                    if (lhs_is_dyn) {
+                        try state.print("  %_peq_lp_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n", .{ t_id, args[0] });
+                        break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_peq_lp_{d}", .{t_id});
+                    }
+                    if (lhs_is_slice) {
+                        const sl_ty = try formatSliceLlvmStructType(emitter, lhs_ty);
+                        defer emitter.allocator.free(sl_ty);
+                        try state.print("  %_peq_lp_{d} = extractvalue {s} %_v_{d}, 0\n", .{ t_id, sl_ty, args[0] });
+                        break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_peq_lp_{d}", .{t_id});
+                    }
+                    break :blk_lp try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[0]});
+                };
+                defer emitter.allocator.free(lhs_ptr_ssa);
+
+                const rhs_ptr_ssa = blk_rp: {
+                    if (rhs_is_dyn) {
+                        try state.print("  %_peq_rp_{d} = extractvalue {{ ptr, ptr }} %_v_{d}, 0\n", .{ t_id, args[1] });
+                        break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_peq_rp_{d}", .{t_id});
+                    }
+                    if (rhs_is_slice) {
+                        const sl_ty = try formatSliceLlvmStructType(emitter, rhs_ty);
+                        defer emitter.allocator.free(sl_ty);
+                        try state.print("  %_peq_rp_{d} = extractvalue {s} %_v_{d}, 0\n", .{ t_id, sl_ty, args[1] });
+                        break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_peq_rp_{d}", .{t_id});
+                    }
+                    break :blk_rp try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[1]});
+                };
+                defer emitter.allocator.free(rhs_ptr_ssa);
+
+                try state.print(
+                    "  %_v_{d} = icmp eq ptr {s}, {s}\n",
+                    .{ dst_raw, lhs_ptr_ssa, rhs_ptr_ssa },
+                );
+            }
         },
         .simd_store_unaligned => {
             if (args.len >= 2) {
@@ -23091,9 +23144,13 @@ fn emitStd01IntrinsicOpLlvm(
             defer emitter.allocator.free(word_idx_ssa);
             try state.print(
                 "  %_dcl_fp_{d} = getelementptr inbounds ptr, ptr %_dcl_vt_{d}, {s} {s}\n" ++
-                    "  %_dcl_fn_{d} = load ptr, ptr %_dcl_fp_{d}, align {d}\n",
-                .{ t_id, t_id, ptr_int, word_idx_ssa, t_id, t_id, ptr_bytes },
+                    "  %_dcl_fn_{d} = load ptr, ptr %_dcl_fp_{d}, align {d}\n" ++
+                    "  %_dcl_null_{d} = icmp eq ptr %_dcl_fn_{d}, null\n",
+                .{ t_id, t_id, ptr_int, word_idx_ssa, t_id, t_id, ptr_bytes, t_id, t_id },
             );
+            const null_cond_ssa = try std.fmt.allocPrint(emitter.allocator, "%_dcl_null_{d}", .{t_id});
+            defer emitter.allocator.free(null_cond_ssa);
+            try emitInlineTrapIfTrue(emitter, state, null_cond_ssa, 2);
 
             const extra_arg_count = args.len - 2;
             const total_arity = 1 + extra_arg_count;

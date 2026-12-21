@@ -2519,7 +2519,8 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "atomic_cmpxchg",
         HoverDocSpec{
-            .signature = "@atomic_cmpxchg[T](ptr: *mut T, expected: T, desired: T, ok_ord: MemoryOrder, fail_ord: MemoryOrder): (T, bool)",
+            .signature = "@atomic_cmpxchg[T](ptr: *mut T, expected: T, desired: T, " ++
+                "ok_ord: MemoryOrder, fail_ord: MemoryOrder, is_weak: bool = false): (T, bool)",
             .summary = "Atomically compares `ptr.*` with `expected`, stores `desired` if equal, and returns `(prev, swapped)`. Requires `unsafe`.",
         },
     },
@@ -5733,6 +5734,15 @@ fn resolveInterpHoleWalrusBinderSpan(
     sym_name: []const u8,
 ) ?Span {
     if (sym_name.len == 0) return null;
+    for (hole.tokens) |hole_tok| {
+        if (!hole_tok.is_decl or !isUserIdentifierToken(hole_tok.kind)) continue;
+        const tok_start = fmt_tok_base +| hole_tok.rel_byte;
+        const tok_end = tok_start +| @as(u32, hole_tok.byte_len);
+        if (tok_end > src.len or tok_start >= tok_end) continue;
+        if (std.mem.eql(u8, src[tok_start..tok_end], sym_name)) {
+            return Span.init(file_id, tok_start, tok_end);
+        }
+    }
     for (hole.tokens, 0..) |hole_tok, idx_in_hole| {
         if (!isUserIdentifierToken(hole_tok.kind)) continue;
         if (idx_in_hole + 1 >= hole.tokens.len) continue;
@@ -5746,11 +5756,31 @@ fn resolveInterpHoleWalrusBinderSpan(
 
         if (next_kind == .colon) {
             var has_following_walrus = false;
+            var bracket_depth: u32 = 0;
+            var paren_depth: u32 = 0;
             var scan_i = idx_in_hole + 2;
             while (scan_i < hole.tokens.len) : (scan_i += 1) {
-                if (hole.tokens[scan_i].kind == .colon_eq) {
-                    has_following_walrus = true;
-                    break;
+                switch (hole.tokens[scan_i].kind) {
+                    .lbracket => bracket_depth += 1,
+                    .rbracket => {
+                        if (bracket_depth == 0) break;
+                        bracket_depth -= 1;
+                    },
+                    .lparen => paren_depth += 1,
+                    .rparen => {
+                        if (paren_depth == 0) break;
+                        paren_depth -= 1;
+                    },
+                    .colon_eq => {
+                        if (bracket_depth == 0 and paren_depth == 0) {
+                            has_following_walrus = true;
+                            break;
+                        }
+                    },
+                    .comma, .semi, .lbrace, .rbrace => {
+                        if (bracket_depth == 0 and paren_depth == 0) break;
+                    },
+                    else => {},
                 }
             }
             if (!has_following_walrus) continue;
@@ -5795,22 +5825,45 @@ fn rebaseInterpHoleUnusedDiagnosticIfNeeded(
             const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
 
             for (interp_kv.value_ptr.holes) |hole| {
-                const sub_tables = hole.sub_tables orelse continue;
+                var direct_decl_span: ?Span = null;
                 var has_matching_unused_sym = false;
-                for (sub_tables.node_symbols) |sub_sym_idx| {
-                    if (sub_sym_idx.isNone() or sub_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
-                    const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
-                    if ((sub_sym.kind == .local_let_sym or sub_sym.kind == .local_var_sym) and
-                        std.mem.eql(u8, sub_sym.name_text, sym_name) and
-                        (diag_ptr.code == .w0405_unused_mut_binding or !sub_sym.flags.is_used))
+                for (hole.tokens) |htok| {
+                    if (!htok.is_decl or htok.symbol_index.isNone() or
+                        htok.symbol_index.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                    const decl_sym = session.db.symbol_table.getSymbol(htok.symbol_index).*;
+                    if ((decl_sym.kind == .local_let_sym or decl_sym.kind == .local_var_sym) and
+                        std.mem.eql(u8, decl_sym.name_text, sym_name) and
+                        (diag_ptr.code == .w0405_unused_mut_binding or !decl_sym.flags.is_used))
                     {
                         has_matching_unused_sym = true;
-                        break;
+                        const tok_start = fmt_tok_base +| htok.rel_byte;
+                        const tok_end = tok_start +| @as(u32, htok.byte_len);
+                        if (tok_end <= src.len and tok_start < tok_end and
+                            std.mem.eql(u8, src[tok_start..tok_end], sym_name))
+                        {
+                            direct_decl_span = Span.init(file_id, tok_start, tok_end);
+                            break;
+                        }
+                    }
+                }
+                if (!has_matching_unused_sym) {
+                    if (hole.sub_tables) |sub_tables| {
+                        for (sub_tables.node_symbols) |sub_sym_idx| {
+                            if (sub_sym_idx.isNone() or sub_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                            const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
+                            if ((sub_sym.kind == .local_let_sym or sub_sym.kind == .local_var_sym) and
+                                std.mem.eql(u8, sub_sym.name_text, sym_name) and
+                                (diag_ptr.code == .w0405_unused_mut_binding or !sub_sym.flags.is_used))
+                            {
+                                has_matching_unused_sym = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 if (!has_matching_unused_sym) continue;
 
-                const rebased_span = resolveInterpHoleWalrusBinderSpan(
+                const rebased_span = direct_decl_span orelse resolveInterpHoleWalrusBinderSpan(
                     file_id,
                     src,
                     fmt_tok_base,
@@ -6079,7 +6132,7 @@ fn collectUnusedBinderRangesJson(
             );
         }
 
-        // Also inspect `SW-035` `f"…"` interpolation hole `:=` bindings (`hole.sub_tables`):
+        // Also inspect `SW-035` `f"…"` interpolation hole `:=` / binder declarations (`htok.is_decl` & `hole.sub_tables`):
         var interp_it = side_tables.string_interps.iterator();
         while (interp_it.next()) |interp_kv| {
             const fmt_ast_raw = side_tables.ast_start + interp_kv.key_ptr.*;
@@ -6089,27 +6142,49 @@ fn collectUnusedBinderRangesJson(
             const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
 
             for (interp_kv.value_ptr.holes) |hole| {
-                const sub_tables = hole.sub_tables orelse continue;
-                for (sub_tables.node_symbols) |sub_sym_idx| {
-                    if (sub_sym_idx.isNone() or sub_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
-                    const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
-                    if (sub_sym.kind != .local_let_sym and sub_sym.kind != .local_var_sym) continue;
-                    if (sub_sym.flags.is_used or sub_sym.flags.is_builtin or sub_sym.flags.is_prototype_only) continue;
-                    if (sub_sym.name_text.len == 0 or std.mem.eql(u8, sub_sym.name_text, "self")) continue;
-
-                    if (resolveInterpHoleWalrusBinderSpan(
-                        file_id,
-                        src,
-                        fmt_tok_base,
-                        hole,
-                        sub_sym.name_text,
-                    )) |binder_span| {
+                for (hole.tokens) |htok| {
+                    if (!htok.is_decl or htok.byte_len == 0 or htok.symbol_index.isNone() or
+                        htok.symbol_index.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                    const htok_sym = session.db.symbol_table.getSymbol(htok.symbol_index).*;
+                    if (htok_sym.kind != .local_let_sym and htok_sym.kind != .local_var_sym and
+                        htok_sym.kind != .param_sym) continue;
+                    if (htok_sym.flags.is_used or htok_sym.flags.is_builtin or htok_sym.flags.is_prototype_only) continue;
+                    if (htok_sym.name_text.len == 0 or std.mem.eql(u8, htok_sym.name_text, "self")) continue;
+                    const tok_start = fmt_tok_base +| htok.rel_byte;
+                    const tok_end = tok_start +| @as(u32, htok.byte_len);
+                    if (tok_end <= src.len and tok_start < tok_end and
+                        std.mem.eql(u8, src[tok_start..tok_end], htok_sym.name_text))
+                    {
                         try appendUniqueSingleLineRange(
                             arena_alloc,
                             &seen_keys,
                             &collected_ranges,
-                            spanToLspRange(session, file_id, binder_span),
+                            spanToLspRange(session, file_id, Span.init(file_id, tok_start, tok_end)),
                         );
+                    }
+                }
+                if (hole.sub_tables) |sub_tables| {
+                    for (sub_tables.node_symbols) |sub_sym_idx| {
+                        if (sub_sym_idx.isNone() or sub_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                        const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
+                        if (sub_sym.kind != .local_let_sym and sub_sym.kind != .local_var_sym) continue;
+                        if (sub_sym.flags.is_used or sub_sym.flags.is_builtin or sub_sym.flags.is_prototype_only) continue;
+                        if (sub_sym.name_text.len == 0 or std.mem.eql(u8, sub_sym.name_text, "self")) continue;
+
+                        if (resolveInterpHoleWalrusBinderSpan(
+                            file_id,
+                            src,
+                            fmt_tok_base,
+                            hole,
+                            sub_sym.name_text,
+                        )) |binder_span| {
+                            try appendUniqueSingleLineRange(
+                                arena_alloc,
+                                &seen_keys,
+                                &collected_ranges,
+                                spanToLspRange(session, file_id, binder_span),
+                            );
+                        }
                     }
                 }
             }
@@ -6393,6 +6468,9 @@ fn classifySymbolSemanticStyle(
             break :blk SEM_TOK_VARIABLE;
         },
         .fn_sym, .overload_group_sym => blk: {
+            if (sym.sym_extra_flags.is_tuple_struct_ctor) {
+                break :blk SEM_TOK_STRUCT;
+            }
             if (!sym.type_id.isPrimitiveOrSentinel()) {
                 if (session.db.type_pool.getFnSignatureView(sym.type_id)) |sig_v| {
                     if (sig_v.is_async) mods |= SEM_MOD_ASYNC;
@@ -6872,10 +6950,14 @@ fn appendFmtSegmentSemanticSpans(
                 );
             } else if (hole_prev_at and isIdentifierOrKeywordToken(htok.kind)) {
                 hole_prev_at = false;
-                const intr_type: u32 = if (type_system.INTRINSIC_NAME_MAP.has(htok_lex))
+                const is_reified_type = std.mem.eql(u8, htok_lex, "Type");
+                const intr_type: u32 = if (is_reified_type)
+                    SEM_TOK_TYPE
+                else if (type_system.INTRINSIC_NAME_MAP.has(htok_lex))
                     SEM_TOK_MACRO
                 else
                     SEM_TOK_DECORATOR;
+                const intr_mods: u32 = if (is_reified_type) SEM_MOD_DEFAULT_LIB else SEM_MOD_ATTRIBUTE;
                 try appendSplitSemanticSpan(
                     arena_alloc,
                     src,
@@ -6884,13 +6966,18 @@ fn appendFmtSegmentSemanticSpans(
                     htok_start,
                     htok_end,
                     intr_type,
-                    SEM_MOD_ATTRIBUTE,
+                    intr_mods,
                     range_filter,
                     out_tokens,
                 );
-            } else if (!htok.symbol_index.isNone()) {
+            } else if (!htok.symbol_index.isNone() and
+                (isUserIdentifierToken(htok.kind) or
+                    htok.kind == .kw_self_val or
+                    htok.kind == .kw_self_type or
+                    (htok.kind == .int_lit and hole_prev_kind == .dot)))
+            {
                 hole_prev_at = false;
-                const sym_style = classifySymbolSemanticStyle(session, htok.symbol_index, false);
+                const sym_style = classifySymbolSemanticStyle(session, htok.symbol_index, htok.is_decl);
                 try appendSplitSemanticSpan(
                     arena_alloc,
                     src,
@@ -7773,11 +7860,14 @@ fn computeSemanticTokensData(
             const focal_tok = resolveAstNodeFocalToken(parsed_art, ast_id);
             if (!focal_tok.isNone() and focal_tok.asInt() < tok_count) {
                 if (!resolved_sym.isNone()) {
-                    tok_symbols[focal_tok.asInt()] = resolved_sym;
-                    if (ast_node.tag == .bind_pat or ast_node.tag == .bind_sub_pat or
-                        ast_node.tag == .local_var_decl or ast_node.tag == .type_alias_decl)
-                    {
-                        tok_is_decl[focal_tok.asInt()] = true;
+                    if (canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, focal_tok.asInt())) {
+                        tok_symbols[focal_tok.asInt()] = resolved_sym;
+                        if (ast_node.tag == .bind_pat or ast_node.tag == .bind_sub_pat or
+                            ast_node.tag == .walrus_expr or
+                            ast_node.tag == .local_var_decl or ast_node.tag == .type_alias_decl)
+                        {
+                            tok_is_decl[focal_tok.asInt()] = true;
+                        }
                     }
                 } else if (parsed_art.token_buffer.getToken(focal_tok).kind == .type_ident) {
                     const focal_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, focal_tok);
@@ -7825,8 +7915,10 @@ fn computeSemanticTokensData(
         for (side_tables.binder_tokens) |bt| {
             if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
             if (side_tables.resolveBinderToken(&parsed_art.ast_arena, tok_count, bt)) |bt_tok| {
-                tok_symbols[bt_tok.asInt()] = bt.sym_idx;
-                tok_is_decl[bt_tok.asInt()] = true;
+                if (canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, bt_tok.asInt())) {
+                    tok_symbols[bt_tok.asInt()] = bt.sym_idx;
+                    tok_is_decl[bt_tok.asInt()] = true;
+                }
             }
         }
     }
@@ -7851,7 +7943,9 @@ fn computeSemanticTokensData(
             parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return &.{};
             if (live_span.file_id != file_id) continue;
             if (findExactTokenAtByteOffset(&parsed_art.token_buffer, live_span.start_byte)) |decl_tok| {
-                if (decl_tok.asInt() < tok_count) {
+                if (decl_tok.asInt() < tok_count and
+                    canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, decl_tok.asInt()))
+                {
                     const decl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, decl_tok);
                     if (std.mem.eql(u8, sym.name_text, decl_lex)) {
                         tok_symbols[decl_tok.asInt()] = sym_idx;
@@ -7991,10 +8085,14 @@ fn computeSemanticTokensData(
         }
         if (is_prev_at and isIdentifierOrKeywordToken(tok_rec.kind)) {
             is_prev_at = false;
-            const attr_type: u32 = if (type_system.INTRINSIC_NAME_MAP.has(lexeme))
+            const is_reified_type = std.mem.eql(u8, lexeme, "Type");
+            const attr_type: u32 = if (is_reified_type)
+                SEM_TOK_TYPE
+            else if (type_system.INTRINSIC_NAME_MAP.has(lexeme))
                 SEM_TOK_MACRO
             else
                 SEM_TOK_DECORATOR;
+            const attr_mods: u32 = if (is_reified_type) SEM_MOD_DEFAULT_LIB else SEM_MOD_ATTRIBUTE;
             try appendSplitSemanticSpan(
                 arena_alloc,
                 src,
@@ -8003,7 +8101,7 @@ fn computeSemanticTokensData(
                 tok_start,
                 tok_end,
                 attr_type,
-                SEM_MOD_ATTRIBUTE,
+                attr_mods,
                 range_opt,
                 &raw_tokens,
             );
@@ -8037,7 +8135,7 @@ fn computeSemanticTokensData(
             continue;
         }
 
-        if (!tok_symbols[tok_i].isNone()) {
+        if (!tok_symbols[tok_i].isNone() and canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, tok_i)) {
             const sym_style = classifySymbolSemanticStyle(session, tok_symbols[tok_i], tok_is_decl[tok_i]);
             try appendSplitSemanticSpan(
                 arena_alloc,
@@ -8358,6 +8456,20 @@ inline fn isIdentifierOrKeywordToken(kind: TokenKind) bool {
 /// Returns `true` when `kind` is a strict user-declarable identifier token (`.ident`, `.type_ident`, `.const_ident`).
 inline fn isUserIdentifierToken(kind: TokenKind) bool {
     return kind == .ident or kind == .type_ident or kind == .const_ident;
+}
+
+/// Returns `true` when `token_buffer[tok_raw]` may carry a symbol semantic token (never `.kw_subscript` or `[`).
+inline fn canTokenBindSymbolSemanticStyle(
+    token_buffer: *const TokenBuffer,
+    tok_raw: usize,
+) bool {
+    if (tok_raw >= token_buffer.countTokens()) return false;
+    const kind = token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw))).kind;
+    if (isUserIdentifierToken(kind) or kind == .kw_self_val or kind == .kw_self_type) return true;
+    if (kind == .int_lit and tok_raw > 0) {
+        return token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw - 1))).kind == .dot;
+    }
+    return false;
 }
 
 /// Binary-searches `token_buffer` for a non-synthesized token starting at exact `start_byte`.
@@ -11365,7 +11477,11 @@ fn writeFormattedFnSignature(
         try head_writer.writeAll("async ");
     }
     if (sym.flags.is_extern) try head_writer.writeAll("extern ");
-    try head_writer.print("fn {s}", .{sym.name_text});
+    if (sym.extra_flags.is_subscript) {
+        try head_writer.writeAll("subscript");
+    } else {
+        try head_writer.print("fn {s}", .{sym.name_text});
+    }
 
     try writeFormattedGenericParams(session, sym_idx, sym, head_writer);
 
@@ -12676,16 +12792,89 @@ fn handleHoverRequest(
                                 const nm_clamped_start = @min(@as(usize, nm_start), live_src.len);
                                 const nm_clamped_end = @min(@max(@as(usize, nm_end), nm_clamped_start), live_src.len);
                                 const nm_lex = live_src[nm_clamped_start..nm_clamped_end];
-                                if (INTRINSIC_HOVER_MAP.get(nm_lex)) |intr_spec| {
+                                const full_intr_span = Span.init(
+                                    fid,
+                                    hole_hit.fmt_tok_base +| at_info.rel_byte,
+                                    nm_end,
+                                );
+                                if (std.mem.eql(u8, nm_lex, "Type")) {
+                                    const reified_ty = if (!at_info.type_id.isError())
+                                        at_info.type_id
+                                    else
+                                        nm_info.type_id;
+                                    const reified_md: []const u8 = if (!reified_ty.isError()) blk_hole_reified: {
+                                        var hole_ty_buf: [256]u8 = undefined;
+                                        const hole_ty_str = session.db.type_pool.formatTypeDisplay(
+                                            reified_ty,
+                                            &session.db.symbol_table,
+                                            &session.db.interner,
+                                            &hole_ty_buf,
+                                        );
+                                        const hole_arg_slice: []const u8 = blk_hole_arg: {
+                                            const lparen_idx = intr_name_idx.? + 1;
+                                            if (lparen_idx >= hole_hit.hole.tokens.len or
+                                                hole_hit.hole.tokens[lparen_idx].kind != .lparen)
+                                            {
+                                                break :blk_hole_arg "…";
+                                            }
+                                            var paren_depth: u32 = 1;
+                                            var close_idx: ?usize = null;
+                                            var scan_idx = lparen_idx + 1;
+                                            while (scan_idx < hole_hit.hole.tokens.len) : (scan_idx += 1) {
+                                                const scan_kind = hole_hit.hole.tokens[scan_idx].kind;
+                                                if (scan_kind == .lparen) {
+                                                    paren_depth += 1;
+                                                } else if (scan_kind == .rparen) {
+                                                    paren_depth -= 1;
+                                                    if (paren_depth == 0) {
+                                                        close_idx = scan_idx;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            const rparen_idx = close_idx orelse break :blk_hole_arg "…";
+                                            const open_tok = hole_hit.hole.tokens[lparen_idx];
+                                            const close_tok = hole_hit.hole.tokens[rparen_idx];
+                                            const arg_start_b = hole_hit.fmt_tok_base +|
+                                                open_tok.rel_byte +|
+                                                @as(u32, open_tok.byte_len);
+                                            const arg_end_b = hole_hit.fmt_tok_base +| close_tok.rel_byte;
+                                            if (arg_end_b <= live_src.len and arg_start_b < arg_end_b) {
+                                                const trimmed = std.mem.trim(
+                                                    u8,
+                                                    live_src[arg_start_b..arg_end_b],
+                                                    " \t\r\n",
+                                                );
+                                                if (trimmed.len > 0 and trimmed.len <= 48) {
+                                                    break :blk_hole_arg trimmed;
+                                                }
+                                            }
+                                            break :blk_hole_arg "…";
+                                        };
+                                        break :blk_hole_reified try std.fmt.allocPrint(
+                                            arena_alloc,
+                                            "```corex\n@Type({s}) -> {s}\n```\n\n" ++
+                                                "Reifies a `comptime` `cx.meta.MetaTypeId` into concrete type `{s}` (`ADR-26C`).",
+                                            .{ hole_arg_slice, hole_ty_str, hole_ty_str },
+                                        );
+                                    } else "```corex\n@Type(id: MetaTypeId)\n```\n\n" ++
+                                        "Reifies a `comptime` `cx.meta.MetaTypeId` handle into a concrete static type (`ADR-26C`).";
+                                    return writeMarkdownHoverFrame(
+                                        session,
+                                        fid,
+                                        full_intr_span,
+                                        reified_md,
+                                        out_writer,
+                                        rpc_id,
+                                    );
+                                }
+                                const maybe_hole_spec: ?HoverDocSpec = INTRINSIC_HOVER_MAP.get(nm_lex) orelse
+                                    BUILTIN_ATTR_HOVER_MAP.get(nm_lex);
+                                if (maybe_hole_spec) |intr_spec| {
                                     const intr_md = try std.fmt.allocPrint(
                                         arena_alloc,
                                         "```corex\n{s}\n```\n\n{s}",
                                         .{ intr_spec.signature, intr_spec.summary },
-                                    );
-                                    const full_intr_span = Span.init(
-                                        fid,
-                                        hole_hit.fmt_tok_base +| at_info.rel_byte,
-                                        nm_end,
                                     );
                                     return writeMarkdownHoverFrame(
                                         session,
@@ -13090,9 +13279,24 @@ fn handleHoverRequest(
                     for (ov_set.members.items, 0..) |mem_idx, i| {
                         if (i > 0) try mw.writeByte('\n');
                         const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
-                        try mw.writeAll("@overload ");
-                        try writeFormattedFnSignature(session, mem_idx, mem_sym, false, true, 10, mw, null, arena_alloc);
+                        const has_overload_prefix = !mem_sym.extra_flags.is_subscript or mem_sym.flags.is_overload;
+                        if (has_overload_prefix) {
+                            try mw.writeAll("@overload ");
+                        }
+                        try writeFormattedFnSignature(
+                            session,
+                            mem_idx,
+                            mem_sym,
+                            false,
+                            true,
+                            if (has_overload_prefix) 10 else 0,
+                            mw,
+                            null,
+                            arena_alloc,
+                        );
                     }
+                } else if (sym.extra_flags.is_subscript or std.mem.eql(u8, sym.name_text, "subscript")) {
+                    try mw.writeAll("subscript(…)");
                 } else {
                     try mw.print("@overload fn {s}(…)", .{sym.name_text});
                 }
@@ -14278,7 +14482,7 @@ fn collectSymbolOccurrencesInFile(
                                 htok_idx + 1 < hole.tokens.len and hole.tokens[htok_idx + 1].kind == .colon;
                             try appendUniqueRefHit(arena_alloc, out_hits, .{
                                 .span = cand_sp,
-                                .is_write_access = is_field_init_label,
+                                .is_write_access = htok.is_decl or is_field_init_label,
                                 .ref_scope = mod_scope,
                             }, max_cap);
                             continue;
@@ -15903,6 +16107,7 @@ fn populateDotTargetCompletions(
                     if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
                     const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
                     if (mem_sym.kind == .field_sym) continue;
+                    if (mem_sym.extra_flags.is_subscript or std.mem.eql(u8, mem_sym.name_text, "subscript")) continue;
                     if (mem_sym.kind == .fn_sym and hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) continue;
 
                     const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
@@ -16393,6 +16598,7 @@ fn populateDotTargetCompletions(
                 for (session.db.symbol_table.getScopeMembers(target_nom_sym.target_scope)) |mem_idx| {
                     if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
                     const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                    if (mem_sym.extra_flags.is_subscript or std.mem.eql(u8, mem_sym.name_text, "subscript")) continue;
                     const is_field = (mem_sym.kind == .field_sym);
                     const is_instance_method = (mem_sym.kind == .fn_sym and
                         hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) or

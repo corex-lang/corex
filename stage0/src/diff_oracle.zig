@@ -892,11 +892,6 @@ pub fn runFourTierDiffOracleOnDb(
                         ext_sink.emit(diag_item) catch return error.OutOfMemory;
                     }
                 }
-                if (db.getComptimeDiagnostics(active_def)) |ct_sink| {
-                    for (ct_sink.diagnostics.items) |diag_item| {
-                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
-                    }
-                }
             }
         }
         return error.FrontendErrors;

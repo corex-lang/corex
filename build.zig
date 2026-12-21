@@ -103,20 +103,19 @@ const CACHE_TAG_CONTENT: []const u8 =
 
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Resets `.zig-cache/{o,h,z,tmp}` subdirectories atomically so manifests and objects stay consistent.
+/// Resets `.zig-cache/{o,h,z}` subdirectories atomically (preserving active `.zig-cache/{c,tmp}` files).
 fn resetLocalZigCacheSubdirs(io: std.Io) void {
     const cache_subdirs = [_][]const u8{
         ".zig-cache/o",
         ".zig-cache/h",
         ".zig-cache/z",
-        ".zig-cache/tmp",
     };
     for (cache_subdirs) |sub_path| {
         std.Io.Dir.cwd().deleteTree(io, sub_path) catch {};
     }
 }
 
-/// Stamps `.zig-cache/{.gitignore,CACHEDIR.TAG}` and evicts `.zig-cache/{o,h,z,tmp}` if `> 32` dirs or `> 3 GiB`.
+/// Stamps `.zig-cache/{.gitignore,CACHEDIR.TAG}` and evicts `.zig-cache/{o,h,z}` if `> 32` dirs or `> 3 GiB`.
 fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
     std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch return;
     if (std.Io.Dir.cwd().createFile(io, ".zig-cache/.gitignore", .{ .exclusive = true })) |git_file| {

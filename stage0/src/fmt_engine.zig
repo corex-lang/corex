@@ -6313,8 +6313,11 @@ const CstFormatter = struct {
             const open_paren_tok = self.cst_arena.getNode(children.items[lp_idx]).token;
             const close_paren_tok = self.cst_arena.getNode(children.items[rp_idx]).token;
 
+            // Parsed tuple-struct field CST node paired with its optional trailing comma token:
             const TupleFieldEntry = struct {
+                /// Tuple-struct field CST node index.
                 field_id: CstNodeIndex,
+                /// Trailing `.comma` token immediately following `field_id` (`.none` when absent).
                 comma_tok: TokenIndex = .none,
             };
             var tuple_fields: std.ArrayList(TupleFieldEntry) = .empty;
@@ -7067,19 +7070,33 @@ const CstFormatter = struct {
 
     /// Decomposed `subscript` accessor arm view used for `ADR-31D` Pass-1 normalization and ordering.
     const SubscriptArmView = struct {
+        /// `.subscript_arm` CST node index.
         arm_id: CstNodeIndex,
+        /// Leading `&` token of the accessor arm.
         amp_tok: TokenIndex = .none,
+        /// Optional `mut` token on a `&mut` accessor arm.
         mut_tok: TokenIndex = .none,
+        /// `=>` fat-arrow token introducing an expression accessor arm.
         arrow_tok: TokenIndex = .none,
+        /// Optional trailing `,` separator token after the arm.
         comma_tok: TokenIndex = .none,
+        /// Target expression CST node on an `=> expr` or normalized `{ yield expr; }` arm.
         expr_id: CstNodeIndex = .none,
+        /// Body `.block` CST node on a block accessor arm.
         block_id: CstNodeIndex = .none,
+        /// Discarded `{` token when normalized from a single-`yield` block.
         norm_open_tok: TokenIndex = .none,
+        /// Discarded `yield` keyword token when normalized from a single-`yield` block.
         norm_yield_tok: TokenIndex = .none,
+        /// Discarded `;` token when normalized from a single-`yield` block.
         norm_semi_tok: TokenIndex = .none,
+        /// Discarded `}` token when normalized from a single-`yield` block.
         norm_close_tok: TokenIndex = .none,
+        /// `true` when this arm is the `&mut` mutable projection arm.
         is_mut: bool = false,
+        /// `true` when this arm renders in `=> expr` single-expression form.
         is_expr_arm: bool = false,
+        /// `true` when normalized from a comment-free 1-statement `{ yield expr; }` block.
         is_normalized_from_block: bool = false,
     };
 
@@ -10958,8 +10975,11 @@ const CstFormatter = struct {
 
     /// Step in a flattened left-associative modal `.cast_expr` chain (`ADR-31A`).
     const BreakableCastStep = struct {
+        /// `as` keyword token index.
         as_tok: TokenIndex,
+        /// Optional modal sigil token (`%`, `|`, or `?`; `.none` for lossless `as`).
         sigil_tok: TokenIndex = .none,
+        /// Target type CST node following `as` / `as%` / `as|` / `as?`.
         target_type_id: CstNodeIndex,
     };
 
@@ -11035,7 +11055,7 @@ const CstFormatter = struct {
                     try self.emitTokenWithTrivia(step.sigil_tok, null, false);
                 }
                 try self.doc_arena.emitText(" ");
-                try self.formatNode(step.target_type_id);
+                try self.formatCastTargetType(step.target_type_id);
             }
             try self.doc_arena.endIndent(INDENT_SPACES);
             try self.doc_arena.endGroup();
@@ -11074,10 +11094,79 @@ const CstFormatter = struct {
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
+            } else if (idx > 0 and self.isTypeCstNode(child_id)) {
+                try self.formatCastTargetType(child_id);
             } else {
                 try self.formatNode(child_id);
             }
         }
+    }
+
+    /// Formats a modal `.cast_expr` target (`NonCallablePrimaryType`, `ADR-31A`), parenthesizing non-primary types.
+    fn formatCastTargetType(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
+        const node = self.cst_arena.getNode(node_idx);
+        if (!node.flags.has_error and node.subtree_size > 1) {
+            if (node.kind == .ref_type and !self.isSliceRefTypeNode(node_idx)) {
+                self.in_type_context += 1;
+                defer self.in_type_context -= 1;
+                var children: std.ArrayList(CstNodeIndex) = .empty;
+                defer children.deinit(self.allocator);
+                try self.collectDirectChildren(node_idx, &children);
+                for (children.items, 0..) |child_id, idx| {
+                    const child = self.cst_arena.getNode(child_id);
+                    if (self.isTypeCstNode(child_id)) {
+                        try self.formatCastTargetType(child_id);
+                    } else if (child.kind == .attribute) {
+                        try self.formatAttribute(child_id);
+                        if (idx + 1 < children.items.len) {
+                            try self.doc_arena.emitText(" ");
+                        }
+                    } else if (child.subtree_size == 1 and !child.token.isNone()) {
+                        const tok_kind = self.token_buffer.getToken(child.token).kind;
+                        try self.emitTokenWithTrivia(child.token, null, false);
+                        if (tok_kind == .kw_mut or tok_kind == .kw_let or
+                            (tok_kind == .ident and idx + 1 < children.items.len))
+                        {
+                            try self.doc_arena.emitText(" ");
+                        }
+                    } else {
+                        try self.formatNode(child_id);
+                    }
+                }
+                return;
+            }
+            if (node.kind == .mode_type and !self.hasDirectChildKind(node_idx, .closure_type)) {
+                const first_tok = self.findFirstTokenInSubtree(node_idx);
+                if (!first_tok.isNone() and self.token_buffer.getToken(first_tok).kind == .kw_own) {
+                    self.in_type_context += 1;
+                    defer self.in_type_context -= 1;
+                    var children: std.ArrayList(CstNodeIndex) = .empty;
+                    defer children.deinit(self.allocator);
+                    try self.collectDirectChildren(node_idx, &children);
+                    for (children.items, 0..) |child_id, idx| {
+                        const child = self.cst_arena.getNode(child_id);
+                        if (self.isTypeCstNode(child_id)) {
+                            try self.formatCastTargetType(child_id);
+                        } else if (child.kind == .attribute) {
+                            try self.formatAttribute(child_id);
+                            if (idx + 1 < children.items.len) {
+                                try self.doc_arena.emitText(" ");
+                            }
+                        } else if (child.subtree_size == 1 and !child.token.isNone()) {
+                            const tok_kind = self.token_buffer.getToken(child.token).kind;
+                            try self.emitTokenWithTrivia(child.token, null, false);
+                            if ((tok_kind == .kw_own or tok_kind == .ident) and idx + 1 < children.items.len) {
+                                try self.doc_arena.emitText(" ");
+                            }
+                        } else {
+                            try self.formatNode(child_id);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        try self.formatTypeNodeWithPrec(node_idx, .tier4_primary, false, true);
     }
 
     /// Returns whether `node_idx` is a CST node representing a syntactic `Type` expression.

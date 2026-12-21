@@ -134,7 +134,7 @@ pub bit_field FilePermissions: u32 {
     pub readonly: bool,
     /| `true` when owner/group/world execute bits are set (`(mode & 0o111) != 0`).
     pub executable: bool,
-    // Reserved zero bits keeping `sizeof(FilePermissions) == 4 B`.
+    // Reserved zero bits keeping `sizeof(FilePermissions) == 4 B`:
     _: 14 = 0,
 }
 
@@ -186,7 +186,7 @@ pub bit_field OpenFlags: u16 {
     pub lock_exclusive: bool,
     /| Fail immediately with `.FileLockConflict` when lock is contended (`LOCK_NB` / `LOCKFILE_FAIL_IMMEDIATELY`).
     pub nonblocking_lock: bool,
-    // Reserved zero bits keeping `sizeof(OpenFlags) == 2 B`.
+    // Reserved zero bits keeping `sizeof(OpenFlags) == 2 B`:
     _: 5 = 0,
 }
 
@@ -428,7 +428,7 @@ pub bit_field WatchMask: u16 {
     pub attrib: bool,
     /| Watch subdirectories recursively when target is a directory (`1`).
     pub recursive: bool,
-    // Reserved zero bits keeping `sizeof(WatchMask) == 2 B`.
+    // Reserved zero bits keeping `sizeof(WatchMask) == 2 B`:
     _: 10 = 0,
 }
 
@@ -451,7 +451,7 @@ pub bit_field WatchEventFlags: u16 {
     pub is_dir: bool,
     /| Kernel event queue overflowed (`IN_Q_OVERFLOW` / `ERROR_NOTIFY_ENUM_DIR`); caller must rescan.
     pub rescan_required: bool,
-    // Reserved zero bits keeping `sizeof(WatchEventFlags) == 2 B`.
+    // Reserved zero bits keeping `sizeof(WatchEventFlags) == 2 B`:
     _: 8 = 0,
 }
 

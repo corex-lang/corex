@@ -2149,7 +2149,7 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
         \\@repr(transparent)
         \\pub struct FileDescriptor(pub(pkg) i32);
         \\
-        \\pub struct ZeroSizedTag();
+        \\pub struct ZeroSizedTag;
         \\
         \\pub enum WireOp: u8[4] {
         \\    Ping = 0,

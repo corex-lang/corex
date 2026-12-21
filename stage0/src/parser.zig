@@ -5407,6 +5407,21 @@ pub const Parser = struct {
                 has_error,
                 "expected `)` to close tuple `struct` fields",
             );
+            if (field_nodes.items.len == 0 and !has_error.*) {
+                has_error.* = true;
+                const open_span = self.getTokenSpan(open_paren);
+                const close_end_byte = self.prevNonCarrierTokenEndByte(open_span.end_byte);
+                const parens_span = Span.init(self.file_id, open_span.start_byte, close_end_byte);
+                try self.emitDiagnosticWithFix(
+                    .e0201_unexpected_token,
+                    parens_span,
+                    "empty tuple `struct` `()` is not permitted (`DR-31` §2.1); declare canonical unit `struct` without `()`",
+                    "remove empty `()` to declare unit `struct`",
+                    parens_span,
+                    "",
+                    "remove empty `()`",
+                );
+            }
             if (self.peekKind() == .kw_where) {
                 try self.parseWhereClause(has_error);
             }

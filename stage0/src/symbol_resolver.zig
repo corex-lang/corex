@@ -4094,21 +4094,60 @@ pub const ReflectionMirrorTypeIds = struct {
     /// Cached `cx.meta.ComptimeStrBuilder` `TypeId`.
     comptime_str_builder_ty: mem_foundation.TypeId = .err_ty,
 
+    /// Discriminant for $O(1)$ reflection mirror type lookup in `ReflectionMirrorTypeIds.byName`.
+    const MirrorKind = enum(u8) {
+        /// `cx.meta.ComptimeStrBuilder`
+        comptime_str_builder,
+        /// `cx.meta.EnumInfo`
+        enum_info,
+        /// `cx.meta.FieldInfo`
+        field_info,
+        /// `cx.meta.MetaTypeId` (or bootstrap `MetaId`)
+        meta_type_id,
+        /// `cx.meta.PrimKind`
+        prim_kind,
+        /// `cx.meta.StructInfo`
+        struct_info,
+        /// `cx.meta.TypeInfo`
+        type_info,
+        /// `cx.meta.TypeKind`
+        type_kind,
+        /// `cx.meta.VariantInfo`
+        variant_info,
+        /// `cx.meta.VariantKind`
+        variant_kind,
+    };
+
+    /// Static $O(1)$ lookup table mapping reflection mirror type names to `MirrorKind`.
+    const MIRROR_KIND_MAP = std.StaticStringMap(MirrorKind).initComptime(.{
+        .{ "ComptimeStrBuilder", .comptime_str_builder },
+        .{ "EnumInfo", .enum_info },
+        .{ "FieldInfo", .field_info },
+        .{ "MetaId", .meta_type_id },
+        .{ "MetaTypeId", .meta_type_id },
+        .{ "PrimKind", .prim_kind },
+        .{ "StructInfo", .struct_info },
+        .{ "TypeInfo", .type_info },
+        .{ "TypeKind", .type_kind },
+        .{ "VariantInfo", .variant_info },
+        .{ "VariantKind", .variant_kind },
+    });
+
     /// Looks up one of the 10 reflection mirror `TypeId`s by name, returning `.err_ty` when unpopulated.
     pub fn byName(self: ReflectionMirrorTypeIds, name: []const u8) mem_foundation.TypeId {
-        if (std.mem.eql(u8, name, "TypeInfo")) return self.type_info_ty;
-        if (std.mem.eql(u8, name, "StructInfo")) return self.struct_info_ty;
-        if (std.mem.eql(u8, name, "FieldInfo")) return self.field_info_ty;
-        if (std.mem.eql(u8, name, "EnumInfo")) return self.enum_info_ty;
-        if (std.mem.eql(u8, name, "VariantInfo")) return self.variant_info_ty;
-        if (std.mem.eql(u8, name, "VariantKind")) return self.variant_kind_ty;
-        if (std.mem.eql(u8, name, "TypeKind")) return self.type_kind_ty;
-        if (std.mem.eql(u8, name, "PrimKind")) return self.prim_kind_ty;
-        if (std.mem.eql(u8, name, "ComptimeStrBuilder")) return self.comptime_str_builder_ty;
-        if (std.mem.eql(u8, name, "MetaTypeId") or std.mem.eql(u8, name, "MetaId")) {
-            return if (!self.meta_type_id_ty.isError()) self.meta_type_id_ty else self.meta_id_ty;
-        }
-        return .err_ty;
+        const mirror_kind = MIRROR_KIND_MAP.get(name) orelse return .err_ty;
+        return switch (mirror_kind) {
+            .comptime_str_builder => self.comptime_str_builder_ty,
+            .enum_info => self.enum_info_ty,
+            .field_info => self.field_info_ty,
+            .meta_type_id => if (!self.meta_type_id_ty.isError()) self.meta_type_id_ty else self.meta_id_ty,
+            .prim_kind => self.prim_kind_ty,
+            .struct_info => self.struct_info_ty,
+            .type_info => self.type_info_ty,
+            .type_kind => self.type_kind_ty,
+            .variant_info => self.variant_info_ty,
+            .variant_kind => self.variant_kind_ty,
+        };
     }
 };
 
@@ -4164,6 +4203,8 @@ pub const SymbolTable = struct {
     type_to_symbol: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
     /// Maps `.trait_scope` `ScopeId.asInt()` to its owning `.trait_sym` `SymbolIndex` in $O(1)$.
     trait_scope_to_symbol: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
+    /// Maps `.trait_sym` `SymbolIndex.asInt()` to its resolved `: SuperTrait` header constraint `TypeId`.
+    trait_super_bounds: std.AutoHashMapUnmanaged(u32, mem_foundation.TypeId) = .empty,
     /// Registered `@from` (`FromError`) `(source_err_ty, target_err_ty)` pairs for `?` upcasting (`DR-07`).
     from_error_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Maps `(source_err_ty, target_err_ty)` to the conversion `fn` or `impl` `DefId` when backed by `@from`.
@@ -4172,6 +4213,10 @@ pub const SymbolTable = struct {
     from_error_fn_syms: std.AutoHashMapUnmanaged(u64, SymbolIndex) = .empty,
     /// Registered `(target_ty, trait_sym_idx)` pairs from `impl Trait for Type` and `@derive(Trait)`.
     trait_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Registered `(target_ty, instantiated_trait_ty)` pairs for concrete generic trait implementations (`Handler[u8]`).
+    trait_type_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Registered `(base_target_ty, trait_sym_idx)` pairs for parameterized generic trait implementations.
+    generic_trait_blanket_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Maps an `impl Trait for Type` method `SymbolIndex.asInt()` to its implemented `trait_sym` `SymbolIndex`.
     impl_method_trait: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
     /// Maps an `impl` member `SymbolIndex.asInt()` to its target type AST `NodeIndex` (`ADR-26B` multi-target `impl`).
@@ -4312,10 +4357,13 @@ pub const SymbolTable = struct {
         self.def_to_symbol.deinit(self.allocator);
         self.type_to_symbol.deinit(self.allocator);
         self.trait_scope_to_symbol.deinit(self.allocator);
+        self.trait_super_bounds.deinit(self.allocator);
         self.from_error_pairs.deinit(self.allocator);
         self.from_error_fn_defs.deinit(self.allocator);
         self.from_error_fn_syms.deinit(self.allocator);
         self.trait_impl_pairs.deinit(self.allocator);
+        self.trait_type_impl_pairs.deinit(self.allocator);
+        self.generic_trait_blanket_pairs.deinit(self.allocator);
         self.impl_method_trait.deinit(self.allocator);
         self.impl_member_target_node.deinit(self.allocator);
         self.impl_member_target_ord.deinit(self.allocator);
@@ -4393,10 +4441,13 @@ pub const SymbolTable = struct {
         self.def_to_symbol.clearRetainingCapacity();
         self.type_to_symbol.clearRetainingCapacity();
         self.trait_scope_to_symbol.clearRetainingCapacity();
+        self.trait_super_bounds.clearRetainingCapacity();
         self.from_error_pairs.clearRetainingCapacity();
         self.from_error_fn_defs.clearRetainingCapacity();
         self.from_error_fn_syms.clearRetainingCapacity();
         self.trait_impl_pairs.clearRetainingCapacity();
+        self.trait_type_impl_pairs.clearRetainingCapacity();
+        self.generic_trait_blanket_pairs.clearRetainingCapacity();
         self.impl_method_trait.clearRetainingCapacity();
         self.impl_member_target_node.clearRetainingCapacity();
         self.impl_member_target_ord.clearRetainingCapacity();
@@ -10225,7 +10276,16 @@ pub fn extractGenericParamSpecsFromItemCst(
     while (cursor < end_idx) {
         const node = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
         if (node.kind == .param_list or node.kind == .where_clause or
-            node.kind == .block or node.kind == .fn_expr_body or node.kind == .subscript_arm)
+            node.kind == .block or node.kind == .fn_expr_body or node.kind == .subscript_arm or
+            node.kind == .trait_member or node.kind == .impl_member or
+            node.kind == .struct_field or node.kind == .enum_variant)
+        {
+            break;
+        }
+        if (node.subtree_size <= 1 and !node.flags.is_bracketed and
+            !node.flags.is_missing_or_injected and !node.token.isNone() and
+            node.token.asInt() < token_buffer.countTokens() and
+            token_buffer.getToken(node.token).kind == .lbrace)
         {
             break;
         }
