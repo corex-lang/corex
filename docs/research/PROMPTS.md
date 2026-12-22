@@ -1,6 +1,6 @@
-# Upfront `Deep Research` Prompts (`DR-01`–`DR-32`)
+# Upfront `Deep Research` Prompts (`DR-01`–`DR-33`)
 
-This catalog contains the 32 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-32` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-08` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
+This catalog contains the 33 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-33` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-09` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
 
 ---
 
@@ -40,6 +40,7 @@ This catalog contains the 32 self-contained, copy-pasteable compiler `Deep resea
 | **`DR-30`** | **`RDG-30`** | `docs/research/DR-30.md` | Wave 9E | `PLAN.md`, `AGENTS.md`, `DR-{03,11,21–24,29}.md`                                     | Phase 11.4a (Pre-Ph. 12) | `1 File = 1 Module` VFS Discovery (Retiring `mod`), `/`+`.` `use` Imports & `internal/`  |
 | **`DR-31`** | **`RDG-31`** | `docs/research/DR-31.md` | Wave 9E | `PLAN.md`, `AGENTS.md`, `DR-{03,04,10,22,24,26,29}.md`                               | Phase 11.4a–b (Pre-12)   | Modal Casts (`as`/`as%`/`as\|`/`as?`), `&` Bounds, `@soa`, `bit_field` `Int[W]` & FFI    |
 | **`DR-32`** | **`RDG-32`** | `docs/research/DR-32.md` | Wave 9E | `PLAN.md`, `AGENTS.md`, `DR-{03,07,21,22,24,26,29}.md`                               | Phase 11.4a (Pre-Ph. 12) | Symmetric `^label` Jumps, `:=` Sub-Patterns, `where` Guards & `\|>`/`let…else` Pruning   |
+| **`DR-33`** | **`RDG-33`** | `docs/research/DR-33.md` | Wave 9F | `PLAN.md`, `AGENTS.md`, `DR-{24–26,30,31}.md`, `STD-09.md`                           | Phase 11.4c (Pre-Ph. 12) | Dual Module + Symbol `use` Connector (`&{…}` / `, .` / 2-Line) & `{…}` Brace Law         |
 
 ---
 
@@ -791,3 +792,9 @@ Output your entire completed specification report wrapped inside **one single ou
 ## `DR-32` (Plugs into `RDG-32` → `docs/research/DR-32.md`): Control-Flow Labels, Pattern-Matching Micro-Grammar (`@`, Guards, `..`), Scoped Captures & `DR-03` Dead-Syntax Pruning (`|>`, `let…else`)
 
 > Resolved in [DR-32.md](DR-32.md) (`ADR-32A`–`32D` symmetric labels, sigil-clean patterns, scoped captures & `TokenSet128` prune – `-1` `TokenKind` retiring `TokenKind.pipe_gt` `|>` [`E0264`] → **`123 / 128` final v1.0 `TokenKind`s** [`0..122`, **`5` spare bits `123..127`** in `TokenSet128`] and **14 contiguous Pratt tiers (`2..28`)**; 100% symmetric **`^label`** jumps on `for`/`while`/`loop`/`match` [`^find for … { break ^find i; }`, `^fsm match … { continue ^fsm .Next }`, rejecting labeled `{ }` blocks `E0260` and unlabeled `break` inside `^fsm match` `E0456`]; sigil-clean **`[var | & | &mut] x := SinglePat`** sub-bindings [retiring `@` patterns `E0261`], **`Pat where CondExpr =>`** `match` guards [retiring `Pat if cond =>` `E0262`, `W0221` `RuleId 62`], **`[h, ..&mid, t]`** slice rest captures + `W0220` [`RuleId 61` → **`63 / 64` total `RuleMask64` lints**] char-range guard [`E0458`], and **`let…else` retirement** [`E0263`]; **`catch |[var | &]e|`**, read-only **`errdefer |e|`**, `for Pat [, i] in [own] iter` [`E0459`], braceless **`defer SimpleCleanupStmt;`**, and multi-slot `with` `StructLit` lookahead; and `UR-32-00`–`UR-32-05`).
+
+---
+
+## `DR-33` (Plugs into `RDG-33` → `docs/research/DR-33.md`): Dual Module + Symbol `use` Micro-Grammar (`as fs.{…}` Replacement) & Canonical Single-Symbol `{…}` Delimiter Law
+
+> Resolved in [DR-33.md](DR-33.md) (`ADR-33A`–`33B` dual module+symbol `use` & exception-free single-symbol brace normalization – `0` `TokenKind` delta [`123 / 128`, `5` spare bits `123..127` in `TokenSet128`], `0` `RuleMask64` delta [`64 / 64`], and `0` pre-`v0.0.1` `UR-*` rules; **`ADR-33A` spaced intersection-and-projection dual connector** `[Vis] use <ModuleSpec> [as <IDENT>] & .<SymbolTree>;` [`use ./fs & .FsError;`, `pub use ./col & .{Deque, Map, Set, SlotMap, Vec};`, `use cx/fs as vfs & .BufReader as Reader;`, retiring `as fs.{…}` via 1-pass `E0253` fix and recovering `&{…}` / `& {…}` via `E0252`]; **`ADR-33B` Regime 1 universal `arity >= 2` `{…}` brace law** unwrapping 1-item `.{Sym}` → `.Sym` and `Type.{Variant}` → `Type.Variant` [plus stripping identity `use ./fs as fs;`] across 5-step comment-preserving `corex fmt`, 1-pass `W0202` `RuleId 13` auto-fixes, and `W0404` 2-to-1 pruning [`-69.2%` `{}` glyphs, `32%` vs. `96%` rainbow-braced lines]; and quiet `punctuation.*.import.corex` scoping on `./`, `../`, `/`, `.`, and `&` in `vscode-ext-corex` & `corex lsp`).

@@ -376,7 +376,7 @@ fn walkDirectoryZeroRetiredHubFiles(
 // ------------------------------------- PUBLIC API --------------------------------------
 
 test "test_drift_guard_zero_colored_emojis_across_repository" {
-    for ([_][]const u8{ "stage0", "core", "stdlib", "tests", "bench", "docs", ".agents" }) |dir_name| {
+    for ([_][]const u8{ "stage0", "core", "stdlib", "tests", "bench", "docs", "scripts", ".agents" }) |dir_name| {
         try walkDirectoryZeroBannedEmojis(std.testing.allocator, std.testing.io, dir_name);
     }
     for ([_][]const u8{ "PLAN.md", "CHANGELOG.md", "README.md", "build.zig" }) |file_name| {

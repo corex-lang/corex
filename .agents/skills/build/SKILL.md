@@ -9,9 +9,11 @@ Use this skill to compile the `corex` toolchain, build standard library modules,
 
 ---
 
-## 1. Prerequisites & Pre-Build Validation
+## 1. Prerequisites, Bounded Execution & Pre-Build Validation
 
 Before packaging or running release builds, always run the full validation suite per `AGENTS.md` Section 3 (`test` skill) and confirm zero errors, zero warnings, and zero lint issues.
+
+-   **Mandatory Hard Timeouts & Single-Builder Rule (`.agents/ORCHESTRATION.md` §4):** Wrap every build command in `pwsh -NoProfile -File scripts/run_bounded.ps1 -TimeoutSec <limit> -- …` (`-TimeoutSec 900` with `NotificationTimeoutSeconds: 300` for warm builds; `-TimeoutSec 1800` with `NotificationTimeoutSeconds: 300` for cold `ReleaseSafe` LLVM/C++ links) so stuck processes are tree-killed (`exit 124`) rather than hanging indefinitely, and never spawn concurrent `zig build` processes against `.zig-cache`.
 
 ---
 

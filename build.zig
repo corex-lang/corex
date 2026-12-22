@@ -19,6 +19,18 @@ const LibCandidate = struct {
     link_name: []const u8,
 };
 
+/// Metadata for a single `.zig-cache/o/<hash>` subdirectory tracked during bounded LRU eviction.
+const CacheObjectDir = struct {
+    /// Direct subdirectory name (`<hash>`) under `.zig-cache/o/`.
+    name: []const u8,
+    /// Total byte size of all files inside `.zig-cache/o/<hash>/`.
+    total_bytes: u64,
+    /// Newest file modification timestamp (nanoseconds since Unix epoch) inside `<hash>/`.
+    newest_mtime_ns: i96,
+    /// True when `<hash>/` contains a linked `.exe` or `.pdb` binary (evicted before `.o`/`.obj` dirs).
+    has_linked_binary: bool,
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
 /// Candidate filenames for `lldCommon` probed inside `<llvm-prefix>/lib`.
@@ -90,10 +102,14 @@ const WINDOWS_LLVM_SYSTEM_LIBS = [_][]const u8{
     "ws2_32",
 };
 
-/// Hard entry-count cap on `.zig-cache/o/` directories before automatic pruning (`AGENTS.md` §2).
-const MAX_ZIG_CACHE_OBJECT_DIRS: usize = 32;
-/// Hard byte-size cap (`3 GiB`) on `.zig-cache/o/` artifacts before automatic pruning (`AGENTS.md` §2).
-const MAX_ZIG_CACHE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Hard entry-count cap on `.zig-cache/o/<hash>` directories before oldest-first LRU pruning (`AGENTS.md` §2).
+const MAX_ZIG_CACHE_OBJECT_DIRS: usize = 192;
+/// Target entry count retained after `.zig-cache/o/<hash>` LRU pruning so eviction does not thrash every build.
+const TARGET_ZIG_CACHE_OBJECT_DIRS: usize = 144;
+/// Hard byte-size cap (`4 GiB`) on `.zig-cache/o/` artifacts before oldest-first LRU pruning (`AGENTS.md` §2).
+const MAX_ZIG_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Target byte footprint (`3 GiB`) retained after `.zig-cache/o/` LRU pruning.
+const TARGET_ZIG_CACHE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 /// Canonical `.gitignore` marker written into `.zig-cache/`.
 const CACHE_GITIGNORE_CONTENT: []const u8 = "# Automatically created by CoreX.\n*\n";
 /// Standard Bryan Ford `CACHEDIR.TAG` marker written into `.zig-cache/`.
@@ -103,19 +119,41 @@ const CACHE_TAG_CONTENT: []const u8 =
 
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Resets `.zig-cache/{o,h,z}` subdirectories atomically (preserving active `.zig-cache/{c,tmp}` files).
-fn resetLocalZigCacheSubdirs(io: std.Io) void {
-    const cache_subdirs = [_][]const u8{
-        ".zig-cache/o",
-        ".zig-cache/h",
-        ".zig-cache/z",
-    };
-    for (cache_subdirs) |sub_path| {
-        std.Io.Dir.cwd().deleteTree(io, sub_path) catch {};
+/// Orders `.zig-cache/o/<hash>` entries for eviction: bulky `.exe`/`.pdb` outputs first, then oldest `mtime`.
+fn isEvictedBefore(_: void, lhs: CacheObjectDir, rhs: CacheObjectDir) bool {
+    if (lhs.has_linked_binary != rhs.has_linked_binary) {
+        return lhs.has_linked_binary;
     }
+    return lhs.newest_mtime_ns < rhs.newest_mtime_ns;
 }
 
-/// Stamps `.zig-cache/{.gitignore,CACHEDIR.TAG}` and evicts `.zig-cache/{o,h,z}` if `> 32` dirs or `> 3 GiB`.
+/// Looks up or inserts the `CacheObjectDir` record for `top_name` inside `entries`.
+fn getOrPutCacheObjectDir(
+    allocator: std.mem.Allocator,
+    entries: *std.ArrayListUnmanaged(CacheObjectDir),
+    index_by_name: *std.StringHashMapUnmanaged(usize),
+    top_name: []const u8,
+) ?*CacheObjectDir {
+    if (index_by_name.get(top_name)) |existing_idx| {
+        return &entries.items[existing_idx];
+    }
+    const owned_name = allocator.dupe(u8, top_name) catch return null;
+    const new_idx = entries.items.len;
+    entries.append(allocator, .{
+        .name = owned_name,
+        .total_bytes = 0,
+        .newest_mtime_ns = 0,
+        .has_linked_binary = false,
+    }) catch return null;
+    index_by_name.put(allocator, owned_name, new_idx) catch return null;
+    return &entries.items[new_idx];
+}
+
+/// Stamps `.zig-cache/{.gitignore,CACHEDIR.TAG}` and LRU-evicts excess `.zig-cache/o/<hash>` subdirs.
+///
+/// Never deletes `.zig-cache/{o,h,z}` root directories themselves while `zig build` holds open handles
+/// (preventing Windows `STATUS_DELETE_PENDING` / `manifest_create FileBusy` errors) and retains compiled
+/// `.o`/`.obj` C++ bridge artifacts warm across inner-loop test runs.
 fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
     std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch return;
     if (std.Io.Dir.cwd().createFile(io, ".zig-cache/.gitignore", .{ .exclusive = true })) |git_file| {
@@ -128,37 +166,60 @@ fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
     } else |_| {}
 
     var obj_dir = std.Io.Dir.cwd().openDir(io, ".zig-cache/o", .{ .iterate = true }) catch return;
-    var dir_count: usize = 0;
-    var total_bytes: u64 = 0;
-    var should_reset = false;
+    defer obj_dir.close(io);
+
+    var entries: std.ArrayListUnmanaged(CacheObjectDir) = .empty;
+    var index_by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    var grand_total_bytes: u64 = 0;
+
     if (obj_dir.walk(allocator)) |walker_val| {
         var walker = walker_val;
         defer walker.deinit();
         while (walker.next(io) catch null) |entry| {
-            if (entry.kind == .directory and std.mem.indexOfAny(u8, entry.path, "/\\") == null) {
-                dir_count += 1;
-                if (dir_count > MAX_ZIG_CACHE_OBJECT_DIRS) {
-                    should_reset = true;
-                    break;
+            if (entry.kind == .directory) {
+                if (std.mem.indexOfAny(u8, entry.path, "/\\") == null) {
+                    _ = getOrPutCacheObjectDir(allocator, &entries, &index_by_name, entry.path);
                 }
             } else if (entry.kind == .file) {
+                const sep_idx = std.mem.indexOfAny(u8, entry.path, "/\\") orelse continue;
+                const record = getOrPutCacheObjectDir(
+                    allocator,
+                    &entries,
+                    &index_by_name,
+                    entry.path[0..sep_idx],
+                ) orelse continue;
+                if (std.mem.endsWith(u8, entry.path, ".exe") or std.mem.endsWith(u8, entry.path, ".pdb")) {
+                    record.has_linked_binary = true;
+                }
                 if (obj_dir.openFile(io, entry.path, .{ .mode = .read_only })) |opened| {
                     defer opened.close(io);
-                    if (opened.stat(io)) |st| {
-                        total_bytes +|= st.size;
+                    if (opened.stat(io)) |file_stat| {
+                        record.total_bytes +|= file_stat.size;
+                        grand_total_bytes +|= file_stat.size;
+                        if (file_stat.mtime.nanoseconds > record.newest_mtime_ns) {
+                            record.newest_mtime_ns = file_stat.mtime.nanoseconds;
+                        }
                     } else |_| {}
                 } else |_| {}
-                if (total_bytes > MAX_ZIG_CACHE_BYTES) {
-                    should_reset = true;
-                    break;
-                }
             }
         }
     } else |_| {}
-    obj_dir.close(io);
 
-    if (should_reset) {
-        resetLocalZigCacheSubdirs(io);
+    if (entries.items.len <= MAX_ZIG_CACHE_OBJECT_DIRS and grand_total_bytes <= MAX_ZIG_CACHE_BYTES) {
+        return;
+    }
+
+    std.mem.sort(CacheObjectDir, entries.items, {}, isEvictedBefore);
+    var remaining_dirs = entries.items.len;
+    var remaining_bytes = grand_total_bytes;
+    for (entries.items) |victim| {
+        if (remaining_dirs <= TARGET_ZIG_CACHE_OBJECT_DIRS and remaining_bytes <= TARGET_ZIG_CACHE_BYTES) {
+            break;
+        }
+        if (obj_dir.deleteTree(io, victim.name)) |_| {
+            remaining_dirs -= 1;
+            remaining_bytes -|= victim.total_bytes;
+        } else |_| {}
     }
 }
 

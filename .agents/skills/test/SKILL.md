@@ -26,10 +26,11 @@ tests/
 
 ### Fast Inner-Loop vs. Full Gate Execution
 
+-   **Mandatory Bounded Execution (`.agents/ORCHESTRATION.md` §4):** Always execute test and check commands through `pwsh -NoProfile -File scripts/run_bounded.ps1 -TimeoutSec <limit> -- …` (`-TimeoutSec 180` + `NotificationTimeoutSeconds: 90` for surgical single-suite/filter checks; `-TimeoutSec 900` + `NotificationTimeoutSeconds: 300` for warm `zig build test-fast`; `-TimeoutSec 1800` + `NotificationTimeoutSeconds: 300` for full cold `ReleaseSafe` gates), and serialize all `zig build` invocations while Stage 0 is active.
 -   **Fast Surgical Inner Loop (Seconds, Used During Edits & Subagent Tasks):**
-    -   Self-hosted `.cx`: `corex test <path/to/file.cx>` or `corex test --filter=<pattern>`.
-    -   Stage 0 Zig (`until Phase 12.7b`): `zig build test-fast "-Dtest-file=tests/unit/<suite>.zig"` (single suite) or `zig build test-fast -Dtest-filter="filter_a,filter_b"` (comma-separated filters compiled into **one** binary in a single pass, skipping the 16 multi-million-iteration `tests/fuzz/` suites – never chain multiple separate `-Dtest-file` invocations back-to-back).
--   **End-of-Phase / Pre-Release Full Gate:** Run `zig build test-fast` plus the affected `tests/fuzz/phase*_fuzz.zig` suites (or full `zig build test -Doptimize=ReleaseSafe`) once at the end of a phase, never repeatedly inside inner-loop subagent turns.
+    -   Self-hosted `.cx`: `pwsh -NoProfile -File scripts/run_bounded.ps1 -TimeoutSec 180 -- corex test <path/to/file.cx>` or `… -- corex test --filter=<pattern>`.
+    -   Stage 0 Zig (`until Phase 12.7b`): `pwsh -NoProfile -File scripts/run_bounded.ps1 -TimeoutSec 180 -- zig build test-fast "-Dtest-file=tests/unit/<suite>.zig"` (single suite) or `… -- zig build test-fast -Dtest-filter="filter_a,filter_b"` (comma-separated filters compiled into **one** binary in a single pass, skipping the 16 multi-million-iteration `tests/fuzz/` suites – never chain multiple separate `-Dtest-file` invocations back-to-back).
+-   **End-of-Phase / Pre-Release Full Gate:** Run bounded `zig build test-fast` plus the affected `tests/fuzz/phase*_fuzz.zig` suites (or full `zig build test -Doptimize=ReleaseSafe`) once at the end of a phase, never repeatedly inside inner-loop subagent turns.
 
 ---
 

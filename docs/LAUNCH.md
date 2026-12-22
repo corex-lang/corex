@@ -65,7 +65,7 @@ The core extension (`syntaxes/corex.tmLanguage.json`, `language-configuration.js
     -   *Strict Sequencing:* Keep `vscode-ext-corex` (`v1.0.0`) local-only during `Phase 10.5`–`12.8` development, and publish publicly **only after** `CoreX v0.0.1` itself is tagged and live in Stage `L4` so Marketplace installers immediately find an official released `corex` toolchain.
     -   Publish `vscode-ext-corex` `v1.0.0` (with `assets/icon.png`, built-in `.cx` file-explorer icon, and `isolux` / `color-tracr`-grade `README.md` and `CHANGELOG.md`) to both the **Visual Studio Marketplace** (`code --install-extension corex-lang.corex`) and **OpenVSX** (serving Cursor, Antigravity, Windsurf, VSCodium, and Eclipse Theia users out of the box).
 4.  **Day-1 Icon Pack & Editor File-Icon Submissions (Zero Popularity Gate):**
-    -   Add the official CoreX logo (`#6352FF` / `#99A0FF` / monochrome glyph) to the **`svg.xul.is` SVG & Badge API icon pack** so all CoreX `README.md` headers, badges, and starter templates render native icons on day one.
+    -   Add the official CoreX logo (`#6352FF` / `#99A0FF` / monochrome glyph) to the **`svg.nx.fo` SVG & Badge API icon pack** so all CoreX `README.md` headers, badges, and starter templates render native icons on day one.
     -   Submit `.cx`, `corex.toml`, and `corex.lock` file-icon PRs to **Material Icon Theme** (`material-extensions/vscode-material-icon-theme`), **`vscode-icons`** (`vscode-icons/vscode-icons`), **Catppuccin Icons** (`catppuccin/vscode-icons`), **`nvim-web-devicons`**, and **`mini.icons`** (with explicit brand-owner authorization noted in the PR body).
 
 ---
