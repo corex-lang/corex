@@ -8,6 +8,14 @@
 /# complete payload/state handoff and copy `Waker` prior to spinlock release, while waiter `defer` guards
 /# always re-acquire the spinlock before coroutine frame exit to unlink or forward raced grants/items.
 
+use core/atomic.{AtomicBool, AtomicU32, AtomicUsize};
+
+use ./col.Vec;
+use ./math.widening_mul_u64;
+use ./mem.{AllocatorHandle, Arena, Layout};
+use ./sync.hardware_concurrency;
+use ./time.Duration;
+
 pub use core/async.{
     ASYNC_INLINE_CAP_BYTES,
     CancelSource,
@@ -63,14 +71,6 @@ pub use core/async.{
     task_group,
     yield_now,
 };
-
-use core/atomic.{AtomicBool, AtomicU32, AtomicUsize};
-
-use ./col.Vec;
-use ./math.widening_mul_u64;
-use ./mem.{AllocatorHandle, Arena, Layout};
-use ./sync.hardware_concurrency;
-use ./time.Duration;
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ------------- DMA Quarantine & CompletionReaper --------------

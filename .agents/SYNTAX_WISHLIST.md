@@ -24,60 +24,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 
 ## 2. Open Wishlist Proposals
 
-### `SW-001` – Structured `/|` Parameter & Field Docstring Syntax with Hover Formatting, Auto-Sorting & Lint Validation
-
--   **Category:** `Docstring & IDE UX` (User-Requested Priority)
--   **Problem & Friction:**
-    -   Currently (`docs` skill §1), `/|` docstrings use free-form prose and deliberately ban `@param` type lists so parameter types are not duplicated. However, multi-parameter functions, `@constructor` items, and `struct` declarations still need a clean, canonical way to attach a short 1-line explanation to each parameter without repeating its type, default value, or `/` & `*` zone (which already appear in the signature block of the `corex lsp` hover tooltip).
-    -   Free-form prose parameter explanations drift out of order when parameters are reordered or renamed, and render as unaligned paragraphs in IDE hover tooltips.
--   **Candidate CoreX Design(s):**
-    -   Introduce a lightweight, type-free parameter doc marker inside `/|` blocks (exact sigil/syntax to be chosen via first-principles design – e.g., `/| - param_name: description`, `/| @param param_name: description`, or `/| [param_name] description`):
-
-        ```cx
-        /| Copies up to `count` elements from `src` into `dst`, returning bytes written.
-        /|
-        /| - dst: Destination buffer receiving copied elements.
-        /| - src: Source slice read from index `0`.
-        /| - count: Maximum number of elements to transfer.
-        pub fn copy_bounded[T: Copy](dst: &mut [T], src: &[T], count: usize): usize { … }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (parsed strictly inside `TriviaKind.doc_comment` `/|` lines).
-    -   **`corex lsp` & `vscode-ext-corex`:** Renders a clean two-column or bulleted **Parameters** section inside hover tooltips (`param_name` + prose description only – zero redundant types), provides autocomplete for undocumented parameter names inside `/|`, highlights parameter tokens distinctly in `/|` comments, and updates documented parameter names automatically during `F2` rename.
-    -   **`corex fmt`:** Automatically sorts parameter doc entries inside `/|` to match the exact parameter declaration order in the signature.
-    -   **`corex check` (`W0xxx`):** Emits a warning (with Jaro–Winkler typo suggestion) if a `/|` parameter entry names a non-existent parameter or duplicates an entry.
--   **Real Call-Site Evidence:**
-    -   Immediately applicable across `614+` multi-parameter `pub fn` and method items across `core/*.cx` and `stdlib/cx/*.cx` (`+129` in `Phase 11.2a`, `+116` in `Phase 11.2b`, and `+118` in `Phase 11.3`: `serde.cx` `62` (`2979, 7104, 12471, 13543`), `test.cx` `31` (`2054, 3614, 5126`), `cli.cx` `14` (`2517, 3535, 5466`), `bench.cx` `11` (`1321, 1342, 1418`)).
-
-### `SW-002` – Structured `/|` Return Value & `T!E` Error-Variant Docstring Syntax with Hover & Error-Set Validation
-
--   **Category:** `Docstring & IDE UX` (User-Requested Priority)
--   **Problem & Friction:**
-    -   Companion to `SW-001`: functions returning non-trivial values or `T!E` error unions (`AllocError`, `IoError`, `ParseIntError`, etc.) currently describe return semantics and error conditions in unstructured prose inside `/|`, which neither renders as structured **Returns** / **Errors** sections in `corex lsp` hover cards nor checks whether the documented error variants actually match `E`.
--   **Candidate CoreX Design(s):**
-    -   Pair `SW-001` with dedicated, type-free return and per-error-variant `/|` markers (exact syntax to be evaluated alongside `SW-001` so parameters, returns, and errors form one cohesive `/|` micro-grammar):
-
-        ```cx
-        /| Parses a base-`radix` signed integer from `input`.
-        /|
-        /| - input: UTF-8 byte slice without leading whitespace.
-        /| - radix: Numeric base in `2..=36`.
-        /| -> Parsed integer value in target type `T`.
-        /| ! Empty: `input` has length `0`.
-        /| ! InvalidDigit: Encountered a byte outside `0..radix`.
-        /| ! Overflow: Value exceeds `T.MIN..=T.MAX`.
-        pub fn parse_int_radix[T: Signed](input: str, radix: u32): T!ParseIntError { … }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (parsed inside `/|` doc comments).
-    -   **`corex lsp` & `vscode-ext-corex`:** Renders structured **Returns** and **Errors** sections in hover tooltips (without repeating `T` or `ParseIntError`), autocompletes `E`'s enum variants inside `/|`, and updates variant names on `F2` rename.
-    -   **`corex fmt`:** Canonically orders `/|` sections (`Summary` → `Parameters` → `Returns` → `Errors`) and sorts error entries to match `enum E`'s variant declaration order.
-    -   **`corex check` (`W0xxx`):** Warns if a `/|` error marker is attached to a non-fallible function or names a variant absent from `E`.
--   **Real Call-Site Evidence:**
-    -   Immediately applicable across `493+` fallible `T!E` / `T?` functions across `stdlib/cx/` (`+105` in `Phase 11.2a`, `+95` in `Phase 11.2b`, and `+213` in `Phase 11.3` across `CliError`, `SerdeError`, `ArbitraryError`, and `IoError`: `serde.cx` `143`, `test.cx` `33`, `cli.cx` `32`, `bench.cx` `5`).
-
 ### `SW-005` – Civil Calendar, Timezone & Zero-Allocation Date/Time Formatting in `cx.time`
 
 -   **Category:** `Stdlib Ergonomics` (User-Requested)
@@ -352,6 +298,8 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 
 | ID | Proposal Summary | Decision | Rationale / Canonical Reference |
 | :--- | :--- | :--- | :--- |
+| `SW-001` | Structured `/\|` parameter (`: name:`, `: T:`) & intra-doc `[SymbolPath]` docstring micro-grammar with auto-sorting, lints & bidirectional `F2` rename | Approved & Implemented | `DR-27` `ADR-27A`–`27D` (`Phase 11.4c`: zero-copy `@soa` `DocAst` (`0` `TokenKind` delta), `corex fmt` `O(P)` signature-order sorting & `<= 150`-col `+4`-space hanging-indent wrapping, `W0213`–`W0215`, `W0415`–`W0417`, `W0420`–`W0421`, `corex lsp` structured hover, snippet completion, `documentation` semantic tokens, and bidirectional `F2` rename across code, `.named_arg` call labels, and `/\|`/`/#`). |
+| `SW-002` | Structured `/\|` return (`=>`), `T!E` error-variant (`! Variant:` / `! Outer.Inner:`), `T?` (`?`) & `unsafe:` contract docstrings with error-set validation | Approved & Implemented | `DR-27` `ADR-27A`–`27D` + `DR-29` `ADR-29C` (`Phase 11.4c`: `/\| =>` return semantics with `/\| ->` recovery, inductive `@from` / `@derive(From)` `! Variant:` verification & sorting (`W0418`, `W0419`), `?` `.None` & `unsafe:` contracts, `RuleMask64` at `64 / 64` rules (`RuleId 47..56`), plus `DR-33` `use ./fs & .FsError;` & universal single-symbol `{…}` unwrapping). |
 | `SW-003` | Multi-target `impl` blocks over closed `\|` type unions (`impl [Trait for] T1 \| T2 \| …`) | Approved & Implemented | `DR-26` `ADR-26B` (`ADR-26B.1`, `Phase 11.4a`: `AstArena.getImplDeclView`, per-target coherence & HIR/MIR expansion, `E0442`–`E0443`, `UR-26-01` `corex upgrade` merge, `corex fmt` & `corex lsp` multi-target navigation/rename). |
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
 | `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery + `UR-26-03` trailing-semicolon cleanup). |

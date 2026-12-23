@@ -669,7 +669,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\/# Renders deterministic `NO_COLOR=1` monochrome snapshots for 8-lane `render_diagnostic`, `render_box_table`,
         \\/# Myers `render_unified_diff`, and `TransactionalPatcher` with zero ANSI escapes or colored emojis.
         \\
-        \\use cx/cli as cli.{
+        \\use cx/cli & .{
         \\    ByteTextEdit,
         \\    ColAlign,
         \\    ColumnSpec,
@@ -2218,7 +2218,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
         \\/#
         \\/# Verifies `outlier_count == 3`, unshifted inlier `median_ns` & `stddev_ns`, and raw tail `p95_ns`/`p99_ns`.
         \\
-        \\use cx/bench as bench.{BenchStats};
+        \\use cx/bench & .BenchStats;
         \\use cx/math.abs;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
@@ -2811,7 +2811,7 @@ test "test_std04_redteam_and_audit_regressions" {
         \\/# Covers explicit `u32`-tag `@derive(Arbitrary)` payload enums, `swar_eq_byte8` adjacent `target ^ 1` lanes,
         \\/# and `MAX_TOML_DEPTH = 64` dotted-key and section-header depth limits.
         \\
-        \\use cx/cli as cli.{ShellKind};
+        \\use cx/cli & .ShellKind;
         \\use cx/mem.Arena;
         \\use cx/serde;
         \\use cx/std04_probe;
@@ -2962,7 +2962,7 @@ test "test_std04_redteam_and_audit_regressions" {
         const clean_lint_src =
             \\use cx/cli;
             \\use cx/mem.Arena;
-            \\use cx/serde as serde.{json, toml};
+            \\use cx/serde & .{json, toml};
             \\
             \\@cli_command(name: "lint-clean", version: "0.1.0")
             \\pub struct LintCleanCli {
@@ -3132,7 +3132,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\/# `TomlEditor` edit coalescing, `apply_in_memory` OOM/bounds guards, `>= 10,000`-line diagnostic
         \\/# gutter alignment, `SimVfs` `64 MiB` + `EBADF` enforcement, `exempt_depth` resets, and `align: 32` `Arbitrary`.
         \\
-        \\use cx/cli as cli.{
+        \\use cx/cli & .{
         \\    ByteTextEdit,
         \\    ColAlign,
         \\    ColumnSpec,
@@ -3148,7 +3148,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\use cx/mem.Arena;
         \\use cx/serde;
         \\use cx/std04_probe;
-        \\use cx/str as str.{String};
+        \\use cx/str & .String;
         \\use cx/test.{ChoiceCursor, sim};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------

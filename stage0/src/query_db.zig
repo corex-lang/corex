@@ -29,6 +29,8 @@ const pkg_cxi_seam = @import("pkg_cxi_seam.zig");
 const check_audit = @import("check_audit.zig");
 const lint_filter = @import("lint_filter.zig");
 const pkg_manifest = @import("pkg_manifest.zig");
+pub const doc_ast = @import("doc_ast.zig");
+pub const doc_check = @import("doc_check.zig");
 pub const c_frontend = @import("c_frontend.zig");
 pub const c_translate = @import("c_translate.zig");
 
@@ -477,7 +479,7 @@ pub const GotSlotId = enum(u32) {
     }
 };
 
-/// Canonical 18-stage demand-driven query pipeline (`PLAN.md` Phase 3 & Phase 5, `DR-12` §3.1, `DR-25` §3.2).
+/// Canonical 20-stage demand-driven query pipeline (`PLAN.md` Phase 3 & Phase 5, `DR-12` §3.1, `DR-25` §3.2, `DR-27` §2).
 pub const QueryStage = enum(u8) {
     /// Stage 0: External source text input (`FileId -> SourceInput`).
     source_text = 0,
@@ -515,6 +517,10 @@ pub const QueryStage = enum(u8) {
     lint_disabled_matrix = 16,
     /// Stage 17: Leaf filtered `DiagnosticSink` + `W0002`–`W0004` stale-expect projection (`FileId -> DiagnosticSink`).
     project_file_diagnostics = 17,
+    /// Stage 18: Zero-copy per-file `DocAst` sub-scanner (`FileId -> *DocAst`, `DR-27` §2.1).
+    parse_doc_ast = 18,
+    /// Stage 19: Signature-level docstring contract & `[SymbolPath]` verifier (`FileId -> *DocCheckArtifact`, `DR-27` §2.2).
+    check_item_docs = 19,
 };
 
 /// Universal 8-byte key uniquely identifying a node in the `CompilerDb` dependency DAG.
@@ -2088,7 +2094,7 @@ pub const CImportCache = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Total number of `QueryStage` variants in the canonical pipeline (`18`).
+/// Total number of `QueryStage` variants in the canonical pipeline (`20`).
 pub const STAGE_COUNT: usize = @typeInfo(QueryStage).@"enum".field_names.len;
 /// Total number of `Durability` tiers (`3`: `.low`, `.medium`, `.high`).
 pub const DURABILITY_COUNT: usize = @typeInfo(Durability).@"enum".field_names.len;
@@ -3934,6 +3940,38 @@ fn appendExtractedAstItemEntry(
     });
 }
 
+/// Returns `true` when `use_cst` contains a direct `&` (`.amp`) module-plus-items binding token (`DR-33`).
+fn hasUseItemAmpToken(
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    use_cst: CstNodeIndex,
+) bool {
+    if (use_cst.isNone() or use_cst.asInt() >= cst_arena.countNodes()) return false;
+    const start_idx: usize = use_cst.asInt();
+    const root_rec = cst_arena.getNode(use_cst);
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    const tok_count = token_buffer.countTokens();
+
+    var cursor: usize = start_idx + 1;
+    while (cursor < end_idx) {
+        const sub_rec = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+        if (sub_rec.kind == .attribute) {
+            cursor += @max(@as(usize, sub_rec.subtree_size), 1);
+            continue;
+        }
+        if (sub_rec.subtree_size <= 1 and !sub_rec.flags.is_missing_or_injected and
+            !sub_rec.token.isNone() and sub_rec.token.asInt() < tok_count)
+        {
+            if (token_buffer.getToken(sub_rec.token).kind == .amp) return true;
+        }
+        cursor += 1;
+    }
+    return false;
+}
+
 /// Extracts the position-independent `ItemTree` from `parsed` for `file_id`.
 fn extractItemTreeFromAst(
     allocator: std.mem.Allocator,
@@ -3999,6 +4037,11 @@ fn extractItemTreeFromAst(
         sig_tree_hasher.updateU32(entry.def_id.asInt());
         sig_tree_hasher.updateU8(@backingInt(entry.kind));
         sig_tree_hasher.updateU8(@backingInt(entry.visibility));
+        if (entry.kind == .use_decl) {
+            sig_tree_hasher.updateU8(
+                @intFromBool(hasUseItemAmpToken(&parsed.token_buffer, &parsed.cst_arena, entry.cst_node)),
+            );
+        }
         sig_tree_hasher.updateBytes(entry.name_text);
         sig_tree_hasher.updateFingerprint(entry.signature_fingerprint);
     }
@@ -5507,6 +5550,10 @@ pub const CompilerDb = struct {
     suppression_tables: std.AutoHashMapUnmanaged(u32, lint_filter.SuppressionTable) = .empty,
     /// Stage 17 leaf projected `DiagnosticSink`s keyed by `FileId.asInt()`.
     projected_file_diagnostics: std.AutoHashMapUnmanaged(u32, DiagnosticSink) = .empty,
+    /// Stage 18 heap-boxed zero-copy `DocAst` artifacts keyed by `FileId.asInt()`.
+    doc_asts: std.AutoHashMapUnmanaged(u32, *doc_ast.DocAst) = .empty,
+    /// Stage 19 heap-boxed docstring lint & cross-file touch artifacts keyed by `FileId.asInt()`.
+    doc_checks: std.AutoHashMapUnmanaged(u32, *doc_check.DocCheckArtifact) = .empty,
     /// Bounded LRU cache memoizing cross-file sibling symbol usage for single-file keystroke diagnostics.
     sibling_usage_cache: SiblingUsageCache = .{},
     /// Bounded LRU cache memoizing HIR-specialized reflective `MirModuleBundle`s (`<= 4,096` / `<= 32 MiB`).
@@ -5668,6 +5715,20 @@ pub const CompilerDb = struct {
             sink_ptr.deinit();
         }
         self.projected_file_diagnostics.deinit(self.allocator);
+
+        var doc_ast_iter = self.doc_asts.valueIterator();
+        while (doc_ast_iter.next()) |box_ptr| {
+            box_ptr.*.deinit();
+            self.allocator.destroy(box_ptr.*);
+        }
+        self.doc_asts.deinit(self.allocator);
+
+        var doc_chk_iter = self.doc_checks.valueIterator();
+        while (doc_chk_iter.next()) |box_ptr| {
+            box_ptr.*.deinit();
+            self.allocator.destroy(box_ptr.*);
+        }
+        self.doc_checks.deinit(self.allocator);
         self.sibling_usage_cache.deinit(self.allocator);
         self.specialized_mir_cache.deinit(self.allocator);
 
@@ -6323,6 +6384,8 @@ pub const CompilerDb = struct {
             .optimize_mir_module,
             .suppression_table,
             .project_file_diagnostics,
+            .parse_doc_ast,
+            .check_item_docs,
             => {
                 return FileId.fromInt(key.entity_index);
             },
@@ -6430,6 +6493,14 @@ pub const CompilerDb = struct {
         if (self.projected_file_diagnostics.fetchRemove(fid_raw)) |removed_kv| {
             var proj_val = removed_kv.value;
             proj_val.deinit();
+        }
+        if (self.doc_asts.fetchRemove(fid_raw)) |removed_kv| {
+            removed_kv.value.deinit();
+            self.allocator.destroy(removed_kv.value);
+        }
+        if (self.doc_checks.fetchRemove(fid_raw)) |removed_kv| {
+            removed_kv.value.deinit();
+            self.allocator.destroy(removed_kv.value);
         }
         _ = self.symbol_table.file_module_scopes.remove(fid_raw);
 
@@ -8249,6 +8320,8 @@ pub const CompilerDb = struct {
             .optimize_mir_module,
             .suppression_table,
             .project_file_diagnostics,
+            .parse_doc_ast,
+            .check_item_docs,
             => FileId.fromInt(key.entity_index),
             .item_tree_sig_proj,
             .body_ast_proj,
@@ -10819,6 +10892,24 @@ pub const CompilerDb = struct {
         return self.projected_file_diagnostics.getPtr(file_id.asInt()) orelse error.MissingSourceInput;
     }
 
+    /// Stage 18: Fetches or sub-scans the heap-boxed `DocAst` for `file_id` (`DR-27` §2.1).
+    pub fn parseDocAst(
+        self: *CompilerDb,
+        file_id: FileId,
+    ) QueryError!*const doc_ast.DocAst {
+        _ = try self.fetchQuery(QueryKey.forFile(.parse_doc_ast, file_id));
+        return self.doc_asts.get(file_id.asInt()) orelse error.MissingSourceInput;
+    }
+
+    /// Stage 19: Fetches or evaluates the heap-boxed `DocCheckArtifact` (`W0213`–`W0215`, `W0415`–`W0421`) for `file_id`.
+    pub fn checkItemDocs(
+        self: *CompilerDb,
+        file_id: FileId,
+    ) QueryError!*const doc_check.DocCheckArtifact {
+        _ = try self.fetchQuery(QueryKey.forFile(.check_item_docs, file_id));
+        return self.doc_checks.get(file_id.asInt()) orelse error.MissingSourceInput;
+    }
+
     /// Appends `file_id` and its transitive `file_use_edges` / `parent_to_child_mods` children in post-order.
     fn appendModuleSubtreePostOrder(
         self: *CompilerDb,
@@ -12279,6 +12370,8 @@ pub const CompilerDb = struct {
                 PackageId.fromInt(@intCast(key.entity_index)),
             ),
             .project_file_diagnostics => self.computeProjectFileDiagnostics(FileId.fromInt(key.entity_index)),
+            .parse_doc_ast => self.computeParseDocAst(FileId.fromInt(key.entity_index)),
+            .check_item_docs => self.computeCheckItemDocs(FileId.fromInt(key.entity_index)),
         };
     }
 
@@ -17082,6 +17175,155 @@ pub const CompilerDb = struct {
         return table_fp;
     }
 
+    /// Stage 18 compute routine: sub-scans `file_id`'s `/#` and `/|` blocks into a heap-boxed `*DocAst`.
+    /// Depends exclusively on `getSourceText(file_id)` and `parseCst(file_id)` (`Barrier-1` Early Cutoff).
+    fn computeParseDocAst(self: *CompilerDb, file_id: FileId) QueryError!Fingerprint128 {
+        const source = try self.getSourceText(file_id);
+        const parsed = try self.parseCst(file_id);
+        try self.unwindIfCanceled();
+
+        const box_ptr = self.allocator.create(doc_ast.DocAst) catch return error.OutOfMemory;
+        var is_installed = false;
+        errdefer if (!is_installed) self.allocator.destroy(box_ptr);
+
+        box_ptr.* = doc_ast.parseFileDocAst(
+            self.allocator,
+            file_id,
+            source,
+            &parsed.token_buffer,
+            &parsed.cst_arena,
+            &parsed.ast_arena,
+        ) catch return error.OutOfMemory;
+        errdefer if (!is_installed) box_ptr.deinit();
+
+        var hasher = StructuralHasher.init();
+        hasher.updateU32(file_id.asInt());
+        hasher.updateU32(box_ptr.module_doc_block.asInt());
+        hasher.updateU32(@intCast(box_ptr.blocks.items.len));
+        hasher.updateU32(@intCast(box_ptr.lines.items.len));
+        hasher.updateU32(@intCast(box_ptr.entries.len));
+        hasher.updateU32(@intCast(box_ptr.links.items.len));
+        for (box_ptr.blocks.items) |blk| {
+            hasher.updateU32(blk.attached_cst.asInt());
+            hasher.updateU32(blk.first_line);
+            hasher.updateU32(blk.first_entry);
+            hasher.updateU32(blk.first_link);
+            hasher.updateU32(blk.summary_virtual_end);
+            hasher.updateU32(blk.prose_virtual_end);
+            hasher.updateU16(blk.line_count);
+            hasher.updateU16(blk.entry_count);
+            hasher.updateU16(blk.link_count);
+            hasher.updateU16(@bitCast(blk.flags));
+        }
+        for (box_ptr.lines.items) |ln| {
+            hasher.updateU32(ln.raw_start_byte);
+            hasher.updateU8(ln.prefix_byte_len);
+            hasher.updateU8(@bitCast(ln.flags));
+            hasher.updateU16(ln.content_byte_len);
+            const c_start: usize = @min(@as(usize, ln.contentStartByte()), source.len);
+            const c_end: usize = @min(@max(@as(usize, ln.contentEndByte()), c_start), source.len);
+            hasher.updateBytes(source[c_start..c_end]);
+        }
+        var ent_i: usize = 0;
+        while (ent_i < box_ptr.entries.len) : (ent_i += 1) {
+            const ent = box_ptr.getEntry(ent_i);
+            hasher.updateU32(ent.sigil_start_byte);
+            hasher.updateU32(ent.header_end_byte);
+            hasher.updateU32(ent.name_start_byte);
+            hasher.updateU16(ent.name_byte_len);
+            hasher.updateU16(ent.first_line_rel);
+            hasher.updateU16(ent.entry_line_count);
+            hasher.updateU16(ent.pasted_type_byte_len);
+            hasher.updateU8(@backingInt(ent.kind));
+            hasher.updateU8(@backingInt(ent.recovery));
+            hasher.updateU8(@bitCast(ent.flags));
+        }
+        for (box_ptr.links.items) |lnk| {
+            hasher.updateU32(lnk.raw_open_bracket_byte);
+            hasher.updateU32(lnk.target_start_byte);
+            hasher.updateU16(lnk.raw_total_byte_len);
+            hasher.updateU16(lnk.target_byte_len);
+            hasher.updateU16(@bitCast(lnk.meta));
+        }
+        const doc_fp = hasher.final();
+
+        if (self.doc_asts.fetchPut(self.allocator, file_id.asInt(), box_ptr) catch return error.OutOfMemory) |prev_kv| {
+            prev_kv.value.deinit();
+            self.allocator.destroy(prev_kv.value);
+        }
+        is_installed = true;
+        return doc_fp;
+    }
+
+    /// Stage 19 compute routine: evaluates `W0213`–`W0215` and `W0415`–`W0421` against `file_id`'s `DocAst` and
+    /// signature tables, recording cross-file `resolveSignatures(target_fid)` dependencies.
+    fn computeCheckItemDocs(self: *CompilerDb, file_id: FileId) QueryError!Fingerprint128 {
+        const source = try self.getSourceText(file_id);
+        const parsed = try self.parseCst(file_id);
+        const parsed_docs = try self.parseDocAst(file_id);
+        const sup_table = try self.suppressionTable(file_id);
+        const eff_rules = try self.effectiveFileRules(file_id);
+        try self.ensureEnclosingRootSignatures(file_id);
+        _ = try self.extractItemTree(file_id);
+        if (!self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, file_id).asU64())) {
+            _ = try self.resolveSignatures(file_id);
+        }
+        try self.ensureFreshSignatureAstAndSideTables(file_id);
+        if (self.file_use_edges.getPtr(file_id.asInt())) |direct_edges| {
+            const edge_copy = self.allocator.dupe(FileId, direct_edges.items) catch return error.OutOfMemory;
+            defer self.allocator.free(edge_copy);
+            for (edge_copy) |dep_fid| {
+                if (!dep_fid.isNone() and dep_fid != file_id and
+                    self.source_inputs.contains(dep_fid.asInt()) and
+                    !self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, dep_fid).asU64()))
+                {
+                    _ = try self.resolveSignatures(dep_fid);
+                }
+            }
+        }
+        try self.unwindIfCanceled();
+
+        const box_ptr = self.allocator.create(doc_check.DocCheckArtifact) catch return error.OutOfMemory;
+        var is_installed = false;
+        errdefer if (!is_installed) self.allocator.destroy(box_ptr);
+
+        box_ptr.* = doc_check.checkFileItemDocs(
+            self.allocator,
+            &self.symbol_table,
+            &self.type_pool,
+            &self.interner,
+            .{
+                .file_id = file_id,
+                .source = source,
+                .token_buffer = &parsed.token_buffer,
+                .cst_arena = &parsed.cst_arena,
+                .ast_arena = &parsed.ast_arena,
+                .compiler_db = self,
+            },
+            parsed_docs,
+            sup_table,
+            eff_rules,
+        ) catch return error.OutOfMemory;
+        errdefer if (!is_installed) box_ptr.deinit();
+
+        for (box_ptr.touched_files) |target_fid| {
+            if (target_fid.isNone() or target_fid == file_id) continue;
+            if (!self.source_inputs.contains(target_fid.asInt())) continue;
+            const sig_key = QueryKey.forFile(.resolve_signatures, target_fid);
+            if (!self.in_flight_keys.contains(sig_key.asU64())) {
+                _ = try self.resolveSignatures(target_fid);
+            }
+        }
+
+        const out_fp = box_ptr.output_fingerprint;
+        if (self.doc_checks.fetchPut(self.allocator, file_id.asInt(), box_ptr) catch return error.OutOfMemory) |prev_kv| {
+            prev_kv.value.deinit();
+            self.allocator.destroy(prev_kv.value);
+        }
+        is_installed = true;
+        return out_fp;
+    }
+
     /// Shifts `raw_offset` by `byte_delta` when `raw_offset >= min_origin_byte`.
     inline fn rebaseByteOffset(raw_offset: u32, min_origin_byte: u32, byte_delta: i64) u32 {
         if (byte_delta == 0 or raw_offset < min_origin_byte) return raw_offset;
@@ -19126,6 +19368,55 @@ pub const CompilerDb = struct {
         diag_item.suggestions = fix_arr;
     }
 
+    /// Drops `W0202` `"unwrap single-symbol braces"` edits that overlap an active `W0404` `use`-tree rewrite
+    /// (since `W0404`'s pruned-tree normalizer already unwraps remaining 1-item braces without edit conflicts).
+    fn pruneOverlappingUseBraceFixesW0202(proj_sink: *DiagnosticSink) !void {
+        const arena_alloc = proj_sink.arena.asAllocator();
+        var w0404_edits: std.ArrayListUnmanaged(diagnostic.TextEdit) = .empty;
+        for (proj_sink.diagnostics.items) |diag_item| {
+            if (diag_item.code != .w0404_unused_import) continue;
+            for (diag_item.suggestions) |sug_item| {
+                try w0404_edits.appendSlice(arena_alloc, sug_item.edits);
+            }
+        }
+        if (w0404_edits.items.len == 0) return;
+
+        for (proj_sink.diagnostics.items) |*diag_ptr| {
+            if (diag_ptr.code != .w0202_non_idiomatic_construct or diag_ptr.suggestions.len == 0) continue;
+            const sug0 = diag_ptr.suggestions[0];
+            if (!std.mem.eql(u8, sug0.message, "unwrap single-symbol braces")) continue;
+
+            var kept_edits: std.ArrayListUnmanaged(diagnostic.TextEdit) = .empty;
+            for (sug0.edits) |brace_edit| {
+                var has_overlap = false;
+                for (w0404_edits.items) |unused_edit| {
+                    if (unused_edit.file_id == brace_edit.file_id and
+                        unused_edit.start_byte < brace_edit.end_byte and
+                        brace_edit.start_byte < unused_edit.end_byte)
+                    {
+                        has_overlap = true;
+                        break;
+                    }
+                }
+                if (!has_overlap) {
+                    try kept_edits.append(arena_alloc, brace_edit);
+                }
+            }
+            if (kept_edits.items.len == 0) {
+                diag_ptr.suggestions = &.{};
+            } else if (kept_edits.items.len < sug0.edits.len) {
+                const fix_arr = try arena_alloc.alloc(SuggestedFix, 1);
+                fix_arr[0] = .{
+                    .message = sug0.message,
+                    .applicability = sug0.applicability,
+                    .priority = sug0.priority,
+                    .edits = kept_edits.items,
+                };
+                diag_ptr.suggestions = fix_arr;
+            }
+        }
+    }
+
     /// Returns `true` if `file_id` is mounted via a non-`pub` parent `mod` declaration in `pkg_id`.
     fn isFileUnderNonPubModule(self: *const CompilerDb, file_id: FileId, pkg_id: PackageId) bool {
         var cur_fid = file_id;
@@ -20049,6 +20340,11 @@ pub const CompilerDb = struct {
         errdefer if (!is_proj_sink_installed) local_proj_sink.deinit();
         const proj_sink = &local_proj_sink;
 
+        const parsed_docs_for_lines = if (is_lint_target and eff_rules.isEnabled(.line_too_long))
+            try self.parseDocAst(file_id)
+        else
+            null;
+
         if (self.parsed_artifacts.getPtr(file_id.asInt())) |parsed_ptr| {
             for (parsed_ptr.diagnostics.asSlice()) |diag_item| {
                 filterAndRebaseDiagnosticIntoSink(
@@ -20117,7 +20413,8 @@ pub const CompilerDb = struct {
             }
             if (is_lint_target and eff_rules.isEnabled(.line_too_long)) {
                 const line_lint_settings = try self.getLintSemanticSettings(pkg_id);
-                lint_filter.emitLineTooLongDiagnostics(
+                lint_filter.emitLineTooLongDiagnosticsWithDocAst(
+                    self.allocator,
                     source,
                     file_id,
                     line_lint_settings.max_line_length,
@@ -20125,6 +20422,24 @@ pub const CompilerDb = struct {
                     &tracker,
                     eff_rules,
                     proj_sink,
+                    parsed_docs_for_lines,
+                    &parsed_ptr.token_buffer,
+                    &parsed_ptr.cst_arena,
+                ) catch return error.OutOfMemory;
+            }
+        }
+
+        if (is_lint_target) {
+            const doc_chk = try self.checkItemDocs(file_id);
+            for (doc_chk.diagnostics.asSlice()) |doc_diag| {
+                filterAndCloneSweepDiagnosticIntoSink(
+                    proj_sink,
+                    sup_table_ptr,
+                    &tracker,
+                    eff_rules,
+                    is_lint_target,
+                    file_id,
+                    doc_diag,
                 ) catch return error.OutOfMemory;
             }
         }
@@ -20361,6 +20676,7 @@ pub const CompilerDb = struct {
 
         if (is_lint_target) {
             self.fuseStructShorthandUnusedVarEdits(proj_sink) catch return error.OutOfMemory;
+            pruneOverlappingUseBraceFixesW0202(proj_sink) catch return error.OutOfMemory;
 
             var has_cross_file_fix_diag = false;
             for (proj_sink.diagnostics.items) |diag_item| {

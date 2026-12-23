@@ -674,7 +674,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
     {
         const app_src =
             \\use cx/cli;
-            \\use cx/serde as serde.{Deserialize, Deserializer, SerdeError, Serialize, Serializer};
+            \\use cx/serde & .{Deserialize, Deserializer, SerdeError, Serialize, Serializer};
             \\use cx/test.{Arbitrary, ArbitraryError, ChoiceCursor};
             \\
             \\@secret

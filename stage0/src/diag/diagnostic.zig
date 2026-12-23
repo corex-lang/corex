@@ -292,7 +292,7 @@ pub const DiagnosticCode = enum(u16) {
     e0251_glob_import_forbidden = 70,
     /// Invalid non-header `use` placement, bare URL/keyword import, or mismatched alias casing (`E0252`).
     e0252_invalid_use_placement_or_alias = 71,
-    /// Retired `{self, …}` specifier inside `use` symbol tree (`E0253`).
+    /// Retired `use … as <alias>.…`, `{self, …}` import item, or multi-module nested `use` brace tree (`E0253`).
     e0253_retired_use_tree_self_item = 72,
     /// Retired `super.` prefix, missing `/` after `.`/`..`, or multi-dot module path in `use` (`E0254`).
     e0254_retired_dot_or_super_module_path = 73,
@@ -513,7 +513,7 @@ pub const DiagnosticCode = enum(u16) {
     /// Forged or non-reifiable `MetaTypeId` in `@Type`/`@type_info_id` or invalid `@variant_*` argument (`E0523`).
     e0523_invalid_comptime_reflection = 178,
 
-    // W00xx to W05xx; Subsystem Warnings & 54 Active Built-In Lint Rules (`DR-25` & `Phase 11.4b`):
+    // W00xx to W05xx; Subsystem Warnings & 64 Active Built-In Lint Rules (`DR-25`, `DR-27` & `Phase 11.4c`):
     /// Deprecated CLI invocation or option (`W0001`).
     w0001_deprecated_cli_option = 179,
     /// Unfulfilled `@expect(…)` or stale/misplaced suppression directive (`W0002`).
@@ -566,73 +566,93 @@ pub const DiagnosticCode = enum(u16) {
     w0211_unit_expression_body = 203,
     /// Explicit `.Some(val)` wrapper on `T? = .None` `@attribute_schema` argument (`W0212`).
     w0212_redundant_attr_some = 204,
+    /// Duplicate `: param:`, `! Variant:`, `=>`, `?`, or `unsafe:` entry in `/|` docstring (`W0213`).
+    w0213_duplicate_doc_entry = 205,
+    /// Redundant parameter/return type or outer error enum prefix in `/|` docstring (`W0214`).
+    w0214_redundant_doc_type = 206,
+    /// Non-canonical `/|` docstring section order, parameter order, legacy `->`/foreign tag, or line wrap (`W0215`).
+    w0215_non_canonical_doc_order = 207,
     /// Intra-package `use` uses `pkg/` for same-folder sibling or `../` across subsystem boundaries (`W0216`).
-    w0216_noncanonical_import_locality = 205,
+    w0216_noncanonical_import_locality = 208,
     /// Intra-package `use` imports via an internal barrel facade instead of the defining `.cx` module (`W0217`).
-    w0217_intra_package_barrel_import = 206,
+    w0217_intra_package_barrel_import = 209,
     /// `as%` or `as|` on a statically lossless pair, or identity `x as Src` cast (`W0218`).
-    w0218_redundant_modal_cast = 207,
+    w0218_redundant_modal_cast = 210,
     /// Exclusive `..` range pattern over `char` or `u8` byte literals (`'a'..'z'`, `b'0'..b'9'`) (`W0220`).
-    w0220_exclusive_char_range_pattern = 208,
+    w0220_exclusive_char_range_pattern = 211,
     /// Multiline `|` pattern alternatives followed by `where` guard without outer `(A | B)` parentheses (`W0221`).
-    w0221_multiline_or_pattern_guard = 209,
+    w0221_multiline_or_pattern_guard = 212,
     /// Unused region capability or linear binding (`W0308`).
-    w0308_unused_region_allocation = 210,
+    w0308_unused_region_allocation = 213,
     /// Slice or array bounds not statically proven under `--sast-strict` (`W0314`).
-    w0314_unproven_bounds_access = 211,
+    w0314_unproven_bounds_access = 214,
     /// Panic inside vacated non-`Copy` projection inserts abort guard (`W0329`).
-    w0329_vacated_projection_panic_abort = 212,
+    w0329_vacated_projection_panic_abort = 215,
     /// Unreachable high-risk capability exported by dependency (`W0330`).
-    w0330_ambient_dead_capability_in_dep = 213,
+    w0330_ambient_dead_capability_in_dep = 216,
     /// Non-seeded entropy, wall clock, or pointer-address hash in `corex test --sim` (`W0332`).
-    w0332_nondeterministic_sim_source = 214,
+    w0332_nondeterministic_sim_source = 217,
     /// Redundant `@inline`, `@no_alloc`, `@no_panic`, or `@no_block` on private/generic/`=> expr;` fn (`W0333`).
-    w0333_redundant_private_contract = 215,
+    w0333_redundant_private_contract = 218,
     /// `.clone()` on non-`Copy` binding at provable last use (`W0334`).
-    w0334_redundant_move_clone = 216,
+    w0334_redundant_move_clone = 219,
     /// Repeated string concatenation or growth inside loop without `StringBuilder` (`W0335`).
-    w0335_string_concat_in_loop = 217,
+    w0335_string_concat_in_loop = 220,
     /// `errdefer` block has zero incoming fallible unwind edges while in scope (`W0336`).
-    w0336_unreachable_errdefer = 218,
+    w0336_unreachable_errdefer = 221,
     /// Unreachable pattern arm in `match` expression (`W0401`).
-    w0401_unreachable_pattern_arm = 219,
+    w0401_unreachable_pattern_arm = 222,
     /// Unused local variable binding or function parameter (`W0402`).
-    w0402_unused_binding = 220,
+    w0402_unused_binding = 223,
     /// Reference to symbol marked `@deprecated` (`W0403`).
-    w0403_deprecated_symbol = 221,
+    w0403_deprecated_symbol = 224,
     /// Unused `use` import item or alias (`W0404`).
-    w0404_unused_import = 222,
+    w0404_unused_import = 225,
     /// `var` binding or `&mut` parameter never mutated (`W0405`).
-    w0405_unused_mut_binding = 223,
+    w0405_unused_mut_binding = 226,
     /// `pub(pkg)` or `pub(super)` symbol never referenced outside its module (`W0406`).
-    w0406_unused_pkg_visibility = 224,
+    w0406_unused_pkg_visibility = 227,
     /// Redundant boolean literal comparison or `if cond => true else false` branch (`W0407`).
-    w0407_needless_bool_branch = 225,
+    w0407_needless_bool_branch = 228,
     /// Nested `if a { if b { … } }` without `else` branch (`W0408`).
-    w0408_collapsible_if = 226,
+    w0408_collapsible_if = 229,
     /// `match` with single substantive arm and `_ => {}` wildcard (`W0409`).
-    w0409_simplifiable_match = 227,
+    w0409_simplifiable_match = 230,
     /// Verbose `match` reimplementing `orelse` or postfix `?` (`W0410`).
-    w0410_manual_orelse_or_try = 228,
+    w0410_manual_orelse_or_try = 231,
     /// Single-use local temporary immediately consumed on the next line (`W0411`).
-    w0411_single_use_temp = 229,
+    w0411_single_use_temp = 232,
     /// Redundant `.clone()` on a `Copy` receiver (`W0412`).
-    w0412_clone_on_copy = 230,
+    w0412_clone_on_copy = 233,
     /// Immutable `&T` parameter where `T: Copy` and `sizeof(T) <= 16` (`W0413`).
-    w0413_trivially_copy_pass_by_ref = 231,
+    w0413_trivially_copy_pass_by_ref = 234,
     /// Identical LHS and RHS operands in comparison, logical, or bitwise operator (`W0414`).
-    w0414_identical_operands = 232,
+    w0414_identical_operands = 235,
+    /// Documented `: name:` in `/|` does not match any parameter of the item (`W0415`).
+    w0415_unknown_doc_param = 236,
+    /// `/|` docstring documents some value parameters while omitting other required parameters (`W0416`).
+    w0416_partial_doc_params = 237,
+    /// `/|` or `/#` docstring uses a structured sigil forbidden on the target declaration (`W0417`).
+    w0417_invalid_doc_marker = 238,
+    /// Documented `! Variant:` in `/|` does not match any variant of the return error type (`W0418`).
+    w0418_unknown_doc_error_variant = 239,
+    /// Documented `! Variant:` entries in `/|` are out of error `enum` declaration order (`W0419`).
+    w0419_unsorted_doc_error_variants = 240,
+    /// Externally public `unsafe` declaration lacks an `/| unsafe:` safety contract (`W0420`).
+    w0420_missing_unsafe_doc = 241,
+    /// Intra-doc `[SymbolPath]` link in `/|` or `/#` does not resolve to an in-scope symbol (`W0421`).
+    w0421_broken_doc_link = 242,
     /// Full host-width `Int[N]` specifier (`u8[8]`, `u16[16]`, …) in `bit_field` or backed `enum` (`W0422`).
-    w0422_redundant_bit_field_subwidth = 233,
+    w0422_redundant_bit_field_subwidth = 243,
     /// Function exceeds MIR inlining cost threshold (`W0501`).
-    w0501_inlining_budget_exceeded = 234,
+    w0501_inlining_budget_exceeded = 244,
 
     /// Ergonomic alias for undeclared `@cfg(cfg.feature.<name>)` predicates (`E0435`).
     pub const e0435_unknown_cfg_feature: DiagnosticCode = .e0435_invalid_cfg_predicate;
     /// Ergonomic alias for `.e0502_integer_constant_overflow`.
     pub const e0502_integer_overflow: DiagnosticCode = .e0502_integer_constant_overflow;
 
-    /// Returns the raw integer discriminant (`0..234`) of this `DiagnosticCode`.
+    /// Returns the raw integer discriminant (`0..244`) of this `DiagnosticCode`.
     pub inline fn asInt(self: DiagnosticCode) u16 {
         return @backingInt(self);
     }
@@ -652,7 +672,7 @@ pub const DiagnosticCode = enum(u16) {
         return self.asDescriptor().default_severity;
     }
 
-    /// Returns the bijective `RuleId` if this `DiagnosticCode` is one of the 54 active built-in lint rules.
+    /// Returns the bijective `RuleId` if this `DiagnosticCode` is one of the 64 active built-in lint rules.
     pub inline fn asLintRuleId(self: DiagnosticCode) ?RuleId {
         const mapped = DIAG_CODE_TO_RULE_ID[@backingInt(self)];
         return if (mapped == 0xFF) null else @fromBackingInt(@intCast(mapped));
@@ -667,7 +687,7 @@ pub const DiagnosticCode = enum(u16) {
 /// Fixed 64-bit bitmask over all CoreX v1.0 built-in lint rules (`RuleId` bit coordinates `0..63`).
 pub const RuleMask64 = u64;
 
-/// Strongly typed v1.0 rule identifier at fixed `RuleMask64` bit coordinates (`54` active rules; `DR-25` §4.2).
+/// Strongly typed v1.0 rule identifier at fixed `RuleMask64` bit coordinates (`64` active rules; `DR-25` §4.2 & `DR-27` §3.1).
 pub const RuleId = enum(u8) {
     /// Unfulfilled `@expect(…)` or stale/misplaced suppression (`W0002`).
     unused_suppression = 0,
@@ -763,6 +783,26 @@ pub const RuleId = enum(u8) {
     redundant_attr_some = 45,
     /// `errdefer` block has zero incoming fallible unwind edges while in scope (`W0336`).
     unreachable_errdefer = 46,
+    /// Duplicate `: param:`, `! Variant:`, `=>`, `?`, or `unsafe:` entry in `/|` docstring (`W0213`).
+    duplicate_doc_entry = 47,
+    /// Redundant type annotation or outer error enum prefix in `/|` docstring (`W0214`).
+    redundant_doc_type = 48,
+    /// Non-canonical `/|` docstring section order, parameter order, legacy `->`/foreign tag, or line wrap (`W0215`).
+    non_canonical_doc_order = 49,
+    /// Documented `: name:` in `/|` does not match any parameter on the declaration (`W0415`).
+    unknown_doc_param = 50,
+    /// `/|` docstring documents a subset of value parameters while omitting others (`W0416`).
+    partial_doc_params = 51,
+    /// `/|` or `/#` docstring uses a structured sigil forbidden on the target declaration (`W0417`).
+    invalid_doc_marker = 52,
+    /// Documented `! Variant:` in `/|` does not match any variant of the return error type (`W0418`).
+    unknown_doc_error_variant = 53,
+    /// Documented `! Variant:` entries in `/|` are out of error `enum` declaration order (`W0419`).
+    unsorted_doc_error_variants = 54,
+    /// Externally public `unsafe` declaration lacks an `/| unsafe:` safety contract (`W0420`).
+    missing_unsafe_doc = 55,
+    /// Intra-doc `[SymbolPath]` link in `/|` or `/#` does not resolve (`W0421`).
+    broken_doc_link = 56,
     /// Intra-package `use` violates `./`, `../`, or `pkg/` locality conventions (`W0216`).
     noncanonical_import_locality = 57,
     /// Intra-package `use` imports via an internal barrel facade instead of defining `.cx` file (`W0217`).
@@ -778,14 +818,14 @@ pub const RuleId = enum(u8) {
     /// Physical source line exceeds `[lint.settings].max-line-length` (`150` columns by default, `W0124`).
     line_too_long = 63,
 
-    /// Total count of active CoreX v1.0 built-in lint rules (`54`).
-    pub const COUNT: usize = 54;
+    /// Total count of active CoreX v1.0 built-in lint rules (`64`).
+    pub const COUNT: usize = 64;
 
-    /// Alias for `COUNT` emphasizing active sparse bit count in `RuleMask64` (`54`).
-    pub const ACTIVE_COUNT: usize = 54;
+    /// Alias for `COUNT` emphasizing full `64 / 64` bit allocation in `RuleMask64`.
+    pub const ACTIVE_COUNT: usize = 64;
 
-    /// Bitmask of `RuleMask64` coordinates reserved for upcoming `Phase 11.4c` wave (`47..56`).
-    pub const RESERVED_MASK: RuleMask64 = (@as(u64, 1) << 57) - (@as(u64, 1) << 47);
+    /// Bitmask of unallocated `RuleMask64` coordinates (`0`; all 64 bits `0..63` are active in v1.0).
+    pub const RESERVED_MASK: RuleMask64 = 0;
 
     /// Returns the fixed `0..63` `RuleMask64` bit coordinate of this `RuleId`.
     pub inline fn asInt(self: RuleId) u8 {
@@ -815,15 +855,15 @@ pub const RuleId = enum(u8) {
 
 /// Informational taxonomy grouping for `corex explain` and `--format json` (`DR-25` §2.1).
 pub const LintCategory = enum(u8) {
-    /// Probable bug, Trojan Source hazard, unreachable code, or simulation nondeterminism (`4` rules).
+    /// Probable bug, Trojan Source hazard, broken contract, unreachable code, or simulation nondeterminism.
     correctness = 0,
-    /// Dubious or confusing code that may mask subtle logic bugs (`13` rules).
+    /// Dubious or confusing code that may mask subtle logic bugs.
     suspicious = 1,
-    /// Readability, self-documenting naming, and simplified control flow (`14` rules).
+    /// Readability, self-documenting naming, and simplified control flow.
     clarity = 2,
-    /// Canonical CoreX surface conventions and hygiene (`18` rules).
+    /// Canonical CoreX surface conventions and hygiene.
     style = 3,
-    /// Zero-cost ownership, copy, and allocation performance (`5` rules).
+    /// Zero-cost ownership, copy, and allocation performance.
     perf = 4,
 
     /// Returns the canonical lowercase category label.
@@ -840,14 +880,14 @@ pub const LintCategory = enum(u8) {
 
 /// Compiler pipeline stage that produces candidates for a built-in lint rule (`DR-25` §4.1).
 pub const LintPassStage = enum(u8) {
-    /// Pass 1A lexical / `TokenBuffer` scan (`W0101`–`W0104`, `W0119`, `W0121`–`W0123`).
+    /// Pass 1A lexical / `TokenBuffer` scan (`W0101`–`W0104`, `W0119`, `W0121`–`W0124`).
     token_buffer = 0,
-    /// Pass 1B `LosslessCstArena` + `AstArena` walk (`W0003`, `W0004`, `W0201`–`W0203`, `W0220`, `W0221`).
+    /// Pass 1B `LosslessCstArena` + `AstArena` / `DocAst` walk (`W0003`, `W0004`, `W0201`–`W0203`, `W0213`, `W0215`, `W0220`, `W0221`).
     cst_ast = 1,
     /// Pass 2 `SymbolResolver` scope/module graph (`W0103`, `W0204`, `W0216`, `W0217`, `W0404`, `W0406`).
     resolve = 2,
-    /// Pass 3 `TypeSystem` / typed HIR (`W0120`, `W0205`–`W0206`, `W0208`–`W0212`, `W0218`,
-    /// `W0401`–`W0403`, `W0405`, `W0407`–`W0412`, `W0414`, `W0422`).
+    /// Pass 3 `TypeSystem` / typed HIR & `DocAst` contracts (`W0120`, `W0205`–`W0206`, `W0208`–`W0212`, `W0214`,
+    /// `W0218`, `W0401`–`W0403`, `W0405`, `W0407`–`W0412`, `W0414`–`W0422`).
     typecheck = 3,
     /// Pass 4 `MirSast` dataflow & ownership (`W0207`, `W0308`, `W0329`–`W0336`, `W0413`).
     mir_sast = 4,
@@ -857,9 +897,9 @@ pub const LintPassStage = enum(u8) {
     post_filter = 6,
 };
 
-/// Canonical metadata record for each of the 54 active CoreX v1.0 built-in lint rules (`DR-25` §4.2).
+/// Canonical metadata record for each built-in lint rule in `DIAGNOSTIC_LINT_CATALOG` (`DR-25` §4.2).
 pub const LintRuleMeta = struct {
-    /// Fixed `0..62` `RuleMask64` bit identifier.
+    /// Fixed `0..63` `RuleMask64` bit identifier.
     rule_id: RuleId,
     /// Bijective `W0xxx` `DiagnosticCode`.
     diag_code: DiagnosticCode,
@@ -877,7 +917,7 @@ pub const LintRuleMeta = struct {
 
 /// Classification outcome of `lookupLintRuleBySelector` (`0` heap allocations).
 pub const LintSelectorLookup = union(enum) {
-    /// Matched one of the 49 active suppressible built-in lint rules.
+    /// Matched an active suppressible built-in lint rule in `DIAGNOSTIC_LINT_CATALOG`.
     rule: RuleId,
     /// Matched a forbidden blanket or category name (`*`, `all`, `warnings`, `style`, `clarity`, etc.).
     forbidden_category_or_wildcard: void,
@@ -1475,8 +1515,9 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code = .e0253_retired_use_tree_self_item,
         .code_str = "E0253",
         .default_severity = .err,
-        .title = "retired 'self' entry inside 'use' symbol tree",
-        .explanation = "`self` inside `{…}` import trees is retired; bind the module before `.` via `use cx/fs as fs.{File};`.",
+        .title = "retired 'use … as <alias>.…', '{self, …}' import item, or multi-module nested 'use' brace tree",
+        .explanation = "Connect dual module-and-symbol imports with `& .` (`use ./fs & .FsError;`, `use cx/fs as vfs & .Reader;`) " ++
+            "instead of `as <alias>.…`, `{self, …}`, or multi-module nested `use` brace trees.",
     },
     .{
         .code = .e0254_retired_dot_or_super_module_path,
@@ -2432,6 +2473,29 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .explanation = "Optional `T? = .None` attribute parameters auto-lift bare `T` arguments; write `val` instead of `.Some(val)`.",
     },
     .{
+        .code = .w0213_duplicate_doc_entry,
+        .code_str = "W0213",
+        .default_severity = .warning,
+        .title = "duplicate structured entry in '/|' doc comment",
+        .explanation = "Each `: param:`, `! Variant:`, `=>`, `?`, and `unsafe:` entry may appear at most once in a `/|` doc block.",
+    },
+    .{
+        .code = .w0214_redundant_doc_type,
+        .code_str = "W0214",
+        .default_severity = .warning,
+        .title = "redundant type annotation or outer error enum prefix in '/|' doc comment",
+        .explanation = "CoreX signatures carry types directly; omit `(T)` / `<T> -` from `: param:` and `=>` " ++
+            "and write `! Variant:` without repeating the outer error enum prefix.",
+    },
+    .{
+        .code = .w0215_non_canonical_doc_order,
+        .code_str = "W0215",
+        .default_severity = .warning,
+        .title = "non-canonical '/|' doc comment section order, sigil spelling, or line wrapping",
+        .explanation = "Order `/|` sections as Summary, Prose, `: param:`, `=>`, `! Variant:`, `?`, `unsafe:` " ++
+            "matching signature parameter order and wrap reflowable entry lines within `150` columns.",
+    },
+    .{
         .code = .w0216_noncanonical_import_locality,
         .code_str = "W0216",
         .default_severity = .warning,
@@ -2634,6 +2698,56 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
             "(`x == x`, `a and a`, `if c => a else a`) indicates a typo.",
     },
     .{
+        .code = .w0415_unknown_doc_param,
+        .code_str = "W0415",
+        .default_severity = .warning,
+        .title = "documented ': param:' name does not match any parameter on item",
+        .explanation = "Every `: name:` entry in a `/|` doc block must match a non-`self` generic or value parameter of the declaration.",
+    },
+    .{
+        .code = .w0416_partial_doc_params,
+        .code_str = "W0416",
+        .default_severity = .warning,
+        .title = "incomplete ': param:' coverage in '/|' doc comment",
+        .explanation = "When a `/|` doc block documents at least one value parameter, document all remaining non-`self`, non-`_` parameters.",
+    },
+    .{
+        .code = .w0417_invalid_doc_marker,
+        .code_str = "W0417",
+        .default_severity = .warning,
+        .title = "structured doc sigil is not valid for target item or return signature",
+        .explanation = "Structured `/|` sigils must match the item kind and signature (`=>` requires non-`unit`, `!` requires `T!E`, " ++
+            "`?` requires `T?`, `unsafe:` requires `unsafe`/`extern`, and `/#` forbids item markers).",
+    },
+    .{
+        .code = .w0418_unknown_doc_error_variant,
+        .code_str = "W0418",
+        .default_severity = .warning,
+        .title = "documented '! Variant:' does not match any variant of return error type",
+        .explanation = "Every `! Variant:` or `! Outer.Inner:` entry must resolve to a variant of `E` (or `@from`-wrapped inner error enum).",
+    },
+    .{
+        .code = .w0419_unsorted_doc_error_variants,
+        .code_str = "W0419",
+        .default_severity = .warning,
+        .title = "documented '! Variant:' entries are out of error 'enum' declaration order",
+        .explanation = "Order `! Variant:` entries in `/|` doc comments to match the declaration order of variants in the return error `enum`.",
+    },
+    .{
+        .code = .w0420_missing_unsafe_doc,
+        .code_str = "W0420",
+        .default_severity = .warning,
+        .title = "public 'unsafe' declaration lacks '/| unsafe:' safety contract",
+        .explanation = "Externally public `pub unsafe` and `@export unsafe` declarations must document caller safety preconditions via `/| unsafe:`.",
+    },
+    .{
+        .code = .w0421_broken_doc_link,
+        .code_str = "W0421",
+        .default_severity = .warning,
+        .title = "unresolved '[SymbolPath]' intra-doc link in doc comment",
+        .explanation = "Intra-doc `[SymbolPath]` links in `/|` and `/#` comments must resolve to an in-scope type, member, module, or built-in.",
+    },
+    .{
         .code = .w0422_redundant_bit_field_subwidth,
         .code_str = "W0422",
         .default_severity = .warning,
@@ -2649,7 +2763,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
     },
 };
 
-/// Canonical 54-rule active CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2 & `Phase 11.4b`).
+/// Canonical 64-rule active CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2, `DR-27` §3.1 & `Phase 11.4c`).
 pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
     .{
         .rule_id = .unused_suppression,
@@ -3075,6 +3189,96 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .is_unnecessary_tag = false,
     },
     .{
+        .rule_id = .duplicate_doc_entry,
+        .diag_code = .w0213_duplicate_doc_entry,
+        .slug = "duplicate-doc-entry",
+        .category = .suspicious,
+        .stage = .cst_ast,
+        .default_applicability = .unspecified,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .redundant_doc_type,
+        .diag_code = .w0214_redundant_doc_type,
+        .slug = "redundant-doc-type",
+        .category = .style,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .non_canonical_doc_order,
+        .diag_code = .w0215_non_canonical_doc_order,
+        .slug = "non-canonical-doc-order",
+        .category = .style,
+        .stage = .cst_ast,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .unknown_doc_param,
+        .diag_code = .w0415_unknown_doc_param,
+        .slug = "unknown-doc-param",
+        .category = .correctness,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .partial_doc_params,
+        .diag_code = .w0416_partial_doc_params,
+        .slug = "partial-doc-params",
+        .category = .clarity,
+        .stage = .typecheck,
+        .default_applicability = .unspecified,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .invalid_doc_marker,
+        .diag_code = .w0417_invalid_doc_marker,
+        .slug = "invalid-doc-marker",
+        .category = .correctness,
+        .stage = .typecheck,
+        .default_applicability = .unspecified,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .unknown_doc_error_variant,
+        .diag_code = .w0418_unknown_doc_error_variant,
+        .slug = "unknown-doc-error-variant",
+        .category = .correctness,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .unsorted_doc_error_variants,
+        .diag_code = .w0419_unsorted_doc_error_variants,
+        .slug = "unsorted-doc-error-variants",
+        .category = .style,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .missing_unsafe_doc,
+        .diag_code = .w0420_missing_unsafe_doc,
+        .slug = "missing-unsafe-doc",
+        .category = .correctness,
+        .stage = .typecheck,
+        .default_applicability = .unspecified,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .broken_doc_link,
+        .diag_code = .w0421_broken_doc_link,
+        .slug = "broken-doc-link",
+        .category = .suspicious,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
         .rule_id = .noncanonical_import_locality,
         .diag_code = .w0216_noncanonical_import_locality,
         .slug = "noncanonical-import-locality",
@@ -3139,7 +3343,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
     },
 };
 
-/// Mask with all 54 active v1.0 built-in lint rule bits enabled (`0xFE00_7FFF_FFFF_FFFF`).
+/// Mask with all 64 active v1.0 built-in lint rule bits enabled (`0xFFFF_FFFF_FFFF_FFFF`).
 pub const ALL_RULES_MASK: RuleMask64 = blk: {
     var mask: RuleMask64 = 0;
     for (DIAGNOSTIC_LINT_CATALOG) |meta| {
@@ -3235,16 +3439,16 @@ pub const DIAGNOSTIC_CODE_STR_MAP = blk: {
 
 comptime {
     @setEvalBranchQuota(100_000);
-    std.debug.assert(DIAGNOSTIC_CATALOG.len == 235);
+    std.debug.assert(DIAGNOSTIC_CATALOG.len == 245);
     std.debug.assert(DIAGNOSTIC_CODE_STR_MAP.keys().len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@typeInfo(DiagnosticCode).@"enum".field_names.len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@sizeOf(RuleId) == 1);
     std.debug.assert(@sizeOf(RuleMask64) == 8);
-    std.debug.assert(RuleId.COUNT == 54);
-    std.debug.assert(RuleId.ACTIVE_COUNT == 54);
-    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 54);
-    std.debug.assert(RuleId.RESERVED_MASK == 0x01FF_8000_0000_0000);
-    std.debug.assert(ALL_RULES_MASK == 0xFE00_7FFF_FFFF_FFFF);
+    std.debug.assert(RuleId.COUNT == 64);
+    std.debug.assert(RuleId.ACTIVE_COUNT == 64);
+    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 64);
+    std.debug.assert(RuleId.RESERVED_MASK == 0);
+    std.debug.assert(ALL_RULES_MASK == 0xFFFF_FFFF_FFFF_FFFF);
     std.debug.assert(@popCount(ALL_RULES_MASK) == RuleId.ACTIVE_COUNT);
     std.debug.assert((ALL_RULES_MASK & RuleId.RESERVED_MASK) == 0);
     for (DIAGNOSTIC_CATALOG, 0..) |entry, i| {
@@ -3284,13 +3488,13 @@ comptime {
         }
         cat_counts[@backingInt(meta.category)] += 1;
     }
-    std.debug.assert(auto_count == 34);
+    std.debug.assert(auto_count == 40);
     std.debug.assert(unsafe_count == 7);
-    std.debug.assert(diag_only_count == 13);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.correctness)] == 4);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.suspicious)] == 13);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.clarity)] == 14);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 18);
+    std.debug.assert(diag_only_count == 17);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.correctness)] == 8);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.suspicious)] == 15);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.clarity)] == 15);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 21);
     std.debug.assert(cat_counts[@backingInt(LintCategory.perf)] == 5);
     std.debug.assert(DiagnosticCode.w0001_deprecated_cli_option.asLintRuleId() == null);
     std.debug.assert(DiagnosticCode.w0314_unproven_bounds_access.asLintRuleId() == null);
@@ -3819,9 +4023,38 @@ test "test_diagnostic_sink_error_cap_and_patcher" {
     try std.testing.expectEqual(@as(u32, 1), outcome.applied_count);
     try std.testing.expectEqualStrings("call(&socket);", outcome.patched_source);
 
-    try std.testing.expectEqual(@as(usize, 235), DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 54), DIAGNOSTIC_LINT_CATALOG.len);
-    try std.testing.expectEqual(@as(RuleMask64, 0xFE00_7FFF_FFFF_FFFF), ALL_RULES_MASK);
+    try std.testing.expectEqual(@as(usize, 245), DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 64), DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(RuleMask64, 0xFFFF_FFFF_FFFF_FFFF), ALL_RULES_MASK);
+    try std.testing.expectEqual(RuleId.duplicate_doc_entry, lookupLintRuleBySelector("duplicate-doc-entry").rule);
+    try std.testing.expectEqual(RuleId.duplicate_doc_entry, lookupLintRuleBySelector("W0213").rule);
+    try std.testing.expectEqual(RuleId.redundant_doc_type, lookupLintRuleBySelector("redundant-doc-type").rule);
+    try std.testing.expectEqual(RuleId.redundant_doc_type, lookupLintRuleBySelector("W0214").rule);
+    try std.testing.expectEqual(
+        RuleId.non_canonical_doc_order,
+        lookupLintRuleBySelector("non-canonical-doc-order").rule,
+    );
+    try std.testing.expectEqual(RuleId.non_canonical_doc_order, lookupLintRuleBySelector("W0215").rule);
+    try std.testing.expectEqual(RuleId.unknown_doc_param, lookupLintRuleBySelector("unknown-doc-param").rule);
+    try std.testing.expectEqual(RuleId.unknown_doc_param, lookupLintRuleBySelector("W0415").rule);
+    try std.testing.expectEqual(RuleId.partial_doc_params, lookupLintRuleBySelector("partial-doc-params").rule);
+    try std.testing.expectEqual(RuleId.partial_doc_params, lookupLintRuleBySelector("W0416").rule);
+    try std.testing.expectEqual(RuleId.invalid_doc_marker, lookupLintRuleBySelector("invalid-doc-marker").rule);
+    try std.testing.expectEqual(RuleId.invalid_doc_marker, lookupLintRuleBySelector("W0417").rule);
+    try std.testing.expectEqual(
+        RuleId.unknown_doc_error_variant,
+        lookupLintRuleBySelector("unknown-doc-error-variant").rule,
+    );
+    try std.testing.expectEqual(RuleId.unknown_doc_error_variant, lookupLintRuleBySelector("W0418").rule);
+    try std.testing.expectEqual(
+        RuleId.unsorted_doc_error_variants,
+        lookupLintRuleBySelector("unsorted-doc-error-variants").rule,
+    );
+    try std.testing.expectEqual(RuleId.unsorted_doc_error_variants, lookupLintRuleBySelector("W0419").rule);
+    try std.testing.expectEqual(RuleId.missing_unsafe_doc, lookupLintRuleBySelector("missing-unsafe-doc").rule);
+    try std.testing.expectEqual(RuleId.missing_unsafe_doc, lookupLintRuleBySelector("W0420").rule);
+    try std.testing.expectEqual(RuleId.broken_doc_link, lookupLintRuleBySelector("broken-doc-link").rule);
+    try std.testing.expectEqual(RuleId.broken_doc_link, lookupLintRuleBySelector("W0421").rule);
     try std.testing.expectEqual(RuleId.redundant_attr_some, lookupLintRuleBySelector("redundant-attr-some").rule);
     try std.testing.expectEqual(RuleId.redundant_attr_some, lookupLintRuleBySelector("W0212").rule);
     try std.testing.expectEqual(RuleId.unreachable_errdefer, lookupLintRuleBySelector("unreachable-errdefer").rule);

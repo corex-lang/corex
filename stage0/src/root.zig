@@ -36,6 +36,10 @@ pub const unicode_confusables = @import("unicode_confusables.zig");
 pub const unicode_escape_hover = @import("unicode_escape_hover.zig");
 /// Four-scope `RuleMask64` / laminar AST suppression matcher and `W0002`–`W0004` filter (`DR-25`).
 pub const lint_filter = @import("lint_filter.zig");
+/// Zero-copy `/|` & `/#` docstring arena (`DocAst`), sub-scanner, and 5-step CST normalizer (`DR-27`, `DR-29`).
+pub const doc_ast = @import("doc_ast.zig");
+/// Semantic `/|` & `/#` docstring contract verifier (`W0213`–`W0215`, `W0415`–`W0421`) and `[SymbolPath]` resolver.
+pub const doc_check = @import("doc_check.zig");
 /// Unified `W0202` idiom linter, `corex check --fix`, and `DR-17` `--caps` / `--explain-caps` auditor.
 pub const check_audit = @import("check_audit.zig");
 /// Built-in zero-dependency LSP 3.17 JSON-RPC 2.0 server (`corex lsp`, `DR-12` & `DR-17`).
@@ -260,7 +264,7 @@ pub const Fingerprint128 = query_db.Fingerprint128;
 pub const StructuralHasher = query_db.StructuralHasher;
 /// Packed 32-bit definition handle (`file_index` + `local_item_index`).
 pub const DefId = query_db.DefId;
-/// Canonical 14-stage demand-driven query pipeline stage enum.
+/// Canonical 20-stage demand-driven query pipeline stage enum.
 pub const QueryStage = query_db.QueryStage;
 /// Universal 8-byte key identifying a node in the `CompilerDb` dependency DAG.
 pub const QueryKey = query_db.QueryKey;
@@ -848,11 +852,11 @@ pub const SuggestedFix = diagnostic.SuggestedFix;
 pub const LabeledSpan = diagnostic.LabeledSpan;
 /// Canonical non-overlapping diagnostic code enum.
 pub const DiagnosticCode = diagnostic.DiagnosticCode;
-/// Dense `0..43` identifier for the 44 built-in CoreX v1.0 warning lint rules (`DR-25`).
+/// Dense `0..63` identifier for the 64 built-in CoreX v1.0 warning lint rules (`DR-25` & `DR-27`).
 pub const RuleId = diagnostic.RuleId;
-/// Single-register 64-bit bitset over the 44 built-in CoreX v1.0 lint rules (`DR-25`).
+/// Single-register 64-bit bitset over the 64 built-in CoreX v1.0 lint rules (`DR-25` & `DR-27`).
 pub const RuleMask64 = diagnostic.RuleMask64;
-/// Full 44-rule bitmask (`(1 << 44) - 1`).
+/// Full 64-rule bitmask (`0xFFFF_FFFF_FFFF_FFFF`).
 pub const ALL_RULES_MASK = diagnostic.ALL_RULES_MASK;
 /// Five-category built-in lint taxonomy (`DR-25` §1.1).
 pub const LintCategory = diagnostic.LintCategory;
@@ -860,8 +864,28 @@ pub const LintCategory = diagnostic.LintCategory;
 pub const LintPassStage = diagnostic.LintPassStage;
 /// Static metadata entry in `DIAGNOSTIC_LINT_CATALOG`.
 pub const LintRuleMeta = diagnostic.LintRuleMeta;
-/// Canonical 44-rule CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2).
+/// Canonical 64-rule CoreX Built-In Lint Catalog (`DR-25` §2.2 & `DR-27` §2.2).
 pub const DIAGNOSTIC_LINT_CATALOG = diagnostic.DIAGNOSTIC_LINT_CATALOG;
+/// Strongly typed 32-bit docstring block handle (`DocAst.blocks`).
+pub const DocBlockId = doc_ast.DocBlockId;
+/// 12-byte physical docstring line span mapping virtual offsets to `source`.
+pub const DocLineSpan = doc_ast.DocLineSpan;
+/// Canonical structured `/|` contract entry classification (`:`, `=>`, `!`, `?`, `unsafe:`).
+pub const DocEntryKind = doc_ast.DocEntryKind;
+/// 24-byte Structure-of-Arrays structured `/|` contract entry record.
+pub const DocEntry = doc_ast.DocEntry;
+/// 16-byte intra-doc `[SymbolPath]` link span record.
+pub const DocLinkSpan = doc_ast.DocLinkSpan;
+/// 32-byte docstring block descriptor attached to a `CstNodeIndex`.
+pub const DocBlock = doc_ast.DocBlock;
+/// Immutable per-file zero-copy SoA docstring arena (`QueryStage.parse_doc_ast`).
+pub const DocAst = doc_ast.DocAst;
+/// Read-only syntax and optional `CompilerDb` context for docstring verification and LSP resolvers.
+pub const DocSyntaxContext = doc_check.DocSyntaxContext;
+/// Resolved target metadata for an intra-doc `[SymbolPath]` link.
+pub const DocResolvedTarget = doc_check.DocResolvedTarget;
+/// Stage-19 `CompilerDb` docstring verification artifact (`QueryStage.check_item_docs`).
+pub const DocCheckArtifact = doc_check.DocCheckArtifact;
 /// Classification returned by `lookupLintRuleBySelector`.
 pub const LintSelectorLookup = diagnostic.LintSelectorLookup;
 /// $O(1)$ bijective `W0xxx` / `kebab-case` rule selector classifier.
@@ -890,6 +914,8 @@ test "test_root_module_references_all_phase0_submodules" {
     _ = upgrade_engine;
     _ = unicode_confusables;
     _ = lint_filter;
+    _ = doc_ast;
+    _ = doc_check;
     _ = check_audit;
     _ = lsp_server;
     _ = symbol_resolver;

@@ -4,7 +4,8 @@
 //! Phase 7, Phase 7.5 (`DR-21`), Phase 7.6 (`DR-22`), Phase 8 (`DR-08`, `DR-10`, `DR-18`),
 //! Phase 9 (`DR-11`, `DR-16`, `DR-17`), Phase 10 (`DR-12`, `DR-14`, `DR-17`), Phase 10.6 (`DR-23`),
 //! Phase 11.1 (`STD-01`), Phase 11.1b (`DR-24`), Phase 11.1c (`DR-25`), Phase 11.2a (`STD-02`),
-//! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), and Phase 11.4a (`DR-26`, `DR-29`–`DR-32`) isolated unit tests
+//! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), Phase 11.4a (`DR-26`, `DR-29`–`DR-32`),
+//! Phase 11.4b (`DR-26`, `DR-31`), and Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`) isolated unit tests
 //! (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`),
 //! deterministic PRNG fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
 //!
@@ -96,6 +97,8 @@ pub const phase11_std04_lsp_test = @import("unit/phase11_std04_lsp_test.zig");
 pub const phase114a_grammar_vfs_upgrade_test = @import("unit/phase114a_grammar_vfs_upgrade_test.zig");
 /// Exhaustive Phase 11.4b (`DR-26`, `DR-31`) negative `compile_fail` (`E0255`–`E0259`, `E0444`–`E0455`, `E0523`) suite.
 pub const phase114b_compile_fail_test = @import("compile_fail/phase114b_compile_fail_test.zig");
+/// Comprehensive Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`) `DocAst`, 10-rule docstring lint, & `DR-33` `use` suite.
+pub const phase114c_doc_ast_check_use_test = @import("unit/phase114c_doc_ast_check_use_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -182,6 +185,7 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase11_std04_lsp_test;
     _ = phase114a_grammar_vfs_upgrade_test;
     _ = phase114b_compile_fail_test;
+    _ = phase114c_doc_ast_check_use_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

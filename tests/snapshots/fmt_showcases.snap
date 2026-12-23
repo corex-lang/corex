@@ -1,6 +1,6 @@
 /# Dashboard formatting showcase.
 
-use cx/io as io.{BufReader as Br, Read, Write};
+use cx/io & .{BufReader as Br, Read, Write};
 use cx/mem;
 
 const MIN_PORT: u16 = 80;

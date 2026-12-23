@@ -17,6 +17,7 @@ const vfs = @import("vfs_sourcemap.zig");
 const syn = @import("syntax_arenas.zig");
 const diag = @import("diag/diagnostic.zig");
 const unicode_confusables = @import("unicode_confusables.zig");
+const doc_ast = @import("doc_ast.zig");
 
 pub const FileId = mem.FileId;
 pub const StringId = mem.StringId;
@@ -701,8 +702,8 @@ fn matchCheckDirectiveHeader(comment_text: []const u8) ?usize {
     return pos + "check:".len;
 }
 
-/// Scans `comment_text` (e.g., `/| doc text // corex check: …`) for an embedded trailing `// corex check:` suffix.
-fn findEmbeddedCheckDirectiveInDocLine(doc_line: []const u8) ?usize {
+/// Scans `doc_line` (e.g., `/| doc text // corex check: …`) for an embedded trailing `// corex check:` suffix.
+pub fn findEmbeddedCheckDirectiveInDocLine(doc_line: []const u8) ?usize {
     var search_from: usize = 2;
     while (std.mem.indexOfPos(u8, doc_line, search_from, "//")) |slash_pos| {
         if (slash_pos > 0 and (doc_line[slash_pos - 1] == ' ' or doc_line[slash_pos - 1] == '\t')) {
@@ -713,6 +714,157 @@ fn findEmbeddedCheckDirectiveInDocLine(doc_line: []const u8) ?usize {
         search_from = slash_pos + 2;
     }
     return null;
+}
+
+/// Extends `raw_start_byte` backward across the contiguous outer `/|` docstring block immediately attached
+/// to `first_tok`, bounded strictly above the preceding real token so laminar Scope-3 nesting is preserved.
+fn extendStartByteAcrossAttachedDocBlock(
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    first_tok: TokenIndex,
+    raw_start_byte: u32,
+) u32 {
+    const tok_total = token_buffer.countTokens();
+    if (first_tok.isNone() or first_tok.asInt() >= tok_total or raw_start_byte == 0) return raw_start_byte;
+
+    // Locate the exclusive end byte of the immediately preceding non-synthesized token:
+    var prev_tok_end: usize = 0;
+    var has_prev_real_tok = false;
+    var scan_tok_idx: usize = first_tok.asInt();
+    while (scan_tok_idx > 0) {
+        scan_tok_idx -= 1;
+        const prev_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(scan_tok_idx)));
+        if (prev_rec.flags.is_synthesized) continue;
+        prev_tok_end = @min(@as(usize, prev_rec.byte_offset) + @as(usize, prev_rec.byte_len), source.len);
+        has_prev_real_tok = true;
+        break;
+    }
+
+    const region_end: usize = @min(@as(usize, raw_start_byte), source.len);
+    if (prev_tok_end >= region_end) return raw_start_byte;
+
+    var cursor: usize = prev_tok_end;
+    if (has_prev_real_tok) {
+        // Advance past same-line trailing trivia belonging to the preceding token:
+        while (cursor < region_end) {
+            const ch_byte = source[cursor];
+            if (ch_byte == ' ' or ch_byte == '\t') {
+                cursor += 1;
+            } else if (ch_byte == '\r') {
+                cursor += 1;
+                if (cursor < region_end and source[cursor] == '\n') cursor += 1;
+                break;
+            } else if (ch_byte == '\n') {
+                cursor += 1;
+                break;
+            } else if (ch_byte == '/' and cursor + 1 < region_end and source[cursor + 1] == '*') {
+                cursor += 2;
+                var depth: u32 = 1;
+                var crossed_nl = false;
+                while (cursor < region_end and depth > 0) {
+                    if (source[cursor] == '\n' or source[cursor] == '\r') crossed_nl = true;
+                    if (source[cursor] == '/' and cursor + 1 < region_end and source[cursor + 1] == '*') {
+                        depth += 1;
+                        cursor += 2;
+                    } else if (source[cursor] == '*' and cursor + 1 < region_end and source[cursor + 1] == '/') {
+                        depth -= 1;
+                        cursor += 2;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+                if (crossed_nl) break;
+            } else if (ch_byte == '/' and cursor + 1 < region_end and
+                (source[cursor + 1] == '/' or source[cursor + 1] == '|' or source[cursor + 1] == '#'))
+            {
+                cursor += 2;
+                while (cursor < region_end and source[cursor] != '\n' and source[cursor] != '\r') : (cursor += 1) {}
+                if (cursor < region_end and source[cursor] == '\r') {
+                    cursor += 1;
+                    if (cursor < region_end and source[cursor] == '\n') cursor += 1;
+                } else if (cursor < region_end and source[cursor] == '\n') {
+                    cursor += 1;
+                }
+                break;
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+
+    if (cursor >= region_end) return raw_start_byte;
+
+    // Scan comments inside `[cursor .. region_end)` and extract the trailing contiguous `/|` run:
+    const GapLine = struct {
+        is_outer_doc: bool,
+        start_byte: u32,
+        newlines_after: u32,
+    };
+    var stack_lines: [128]GapLine = undefined;
+    var line_count: usize = 0;
+
+    while (cursor < region_end) {
+        const ch_byte = source[cursor];
+        if (ch_byte == ' ' or ch_byte == '\t') {
+            cursor += 1;
+        } else if (ch_byte == '\r') {
+            cursor += 1;
+            if (cursor < region_end and source[cursor] == '\n') cursor += 1;
+            if (line_count > 0) stack_lines[line_count - 1].newlines_after += 1;
+        } else if (ch_byte == '\n') {
+            cursor += 1;
+            if (line_count > 0) stack_lines[line_count - 1].newlines_after += 1;
+        } else if (ch_byte == '/' and cursor + 1 < region_end and source[cursor + 1] == '*') {
+            const c_start: u32 = @intCast(cursor);
+            cursor += 2;
+            var depth: u32 = 1;
+            while (cursor < region_end and depth > 0) {
+                if (source[cursor] == '/' and cursor + 1 < region_end and source[cursor + 1] == '*') {
+                    depth += 1;
+                    cursor += 2;
+                } else if (source[cursor] == '*' and cursor + 1 < region_end and source[cursor + 1] == '/') {
+                    depth -= 1;
+                    cursor += 2;
+                } else {
+                    cursor += 1;
+                }
+            }
+            if (line_count == stack_lines.len) {
+                std.mem.copyForwards(GapLine, stack_lines[0 .. stack_lines.len - 1], stack_lines[1..]);
+                line_count -= 1;
+            }
+            stack_lines[line_count] = .{ .is_outer_doc = false, .start_byte = c_start, .newlines_after = 0 };
+            line_count += 1;
+        } else if (ch_byte == '/' and cursor + 1 < region_end and
+            (source[cursor + 1] == '/' or source[cursor + 1] == '|' or source[cursor + 1] == '#'))
+        {
+            const c_start: u32 = @intCast(cursor);
+            const is_outer = source[cursor + 1] == '|';
+            cursor += 2;
+            while (cursor < region_end and source[cursor] != '\n' and source[cursor] != '\r') : (cursor += 1) {}
+            if (line_count == stack_lines.len) {
+                std.mem.copyForwards(GapLine, stack_lines[0 .. stack_lines.len - 1], stack_lines[1..]);
+                line_count -= 1;
+            }
+            stack_lines[line_count] = .{ .is_outer_doc = is_outer, .start_byte = c_start, .newlines_after = 0 };
+            line_count += 1;
+        } else {
+            cursor += 1;
+        }
+    }
+
+    if (line_count == 0) return raw_start_byte;
+    const last_cmt = stack_lines[line_count - 1];
+    if (!last_cmt.is_outer_doc or last_cmt.newlines_after >= 2) return raw_start_byte;
+
+    var run_first = line_count - 1;
+    while (run_first > 0 and
+        stack_lines[run_first - 1].is_outer_doc and
+        stack_lines[run_first - 1].newlines_after == 1)
+    {
+        run_first -= 1;
+    }
+    return @min(stack_lines[run_first].start_byte, raw_start_byte);
 }
 
 /// Computes the `[start_byte, end_byte)` token span of a CST subtree (`null` if empty/synthesized only).
@@ -1385,7 +1537,15 @@ pub fn extractFileSuppressionTable(
                     var target_end: u32 = @intCast(source.len);
                     if (findOutermostConstructStartingAtToken(token_buffer, cst_arena, target_tok)) |owner_cst| {
                         if (computeCstSubtreeByteBounds(token_buffer, cst_arena, owner_cst)) |bounds| {
-                            target_start = bounds.start_byte;
+                            target_start = if (cst_arena.getNode(owner_cst).kind.isDocumentable())
+                                extendStartByteAcrossAttachedDocBlock(
+                                    source,
+                                    token_buffer,
+                                    bounds.first_tok,
+                                    bounds.start_byte,
+                                )
+                            else
+                                bounds.start_byte;
                             target_end = bounds.end_byte;
                         }
                         target_has_cfg = inspectOwnerSiblingAttrs(source, token_buffer, cst_arena, owner_cst).has_cfg;
@@ -1471,6 +1631,16 @@ pub fn extractFileSuppressionTable(
             if (!has_computed_owner_meta) {
                 has_computed_owner_meta = true;
                 cached_owner_bounds = computeCstSubtreeByteBounds(token_buffer, cst_arena, owner_cst);
+                if (cached_owner_bounds) |*bounds_ptr| {
+                    if (owner_rec.kind.isDocumentable()) {
+                        bounds_ptr.start_byte = extendStartByteAcrossAttachedDocBlock(
+                            source,
+                            token_buffer,
+                            bounds_ptr.first_tok,
+                            bounds_ptr.start_byte,
+                        );
+                    }
+                }
                 sibling_has_cfg = inspectOwnerSiblingAttrs(source, token_buffer, cst_arena, owner_cst).has_cfg;
             }
             const owner_bounds = cached_owner_bounds orelse break;
@@ -1685,6 +1855,39 @@ pub fn isCandidateSuppressed(
     }
 
     return false;
+}
+
+/// Pure read-only check returning `true` if `rule_id` is suppressed across Scopes 4 -> 3 -> 2 at `start_byte`
+/// without mutating any `FulfillmentTracker` bitmasks.
+pub fn isRuleSuppressedAtSpanReadOnly(
+    table: *const SuppressionTable,
+    rule_id: RuleId,
+    start_byte: u32,
+) bool {
+    const bit = rule_id.bit();
+    if ((table.any_suppressed_mask & bit) == 0) return false;
+
+    if (findDisjointLineSpan(table.line_spans, start_byte)) |line_idx| {
+        if ((table.line_spans[line_idx].own_mask & bit) != 0) return true;
+    }
+
+    const slice = table.ast_spans.slice();
+    const starts = slice.items(.start_byte);
+    if (rightmostStartAtOrBefore(starts, start_byte)) |initial_idx| {
+        const ends = slice.items(.end_byte);
+        const parents = slice.items(.parent_idx);
+        const eff_masks = slice.items(.eff_mask);
+
+        var cur: u16 = @intCast(initial_idx);
+        while (cur != SuppressionTable.NONE_IDX and start_byte >= ends[cur]) {
+            cur = parents[cur];
+        }
+        if (cur != SuppressionTable.NONE_IDX and (eff_masks[cur] & bit) != 0) {
+            return true;
+        }
+    }
+
+    return ((table.file_expect_mask | table.file_allow_mask) & bit) != 0;
 }
 
 /// Emits surgical `MachineApplicable` `TextEdit`s pruning unfulfilled `file-expect`, `@expect`, and `expect(…)` rules (`W0002`).
@@ -3115,9 +3318,42 @@ pub fn emitLineTooLongDiagnostics(
     eff_rules: EffectiveFileRules,
     sink: *DiagnosticSink,
 ) !void {
+    return emitLineTooLongDiagnosticsWithDocAst(
+        null,
+        source,
+        file_id,
+        max_line_length,
+        sup_table,
+        tracker,
+        eff_rules,
+        sink,
+        null,
+        null,
+        null,
+    );
+}
+
+/// Docstring-aware `W0124` (`line-too-long`) scanner exempting wrappable `/|` entry lines covered by active
+/// unsuppressed `W0215` while still fulfilling `@expect(line-too-long)` in `tracker`.
+pub fn emitLineTooLongDiagnosticsWithDocAst(
+    allocator_opt: ?Allocator,
+    source: []const u8,
+    file_id: FileId,
+    max_line_length: u16,
+    sup_table: *const SuppressionTable,
+    tracker: *FulfillmentTracker,
+    eff_rules: EffectiveFileRules,
+    sink: *DiagnosticSink,
+    parsed_doc_ast_opt: ?*const doc_ast.DocAst,
+    token_buffer_opt: ?*const TokenBuffer,
+    cst_arena_opt: ?*const LosslessCstArena,
+) !void {
     if (!eff_rules.isEnabled(.line_too_long) or sup_table.is_generated_file) return;
     const max_cols_u16: u16 = @max(@min(max_line_length, MAX_LINE_LENGTH_MAX), MAX_LINE_LENGTH_MIN);
     const max_cols: usize = max_cols_u16;
+
+    var cached_doc_block_id: doc_ast.DocBlockId = .none;
+    var cached_w0215_fires = false;
 
     var line_start: usize = 0;
     while (line_start < source.len) {
@@ -3139,7 +3375,8 @@ pub fn emitLineTooLongDiagnostics(
         }
 
         const measured = stripTrailingToolDirectiveForLineLength(source[line_start..line_end]);
-        if (measured.len <= max_cols or std.mem.trim(u8, measured, " \t").len == 0) {
+        const trimmed_left = std.mem.trimStart(u8, measured, " \t");
+        if (measured.len <= max_cols or trimmed_left.len == 0) {
             line_start = next_line_start;
             continue;
         }
@@ -3164,6 +3401,41 @@ pub fn emitLineTooLongDiagnostics(
                 .aux_u16 = max_cols_u16,
                 .aux_payload = col_count,
             };
+
+            // Exempt reflowable `/|` entry lines that active unsuppressed `W0215` wraps:
+            if (eff_rules.isEnabled(.non_canonical_doc_order) and std.mem.startsWith(u8, trimmed_left, "/|")) {
+                if (allocator_opt) |alloc| {
+                    if (parsed_doc_ast_opt) |parsed_docs| {
+                        if (token_buffer_opt) |tok_buf| {
+                            if (cst_arena_opt) |cst_ar| {
+                                const slash_byte: u32 = @intCast(line_start + (measured.len - trimmed_left.len));
+                                if (try doc_ast.doesW0215WrapOverlongDocLine(
+                                    alloc,
+                                    source,
+                                    tok_buf,
+                                    cst_ar,
+                                    parsed_docs,
+                                    slash_byte,
+                                    max_cols,
+                                    &cached_doc_block_id,
+                                    &cached_w0215_fires,
+                                )) |w0215_span_start| {
+                                    if (!isRuleSuppressedAtSpanReadOnly(
+                                        sup_table,
+                                        .non_canonical_doc_order,
+                                        w0215_span_start,
+                                    )) {
+                                        _ = isCandidateSuppressed(sup_table, tracker, cand);
+                                        line_start = next_line_start;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!isCandidateSuppressed(sup_table, tracker, cand)) {
                 try materializeLexCstLintCandidate(source, file_id, null, cand, sink);
             }

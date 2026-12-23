@@ -34,7 +34,7 @@ const QUERY_DB_FUZZ_ITERATIONS: usize = 300;
 
 /// Syntactic item and statement building blocks for Phase 3 formatter fuzzing.
 const FMT_SEED_ITEMS = [_][]const u8{
-    "use cx/io as io.{Write, Read, BufReader as Br};\n",
+    "use cx/io & .{Write, Read, BufReader as Br};\n",
     "use cx/mem.{size_of, align_of,};\n",
     "const MAX_LIMIT: usize = 0x1000u64;\n",
     "const MIN_LIMIT: usize = 16_usize;\n",

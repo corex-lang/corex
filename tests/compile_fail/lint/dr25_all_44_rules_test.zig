@@ -1,8 +1,8 @@
-//! Phase 11.4b (`DR-25` §2.2 & §4.4, `DR-26`, `DR-31`) Exhaustive 54-Rule Matrix, Auto-Fix Convergence & Cross-Platform Suite
+//! Phase 11.4c (`DR-25` §2.2 & §4.4, `DR-26`, `DR-27`, `DR-31`, `DR-33`) Exhaustive 64-Rule Matrix, Auto-Fix & Cross-Platform Suite
 //!
-//! Exercises every active built-in lint rule (`54` rules in `RuleMask64`, `ALL_RULES_MASK = 0xFE00_7FFF_FFFF_FFFF`)
+//! Exercises every active built-in lint rule (`64` rules in `RuleMask64`, `ALL_RULES_MASK = 0xFFFF_FFFF_FFFF_FFFF`)
 //! across negative triggers (`Severity.warning` only, `[W0xxx/slug]` rendered headers), adjacent false-positive
-//! guards (`0` warnings), and `<= 2`-pass `applyCheckFixesOnDb` convergence (`34` `Auto` + `7` `Unsafe` rules).
+//! guards (`0` warnings), and `<= 2`-pass `applyCheckFixesOnDb` convergence (`40` `Auto` + `7` `Unsafe` rules).
 //!
 //! Also verifies cascading `W0002` stale-`@expect` cleanup, `CRLF` (`\r\n`) four-scope suppression and
 //! docstring hoisting, cross-platform `CompiledGlob64` (`\` vs. `/`), and multi-target `W0413` word-width gates.
@@ -46,9 +46,9 @@ const HarnessMode = enum(u8) {
     multi_file_pkg = 3,
 };
 
-/// Complete verification specification for a single active `DR-25` / `Phase 11.4a` built-in lint rule.
+/// Complete verification specification for a single active `DR-25`–`DR-27` built-in lint rule.
 const RuleVerificationCase = struct {
-    /// Sparse `0..62` `RuleMask64` rule identifier under test.
+    /// Dense `0..63` `RuleMask64` rule identifier under test.
     rule_id: RuleId,
     /// Expected `DiagnosticCode` (`W0xxx`).
     expected_code: DiagnosticCode,
@@ -68,10 +68,10 @@ const RuleVerificationCase = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-// -------------------- 54-Rule Matrix Specs --------------------
+// -------------------- 64-Rule Matrix Specs --------------------
 
-/// Exhaustive 54-entry table covering every active `RuleId` in `DIAGNOSTIC_LINT_CATALOG` order.
-const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
+/// Exhaustive 64-entry table covering every active `RuleId` in `DIAGNOSTIC_LINT_CATALOG` order.
+const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
     // [0] W0002 / unused-suppression (Auto):
     .{
         .rule_id = .unused_suppression,
@@ -1349,7 +1349,283 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [47] W0216 / noncanonical-import-locality (Auto, RuleId = 57):
+    // [47] W0213 / duplicate-doc-entry (Diag, RuleId = 47):
+    .{
+        .rule_id = .duplicate_doc_entry,
+        .expected_code = .w0213_duplicate_doc_entry,
+        .expected_slug = "duplicate-doc-entry",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        \\/| Sums two signed integers.
+        \\/|
+        \\/| : lhs: Left operand.
+        \\/| : lhs: Duplicate left operand.
+        \\/| : rhs: Right operand.
+        \\/| => Sum of both operands.
+        \\pub fn add_dup(lhs: i32, rhs: i32): i32 => lhs + rhs;
+        ++ "\n",
+        .positive_src =
+        \\/| Sums two signed integers.
+        \\/|
+        \\/| : lhs: Left operand.
+        \\/| : rhs: Right operand.
+        \\/| => Sum of both operands.
+        \\pub fn add_dup(lhs: i32, rhs: i32): i32 => lhs + rhs;
+        ++ "\n",
+    },
+    // [48] W0214 / redundant-doc-type (Auto, RuleId = 48):
+    .{
+        .rule_id = .redundant_doc_type,
+        .expected_code = .w0214_redundant_doc_type,
+        .expected_slug = "redundant-doc-type",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| Scales an integer by two.
+        \\/|
+        \\/| : value (i32): Input integer.
+        \\/| => Scaled integer.
+        \\pub fn scale_two(value: i32): i32 => value * 2;
+        ++ "\n",
+        .positive_src =
+        \\/| Scales an integer by two.
+        \\/|
+        \\/| : value: Input integer.
+        \\/| => Scaled integer.
+        \\pub fn scale_two(value: i32): i32 => value * 2;
+        ++ "\n",
+    },
+    // [49] W0215 / non-canonical-doc-order (Auto, RuleId = 49):
+    .{
+        .rule_id = .non_canonical_doc_order,
+        .expected_code = .w0215_non_canonical_doc_order,
+        .expected_slug = "non-canonical-doc-order",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| : second: Second operand.
+        \\/| : first: First operand.
+        \\/| -> Combined sum.
+        \\/| Combines two operands.
+        \\pub fn combine_pair(first: i32, second: i32): i32 => first + second;
+        ++ "\n",
+        .positive_src =
+        \\/| Combines two operands.
+        \\/|
+        \\/| : first: First operand.
+        \\/| : second: Second operand.
+        \\/| => Combined sum.
+        \\pub fn combine_pair(first: i32, second: i32): i32 => first + second;
+        ++ "\n",
+    },
+    // [50] W0415 / unknown-doc-param (Auto, RuleId = 50):
+    .{
+        .rule_id = .unknown_doc_param,
+        .expected_code = .w0415_unknown_doc_param,
+        .expected_slug = "unknown-doc-param",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| Clamps requested byte capacity.
+        \\/|
+        \\/| : capactiy: Requested byte capacity.
+        \\/| => Clamped capacity.
+        \\pub fn clamp_cap(capacity: usize): usize => capacity;
+        ++ "\n",
+        .positive_src =
+        \\/| Clamps requested byte capacity.
+        \\/|
+        \\/| : capacity: Requested byte capacity.
+        \\/| => Clamped capacity.
+        \\pub fn clamp_cap(capacity: usize): usize => capacity;
+        ++ "\n",
+    },
+    // [51] W0416 / partial-doc-params (Diag, RuleId = 51):
+    .{
+        .rule_id = .partial_doc_params,
+        .expected_code = .w0416_partial_doc_params,
+        .expected_slug = "partial-doc-params",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        \\/| Multiplies count by byte stride.
+        \\/|
+        \\/| : count: Element count.
+        \\/| => Total byte span.
+        \\pub fn span_bytes(count: usize, stride: usize): usize => count * stride;
+        ++ "\n",
+        .positive_src =
+        \\/| Multiplies count by byte stride.
+        \\pub fn span_bytes(count: usize, stride: usize): usize => count * stride;
+        ++ "\n",
+    },
+    // [52] W0417 / invalid-doc-marker (Diag, RuleId = 52):
+    .{
+        .rule_id = .invalid_doc_marker,
+        .expected_code = .w0417_invalid_doc_marker,
+        .expected_slug = "invalid-doc-marker",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        \\/| Resets counter slot to zero.
+        \\/|
+        \\/| : slot: Mutable counter target.
+        \\/| => Nothing returned.
+        \\pub fn reset_slot(slot: &mut i32) {
+        \\    slot.* = 0;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\/| Resets counter slot to zero.
+        \\/|
+        \\/| : slot: Mutable counter target.
+        \\pub fn reset_slot(slot: &mut i32) {
+        \\    slot.* = 0;
+        \\}
+        ++ "\n",
+    },
+    // [53] W0418 / unknown-doc-error-variant (Auto, RuleId = 53):
+    .{
+        .rule_id = .unknown_doc_error_variant,
+        .expected_code = .w0418_unknown_doc_error_variant,
+        .expected_slug = "unknown-doc-error-variant",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| Parse failure codes.
+        \\@derive(Copy, Clone)
+        \\pub enum ParseFault {
+        \\    /| Input was empty.
+        \\    Empty,
+        \\    /| Input overflowed range.
+        \\    Overflow,
+        \\}
+        \\
+        \\/| Validates a positive integer count.
+        \\/|
+        \\/| : raw_val: Input integer.
+        \\/| => Validated count.
+        \\/| ! Overflwo: Input exceeded limit.
+        \\pub fn check_count(raw_val: i32): i32!ParseFault =>
+        \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Overflow);
+        ++ "\n",
+        .positive_src =
+        \\/| Parse failure codes.
+        \\@derive(Copy, Clone)
+        \\pub enum ParseFault {
+        \\    /| Input was empty.
+        \\    Empty,
+        \\    /| Input overflowed range.
+        \\    Overflow,
+        \\}
+        \\
+        \\/| Validates a positive integer count.
+        \\/|
+        \\/| : raw_val: Input integer.
+        \\/| => Validated count.
+        \\/| ! Overflow: Input exceeded limit.
+        \\pub fn check_count(raw_val: i32): i32!ParseFault =>
+        \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Overflow);
+        ++ "\n",
+    },
+    // [54] W0419 / unsorted-doc-error-variants (Auto, RuleId = 54):
+    .{
+        .rule_id = .unsorted_doc_error_variants,
+        .expected_code = .w0419_unsorted_doc_error_variants,
+        .expected_slug = "unsorted-doc-error-variants",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| Parse failure codes.
+        \\@derive(Copy, Clone)
+        \\pub enum ParseFault {
+        \\    /| Input was empty.
+        \\    Empty,
+        \\    /| Input overflowed range.
+        \\    Overflow,
+        \\}
+        \\
+        \\/| Validates a positive integer count.
+        \\/|
+        \\/| : raw_val: Input integer.
+        \\/| => Validated count.
+        \\/| ! Overflow: Input exceeded limit.
+        \\/| ! Empty: Input was zero.
+        \\pub fn check_count(raw_val: i32): i32!ParseFault =>
+        \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Empty);
+        ++ "\n",
+        .positive_src =
+        \\/| Parse failure codes.
+        \\@derive(Copy, Clone)
+        \\pub enum ParseFault {
+        \\    /| Input was empty.
+        \\    Empty,
+        \\    /| Input overflowed range.
+        \\    Overflow,
+        \\}
+        \\
+        \\/| Validates a positive integer count.
+        \\/|
+        \\/| : raw_val: Input integer.
+        \\/| => Validated count.
+        \\/| ! Empty: Input was zero.
+        \\/| ! Overflow: Input exceeded limit.
+        \\pub fn check_count(raw_val: i32): i32!ParseFault =>
+        \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Empty);
+        ++ "\n",
+    },
+    // [55] W0420 / missing-unsafe-doc (Diag, RuleId = 55):
+    .{
+        .rule_id = .missing_unsafe_doc,
+        .expected_code = .w0420_missing_unsafe_doc,
+        .expected_slug = "missing-unsafe-doc",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        \\/| Marker trait for raw memory regions.
+        \\pub unsafe trait RawRegion {
+        \\    /| Byte capacity of the region.
+        \\    fn byte_len(&self): usize;
+        \\}
+        ++ "\n",
+        .positive_src =
+        \\/| Marker trait for raw memory regions.
+        \\/|
+        \\/| unsafe: Implementors must guarantee `byte_len` reflects valid mapped memory.
+        \\pub unsafe trait RawRegion {
+        \\    /| Byte capacity of the region.
+        \\    fn byte_len(&self): usize;
+        \\}
+        ++ "\n",
+    },
+    // [56] W0421 / broken-doc-link (Auto, RuleId = 56):
+    .{
+        .rule_id = .broken_doc_link,
+        .expected_code = .w0421_broken_doc_link,
+        .expected_slug = "broken-doc-link",
+        .expected_applicability = .machine_applicable,
+        .negative_src =
+        \\/| Frame header metadata.
+        \\@derive(Copy, Clone)
+        \\pub struct PacketHeader {
+        \\    /| Payload byte count.
+        \\    pub payload_len: u32,
+        \\}
+        \\
+        \\/| Checks whether a [PacketHeadr] carries payload bytes.
+        \\/|
+        \\/| : hdr: Frame header.
+        \\/| => `true` when payload bytes are present.
+        \\pub fn has_payload(hdr: PacketHeader): bool => hdr.payload_len > 0_u32;
+        ++ "\n",
+        .positive_src =
+        \\/| Frame header metadata.
+        \\@derive(Copy, Clone)
+        \\pub struct PacketHeader {
+        \\    /| Payload byte count.
+        \\    pub payload_len: u32,
+        \\}
+        \\
+        \\/| Checks whether a [PacketHeader] carries payload bytes.
+        \\/|
+        \\/| : hdr: Frame header.
+        \\/| => `true` when payload bytes are present.
+        \\pub fn has_payload(hdr: PacketHeader): bool => hdr.payload_len > 0_u32;
+        ++ "\n",
+    },
+    // [57] W0216 / noncanonical-import-locality (Auto, RuleId = 57):
     .{
         .rule_id = .noncanonical_import_locality,
         .expected_code = .w0216_noncanonical_import_locality,
@@ -1372,7 +1648,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [48] W0217 / intra-package-barrel-import (Auto, RuleId = 58):
+    // [58] W0217 / intra-package-barrel-import (Auto, RuleId = 58):
     .{
         .rule_id = .intra_package_barrel_import,
         .expected_code = .w0217_intra_package_barrel_import,
@@ -1395,7 +1671,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [49] W0218 / redundant-modal-cast (Auto, RuleId = 59):
+    // [59] W0218 / redundant-modal-cast (Auto, RuleId = 59):
     .{
         .rule_id = .redundant_modal_cast,
         .expected_code = .w0218_redundant_modal_cast,
@@ -1412,7 +1688,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [50] W0422 / redundant-bit-field-subwidth (Auto, RuleId = 60):
+    // [60] W0422 / redundant-bit-field-subwidth (Auto, RuleId = 60):
     .{
         .rule_id = .redundant_bit_field_subwidth,
         .expected_code = .w0422_redundant_bit_field_subwidth,
@@ -1431,7 +1707,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [51] W0220 / exclusive-char-range-pattern (Auto, RuleId = 61):
+    // [61] W0220 / exclusive-char-range-pattern (Auto, RuleId = 61):
     .{
         .rule_id = .exclusive_char_range_pattern,
         .expected_code = .w0220_exclusive_char_range_pattern,
@@ -1448,7 +1724,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [52] W0221 / multiline-or-pattern-guard (Auto, RuleId = 62):
+    // [62] W0221 / multiline-or-pattern-guard (Auto, RuleId = 62):
     .{
         .rule_id = .multiline_or_pattern_guard,
         .expected_code = .w0221_multiline_or_pattern_guard,
@@ -1473,7 +1749,7 @@ const ALL_54_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
-    // [53] W0124 / line-too-long (Diag, RuleId = 63):
+    // [63] W0124 / line-too-long (Diag, RuleId = 63):
     .{
         .rule_id = .line_too_long,
         .expected_code = .w0124_line_too_long,
@@ -1681,7 +1957,7 @@ test "test_dr25_exhaustive_all_44_rules_negative_positive_and_2pass_fix_converge
     var verified_unsafe_count: usize = 0;
     var verified_diag_count: usize = 0;
 
-    for (ALL_54_RULE_CASES, 0..) |spec, cat_idx| {
+    for (ALL_64_RULE_CASES, 0..) |spec, cat_idx| {
         try std.testing.expectEqual(diagnostic.DIAGNOSTIC_LINT_CATALOG[cat_idx].rule_id, spec.rule_id);
         const meta = spec.rule_id.asMeta();
         try std.testing.expectEqual(spec.expected_code, meta.diag_code);
@@ -1949,9 +2225,9 @@ test "test_dr25_exhaustive_all_44_rules_negative_positive_and_2pass_fix_converge
         verified_rules_mask |= spec.rule_id.bit();
     }
 
-    try std.testing.expectEqual(@as(usize, 34), verified_auto_count);
+    try std.testing.expectEqual(@as(usize, 40), verified_auto_count);
     try std.testing.expectEqual(@as(usize, 7), verified_unsafe_count);
-    try std.testing.expectEqual(@as(usize, 13), verified_diag_count);
+    try std.testing.expectEqual(@as(usize, 17), verified_diag_count);
     try std.testing.expectEqual(corex.ALL_RULES_MASK, verified_rules_mask);
 }
 

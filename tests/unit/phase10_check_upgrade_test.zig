@@ -2286,3 +2286,197 @@ test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_
     const tier4_pos = std.mem.indexOf(u8, own_lib_after, "use ./sub/helper.HELPER_TAG;") orelse return error.TestUnexpectedResult;
     try std.testing.expect(tier3_pos < tier4_pos);
 }
+
+test "test_phase114c_dr33_use_fixes_and_dr27_doc_check_fmt_convergence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createScratchDir(allocator, io, "p114c_dr33_dr27");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    const home_dir = try std.fmt.allocPrint(allocator, "{s}/home", .{ws_dir});
+    defer allocator.free(home_dir);
+    try std.Io.Dir.cwd().createDirPath(io, home_dir);
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("COREX_HOME", home_dir);
+
+    // [1] `DR-33` `corex check --fix` (`W0202` 1-symbol unwrap & identity alias strip, `W0404` dual `& .` prune,
+    //     and `W0217` unbraced 1-symbol barrel bypass) + `corex fmt --check` idempotency:
+    const dr33_pkg_dir = try std.fmt.allocPrint(allocator, "{s}/dr33_pkg", .{ws_dir});
+    defer allocator.free(dr33_pkg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, dr33_pkg_dir);
+
+    const dr33_toml = try writeScratchFile(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "corex.toml",
+        "[package]\nname = \"dr33-demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    defer allocator.free(dr33_toml);
+
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/mod_wrap.cx",
+        "pub const WRAP_ONE: u32 = 1_u32;\n",
+    );
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/mod_ident.cx",
+        "pub const IDENT_VAL: u32 = 2_u32;\n",
+    );
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/mod_dual.cx",
+        "pub const USED_SYM: u32 = 3_u32;\npub const UNUSED_SYM: u32 = 4_u32;\n",
+    );
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/sub/real_leaf.cx",
+        "pub const LEAF_VAL: u32 = 5_u32;\n",
+    );
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/sub/facade.cx",
+        "pub use ./real_leaf.LEAF_VAL;\n",
+    );
+    const consumer_path = try writeScratchFile(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/consumer.cx",
+        "use ./mod_dual & .{UNUSED_SYM, USED_SYM};\n" ++
+            "use ./mod_ident as mod_ident;\n" ++
+            "use ./mod_wrap.{WRAP_ONE};\n" ++
+            "use ./sub/facade.LEAF_VAL;\n\n" ++
+            "pub fn sum_all(): u32 => WRAP_ONE + mod_ident.IDENT_VAL + USED_SYM + mod_dual.UNUSED_SYM + LEAF_VAL;\n",
+    );
+    defer allocator.free(consumer_path);
+
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        dr33_pkg_dir,
+        "src/lib.cx",
+        "pub use ./consumer.sum_all;\n" ++
+            "pub use ./sub/facade.LEAF_VAL;\n",
+    );
+
+    var dr33_fix = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--fix", "--disable=W0402", "--manifest-path", dr33_toml },
+    );
+    defer dr33_fix.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), dr33_fix.exit_code);
+
+    const consumer_after = try readDiskFileAlloc(allocator, io, consumer_path);
+    defer allocator.free(consumer_after);
+    try std.testing.expect(std.mem.indexOf(u8, consumer_after, "use ./mod_dual & .USED_SYM;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, consumer_after, "use ./mod_ident;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, consumer_after, "use ./mod_wrap.WRAP_ONE;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, consumer_after, "use ./sub/real_leaf.LEAF_VAL;\n") != null);
+
+    var dr33_fmt_chk = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "fmt", "--check", consumer_path },
+    );
+    defer dr33_fmt_chk.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), dr33_fmt_chk.exit_code);
+
+    var dr33_clean = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--deny-warnings", "--disable=W0402", "--manifest-path", dr33_toml },
+    );
+    defer dr33_clean.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), dr33_clean.exit_code);
+
+    // [2] `DR-27` / `DR-29` `check --fix` 1-pass fusion (`W0214`, `W0215`, `W0415`, `W0418`, `W0419`, `W0421`)
+    //     converging directly to `corex fmt --check` canonical `/|` output with zero oscillation:
+    const doc_src =
+        "/| Packet frame header.\n" ++
+        "@derive(Copy, Clone)\n" ++
+        "pub struct PacketHeader {\n" ++
+        "    /| Payload length in bytes.\n" ++
+        "    pub payload_len: u32,\n" ++
+        "}\n\n" ++
+        "/| Packet validation error variants.\n" ++
+        "@derive(Copy, Clone)\n" ++
+        "pub enum PacketFault {\n" ++
+        "    /| Frame had zero payload bytes.\n" ++
+        "    Empty,\n" ++
+        "    /| Frame exceeded maximum MTU.\n" ++
+        "    Overflow,\n" ++
+        "}\n\n" ++
+        "/| : biass: Additive byte offset.\n" ++
+        "/| : hdr (PacketHeader): Input [PacketHeadr] descriptor.\n" ++
+        "/| ! Overflow: Total exceeded MTU.\n" ++
+        "/| ! Empty: Payload length was zero.\n" ++
+        "/| -> Validated payload length.\n" ++
+        "/| Validates a [PacketHeadr] payload length.\n" ++
+        "pub fn check_packet(hdr: PacketHeader, bias: u32): u32!PacketFault {\n" ++
+        "    if hdr.payload_len == 0_u32 {\n" ++
+        "        return .Err(.Empty);\n" ++
+        "    }\n" ++
+        "    if hdr.payload_len > 1500_u32 {\n" ++
+        "        return .Err(.Overflow);\n" ++
+        "    }\n" ++
+        "    return .Ok(hdr.payload_len +% bias);\n" ++
+        "}\n";
+    const doc_path = try writeScratchFile(allocator, io, ws_dir, "doc_converge.cx", doc_src);
+    defer allocator.free(doc_path);
+
+    var doc_fix = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--fix", doc_path },
+    );
+    defer doc_fix.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), doc_fix.exit_code);
+
+    const doc_after = try readDiskFileAlloc(allocator, io, doc_path);
+    defer allocator.free(doc_after);
+    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| Validates a [PacketHeader] payload length.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| : hdr: Input [PacketHeader] descriptor.\n/| : bias: Additive byte offset.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| => Validated payload length.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| ! Empty: Payload length was zero.\n/| ! Overflow: Total exceeded MTU.\n") != null);
+
+    var doc_fmt_chk = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "fmt", "--check", doc_path },
+    );
+    defer doc_fmt_chk.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), doc_fmt_chk.exit_code);
+
+    var doc_clean = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--deny-warnings", doc_path },
+    );
+    defer doc_clean.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), doc_clean.exit_code);
+}

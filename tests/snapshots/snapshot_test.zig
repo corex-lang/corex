@@ -573,7 +573,7 @@ test "test_snapshot_diag_parser_errors_e0201_to_e0203" {
 test "test_snapshot_fmt_showcases" {
     const sample_source =
         "/#Dashboard formatting showcase.\n" ++
-        "use cx/io as io.{Write, Read, BufReader as Br};\n" ++
+        "use cx/io as io & .{Write, Read, BufReader as Br};\n" ++
         "use cx/mem;\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 65535;\n" ++

@@ -3,8 +3,6 @@
 /# Implements zero-config in-process `SanitizerCoverage` edge-guided fuzzing, `16 KiB` `TORC`
 /# value-profile I2S mutation, and 5-pass Conjecture shortlex crash minimization (`STD-04` §3.3, `DR-18`).
 
-pub use ../test.{Arbitrary, ArbitraryError, ChoiceCursor, ChoiceKind, ChoiceSpan};
-
 use core/simd.Simd;
 use cx/crypto/blake3;
 
@@ -32,6 +30,8 @@ use ../test.{
 };
 use ../time.Instant;
 use ./sim;
+
+pub use ../test.{Arbitrary, ArbitraryError, ChoiceCursor, ChoiceKind, ChoiceSpan};
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| Configuration governing `fuzz` campaign limits, dictionary tokens, and shrink budgets (`STD-04` §3.5).

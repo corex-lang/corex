@@ -6,6 +6,17 @@
 /# Blocking paths carry `@std_cap_boundary(emits: [blocking_sync], …)` for compile-time `@no_block`
 /# verification (`E0322`) and route through `context.reactor` (`SIM_OP_FUTEX`) under `--sim`.
 
+use core/async.{
+    IoSubmission,
+    Reactor,
+    ReactorCtx,
+    ReactorVTable,
+    SIM_OP_FUTEX,
+    SIM_UNHANDLED_SENTINEL,
+};
+
+use ./time.{Duration, Instant, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC};
+
 pub use core/atomic.{
     AtomicBool,
     AtomicU32,
@@ -17,17 +28,6 @@ pub use core/atomic.{
 };
 
 pub use ./sync/futex;
-
-use core/async.{
-    IoSubmission,
-    Reactor,
-    ReactorCtx,
-    ReactorVTable,
-    SIM_OP_FUTEX,
-    SIM_UNHANDLED_SENTINEL,
-};
-
-use ./time.{Duration, Instant, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC};
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| 4-byte Ulrich Drepper 3-state OS-futex mutual exclusion lock (`0 = UNLOCKED`, `1 = LOCKED`, `2 = CONTENDED`).

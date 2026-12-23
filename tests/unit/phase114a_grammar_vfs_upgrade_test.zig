@@ -250,8 +250,23 @@ test "test_phase114a_parser_retired_and_malformed_syntax_diagnostics_e0241_to_e0
             .expected_code = .e0252_invalid_use_placement_or_alias,
         },
         .{
+            .label = "E0252 malformed & {…} missing dot in dual use",
+            .source = "use cx/fs & {File, FsError};\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+        },
+        .{
             .label = "E0253 retired {self, …} in use tree",
             .source = "use cx/io.{self, Write};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+        },
+        .{
+            .label = "E0253 retired DR-30 as fs.{…} dual use",
+            .source = "use cx/fs as fs.{File};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+        },
+        .{
+            .label = "E0253 retired DR-30 as vfs.{…} aliased dual use",
+            .source = "use cx/fs as vfs.{File, FsError};\n",
             .expected_code = .e0253_retired_use_tree_self_item,
         },
         .{
@@ -692,7 +707,7 @@ test "test_phase114a_all_20_upgrade_rules_ur29_ur30_ur31_ur32_ur26_end_to_end_an
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "/# fn doc_example(num: i32): i32 => num;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "/| => Doubled signed integer.") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "mod retired_child") == null);
-    try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/io as io.{Reader};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/io & .Reader;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/fs.File;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/mem.Arena;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "impl TagBits for u16 | i16 {") != null);
@@ -1516,14 +1531,14 @@ test "test_phase114a_four_tier_dev_and_release_execution_parity_across_all_const
     ++ "\n";
 
     const app_worker_src =
-        \\use ./helper as helper.{
+        \\use ./helper & .{
         \\    eval_callables_and_braced_stmt,
         \\    eval_imported_variants,
         \\    step_soa_slice,
         \\    unpack_linear_rest,
         \\};
         \\use ../types.{LinearBundle, RingPair, SoaNode, TrackedDrop};
-        \\use pkg/math/ops as ops.{verify_overflow_matrix};
+        \\use pkg/math/ops & .verify_overflow_matrix;
         \\
         \\fn maybe_guard_drop(is_some: bool, code_id: i64): TrackedDrop? {
         \\    if is_some {
@@ -2359,7 +2374,7 @@ test "test_phase114a_cross_target_object_emission_incremental_reparse_and_struct
         const seed_module =
             \\@cfg(target.os != .Wasi);
             \\
-            \\use cx/io as io.{Reader};
+            \\use cx/io & .Reader;
             \\
             \\pub trait SlotScore {
             \\    fn slot_val(self): u32;
@@ -2485,7 +2500,7 @@ test "test_phase114a_cross_target_object_emission_incremental_reparse_and_struct
     {
         const grammar_fragments = [_][]const u8{
             "@cfg(target.os != .Wasi);\n",
-            "use cx/io as io.{Reader, Writer as Wr};\n",
+            "use cx/io & .{Reader, Writer as Wr};\n",
             "use ./geom.Status.{Active, Idle as Dormant};\n",
             "pub type OptPred = (fn(i32): bool)?;\n",
             "pub type ResHook = (|i32|: i32)!u32;\n",
@@ -3423,7 +3438,8 @@ test "test_phase114a_post_audit_fe_bug02_to_09_frontend_vfs_pkg_and_cfg_regressi
         defer facade_sink.deinit();
 
         _ = try corex.parseSource(
-            "pub use ./async;\nuse cx/async;\nuse ./str;\nuse cx/async as async_rt;\nuse cx/str.{String};\n",
+            "pub use ./async;\nuse cx/async;\nuse ./str;\nuse cx/async as async_rt;\n" ++
+                "use cx/str.String;\nuse cx/io & .Reader;\nuse cx/fs as vfs & .{File, FsError};\n",
             FileId.fromInt(6163),
             &facade_toks,
             &facade_cst,

@@ -53,7 +53,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\/#
     \\/# Verifies `alloc_seq == 0` on `parse_from_slice`, `write_cli_error`, and `render_diagnostic` across 4 tiers.
     \\
-    \\use cx/cli as cli.{
+    \\use cx/cli & .{
     \\    ByteTextEdit,
     \\    CliError,
     \\    DiagReportView,

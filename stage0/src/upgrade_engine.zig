@@ -1007,14 +1007,14 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
     },
     .{
         .id = .ur_30_03_use_self_alias_and_flat_trees,
-        .explanation = "Combined module-and-symbol imports write 'use a/b as b.{Sym}' rather than '{self, Sym}', " ++
+        .explanation = "Combined module-and-symbol imports write 'use a/b & .Sym' rather than '{self, Sym}', " ++
             "and multi-module nested 'use' trees flatten into one-module header 'use' items.",
         .before_cx =
         \\use cx/fs.{self, File};
         \\use cx.{io.Reader, mem.Arena};
         ,
         .after_cx =
-        \\use cx/fs as fs.{File};
+        \\use cx/fs & .File;
         \\use cx/io.Reader;
         \\use cx/mem.Arena;
         ,
@@ -9579,9 +9579,21 @@ fn flattenLegacyUseBraceTreeAlloc(
 
     if (!has_self_entry and !has_nested_submod) return false;
 
-    // Emit the base module import (with `as <alias>` when `self` + direct symbols coexist):
+    // Emit the base module import (with `& .` dual connector when `self` + direct symbols coexist):
+    const default_leaf = blk_leaf: {
+        var last_sep: usize = 0;
+        for (base_mod_prefix, 0..) |ch_b, ci| {
+            if (ch_b == '/' or ch_b == '.') last_sep = ci + 1;
+        }
+        break :blk_leaf base_mod_prefix[last_sep..];
+    };
+    const non_identity_alias: ?[]const u8 = if (self_alias) |al_str|
+        (if (!std.mem.eql(u8, al_str, default_leaf)) al_str else null)
+    else
+        null;
+
     if (has_self_entry and direct_syms.items.len == 0 and !has_nested_submod) {
-        const line = if (self_alias) |al_str|
+        const line = if (non_identity_alias) |al_str|
             try std.fmt.allocPrint(allocator, "{s}use {s} as {s};", .{ vis_and_attr_prefix, base_mod_prefix, al_str })
         else
             try std.fmt.allocPrint(allocator, "{s}use {s};", .{ vis_and_attr_prefix, base_mod_prefix });
@@ -9593,30 +9605,25 @@ fn flattenLegacyUseBraceTreeAlloc(
         var alias_part: []u8 = &.{};
         defer if (alias_part.len > 0) allocator.free(alias_part);
         if (has_self_entry) {
-            const resolved_alias = self_alias orelse blk_leaf: {
-                var last_sep: usize = 0;
-                for (base_mod_prefix, 0..) |ch_b, ci| {
-                    if (ch_b == '/' or ch_b == '.') last_sep = ci + 1;
-                }
-                break :blk_leaf base_mod_prefix[last_sep..];
-            };
-            if (resolved_alias.len > 0) {
-                alias_part = try std.fmt.allocPrint(allocator, " as {s}", .{resolved_alias});
+            if (non_identity_alias) |al_str| {
+                alias_part = try std.fmt.allocPrint(allocator, " as {s}", .{al_str});
             }
         }
+        const prefix_str = if (out_lines.items.len > 0) indent_slice else "";
+        const connector: []const u8 = if (has_self_entry) " & ." else ".";
 
         if (direct_syms.items.len == 0) {
             const line = try std.fmt.allocPrint(
                 allocator,
-                "{s}use {s}{s};",
-                .{ vis_and_attr_prefix, base_mod_prefix, alias_part },
+                "{s}{s}use {s}{s};",
+                .{ prefix_str, vis_and_attr_prefix, base_mod_prefix, alias_part },
             );
             try out_lines.append(allocator, line);
-        } else if (direct_syms.items.len == 1 and !has_self_entry) {
+        } else if (direct_syms.items.len == 1) {
             const line = try std.fmt.allocPrint(
                 allocator,
-                "{s}use {s}.{s};",
-                .{ vis_and_attr_prefix, base_mod_prefix, direct_syms.items[0] },
+                "{s}{s}use {s}{s}{s}{s};",
+                .{ prefix_str, vis_and_attr_prefix, base_mod_prefix, alias_part, connector, direct_syms.items[0] },
             );
             try out_lines.append(allocator, line);
         } else {
@@ -9626,11 +9633,10 @@ fn flattenLegacyUseBraceTreeAlloc(
                 if (di > 0) try sym_buf.appendSlice(allocator, ", ");
                 try sym_buf.appendSlice(allocator, ds);
             }
-            const prefix_str = if (out_lines.items.len > 0) indent_slice else "";
             const line = try std.fmt.allocPrint(
                 allocator,
-                "{s}{s}use {s}{s}.{{{s}}};",
-                .{ prefix_str, vis_and_attr_prefix, base_mod_prefix, alias_part, sym_buf.items },
+                "{s}{s}use {s}{s}{s}{{{s}}};",
+                .{ prefix_str, vis_and_attr_prefix, base_mod_prefix, alias_part, connector, sym_buf.items },
             );
             try out_lines.append(allocator, line);
         }
@@ -14457,6 +14463,7 @@ fn collectCanonicalImportLocalityAndBarrelsTier3Fixes(
         var mod_end_tok: TokenIndex = first_after_use;
         var sym_dot_tok: TokenIndex = .none;
         var has_as_clause = false;
+        var has_amp_clause = false;
         var scan_t = first_after_use.asInt();
         while (scan_t <= sp.last_tok.asInt()) : (scan_t += 1) {
             const sr = tok_buf.getToken(TokenIndex.fromInt(scan_t));
@@ -14464,6 +14471,10 @@ fn collectCanonicalImportLocalityAndBarrelsTier3Fixes(
             if (sr.kind == .semi) break;
             if (sr.kind == .kw_as) {
                 has_as_clause = true;
+                break;
+            }
+            if (sr.kind == .amp) {
+                has_amp_clause = true;
                 break;
             }
             if (sr.kind == .dot) {
@@ -14524,7 +14535,7 @@ fn collectCanonicalImportLocalityAndBarrelsTier3Fixes(
         } else "pkg";
 
         // [1] `W0217` Intra-package barrel bypass on private single-symbol `use <barrel>.<Sym> [as <Alias>];`:
-        const is_single_barrel_sym = !is_reexport and !has_as_clause and !sym_dot_tok.isNone() and
+        const is_single_barrel_sym = !is_reexport and !has_as_clause and !has_amp_clause and !sym_dot_tok.isNone() and
             tok_buf.getToken(sp.last_tok).kind == .semi and
             (sym_dot_tok.asInt() + 2 == sp.last_tok.asInt() or
                 (sym_dot_tok.asInt() + 4 == sp.last_tok.asInt() and
@@ -20322,7 +20333,7 @@ test "test_phase114a_ur26_ur29_ur30_ur31_ur32_upgrade_rules" {
     // `UR-30-01`, `UR-30-02`, `UR-30-03` + `fmt_engine` 4-tier `use` canonicalization:
     try std.testing.expect(std.mem.indexOf(u8, out, "mod dead_submod") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "use cx/fs.File;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/io as io.{Reader};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/io & .Reader;") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "use cx/mem.Arena;") != null);
     // `UR-26-00`, `UR-26-01`, `UR-26-02`, `UR-26-03`:
     try std.testing.expect(std.mem.indexOf(u8, out, "impl ZeroTag for i32 | i64 {") != null);

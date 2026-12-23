@@ -7,8 +7,6 @@
 /# Provides CoreX's shared zero-emoji monochrome Unicode + ANSI terminal engine: `2 B` `Style` SGR writers, `TermCaps.detect`,
 /# 8-lane `render_diagnostic`, Myers `O(ND)` `render_unified_diff` and `TransactionalPatcher`, `render_box_table`, and `ProgressSpinner`.
 
-pub use ./cli/glyphs;
-
 use core/sys;
 use cx/meta.{
     ComptimeStrBuilder,
@@ -20,13 +18,15 @@ use cx/meta.{
 
 use ./col.Vec;
 use ./env;
-use ./fs as fs.{FsError};
+use ./fs & .FsError;
 use ./io.{IoError, Writer};
 use ./mem.Arena;
 use ./net.SocketAddr;
 use ./path.Path;
 use ./str;
 use ./time.{Instant, NANOS_PER_MILLI};
+
+pub use ./cli/glyphs;
 
 // ---------------------------------------- TYPES ----------------------------------------
 // --------------- Style & Terminal Capabilities ----------------

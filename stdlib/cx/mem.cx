@@ -1946,6 +1946,8 @@ impl[T] OwnPtr[T] {
     }
 
     /| Reconstructs an `OwnPtr[T]` from a caller-proven non-null, uniquely owned `raw_ptr`.
+    /|
+    /| unsafe: `raw_ptr` must be non-null, uniquely owned, initialized, and allocated via `System.handle()` (or produced by `OwnPtr.into_raw`).
     @no_alloc @no_panic
     pub unsafe fn from_raw(raw_ptr: *mut T, /): Self {
         return Self { ptr: raw_ptr };

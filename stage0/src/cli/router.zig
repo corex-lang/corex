@@ -9864,7 +9864,7 @@ comptime {
         }
     }
     std.debug.assert(upgrade_rules.UPGRADE_RULE_COUNT == 49);
-    std.debug.assert(diag.DIAGNOSTIC_LINT_CATALOG.len == 54);
+    std.debug.assert(diag.DIAGNOSTIC_LINT_CATALOG.len == 64);
 }
 
 test "test_cli_router_subcommands_flags_and_typo_suggestions" {

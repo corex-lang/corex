@@ -54359,6 +54359,43 @@ pub const TypeChecker = struct {
                     }
 
                     const rel_idx = matched_rel_idx.?;
+                    if (!callee_sym_idx.isNone()) {
+                        const unwrapped_callee = self.unwrapAliasSymbolIdx(callee_sym_idx);
+                        if (!unwrapped_callee.isNone() and unwrapped_callee.asInt() < self.sym_table.symbols.items.len) {
+                            const callee_rec = self.sym_table.getSymbol(unwrapped_callee).*;
+                            if (!callee_rec.target_scope.isNone()) {
+                                const target_ordinal: usize = param_offset + rel_idx;
+                                var matched_param_sym: SymbolIndex = .none;
+                                if (target_ordinal < param_specs.len and !param_specs[target_ordinal].name.isNone()) {
+                                    const direct_sym = self.sym_table.lookupInScopeDirect(
+                                        callee_rec.target_scope,
+                                        param_specs[target_ordinal].name,
+                                        symbol_resolver.NamespaceMask.VALUE_ONLY,
+                                    );
+                                    if (!direct_sym.isNone() and
+                                        self.sym_table.getSymbol(direct_sym).kind == .param_sym)
+                                    {
+                                        matched_param_sym = direct_sym;
+                                    }
+                                }
+                                if (matched_param_sym.isNone()) {
+                                    for (self.sym_table.getScopeMembers(callee_rec.target_scope)) |mem_idx| {
+                                        const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                                        if (mem_sym.kind == .param_sym and
+                                            (mem_sym.member_ordinal == target_ordinal or
+                                                std.mem.eql(u8, mem_sym.name_text, label_text)))
+                                        {
+                                            matched_param_sym = mem_idx;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!matched_param_sym.isNone()) {
+                                    self.recordNodeSymbol(raw_arg_id, matched_param_sym);
+                                }
+                            }
+                        }
+                    }
                     if (param_offset + rel_idx < param_specs.len and param_specs[param_offset + rel_idx].is_positional_only) {
                         var pos_msg_buf: [192]u8 = undefined;
                         const pos_msg = std.fmt.bufPrint(

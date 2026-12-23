@@ -32,11 +32,38 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
 1.  **Mandatory Coverage:** Follow `AGENTS.md` Section 7. Every exported and internal type, struct, enum, union, `bit_field`, trait, field, variant, constant, and function requires a concise **`/|`** outer docstring in `.cx` (`///` in Stage 0 `.zig`). Retired `///`, `//!`, and `/* … */` block comments are rejected in `.cx` with `E0118`.
 2.  **Single-Line First & Column 150 Wrapping (CRITICAL):**
     -   Write every docstring and code comment on **one line** whenever the full line stays within column 150 (`<= 150` characters).
-    -   Do **not** bloat `.cx` docstrings with repetitive `@param` / `@returns` type lists when parameter types, defaults, `/` & `*` zones, and public SemVer contracts (`@no_alloc`, `@no_panic`, `@max_stack`) are already self-documenting in the `.cx` signature (`corex doc` extracts full signatures directly from the AST); document non-obvious semantic preconditions, error conditions, or complexity/ownership invariants instead.
-    -   When any docstring or comment line exceeds column 150 (`> 150` characters), break into multiple lines: place each sentence on its own line first, and if a single sentence still exceeds column 150, split logically at `;`, `,`, or a clause boundary so every line remains `<= 150` characters.
-3.  **Units in Docs, Not Names:** Prefer documenting measurement units in the docstring when the type (`Duration`, `ByteSize`) already conveys dimension, or note units explicitly (`/| Timeout before killing hung child process (ms).`).
-4.  **Self-Contained Comments (No Hardcoded Drift):** Never enumerate volatile union variants, full token lists, diagnostic code counts, or consumer lists inside comments; describe contracts in general terms or reference canonical table identifiers in backticks.
-5.  **Contiguous Attribute/Constant Blocks:** Keep each `/|` docstring, horizontal `@attribute` line (`<= 100` cols per `DR-24` `ADR-24C`), and declaration contiguous without blank lines between adjacent entries; use 65-character internal section separators when grouping distinct sub-clusters.
+    -   Never repeat types, default values, `/` & `*` zones, or SemVer contract attributes (`@no_alloc`, `@no_panic`, `@max_stack`) inside `/|` prose (`W0214` `redundant-doc-type`); signatures and contracts are rendered directly from the AST by `corex lsp` and `corex doc`.
+    -   When any docstring or comment line exceeds column 150 (`> 150` characters), break into multiple lines: place each sentence on its own line first, and if a single sentence still exceeds column 150, split logically at `;`, `,`, or a clause boundary (`corex fmt` greedily wraps structured `/|` entries within `MAX_DOC_COLS = 150` using `+4`-space hanging indents `/|     `).
+3.  **Structured `/|` Contract Micro-Grammar & Intra-Doc Links (`DR-27`, `DR-29` `ADR-29C`):**
+    -   Short, self-explanatory declarations keep a clean 1-line `/|` summary (`0` mandatory parameter/return tags on self-explanatory signatures; `W0416` `partial-doc-params` fires only when a callable already documents `>= 1` value parameter and omits others, while `W0420` `missing-unsafe-doc` enforces `/| unsafe:` on externally public `pub unsafe fn` and `pub unsafe trait` boundaries).
+    -   When documenting parameters, return semantics, error conditions, `.None` conditions, or safety preconditions, use **exclusively** the 5 operator-mirrored, type-free `/|` line-start sigils in canonical section order (`Summary` → optional `Details` → blank `/|` → `: T:` → `: param:` → `=>` → `! Variant:` → `?` → `unsafe:`; normalized by `corex fmt` and checked by `W0213`–`W0215`, `W0415`–`W0421`):
+        -   **`/| : name: …`** – Value parameter (excluding `self`, `/`, `*`, and implicit `@caller_location()`) or non-obvious generic `[T, const N]` parameter, ordered identically to the signature.
+        -   **`/| => …`** – Return value semantics on callables returning a non-`unit`, non-`never`, non-`unit!E` value (`ADR-29C`; legacy `/| ->` and foreign `@param`/`@returns`/`@throws` tags are auto-upgraded by `corex fmt` / `W0215`).
+        -   **`/| ! Variant: …`** (or **`/| ! Outer.Inner: …`** for transitive `@from` / `@derive(From)` error enums) – Condition under which a `T!E` callable returns that error variant, sorted in `enum E` declaration order (`W0419`).
+        -   **`/| ? …`** – Condition under which a `T?` or `T?!E` callable returns `.None`.
+        -   **`/| unsafe: …`** – Caller safety preconditions on `unsafe fn`, `unsafe trait`, or `extern` FFI items.
+    -   **One Canonical Way Per Item Kind (`W0417`):** `struct`, `union`, `bit_field`, and `enum` items document fields and variants strictly via outer `/|` lines directly above each member (never `: field:` or `! Variant:` on the container header); generic types/traits/type-aliases allow only `: T:` / `: N:` (plus `unsafe:` on `unsafe trait`).
+    -   **Intra-Doc Symbol Links:** Reference in-scope types, traits, functions, methods, variants, and modules as **`[SymbolPath]`** or **`` [`SymbolPath`] ``** (e.g., `[Arena]`, `[Map.try_insert]`, `[ParseIntError.Overflow]`, `[cx/fs.File]`); verified by `W0421` (`broken-doc-link`) and wired into `corex lsp` hover, go-to-definition, and bidirectional `F2` rename.
+
+        ```cx
+        /| Parses a base-`radix` signed integer from `input` without allocating.
+        /|
+        /| : T: Target signed integer type receiving the decoded value.
+        /| : input: UTF-8 byte slice without leading whitespace.
+        /| : radix: Numeric base in `2..=36`.
+        /| => Decoded integer value in `[T.MIN, T.MAX]`.
+        /| ! Empty: `input` has length `0`.
+        /| ! InvalidDigit: Encountered a byte outside `0..radix`.
+        /| ! Overflow: Decoded magnitude exceeds `[T.MIN, T.MAX]` (see [ParseIntError]).
+        pub fn parse_int_radix[T: Signed](input: str, radix: u32): T!ParseIntError { … }
+        ```
+
+4.  **Canonical Header `use` Hygiene (`DR-30`, `DR-33`):**
+    -   Bind both a module namespace and direct symbols in one statement with spaced **`& .`**: `use ./fs & .FsError;` or `use cx/fs as vfs & .{BufReader, File};` (never retired `as fs.{…}` or `{self, …}`).
+    -   Wrap symbol or variant projections in `{…}` **if and only if** the group has `>= 2` items (`use cx/fs.File;` and `use cx/http.StatusCode.Ok;`, never 1-item `{File}` or `StatusCode.{Ok}`).
+5.  **Units in Docs, Not Names:** Prefer documenting measurement units in the docstring when the type (`Duration`, `ByteSize`) already conveys dimension, or note units explicitly (`/| Timeout before killing hung child process (ms).`).
+6.  **Self-Contained Comments (No Hardcoded Drift):** Never enumerate volatile union variants, full token lists, diagnostic code counts, or consumer lists inside comments; describe contracts in general terms or reference canonical table identifiers in backticks.
+7.  **Contiguous Attribute/Constant Blocks:** Keep each `/|` docstring, horizontal `@attribute` line (`<= 100` cols per `DR-24` `ADR-24C`), and declaration contiguous without blank lines between adjacent entries; use 65-character internal section separators when grouping distinct sub-clusters.
 
 ---
 

@@ -2,9 +2,9 @@
 //!
 //! Implements the deterministic, comment-preserving source formatter (`corex fmt`) and autofix pass
 //! (`corex fmt --fix`) specified in `DR-03` Section 7, `DR-14` Section 1, `DR-22` Section 3.4,
-//! `DR-23` Section 2.3, and `DR-24` Section 4.1. Lowers the lossless Concrete Syntax Tree
-//! (`LosslessCstArena`) and `TokenBuffer` into a flat array of 8-byte `DocInst` document algebra
-//! instructions with $O(1)$ open-group `flat_width` backpatching.
+//! `DR-23` Section 2.3, `DR-24` Section 4.1, `DR-27` (`ADR-27C`), `DR-29` (`ADR-29C`), and `DR-33`.
+//! Lowers the lossless Concrete Syntax Tree (`LosslessCstArena`) and `TokenBuffer` into a flat array
+//! of 8-byte `DocInst` document algebra instructions with $O(1)$ open-group `flat_width` backpatching.
 //!
 //! - **8-Byte `DocInst` & $O(1)$ Group Backpatching:** Packs every document algebra instruction into
 //!   an `extern struct` of exactly 8 bytes (`DocOp` + `mode_or_delta` + `flat_width` + `payload`).
@@ -13,12 +13,14 @@
 //!   leading `//`, `/|`, and `/#` comments and same-line trailing comments (`line_suffix`), handles
 //!   dangling comments in empty `{}` / `()` / `[]` containers, and flushes all unconsumed comments
 //!   up through `.eof`.
-//! - **Steerable & `DR-24` Canonical Formatting:** Respects user trailing commas (`force_break` vs
-//!   `auto_fit`), formats literal arrays with `> 8` elements in `columnar_grid`, rewrites `Option[T]`
-//!   to `T?` and `Result[T, E]` to `T!E`, strips redundant `-> unit`, sorts `@attribute` runs into
-//!   4 canonical tiers with `<= 100`-column horizontal `DocArena` packing, normalizes `42_u64`
-//!   suffixes and `extern "C"`, dedents/re-indents `"<newline> … "` multiline strings, formats inner
-//!   `{Expr[=][:Spec]}` holes in `f"…"` / `f#"…"#`, formats `if cond => a else b`, and honors
+//! - **Steerable, `DR-24`, `ADR-27C` & `DR-33` Canonical Formatting:** Respects user trailing commas
+//!   (`force_break` vs `auto_fit`), formats literal arrays with `> 8` elements in `columnar_grid`,
+//!   rewrites `Option[T]` to `T?` and `Result[T, E]` to `T!E`, strips redundant `: unit`, normalizes
+//!   `/|` item docstrings via `DocAst` (`Summary` -> `Details` -> `: T:` -> `: param:` -> `=>` -> `!`
+//!   -> `?` -> `unsafe:`, `<= 150`-col `+4`-space hanging indents), merges `DR-33` `& .` imports,
+//!   sorts `@attribute` runs into 4 canonical tiers with `<= 100`-column horizontal packing,
+//!   normalizes `42_u64` suffixes and `extern "C"`, dedents/re-indents `"<newline> … "` multiline
+//!   strings, formats `{Expr[=][:Spec]}` holes in `f"…"`, formats `if cond => a else b`, and honors
 //!   `// corex fmt: off`.
 
 const std = @import("std");
@@ -28,6 +30,7 @@ const syntax_arenas = @import("syntax_arenas.zig");
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const diagnostic = @import("diag/diagnostic.zig");
+const doc_ast_mod = @import("doc_ast.zig");
 
 const FileId = mem_foundation.FileId;
 const StringInterner = mem_foundation.StringInterner;
@@ -1149,18 +1152,37 @@ const CanonicalUseSymbol = struct {
     }
 };
 
-/// Merged, deduplicated 4-tier header `use` statement record (`DR-30` `ADR-30B.4`).
+/// Counts leading `"../"` parent-directory hops on a Tier-3 relative `mod_path`.
+fn countUseParentClimbHops(mod_path: []const u8) usize {
+    var hops: usize = 0;
+    var offset: usize = 0;
+    while (offset + 3 <= mod_path.len and std.mem.eql(u8, mod_path[offset .. offset + 3], "../")) {
+        hops += 1;
+        offset += 3;
+    }
+    return hops;
+}
+
+/// Merged, deduplicated 4-tier header `use` statement bucket (`DR-33` §3.1 Steps 1–5).
 const CanonicalMergedUse = struct {
+    /// Visibility sub-tier (`0` = private, `1` = `pub(super)`, `2` = `pub(pkg)`, `3` = `pub`, `4` = custom).
+    vis_rank: u8 = 0,
+    /// Owned visibility modifier text (`""`, `"pub(super)"`, `"pub(pkg)"`, `"pub"`).
+    vis_text: []u8 = &.{},
+    /// Owned canonical stacked attribute text (`"@cfg(…)"`, or `""` when unattributed).
+    attrs_text: []u8 = &.{},
     /// Canonical 4-tier rank (`0` = `cx`/`core`, `1` = external/`"…"`, `2` = `<own_pkg>`/`pkg`, `3` = `../` & `./`).
     tier: u8,
     /// Owned normalized `/` module specifier (`"cx/fs"`, `"./pass1"`, `"../ir"`, or `"\"url@ver\""`).
     mod_path: []u8,
     /// Whether `mod_path` is a quoted inline package string literal (`"…"`).
     is_string_spec: bool = false,
-    /// Explicit module `as <alias>` binding (`null` when omitted).
-    explicit_mod_alias: ?[]const u8 = null,
-    /// Whether a bare `use <mod_path>;` (binding the leaf module name without `as`) was merged into this entry.
-    has_bare_module_import: bool = false,
+    /// Whether the default leaf module name is bound (`use ./fs;`, `use ./fs as fs;`, or `use ./fs & .FsError;`).
+    binds_default_mod: bool = false,
+    /// Sorted, deduplicated non-identity explicit module aliases (`as vfs`; never contains default leaf or `"_"`).
+    explicit_mod_aliases: std.ArrayList([]const u8) = .empty,
+    /// Whether `use <mod_path> as _;` appeared in this bucket.
+    has_discard_mod: bool = false,
     /// Sorted, deduplicated symbols and 1-level variant groups imported from `mod_path`.
     symbols: std.ArrayList(CanonicalUseSymbol) = .empty,
     /// Whether a single unmerged braced `use` carried a trailing comma inside `.{ …, }`.
@@ -1170,27 +1192,48 @@ const CanonicalMergedUse = struct {
     /// Original 0-based order of the first contributing `.use_item` for stable tie-breaking.
     orig_order: usize = 0,
 
-    /// Releases owned `mod_path` and nested `symbols` allocations.
+    /// Releases owned `vis_text`, `attrs_text`, `mod_path`, `explicit_mod_aliases`, and `symbols` allocations.
     fn deinit(self: *CanonicalMergedUse, allocator: std.mem.Allocator) void {
+        if (self.vis_text.len > 0) allocator.free(self.vis_text);
+        if (self.attrs_text.len > 0) allocator.free(self.attrs_text);
         allocator.free(self.mod_path);
+        self.explicit_mod_aliases.deinit(allocator);
         for (self.symbols.items) |*sym| sym.deinit(allocator);
         self.symbols.deinit(allocator);
         self.* = undefined;
     }
 
-    /// Orders merged `use` entries by `(tier ASC, ../ before ./, mod_path ASC, mod_alias ASC, orig_order ASC)`.
+    /// Orders merged `use` buckets by `(private < re-export, tier ASC, ../ hops DESC, mod_path ASC, vis_rank ASC, attrs ASC)`.
     pub fn lessThan(_: void, lhs: CanonicalMergedUse, rhs: CanonicalMergedUse) bool {
+        const lhs_is_reexport = lhs.vis_rank != 0;
+        const rhs_is_reexport = rhs.vis_rank != 0;
+        if (lhs_is_reexport != rhs_is_reexport) return !lhs_is_reexport;
         if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
         if (lhs.tier == 3) {
-            const lhs_is_parent = std.mem.startsWith(u8, lhs.mod_path, "../");
-            const rhs_is_parent = std.mem.startsWith(u8, rhs.mod_path, "../");
-            if (lhs_is_parent != rhs_is_parent) return lhs_is_parent;
+            const lhs_hops = countUseParentClimbHops(lhs.mod_path);
+            const rhs_hops = countUseParentClimbHops(rhs.mod_path);
+            if (lhs_hops != rhs_hops) return lhs_hops > rhs_hops;
         }
         const path_cmp = std.mem.order(u8, lhs.mod_path, rhs.mod_path);
         if (path_cmp != .eq) return path_cmp == .lt;
-        const lhs_alias = lhs.explicit_mod_alias orelse "";
-        const rhs_alias = rhs.explicit_mod_alias orelse "";
-        const alias_cmp = std.mem.order(u8, lhs_alias, rhs_alias);
+        if (lhs.vis_rank != rhs.vis_rank) return lhs.vis_rank < rhs.vis_rank;
+        const vis_cmp = std.mem.order(u8, lhs.vis_text, rhs.vis_text);
+        if (vis_cmp != .eq) return vis_cmp == .lt;
+        const attr_cmp = std.mem.order(u8, lhs.attrs_text, rhs.attrs_text);
+        if (attr_cmp != .eq) return attr_cmp == .lt;
+        const lhs_primary_alias = if (lhs.binds_default_mod)
+            ""
+        else if (lhs.explicit_mod_aliases.items.len > 0)
+            lhs.explicit_mod_aliases.items[0]
+        else
+            "";
+        const rhs_primary_alias = if (rhs.binds_default_mod)
+            ""
+        else if (rhs.explicit_mod_aliases.items.len > 0)
+            rhs.explicit_mod_aliases.items[0]
+        else
+            "";
+        const alias_cmp = std.mem.order(u8, lhs_primary_alias, rhs_primary_alias);
         if (alias_cmp != .eq) return alias_cmp == .lt;
         return lhs.orig_order < rhs.orig_order;
     }
@@ -2459,6 +2502,8 @@ const CstFormatter = struct {
     token_meta: []TokenTriviaMeta,
     /// Pre-extracted `// corex fmt: off` … `// corex fmt: on` byte ranges.
     suppressed_ranges: std.ArrayList(SuppressedRange),
+    /// Parsed zero-copy `/|` & `/#` docstring arena for `ADR-27C` item docstring canonicalization.
+    doc_ast: doc_ast_mod.DocAst,
     /// Role-specific map from original type/trait/variant lexeme to `PascalCase` replacement in `--fix` mode.
     type_rename_map: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Role-specific map from original constant lexeme to `SCREAMING_SNAKE_CASE` replacement in `--fix` mode.
@@ -2512,6 +2557,15 @@ const CstFormatter = struct {
         }
         var suppressed_ranges = try extractSuppressedRanges(allocator, source, prepared.trivia_slice);
         errdefer suppressed_ranges.deinit(allocator);
+        var parsed_doc_ast = try doc_ast_mod.parseFileDocAst(
+            allocator,
+            .none,
+            source,
+            token_buffer,
+            cst_arena,
+            null,
+        );
+        errdefer parsed_doc_ast.deinit();
 
         var self = CstFormatter{
             .allocator = allocator,
@@ -2523,6 +2577,7 @@ const CstFormatter = struct {
             .owned_trivia = prepared.owned_trivia,
             .token_meta = prepared.token_meta,
             .suppressed_ranges = suppressed_ranges,
+            .doc_ast = parsed_doc_ast,
             .is_fix_mode = is_fix_mode,
         };
         if (is_fix_mode and cst_arena.countNodes() > 0) {
@@ -2544,6 +2599,7 @@ const CstFormatter = struct {
         self.declared_const_names.deinit(self.allocator);
         self.declared_value_names.deinit(self.allocator);
         self.trailing_aware_param_groups.deinit(self.allocator);
+        self.doc_ast.deinit();
         self.suppressed_ranges.deinit(self.allocator);
         if (self.owned_trivia) |owned| self.allocator.free(owned);
         self.allocator.free(self.token_meta);
@@ -3039,15 +3095,66 @@ const CstFormatter = struct {
         return std.mem.startsWith(u8, trimmed, "/#");
     }
 
-    /// Emits a `/|` or `/#` line with `ADR-24A` 2-byte prefix space normalization while preserving fenced code blocks.
+    /// Matches an opening CommonMark code fence (```` ``` ```` or `~~~`) on stripped doc content (`lead_spaces <= 3`).
+    fn matchCommonMarkFenceOpen(after_slash_pair: []const u8) ?struct { fence_char: u8, run_len: usize } {
+        const content = if (after_slash_pair.len > 0 and after_slash_pair[0] == ' ')
+            after_slash_pair[1..]
+        else
+            after_slash_pair;
+        var lead_spaces: usize = 0;
+        while (lead_spaces < content.len and content[lead_spaces] == ' ') : (lead_spaces += 1) {}
+        if (lead_spaces > 3) return null;
+        const trimmed_left = content[lead_spaces..];
+        if (trimmed_left.len < 3) return null;
+        const first_ch = trimmed_left[0];
+        if (first_ch != '`' and first_ch != '~') return null;
+        var run_len: usize = 0;
+        while (run_len < trimmed_left.len and trimmed_left[run_len] == first_ch) : (run_len += 1) {}
+        if (run_len < 3) return null;
+        if (first_ch == '`' and std.mem.indexOfScalar(u8, trimmed_left[run_len..], '`') != null) {
+            return null;
+        }
+        return .{ .fence_char = first_ch, .run_len = run_len };
+    }
+
+    /// Returns `true` when `after_slash_pair` closes an active CommonMark code fence (`active_char`, `>= active_len`).
+    fn isCommonMarkFenceClose(after_slash_pair: []const u8, active_char: u8, active_len: usize) bool {
+        const content = if (after_slash_pair.len > 0 and after_slash_pair[0] == ' ')
+            after_slash_pair[1..]
+        else
+            after_slash_pair;
+        var lead_spaces: usize = 0;
+        while (lead_spaces < content.len and content[lead_spaces] == ' ') : (lead_spaces += 1) {}
+        if (lead_spaces > 3) return false;
+        const trimmed_left = content[lead_spaces..];
+        if (trimmed_left.len < active_len or trimmed_left[0] != active_char) return false;
+        var run_len: usize = 0;
+        while (run_len < trimmed_left.len and trimmed_left[run_len] == active_char) : (run_len += 1) {}
+        if (run_len < active_len) return false;
+        return std.mem.trim(u8, trimmed_left[run_len..], " \t").len == 0;
+    }
+
+    /// Emits a `/#` or fallback `/|` line with `ADR-24A` 2-byte prefix space normalization while preserving fenced code blocks.
     fn emitNormalizedDocComment(
         self: *CstFormatter,
         trimmed: []const u8,
-        in_doc_code_fence: *bool,
+        active_fence_char: *u8,
+        active_fence_len: *usize,
     ) !void {
-        const after_prefix = std.mem.trimStart(u8, trimmed[2..], " \t");
-        const is_fence_delim = std.mem.startsWith(u8, after_prefix, "```");
-        if (in_doc_code_fence.* and !is_fence_delim) {
+        const after_prefix = trimmed[2..];
+        var is_fence_delim = false;
+        if (active_fence_char.* == 0) {
+            if (matchCommonMarkFenceOpen(after_prefix)) |opened| {
+                active_fence_char.* = opened.fence_char;
+                active_fence_len.* = opened.run_len;
+                is_fence_delim = true;
+            }
+        } else if (isCommonMarkFenceClose(after_prefix, active_fence_char.*, active_fence_len.*)) {
+            is_fence_delim = true;
+            active_fence_char.* = 0;
+            active_fence_len.* = 0;
+        }
+        if (active_fence_char.* != 0 and !is_fence_delim) {
             try self.doc_arena.emitText(trimmed);
             return;
         }
@@ -3058,9 +3165,108 @@ const CstFormatter = struct {
         } else {
             try self.doc_arena.emitText(trimmed);
         }
-        if (is_fence_delim) {
-            in_doc_code_fence.* = !in_doc_code_fence.*;
+    }
+
+    /// Looks up an attached item `DocBlockId` whose line-0 `'/'` starts at `slash_byte` in $O(\log B)$ time.
+    fn findAttachedItemDocBlockAtByte(
+        self: *const CstFormatter,
+        slash_byte: u32,
+    ) ?doc_ast_mod.DocBlockId {
+        const blocks = self.doc_ast.blocks.items;
+        if (blocks.len == 0) return null;
+        const item_start: usize = if (!self.doc_ast.module_doc_block.isNone() and
+            self.doc_ast.module_doc_block.asInt() == 0 and
+            blocks[0].flags.is_module_doc)
+            1
+        else
+            0;
+        var low: usize = item_start;
+        var high: usize = blocks.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const block = blocks[mid];
+            const block_lines = self.doc_ast.blockLines(block);
+            if (block_lines.len == 0) return null;
+            const first_raw_byte = block_lines[0].raw_start_byte;
+            if (first_raw_byte == slash_byte) {
+                if (block.flags.is_module_doc or
+                    block.attached_cst.isNone() or
+                    block.flags.has_u16_saturation)
+                {
+                    return null;
+                }
+                return doc_ast_mod.DocBlockId.fromInt(@intCast(mid));
+            } else if (first_raw_byte < slash_byte) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
         }
+        return null;
+    }
+
+    /// Formats an attached item `/|` `DocBlock` starting at `slash_byte` via `ADR-27C`, returning the last consumed trivia index.
+    fn tryEmitNormalizedItemDocBlock(
+        self: *CstFormatter,
+        slash_byte: u32,
+        start_piece_idx: u32,
+        leading_end: u32,
+    ) !?u32 {
+        const block_id = self.findAttachedItemDocBlockAtByte(slash_byte) orelse return null;
+        const block = self.doc_ast.getBlock(block_id) orelse return null;
+        if (self.hasFmtOffAttribute(block.attached_cst)) return null;
+
+        const raw_range = self.doc_ast.blockRawByteRange(self.source, block_id, false) orelse return null;
+        for (self.suppressed_ranges.items) |supp| {
+            if (raw_range.start_byte < supp.on_end and raw_range.end_byte > supp.off_start) {
+                return null;
+            }
+        }
+
+        const block_lines = self.doc_ast.blockLines(block);
+        if (block_lines.len == 0) return null;
+
+        var last_piece_idx: u32 = start_piece_idx;
+        while (last_piece_idx + 1 < leading_end and
+            self.trivia_slice[last_piece_idx + 1].byte_offset < raw_range.end_byte) : (last_piece_idx += 1)
+        {}
+        if (self.trivia_slice[last_piece_idx].byte_offset < block_lines[block_lines.len - 1].raw_start_byte) {
+            return null;
+        }
+
+        const active_indent: usize = @intCast(self.doc_arena.current_indent);
+        const effective_max_cols: usize = @max(
+            @as(usize, 8),
+            doc_ast_mod.MAX_DOC_COLS -| active_indent,
+        );
+        const normalized = try doc_ast_mod.formatNormalizedDocBlock(
+            self.allocator,
+            self.source,
+            self.token_buffer,
+            self.cst_arena,
+            &self.doc_ast,
+            block_id,
+            .{
+                .indent_spaces = 0,
+                .max_cols = effective_max_cols,
+            },
+        );
+        defer self.allocator.free(normalized);
+
+        var line_iter = std.mem.splitScalar(u8, normalized, '\n');
+        var is_first_norm_line = true;
+        while (line_iter.next()) |raw_norm_line| {
+            if (!is_first_norm_line) {
+                try self.doc_arena.emitHardLine();
+            }
+            is_first_norm_line = false;
+            const clean_line = if (raw_norm_line.len > 0 and raw_norm_line[raw_norm_line.len - 1] == '\r')
+                raw_norm_line[0 .. raw_norm_line.len - 1]
+            else
+                raw_norm_line;
+            try self.doc_arena.emitText(clean_line);
+        }
+        return last_piece_idx;
     }
 
     /// Returns `true` when any item token or comment follows token `0`'s leading `/#` module header block.
@@ -3105,7 +3311,8 @@ const CstFormatter = struct {
         const tok_rec = self.token_buffer.getToken(tok_id);
         var newline_count: u32 = if (meta.has_split_newline) 1 else 0;
         var has_emitted_any_comment = false;
-        var in_doc_code_fence = false;
+        var active_fence_char: u8 = 0;
+        var active_fence_len: usize = 0;
         var active_doc_kind: ?TriviaKind = null;
         var has_passed_top_mod_doc_region = tok_id.asInt() != 0;
         var is_in_top_mod_doc_block = false;
@@ -3134,7 +3341,8 @@ const CstFormatter = struct {
             else
                 null;
             if (newline_count >= 2 or eff_doc_kind == null or active_doc_kind != eff_doc_kind) {
-                in_doc_code_fence = false;
+                active_fence_char = 0;
+                active_fence_len = 0;
                 active_doc_kind = eff_doc_kind;
             }
 
@@ -3177,8 +3385,19 @@ const CstFormatter = struct {
                 }
             }
 
+            if (is_outer_doc) {
+                if (try self.tryEmitNormalizedItemDocBlock(piece.byte_offset, idx, meta.leading_end)) |last_doc_idx| {
+                    active_fence_char = 0;
+                    active_fence_len = 0;
+                    active_doc_kind = .doc_comment;
+                    has_emitted_any_comment = true;
+                    newline_count = 0;
+                    idx = last_doc_idx;
+                    continue;
+                }
+            }
             if (eff_doc_kind != null) {
-                try self.emitNormalizedDocComment(trimmed, &in_doc_code_fence);
+                try self.emitNormalizedDocComment(trimmed, &active_fence_char, &active_fence_len);
             } else {
                 try self.doc_arena.emitText(trimmed);
             }
@@ -4791,20 +5010,117 @@ const CstFormatter = struct {
         return sym;
     }
 
-    /// Parses an unattributed, comment-free `.use_item` CST subtree into a `CanonicalMergedUse`, or `null`.
+    /// Returns `true` when `tok_id` has attached leading comments remaining after any detached header split.
+    fn hasAttachedLeadingCommentsAfterDetachedSplit(self: *const CstFormatter, tok_id: TokenIndex) bool {
+        if (tok_id.isNone() or tok_id.asInt() >= self.token_meta.len) return false;
+        const meta = self.token_meta[tok_id.asInt()];
+        if (meta.is_leading_consumed or !meta.has_leading_comments) return false;
+        const start_idx: u32 = self.findDetachedLeadingTriviaSplit(tok_id) orelse meta.leading_start;
+        var idx: u32 = start_idx;
+        while (idx < meta.leading_end) : (idx += 1) {
+            if (isCommentOrShebangTrivia(self.trivia_slice[idx].kind)) return true;
+        }
+        return false;
+    }
+
+    /// Classifies a normalized visibility text slice into `DR-33` 4-tier rank (`0` = private, `1` = `pub(super)`, `2` = `pub(pkg)`, `3` = `pub`).
+    fn classifyUseVisibilityRank(vis_text: []const u8) u8 {
+        if (vis_text.len == 0) return 0;
+        if (std.mem.eql(u8, vis_text, "pub(super)")) return 1;
+        if (std.mem.eql(u8, vis_text, "pub(pkg)")) return 2;
+        if (std.mem.eql(u8, vis_text, "pub")) return 3;
+        return 4;
+    }
+
+    /// Renders leading `.attribute` children of a comment-free `.use_item` into canonical stacked text without mutating `self.token_meta`.
+    fn renderUseCanonicalAttributesAlloc(
+        self: *CstFormatter,
+        attr_children: []const CstNodeIndex,
+    ) ![]u8 {
+        if (attr_children.len == 0) return &.{};
+
+        const first_tok = self.findFirstTokenInSubtree(attr_children[0]);
+        const last_tok = self.findLastTokenInSubtree(attr_children[attr_children.len - 1]);
+        if (first_tok.isNone() or last_tok.isNone() or first_tok.asInt() > last_tok.asInt()) return &.{};
+
+        const save_lo: usize = first_tok.asInt();
+        const save_hi: usize = @min(@as(usize, last_tok.asInt()) + 1, self.token_meta.len);
+        const saved_meta = try self.allocator.dupe(TokenTriviaMeta, self.token_meta[save_lo..save_hi]);
+        defer {
+            @memcpy(self.token_meta[save_lo..save_hi], saved_meta);
+            self.allocator.free(saved_meta);
+        }
+
+        // Prevent detached file-top `/#` trivia on `first_tok` from rendering into `scratch_doc`:
+        for (self.token_meta[save_lo..save_hi]) |*meta_slot| {
+            meta_slot.is_leading_consumed = true;
+            meta_slot.is_trailing_consumed = true;
+        }
+
+        var scratch_doc = DocArena.init(self.allocator);
+        defer scratch_doc.deinit();
+        const prev_doc_ptr = self.doc_arena;
+        self.doc_arena = &scratch_doc;
+        defer self.doc_arena = prev_doc_ptr;
+
+        try self.emitSortedAttrRun(attr_children, .auto_fit);
+
+        var renderer = DocRenderer.init(self.allocator, self.max_line_width);
+        defer renderer.deinit();
+        const rendered = try renderer.render(&scratch_doc);
+        defer self.allocator.free(rendered);
+
+        const trimmed = std.mem.trimEnd(u8, rendered, " \t\r\n");
+        if (trimmed.len == 0) return &.{};
+        return try self.allocator.dupe(u8, trimmed);
+    }
+
+    /// Parses a comment-free `.use_item` CST subtree into a `CanonicalMergedUse` (`DR-33` §3.1), or `null`.
     fn parseCanonicalUseItem(
-        self: *const CstFormatter,
+        self: *CstFormatter,
         use_id: CstNodeIndex,
         orig_order: usize,
     ) !?CanonicalMergedUse {
         if (self.hasSubtreeErrorOrSynthTokens(use_id) or
             self.hasUnemittedSuppressionUpToNode(use_id) or
             !self.hasDirectTokenKind(use_id, .semi) or
-            self.hasDirectChildKind(use_id, .attribute) or
             self.hasUseInteriorOrTrailingComments(use_id))
         {
             return null;
         }
+
+        var attr_children: std.ArrayList(CstNodeIndex) = .empty;
+        defer attr_children.deinit(self.allocator);
+        {
+            var direct_children: std.ArrayList(CstNodeIndex) = .empty;
+            defer direct_children.deinit(self.allocator);
+            try self.collectDirectChildren(use_id, &direct_children);
+            for (direct_children.items) |ch_id| {
+                const ch_node = self.cst_arena.getNode(ch_id);
+                if (ch_node.kind == .attribute) {
+                    if (attr_children.items.len > 0) {
+                        const attr_first = self.findFirstTokenInSubtree(ch_id);
+                        if (!attr_first.isNone() and self.hasUnconsumedLeadingComments(attr_first)) {
+                            return null;
+                        }
+                    }
+                    if (self.hasAttrInteriorOrTrailingComments(ch_id)) return null;
+                    try attr_children.append(self.allocator, ch_id);
+                } else {
+                    const post_attr_tok = self.findFirstTokenInSubtree(ch_id);
+                    if (attr_children.items.len > 0 and !post_attr_tok.isNone() and
+                        self.hasUnconsumedLeadingComments(post_attr_tok))
+                    {
+                        return null;
+                    }
+                    break;
+                }
+            }
+        }
+
+        var vis_buf: std.ArrayList(u8) = .empty;
+        errdefer vis_buf.deinit(self.allocator);
+        try self.appendUseVisibilityKey(use_id, &vis_buf);
 
         // Collect all real leaf tokens inside `use_id` strictly after `kw_use` and before `.semi`:
         var body_toks: std.ArrayList(TokenIndex) = .empty;
@@ -4829,7 +5145,10 @@ const CstFormatter = struct {
                 try body_toks.append(self.allocator, cur.token);
             }
         }
-        if (!seen_kw_use or body_toks.items.len == 0) return null;
+        if (!seen_kw_use or body_toks.items.len == 0) {
+            vis_buf.deinit(self.allocator);
+            return null;
+        }
 
         const toks = body_toks.items;
         var pos: usize = 0;
@@ -4846,6 +5165,7 @@ const CstFormatter = struct {
             if (first_kind == .dot) {
                 if (toks.len < 3 or self.token_buffer.getToken(toks[1]).kind != .slash) {
                     mod_buf.deinit(self.allocator);
+                    vis_buf.deinit(self.allocator);
                     return null;
                 }
                 try mod_buf.appendSlice(self.allocator, "./");
@@ -4860,17 +5180,20 @@ const CstFormatter = struct {
                 }
                 if (pos == 0) {
                     mod_buf.deinit(self.allocator);
+                    vis_buf.deinit(self.allocator);
                     return null;
                 }
             }
 
             if (pos >= toks.len) {
                 mod_buf.deinit(self.allocator);
+                vis_buf.deinit(self.allocator);
                 return null;
             }
             const seg0_kind = self.token_buffer.getToken(toks[pos]).kind;
             if (!isUseModuleSegmentKind(seg0_kind)) {
                 mod_buf.deinit(self.allocator);
+                vis_buf.deinit(self.allocator);
                 return null;
             }
             try mod_buf.appendSlice(self.allocator, self.resolveIdentifierFixText(toks[pos], seg0_kind));
@@ -4880,6 +5203,7 @@ const CstFormatter = struct {
                 const next_kind = self.token_buffer.getToken(toks[pos + 1]).kind;
                 if (!isUseModuleSegmentKind(next_kind)) {
                     mod_buf.deinit(self.allocator);
+                    vis_buf.deinit(self.allocator);
                     return null;
                 }
                 try mod_buf.append(self.allocator, '/');
@@ -4888,103 +5212,159 @@ const CstFormatter = struct {
             }
         }
 
-        var explicit_mod_alias: ?[]const u8 = null;
+        const leaf_name = extractBindableLeafModuleName(mod_buf.items, is_string_spec);
+        var has_as_clause = false;
+        var has_discard_mod = false;
+        var binds_default_mod = false;
+        var non_identity_alias: ?[]const u8 = null;
+
         if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .kw_as) {
+            has_as_clause = true;
             pos += 1;
             if (pos >= toks.len) {
                 mod_buf.deinit(self.allocator);
+                vis_buf.deinit(self.allocator);
                 return null;
             }
             const al_tok = toks[pos];
             const al_kind = self.token_buffer.getToken(al_tok).kind;
-            const al_text = if (al_kind == .underscore)
-                "_"
-            else
-                self.resolveIdentifierFixText(al_tok, al_kind);
-            const last_mod_seg = if (std.mem.lastIndexOfScalar(u8, mod_buf.items, '/')) |sl_pos|
-                mod_buf.items[sl_pos + 1 ..]
-            else
-                mod_buf.items;
-            const is_valid_self_mod_alias = !is_string_spec and
-                isUseModuleSegmentKind(al_kind) and
-                std.mem.eql(u8, al_text, last_mod_seg);
-            if (!isUseBindingTargetKind(al_kind, true) and !is_valid_self_mod_alias) {
-                mod_buf.deinit(self.allocator);
-                return null;
-            }
-            explicit_mod_alias = al_text;
             pos += 1;
+            if (al_kind == .underscore) {
+                if (pos != toks.len) {
+                    mod_buf.deinit(self.allocator);
+                    vis_buf.deinit(self.allocator);
+                    return null;
+                }
+                has_discard_mod = true;
+            } else {
+                const al_text = self.resolveIdentifierFixText(al_tok, al_kind);
+                const is_valid_self_mod_alias = !is_string_spec and
+                    isUseModuleSegmentKind(al_kind) and
+                    leaf_name.len > 0 and
+                    std.mem.eql(u8, al_text, leaf_name);
+                if (!isUseBindingTargetKind(al_kind, false) and !is_valid_self_mod_alias) {
+                    mod_buf.deinit(self.allocator);
+                    vis_buf.deinit(self.allocator);
+                    return null;
+                }
+                if (leaf_name.len > 0 and std.mem.eql(u8, al_text, leaf_name)) {
+                    binds_default_mod = true;
+                } else {
+                    non_identity_alias = al_text;
+                }
+            }
         }
+
+        const vis_text: []u8 = try vis_buf.toOwnedSlice(self.allocator);
+        errdefer if (vis_text.len > 0) self.allocator.free(vis_text);
 
         const mod_path = try mod_buf.toOwnedSlice(self.allocator);
         var result = CanonicalMergedUse{
+            .vis_rank = classifyUseVisibilityRank(vis_text),
+            .vis_text = vis_text,
             .tier = self.classifyCanonicalUseTier(mod_path, is_string_spec),
             .mod_path = mod_path,
             .is_string_spec = is_string_spec,
-            .explicit_mod_alias = explicit_mod_alias,
-            .has_bare_module_import = (pos == toks.len and explicit_mod_alias == null),
+            .binds_default_mod = binds_default_mod or (pos == toks.len and !has_as_clause),
+            .has_discard_mod = has_discard_mod,
             .orig_order = orig_order,
         };
         errdefer result.deinit(self.allocator);
 
-        if (pos == toks.len) {
-            return result;
-        }
-        if (self.token_buffer.getToken(toks[pos]).kind != .dot) {
-            result.deinit(self.allocator);
-            return null;
-        }
-        pos += 1;
-        if (pos >= toks.len) {
-            result.deinit(self.allocator);
-            return null;
+        if (non_identity_alias) |al_slice| {
+            try result.explicit_mod_aliases.append(self.allocator, al_slice);
         }
 
-        if (self.token_buffer.getToken(toks[pos]).kind == .lbrace) {
-            pos += 1;
-            var has_trailing_comma = false;
-            while (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind != .rbrace) {
-                has_trailing_comma = false;
+        if (pos < toks.len) {
+            const next_tok_kind = self.token_buffer.getToken(toks[pos]).kind;
+            if (next_tok_kind == .amp) {
+                if (has_discard_mod) {
+                    result.deinit(self.allocator);
+                    return null;
+                }
+                if (!has_as_clause) {
+                    if (leaf_name.len == 0) {
+                        result.deinit(self.allocator);
+                        return null;
+                    }
+                    result.binds_default_mod = true;
+                }
+                pos += 1;
+                if (pos >= toks.len or self.token_buffer.getToken(toks[pos]).kind != .dot) {
+                    result.deinit(self.allocator);
+                    return null;
+                }
+                pos += 1;
+            } else if (next_tok_kind == .dot) {
+                if (has_as_clause) {
+                    result.deinit(self.allocator);
+                    return null;
+                }
+                pos += 1;
+            } else {
+                result.deinit(self.allocator);
+                return null;
+            }
+
+            if (pos >= toks.len) {
+                result.deinit(self.allocator);
+                return null;
+            }
+
+            if (self.token_buffer.getToken(toks[pos]).kind == .lbrace) {
+                pos += 1;
+                var has_trailing_comma = false;
+                while (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind != .rbrace) {
+                    has_trailing_comma = false;
+                    const sym_item = (try self.parseCanonicalUseSymbolItem(toks, &pos)) orelse {
+                        result.deinit(self.allocator);
+                        return null;
+                    };
+                    try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
+                    if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .comma) {
+                        has_trailing_comma = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (pos >= toks.len or self.token_buffer.getToken(toks[pos]).kind != .rbrace or
+                    pos + 1 != toks.len or result.symbols.items.len == 0)
+                {
+                    result.deinit(self.allocator);
+                    return null;
+                }
+                result.has_trailing_comma = has_trailing_comma;
+            } else {
                 const sym_item = (try self.parseCanonicalUseSymbolItem(toks, &pos)) orelse {
                     result.deinit(self.allocator);
                     return null;
                 };
-                try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
-                if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .comma) {
-                    has_trailing_comma = true;
-                    pos += 1;
-                } else {
-                    break;
+                if (pos != toks.len) {
+                    var cleanup = sym_item;
+                    cleanup.deinit(self.allocator);
+                    result.deinit(self.allocator);
+                    return null;
                 }
+                try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
             }
-            if (pos >= toks.len or self.token_buffer.getToken(toks[pos]).kind != .rbrace or
-                pos + 1 != toks.len or result.symbols.items.len == 0)
-            {
-                result.deinit(self.allocator);
-                return null;
-            }
-            result.has_trailing_comma = has_trailing_comma;
-        } else {
-            const sym_item = (try self.parseCanonicalUseSymbolItem(toks, &pos)) orelse {
-                result.deinit(self.allocator);
-                return null;
-            };
-            if (pos != toks.len) {
-                var cleanup = sym_item;
-                cleanup.deinit(self.allocator);
-                result.deinit(self.allocator);
-                return null;
-            }
-            try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
+
+            std.mem.sort(CanonicalUseSymbol, result.symbols.items, {}, CanonicalUseSymbol.lessThan);
         }
 
-        std.mem.sort(CanonicalUseSymbol, result.symbols.items, {}, CanonicalUseSymbol.lessThan);
+        if (result.binds_default_mod or result.explicit_mod_aliases.items.len > 0 or result.symbols.items.len > 0) {
+            result.has_discard_mod = false;
+        }
+
+        if (attr_children.items.len > 0) {
+            result.attrs_text = try self.renderUseCanonicalAttributesAlloc(attr_children.items);
+        }
         return result;
     }
 
-    /// Extracts the trailing identifier segment of `mod_path`, or `""` when non-bindable (`"…"`, `async`).
+    /// Extracts the trailing identifier segment of `mod_path`, or `""` when non-bindable (`"…"`, `pkg`, `async`, `_`).
     fn extractBindableLeafModuleName(mod_path: []const u8, is_string_spec: bool) []const u8 {
-        if (is_string_spec or mod_path.len == 0) return "";
+        if (is_string_spec or mod_path.len == 0 or std.mem.eql(u8, mod_path, "pkg")) return "";
         const leaf = if (std.mem.lastIndexOfScalar(u8, mod_path, '/')) |slash_i|
             mod_path[slash_i + 1 ..]
         else
@@ -4993,7 +5373,7 @@ const CstFormatter = struct {
         return leaf;
     }
 
-    /// Merges `incoming` into `existing_list` when an entry shares `mod_path` and compatible module aliasing.
+    /// Merges `incoming` into `existing_list` by exact `(vis, attrs_text, mod_path)` while preserving all aliases (`DR-33` §3.1 Step 3).
     fn appendOrMergeCanonicalUse(
         allocator: std.mem.Allocator,
         existing_list: *std.ArrayList(CanonicalMergedUse),
@@ -5003,59 +5383,56 @@ const CstFormatter = struct {
         errdefer src.deinit(allocator);
 
         for (existing_list.items) |*dst| {
-            if (!std.mem.eql(u8, dst.mod_path, src.mod_path)) continue;
-
-            // Keep `as _` isolated except for exact duplicate `use path as _;`:
-            const dst_is_anon = if (dst.explicit_mod_alias) |al| std.mem.eql(u8, al, "_") else false;
-            const src_is_anon = if (src.explicit_mod_alias) |al| std.mem.eql(u8, al, "_") else false;
-            if (dst_is_anon or src_is_anon) {
-                if (dst_is_anon and src_is_anon and
-                    dst.symbols.items.len == 0 and src.symbols.items.len == 0)
-                {
-                    dst.source_count += src.source_count;
-                    src.deinit(allocator);
-                    return;
-                }
+            if (dst.vis_rank != src.vis_rank or
+                !std.mem.eql(u8, dst.vis_text, src.vis_text) or
+                !std.mem.eql(u8, dst.attrs_text, src.attrs_text) or
+                !std.mem.eql(u8, dst.mod_path, src.mod_path))
+            {
                 continue;
             }
 
+            // Guard `ISS-007`: bare `use cx/async;` (`leaf_name == ""`) must not merge into `use cx/async & .spawn;` (`E0252`):
             const leaf_name = extractBindableLeafModuleName(dst.mod_path, dst.is_string_spec);
-            const dst_bound: ?[]const u8 = if (dst.explicit_mod_alias) |al|
-                al
-            else if (dst.has_bare_module_import)
-                (if (leaf_name.len > 0) leaf_name else null)
-            else
-                null;
-            const src_bound: ?[]const u8 = if (src.explicit_mod_alias) |al|
-                al
-            else if (src.has_bare_module_import)
-                (if (leaf_name.len > 0) leaf_name else null)
-            else
-                null;
-
-            if (dst.has_bare_module_import and dst_bound == null) continue;
-            if (src.has_bare_module_import and src_bound == null) continue;
-            if (dst_bound != null and src_bound != null and !std.mem.eql(u8, dst_bound.?, src_bound.?)) {
-                continue;
+            if (leaf_name.len == 0 and !dst.is_string_spec) {
+                const would_bind_default = dst.binds_default_mod or src.binds_default_mod;
+                const would_have_syms = dst.symbols.items.len > 0 or src.symbols.items.len > 0;
+                const would_lack_alias = dst.explicit_mod_aliases.items.len == 0 and src.explicit_mod_aliases.items.len == 0;
+                if (would_bind_default and would_have_syms and would_lack_alias) {
+                    continue;
+                }
             }
 
-            const combined_bound: ?[]const u8 = dst_bound orelse src_bound;
+            if (src.binds_default_mod) dst.binds_default_mod = true;
+            if (src.has_discard_mod) dst.has_discard_mod = true;
 
-            // Transfer all symbols from `src` into `dst`:
+            for (src.explicit_mod_aliases.items) |src_alias| {
+                var already_present = false;
+                for (dst.explicit_mod_aliases.items) |dst_alias| {
+                    if (std.mem.eql(u8, dst_alias, src_alias)) {
+                        already_present = true;
+                        break;
+                    }
+                }
+                if (!already_present) {
+                    try dst.explicit_mod_aliases.append(allocator, src_alias);
+                }
+            }
+            if (dst.explicit_mod_aliases.items.len > 1) {
+                std.mem.sort([]const u8, dst.explicit_mod_aliases.items, {}, struct {
+                    fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                        return std.mem.order(u8, lhs, rhs) == .lt;
+                    }
+                }.lessThan);
+            }
+
             for (src.symbols.items) |sym_item| {
                 try mergeSymbolIntoCanonicalList(allocator, &dst.symbols, sym_item);
             }
             src.symbols.clearRetainingCapacity();
             std.mem.sort(CanonicalUseSymbol, dst.symbols.items, {}, CanonicalUseSymbol.lessThan);
 
-            if (dst.symbols.items.len == 0) {
-                if (dst.explicit_mod_alias == null and src.explicit_mod_alias != null) {
-                    dst.explicit_mod_alias = src.explicit_mod_alias;
-                    dst.has_bare_module_import = false;
-                }
-            } else if (combined_bound) |mod_al| {
-                dst.explicit_mod_alias = mod_al;
-                dst.has_bare_module_import = false;
+            if (dst.binds_default_mod or dst.explicit_mod_aliases.items.len > 0 or dst.symbols.items.len > 0) {
+                dst.has_discard_mod = false;
             }
             dst.source_count += src.source_count;
             dst.has_trailing_comma = false;
@@ -5081,7 +5458,7 @@ const CstFormatter = struct {
         }
     }
 
-    /// Emits a single `CanonicalUseSymbol` (`Sym [as al]` or `Type.{VarA, VarB}`) into `self.doc_arena`.
+    /// Emits a single `CanonicalUseSymbol` (`Sym [as al]`, `Type.Var`, or `>= 2`-variant `Type.{VarA, VarB}`) into `self.doc_arena`.
     fn emitCanonicalUseSymbol(self: *CstFormatter, sym: CanonicalUseSymbol) !void {
         try self.doc_arena.emitText(sym.name);
         if (sym.variants.items.len == 0) {
@@ -5092,9 +5469,8 @@ const CstFormatter = struct {
             return;
         }
         try self.doc_arena.emitText(".");
-        if (sym.variants.items.len == 1 and !sym.has_variant_braces) {
+        if (sym.variants.items.len == 1) {
             const only_v = sym.variants.items[0];
-            if (only_v.has_leading_dot) try self.doc_arena.emitText(".");
             try self.doc_arena.emitText(only_v.name);
             if (only_v.alias) |va| {
                 try self.doc_arena.emitText(" as ");
@@ -5131,43 +5507,77 @@ const CstFormatter = struct {
         try self.doc_arena.emitText("}");
     }
 
-    /// Emits a merged, deduplicated `CanonicalMergedUse` statement with `vis_prefix` (`<= 100`-col wrapping).
-    fn emitCanonicalMergedUse(
+    /// Emits one canonical `use` statement line under `ADR-33A` (`& .`) and `ADR-33B` (`{…}` iff `arity >= 2`, `<= 100`-col wrapping).
+    fn emitSingleCanonicalUseLine(
         self: *CstFormatter,
-        vis_prefix: []const u8,
         entry: CanonicalMergedUse,
+        bind_mod: bool,
+        mod_alias: ?[]const u8,
+        symbols: []const CanonicalUseSymbol,
+        allow_steerable_break: bool,
     ) !void {
-        if (vis_prefix.len > 0) {
-            try self.doc_arena.emitText(vis_prefix);
+        if (entry.attrs_text.len > 0) {
+            var line_it = std.mem.splitScalar(u8, entry.attrs_text, '\n');
+            var attr_line_idx: usize = 0;
+            while (line_it.next()) |attr_line| {
+                if (attr_line_idx > 0) try self.doc_arena.emitHardLine();
+                try self.doc_arena.emitText(attr_line);
+                attr_line_idx += 1;
+            }
+            try self.doc_arena.emitHardLine();
+        }
+        if (entry.vis_text.len > 0) {
+            try self.doc_arena.emitText(entry.vis_text);
             try self.doc_arena.emitText(" ");
         }
         try self.doc_arena.emitText("use ");
         try self.doc_arena.emitText(entry.mod_path);
-        if (entry.explicit_mod_alias) |mod_al| {
-            try self.doc_arena.emitText(" as ");
-            try self.doc_arena.emitText(mod_al);
+        if (bind_mod) {
+            if (mod_alias) |mod_al| {
+                try self.doc_arena.emitText(" as ");
+                try self.doc_arena.emitText(mod_al);
+            }
         }
 
-        if (entry.symbols.items.len == 0) {
+        // Case 1: Module-only import (`0` symbols) -> `use ./fs;` or `use ./fs as vfs;`
+        if (symbols.len == 0) {
             try self.doc_arena.emitText(";");
             return;
         }
 
-        try self.doc_arena.emitText(".");
-        // Unwrap singleton braces `use cx/fs.{File};` -> `use cx/fs.File;` when unaliased module & plain symbol:
-        if (entry.symbols.items.len == 1 and
-            entry.explicit_mod_alias == null and
-            entry.symbols.items[0].variants.items.len == 0)
-        {
-            try self.emitCanonicalUseSymbol(entry.symbols.items[0]);
+        // Case 2: Exactly 1 symbol item -> NEVER wrapped in outer `{…}` braces (`0` exceptions):
+        if (symbols.len == 1) {
+            const sym0 = symbols[0];
+            if (sym0.variants.items.len >= 2) {
+                // `>= 2` enum variants (`use cx/http.StatusCode.{…};`): wraps inner `StatusCode.{…}` at `+4` spaces if `> 100` cols:
+                try self.doc_arena.emitText(if (bind_mod) " & ." else ".");
+                try self.emitCanonicalUseSymbol(sym0);
+                try self.doc_arena.emitText(";");
+                return;
+            }
+            if (bind_mod) {
+                // Dual 1-symbol import: flat `" & .Sym;"` if `<= 100` cols, or `"\n    & .Sym;"` at `+4` spaces (`0` braces) if `> 100` cols:
+                _ = try self.doc_arena.beginGroup(.auto_fit);
+                try self.doc_arena.beginIndent(INDENT_SPACES);
+                try self.doc_arena.emitLine();
+                try self.doc_arena.emitText("& .");
+                try self.emitCanonicalUseSymbol(sym0);
+                try self.doc_arena.emitText(";");
+                try self.doc_arena.endIndent(INDENT_SPACES);
+                try self.doc_arena.endGroup();
+                return;
+            }
+            try self.doc_arena.emitText(".");
+            try self.emitCanonicalUseSymbol(sym0);
             try self.doc_arena.emitText(";");
             return;
         }
 
-        try self.doc_arena.emitText("{");
-        const group_mode: GroupMode = if (entry.source_count == 1 and
-            entry.has_trailing_comma and
-            entry.symbols.items.len > 1)
+        // Case 3: `symbols.len >= 2` -> outer `{…}` group (flat if `<= 100` cols, else `+4`-space multi-line):
+        try self.doc_arena.emitText(if (bind_mod) " & .{" else ".{");
+        const group_mode: GroupMode = if (allow_steerable_break and
+            entry.source_count == 1 and
+            entry.has_trailing_comma)
             .force_break
         else
             .auto_fit;
@@ -5175,9 +5585,9 @@ const CstFormatter = struct {
         try self.doc_arena.emitSoftLine();
         try self.doc_arena.beginIndent(INDENT_SPACES);
 
-        for (entry.symbols.items, 0..) |sym, sym_i| {
+        for (symbols, 0..) |sym, sym_i| {
             try self.emitCanonicalUseSymbol(sym);
-            if (sym_i + 1 < entry.symbols.items.len) {
+            if (sym_i + 1 < symbols.len) {
                 try self.doc_arena.emitText(",");
                 try self.doc_arena.emitLine();
             } else {
@@ -5189,6 +5599,47 @@ const CstFormatter = struct {
         try self.doc_arena.emitSoftLine();
         try self.doc_arena.endGroup();
         try self.doc_arena.emitText("};");
+    }
+
+    /// Emits all canonical `use` lines for `entry`, preserving every distinct module alias (`0` alias loss, `DR-33` §3.1 Step 3).
+    fn emitCanonicalMergedUse(
+        self: *CstFormatter,
+        entry: CanonicalMergedUse,
+    ) !void {
+        const syms = entry.symbols.items;
+        const aliases = entry.explicit_mod_aliases.items;
+
+        if (!entry.binds_default_mod and aliases.len == 0) {
+            if (syms.len > 0) {
+                try self.emitSingleCanonicalUseLine(entry, false, null, syms, true);
+            } else if (entry.has_discard_mod) {
+                try self.emitSingleCanonicalUseLine(entry, true, "_", &.{}, false);
+            }
+            return;
+        }
+
+        if (entry.binds_default_mod) {
+            try self.emitSingleCanonicalUseLine(entry, true, null, syms, true);
+            for (aliases) |extra_alias| {
+                if (entry.attrs_text.len > 0) {
+                    try self.doc_arena.emitBlankLine();
+                } else {
+                    try self.doc_arena.emitHardLine();
+                }
+                try self.emitSingleCanonicalUseLine(entry, true, extra_alias, &.{}, false);
+            }
+            return;
+        }
+
+        try self.emitSingleCanonicalUseLine(entry, true, aliases[0], syms, true);
+        for (aliases[1..]) |extra_alias| {
+            if (entry.attrs_text.len > 0) {
+                try self.doc_arena.emitBlankLine();
+            } else {
+                try self.doc_arena.emitHardLine();
+            }
+            try self.emitSingleCanonicalUseLine(entry, true, extra_alias, &.{}, false);
+        }
     }
 
     /// Returns `true` when `(prev_id, child_id)` may group with `0` blank lines (including `/|` docstrings).
@@ -5205,7 +5656,8 @@ const CstFormatter = struct {
         const curr_kind = self.cst_arena.getNode(child_id).kind;
         if ((prev_kind == .const_item and curr_kind == .const_item) or
             (prev_kind == .type_alias_item and curr_kind == .type_alias_item) or
-            (prev_kind == .extern_static_item and curr_kind == .extern_static_item))
+            (prev_kind == .extern_static_item and curr_kind == .extern_static_item) or
+            (prev_kind == .use_item and curr_kind == .use_item))
         {
             return true;
         }
@@ -5277,16 +5729,13 @@ const CstFormatter = struct {
                 }
             }
 
-            // Auto-group, merge, deduplicate & sort contiguous unattributed same-visibility `.use_item` runs
-            // into 4 blank-line-separated tiers (`DR-30` `ADR-30B.4`), never crossing `@cfg` or `//` barriers:
+            // Auto-group, merge, deduplicate & sort contiguous comment-free `.use_item` runs via `DR-33` §3.1
+            // Steps 1–5 (private imports above re-exports, 4-tier sort, `@cfg` predicate bucketing, `0` dropped comments):
             if (child.kind == .use_item and self.range_target == null and
                 !self.hasUnemittedSuppressionUpToNode(child_id) and
-                !self.hasAttachedItemDocComment(child_id))
+                !self.hasAttachedItemDocComment(child_id) and
+                !self.hasAttachedLeadingCommentsAfterDetachedSplit(self.findFirstTokenInSubtree(child_id)))
             {
-                var first_vis: std.ArrayList(u8) = .empty;
-                defer first_vis.deinit(self.allocator);
-                try self.appendUseVisibilityKey(child_id, &first_vis);
-
                 var merged_entries: std.ArrayList(CanonicalMergedUse) = .empty;
                 defer {
                     for (merged_entries.items) |*entry| entry.deinit(self.allocator);
@@ -5296,8 +5745,6 @@ const CstFormatter = struct {
                 if (try self.parseCanonicalUseItem(child_id, 0)) |first_parsed| {
                     try appendOrMergeCanonicalUse(self.allocator, &merged_entries, first_parsed);
                     var run_end: usize = i + 1;
-                    var cand_vis: std.ArrayList(u8) = .empty;
-                    defer cand_vis.deinit(self.allocator);
 
                     while (run_end < items.len) {
                         const cand_id = items[run_end];
@@ -5309,9 +5756,6 @@ const CstFormatter = struct {
                         {
                             break;
                         }
-                        cand_vis.clearRetainingCapacity();
-                        try self.appendUseVisibilityKey(cand_id, &cand_vis);
-                        if (!std.mem.eql(u8, first_vis.items, cand_vis.items)) break;
                         const next_parsed = (try self.parseCanonicalUseItem(cand_id, run_end - i)) orelse break;
                         try appendOrMergeCanonicalUse(self.allocator, &merged_entries, next_parsed);
                         run_end += 1;
@@ -5336,13 +5780,16 @@ const CstFormatter = struct {
                     std.mem.sort(CanonicalMergedUse, merged_entries.items, {}, CanonicalMergedUse.lessThan);
                     for (merged_entries.items, 0..) |entry, entry_i| {
                         if (entry_i > 0) {
-                            if (entry.tier != merged_entries.items[entry_i - 1].tier) {
+                            const prev_entry = merged_entries.items[entry_i - 1];
+                            const is_reexport_transition = (entry.vis_rank != 0) != (prev_entry.vis_rank != 0);
+                            const has_stacked_attrs = entry.attrs_text.len > 0 or prev_entry.attrs_text.len > 0;
+                            if (is_reexport_transition or entry.tier != prev_entry.tier or has_stacked_attrs) {
                                 try self.doc_arena.emitBlankLine();
                             } else {
                                 try self.doc_arena.emitHardLine();
                             }
                         }
-                        try self.emitCanonicalMergedUse(first_vis.items, entry);
+                        try self.emitCanonicalMergedUse(entry);
                     }
                     prev_item_idx = items[run_end - 1];
                     i = run_end;
@@ -5830,21 +6277,63 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.use_item` declaration (`[Vis] use a.b.{…};`).
+    /// Extracts the bindable default leaf module name from a `.use_module_spec` CST node for Path-B normalization.
+    fn extractModuleSpecCstBindableLeaf(self: *const CstFormatter, spec_cst: CstNodeIndex) []const u8 {
+        if (spec_cst.isNone()) return "";
+        const root = self.cst_arena.getNode(spec_cst);
+        const end_idx: usize = spec_cst.asInt() + root.subtree_size;
+        var has_slash = false;
+        var last_seg_tok: TokenIndex = .none;
+        var cursor: usize = spec_cst.asInt() + 1;
+        while (cursor < end_idx) : (cursor += 1) {
+            const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (leaf.subtree_size == 1 and !self.shouldSkipLeaf(leaf)) {
+                const tok_rec = self.token_buffer.getToken(leaf.token);
+                if (tok_rec.flags.is_synthesized) continue;
+                if (tok_rec.kind == .string_lit or tok_rec.kind == .byte_string_lit or tok_rec.kind == .fmt_string_lit) {
+                    return "";
+                }
+                if (tok_rec.kind == .slash) {
+                    has_slash = true;
+                } else if (isUseModuleSegmentKind(tok_rec.kind)) {
+                    last_seg_tok = leaf.token;
+                }
+            }
+        }
+        if (last_seg_tok.isNone()) return "";
+        const last_kind = self.token_buffer.getToken(last_seg_tok).kind;
+        if (last_kind == .kw_async) return "";
+        const last_lex = self.resolveIdentifierFixText(last_seg_tok, last_kind);
+        if (last_lex.len == 0 or std.mem.eql(u8, last_lex, "_")) return "";
+        if (!has_slash and std.mem.eql(u8, last_lex, "pkg")) return "";
+        return last_lex;
+    }
+
+    /// Formats a `.use_item` declaration (`[Vis] use <ModuleSpec> [as <IDENT>] [& .SymbolTree];`) in Path-B fallback.
     fn formatUseItem(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
         const start_idx = try self.formatLeadingStackedAttributes(children.items);
+        var default_leaf: []const u8 = "";
+        var seen_mod_spec = false;
+        for (children.items[start_idx..]) |ch_id| {
+            if (self.cst_arena.getNode(ch_id).kind == .use_module_spec) {
+                default_leaf = self.extractModuleSpecCstBindableLeaf(ch_id);
+                break;
+            }
+        }
+
         var has_emitted_semi = false;
-        var prev_was_as = false;
-        for (children.items[start_idx..]) |child_id| {
+        var has_entered_sym_tree = false;
+        var idx: usize = start_idx;
+        while (idx < children.items.len) : (idx += 1) {
+            const child_id = children.items[idx];
             const child = self.cst_arena.getNode(child_id);
             if (child.kind == .visibility_modifier) {
                 try self.formatVisibilityModifier(child_id);
                 try self.doc_arena.emitText(" ");
-                prev_was_as = false;
                 continue;
             }
             if (child.subtree_size == 1 and !child.token.isNone()) {
@@ -5852,29 +6341,58 @@ const CstFormatter = struct {
                 if (tok_kind == .kw_pub) {
                     try self.emitTokenWithTrivia(child.token, "pub", false);
                     try self.doc_arena.emitText(" ");
-                    prev_was_as = false;
                 } else if (child.kind == .use_introducer or tok_kind == .kw_use) {
                     try self.emitTokenWithTrivia(child.token, "use", false);
                     try self.doc_arena.emitText(" ");
-                    prev_was_as = false;
                 } else if (tok_kind == .kw_as) {
+                    // Strip comment-free redundant identity `as <leaf>` in Path B (`use ./fs as fs;` / `use ./fs as fs & .File;`):
+                    if (seen_mod_spec and !has_entered_sym_tree and default_leaf.len > 0 and idx + 1 < children.items.len) {
+                        const al_child_id = children.items[idx + 1];
+                        const al_child = self.cst_arena.getNode(al_child_id);
+                        if (al_child.subtree_size == 1 and !al_child.token.isNone()) {
+                            const al_kind = self.token_buffer.getToken(al_child.token).kind;
+                            const al_lex = self.resolveIdentifierFixText(al_child.token, al_kind);
+                            const next_is_valid_post_alias = if (idx + 2 < children.items.len) blk_post: {
+                                const post_child = self.cst_arena.getNode(children.items[idx + 2]);
+                                if (post_child.subtree_size == 1 and !post_child.token.isNone()) {
+                                    const pk = self.token_buffer.getToken(post_child.token).kind;
+                                    break :blk_post pk == .amp or pk == .semi;
+                                }
+                                break :blk_post false;
+                            } else true;
+                            if (next_is_valid_post_alias and
+                                std.mem.eql(u8, al_lex, default_leaf) and
+                                !self.hasUnconsumedLeadingComments(child.token) and
+                                !self.hasUnconsumedCommentsInTokenRange(child.token.asInt(), al_child.token.asInt(), true, true) and
+                                !self.token_meta[al_child.token.asInt()].has_trailing_comments)
+                            {
+                                self.markSubtreeTokensConsumed(child_id);
+                                self.markSubtreeTokensConsumed(al_child_id);
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                    }
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "as", false);
                     try self.doc_arena.emitText(" ");
-                    prev_was_as = true;
+                } else if (tok_kind == .amp) {
+                    has_entered_sym_tree = true;
+                    try self.doc_arena.emitText(" ");
+                    try self.emitTokenWithTrivia(child.token, "&", false);
+                    try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .semi) {
                     try self.emitTokenWithTrivia(child.token, ";", false);
                     has_emitted_semi = true;
-                    prev_was_as = false;
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
-                    prev_was_as = false;
                 }
-            } else if (child.kind == .use_tree or
-                child.kind == .use_module_spec or
-                child.kind == .use_symbol_tree)
-            {
-                try self.formatUseTree(child_id);
+            } else if (child.kind == .use_module_spec) {
+                seen_mod_spec = true;
+                try self.formatUseTree(child_id, false);
+            } else if (child.kind == .use_tree or child.kind == .use_symbol_tree) {
+                has_entered_sym_tree = true;
+                try self.formatUseTree(child_id, false);
             } else {
                 try self.formatNode(child_id);
             }
@@ -5884,8 +6402,12 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.use_tree`, `.use_module_spec`, or `.use_symbol_tree` node, sorting braced specifiers in ASCII order.
-    fn formatUseTree(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
+    /// Formats a `.use_tree`, `.use_module_spec`, or `.use_symbol_tree` node, sorting `>= 2` braced items and unwrapping 1-item `{…}` braces.
+    fn formatUseTree(
+        self: *CstFormatter,
+        node_idx: CstNodeIndex,
+        strip_leading_variant_dot: bool,
+    ) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
@@ -5907,10 +6429,17 @@ const CstFormatter = struct {
 
         if (lbrace_pos == null or rbrace_pos == null or rbrace_pos.? <= lbrace_pos.?) {
             // Simple path or `as` alias:
-            for (children.items) |child_id| {
+            for (children.items, 0..) |child_id, ch_i| {
                 const child = self.cst_arena.getNode(child_id);
                 if (child.subtree_size == 1 and !child.token.isNone()) {
                     const tok_kind = self.token_buffer.getToken(child.token).kind;
+                    if (strip_leading_variant_dot and ch_i == 0 and tok_kind == .dot and
+                        !self.hasUnconsumedLeadingComments(child.token) and
+                        !self.token_meta[child.token.asInt()].has_trailing_comments)
+                    {
+                        self.markSubtreeTokensConsumed(child_id);
+                        continue;
+                    }
                     if (tok_kind == .kw_as) {
                         try self.doc_arena.emitText(" ");
                         try self.emitTokenWithTrivia(child.token, "as", false);
@@ -5922,7 +6451,7 @@ const CstFormatter = struct {
                     child.kind == .use_module_spec or
                     child.kind == .use_symbol_tree)
                 {
-                    try self.formatUseTree(child_id);
+                    try self.formatUseTree(child_id, false);
                 } else {
                     try self.formatNode(child_id);
                 }
@@ -5932,12 +6461,14 @@ const CstFormatter = struct {
 
         const lb_idx = lbrace_pos.?;
         const rb_idx = rbrace_pos.?;
+        var has_type_prefix_before_brace = false;
 
         // [1] Emit prefix before `{`:
         for (children.items[0..lb_idx]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (tok_kind == .type_ident) has_type_prefix_before_brace = true;
                 if (tok_kind == .kw_as) {
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "as", false);
@@ -6005,6 +6536,29 @@ const CstFormatter = struct {
         else
             false;
 
+        // Unwrap comment-free 1-item `{…}` braces in Path B (`ADR-33B` universal `arity >= 2` brace law):
+        if (specs.items.len == 1 and
+            !specs.items[0].is_self and
+            !has_inner_comments and
+            !open_brace_tok.isNone() and
+            !close_brace_tok.isNone() and
+            !self.hasUnconsumedLeadingComments(open_brace_tok) and
+            !self.token_meta[close_brace_tok.asInt()].has_trailing_comments)
+        {
+            self.markSubtreeTokensConsumed(children.items[lb_idx]);
+            for (children.items[lb_idx + 1 .. rb_idx]) |mid_id| {
+                const mid_node = self.cst_arena.getNode(mid_id);
+                if (mid_node.subtree_size == 1 and !mid_node.token.isNone() and
+                    self.token_buffer.getToken(mid_node.token).kind == .comma)
+                {
+                    self.markSubtreeTokensConsumed(mid_id);
+                }
+            }
+            self.markSubtreeTokensConsumed(children.items[rb_idx]);
+            try self.formatUseTree(specs.items[0].node_idx, has_type_prefix_before_brace);
+            return;
+        }
+
         if (!has_inner_comments and specs.items.len > 1) {
             std.mem.sort(UseSpecEntry, specs.items, {}, UseSpecEntry.lessThan);
         }
@@ -6032,7 +6586,7 @@ const CstFormatter = struct {
         try self.doc_arena.beginIndent(INDENT_SPACES);
 
         for (specs.items, 0..) |spec, spec_i| {
-            try self.formatUseTree(spec.node_idx);
+            try self.formatUseTree(spec.node_idx, false);
             if (!spec.comma_tok.isNone()) {
                 try self.emitLeadingTrivia(spec.comma_tok, false);
                 self.token_meta[spec.comma_tok.asInt()].is_token_emitted = true;
@@ -12300,7 +12854,7 @@ const CstFormatter = struct {
             .attribute => try self.formatAttribute(node_idx),
             .visibility_modifier => try self.formatVisibilityModifier(node_idx),
             .use_item => try self.formatUseItem(node_idx),
-            .use_tree, .use_module_spec, .use_symbol_tree => try self.formatUseTree(node_idx),
+            .use_tree, .use_module_spec, .use_symbol_tree => try self.formatUseTree(node_idx, false),
             .const_item => try self.formatConstItem(node_idx),
             .type_alias_item => try self.formatTypeAliasItem(node_idx),
             .struct_item, .union_item, .enum_item, .bit_field_item => {
@@ -14384,7 +14938,7 @@ test "test_dr23_doc_comment_normalization_mod_header_blank_line_and_fmt_fix" {
         "/|\n" ++
         "/|     indented list item\n" ++
         "/| ```cx\n" ++
-        "/|keep_verbatim_in_fence();\n" ++
+        "/| keep_verbatim_in_fence();\n" ++
         "/| ```\n" ++
         "pub struct RingBuf {\n" ++
         "    /| Field doc\n" ++
@@ -14635,7 +15189,7 @@ test "test_phase114a_use_tiers_callable_returns_multi_impl_and_defer_idempotency
         pass1.formatted_text,
         "/# Phase 11.4a formatter showcase.\n\n" ++
             "@cfg(target.os == .Linux);\n\n" ++
-            "use cx/fs as fs.{File, open};\n\n" ++
+            "use cx/fs & .{File, open};\n\n" ++
             "use http_pkg/client.Client;\n\n" ++
             "use pkg/syntax/span.Span;\n\n" ++
             "use ../parent_ir.MirBody;\n" ++
@@ -14654,6 +15208,225 @@ test "test_phase114a_use_tiers_callable_returns_multi_impl_and_defer_idempotency
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "(0_u64 | 1_u64) where delta > 0_u64 => 1_u64,") != null);
 
     var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(0));
+    defer pass2.deinit(allocator);
+    try std.testing.expect(!pass2.has_syntax_errors);
+    try std.testing.expect(!pass2.is_changed);
+    try std.testing.expectEqualStrings(pass1.formatted_text, pass2.formatted_text);
+}
+
+test "test_fmt_dr33_five_step_use_merge_alias_preservation_unwrap_and_wrapping" {
+    const allocator = std.testing.allocator;
+
+    // [1] Steps 1–4: Private above re-exports, 4-tier sort, identity `as` folding, multi-alias preservation (`0` alias loss),
+    // `@cfg` predicate bucketing, universal `arity >= 2` `{…}` brace law, and `StatusCode.{.Ok}` -> `StatusCode.Ok`:
+    const dr33_src =
+        "pub use ./col & .{Vec, Map};\n" ++
+        "pub use ./str & .{String};\n" ++
+        "use ./fs as fs;\n" ++
+        "use ./fs as vfs;\n" ++
+        "use ./fs as alt_fs;\n" ++
+        "use ./fs as _;\n" ++
+        "use ./fs.{FsError};\n" ++
+        "use cx/http.{StatusCode.{.Ok}};\n" ++
+        "use cx/async;\n" ++
+        "use cx/async.{sleep};\n" ++
+        "@cfg(target.os == \"linux\")\n" ++
+        "use ./sys/linux;\n" ++
+        "@cfg(target.os == \"linux\")\n" ++
+        "use ./sys/linux.{EpollEvent};\n" ++
+        "@cfg(target.os == \"windows\")\n" ++
+        "use ./sys/linux.{IocpStub};\n" ++
+        "// Comment firewall barrier:\n" ++
+        "use ./barrier as barrier&.{\n" ++
+        "    StatusCode.{.Ok},\n" ++
+        "};  // keep trailing comment\n";
+
+    var pass1 = try formatSource(allocator, dr33_src, FileId.fromInt(10));
+    defer pass1.deinit(allocator);
+    try std.testing.expect(!pass1.has_syntax_errors);
+    try std.testing.expect(pass1.is_changed);
+
+    const expected_dr33 =
+        "use cx/async;\n" ++
+        "use cx/async.sleep;\n" ++
+        "use cx/http.StatusCode.Ok;\n\n" ++
+        "use ./fs & .FsError;\n" ++
+        "use ./fs as alt_fs;\n" ++
+        "use ./fs as vfs;\n\n" ++
+        "@cfg(target.os == \"linux\")\n" ++
+        "use ./sys/linux & .EpollEvent;\n\n" ++
+        "@cfg(target.os == \"windows\")\n" ++
+        "use ./sys/linux.IocpStub;\n\n" ++
+        "pub use ./col & .{Map, Vec};\n" ++
+        "pub use ./str & .String;\n\n" ++
+        "// Comment firewall barrier:\n" ++
+        "use ./barrier & .StatusCode.Ok;  // keep trailing comment\n";
+    try std.testing.expectEqualStrings(expected_dr33, pass1.formatted_text);
+
+    var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(11));
+    defer pass2.deinit(allocator);
+    try std.testing.expect(!pass2.has_syntax_errors);
+    try std.testing.expect(!pass2.is_changed);
+    try std.testing.expectEqualStrings(pass1.formatted_text, pass2.formatted_text);
+
+    // [2] Step 5: `> 100`-col 1-item `>= 2`-variant `StatusCode.{\n    …\n};` & `> 100`-col 1-symbol dual `\n    & .Sym;`:
+    const wrap_src =
+        "use cx/http.StatusCode.{BadGateway, GatewayTimeout, InternalServerError, MethodNotAllowed, NotFound, Ok};\n" ++
+        "use \"github.com/very-long-organization/enterprise-telemetry-sdk@1.4.2/sub\" " ++
+        "as enterprise_telemetry & .{ VeryLongTelemetryExporter as Exporter };\n";
+
+    var wrap_p1 = try formatSource(allocator, wrap_src, FileId.fromInt(12));
+    defer wrap_p1.deinit(allocator);
+    try std.testing.expect(!wrap_p1.has_syntax_errors);
+
+    const expected_wrap =
+        "use cx/http.StatusCode.{\n" ++
+        "    BadGateway,\n" ++
+        "    GatewayTimeout,\n" ++
+        "    InternalServerError,\n" ++
+        "    MethodNotAllowed,\n" ++
+        "    NotFound,\n" ++
+        "    Ok,\n" ++
+        "};\n\n" ++
+        "use \"github.com/very-long-organization/enterprise-telemetry-sdk@1.4.2/sub\" as enterprise_telemetry\n" ++
+        "    & .VeryLongTelemetryExporter as Exporter;\n";
+    try std.testing.expectEqualStrings(expected_wrap, wrap_p1.formatted_text);
+
+    var wrap_p2 = try formatSource(allocator, wrap_p1.formatted_text, FileId.fromInt(13));
+    defer wrap_p2.deinit(allocator);
+    try std.testing.expect(!wrap_p2.has_syntax_errors);
+    try std.testing.expect(!wrap_p2.is_changed);
+    try std.testing.expectEqualStrings(wrap_p1.formatted_text, wrap_p2.formatted_text);
+}
+
+test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
+    const allocator = std.testing.allocator;
+
+    // [1] Full `ADR-27C` + `ADR-29C` 5-step normalization: `/#` module doc cleanup, section ordering,
+    // `O(P)` CST generic & value parameter sorting, `/| ->` -> `/| =>`, `<= 150`-col `+4`-space wrapping,
+    // CommonMark prose bullet & fence preservation, trailing `// corex check:` firewall, and `fmt: off` immunity:
+    const raw_src =
+        "/#Structured Docstring Showcase   \n" ++
+        "/#   \n" ++
+        "/#~~~cx   \n" ++
+        "/#keep_fenced_mod_line();\n" ++
+        "/#~~~   \n\n" ++
+        "/| unsafe: `dst` and `src` must both be non-null, aligned to at least `ALIGN` bytes, valid for " ++
+        "`count * @size_of[T]()` bytes, and strictly non-overlapping across the entire copied memory window.\n" ++
+        "/| ? `count` equals `0` and caller requested non-empty transfer.\n" ++
+        "/| ! Misaligned: Either pointer failed `ALIGN` alignment check.\n" ++
+        "/| -> Number of copied elements when non-empty.\n" ++
+        "/| : count: Element count to copy.\n" ++
+        "/| : src: Source pointer read from offset `0`.\n" ++
+        "/| : dst: Destination pointer written from offset `0`.\n" ++
+        "/| : ALIGN: Minimum power-of-two byte alignment.\n" ++
+        "/| : T: Copyable element type.\n" ++
+        "/| Copies `count` elements from `src` into `dst`.\n" ++
+        "/|\n" ++
+        "/|\n" ++
+        "/| Fast-path notes:\n" ++
+        "/| - fast_path: uses SIMD loads when `ALIGN >= 16`.\n" ++
+        "/| ```cx\n" ++
+        "/| let copied = copy_aligned(dst, src, count: 4);\n" ++
+        "/| ```\n" ++
+        "@no_panic\n" ++
+        "@no_alloc\n" ++
+        "pub unsafe fn copy_aligned[T: Copy, const ALIGN: usize](\n" ++
+        "    dst: *mut T,\n" ++
+        "    src: *T,\n" ++
+        "    /,\n" ++
+        "    *,\n" ++
+        "    count: usize,\n" ++
+        "): usize?!CopyError {\n" ++
+        "    _ = (dst, src, count);\n" ++
+        "    return .Ok(.Some(0_usize));\n" ++
+        "}\n\n" ++
+        "impl CopyGuard {\n" ++
+        "    /| -> Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
+        "    /| : extra: Extra elements added to capacity that trigger 150-column wrapping inside an indented " ++
+        "`impl` block while keeping [`CopyGuard.capacity`] atomic.\n" ++
+        "    /| : base: Base element count.\n" ++
+        "    /| Computes total capacity.\n" ++
+        "    pub fn capacity(&self, base: usize, extra: usize): usize => base +% extra;\n" ++
+        "}\n\n" ++
+        "// corex fmt: off\n" ++
+        "/| -> Suppressed arrow sigil stays untouched.\n" ++
+        "/| : second: Out-of-order suppressed param.\n" ++
+        "/| : first: First suppressed param.\n" ++
+        "pub fn suppressed_doc_fn(first: u32, second: u32): u32 => first;\n" ++
+        "// corex fmt: on\n";
+
+    var pass1 = try formatSource(allocator, raw_src, FileId.fromInt(20));
+    defer pass1.deinit(allocator);
+    try std.testing.expect(!pass1.has_syntax_errors);
+    try std.testing.expect(pass1.is_changed);
+
+    // Verify `/#` header normalization & fenced `~~~` preservation:
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        pass1.formatted_text,
+        "/# Structured Docstring Showcase\n" ++
+            "/#\n" ++
+            "/# ~~~cx\n" ++
+            "/#keep_fenced_mod_line();\n" ++
+            "/# ~~~\n\n",
+    ));
+
+    // Verify canonical section ordering, CST `[T, ALIGN]` + `(dst, src, count)` sorting, `->` -> `=>`, and `+4` wrap:
+    const expected_fn_doc =
+        "/| Copies `count` elements from `src` into `dst`.\n" ++
+        "/|\n" ++
+        "/| Fast-path notes:\n" ++
+        "/| - fast_path: uses SIMD loads when `ALIGN >= 16`.\n" ++
+        "/| ```cx\n" ++
+        "/| let copied = copy_aligned(dst, src, count: 4);\n" ++
+        "/| ```\n" ++
+        "/|\n" ++
+        "/| : T: Copyable element type.\n" ++
+        "/| : ALIGN: Minimum power-of-two byte alignment.\n" ++
+        "/| : dst: Destination pointer written from offset `0`.\n" ++
+        "/| : src: Source pointer read from offset `0`.\n" ++
+        "/| : count: Element count to copy.\n" ++
+        "/| => Number of copied elements when non-empty.\n" ++
+        "/| ! Misaligned: Either pointer failed `ALIGN` alignment check.\n" ++
+        "/| ? `count` equals `0` and caller requested non-empty transfer.\n" ++
+        "/| unsafe: `dst` and `src` must both be non-null, aligned to at least `ALIGN` bytes, valid for " ++
+        "`count * @size_of[T]()` bytes, and strictly\n" ++
+        "/|     non-overlapping across the entire copied memory window.\n" ++
+        "@no_alloc @no_panic\n" ++
+        "pub unsafe fn copy_aligned[T: Copy, const ALIGN: usize](";
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, expected_fn_doc) != null);
+
+    // Verify trailing `// corex check:` firewall & nested `impl` (`4`-space indent -> `<= 150` total cols) wrapping:
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        pass1.formatted_text,
+        "    /| => Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
+            "    /| : base: Base element count.\n" ++
+            "    /| : extra: Extra elements added to capacity that trigger 150-column wrapping inside an indented " ++
+            "`impl` block while keeping\n" ++
+            "    /|     [`CopyGuard.capacity`] atomic.\n" ++
+            "    /| Computes total capacity.\n",
+    ) != null);
+
+    // Verify `// corex fmt: off` immunity preserves raw `/| ->` and out-of-order `: second:` verbatim:
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        pass1.formatted_text,
+        "// corex fmt: off\n" ++
+            "/| -> Suppressed arrow sigil stays untouched.\n" ++
+            "/| : second: Out-of-order suppressed param.\n" ++
+            "/| : first: First suppressed param.\n",
+    ) != null);
+
+    // Verify every non-suppressed line respects `<= 150` Unicode codepoints:
+    var line_iter = std.mem.splitScalar(u8, pass1.formatted_text, '\n');
+    while (line_iter.next()) |fmt_line| {
+        try std.testing.expect(doc_ast_mod.countUtf8CodepointsLossy(fmt_line) <= doc_ast_mod.MAX_DOC_COLS);
+    }
+
+    // [2] Verify strict Pass-1 idempotency (`fmt(fmt(src)) == fmt(src)`):
+    var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(21));
     defer pass2.deinit(allocator);
     try std.testing.expect(!pass2.has_syntax_errors);
     try std.testing.expect(!pass2.is_changed);

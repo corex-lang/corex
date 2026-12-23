@@ -1022,6 +1022,8 @@ pub extern "C" fn linux_errno_location(): *mut i32;
 pub extern "C" fn linux_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `openat` with explicit `mode_bits` (`u32` promoted per C ABI).
+/|
+/| unsafe: `path_ptr` must reference a valid NUL-terminated path string and `dir_fd` must be an open directory descriptor or `AT_FDCWD`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32): i32 {
     return linux_openat(dir_fd, path_ptr, flags, mode_bits);
@@ -1161,12 +1163,16 @@ pub extern "C" fn linux_flock(file_desc: i32, lock_op: i32): i32;
 pub extern "C" fn linux_ioctl(file_desc: i32, request_code: u64, ...): i32;
 
 /| Typed wrapper invoking variadic `ioctl` with an integer descriptor/argument (`FICLONE`).
+/|
+/| unsafe: `file_desc` must be a valid open descriptor and `request_code` must expect an `i32` value argument (`arg_int`).
 @inline @no_alloc @no_panic
 pub unsafe fn linux_ioctl_int(file_desc: i32, request_code: u64, arg_int: i32): i32 {
     return linux_ioctl(file_desc, request_code, arg_int);
 }
 
 /| Typed wrapper invoking variadic `ioctl` with a mutable data pointer argument.
+/|
+/| unsafe: `file_desc` must be a valid open descriptor and `arg_ptr` must satisfy the alignment, size, and mutability contract of `request_code`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque): i32 {
     return linux_ioctl(file_desc, request_code, arg_ptr);
@@ -1255,10 +1261,14 @@ pub extern "C" fn linux_spawn_file_actions_addclose(
 ): i32;
 
 /| Dynamic symbol resolver `dlsym(handle, symbol)` prototype (`dlfcn.h`).
+/|
+/| unsafe: `handle` must be a valid dynamic-linker handle (or `RTLD_DEFAULT`) and `symbol` must point to a valid NUL-terminated symbol name.
 @link(name: "dlsym")
 pub unsafe extern "C" fn linux_dlsym(handle: *mut opaque, symbol: *u8): *mut opaque;
 
 /| Lazily resolves glibc 2.29+ / musl `posix_spawn_file_actions_addchdir_np` via `dlsym`, returning `ENOSYS` on glibc 2.28.
+/|
+/| unsafe: `actions_ptr` must reference an initialized `PosixSpawnFileActions` object and `dir_path_ptr` must be a valid NUL-terminated path.
 pub unsafe fn linux_spawn_file_actions_addchdir_np(
     actions_ptr: *mut PosixSpawnFileActions,
     dir_path_ptr: *u8,
@@ -1323,12 +1333,16 @@ pub extern "C" fn linux_kill(target_pid: i32, sig_num: i32): i32;
 pub extern "C" fn linux_syscall(sys_num: i64, ...): isize;
 
 /| Typed wrapper invoking `SYS_getdents64(dir_fd, dirent_buf_out, buf_cap)`.
+/|
+/| unsafe: `dir_fd` must be an open directory descriptor and `dirent_buf_out` must be writable for at least `buf_cap` bytes.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_getdents64(dir_fd: i32, dirent_buf_out: *mut u8, buf_cap: usize): isize {
     return linux_syscall(SYS_GETDENTS64, dir_fd, dirent_buf_out, buf_cap);
 }
 
 /| Typed wrapper invoking `SYS_openat2(dir_fd, path_ptr, how_ptr, how_bytes)`.
+/|
+/| unsafe: `path_ptr` must be a valid NUL-terminated path and `how_ptr` must point to `how_bytes` readable bytes of a valid `LinuxOpenHow`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_openat2(
     dir_fd: i32,
@@ -1340,6 +1354,8 @@ pub unsafe fn linux_sys_openat2(
 }
 
 /| Typed wrapper invoking `SYS_newfstatat(dir_fd, path_ptr, stat_out, flags)`.
+/|
+/| unsafe: `path_ptr` must be a valid NUL-terminated path and `stat_out` must point to writable, aligned storage for `LinuxStat`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_newfstatat(
     dir_fd: i32,
@@ -1351,6 +1367,8 @@ pub unsafe fn linux_sys_newfstatat(
 }
 
 /| Typed wrapper invoking `SYS_statx(dir_fd, path_ptr, flags, mask, statx_out)`.
+/|
+/| unsafe: `path_ptr` must be a valid NUL-terminated path and `statx_out` must point to writable, aligned storage for `LinuxStatx`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_statx(
     dir_fd: i32,
@@ -1363,6 +1381,8 @@ pub unsafe fn linux_sys_statx(
 }
 
 /| Typed wrapper invoking `SYS_renameat2(old_dir_fd, old_ptr, new_dir_fd, new_ptr, rename_flags)`.
+/|
+/| unsafe: `old_path_ptr` and `new_path_ptr` must point to valid NUL-terminated paths under valid directory descriptors or `AT_FDCWD`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_renameat2(
     old_dir_fd: i32,
@@ -1382,12 +1402,16 @@ pub unsafe fn linux_sys_renameat2(
 }
 
 /| Typed wrapper invoking `SYS_getrandom(buf_out, buf_len, flags)` directly in the kernel.
+/|
+/| unsafe: `buf_out` must be valid for writes of `buf_len` bytes (or `buf_len == 0`).
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_getrandom(buf_out: *mut u8, buf_len: usize, flags: u32): isize {
     return linux_syscall(SYS_GETRANDOM, buf_out, buf_len, flags);
 }
 
 /| Typed wrapper invoking `SYS_futex(uaddr, futex_op, expected_val, timeout_ptr, 0, 0)`.
+/|
+/| unsafe: `uaddr` must point to a 4-byte aligned atomic `u32` word and `timeout_ptr` must be `.null` or point to a valid `PosixTimespec`.
 @inline @no_alloc @no_panic
 pub unsafe fn linux_sys_futex(
     uaddr: *u32,

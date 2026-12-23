@@ -8,6 +8,8 @@
 /# Pure primitives infer `EffectCapabilityMask.PURE` with zero pre-`main` initializers; `@secret`
 /# wrappers auto-zeroize on drop, and `csprng` routes through `context.reactor` before OS entropy.
 
+use ./math.widening_mul_u64;
+
 pub use ./crypto/aes128_gcm;
 pub use ./crypto/blake3;
 pub use ./crypto/chacha20_poly1305;
@@ -19,8 +21,6 @@ pub use ./crypto/sha256;
 pub use ./crypto/sha512;
 pub use ./crypto/wyhash;
 pub use ./crypto/x25519;
-
-use ./math.widening_mul_u64;
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| 256-bit cryptographic digest (`32` bytes).

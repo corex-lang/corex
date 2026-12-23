@@ -2034,6 +2034,21 @@ pub fn extractHeaderUseSpecView(
                 return view;
             }
             view.symbol_tree_cst = sub_id;
+            if (view.dot_token.isNone()) {
+                const sym_end = @min(cursor + step_size, end_idx);
+                var sym_cur = cursor + 1;
+                while (sym_cur < sym_end) : (sym_cur += 1) {
+                    const sym_leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(sym_cur)));
+                    if (sym_leaf.subtree_size <= 1 and !sym_leaf.flags.is_missing_or_injected and
+                        !sym_leaf.token.isNone() and sym_leaf.token.asInt() < tok_count)
+                    {
+                        if (token_buffer.getToken(sym_leaf.token).kind == .dot) {
+                            view.dot_token = sym_leaf.token;
+                        }
+                        break;
+                    }
+                }
+            }
             cursor += step_size;
             continue;
         }
@@ -2049,7 +2064,13 @@ pub fn extractHeaderUseSpecView(
                 {
                     view.mod_alias_token = sub.token;
                     is_awaiting_mod_alias = false;
-                } else if (tok_kind == .dot or tok_kind == .semi) {
+                } else if (tok_kind == .amp) {
+                    view.amp_token = sub.token;
+                    is_awaiting_mod_alias = false;
+                } else if (tok_kind == .dot) {
+                    view.dot_token = sub.token;
+                    is_awaiting_mod_alias = false;
+                } else if (tok_kind == .semi) {
                     is_awaiting_mod_alias = false;
                 }
             }
@@ -4023,14 +4044,28 @@ pub const HeaderUseSpecView = struct {
     string_spec_token: TokenIndex = .none,
     /// Borrowed unquoted slice of `string_spec_token` (`""` otherwise).
     unquoted_string_spec: []const u8 = "",
-    /// Optional module-level `as (<ident> | "_")` token before `.` or `;`.
+    /// Optional module-level `as (<ident> | "_")` token before `&`, `.`, or `;`.
     mod_alias_token: TokenIndex = .none,
+    /// Optional `&` (`TokenKind.amp`) connector token before `.SymbolTree` (`ADR-33A`).
+    amp_token: TokenIndex = .none,
+    /// Optional `.` (`TokenKind.dot`) projection token introducing `SymbolTree`.
+    dot_token: TokenIndex = .none,
     /// Visibility modifier attached to the `.use_item`.
     visibility: Visibility = .private,
     /// `true` when the `.use_item` carries a leading `@cfg(…)` attribute.
     has_cfg_attr: bool = false,
     /// `true` when legacy dotted module path (`use a.b;`) without `.use_module_spec` was recovered.
     is_legacy_use_tree: bool = false,
+
+    /// Returns `true` when `&` (`amp_token`) connects a dual module-and-symbol `use` statement (`ADR-33A`).
+    pub inline fn hasDualAmp(self: *const HeaderUseSpecView) bool {
+        return !self.amp_token.isNone();
+    }
+
+    /// Returns `true` when this `use` statement binds the default leaf module name (unaliased module-only or unaliased `& .` dual).
+    pub inline fn bindsDefaultModule(self: *const HeaderUseSpecView) bool {
+        return self.mod_alias_token.isNone() and (self.symbol_tree_cst.isNone() or self.hasDualAmp());
+    }
 
     /// Returns the active slice of slash-separated module path segment tokens.
     pub inline fn asSegmentTokens(self: *const HeaderUseSpecView) []const TokenIndex {
@@ -14269,9 +14304,9 @@ pub fn resolveFileUseImportsPass(
                 );
                 if (target_res.scope.isNone()) continue;
 
-                // [1] Module binding (`as <mod_alias>`, or implicit trailing segment when no `.SymbolTree` is present):
+                // [1] Module binding (`as <mod_alias>`, or implicit trailing segment on module-only / `& .` dual imports):
                 const has_explicit_mod_alias = !hdr_view.mod_alias_token.isNone();
-                const should_bind_default_mod = !has_explicit_mod_alias and hdr_view.symbol_tree_cst.isNone();
+                const should_bind_default_mod = hdr_view.bindsDefaultModule();
                 if (has_explicit_mod_alias or should_bind_default_mod) {
                     const segs = hdr_view.asSegmentTokens();
                     const bind_tok: TokenIndex = if (has_explicit_mod_alias)
@@ -14281,7 +14316,10 @@ pub fn resolveFileUseImportsPass(
                     else
                         .none;
 
-                    if (!bind_tok.isNone()) {
+                    if (!bind_tok.isNone() and
+                        !(should_bind_default_mod and hdr_view.hasDualAmp() and
+                            token_buffer.getToken(bind_tok).kind == .kw_async))
+                    {
                         const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
                         const bind_span = token_buffer.getTokenSpan(pending.file_id, bind_tok);
                         if (std.mem.eql(u8, bind_lex, "_")) {
@@ -14330,7 +14368,7 @@ pub fn resolveFileUseImportsPass(
                                 }, diagnostic_sink);
                                 did_bind_any = true;
                                 if (pending.visibility == .private and !mod_sym_idx.isNone()) {
-                                    const rep_span = if (has_explicit_mod_alias and !hdr_view.symbol_tree_cst.isNone())
+                                    const rep_span = if (!hdr_view.symbol_tree_cst.isNone())
                                         bind_span
                                     else
                                         hdr_view.spec_span;
@@ -15621,7 +15659,7 @@ fn collectUseItemCapBindings(
                 else
                     0;
                 const last_seg = hdr_view.segmentSlice(hdr_view.segment_count - 1);
-                if ((!hdr_view.mod_alias_token.isNone() or hdr_view.symbol_tree_cst.isNone()) and
+                if ((!hdr_view.mod_alias_token.isNone() or hdr_view.bindsDefaultModule()) and
                     binding_count.* < bindings.len)
                 {
                     const bound_mod_name = if (!hdr_view.mod_alias_token.isNone())
@@ -16056,7 +16094,7 @@ inline fn hasNonAsciiByte(text: []const u8) bool {
 }
 
 /// Computes the exact non-synthesized token byte span `[min_start .. max_end)` covered by `cst_node`.
-fn computeCstSubtreeTokenSpan(
+pub fn computeCstSubtreeTokenSpan(
     file_id: FileId,
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
@@ -16738,7 +16776,13 @@ pub fn collectPrunedUseTreeEditsRecursive(
     }
 
     if (children.items.len == 0) return true;
-    if (lbrace_tok.isNone() or rbrace_tok.isNone()) return false;
+    if (lbrace_tok.isNone() or rbrace_tok.isNone()) {
+        return lbrace_tok.isNone() and
+            rbrace_tok.isNone() and
+            children.items.len == 1 and
+            !children.items[0].is_all_dead and
+            isLeafUseTreeCst(cst_arena, children.items[0].cst_id);
+    }
 
     var kept_count: usize = 0;
     var sole_kept_idx: usize = 0;
@@ -16753,15 +16797,52 @@ pub fn collectPrunedUseTreeEditsRecursive(
     const lbrace_span = token_buffer.getTokenSpan(file_id, lbrace_tok);
     const rbrace_span = token_buffer.getTokenSpan(file_id, rbrace_tok);
 
-    // Collapse `{sole_kept}` -> `sole_kept` (or `.{self}` -> `""`!) when a single leaf survives in `{ … }`:
+    // Collapse `{sole_kept}` -> `sole_kept` (recursively unwrapping any nested 1-variant `Type.{Ok}` -> `Type.Ok`)
+    // whenever `{ … }` reduces to 1 surviving `SymbolGroupItem` or `VariantBinding` (`ADR-33B`):
     if (kept_count == 1) {
         const kept_child = children.items[sole_kept_idx];
-        if (isLeafUseTreeCst(cst_arena, kept_child.cst_id) and
-            !hasCommentInSourceRange(source, lbrace_span.start_byte, rbrace_span.end_byte))
-        {
+        if (!hasCommentInSourceRange(source, lbrace_span.start_byte, rbrace_span.end_byte)) {
             const kept_s: usize = @min(@as(usize, kept_child.span.start_byte), source.len);
             const kept_e: usize = @min(@max(@as(usize, kept_child.span.end_byte), kept_s), source.len);
             const kept_slice = source[kept_s..kept_e];
+
+            if (!isLeafUseTreeCst(cst_arena, kept_child.cst_id)) {
+                var inner_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+                defer inner_edits.deinit(allocator);
+                const inner_ok = try collectPrunedUseTreeEditsRecursive(
+                    allocator,
+                    interner,
+                    file_id,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    kept_child.cst_id,
+                    dead_leaf_cst_set,
+                    &inner_edits,
+                );
+                if (!inner_ok) return false;
+
+                var spliced_buf: std.ArrayListUnmanaged(u8) = .empty;
+                defer spliced_buf.deinit(allocator);
+                var cursor_byte: usize = kept_s;
+                for (inner_edits.items) |in_edit| {
+                    const edit_s: usize = @min(@max(@as(usize, in_edit.start_byte), cursor_byte), kept_e);
+                    const edit_e: usize = @min(@max(@as(usize, in_edit.end_byte), edit_s), kept_e);
+                    try spliced_buf.appendSlice(allocator, source[cursor_byte..edit_s]);
+                    try spliced_buf.appendSlice(allocator, interner.get(in_edit.replacement_id));
+                    cursor_byte = edit_e;
+                }
+                try spliced_buf.appendSlice(allocator, source[cursor_byte..kept_e]);
+
+                try out_edits.append(allocator, .{
+                    .file_id = file_id,
+                    .start_byte = lbrace_span.start_byte,
+                    .end_byte = rbrace_span.end_byte,
+                    .replacement_id = try interner.intern(spliced_buf.items),
+                });
+                return true;
+            }
+
             if (std.mem.eql(u8, kept_slice, "self") and !dot_before_lbrace_tok.isNone()) {
                 const dot_span = token_buffer.getTokenSpan(file_id, dot_before_lbrace_tok);
                 if (!hasCommentInSourceRange(source, dot_span.start_byte, rbrace_span.end_byte)) {
@@ -16774,11 +16855,16 @@ pub fn collectPrunedUseTreeEditsRecursive(
                     return true;
                 }
             } else if (!std.mem.eql(u8, kept_slice, "self")) {
+                const clean_kept = if (!dot_before_lbrace_tok.isNone() and
+                    kept_slice.len > 1 and kept_slice[0] == '.')
+                    std.mem.trimStart(u8, kept_slice[1..], " \t")
+                else
+                    kept_slice;
                 try out_edits.append(allocator, .{
                     .file_id = file_id,
                     .start_byte = lbrace_span.start_byte,
                     .end_byte = rbrace_span.end_byte,
-                    .replacement_id = try interner.intern(kept_slice),
+                    .replacement_id = try interner.intern(clean_kept),
                 });
                 return true;
             }
@@ -17064,7 +17150,7 @@ pub fn refreshFileUseLeafRecordsLiveCst(
             if (extractHeaderUseSpecView(source, file_id, token_buffer, cst_arena, cid)) |hdr_view| {
                 if (!hdr_view.is_legacy_use_tree and hdr_view.visibility == .private) {
                     const has_explicit_alias = !hdr_view.mod_alias_token.isNone();
-                    const should_bind_default = !has_explicit_alias and hdr_view.symbol_tree_cst.isNone();
+                    const should_bind_default = hdr_view.bindsDefaultModule();
                     if (has_explicit_alias or should_bind_default) {
                         const segs = hdr_view.asSegmentTokens();
                         const bind_tok: TokenIndex = if (has_explicit_alias)
@@ -17073,21 +17159,28 @@ pub fn refreshFileUseLeafRecordsLiveCst(
                             segs[segs.len - 1]
                         else
                             .none;
-                        if (!bind_tok.isNone()) {
+                        if (!bind_tok.isNone() and
+                            !(should_bind_default and hdr_view.hasDualAmp() and
+                                token_buffer.getToken(bind_tok).kind == .kw_async))
+                        {
                             const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
-                            const bind_sp = token_buffer.getTokenSpan(file_id, bind_tok);
-                            const rep_sp = if (has_explicit_alias and !hdr_view.symbol_tree_cst.isNone())
-                                bind_sp
-                            else
-                                hdr_view.spec_span;
-                            try live_leaves.append(allocator, .{
-                                .use_item_cst = cid,
-                                .leaf_tree_cst = hdr_view.module_spec_cst,
-                                .report_span = rep_sp,
-                                .decl_span = bind_sp,
-                                .bound_lexeme = bind_lex,
-                                .is_underscore = std.mem.eql(u8, bind_lex, "_"),
-                            });
+                            if (bind_lex.len > 0 and
+                                !(should_bind_default and std.mem.eql(u8, bind_lex, "pkg")))
+                            {
+                                const bind_sp = token_buffer.getTokenSpan(file_id, bind_tok);
+                                const rep_sp = if (!hdr_view.symbol_tree_cst.isNone())
+                                    bind_sp
+                                else
+                                    hdr_view.spec_span;
+                                try live_leaves.append(allocator, .{
+                                    .use_item_cst = cid,
+                                    .leaf_tree_cst = hdr_view.module_spec_cst,
+                                    .report_span = rep_sp,
+                                    .decl_span = bind_sp,
+                                    .bound_lexeme = bind_lex,
+                                    .is_underscore = std.mem.eql(u8, bind_lex, "_"),
+                                });
+                            }
                         }
                     }
                     if (!hdr_view.symbol_tree_cst.isNone()) {
@@ -17268,56 +17361,60 @@ pub fn emitFileUnusedImportWarnings(
         if (is_first_for_item and !rec.use_item_cst.isNone() and rec.use_item_cst.asInt() < cst_arena.countNodes()) {
             var root_tree_cst: CstNodeIndex = .none;
             var mod_spec_cst: CstNodeIndex = .none;
-            var has_mod_alias = false;
-            var as_kw_tok: TokenIndex = .none;
-            var mod_alias_tok: TokenIndex = .none;
+            var mod_spec_end_byte: u32 = 0;
+            var keep_mod_end_byte: u32 = 0;
             var dot_before_sym_tree_tok: TokenIndex = .none;
-            const u_start: usize = rec.use_item_cst.asInt();
-            const u_end: usize = @min(
-                u_start + @max(@as(usize, cst_arena.getNode(rec.use_item_cst).subtree_size), 1),
-                cst_arena.countNodes(),
-            );
-            var prev_tok: TokenIndex = .none;
-            var u_cur = u_start + 1;
-            while (u_cur < u_end) {
-                const sub_id = CstNodeIndex.fromInt(@intCast(u_cur));
-                const sub = cst_arena.getNode(sub_id);
-                if (sub.kind == .use_module_spec) {
-                    mod_spec_cst = sub_id;
-                    u_cur += @max(@as(usize, sub.subtree_size), 1);
-                    continue;
-                }
-                if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
-                    root_tree_cst = sub_id;
-                    if (!prev_tok.isNone() and token_buffer.getToken(prev_tok).kind == .dot) {
-                        dot_before_sym_tree_tok = prev_tok;
-                    }
-                    break;
-                }
-                if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
-                    !sub.token.isNone() and sub.token.asInt() < token_buffer.countTokens())
-                {
-                    const tk = token_buffer.getToken(sub.token).kind;
-                    if (!mod_spec_cst.isNone()) {
-                        if (tk == .kw_as) {
-                            as_kw_tok = sub.token;
-                        } else if (!as_kw_tok.isNone() and mod_alias_tok.isNone() and
-                            (isIdentifierToken(tk) or tk == .underscore or isModuleSegmentExtraToken(tk)))
-                        {
-                            mod_alias_tok = sub.token;
-                            has_mod_alias = true;
+            var has_dual_amp = false;
+            var has_mod_alias = false;
+            var binds_default_mod = false;
+
+            if (extractHeaderUseSpecView(source, file_id, token_buffer, cst_arena, rec.use_item_cst)) |hdr_view| {
+                if (!hdr_view.is_legacy_use_tree) {
+                    mod_spec_cst = hdr_view.module_spec_cst;
+                    root_tree_cst = hdr_view.symbol_tree_cst;
+                    mod_spec_end_byte = hdr_view.spec_span.end_byte;
+                    dot_before_sym_tree_tok = hdr_view.dot_token;
+                    has_dual_amp = hdr_view.hasDualAmp();
+                    has_mod_alias = !hdr_view.mod_alias_token.isNone();
+                    keep_mod_end_byte = if (has_mod_alias)
+                        token_buffer.getTokenSpan(file_id, hdr_view.mod_alias_token).end_byte
+                    else
+                        hdr_view.spec_span.end_byte;
+                    if (hdr_view.bindsDefaultModule()) {
+                        const segs = hdr_view.asSegmentTokens();
+                        if (segs.len > 0) {
+                            const last_tok = segs[segs.len - 1];
+                            const last_lex = extractTokenSlice(source, token_buffer, last_tok);
+                            binds_default_mod = last_lex.len > 0 and
+                                !std.mem.eql(u8, last_lex, "pkg") and
+                                !(has_dual_amp and token_buffer.getToken(last_tok).kind == .kw_async);
                         }
                     }
-                    prev_tok = sub.token;
+                } else {
+                    root_tree_cst = hdr_view.symbol_tree_cst;
                 }
-                u_cur += 1;
+            } else {
+                const u_start: usize = rec.use_item_cst.asInt();
+                const u_end: usize = @min(
+                    u_start + @max(@as(usize, cst_arena.getNode(rec.use_item_cst).subtree_size), 1),
+                    cst_arena.countNodes(),
+                );
+                var u_cur = u_start + 1;
+                while (u_cur < u_end) : (u_cur += 1) {
+                    const sub_id = CstNodeIndex.fromInt(@intCast(u_cur));
+                    const sub = cst_arena.getNode(sub_id);
+                    if (isUseSymbolTreeKind(sub.kind)) {
+                        root_tree_cst = sub_id;
+                        break;
+                    }
+                }
             }
 
             const sym_leaves: usize = if (!root_tree_cst.isNone())
                 countSyntacticUseTreeLeaves(cst_arena, root_tree_cst)
             else
                 0;
-            const mod_leaves: usize = if (!mod_spec_cst.isNone() and (has_mod_alias or root_tree_cst.isNone())) 1 else 0;
+            const mod_leaves: usize = if (!mod_spec_cst.isNone() and (has_mod_alias or binds_default_mod)) 1 else 0;
             const total_syntactic = sym_leaves + mod_leaves;
             const resolved_in_item = resolved_count_by_item.get(use_key) orelse 0;
             var dead_in_item: usize = 0;
@@ -17349,7 +17446,7 @@ pub fn emitFileUnusedImportWarnings(
                     fix_arr[0] = .{
                         .message = "remove unused `use` import",
                         .applicability = .machine_applicable,
-                        .priority = .lint_idiom,
+                        .priority = .syntax_canonicalization,
                         .edits = edits,
                     };
                     fixes_slice = fix_arr;
@@ -17357,14 +17454,20 @@ pub fn emitFileUnusedImportWarnings(
             } else if (total_syntactic > 0 and resolved_in_item == total_syntactic and !root_tree_cst.isNone()) {
                 var pruned_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
                 var ok = true;
-                if (is_mod_leaf_dead and !as_kw_tok.isNone() and !mod_alias_tok.isNone() and !mod_spec_cst.isNone()) {
-                    const spec_end = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, mod_spec_cst).end_byte;
-                    const alias_end = token_buffer.getTokenSpan(file_id, mod_alias_tok).end_byte;
-                    if (!hasCommentInSourceRange(source, spec_end, alias_end)) {
+                if (is_mod_leaf_dead and !mod_spec_cst.isNone()) {
+                    const mod_del_end: u32 = if (!dot_before_sym_tree_tok.isNone())
+                        token_buffer.getTokenSpan(file_id, dot_before_sym_tree_tok).start_byte
+                    else if (has_mod_alias and !has_dual_amp)
+                        keep_mod_end_byte
+                    else
+                        0;
+                    if (mod_del_end > mod_spec_end_byte and
+                        !hasCommentInSourceRange(source, mod_spec_end_byte, mod_del_end))
+                    {
                         try pruned_edits.append(arena_alloc, .{
                             .file_id = file_id,
-                            .start_byte = spec_end,
-                            .end_byte = alias_end,
+                            .start_byte = mod_spec_end_byte,
+                            .end_byte = mod_del_end,
                             .replacement_id = try interner.intern(""),
                         });
                     } else {
@@ -17373,13 +17476,14 @@ pub fn emitFileUnusedImportWarnings(
                 }
                 const dead_sym_leaves = dead_in_item - @intFromBool(is_mod_leaf_dead);
                 if (ok and dead_sym_leaves > 0) {
-                    if (dead_sym_leaves == sym_leaves and !is_mod_leaf_dead and !dot_before_sym_tree_tok.isNone()) {
-                        const dot_start = token_buffer.getTokenSpan(file_id, dot_before_sym_tree_tok).start_byte;
+                    if (dead_sym_leaves == sym_leaves and !is_mod_leaf_dead and !mod_spec_cst.isNone()) {
                         const tree_end = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, root_tree_cst).end_byte;
-                        if (!hasCommentInSourceRange(source, dot_start, tree_end)) {
+                        if (tree_end > keep_mod_end_byte and
+                            !hasCommentInSourceRange(source, keep_mod_end_byte, tree_end))
+                        {
                             try pruned_edits.append(arena_alloc, .{
                                 .file_id = file_id,
-                                .start_byte = dot_start,
+                                .start_byte = keep_mod_end_byte,
                                 .end_byte = tree_end,
                                 .replacement_id = try interner.intern(""),
                             });
@@ -17405,7 +17509,7 @@ pub fn emitFileUnusedImportWarnings(
                     fix_arr[0] = .{
                         .message = "remove unused `use` specifier",
                         .applicability = .machine_applicable,
-                        .priority = .lint_idiom,
+                        .priority = .syntax_canonicalization,
                         .edits = pruned_edits.items,
                     };
                     fixes_slice = fix_arr;

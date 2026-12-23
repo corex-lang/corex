@@ -2231,14 +2231,14 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
     try std.testing.expect(hasCstKind(&cst, .bit_field_subwidth_type));
     try std.testing.expect(hasCstKind(&cst, .tuple_struct_field));
 
-    // Verify locked `Phase 11.4b` arena & catalog invariants and `AstArena` helpers:
+    // Verify locked `Phase 11.4c` arena & catalog invariants and `AstArena` helpers:
     try std.testing.expectEqual(@as(usize, 123), @typeInfo(TokenKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 158), @typeInfo(CstNodeKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 100), @typeInfo(AstTag).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(syntax.AstNode));
-    try std.testing.expectEqual(@as(usize, 235), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 54), corex.diagnostic.RuleId.COUNT);
-    try std.testing.expectEqual(@as(u64, 0xFE00_7FFF_FFFF_FFFF), corex.diagnostic.ALL_RULES_MASK);
+    try std.testing.expectEqual(@as(usize, 245), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 64), corex.diagnostic.RuleId.COUNT);
+    try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), corex.diagnostic.ALL_RULES_MASK);
 
     var saw_modes: [4]bool = @splat(false);
     var saw_tuple_struct_decl = false;

@@ -885,11 +885,12 @@ fn hasIsBindingInExprAst(checker: *const TypeChecker, expr_id: NodeIndex, depth:
     return false;
 }
 
-/// Emits a warning for `code` with an optional `SuggestedFix` of `applicability` into `sink_opt` (cloning strings into `sink.arena`).
-fn emitAuditLintWarning(
+/// Emits a warning for `code` with an optional `SuggestedFix` of `applicability` and `priority` into `sink_opt`.
+fn emitAuditLintWarningWithPriority(
     sink_opt: ?*DiagnosticSink,
     code: diagnostic.DiagnosticCode,
     applicability: diagnostic.FixApplicability,
+    priority: diagnostic.EditPriority,
     primary_span: Span,
     message: []const u8,
     label_text: []const u8,
@@ -912,7 +913,7 @@ fn emitAuditLintWarning(
         fixes[0] = .{
             .message = try arena_alloc.dupe(u8, fix_message),
             .applicability = applicability,
-            .priority = .lint_idiom,
+            .priority = priority,
             .edits = dup_edits,
         };
         try sink.emit(.{
@@ -932,6 +933,30 @@ fn emitAuditLintWarning(
             .labels = labels,
         });
     }
+}
+
+/// Emits a warning for `code` with an optional `.lint_idiom` `SuggestedFix` of `applicability` into `sink_opt`.
+fn emitAuditLintWarning(
+    sink_opt: ?*DiagnosticSink,
+    code: diagnostic.DiagnosticCode,
+    applicability: diagnostic.FixApplicability,
+    primary_span: Span,
+    message: []const u8,
+    label_text: []const u8,
+    fix_message: []const u8,
+    edits: []const TextEdit,
+) !void {
+    return emitAuditLintWarningWithPriority(
+        sink_opt,
+        code,
+        applicability,
+        .lint_idiom,
+        primary_span,
+        message,
+        label_text,
+        fix_message,
+        edits,
+    );
 }
 
 /// Emits a `.w0202_non_idiomatic_construct` warning with an optional `.machine_applicable` `.lint_idiom` fix.
@@ -5479,6 +5504,371 @@ fn computeCanonicalIntraPackageModuleSpec(
     return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ root_pkg_prefix, target_mod_stem }) catch null;
 }
 
+/// Parsed CST summary of one `SymbolGroupItem` inside `UseItem` for `DR-33` `W0202` brace checking.
+const CstUseGroupItemW0202 = struct {
+    /// Full bounding token span of this item (`File`, `BufReader as Reader`, `StatusCode.Ok`, or `StatusCode.{Ok}`).
+    full_span: Span,
+    /// Present iff this item is `TYPE_IDENT . { SingleVariant }` (1-item nested enum braces).
+    single_enum_brace_span: ?Span = null,
+    /// Clean unwrapped `VariantBinding` slice (`"Ok"` or `"Ok as HttpOk"`, without any leading `.`) when `single_enum_brace_span != null`.
+    single_enum_clean_inner: []const u8 = "",
+    /// Type prefix slice including trailing `.` (`"StatusCode."`) when `single_enum_brace_span != null`.
+    enum_prefix_dot_slice: []const u8 = "",
+};
+
+/// Inspects a `SymbolGroupItem` (or unbraced outer `TYPE_IDENT.{…}`) CST node for 1-item `Type.{SingleVar}` braces.
+fn extractUseGroupItemW0202(
+    checker: *const TypeChecker,
+    item_cst: CstNodeIndex,
+) CstUseGroupItemW0202 {
+    const full_span = symbol_resolver.computeCstSubtreeTokenSpan(
+        checker.file_id,
+        checker.token_buffer,
+        checker.cst_arena,
+        item_cst,
+    );
+    var res = CstUseGroupItemW0202{ .full_span = full_span };
+
+    const start_idx: usize = item_cst.asInt();
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, checker.cst_arena.getNode(item_cst).subtree_size), 1),
+        checker.cst_arena.countNodes(),
+    );
+    const tok_count = checker.token_buffer.countTokens();
+
+    var type_ident_tok: TokenIndex = .none;
+    var dot_before_brace_tok: TokenIndex = .none;
+    var lbrace_tok: TokenIndex = .none;
+    var rbrace_tok: TokenIndex = .none;
+    var variant_child_count: usize = 0;
+    var sole_variant_cst: CstNodeIndex = .none;
+
+    var cur = start_idx + 1;
+    while (cur < end_idx) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+        const sub = checker.cst_arena.getNode(sub_id);
+        if (sub.kind == .use_symbol_tree or sub.kind == .use_tree) {
+            variant_child_count += 1;
+            sole_variant_cst = sub_id;
+            cur += @max(@as(usize, sub.subtree_size), 1);
+            continue;
+        }
+        if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < tok_count)
+        {
+            const tk = checker.token_buffer.getToken(sub.token).kind;
+            if (lbrace_tok.isNone()) {
+                if (tk == .type_ident and type_ident_tok.isNone()) {
+                    type_ident_tok = sub.token;
+                } else if (tk == .dot and !type_ident_tok.isNone()) {
+                    dot_before_brace_tok = sub.token;
+                } else if (tk == .lbrace and !type_ident_tok.isNone() and !dot_before_brace_tok.isNone()) {
+                    lbrace_tok = sub.token;
+                }
+            } else if (tk == .rbrace) {
+                rbrace_tok = sub.token;
+            }
+        }
+        cur += 1;
+    }
+
+    if (!lbrace_tok.isNone() and !rbrace_tok.isNone() and variant_child_count == 1 and !sole_variant_cst.isNone()) {
+        const lb_sp = checker.token_buffer.getTokenSpan(checker.file_id, lbrace_tok);
+        const rb_sp = checker.token_buffer.getTokenSpan(checker.file_id, rbrace_tok);
+        const ty_sp = checker.token_buffer.getTokenSpan(checker.file_id, type_ident_tok);
+        const dot_sp = checker.token_buffer.getTokenSpan(checker.file_id, dot_before_brace_tok);
+        const var_sp = symbol_resolver.computeCstSubtreeTokenSpan(
+            checker.file_id,
+            checker.token_buffer,
+            checker.cst_arena,
+            sole_variant_cst,
+        );
+        if (lb_sp.start_byte < rb_sp.end_byte and rb_sp.end_byte <= checker.source.len and
+            ty_sp.start_byte < dot_sp.end_byte and dot_sp.end_byte <= checker.source.len and
+            var_sp.start_byte < var_sp.end_byte and var_sp.end_byte <= checker.source.len)
+        {
+            var inner_raw = std.mem.trim(u8, checker.source[var_sp.start_byte..var_sp.end_byte], " \t\r\n");
+            if (inner_raw.len > 1 and inner_raw[0] == '.') {
+                inner_raw = std.mem.trimStart(u8, inner_raw[1..], " \t");
+            }
+            if (inner_raw.len > 0) {
+                res.single_enum_brace_span = Span.init(checker.file_id, lb_sp.start_byte, rb_sp.end_byte);
+                res.single_enum_clean_inner = inner_raw;
+                res.enum_prefix_dot_slice = checker.source[ty_sp.start_byte..dot_sp.end_byte];
+            }
+        }
+    }
+    return res;
+}
+
+/// Emits `DR-33` `W0202` (`non-idiomatic-syntax`, `Auto`) on 1-item `use` `{…}` braces and redundant identity `as <leaf>` module aliases.
+fn lintFileUseItemsW0202(
+    checker: *TypeChecker,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    const total_nodes = checker.cst_arena.countNodes();
+    const tok_count = checker.token_buffer.countTokens();
+    var cursor: usize = 0;
+    while (cursor < total_nodes) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(cursor));
+        const node = checker.cst_arena.getNode(use_cst);
+        if (node.kind == .block or node.kind == .fn_expr_body) {
+            cursor += @max(@as(usize, node.subtree_size), 1);
+            continue;
+        }
+        if (node.kind != .use_item) {
+            cursor += 1;
+            continue;
+        }
+        const step_size = @max(@as(usize, node.subtree_size), 1);
+        defer cursor += step_size;
+
+        if (!checker.isCstNodeCfgEnabled(use_cst) or
+            hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, use_cst))
+        {
+            continue;
+        }
+
+        const hdr_view = symbol_resolver.extractHeaderUseSpecView(
+            checker.source,
+            checker.file_id,
+            checker.token_buffer,
+            checker.cst_arena,
+            use_cst,
+        ) orelse continue;
+        if (hdr_view.is_legacy_use_tree) continue;
+        if (hdr_view.spec_span.end_byte == 0 or hdr_view.spec_span.end_byte > checker.source.len) continue;
+
+        var raw_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+        defer raw_edits.deinit(checker.allocator);
+
+        var has_identity_alias = false;
+        var identity_alias_lex: []const u8 = "";
+        var identity_alias_diag_span: Span = Span.ZERO;
+        var identity_alias_edit: TextEdit = undefined;
+
+        // [1] Check redundant identity module alias (`use ./fs as fs;` or `use ./fs as fs & .FsError;`):
+        if (!hdr_view.mod_alias_token.isNone() and
+            (hdr_view.symbol_tree_cst.isNone() or hdr_view.hasDualAmp()) and
+            hdr_view.kind != .inline_package_string)
+        {
+            const segs = hdr_view.asSegmentTokens();
+            if (segs.len > 0) {
+                const last_seg_tok = segs[segs.len - 1];
+                const last_seg_kind = checker.token_buffer.getToken(last_seg_tok).kind;
+                const last_seg_lex = symbol_resolver.extractTokenSlice(checker.source, checker.token_buffer, last_seg_tok);
+                const is_bindable_leaf = (last_seg_kind == .ident or last_seg_kind == .prim_type) and
+                    !(segs.len == 1 and std.mem.eql(u8, last_seg_lex, "pkg"));
+                const alias_lex = symbol_resolver.extractTokenSlice(
+                    checker.source,
+                    checker.token_buffer,
+                    hdr_view.mod_alias_token,
+                );
+                if (is_bindable_leaf and std.mem.eql(u8, alias_lex, last_seg_lex)) {
+                    const alias_sp = checker.token_buffer.getTokenSpan(checker.file_id, hdr_view.mod_alias_token);
+                    if (hdr_view.spec_span.end_byte < alias_sp.end_byte and alias_sp.end_byte <= checker.source.len) {
+                        has_identity_alias = true;
+                        identity_alias_lex = alias_lex;
+                        var as_start_byte = hdr_view.spec_span.end_byte;
+                        const u_end = @min(cursor + step_size, total_nodes);
+                        var u_cur = @min(@as(usize, hdr_view.module_spec_cst.asInt()) +
+                            @max(@as(usize, checker.cst_arena.getNode(hdr_view.module_spec_cst).subtree_size), 1), u_end);
+                        while (u_cur < u_end) : (u_cur += 1) {
+                            const sub = checker.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(u_cur)));
+                            if (sub.subtree_size <= 1 and !sub.token.isNone() and sub.token.asInt() < tok_count) {
+                                if (checker.token_buffer.getToken(sub.token).kind == .kw_as) {
+                                    as_start_byte = checker.token_buffer.getTokenSpan(checker.file_id, sub.token).start_byte;
+                                    break;
+                                }
+                            }
+                            if (sub.kind == .use_symbol_tree) break;
+                        }
+                        identity_alias_diag_span = Span.init(checker.file_id, as_start_byte, alias_sp.end_byte);
+                        identity_alias_edit = .{
+                            .file_id = checker.file_id,
+                            .start_byte = hdr_view.spec_span.end_byte,
+                            .end_byte = alias_sp.end_byte,
+                            .replacement_id = try checker.interner.intern(""),
+                        };
+                    }
+                }
+            }
+        }
+
+        // [2] Enforce universal `arity >= 2` `{…}` brace law across outer `SymbolTree` and inner `VariantTree` (`ADR-33B`):
+        var has_brace_violation = false;
+        var first_brace_diag_span: Span = Span.ZERO;
+
+        if (!hdr_view.symbol_tree_cst.isNone()) {
+            const sym_cst = hdr_view.symbol_tree_cst;
+            const sym_start: usize = sym_cst.asInt();
+            const sym_end: usize = @min(
+                sym_start + @max(@as(usize, checker.cst_arena.getNode(sym_cst).subtree_size), 1),
+                total_nodes,
+            );
+
+            var has_ident_before_lbrace = false;
+            var outer_lbrace_tok: TokenIndex = .none;
+            var outer_rbrace_tok: TokenIndex = .none;
+            var group_items: std.ArrayListUnmanaged(CstUseGroupItemW0202) = .empty;
+            defer group_items.deinit(checker.allocator);
+
+            var sym_cur = sym_start + 1;
+            while (sym_cur < sym_end) {
+                const sub_id = CstNodeIndex.fromInt(@intCast(sym_cur));
+                const sub = checker.cst_arena.getNode(sub_id);
+                if (sub.kind == .use_symbol_tree or sub.kind == .use_tree) {
+                    if (!outer_lbrace_tok.isNone() and !has_ident_before_lbrace) {
+                        try group_items.append(checker.allocator, extractUseGroupItemW0202(checker, sub_id));
+                    }
+                    sym_cur += @max(@as(usize, sub.subtree_size), 1);
+                    continue;
+                }
+                if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+                    !sub.token.isNone() and sub.token.asInt() < tok_count)
+                {
+                    const tk = checker.token_buffer.getToken(sub.token).kind;
+                    if (outer_lbrace_tok.isNone()) {
+                        if (tk.isIdentifier()) {
+                            has_ident_before_lbrace = true;
+                        } else if (tk == .lbrace and !has_ident_before_lbrace) {
+                            outer_lbrace_tok = sub.token;
+                        }
+                    } else if (tk == .rbrace) {
+                        outer_rbrace_tok = sub.token;
+                    }
+                }
+                sym_cur += 1;
+            }
+
+            if (!outer_lbrace_tok.isNone() and !outer_rbrace_tok.isNone() and !has_ident_before_lbrace) {
+                const outer_lb_sp = checker.token_buffer.getTokenSpan(checker.file_id, outer_lbrace_tok);
+                const outer_rb_sp = checker.token_buffer.getTokenSpan(checker.file_id, outer_rbrace_tok);
+                if (group_items.items.len == 1 and
+                    outer_lb_sp.start_byte < outer_rb_sp.end_byte and
+                    outer_rb_sp.end_byte <= checker.source.len)
+                {
+                    // Single outer item `{ … }`: collapse BOTH outer braces AND any nested 1-variant `{Ok}` in 1 edit:
+                    const item0 = group_items.items[0];
+                    const outer_br_span = Span.init(checker.file_id, outer_lb_sp.start_byte, outer_rb_sp.end_byte);
+                    has_brace_violation = true;
+                    first_brace_diag_span = outer_br_span;
+
+                    const rep_id = if (item0.single_enum_brace_span != null) blk_nested: {
+                        const needed_len = item0.enum_prefix_dot_slice.len + item0.single_enum_clean_inner.len;
+                        var stack_buf: [256]u8 = undefined;
+                        if (needed_len <= stack_buf.len) {
+                            @memcpy(stack_buf[0..item0.enum_prefix_dot_slice.len], item0.enum_prefix_dot_slice);
+                            @memcpy(
+                                stack_buf[item0.enum_prefix_dot_slice.len..needed_len],
+                                item0.single_enum_clean_inner,
+                            );
+                            break :blk_nested try checker.interner.intern(stack_buf[0..needed_len]);
+                        }
+                        const heap_buf = try checker.allocator.alloc(u8, needed_len);
+                        defer checker.allocator.free(heap_buf);
+                        @memcpy(heap_buf[0..item0.enum_prefix_dot_slice.len], item0.enum_prefix_dot_slice);
+                        @memcpy(
+                            heap_buf[item0.enum_prefix_dot_slice.len..needed_len],
+                            item0.single_enum_clean_inner,
+                        );
+                        break :blk_nested try checker.interner.intern(heap_buf);
+                    } else try checker.interner.intern(
+                        std.mem.trim(u8, checker.source[item0.full_span.start_byte..item0.full_span.end_byte], " \t\r\n"),
+                    );
+
+                    try raw_edits.append(checker.allocator, .{
+                        .file_id = checker.file_id,
+                        .start_byte = outer_br_span.start_byte,
+                        .end_byte = outer_br_span.end_byte,
+                        .replacement_id = rep_id,
+                    });
+                } else if (group_items.items.len >= 2) {
+                    for (group_items.items) |grp_item| {
+                        if (grp_item.single_enum_brace_span) |inner_br| {
+                            if (!has_brace_violation) {
+                                has_brace_violation = true;
+                                first_brace_diag_span = inner_br;
+                            }
+                            try raw_edits.append(checker.allocator, .{
+                                .file_id = checker.file_id,
+                                .start_byte = inner_br.start_byte,
+                                .end_byte = inner_br.end_byte,
+                                .replacement_id = try checker.interner.intern(grp_item.single_enum_clean_inner),
+                            });
+                        }
+                    }
+                }
+            } else if (has_ident_before_lbrace) {
+                // Unbraced outer `use cx/http.StatusCode.{Ok};` with 1-item inner `VariantTree` braces:
+                const unbraced_outer = extractUseGroupItemW0202(checker, sym_cst);
+                if (unbraced_outer.single_enum_brace_span) |inner_br| {
+                    has_brace_violation = true;
+                    first_brace_diag_span = inner_br;
+                    try raw_edits.append(checker.allocator, .{
+                        .file_id = checker.file_id,
+                        .start_byte = inner_br.start_byte,
+                        .end_byte = inner_br.end_byte,
+                        .replacement_id = try checker.interner.intern(unbraced_outer.single_enum_clean_inner),
+                    });
+                }
+            }
+        }
+
+        if (!has_identity_alias and !has_brace_violation) continue;
+
+        // [3] Emit byte-disjoint `W0202` diagnostics so identity `as <mod>` removal never collides with `W0404` / `W0217`:
+        var id_msg_buf: [192]u8 = undefined;
+        var id_lbl_buf: [192]u8 = undefined;
+        if (has_identity_alias) {
+            const alias_has_comment = hasCommentsInByteRange(
+                checker.source,
+                checker.token_buffer,
+                identity_alias_edit.start_byte,
+                identity_alias_edit.end_byte,
+            );
+            const alias_edits: []const TextEdit = if (alias_has_comment) &.{} else &.{identity_alias_edit};
+            const msg = std.fmt.bufPrint(
+                &id_msg_buf,
+                "redundant identity module alias `as {s}` in `use` declaration",
+                .{identity_alias_lex},
+            ) catch "redundant identity module alias in `use` declaration";
+            const lbl = std.fmt.bufPrint(
+                &id_lbl_buf,
+                "module path already binds `{s}` by default; omit `as {s}`",
+                .{ identity_alias_lex, identity_alias_lex },
+            ) catch "module path already binds this name by default";
+            try emitIdiomWarning(
+                sink_opt,
+                identity_alias_diag_span,
+                msg,
+                lbl,
+                "remove redundant identity module alias",
+                alias_edits,
+            );
+        }
+
+        if (has_brace_violation) {
+            var has_any_edit_comment = false;
+            for (raw_edits.items) |ed| {
+                if (hasCommentsInByteRange(checker.source, checker.token_buffer, ed.start_byte, ed.end_byte)) {
+                    has_any_edit_comment = true;
+                    break;
+                }
+            }
+            const brace_edits: []const TextEdit = if (has_any_edit_comment) &.{} else raw_edits.items;
+            try emitIdiomWarning(
+                sink_opt,
+                first_brace_diag_span,
+                "unnecessary `{…}` braces around single imported symbol",
+                "single-item symbol and variant projections omit `{…}` braces",
+                "unwrap single-symbol braces",
+                brace_edits,
+            );
+        }
+    }
+}
+
 /// Emits `W0216` (`noncanonical-import-locality`, `Auto`) on non-canonical intra-package `use` paths (`ADR-30B.2`).
 fn lintFileImportLocalityW0216(
     checker: *TypeChecker,
@@ -5670,7 +6060,9 @@ fn lintFileIntraPackageBarrelsW0217(
         if (hdr_view.is_legacy_use_tree) continue;
 
         // Check if every leaf in `rec.use_item_cst` can rewrite `hdr_view.spec_span` directly to `defining_spec`:
-        var all_same_defining_fid = hdr_view.mod_alias_token.isNone() and !hdr_view.symbol_tree_cst.isNone();
+        var all_same_defining_fid = hdr_view.mod_alias_token.isNone() and
+            !hdr_view.hasDualAmp() and
+            !hdr_view.symbol_tree_cst.isNone();
         var total_leaves_in_item: usize = 0;
         if (all_same_defining_fid) {
             for (checker.sym_table.use_leaf_records.items) |other_rec| {
@@ -5709,10 +6101,11 @@ fn lintFileIntraPackageBarrelsW0217(
                 .{defining_spec},
             ) catch "intra-package `use` routes through internal re-export barrel";
 
-            try emitAuditLintWarning(
+            try emitAuditLintWarningWithPriority(
                 sink_opt,
                 .w0217_intra_package_barrel_import,
                 .machine_applicable,
+                .syntax_canonicalization,
                 hdr_view.spec_span,
                 msg,
                 "import directly from the defining module",
@@ -5754,36 +6147,130 @@ fn lintFileIntraPackageBarrelsW0217(
                     hdr_view.decl_span.end_byte,
                 ))
             {
+                const SplitSpecGroup = struct {
+                    spec: []u8,
+                    items: std.ArrayListUnmanaged([]u8) = .empty,
+                };
+                var split_groups: std.ArrayListUnmanaged(SplitSpecGroup) = .empty;
+                defer {
+                    for (split_groups.items) |*grp| {
+                        for (grp.items.items) |it| checker.allocator.free(it);
+                        grp.items.deinit(checker.allocator);
+                        checker.allocator.free(grp.spec);
+                    }
+                    split_groups.deinit(checker.allocator);
+                }
+                var dead_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer dead_set.deinit(checker.allocator);
+
+                for (checker.sym_table.use_leaf_records.items) |cand_rec| {
+                    if (cand_rec.file_id != checker.file_id or cand_rec.use_item_cst != rec.use_item_cst) continue;
+                    if (cand_rec.visibility != .private) continue;
+                    if (cand_rec.target_sym.isNone() or cand_rec.imported_fid.isNone() or cand_rec.defining_fid.isNone()) continue;
+                    if (cand_rec.leaf_tree_cst.isNone() or cand_rec.leaf_tree_cst == hdr_view.module_spec_cst) continue;
+                    if (cand_rec.imported_fid == cand_rec.defining_fid or cand_rec.defining_fid == checker.file_id) continue;
+                    if (checker.sym_table.getFilePackageId(cand_rec.imported_fid) != caller_pkg or
+                        checker.sym_table.getFilePackageId(cand_rec.defining_fid) != caller_pkg)
+                    {
+                        continue;
+                    }
+                    if (checker.sym_table.isCoreKernelFile(cand_rec.imported_fid) !=
+                        checker.sym_table.isCoreKernelFile(checker.file_id) or
+                        checker.sym_table.isCoreKernelFile(cand_rec.defining_fid) !=
+                            checker.sym_table.isCoreKernelFile(checker.file_id))
+                    {
+                        continue;
+                    }
+                    if (!checker.sym_table.canImportModule(checker.file_id, cand_rec.defining_fid)) continue;
+                    if (!checker.sym_table.canAccessSymbolFromFile(checker.file_id, cand_rec.target_sym)) continue;
+
+                    const cand_target_sym = checker.sym_table.getSymbol(cand_rec.target_sym).*;
+                    if (cand_target_sym.kind == .enum_variant_sym) continue;
+
+                    const cand_def_rel = checker.sym_table.getFileModRelPath(cand_rec.defining_fid);
+                    if (cand_def_rel.len == 0) continue;
+                    const cand_def_stem = checker.sym_table.getFileModStem(cand_rec.defining_fid);
+                    var cand_canon_buf: [512]u8 = undefined;
+                    const cand_spec = computeCanonicalIntraPackageModuleSpec(
+                        caller_mod_rel,
+                        cand_def_rel,
+                        cand_def_stem,
+                        root_pkg_prefix,
+                        &cand_canon_buf,
+                    ) orelse continue;
+
+                    const cand_alias_sym = if (!cand_rec.alias_sym.isNone())
+                        checker.sym_table.getSymbol(cand_rec.alias_sym).*
+                    else
+                        cand_target_sym;
+                    if (cand_target_sym.name != cand_alias_sym.name) {
+                        const leaf_sp = cand_rec.report_span;
+                        if (leaf_sp.end_byte <= checker.source.len) {
+                            const leaf_txt = checker.source[leaf_sp.start_byte..leaf_sp.end_byte];
+                            if (std.mem.indexOf(u8, leaf_txt, " as ") == null) continue;
+                        }
+                    }
+
+                    const formatted_item = if (cand_alias_sym.name != cand_target_sym.name and
+                        cand_alias_sym.name_text.len > 0)
+                        try std.fmt.allocPrint(
+                            checker.allocator,
+                            "{s} as {s}",
+                            .{ cand_target_sym.name_text, cand_alias_sym.name_text },
+                        )
+                    else
+                        try checker.allocator.dupe(u8, cand_target_sym.name_text);
+                    errdefer checker.allocator.free(formatted_item);
+
+                    var found_grp_idx: ?usize = null;
+                    for (split_groups.items, 0..) |grp, g_i| {
+                        if (std.mem.eql(u8, grp.spec, cand_spec)) {
+                            found_grp_idx = g_i;
+                            break;
+                        }
+                    }
+                    if (found_grp_idx == null) {
+                        const owned_spec = try checker.allocator.dupe(u8, cand_spec);
+                        errdefer checker.allocator.free(owned_spec);
+                        try split_groups.append(checker.allocator, .{ .spec = owned_spec });
+                        found_grp_idx = split_groups.items.len - 1;
+                    }
+                    try split_groups.items[found_grp_idx.?].items.append(checker.allocator, formatted_item);
+                    try dead_set.put(checker.allocator, cand_rec.leaf_tree_cst.asInt(), {});
+                }
+
                 const sym_leaf_count = symbol_resolver.countSyntacticUseTreeLeaves(
                     checker.cst_arena,
                     hdr_view.symbol_tree_cst,
                 );
                 var pruned_ok = false;
-                if (sym_leaf_count == 1 and !hdr_view.mod_alias_token.isNone()) {
-                    const alias_end = checker.token_buffer.getTokenSpan(
-                        checker.file_id,
-                        hdr_view.mod_alias_token,
-                    ).end_byte;
+                if (dead_set.count() > 0 and dead_set.count() == sym_leaf_count and
+                    (!hdr_view.mod_alias_token.isNone() or hdr_view.hasDualAmp()))
+                {
+                    const keep_mod_end = if (!hdr_view.mod_alias_token.isNone())
+                        checker.token_buffer.getTokenSpan(
+                            checker.file_id,
+                            hdr_view.mod_alias_token,
+                        ).end_byte
+                    else
+                        hdr_view.spec_span.end_byte;
                     if (symbol_resolver.computeCstSubtreeSpan(
                         checker.file_id,
                         checker.token_buffer,
                         checker.cst_arena,
                         hdr_view.symbol_tree_cst,
                     )) |tree_sp| {
-                        if (alias_end <= tree_sp.end_byte) {
+                        if (keep_mod_end <= tree_sp.end_byte) {
                             try split_edits.append(checker.allocator, .{
                                 .file_id = checker.file_id,
-                                .start_byte = alias_end,
+                                .start_byte = keep_mod_end,
                                 .end_byte = tree_sp.end_byte,
                                 .replacement_id = try checker.interner.intern(""),
                             });
                             pruned_ok = true;
                         }
                     }
-                } else if (sym_leaf_count > 1) {
-                    var dead_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
-                    defer dead_set.deinit(checker.allocator);
-                    try dead_set.put(checker.allocator, rec.leaf_tree_cst.asInt(), {});
+                } else if (dead_set.count() > 0 and dead_set.count() < sym_leaf_count) {
                     pruned_ok = try symbol_resolver.collectPrunedUseTreeEditsRecursive(
                         checker.allocator,
                         checker.interner,
@@ -5797,11 +6284,7 @@ fn lintFileIntraPackageBarrelsW0217(
                     );
                 }
 
-                if (pruned_ok and split_edits.items.len > 0) {
-                    const alias_sym_rec = if (!rec.alias_sym.isNone())
-                        checker.sym_table.getSymbol(rec.alias_sym).*
-                    else
-                        target_sym_rec;
+                if (pruned_ok and split_edits.items.len > 0 and split_groups.items.len > 0) {
                     var line_start: usize = hdr_view.decl_span.start_byte;
                     while (line_start > 0 and checker.source[line_start - 1] != '\n') : (line_start -= 1) {}
                     const indent_slice = checker.source[line_start..hdr_view.decl_span.start_byte];
@@ -5812,25 +6295,34 @@ fn lintFileIntraPackageBarrelsW0217(
                         break :blk_ws true;
                     };
                     if (has_only_ws_indent) {
-                        const new_use_line = if (alias_sym_rec.name != target_sym_rec.name and
-                            alias_sym_rec.name_text.len > 0)
-                            try std.fmt.allocPrint(
-                                checker.allocator,
-                                "{s}use {s}.{{{s} as {s}}};\n",
-                                .{ indent_slice, defining_spec, target_name, alias_sym_rec.name_text },
-                            )
-                        else
-                            try std.fmt.allocPrint(
-                                checker.allocator,
-                                "{s}use {s}.{{{s}}};\n",
-                                .{ indent_slice, defining_spec, target_name },
-                            );
-                        defer checker.allocator.free(new_use_line);
+                        var inserted_lines: std.ArrayListUnmanaged(u8) = .empty;
+                        defer inserted_lines.deinit(checker.allocator);
+                        for (split_groups.items) |*grp| {
+                            if (grp.items.items.len == 1) {
+                                try inserted_lines.print(
+                                    checker.allocator,
+                                    "{s}use {s}.{s};\n",
+                                    .{ indent_slice, grp.spec, grp.items.items[0] },
+                                );
+                            } else if (grp.items.items.len >= 2) {
+                                std.mem.sort([]u8, grp.items.items, {}, struct {
+                                    fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
+                                        return std.mem.order(u8, lhs, rhs) == .lt;
+                                    }
+                                }.lessThan);
+                                try inserted_lines.print(checker.allocator, "{s}use {s}.{{", .{ indent_slice, grp.spec });
+                                for (grp.items.items, 0..) |it_txt, it_idx| {
+                                    if (it_idx > 0) try inserted_lines.appendSlice(checker.allocator, ", ");
+                                    try inserted_lines.appendSlice(checker.allocator, it_txt);
+                                }
+                                try inserted_lines.appendSlice(checker.allocator, "};\n");
+                            }
+                        }
                         try split_edits.insert(checker.allocator, 0, .{
                             .file_id = checker.file_id,
                             .start_byte = @intCast(line_start),
                             .end_byte = @intCast(line_start),
-                            .replacement_id = try checker.interner.intern(new_use_line),
+                            .replacement_id = try checker.interner.intern(inserted_lines.items),
                         });
                     } else {
                         split_edits.clearRetainingCapacity();
@@ -5840,10 +6332,11 @@ fn lintFileIntraPackageBarrelsW0217(
                 }
             }
 
-            try emitAuditLintWarning(
+            try emitAuditLintWarningWithPriority(
                 sink_opt,
                 .w0217_intra_package_barrel_import,
                 if (split_edits.items.len > 0) .machine_applicable else .maybe_incorrect,
+                .syntax_canonicalization,
                 rec.report_span,
                 msg,
                 "re-exported symbol originates in another module of this package",
@@ -7972,6 +8465,7 @@ pub fn lintFileSignaturesW0202(
         sink_opt,
         0,
     );
+    try lintFileUseItemsW0202(checker, sink_opt);
     try lintFileImportLocalityW0216(checker, sink_opt);
     try lintFileIntraPackageBarrelsW0217(checker, sink_opt);
 }

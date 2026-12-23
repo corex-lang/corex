@@ -95,6 +95,8 @@ pub fn copy_nonoverlapping[T: Copy](dest_slice: &mut [T], src_slice: &[T], /): u
 }
 
 /| Stores `next_val` through non-null raw 64-bit register pointer `reg_ptr` (`*mut u64`).
+/|
+/| unsafe: When non-null, `reg_ptr` must be 8-byte aligned and valid for a 64-bit volatile write.
 @inline @no_alloc @no_panic
 pub unsafe fn write_volatile_u64(reg_ptr: *mut u64, next_val: u64, /) {
     if reg_ptr != .null {
@@ -103,6 +105,8 @@ pub unsafe fn write_volatile_u64(reg_ptr: *mut u64, next_val: u64, /) {
 }
 
 /| Loads the current 64-bit value from raw register pointer `reg_ptr` (`*u64`), or `0` if null.
+/|
+/| unsafe: When non-null, `reg_ptr` must be 8-byte aligned and valid for a 64-bit volatile read.
 @inline @no_alloc @no_panic
 pub unsafe fn read_volatile_u64(reg_ptr: *u64, /): u64 {
     if reg_ptr != .null {

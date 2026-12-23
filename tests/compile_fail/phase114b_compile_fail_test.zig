@@ -1047,6 +1047,9 @@ const PHASE114B_COMPILE_FAIL_CASES = [_]CompileFailCase{
         \\    pub ptr: *u8,
         \\}
         \\
+        \\/| Wraps an already-validated non-null raw pointer.
+        \\/|
+        \\/| unsafe: Caller guarantees `non_zero_ptr` is non-null.
         \\pub unsafe fn wrap_validated_raw(non_zero_ptr: *u8): NonNullBox => NonNullBox { ptr: non_zero_ptr };
         ++ "\n",
     },

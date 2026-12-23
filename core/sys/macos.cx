@@ -772,6 +772,8 @@ pub extern "C" fn darwin_errno_location(): *mut i32;
 pub extern "C" fn darwin_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `openat` with `u32`-promoted `mode_bits` (safe on Apple Silicon).
+/|
+/| unsafe: `path_ptr` must reference a valid NUL-terminated path string and `dir_fd` must be an open directory descriptor or `AT_FDCWD`.
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32): i32 {
     return darwin_openat(dir_fd, path_ptr, flags, mode_bits);
@@ -828,12 +830,16 @@ pub extern "C" fn darwin_fchmod(file_desc: i32, mode_bits: u16): i32;
 pub extern "C" fn darwin_fcntl(file_desc: i32, cmd_code: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `fcntl` with an integer `0` argument (`F_FULLFSYNC`, `F_BARRIERFSYNC`).
+/|
+/| unsafe: `file_desc` must be a valid open descriptor and `cmd_code` must expect an `i32` argument (`arg_int`).
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_fcntl_int(file_desc: i32, cmd_code: i32, arg_int: i32): i32 {
     return darwin_fcntl(file_desc, cmd_code, arg_int);
 }
 
 /| Typed wrapper invoking variadic `fcntl` with a buffer pointer (`F_GETPATH` → `1024B` buffer).
+/|
+/| unsafe: `file_desc` must be a valid open descriptor and `arg_ptr` must satisfy the buffer size and alignment contract of `cmd_code`.
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8): i32 {
     return darwin_fcntl(file_desc, cmd_code, arg_ptr);
@@ -844,6 +850,8 @@ pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8):
 pub extern "C" fn darwin_ioctl(file_desc: i32, request_code: u64, ...): i32;
 
 /| Typed wrapper invoking variadic Darwin `ioctl` with a mutable data pointer argument (`TIOCGWINSZ`).
+/|
+/| unsafe: `file_desc` must be a valid open descriptor and `arg_ptr` must satisfy the alignment, size, and mutability contract of `request_code`.
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque, /): i32 {
     return darwin_ioctl(file_desc, request_code, arg_ptr);

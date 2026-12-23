@@ -2239,6 +2239,8 @@ impl OutBuf {
     }
 
     /| Constructs an `OutBuf` over caller-proven writable `ptr[0..cap]` (`filled_len() = 0`).
+    /|
+    /| unsafe: When `cap > 0`, `ptr` must be non-null and uniquely writable for `cap` contiguous bytes for the lifetime of the `OutBuf`.
     @inline @no_alloc @no_panic
     pub unsafe fn from_raw_parts(ptr: *mut u8, cap: usize, /): OutBuf {
         return OutBuf {
@@ -2317,6 +2319,8 @@ impl OutBuf {
     }
 
     /| Marks `n` additional bytes in `unfilled_raw()` as initialized (`caller` must have written `n` bytes).
+    /|
+    /| unsafe: Caller must have initialized at least `n` contiguous bytes (`n <= self.remaining()`) starting at `self.unfilled_raw().0`.
     @inline @no_alloc @no_panic
     pub unsafe fn advance_init(&mut self, n: usize, /) {
         let rem: usize = self.remaining();
@@ -2448,6 +2452,8 @@ impl IoSliceMut {
 // ------------------ Stream Handles & VTables ------------------
 impl Seek {
     /| Constructs a `Seek` handle from a raw context pointer and non-null `SeekVTable`.
+    /|
+    /| unsafe: `vtable` must be non-null and outlive the returned `Seek`, and `ctx` must satisfy every `vtable` callback invariant.
     @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *SeekVTable, /): Seek => Seek {
         ctx,
@@ -2487,6 +2493,8 @@ impl Seek {
 
 impl Reader {
     /| Constructs a `Reader` handle from a raw context pointer and non-null `ReaderVTable`.
+    /|
+    /| unsafe: `vtable` must be non-null and outlive the returned `Reader`, and `ctx` must satisfy every `vtable` callback invariant.
     @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *ReaderVTable, /): Reader => Reader {
         ctx,
@@ -2826,6 +2834,8 @@ impl Reader {
 
 impl Writer {
     /| Constructs a `Writer` handle from a raw context pointer and non-null `WriterVTable`.
+    /|
+    /| unsafe: `vtable` must be non-null and outlive the returned `Writer`, and `ctx` must satisfy every `vtable` callback invariant.
     @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *WriterVTable, /): Writer => Writer {
         ctx,

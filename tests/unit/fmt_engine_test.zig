@@ -159,7 +159,7 @@ test "test_fmt_doc_renderer_line_suffix_flushing_and_zero_blank_line_whitespace"
 test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_trees" {
     // [1] Consecutive `use` items and single-line `const` items group tightly; functions/types have 1 blank line:
     const spacing_src =
-        "use cx/io as io.{Write, Read, BufReader as Br};\n" ++
+        "use cx/io & .{Write, Read, BufReader as Br};\n" ++
         "use cx/mem;\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 8080;\n" ++
@@ -171,7 +171,7 @@ test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_tre
         "}\n";
 
     const spacing_expected =
-        "use cx/io as io.{BufReader as Br, Read, Write};\n" ++
+        "use cx/io & .{BufReader as Br, Read, Write};\n" ++
         "use cx/mem;\n\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 8080;\n\n" ++
@@ -184,9 +184,9 @@ test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_tre
     try expectCanonicalFormat(spacing_src, spacing_expected, .{});
 
     // [2] Braced `use` tree with trailing comma forces vertical break and sorts specifiers in ASCII order:
-    const broken_use_src = "use cx/col as col.{HashSet, BTreeMap, Vec,};\n";
+    const broken_use_src = "use cx/col & .{HashSet, BTreeMap, Vec,};\n";
     const broken_use_expected =
-        "use cx/col as col.{\n" ++
+        "use cx/col & .{\n" ++
         "    BTreeMap,\n" ++
         "    HashSet,\n" ++
         "    Vec,\n" ++
@@ -1436,4 +1436,64 @@ test "test_fmt_phase11_4b_dr31_dr26_sw035_idempotency" {
         "    _ = (a, b, c);\n" ++
         "}\n";
     try expectCanonicalFormat(modal_cast_sugar_raw, modal_cast_sugar_expected, .{});
+}
+
+test "test_fmt_phase11_4c_dr33_dual_imports_and_adr27c_doc_ast_normalization" {
+    // [1] `DR-33` (`ADR-33A` & `ADR-33B`) dual `& .` merging, identity alias folding, and 1-symbol `{…}` unwrapping:
+    const dr33_raw =
+        "pub use ./col & .{Vec, Map};\n" ++
+        "use cx/fs as vfs & .{BufReader as Reader};\n" ++
+        "use cx/http.{StatusCode.{Ok}};\n" ++
+        "use ./fs as fs;\n" ++
+        "use ./fs.{FsError};\n";
+    const dr33_expected =
+        "use cx/fs as vfs & .BufReader as Reader;\n" ++
+        "use cx/http.StatusCode.Ok;\n\n" ++
+        "use ./fs & .FsError;\n\n" ++
+        "pub use ./col & .{Map, Vec};\n";
+    try expectCanonicalFormat(dr33_raw, dr33_expected, .{});
+
+    // [2] `ADR-27C` + `ADR-29C` `/|` `DocAst` canonicalization, `O(P)` CST parameter sorting, `->` -> `=>`, and `+4` wrapping:
+    const doc_raw =
+        "/#Module Title   \n" ++
+        "/#   \n" ++
+        "/#Summary line.   \n\n" ++
+        "/| -> Decoded integer value.\n" ++
+        "/| ! Overflow: Value exceeded `T.MAX`.\n" ++
+        "/| : radix: Positional numeric base in `2..=36` with an extended explanatory clause that wraps cleanly " ++
+        "across column 150 onto a `+4`-space hanging continuation line.\n" ++
+        "/| : input: Input UTF-8 slice.\n" ++
+        "/| : T: Target signed integer type.\n" ++
+        "/| Parses a base-`radix` integer from `input`.\n" ++
+        "/|\n" ++
+        "/| Notes:\n" ++
+        "/| - radix: prose bullet remains untouched above structured entries.\n" ++
+        "@no_panic\n" ++
+        "@no_alloc\n" ++
+        "pub fn parse_radix[T](input: str, radix: u32): T!ParseError {\n" ++
+        "    _ = (input, radix);\n" ++
+        "    return .Err(.Overflow);\n" ++
+        "}\n";
+    const doc_expected =
+        "/# Module Title\n" ++
+        "/#\n" ++
+        "/# Summary line.\n\n" ++
+        "/| Parses a base-`radix` integer from `input`.\n" ++
+        "/|\n" ++
+        "/| Notes:\n" ++
+        "/| - radix: prose bullet remains untouched above structured entries.\n" ++
+        "/|\n" ++
+        "/| : T: Target signed integer type.\n" ++
+        "/| : input: Input UTF-8 slice.\n" ++
+        "/| : radix: Positional numeric base in `2..=36` with an extended explanatory clause that wraps cleanly " ++
+        "across column 150 onto a `+4`-space hanging\n" ++
+        "/|     continuation line.\n" ++
+        "/| => Decoded integer value.\n" ++
+        "/| ! Overflow: Value exceeded `T.MAX`.\n" ++
+        "@no_alloc @no_panic\n" ++
+        "pub fn parse_radix[T](input: str, radix: u32): T!ParseError {\n" ++
+        "    _ = (input, radix);\n" ++
+        "    return .Err(.Overflow);\n" ++
+        "}\n";
+    try expectCanonicalFormat(doc_raw, doc_expected, .{});
 }

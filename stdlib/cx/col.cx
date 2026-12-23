@@ -2204,6 +2204,8 @@ impl[T] Vec[T] {
     }
 
     /| Reconstructs a `Vec[T]` directly from raw backing components previously obtained from `into_raw_parts`.
+    /|
+    /| unsafe: `ptr` must originate from `alloc` with capacity `cap` (`len <= cap <= u32.MAX`), `0..len` initialized, and unique ownership.
     @no_alloc @no_panic
     pub unsafe fn from_raw_parts(
         ptr: *mut T,

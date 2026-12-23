@@ -4330,6 +4330,28 @@ pub const Parser = struct {
                 null,
             );
         }
+        while (self.peekKind() == .kw_as) {
+            has_error.* = true;
+            const dup_as_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+            var dup_end = self.getTokenSpan(dup_as_tok).end_byte;
+            if (isIdentifierKind(self.peekKind()) or
+                isKeywordKind(self.peekKind()) or
+                self.peekKind() == .prim_type or
+                self.peekKind() == .underscore)
+            {
+                const dup_target = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                dup_end = self.getTokenSpan(dup_target).end_byte;
+            }
+            try self.emitDiagnosticWithFix(
+                .e0252_invalid_use_placement_or_alias,
+                Span.init(self.file_id, self.getTokenSpan(dup_as_tok).start_byte, dup_end),
+                "duplicate `as` alias on imported symbol in `use` declaration (`DR-33`)",
+                "unexpected second `as` alias",
+                null,
+                null,
+                null,
+            );
+        }
     }
 
     /// Consumes a retired dotted/braced subtree inside `use` losslessly during error recovery (`E0251`, `E0253`, `E0254`).
@@ -4384,7 +4406,7 @@ pub const Parser = struct {
                         try self.emitDiagnosticWithFix(
                             .e0253_retired_use_tree_self_item,
                             Span.init(self.file_id, self.getTokenSpan(self_tok).start_byte, self_end),
-                            "`self` inside `use` symbol braces has been retired (`DR-30`); write `use path as alias.{…};` instead",
+                            "`self` inside `use` symbol braces has been retired (`DR-33`); write `use path [as alias] & .…;` instead",
                             "retired `{self}` item in `use` group",
                             null,
                             null,
@@ -4411,8 +4433,8 @@ pub const Parser = struct {
         has_error.* = true;
     }
 
-    /// Parses a 1-level `VariantBinding` inside `TYPE_IDENT.{ … }` (`[ "." ] (TYPE_IDENT | CONST_IDENT | IDENT) [ "as" … ]`).
-    fn parseUseNestedVariantItem(self: *Parser, has_error: *bool) anyerror!void {
+    /// Parses a 1-level `VariantBinding` inside `TYPE_IDENT.{ … }` (or unbraced `TYPE_IDENT.Variant` when `!allow_leading_dot`).
+    fn parseUseNestedVariantItem(self: *Parser, allow_leading_dot: bool, has_error: *bool) anyerror!void {
         const item_cst = try self.startCstNode(.use_symbol_tree);
         var has_item_err = false;
         defer {
@@ -4455,7 +4477,7 @@ pub const Parser = struct {
             );
             return;
         }
-        if (self.peekKind() == .dot) {
+        if (allow_leading_dot and self.peekKind() == .dot) {
             _ = try self.consumeLeaf(.token_leaf, .{});
         }
         if (!isIdentifierKind(self.peekKind())) {
@@ -4492,8 +4514,329 @@ pub const Parser = struct {
         }
     }
 
-    /// Parses one `SymbolGroupItem` inside `use <ModuleSpec>.{ … };` (`DR-30` `ADR-30B`).
-    fn parseUseSymbolGroupItem(self: *Parser, has_error: *bool) anyerror!void {
+    /// Derives a fallback `snake_case` module alias from an inline package `unquoted` specifier for `E0252` autofixes.
+    fn deriveDefaultInlineUseAlias(unquoted: []const u8, out_buf: *[64]u8) ?[]const u8 {
+        const split = vfs_sourcemap.splitInlinePackageSpecSubpath(unquoted);
+        const raw_source = if (split.subpath.len > 0)
+            std.mem.trimEnd(u8, split.subpath, "/")
+        else blk_base: {
+            const base = std.mem.trimEnd(u8, split.base_spec, "/");
+            const ver_cut = std.mem.lastIndexOfAny(u8, base, "@#") orelse base.len;
+            break :blk_base if (ver_cut > 0) base[0..ver_cut] else base;
+        };
+        if (raw_source.len == 0) return null;
+        var seg = if (std.mem.lastIndexOfScalar(u8, raw_source, '/')) |sl_idx|
+            raw_source[sl_idx + 1 ..]
+        else if (std.mem.lastIndexOfScalar(u8, raw_source, ':')) |col_idx|
+            raw_source[col_idx + 1 ..]
+        else
+            raw_source;
+        if (std.mem.endsWith(u8, seg, ".git")) seg = seg[0 .. seg.len - 4];
+        if (std.mem.endsWith(u8, seg, ".cx")) seg = seg[0 .. seg.len - 3];
+        if (seg.len == 0 or seg.len > out_buf.len) return null;
+
+        var out_len: usize = 0;
+        for (seg) |ch_byte| {
+            const mapped: u8 = if (ch_byte == '-' or ch_byte == '.')
+                '_'
+            else
+                std.ascii.toLower(ch_byte);
+            if (out_len == 0) {
+                if (!std.ascii.isLower(mapped) and mapped != '_') return null;
+            } else {
+                if (!std.ascii.isLower(mapped) and !std.ascii.isDigit(mapped) and mapped != '_') return null;
+            }
+            if (mapped == '_' and out_len > 0 and out_buf[out_len - 1] == '_') continue;
+            out_buf[out_len] = mapped;
+            out_len += 1;
+        }
+        const cand = std.mem.trim(u8, out_buf[0..out_len], "_");
+        if (cand.len == 0) return null;
+        if (RESERVED_INLINE_USE_ALIAS_MAP.has(cand) or lexer.KEYWORD_OR_PRIM_MAP.has(cand)) return null;
+        const classified = lexer.classifyIdentifierOrKeyword(cand);
+        if (classified.kind != .ident or classified.has_case_violation) return null;
+        return cand;
+    }
+
+    /// Collects non-carrier, non-synthesized `TokenIndex` handles inside `[raw_start .. raw_end)`.
+    fn collectRealUseTokens(
+        self: *const Parser,
+        arena_alloc: std.mem.Allocator,
+        raw_start: u32,
+        raw_end: u32,
+    ) ![]TokenIndex {
+        const limit: usize = @min(@as(usize, raw_end), self.token_buffer.countTokens());
+        var cur: usize = @min(@as(usize, raw_start), limit);
+        var list: std.ArrayListUnmanaged(TokenIndex) = .empty;
+        while (cur < limit) : (cur += 1) {
+            const tok_id = TokenIndex.fromInt(@intCast(cur));
+            const tok_rec = self.token_buffer.getToken(tok_id);
+            if (isCarrierToken(tok_rec) or tok_rec.flags.is_synthesized) continue;
+            try list.append(arena_alloc, tok_id);
+        }
+        return list.items;
+    }
+
+    /// Formats one `SymbolGroupItem` from `toks` starting at `*pos` under `ADR-33B` Regime 1 (`{…}` iff `>= 2` variants).
+    fn formatSingleUseGroupItemFix(
+        self: *const Parser,
+        arena_alloc: std.mem.Allocator,
+        toks: []const TokenIndex,
+        pos: *usize,
+    ) !?[]const u8 {
+        if (pos.* >= toks.len) return null;
+        const first_tok = toks[pos.*];
+        const first_kind = self.token_buffer.getToken(first_tok).kind;
+        if (!isIdentifierKind(first_kind)) return null;
+        const first_lex = self.getTokenLexeme(first_tok);
+        pos.* += 1;
+
+        if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+            if (first_kind != .type_ident) return null;
+            pos.* += 1;
+            if (pos.* >= toks.len) return null;
+
+            var variants: std.ArrayListUnmanaged([]const u8) = .empty;
+            if (self.token_buffer.getToken(toks[pos.*]).kind == .lbrace) {
+                pos.* += 1;
+                while (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind != .rbrace) {
+                    if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+                        pos.* += 1;
+                        if (pos.* >= toks.len) return null;
+                    }
+                    const var_tok = toks[pos.*];
+                    const var_kind = self.token_buffer.getToken(var_tok).kind;
+                    if (!isIdentifierKind(var_kind)) return null;
+                    const var_lex = self.getTokenLexeme(var_tok);
+                    pos.* += 1;
+
+                    var var_item = var_lex;
+                    if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+                        pos.* += 1;
+                        if (pos.* >= toks.len) return null;
+                        const va_tok = toks[pos.*];
+                        const va_kind = self.token_buffer.getToken(va_tok).kind;
+                        if (!isIdentifierKind(va_kind) and va_kind != .underscore) return null;
+                        pos.* += 1;
+                        var_item = try std.fmt.allocPrint(arena_alloc, "{s} as {s}", .{ var_lex, self.getTokenLexeme(va_tok) });
+                    }
+                    try variants.append(arena_alloc, var_item);
+                    if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .comma) {
+                        pos.* += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (pos.* >= toks.len or self.token_buffer.getToken(toks[pos.*]).kind != .rbrace or variants.items.len == 0) {
+                    return null;
+                }
+                pos.* += 1;
+            } else {
+                if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+                    pos.* += 1;
+                    if (pos.* >= toks.len) return null;
+                }
+                const var_tok = toks[pos.*];
+                if (!isIdentifierKind(self.token_buffer.getToken(var_tok).kind)) return null;
+                const var_lex = self.getTokenLexeme(var_tok);
+                pos.* += 1;
+                var var_item = var_lex;
+                if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+                    pos.* += 1;
+                    if (pos.* >= toks.len) return null;
+                    const va_tok = toks[pos.*];
+                    const va_kind = self.token_buffer.getToken(va_tok).kind;
+                    if (!isIdentifierKind(va_kind) and va_kind != .underscore) return null;
+                    pos.* += 1;
+                    var_item = try std.fmt.allocPrint(arena_alloc, "{s} as {s}", .{ var_lex, self.getTokenLexeme(va_tok) });
+                }
+                try variants.append(arena_alloc, var_item);
+            }
+
+            if (variants.items.len == 1) {
+                return try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ first_lex, variants.items[0] });
+            }
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.print(arena_alloc, "{s}.{{", .{first_lex});
+            for (variants.items, 0..) |v_str, v_idx| {
+                if (v_idx > 0) try buf.appendSlice(arena_alloc, ", ");
+                try buf.appendSlice(arena_alloc, v_str);
+            }
+            try buf.append(arena_alloc, '}');
+            return buf.items;
+        }
+
+        if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+            pos.* += 1;
+            if (pos.* >= toks.len) return null;
+            const al_tok = toks[pos.*];
+            const al_kind = self.token_buffer.getToken(al_tok).kind;
+            if (!isIdentifierKind(al_kind) and al_kind != .underscore) return null;
+            pos.* += 1;
+            return try std.fmt.allocPrint(arena_alloc, "{s} as {s}", .{ first_lex, self.getTokenLexeme(al_tok) });
+        }
+        return first_lex;
+    }
+
+    /// Formats a `SymbolTree` slice (`toks`) under `ADR-33B` Regime 1, extracting any `{self [as alias]}` item.
+    fn formatCanonicalSymbolTreeTokensFix(
+        self: *const Parser,
+        arena_alloc: std.mem.Allocator,
+        toks: []const TokenIndex,
+        out_self_found: *bool,
+        out_self_alias: *?[]const u8,
+    ) !?[]const u8 {
+        out_self_found.* = false;
+        out_self_alias.* = null;
+        if (toks.len == 0) return null;
+
+        var pos: usize = 0;
+        if (self.token_buffer.getToken(toks[pos]).kind == .dot) {
+            pos += 1;
+            if (pos >= toks.len) return null;
+        }
+
+        var items: std.ArrayListUnmanaged([]const u8) = .empty;
+        if (self.token_buffer.getToken(toks[pos]).kind == .lbrace) {
+            pos += 1;
+            while (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind != .rbrace) {
+                if (self.token_buffer.getToken(toks[pos]).kind == .kw_self_val) {
+                    if (out_self_found.*) return null;
+                    out_self_found.* = true;
+                    pos += 1;
+                    if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .kw_as) {
+                        pos += 1;
+                        if (pos >= toks.len) return null;
+                        const al_tok = toks[pos];
+                        if (self.token_buffer.getToken(al_tok).kind != .ident) return null;
+                        const al_lex = self.getTokenLexeme(al_tok);
+                        if (lexer.classifyIdentifierOrKeyword(al_lex).has_case_violation) return null;
+                        out_self_alias.* = al_lex;
+                        pos += 1;
+                    }
+                } else {
+                    const item_txt = (try self.formatSingleUseGroupItemFix(arena_alloc, toks, &pos)) orelse return null;
+                    try items.append(arena_alloc, item_txt);
+                }
+                if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .comma) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if (pos >= toks.len or self.token_buffer.getToken(toks[pos]).kind != .rbrace or pos + 1 != toks.len) {
+                return null;
+            }
+        } else {
+            const item_txt = (try self.formatSingleUseGroupItemFix(arena_alloc, toks, &pos)) orelse return null;
+            if (pos != toks.len) return null;
+            try items.append(arena_alloc, item_txt);
+        }
+
+        if (items.items.len == 0) {
+            return if (out_self_found.*) "" else null;
+        }
+        if (items.items.len == 1) {
+            return items.items[0];
+        }
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        try buf.append(arena_alloc, '{');
+        for (items.items, 0..) |it_str, it_idx| {
+            if (it_idx > 0) try buf.appendSlice(arena_alloc, ", ");
+            try buf.appendSlice(arena_alloc, it_str);
+        }
+        try buf.append(arena_alloc, '}');
+        return buf.items;
+    }
+
+    /// Synthesizes a 1-pass `/` module-path replacement for `E0254` dotted module paths (`use cx/serde.json.Value;` -> `use cx/serde/json.Value;`).
+    fn synthesizeDottedModulePathFix(
+        self: *const Parser,
+        arena_alloc: std.mem.Allocator,
+        raw_start: u32,
+        raw_end: u32,
+    ) !?[]const u8 {
+        const toks = try self.collectRealUseTokens(arena_alloc, raw_start, raw_end);
+        if (toks.len < 5) return null;
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        var pos: usize = 0;
+
+        if (self.token_buffer.getToken(toks[pos]).kind == .dot) {
+            pos += 1;
+            if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .slash) pos += 1;
+            try buf.appendSlice(arena_alloc, "./");
+        } else if (self.token_buffer.getToken(toks[pos]).kind == .dotdot) {
+            while (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .dotdot) {
+                pos += 1;
+                if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .slash) pos += 1;
+                try buf.appendSlice(arena_alloc, "../");
+            }
+        }
+
+        var mod_seg_count: usize = 0;
+        var last_mod_seg: []const u8 = "";
+        while (pos < toks.len) {
+            const seg_tok = toks[pos];
+            const seg_kind = self.token_buffer.getToken(seg_tok).kind;
+            const seg_lex = self.getTokenLexeme(seg_tok);
+            const is_valid_mod_seg = (seg_kind == .ident and !lexer.classifyIdentifierOrKeyword(seg_lex).has_case_violation) or
+                seg_kind == .prim_type or seg_kind == .kw_async;
+            if (!is_valid_mod_seg) return null;
+            if (pos + 2 >= toks.len) return null;
+            const sep_kind = self.token_buffer.getToken(toks[pos + 1]).kind;
+            if (sep_kind != .dot and sep_kind != .slash) return null;
+
+            if (mod_seg_count > 0) try buf.append(arena_alloc, '/');
+            try buf.appendSlice(arena_alloc, seg_lex);
+            last_mod_seg = seg_lex;
+            mod_seg_count += 1;
+
+            const next_kind = self.token_buffer.getToken(toks[pos + 2]).kind;
+            const is_next_another_mod_seg = ((next_kind == .ident and
+                !lexer.classifyIdentifierOrKeyword(self.getTokenLexeme(toks[pos + 2])).has_case_violation) or
+                next_kind == .prim_type or next_kind == .kw_async) and
+                (pos + 3 < toks.len) and
+                (self.token_buffer.getToken(toks[pos + 3]).kind == .dot or
+                    self.token_buffer.getToken(toks[pos + 3]).kind == .slash);
+
+            if (is_next_another_mod_seg) {
+                pos += 2;
+                continue;
+            }
+            if (sep_kind != .dot) return null;
+            var saw_self = false;
+            var self_alias: ?[]const u8 = null;
+            const canon_sym = (try self.formatCanonicalSymbolTreeTokensFix(
+                arena_alloc,
+                toks[pos + 1 ..],
+                &saw_self,
+                &self_alias,
+            )) orelse return null;
+            if (saw_self) {
+                if (self_alias) |al_lex| {
+                    if (!std.mem.eql(u8, al_lex, last_mod_seg)) {
+                        try buf.print(arena_alloc, " as {s}", .{al_lex});
+                    }
+                }
+                if (canon_sym.len > 0) {
+                    try buf.print(arena_alloc, " & .{s}", .{canon_sym});
+                }
+            } else {
+                if (canon_sym.len == 0) return null;
+                try buf.print(arena_alloc, ".{s}", .{canon_sym});
+            }
+            return buf.items;
+        }
+        return null;
+    }
+
+    /// Parses one `SymbolGroupItem` inside `use <ModuleSpec> [as <IDENT>] [&] .{ … };` (`DR-33` `ADR-33A`–`33B`).
+    fn parseUseSymbolGroupItem(
+        self: *Parser,
+        has_error: *bool,
+        first_self_span_out: ?*?Span,
+    ) anyerror!void {
         const grp_item_cst = try self.startCstNode(.use_symbol_tree);
         var has_grp_err = false;
         defer {
@@ -4525,10 +4868,17 @@ pub const Parser = struct {
                     self_end = self.getTokenSpan(al_tok).end_byte;
                 }
             }
+            const self_span = Span.init(self.file_id, self.getTokenSpan(self_tok).start_byte, self_end);
+            if (first_self_span_out) |out_ptr| {
+                if (out_ptr.* == null) {
+                    out_ptr.* = self_span;
+                    return;
+                }
+            }
             try self.emitDiagnosticWithFix(
                 .e0253_retired_use_tree_self_item,
-                Span.init(self.file_id, self.getTokenSpan(self_tok).start_byte, self_end),
-                "`self` inside `use` symbol braces has been retired (`DR-30`); write `use path as alias.{…};` instead",
+                self_span,
+                "`self` inside `use` symbol braces has been retired (`DR-33`); write `use path [as alias] & .…;` instead",
                 "retired `{self}` item in `use` group",
                 null,
                 null,
@@ -4561,7 +4911,7 @@ pub const Parser = struct {
                             self.peekKind() != .eof)
                         {
                             const inner_start = self.cursor;
-                            try self.parseUseNestedVariantItem(&has_grp_err);
+                            try self.parseUseNestedVariantItem(true, &has_grp_err);
                             if (self.peekKind() == .comma) {
                                 _ = try self.consumeLeaf(.token_leaf, .{});
                             } else {
@@ -4595,7 +4945,7 @@ pub const Parser = struct {
                         );
                         return;
                     }
-                    try self.parseUseNestedVariantItem(&has_grp_err);
+                    try self.parseUseNestedVariantItem(false, &has_grp_err);
                     return;
                 }
 
@@ -4708,8 +5058,10 @@ pub const Parser = struct {
 
         // [1] Parse `.use_module_spec`:
         const spec_cst = try self.startCstNode(.use_module_spec);
+        const spec_raw_start = self.cursor;
         const spec_start_tok = self.peekTokenIndexNth(0);
         var is_inline_string_spec = false;
+        var inline_unquoted_spec: ?[]const u8 = null;
         var has_slash_in_spec = false;
         var last_mod_seg_tok: TokenIndex = .none;
 
@@ -4752,6 +5104,7 @@ pub const Parser = struct {
                 extractSingleLineUnquotedSpec(spec_lex)
             else
                 null;
+            inline_unquoted_spec = opt_unquoted;
 
             if (opt_unquoted == null) {
                 has_error.* = true;
@@ -4900,17 +5253,32 @@ pub const Parser = struct {
             last_mod_seg_tok = try self.parseUseModPath(has_error, &has_slash_in_spec);
         }
         self.cst.finishNode(spec_cst, .{ .has_error = has_error.* });
+        const spec_end_byte = self.prevNonCarrierTokenEndByte(self.getTokenSpan(spec_start_tok).start_byte);
+
+        const default_bindable_leaf: []const u8 = if (!is_inline_string_spec and !last_mod_seg_tok.isNone()) blk_def_leaf: {
+            const last_kind = self.token_buffer.getToken(last_mod_seg_tok).kind;
+            const last_lex = self.getTokenLexeme(last_mod_seg_tok);
+            if ((last_kind == .ident or last_kind == .prim_type) and
+                !(!has_slash_in_spec and std.mem.eql(u8, last_lex, "pkg")))
+            {
+                break :blk_def_leaf last_lex;
+            }
+            break :blk_def_leaf "";
+        } else "";
 
         // [2] Optional module binding alias `[ "as" ( IDENT | "_" ) ]`:
+        var as_kw_tok: TokenIndex = .none;
         var mod_alias_tok: TokenIndex = .none;
         var has_as_clause = false;
+        var is_discard_mod_alias = false;
         if (self.peekKind() == .kw_as) {
             has_as_clause = true;
-            _ = try self.consumeLeaf(.token_leaf, .{});
+            as_kw_tok = try self.consumeLeaf(.token_leaf, .{});
             if (self.peekKind() == .underscore) {
+                is_discard_mod_alias = true;
                 const us_tok = try self.consumeLeaf(.token_leaf, .{});
                 mod_alias_tok = us_tok;
-                if (is_inline_string_spec) {
+                if (is_inline_string_spec and self.peekKind() != .amp and self.peekKind() != .dot) {
                     has_error.* = true;
                     try self.emitDiagnosticWithFix(
                         .e0013_invalid_manifest_or_pkg_name,
@@ -4951,10 +5319,11 @@ pub const Parser = struct {
                 }
             } else if (!is_inline_string_spec and !last_mod_seg_tok.isNone() and
                 (self.peekKind() == .prim_type or isKeywordKind(self.peekKind())) and
-                std.mem.eql(u8, self.peekLexemeNth(0), self.getTokenLexeme(last_mod_seg_tok)))
+                std.mem.eql(u8, self.peekLexemeNth(0), self.getTokenLexeme(last_mod_seg_tok)) and
+                self.peekKindNth(1) == .dot)
             {
-                // Allow self-named module alias on built-in segment names (`pub use ./str as str.{String};`, `use cx/async as async.{…};`):
-                mod_alias_tok = try self.consumeLeaf(.token_leaf, .{});
+                // Recover retired `DR-30` `as str.{…}` / `as async.{…}` cleanly via `E0253` below:
+                mod_alias_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
             } else if (isIdentifierKind(self.peekKind()) or
                 isKeywordKind(self.peekKind()) or
                 self.peekKind() == .prim_type)
@@ -4964,7 +5333,7 @@ pub const Parser = struct {
                 try self.emitDiagnosticWithFix(
                     .e0252_invalid_use_placement_or_alias,
                     self.getTokenSpan(bad_al),
-                    "module alias after `as` must be a `snake_case` identifier (`DR-30`)",
+                    "module alias after `as` must be a `snake_case` identifier (`DR-33`)",
                     "invalid module alias",
                     null,
                     null,
@@ -4978,26 +5347,74 @@ pub const Parser = struct {
                     "missing module alias",
                 );
             }
+
+            while (self.peekKind() == .kw_as) {
+                has_error.* = true;
+                const dup_as = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                var dup_end = self.getTokenSpan(dup_as).end_byte;
+                if (isIdentifierKind(self.peekKind()) or
+                    isKeywordKind(self.peekKind()) or
+                    self.peekKind() == .prim_type or
+                    self.peekKind() == .underscore)
+                {
+                    const dup_al = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    dup_end = self.getTokenSpan(dup_al).end_byte;
+                }
+                try self.emitDiagnosticWithFix(
+                    .e0252_invalid_use_placement_or_alias,
+                    Span.init(self.file_id, self.getTokenSpan(dup_as).start_byte, dup_end),
+                    "duplicate `as` module alias in `use` declaration (`DR-33`)",
+                    "unexpected second `as` clause",
+                    null,
+                    null,
+                    null,
+                );
+            }
         }
 
-        // [3] Optional symbol projection `[ "." SymbolTree ]`:
+        const mod_or_alias_end_byte: u32 = if (!mod_alias_tok.isNone())
+            self.getTokenSpan(mod_alias_tok).end_byte
+        else
+            spec_end_byte;
+
+        // [3] Optional dual `& .SymbolTree` (`ADR-33A`) or symbol-only `.SymbolTree` (`ADR-33B`):
+        var amp_tok: TokenIndex = .none;
+        var has_dual_amp = false;
+        if (self.peekKind() == .amp) {
+            has_dual_amp = true;
+            amp_tok = try self.consumeLeaf(.token_leaf, .{});
+        }
+
         var has_symbol_tree = false;
-        if (self.peekKind() == .dot) {
+        const can_recover_missing_dot_after_amp = has_dual_amp and
+            self.peekKind() != .dot and
+            (self.peekKind() == .lbrace or self.peekKind() == .star or
+                isIdentifierKind(self.peekKind()) or self.peekKind() == .prim_type or isKeywordKind(self.peekKind()));
+
+        if (self.peekKind() == .dot or can_recover_missing_dot_after_amp) {
             has_symbol_tree = true;
             const sym_cst = try self.startCstNode(.use_symbol_tree);
+            const sym_raw_start = self.cursor;
             var has_sym_err = false;
-            const dot_tok = try self.consumeLeaf(.token_leaf, .{});
+            var saw_dotted_mod_e0254 = false;
+            var first_self_span: ?Span = null;
+            var dot_tok: TokenIndex = .none;
+            if (self.peekKind() == .dot) {
+                dot_tok = try self.consumeLeaf(.token_leaf, .{});
+            } else {
+                has_sym_err = true;
+            }
 
             if (self.peekKind() == .star) {
                 has_sym_err = true;
                 const star_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                const star_start = if (!dot_tok.isNone())
+                    self.getTokenSpan(dot_tok).start_byte
+                else
+                    self.getTokenSpan(star_tok).start_byte;
                 try self.emitDiagnosticWithFix(
                     .e0251_glob_import_forbidden,
-                    Span.init(
-                        self.file_id,
-                        self.getTokenSpan(dot_tok).start_byte,
-                        self.getTokenSpan(star_tok).end_byte,
-                    ),
+                    Span.init(self.file_id, star_start, self.getTokenSpan(star_tok).end_byte),
                     "wildcard `*` glob imports have been retired (`DR-30`); list imported symbols explicitly",
                     "retired `*` wildcard glob",
                     null,
@@ -5011,7 +5428,7 @@ pub const Parser = struct {
                     self.peekKind() != .eof)
                 {
                     const grp_start = self.cursor;
-                    try self.parseUseSymbolGroupItem(&has_sym_err);
+                    try self.parseUseSymbolGroupItem(&has_sym_err, &first_self_span);
                     if (self.peekKind() == .comma) {
                         _ = try self.consumeLeaf(.token_leaf, .{});
                     } else {
@@ -5042,7 +5459,7 @@ pub const Parser = struct {
                                 self.peekKind() != .eof)
                             {
                                 const inner_start = self.cursor;
-                                try self.parseUseNestedVariantItem(&has_sym_err);
+                                try self.parseUseNestedVariantItem(true, &has_sym_err);
                                 if (self.peekKind() == .comma) {
                                     _ = try self.consumeLeaf(.token_leaf, .{});
                                 } else {
@@ -5073,20 +5490,35 @@ pub const Parser = struct {
                                 null,
                             );
                         } else {
-                            try self.parseUseNestedVariantItem(&has_sym_err);
+                            try self.parseUseNestedVariantItem(false, &has_sym_err);
                         }
                     } else {
+                        saw_dotted_mod_e0254 = true;
                         const path_start = self.getTokenSpan(spec_start_tok).start_byte;
                         try self.consumeRetiredUseSubtreeRecovery(&has_sym_err);
                         const path_end = self.prevNonCarrierTokenEndByte(path_start);
+                        const e0254_span = Span.init(self.file_id, path_start, path_end);
+                        var opt_e0254_fix: ?[]const u8 = null;
+                        if (self.diagnostic_sink != null and
+                            !has_as_clause and
+                            !has_dual_amp and
+                            !is_inline_string_spec and
+                            !hasCommentMarkerInSlice(self.source, path_start, path_end))
+                        {
+                            opt_e0254_fix = try self.synthesizeDottedModulePathFix(
+                                self.diagnostic_sink.?.arena.asAllocator(),
+                                spec_raw_start,
+                                self.cursor,
+                            );
+                        }
                         try self.emitDiagnosticWithFix(
                             .e0254_retired_dot_or_super_module_path,
-                            Span.init(self.file_id, path_start, path_end),
+                            e0254_span,
                             "dotted module paths in `use` have been retired (`DR-30`); use `/` for module paths and `.` only for symbol projection",
                             "retired dotted module path; separate modules with `/`",
-                            null,
-                            null,
-                            null,
+                            if (opt_e0254_fix != null) e0254_span else null,
+                            opt_e0254_fix,
+                            "replace dotted module path with `/` separators",
                         );
                     }
                 } else {
@@ -5101,6 +5533,15 @@ pub const Parser = struct {
                             null,
                             null,
                         );
+                    } else if (lexer.classifyIdentifierOrKeyword(self.getTokenLexeme(first_sym)).has_case_violation and
+                        self.options.raw_lint_candidates_out != null)
+                    {
+                        const expected_case: IdentifierCase = switch (first_sym_kind) {
+                            .type_ident => .pascal_case,
+                            .const_ident => .screaming_snake_case,
+                            else => .snake_case,
+                        };
+                        try self.emitOrUpdateCasingWarning(first_sym, expected_case);
                     }
                     if (self.peekKind() == .kw_as) {
                         try self.parseUseSymbolAlias(first_sym, true, &has_sym_err);
@@ -5115,18 +5556,261 @@ pub const Parser = struct {
                 );
             }
 
+            const sym_raw_end = self.cursor;
+            const sym_end_byte = self.prevNonCarrierTokenEndByte(mod_or_alias_end_byte);
             if (has_sym_err) has_error.* = true;
             self.cst.finishNode(sym_cst, .{ .has_error = has_sym_err });
+
+            // [3a] Emit 1-pass `DR-33` `E0253` / `E0252` recovery diagnostics with `MachineApplicable` fixes:
+            if (!saw_dotted_mod_e0254) {
+                if (has_as_clause and !has_dual_amp) {
+                    has_error.* = true;
+                    if (is_discard_mod_alias) {
+                        var opt_rep: ?[]const u8 = null;
+                        const fix_sp = Span.init(self.file_id, spec_end_byte, sym_end_byte);
+                        if (self.diagnostic_sink != null and
+                            !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                        {
+                            const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                            const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                            var saw_self = false;
+                            var self_al: ?[]const u8 = null;
+                            if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                                if (!saw_self and canon_sym.len > 0) {
+                                    opt_rep = try std.fmt.allocPrint(arena_alloc, ".{s}", .{canon_sym});
+                                }
+                            }
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0252_invalid_use_placement_or_alias,
+                            Span.init(self.file_id, self.getTokenSpan(as_kw_tok).start_byte, sym_end_byte),
+                            "`as _` module discard cannot be combined with unpacked symbols (`DR-33`)",
+                            "redundant `as _` before unpacked symbols",
+                            if (opt_rep != null) fix_sp else null,
+                            opt_rep,
+                            "remove redundant `as _` module discard",
+                        );
+                    } else if (!mod_alias_tok.isNone()) {
+                        var opt_rep: ?[]const u8 = null;
+                        const fix_sp = Span.init(self.file_id, spec_end_byte, sym_end_byte);
+                        if (self.diagnostic_sink != null and
+                            !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                        {
+                            const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                            const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                            var saw_self = false;
+                            var self_al: ?[]const u8 = null;
+                            if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                                if (!saw_self and canon_sym.len > 0) {
+                                    const al_lex = self.getTokenLexeme(mod_alias_tok);
+                                    const al_kind = self.token_buffer.getToken(mod_alias_tok).kind;
+                                    if (default_bindable_leaf.len > 0 and std.mem.eql(u8, al_lex, default_bindable_leaf)) {
+                                        opt_rep = try std.fmt.allocPrint(arena_alloc, " & .{s}", .{canon_sym});
+                                    } else if (al_kind == .ident and !lexer.classifyIdentifierOrKeyword(al_lex).has_case_violation) {
+                                        opt_rep = try std.fmt.allocPrint(arena_alloc, " as {s} & .{s}", .{ al_lex, canon_sym });
+                                    } else if (!last_mod_seg_tok.isNone() and
+                                        self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async and
+                                        std.mem.eql(u8, al_lex, "async"))
+                                    {
+                                        opt_rep = try std.fmt.allocPrint(arena_alloc, " as async_mod & .{s}", .{canon_sym});
+                                    }
+                                }
+                            }
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0253_retired_use_tree_self_item,
+                            Span.init(self.file_id, self.getTokenSpan(as_kw_tok).start_byte, sym_end_byte),
+                            "dual module-and-symbol `use` statements connect unpacked symbols via `& .` instead of `as <mod>.` (`DR-33`)",
+                            "retired `as <mod>.` dual-binding syntax",
+                            if (opt_rep != null) fix_sp else null,
+                            opt_rep,
+                            "connect dual module and symbol bindings via `& .`",
+                        );
+                    }
+                } else if (first_self_span) |self_sp| {
+                    has_error.* = true;
+                    var opt_rep: ?[]const u8 = null;
+                    const fix_sp = Span.init(self.file_id, spec_end_byte, sym_end_byte);
+                    if (self.diagnostic_sink != null and
+                        !has_as_clause and
+                        !has_dual_amp and
+                        !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                    {
+                        const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                        const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                        var saw_self = false;
+                        var self_al: ?[]const u8 = null;
+                        if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                            if (saw_self) {
+                                const eff_alias: ?[]const u8 = if (self_al) |al_str|
+                                    (if (default_bindable_leaf.len > 0 and std.mem.eql(u8, al_str, default_bindable_leaf))
+                                        null
+                                    else
+                                        al_str)
+                                else if (is_inline_string_spec) blk_in_al: {
+                                    var al_buf: [64]u8 = undefined;
+                                    if (inline_unquoted_spec) |unq| {
+                                        if (deriveDefaultInlineUseAlias(unq, &al_buf)) |derived| {
+                                            break :blk_in_al try arena_alloc.dupe(u8, derived);
+                                        }
+                                    }
+                                    break :blk_in_al null;
+                                } else if (!last_mod_seg_tok.isNone() and
+                                    self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async and
+                                    canon_sym.len > 0)
+                                    "async_mod"
+                                else
+                                    null;
+
+                                const can_bind_without_alias = !is_inline_string_spec and
+                                    (canon_sym.len == 0 or default_bindable_leaf.len > 0);
+                                if (eff_alias != null or can_bind_without_alias) {
+                                    if (canon_sym.len == 0) {
+                                        opt_rep = if (eff_alias) |al_str|
+                                            try std.fmt.allocPrint(arena_alloc, " as {s}", .{al_str})
+                                        else
+                                            "";
+                                    } else {
+                                        opt_rep = if (eff_alias) |al_str|
+                                            try std.fmt.allocPrint(arena_alloc, " as {s} & .{s}", .{ al_str, canon_sym })
+                                        else
+                                            try std.fmt.allocPrint(arena_alloc, " & .{s}", .{canon_sym});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    try self.emitDiagnosticWithFix(
+                        .e0253_retired_use_tree_self_item,
+                        self_sp,
+                        "`self` inside `use` symbol braces has been retired (`DR-33`); write `use path [as alias] & .…;` instead",
+                        "retired `{self}` item in `use` group",
+                        if (opt_rep != null) fix_sp else null,
+                        opt_rep,
+                        "replace `{self}` with `& .` dual import syntax",
+                    );
+                } else if (has_dual_amp) {
+                    if (is_discard_mod_alias) {
+                        has_error.* = true;
+                        var opt_rep: ?[]const u8 = null;
+                        const fix_sp = Span.init(self.file_id, spec_end_byte, sym_end_byte);
+                        if (self.diagnostic_sink != null and
+                            !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                        {
+                            const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                            const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                            var saw_self = false;
+                            var self_al: ?[]const u8 = null;
+                            if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                                if (!saw_self and canon_sym.len > 0) {
+                                    opt_rep = try std.fmt.allocPrint(arena_alloc, ".{s}", .{canon_sym});
+                                }
+                            }
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0252_invalid_use_placement_or_alias,
+                            Span.init(self.file_id, self.getTokenSpan(as_kw_tok).start_byte, self.getTokenSpan(amp_tok).end_byte),
+                            "`as _` module discard cannot be combined with `& .` symbol unpacking (`DR-33`)",
+                            "`as _` cannot precede `&`",
+                            if (opt_rep != null) fix_sp else null,
+                            opt_rep,
+                            "remove `as _ &` and unpack symbols directly",
+                        );
+                    } else if (!has_as_clause and (is_inline_string_spec or default_bindable_leaf.len == 0)) {
+                        has_error.* = true;
+                        var opt_rep: ?[]const u8 = null;
+                        const fix_sp = Span.init(self.file_id, spec_end_byte, sym_end_byte);
+                        if (self.diagnostic_sink != null and
+                            !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                        {
+                            const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                            var derived_buf: [64]u8 = undefined;
+                            const opt_derived_alias: ?[]const u8 = if (is_inline_string_spec)
+                                (if (inline_unquoted_spec) |unq| deriveDefaultInlineUseAlias(unq, &derived_buf) else null)
+                            else if (!last_mod_seg_tok.isNone() and
+                                self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async)
+                                "async_mod"
+                            else
+                                null;
+
+                            if (opt_derived_alias) |derived_al| {
+                                const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                                var saw_self = false;
+                                var self_al: ?[]const u8 = null;
+                                if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                                    if (!saw_self and canon_sym.len > 0) {
+                                        opt_rep = try std.fmt.allocPrint(
+                                            arena_alloc,
+                                            " as {s} & .{s}",
+                                            .{ derived_al, canon_sym },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        const err_msg = if (is_inline_string_spec)
+                            "inline package `use \"…\" & .…` requires an explicit `as <snake_alias>` module alias before `&` (`DR-33`)"
+                        else
+                            "dual `use` on reserved module segment `async` requires `as <snake_alias>` before `& .` (`DR-33`)";
+                        try self.emitDiagnosticWithFix(
+                            .e0252_invalid_use_placement_or_alias,
+                            self.getTokenSpan(amp_tok),
+                            err_msg,
+                            "add `as <snake_alias>` before `& .`",
+                            if (opt_rep != null) fix_sp else null,
+                            opt_rep,
+                            "insert explicit `as <alias>` before `& .`",
+                        );
+                    } else if (can_recover_missing_dot_after_amp) {
+                        has_error.* = true;
+                        var opt_rep: ?[]const u8 = null;
+                        const fix_sp = Span.init(self.file_id, mod_or_alias_end_byte, sym_end_byte);
+                        if (self.diagnostic_sink != null and
+                            !hasCommentMarkerInSlice(self.source, fix_sp.start_byte, fix_sp.end_byte))
+                        {
+                            const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                            const sym_toks = try self.collectRealUseTokens(arena_alloc, sym_raw_start, sym_raw_end);
+                            var saw_self = false;
+                            var self_al: ?[]const u8 = null;
+                            if (try self.formatCanonicalSymbolTreeTokensFix(arena_alloc, sym_toks, &saw_self, &self_al)) |canon_sym| {
+                                if (!saw_self and canon_sym.len > 0) {
+                                    opt_rep = try std.fmt.allocPrint(arena_alloc, " & .{s}", .{canon_sym});
+                                }
+                            }
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0252_invalid_use_placement_or_alias,
+                            self.getTokenSpan(amp_tok),
+                            "missing `.` projection sigil after `&` in dual `use` declaration (`DR-33`)",
+                            "write `& .<Symbol>` or `& .{…}`",
+                            if (opt_rep != null) fix_sp else null,
+                            opt_rep,
+                            "insert `.` after `&`",
+                        );
+                    }
+                }
+            }
+        } else if (has_dual_amp) {
+            has_error.* = true;
+            try self.emitDiagnosticWithFix(
+                .e0252_invalid_use_placement_or_alias,
+                self.getTokenSpan(amp_tok),
+                "expected `.<SymbolTree>` after `&` in dual `use` declaration (`DR-33`)",
+                "incomplete `& .` dual import",
+                null,
+                null,
+                null,
+            );
         }
 
         // [4] Enforce non-bare inline `"url@ver"` package bindings (`E0252`):
-        if (is_inline_string_spec and !has_as_clause and !has_symbol_tree) {
+        if (is_inline_string_spec and !has_as_clause and !has_symbol_tree and !has_dual_amp) {
             has_error.* = true;
             try self.emitDiagnosticWithFix(
                 .e0252_invalid_use_placement_or_alias,
                 self.getTokenSpan(spec_start_tok),
                 "inline package `use \"…\"` requires `as <snake_alias>` or `.<SymbolTree>` (`DR-30`)",
-                "missing `as <snake_alias>` or `.{Symbol, …}` binding",
+                "missing `as <snake_alias>` or `.<Symbol>` binding",
                 null,
                 null,
                 null,
@@ -18891,7 +19575,12 @@ pub fn extractInlineUseDeclView(
                 if (!spec_cst.isNone() and !has_entered_sym_tree) {
                     if (tok_rec.kind == .kw_as) {
                         has_seen_mod_as = true;
-                    } else if (has_seen_mod_as and alias_tok.isNone() and tok_rec.kind != .semi) {
+                    } else if (tok_rec.kind == .amp or tok_rec.kind == .dot or tok_rec.kind == .semi) {
+                        has_entered_sym_tree = (tok_rec.kind != .semi);
+                        has_seen_mod_as = false;
+                    } else if (has_seen_mod_as and alias_tok.isNone() and
+                        (isIdentifierKind(tok_rec.kind) or tok_rec.kind == .underscore))
+                    {
                         alias_tok = child.token;
                     }
                 }
@@ -18926,11 +19615,16 @@ pub fn extractInlineUseDeclView(
                 spec_tok = leaf.token;
                 continue;
             }
+            if (tok_rec.kind == .amp or tok_rec.kind == .dot) {
+                break;
+            }
             if (tok_rec.kind == .kw_as) {
                 has_seen_inner_as = true;
                 continue;
             }
-            if (has_seen_inner_as and alias_tok.isNone()) {
+            if (has_seen_inner_as and alias_tok.isNone() and
+                (isIdentifierKind(tok_rec.kind) or tok_rec.kind == .underscore))
+            {
                 alias_tok = leaf.token;
             }
         }
@@ -19836,7 +20530,7 @@ test "test_parser_dr21_surface_elevations_contracts_and_diagnostics" {
 
     // [1] Valid `DR-21` / `11.4a` surface elevations (`/` module paths, ranges, `$`, `with`, `^label`, `:=`):
     const valid_dr21_src =
-        \\use cx/io as io_mod.{BufReader as Br, Read, Write};
+        \\use cx/io as io_mod & .{BufReader as Br, Read, Write};
         \\use cx/prelude.default_allocator;
         \\fn add_scaled(val: i32, scale: i32 = 2, pred: |i32|: bool): i32 => val * scale;
         \\fn exercise_dr21(items: &[i32], opt: i32?, table: &[fn(i32): i32; 4]): i32 {
@@ -20375,9 +21069,16 @@ test "test_parser_extern_blocks_extern_static_and_c_casing_exemption" {
 
 test "test_parser_kw_async_module_path_segments_zero_diagnostics" {
     const async_mod_src =
+        \\pub use ./async;
         \\use cx/async;
         \\use cx/async.{TaskGroup, TaskHandle, sleep};
         \\use core/async.TaskHeader;
+        \\pub use ./str & .String;
+        \\pub use ./col & .{Deque, Map, Set, SlotMap, Vec};
+        \\use ./fs & .FsError;
+        \\use cx/fs as vfs & .BufReader as Reader;
+        \\use cx/http.StatusCode.Ok;
+        \\use cx/http.StatusCode.Ok as HttpOk;
         \\
         \\pub async fn run_tasks(
         \\    grp: &mut cx.async.TaskGroup[IoError],
@@ -20427,6 +21128,134 @@ test "test_parser_kw_async_module_path_segments_zero_diagnostics" {
         &cst_arena,
         &ast_arena,
     );
+
+    // Verify 1-pass `MachineApplicable` `DR-33` `E0253`, `E0252`, and `E0254` `TransactionalPatcher` recovery:
+    const FixCase = struct {
+        bad_src: []const u8,
+        expected_code: DiagnosticCode,
+        expected_fixed: []const u8,
+    };
+    const fix_cases = [_]FixCase{
+        .{
+            .bad_src = "use ./fs as fs.{File};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs as fs.{A, B};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs & .{A, B};\n",
+        },
+        .{
+            .bad_src = "use ./fs as vfs.{File};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs as vfs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs.{self};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs;\n",
+        },
+        .{
+            .bad_src = "use ./fs.{self as vfs};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs as vfs;\n",
+        },
+        .{
+            .bad_src = "use ./fs.{self, File};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs.{self as vfs, File};\n",
+            .expected_code = .e0253_retired_use_tree_self_item,
+            .expected_fixed = "use ./fs as vfs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs &{File};\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use ./fs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs & {A, B};\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use ./fs & .{A, B};\n",
+        },
+        .{
+            .bad_src = "use ./fs & File;\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use ./fs & .File;\n",
+        },
+        .{
+            .bad_src = "use ./fs as _ & .{File};\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use ./fs.File;\n",
+        },
+        .{
+            .bad_src = "use cx/async & .spawn;\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use cx/async as async_mod & .spawn;\n",
+        },
+        .{
+            .bad_src = "use \"serde-json@1.4.2/tape\" & .Tape;\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+            .expected_fixed = "use \"serde-json@1.4.2/tape\" as tape & .Tape;\n",
+        },
+        .{
+            .bad_src = "use cx/serde.json.Value;\n",
+            .expected_code = .e0254_retired_dot_or_super_module_path,
+            .expected_fixed = "use cx/serde/json.Value;\n",
+        },
+        .{
+            .bad_src = "use cx.fs.File;\n",
+            .expected_code = .e0254_retired_dot_or_super_module_path,
+            .expected_fixed = "use cx/fs.File;\n",
+        },
+    };
+
+    for (fix_cases, 0..) |case_item, case_idx| {
+        sink.diagnostics.clearRetainingCapacity();
+        sink.error_count = 0;
+        sink.warning_count = 0;
+        const fid = FileId.fromInt(@intCast(100 + case_idx));
+        _ = try parseSource(
+            case_item.bad_src,
+            fid,
+            &token_buf,
+            &cst_arena,
+            &ast_arena,
+            &sink,
+            &interner,
+        );
+        try std.testing.expectEqual(@as(usize, 1), sink.countDiagnostics());
+        try std.testing.expectEqual(case_item.expected_code, sink.asSlice()[0].code);
+        try std.testing.expectEqual(@as(usize, 1), sink.asSlice()[0].suggestions.len);
+        const outcome = try diagnostic.TransactionalPatcher.apply(
+            std.testing.allocator,
+            case_item.bad_src,
+            fid,
+            sink.asSlice()[0].suggestions,
+            &interner,
+        );
+        defer std.testing.allocator.free(outcome.patched_source);
+        try std.testing.expectEqualStrings(case_item.expected_fixed, outcome.patched_source);
+    }
+
+    // Verify double `as` on unbraced `Type.Variant` is rejected with `E0252`:
+    sink.diagnostics.clearRetainingCapacity();
+    sink.error_count = 0;
+    sink.warning_count = 0;
+    _ = try parseSource(
+        "use cx/http.StatusCode.Ok as HttpOk as DupOk;\n",
+        FileId.fromInt(250),
+        &token_buf,
+        &cst_arena,
+        &ast_arena,
+        &sink,
+        &interner,
+    );
+    try std.testing.expectEqual(@as(usize, 1), sink.countDiagnostics());
+    try std.testing.expectEqual(DiagnosticCode.e0252_invalid_use_placement_or_alias, sink.asSlice()[0].code);
 }
 
 test "test_parser_depth_caps_precede_extern_attrs_and_incremental_w0201_parity" {
@@ -21214,9 +22043,9 @@ test "test_phase11_4a_dr26_dr29_dr30_dr31_dr32_grammar_and_diagnostics" {
     const canonical_11_4a_src =
         \\@cfg(target.os != "plan9");
         \\use ./sibling;
-        \\use ../parent/util as parent_util.{Helper, SeekMode.{.Start, .End}};
+        \\use ../parent/util as parent_util & .{Helper, SeekMode.{.Start, .End}};
         \\use dep.Client;
-        \\use "serde-json@1.4.2/tape" as tape.{Tape};
+        \\use "serde-json@1.4.2/tape" as tape & .Tape;
         \\
         \\pub struct Particle {
         \\    pub x: f32,
