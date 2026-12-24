@@ -63,7 +63,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Problem & Friction:**
     -   Under `DR-30` (`1 File == 1 Module`, header-only `use` items), top-level `use cx/test.{assert_eq, assert_ne};` imports consumed exclusively by inline `test "…"` or `bench "…"` declarations inside the same `.cx` module trigger false-positive `W0404` (`unused-import`) during normal `corex check` / `corex build` runs where `is_including_tests == false` skips `test_decl` and `bench_decl` bodies.
 -   **Candidate CoreX Design(s):**
-    -   Perform a lightweight token-level identifier scan across skipped `test_decl` / `bench_decl` CST subtrees before emitting `W0404` (preserving `O(1)` `subtree_size` semantic skipping while suppressing `W0404` on test-only header imports), or support `@cfg(test_mode) use cx/test.{assert_eq};`:
+    -   Perform a lightweight token-level identifier scan across skipped `test_decl` / `bench_decl` CST subtrees before emitting `W0404` (preserving `O(1)` `subtree_size` semantic skipping while suppressing `W0404` on test-only header imports), or support `@cfg(test_mode) use cx/test.assert_eq;`:
 
         ```cx
         // Before (`corex check` emits W0404 unless `--test` or `@allow(W0404)` is used):

@@ -17314,6 +17314,14 @@ pub const CompilerDb = struct {
                 _ = try self.resolveSignatures(target_fid);
             }
         }
+        for (box_ptr.inactive_cst_files) |cst_fid| {
+            if (cst_fid.isNone() or cst_fid == file_id) continue;
+            if (!self.source_inputs.contains(cst_fid.asInt())) continue;
+            const cst_key = QueryKey.forFile(.parse_cst, cst_fid);
+            if (!self.in_flight_keys.contains(cst_key.asU64())) {
+                _ = try self.parseCst(cst_fid);
+            }
+        }
 
         const out_fp = box_ptr.output_fingerprint;
         if (self.doc_checks.fetchPut(self.allocator, file_id.asInt(), box_ptr) catch return error.OutOfMemory) |prev_kv| {

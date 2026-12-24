@@ -168,7 +168,7 @@ pub const ResolvedErrorVariant = struct {
 
 /// Heap-boxable Stage-19 `CompilerDb` memo artifact storing docstring diagnostics and cross-file touches.
 pub const DocCheckArtifact = struct {
-    /// Backing allocator owning `touched_files` and `diagnostics`.
+    /// Backing allocator owning `touched_files`, `inactive_cst_files`, and `diagnostics`.
     allocator: std.mem.Allocator,
     /// Checked source file handle.
     file_id: FileId,
@@ -176,17 +176,44 @@ pub const DocCheckArtifact = struct {
     diagnostics: DiagnosticSink,
     /// Sorted, deduplicated cross-file `FileId`s whose signatures were consulted during resolution.
     touched_files: []FileId = &.{},
+    /// Sorted, deduplicated cross-file `FileId`s whose `@cfg`-inactive CST subtrees were consulted.
+    inactive_cst_files: []FileId = &.{},
     /// 128-bit structural digest of emitted diagnostics and touched cross-file dependencies.
     output_fingerprint: query_db.Fingerprint128 = query_db.Fingerprint128.ZERO,
 
-    /// Releases `diagnostics` and `touched_files` back to `self.allocator`.
+    /// Releases `diagnostics`, `touched_files`, and `inactive_cst_files` back to `self.allocator`.
     pub fn deinit(self: *DocCheckArtifact) void {
         if (self.touched_files.len > 0) {
             self.allocator.free(self.touched_files);
         }
+        if (self.inactive_cst_files.len > 0) {
+            self.allocator.free(self.inactive_cst_files);
+        }
         self.diagnostics.deinit();
         self.* = undefined;
     }
+};
+
+/// Lexical and generic scope context verifying capitalized `<Atom>` types inside `<Atom>?` and `<Atom>!<Atom>`.
+const DocTypeResolutionContext = struct {
+    /// Active symbol table for lexical `TYPE_ONLY` and prelude lookups.
+    sym_table: *const SymbolTable,
+    /// String interner for identifier `SymbolId` lookups.
+    interner: *const StringInterner,
+    /// File syntax context for `@cfg`-inactive CST type and container generic lookups.
+    syntax_ctx: DocSyntaxContext,
+    /// Enclosing module scope of `syntax_ctx.file_id`.
+    module_scope: ScopeId,
+    /// Attached declaration CST node.
+    item_cst: CstNodeIndex,
+    /// Attached declaration `SymbolIndex` (`.none` if `@cfg`-inactive).
+    item_sym_idx: SymbolIndex,
+    /// Enclosing container CST node (`.none` at module top level).
+    enclosing_container_cst: CstNodeIndex,
+    /// Enclosing nominal/trait `SymbolIndex` (`.none` at module top level).
+    enclosing_nominal_sym_idx: SymbolIndex,
+    /// Extracted CST generic/value parameter order on `item_cst`.
+    cst_sig_order: *const doc_ast.CstDocSignatureOrder,
 };
 
 /// Pre-order container frame tracking enclosing `struct`/`enum`/`union`/`bit_field`/`trait`/`impl` CST nodes.
@@ -392,9 +419,9 @@ fn recordTouchedFile(
     out_list.append(allocator, target_fid) catch {};
 }
 
-/// Ensures `target_fid`'s module signatures are populated in `db` when not currently in-flight.
-/// Calls only `resolveSignatures` (never `parseCst` directly) so `check_item_docs` depends strictly on
-/// `Barrier-1` signature memos rather than comment/body-sensitive CST memos.
+/// Ensures `target_fid`'s module signatures are verified at `db.current_revision` when not currently in-flight.
+/// Calls `resolveSignatures` unconditionally (`fetchQuery` short-circuits in $O(1)$ when `verified_at == db.current_revision`)
+/// so cross-file signature edits are never masked by stale prior-revision `resolved_signatures` entries.
 fn ensureExternalSignaturesWarm(
     compiler_db_opt: ?*query_db.CompilerDb,
     caller_file_id: FileId,
@@ -404,7 +431,7 @@ fn ensureExternalSignaturesWarm(
     if (target_fid.isNone() or target_fid == caller_file_id) return;
     if (!db.source_inputs.contains(target_fid.asInt())) return;
     const sig_key = query_db.QueryKey.forFile(.resolve_signatures, target_fid).asU64();
-    if (!db.resolved_signatures.contains(target_fid.asInt()) and !db.in_flight_keys.contains(sig_key)) {
+    if (!db.in_flight_keys.contains(sig_key)) {
         _ = db.resolveSignatures(target_fid) catch return;
     }
 }
@@ -478,6 +505,10 @@ fn lookupFileSyntaxTriplet(
     }
     const db = syntax_ctx.compiler_db orelse return null;
     ensureExternalSignaturesWarm(db, syntax_ctx.file_id, target_fid);
+    const cst_key = query_db.QueryKey.forFile(.parse_cst, target_fid).asU64();
+    if (!db.in_flight_keys.contains(cst_key)) {
+        _ = db.parseCst(target_fid) catch return null;
+    }
     const inp_ptr = db.source_inputs.getPtr(target_fid.asInt()) orelse return null;
     const parsed_ptr = db.parsed_artifacts.getPtr(target_fid.asInt()) orelse return null;
     return .{
@@ -511,12 +542,23 @@ fn effectiveDocEntryKind(entry: doc_ast.DocEntry) ?doc_ast.DocEntryKind {
         .option_none => .option_none,
         .unsafe_contract => .unsafe_contract,
         .foreign_tag_recovery => switch (entry.recovery) {
-            .at_param => .param,
+            .at_param => if (entry.name_byte_len > 0) .param else null,
             .at_returns, .legacy_arrow_returns => .returns,
-            .at_throws => .error_variant,
+            .at_throws => if (entry.name_byte_len > 0) .error_variant else null,
             .at_safety => .unsafe_contract,
             .none, .other_foreign_tag => null,
         },
+    };
+}
+
+/// Returns `true` when `entry` is a foreign JSDoc/Doxygen `@tag` that cannot be canonicalized (`@note`, `@see`,
+/// `@brief`, targetless `@param`, or multi-union `@throws {A|B}`).
+fn isUnconvertibleForeignDocTag(entry: doc_ast.DocEntry) bool {
+    if (entry.kind != .foreign_tag_recovery) return false;
+    return switch (entry.recovery) {
+        .other_foreign_tag, .none => true,
+        .at_param, .at_throws => entry.name_byte_len == 0,
+        .at_returns, .legacy_arrow_returns, .at_safety => false,
     };
 }
 
@@ -988,37 +1030,52 @@ fn eqlTypeSpellingNormalized(lhs: []const u8, rhs: []const u8) bool {
 
 /// Returns `true` strictly when `cand` is an unambiguous CoreX scalar primitive or compound type sigil
 /// (`&T`, `&mut T`, `*T`, `*mut T`, `[T; N]`, `Name[Arg]`, `T?`, `T!E`, `fn(…)`), never matching
-/// plain capitalized English prose words like `Note`, `Warning`, or `Add`.
+/// plain capitalized English prose words like `Note`, `Warning`, `Empty?`, or `Ready?`.
 fn isUnambiguousCorexTypeSyntax(cand: []const u8) bool {
+    return isUnambiguousCorexTypeSyntaxWithContext(cand, null);
+}
+
+/// Evaluates `isUnambiguousCorexTypeSyntax` while verifying capitalized `<Atom>` identifiers inside
+/// `<Atom>?` and `<Atom>!<Atom>` against built-in types, generic parameters, and in-scope `TYPE_ONLY` symbols.
+fn isUnambiguousCorexTypeSyntaxWithContext(
+    cand: []const u8,
+    type_ctx_opt: ?DocTypeResolutionContext,
+) bool {
     const trimmed = std.mem.trim(u8, cand, " \t");
     if (trimmed.len == 0 or trimmed.len > 64) return false;
     if (LOWERCASE_SCALAR_PRIM_SET.has(trimmed)) return true;
 
-    if (std.mem.startsWith(u8, trimmed, "&mut ")) return isPlausibleInnerTypeAtom(trimmed[5..]);
-    if (std.mem.startsWith(u8, trimmed, "&out ")) return isPlausibleInnerTypeAtom(trimmed[5..]);
-    if (std.mem.startsWith(u8, trimmed, "&") and trimmed.len > 1 and trimmed[1] != '&') {
-        return isPlausibleInnerTypeAtom(trimmed[1..]);
+    if (std.mem.startsWith(u8, trimmed, "&mut ")) {
+        return isPlausibleInnerTypeAtom(trimmed[5..], type_ctx_opt);
     }
-    if (std.mem.startsWith(u8, trimmed, "*mut ")) return isPlausibleInnerTypeAtom(trimmed[5..]);
+    if (std.mem.startsWith(u8, trimmed, "&out ")) {
+        return isPlausibleInnerTypeAtom(trimmed[5..], type_ctx_opt);
+    }
+    if (std.mem.startsWith(u8, trimmed, "&") and trimmed.len > 1 and trimmed[1] != '&') {
+        return isPlausibleInnerTypeAtom(trimmed[1..], type_ctx_opt);
+    }
+    if (std.mem.startsWith(u8, trimmed, "*mut ")) {
+        return isPlausibleInnerTypeAtom(trimmed[5..], type_ctx_opt);
+    }
     if (std.mem.startsWith(u8, trimmed, "*") and trimmed.len > 1) {
-        return isPlausibleInnerTypeAtom(trimmed[1..]);
+        return isPlausibleInnerTypeAtom(trimmed[1..], type_ctx_opt);
     }
     if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']' and trimmed.len >= 4) {
         // Bare `[T]` in `/|` is an `ADR-27B` intra-doc symbol link (`&[T]` matches `&` above); only `[T; N]` is a type:
         const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t");
         const semi_pos = std.mem.indexOfScalar(u8, inner, ';') orelse return false;
-        return isPlausibleInnerTypeAtom(inner[0..semi_pos]);
+        return isPlausibleInnerTypeAtom(inner[0..semi_pos], type_ctx_opt);
     }
     if (std.mem.startsWith(u8, trimmed, "fn(") and std.mem.indexOfScalar(u8, trimmed, ')') != null) {
         return true;
     }
     if (trimmed[trimmed.len - 1] == '?' and trimmed.len >= 2) {
-        return isPlausibleInnerTypeAtom(trimmed[0 .. trimmed.len - 1]);
+        return isVerifiedPostfixOrResultTypeAtom(trimmed[0 .. trimmed.len - 1], type_ctx_opt);
     }
-    if (std.mem.indexOfScalar(u8, trimmed, '!')) |bang_pos| {
+    if (findTopLevelBangIndex(trimmed)) |bang_pos| {
         if (bang_pos > 0 and bang_pos + 1 < trimmed.len) {
-            return isPlausibleInnerTypeAtom(trimmed[0..bang_pos]) and
-                isPlausibleInnerTypeAtom(trimmed[bang_pos + 1 ..]);
+            return isVerifiedPostfixOrResultTypeAtom(trimmed[0..bang_pos], type_ctx_opt) and
+                isVerifiedPostfixOrResultTypeAtom(trimmed[bang_pos + 1 ..], type_ctx_opt);
         }
     }
     if (std.mem.indexOfScalar(u8, trimmed, '[')) |open_br| {
@@ -1031,8 +1088,28 @@ fn isUnambiguousCorexTypeSyntax(cand: []const u8) bool {
     return false;
 }
 
-/// Returns `true` if `atom_raw` looks like a valid CoreX type atom inside a compound sigil (`&T`, `[T]`, `T?`).
-fn isPlausibleInnerTypeAtom(atom_raw: []const u8) bool {
+/// Finds a top-level `'!'` separator inside `text` outside `[]` and `()` (`null` for `!=` or absent `'!'`).
+fn findTopLevelBangIndex(text: []const u8) ?usize {
+    var bracket_depth: u32 = 0;
+    var paren_depth: u32 = 0;
+    for (text, 0..) |byte_val, idx| {
+        switch (byte_val) {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -|= 1,
+            '(' => paren_depth += 1,
+            ')' => paren_depth -|= 1,
+            '!' => if (bracket_depth == 0 and paren_depth == 0) {
+                if (idx + 1 < text.len and text[idx + 1] == '=') continue;
+                return idx;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Returns `true` if `atom_raw` looks like a valid CoreX type atom inside `&T`, `*T`, or `[T; N]`.
+fn isPlausibleInnerTypeAtom(atom_raw: []const u8, type_ctx_opt: ?DocTypeResolutionContext) bool {
     const atom = std.mem.trim(u8, atom_raw, " \t()");
     if (atom.len == 0) return false;
     if (LOWERCASE_SCALAR_PRIM_SET.has(atom)) return true;
@@ -1041,11 +1118,181 @@ fn isPlausibleInnerTypeAtom(atom_raw: []const u8) bool {
     if (atom.len >= 3 and atom[0] == '[' and atom[atom.len - 1] == ']') {
         const slice_inner = std.mem.trim(u8, atom[1 .. atom.len - 1], " \t");
         if (std.mem.indexOfScalar(u8, slice_inner, ';')) |semi_pos| {
-            return isPlausibleInnerTypeAtom(slice_inner[0..semi_pos]);
+            return isPlausibleInnerTypeAtom(slice_inner[0..semi_pos], type_ctx_opt);
         }
-        return isPlausibleInnerTypeAtom(slice_inner);
+        return isPlausibleInnerTypeAtom(slice_inner, type_ctx_opt);
     }
-    return isUnambiguousCorexTypeSyntax(atom);
+    return isUnambiguousCorexTypeSyntaxWithContext(atom, type_ctx_opt);
+}
+
+/// Verifies an `<Atom>` operand of `<Atom>?` or `<Atom>!<Atom>`, rejecting unresolved capitalized prose words
+/// (`Empty?`, `Ready?`) unless `<Atom>` resolves to an actual primitive, built-in type/group, generic parameter,
+/// or in-scope `TYPE_ONLY` symbol.
+fn isVerifiedPostfixOrResultTypeAtom(atom_raw: []const u8, type_ctx_opt: ?DocTypeResolutionContext) bool {
+    const atom = std.mem.trim(u8, atom_raw, " \t()");
+    if (atom.len == 0) return false;
+    if (LOWERCASE_SCALAR_PRIM_SET.has(atom)) return true;
+    if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.has(atom)) return true;
+    if (isTypeIdentSpelling(atom)) {
+        return isVerifiedInScopeTypeIdent(atom, type_ctx_opt);
+    }
+    if (atom.len >= 4 and atom[0] == '[' and atom[atom.len - 1] == ']') {
+        const slice_inner = std.mem.trim(u8, atom[1 .. atom.len - 1], " \t");
+        const semi_pos = std.mem.indexOfScalar(u8, slice_inner, ';') orelse return false;
+        return isPlausibleInnerTypeAtom(slice_inner[0..semi_pos], type_ctx_opt);
+    }
+    return isUnambiguousCorexTypeSyntaxWithContext(atom, type_ctx_opt);
+}
+
+/// Checks whether capitalized identifier or dotted path `ident_path` resolves to a built-in type/group,
+/// generic parameter on the item or container, or in-scope `TYPE_ONLY` declaration.
+fn isVerifiedInScopeTypeIdent(
+    ident_path: []const u8,
+    type_ctx_opt: ?DocTypeResolutionContext,
+) bool {
+    if (ident_path.len == 0) return false;
+    if (LOWERCASE_SCALAR_PRIM_SET.has(ident_path)) return true;
+    if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.has(ident_path)) return true;
+    if (std.mem.eql(u8, ident_path, "Option") or std.mem.eql(u8, ident_path, "Result")) return true;
+    for (symbol_resolver.BUILTIN_TRAIT_NAMES) |trait_name| {
+        if (std.mem.eql(u8, ident_path, trait_name)) return true;
+    }
+
+    const type_ctx = type_ctx_opt orelse return false;
+
+    if (std.mem.indexOfScalar(u8, ident_path, '.') == null) {
+        if (std.mem.eql(u8, ident_path, "Self")) {
+            const item_is_cont = !type_ctx.item_cst.isNone() and
+                type_ctx.item_cst.asInt() < type_ctx.syntax_ctx.cst_arena.countNodes() and
+                isContainerCstKind(type_ctx.syntax_ctx.cst_arena.getNode(type_ctx.item_cst).kind);
+            return item_is_cont or
+                !type_ctx.enclosing_nominal_sym_idx.isNone() or
+                !type_ctx.enclosing_container_cst.isNone();
+        }
+        if (type_ctx.cst_sig_order.findGenericIndex(ident_path) != null) return true;
+        if (!type_ctx.item_sym_idx.isNone() and type_ctx.item_sym_idx.asInt() < type_ctx.sym_table.countSymbols()) {
+            for (type_ctx.sym_table.getGenericParamSpecs(type_ctx.item_sym_idx)) |gp| {
+                if (std.mem.eql(u8, gp.name_text, ident_path)) return true;
+            }
+        }
+        if (!type_ctx.enclosing_nominal_sym_idx.isNone() and
+            type_ctx.enclosing_nominal_sym_idx.asInt() < type_ctx.sym_table.countSymbols())
+        {
+            for (type_ctx.sym_table.getGenericParamSpecs(type_ctx.enclosing_nominal_sym_idx)) |gp| {
+                if (std.mem.eql(u8, gp.name_text, ident_path)) return true;
+            }
+        }
+        if (findGenericParamInItemCst(
+            type_ctx.syntax_ctx.source,
+            type_ctx.syntax_ctx.file_id,
+            type_ctx.syntax_ctx.token_buffer,
+            type_ctx.syntax_ctx.cst_arena,
+            type_ctx.enclosing_container_cst,
+            ident_path,
+        ) != null) {
+            return true;
+        }
+
+        if (type_ctx.interner.lookup(ident_path)) |sym_id| {
+            if (!type_ctx.module_scope.isNone()) {
+                switch (type_ctx.sym_table.lookupLexical(
+                    type_ctx.module_scope,
+                    sym_id,
+                    NamespaceMask.TYPE_ONLY,
+                )) {
+                    .found => |found_idx| {
+                        const unwrapped = type_ctx.sym_table.unwrapAliasSymbolIdx(found_idx);
+                        if (!unwrapped.isNone() and unwrapped.asInt() < type_ctx.sym_table.countSymbols()) {
+                            const target_sym = type_ctx.sym_table.getSymbol(unwrapped).*;
+                            if (!target_sym.flags.is_attribute_schema) return true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (!type_ctx.sym_table.cx_prelude_scope.isNone() and
+                !type_ctx.sym_table.isCoreKernelFile(type_ctx.syntax_ctx.file_id))
+            {
+                const cx_found = type_ctx.sym_table.lookupInScopeDirect(
+                    type_ctx.sym_table.cx_prelude_scope,
+                    sym_id,
+                    NamespaceMask.TYPE_ONLY,
+                );
+                if (!cx_found.isNone() and type_ctx.sym_table.getSymbol(cx_found).visibility == .public) {
+                    return true;
+                }
+            }
+            if (!type_ctx.sym_table.prelude_scope.isNone()) {
+                const prel_found = type_ctx.sym_table.lookupInScopeDirect(
+                    type_ctx.sym_table.prelude_scope,
+                    sym_id,
+                    NamespaceMask.TYPE_ONLY,
+                );
+                if (!prel_found.isNone()) {
+                    const prel_sym = type_ctx.sym_table.getSymbol(type_ctx.sym_table.unwrapAliasSymbolIdx(prel_found)).*;
+                    if (!prel_sym.flags.is_attribute_schema) return true;
+                }
+            }
+        }
+
+        if (findMatchingCstDeclarationInSubtree(
+            type_ctx.syntax_ctx.source,
+            type_ctx.syntax_ctx.file_id,
+            type_ctx.syntax_ctx.token_buffer,
+            type_ctx.syntax_ctx.cst_arena,
+            .none,
+            true,
+            ident_path,
+        )) |cst_hit| {
+            if (!cst_hit.cst_node.isNone() and cst_hit.cst_node.asInt() < type_ctx.syntax_ctx.cst_arena.countNodes()) {
+                switch (type_ctx.syntax_ctx.cst_arena.getNode(cst_hit.cst_node).kind) {
+                    .struct_item,
+                    .enum_item,
+                    .union_item,
+                    .bit_field_item,
+                    .trait_item,
+                    .type_alias_item,
+                    => return true,
+                    else => {},
+                }
+            }
+        }
+        return false;
+    }
+
+    // Dotted `Mod.Type` path: walk module qualifiers from `module_scope` and verify final segment in `TYPE_ONLY`:
+    if (type_ctx.module_scope.isNone()) return false;
+    var cur_scope = type_ctx.module_scope;
+    var seg_it = std.mem.splitScalar(u8, ident_path, '.');
+    while (seg_it.next()) |seg_text| {
+        if (seg_text.len == 0 or cur_scope.isNone()) return false;
+        const seg_id = type_ctx.interner.lookup(seg_text) orelse return false;
+        if (seg_it.peek() != null) {
+            const mod_idx = type_ctx.sym_table.unwrapAliasSymbolIdx(
+                type_ctx.sym_table.lookupInScopeDirect(cur_scope, seg_id, NamespaceMask.ALL),
+            );
+            if (mod_idx.isNone() or mod_idx.asInt() >= type_ctx.sym_table.countSymbols()) return false;
+            const mod_sym = type_ctx.sym_table.getSymbol(mod_idx).*;
+            if (mod_sym.target_scope.isNone()) return false;
+            if (mod_sym.target_scope.asInt() < type_ctx.sym_table.scope_arena.countScopes()) {
+                const mod_fid = type_ctx.sym_table.scope_arena.getScope(mod_sym.target_scope).file_id;
+                ensureExternalSignaturesWarm(type_ctx.syntax_ctx.compiler_db, type_ctx.syntax_ctx.file_id, mod_fid);
+                cur_scope = if (mod_sym.kind == .module_sym and !mod_fid.isNone())
+                    (type_ctx.sym_table.file_module_scopes.get(mod_fid.asInt()) orelse mod_sym.target_scope)
+                else
+                    mod_sym.target_scope;
+            } else {
+                return false;
+            }
+        } else {
+            const leaf_idx = type_ctx.sym_table.unwrapAliasSymbolIdx(
+                type_ctx.sym_table.lookupInScopeDirect(cur_scope, seg_id, NamespaceMask.TYPE_ONLY),
+            );
+            if (leaf_idx.isNone() or leaf_idx.asInt() >= type_ctx.sym_table.countSymbols()) return false;
+            return !type_ctx.sym_table.getSymbol(leaf_idx).flags.is_attribute_schema;
+        }
+    }
+    return false;
 }
 
 /// Returns `true` if `ident` starts with an ASCII uppercase letter and contains only `[A-Za-z0-9_.]`.
@@ -1057,16 +1304,92 @@ fn isTypeIdentSpelling(ident: []const u8) bool {
     return true;
 }
 
-/// Detects a redundant post-sigil type annotation (`: x: <T> - desc` or `=> <T>: desc`),
-/// returning `(type_span_start, trim_after_sep_end, matched_type_slice)` only when verified against the item's
-/// written/resolved type or unambiguous CoreX type syntax.
+/// Strips a single outer `` `…` `` backtick wrapper from `text` when no inner backtick exists.
+fn stripOptionalSingleOuterBackticks(text: []const u8) []const u8 {
+    if (text.len >= 3 and text[0] == '`' and text[text.len - 1] == '`' and
+        std.mem.indexOfScalar(u8, text[1 .. text.len - 1], '`') == null)
+    {
+        return std.mem.trim(u8, text[1 .. text.len - 1], " \t");
+    }
+    return text;
+}
+
+/// Splits an optional top-level `= <default>` suffix from `cand` outside `[]`, `()`, `{}`, and quotes.
+fn splitTypeCandidateDefaultSuffix(cand: []const u8) struct {
+    type_part: []const u8,
+    default_part: []const u8,
+    has_default_eq: bool,
+} {
+    var bracket_depth: u32 = 0;
+    var paren_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var in_double_quote = false;
+    var in_single_quote = false;
+
+    var idx: usize = 0;
+    while (idx < cand.len) : (idx += 1) {
+        const ch_val = cand[idx];
+        if (in_double_quote) {
+            if (ch_val == '\\' and idx + 1 < cand.len) {
+                idx += 1;
+            } else if (ch_val == '"') {
+                in_double_quote = false;
+            }
+            continue;
+        }
+        if (in_single_quote) {
+            if (ch_val == '\\' and idx + 1 < cand.len) {
+                idx += 1;
+            } else if (ch_val == '\'') {
+                in_single_quote = false;
+            }
+            continue;
+        }
+        switch (ch_val) {
+            '"' => in_double_quote = true,
+            '\'' => in_single_quote = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -|= 1,
+            '(' => paren_depth += 1,
+            ')' => paren_depth -|= 1,
+            '{' => brace_depth += 1,
+            '}' => brace_depth -|= 1,
+            '=' => if (bracket_depth == 0 and paren_depth == 0 and brace_depth == 0) {
+                const prev_is_op = idx > 0 and
+                    (cand[idx - 1] == '=' or cand[idx - 1] == '!' or
+                        cand[idx - 1] == '<' or cand[idx - 1] == '>');
+                const next_is_op = idx + 1 < cand.len and
+                    (cand[idx + 1] == '=' or cand[idx + 1] == '>');
+                if (!prev_is_op and !next_is_op) {
+                    return .{
+                        .type_part = std.mem.trim(u8, cand[0..idx], " \t"),
+                        .default_part = std.mem.trim(u8, cand[idx + 1 ..], " \t"),
+                        .has_default_eq = true,
+                    };
+                }
+            },
+            else => {},
+        }
+    }
+    return .{
+        .type_part = cand,
+        .default_part = "",
+        .has_default_eq = false,
+    };
+}
+
+/// Detects a redundant post-sigil type or default-value annotation (`: x: <T> [= def] - desc`,
+/// `: x: = def - desc`, or `=> <T>: desc`), returning `(type_span_start, trim_after_sep_end, matched_type_slice)`
+/// only when verified against the item's written/resolved type or unambiguous CoreX type syntax.
 fn detectPostSigilRedundantType(
     source: []const u8,
     line_zero: doc_ast.DocLineSpan,
     entry: doc_ast.DocEntry,
+    is_param_entry: bool,
     written_cst_type: []const u8,
     resolved_formatted_type: []const u8,
     alt_resolved_formatted_type: []const u8,
+    type_ctx_opt: ?DocTypeResolutionContext,
 ) ?struct {
     type_start_byte: u32,
     trim_end_byte: u32,
@@ -1085,7 +1408,7 @@ fn detectPostSigilRedundantType(
     var sep_byte_len: usize = 0;
 
     var scan_i: usize = 0;
-    while (scan_i < rest.len and scan_i <= 72) : (scan_i += 1) {
+    while (scan_i < rest.len and scan_i <= 96) : (scan_i += 1) {
         const ch_val = rest[scan_i];
         if (ch_val == '`') {
             in_tick = !in_tick;
@@ -1125,19 +1448,34 @@ fn detectPostSigilRedundantType(
 
     const raw_cand = std.mem.trim(u8, rest[0..sep_pos], " \t");
     if (raw_cand.len == 0) return null;
-    const stripped_cand = if (raw_cand.len >= 3 and raw_cand[0] == '`' and raw_cand[raw_cand.len - 1] == '`' and
-        std.mem.indexOfScalar(u8, raw_cand[1 .. raw_cand.len - 1], '`') == null)
-        std.mem.trim(u8, raw_cand[1 .. raw_cand.len - 1], " \t")
-    else
-        raw_cand;
+    const stripped_cand = stripOptionalSingleOuterBackticks(raw_cand);
     if (stripped_cand.len == 0) return null;
 
-    const matches_written = written_cst_type.len > 0 and eqlTypeSpellingNormalized(stripped_cand, written_cst_type);
+    const split_def = splitTypeCandidateDefaultSuffix(stripped_cand);
+    if (split_def.has_default_eq) {
+        if (split_def.default_part.len == 0 or split_def.default_part.len > 48) return null;
+        if (split_def.type_part.len == 0) {
+            if (!is_param_entry) return null;
+            return .{
+                .type_start_byte = @intCast(desc_start),
+                .trim_end_byte = @intCast(after_sep),
+                .matched_type_text = stripped_cand,
+            };
+        }
+    }
+
+    const type_cand = if (split_def.has_default_eq)
+        stripOptionalSingleOuterBackticks(split_def.type_part)
+    else
+        stripped_cand;
+    if (type_cand.len == 0) return null;
+
+    const matches_written = written_cst_type.len > 0 and eqlTypeSpellingNormalized(type_cand, written_cst_type);
     const matches_resolved = resolved_formatted_type.len > 0 and
-        eqlTypeSpellingNormalized(stripped_cand, resolved_formatted_type);
+        eqlTypeSpellingNormalized(type_cand, resolved_formatted_type);
     const matches_alt = alt_resolved_formatted_type.len > 0 and
-        eqlTypeSpellingNormalized(stripped_cand, alt_resolved_formatted_type);
-    const matches_syntax = isUnambiguousCorexTypeSyntax(stripped_cand);
+        eqlTypeSpellingNormalized(type_cand, alt_resolved_formatted_type);
+    const matches_syntax = isUnambiguousCorexTypeSyntaxWithContext(type_cand, type_ctx_opt);
 
     if (!matches_written and !matches_resolved and !matches_alt and !matches_syntax) return null;
 
@@ -1827,12 +2165,17 @@ fn stepDocLinkMemberSegments(
     for (rem_segments) |seg_name| {
         if (seg_name.len == 0) return null;
 
-        if (cur.kind == .builtin_primitive_or_group and !cur.type_id.isError()) {
-            cur = resolveBuiltinTypeMemberOrAssocConst(sym_table, interner, cur.type_id, seg_name) orelse return null;
-            if (!cur.target_file_id.isNone()) {
-                recordTouchedFile(sym_table.allocator, touched_files_out, syntax_ctx.file_id, cur.target_file_id);
+        if ((cur.kind == .builtin_primitive_or_group or
+            (cur.kind == .self_type and cur.sym_idx.isNone())) and !cur.type_id.isError())
+        {
+            if (resolveBuiltinTypeMemberOrAssocConst(sym_table, interner, cur.type_id, seg_name)) |prim_mem| {
+                cur = prim_mem;
+                if (!cur.target_file_id.isNone()) {
+                    recordTouchedFile(sym_table.allocator, touched_files_out, syntax_ctx.file_id, cur.target_file_id);
+                }
+                continue;
             }
-            continue;
+            if (cur.kind == .builtin_primitive_or_group) return null;
         }
 
         if (!cur.sym_idx.isNone() and cur.sym_idx.asInt() < sym_table.countSymbols()) {
@@ -1845,13 +2188,13 @@ fn stepDocLinkMemberSegments(
                 if (std.mem.eql(u8, cur_sym.name_text, "Option") and
                     (std.mem.eql(u8, seg_name, "Some") or std.mem.eql(u8, seg_name, "None")))
                 {
-                    cur = .{ .kind = .builtin_primitive_or_group, .sym_idx = cur_sym_idx };
+                    cur = .{ .kind = .builtin_primitive_or_group, .sym_idx = .none };
                     continue;
                 }
                 if (std.mem.eql(u8, cur_sym.name_text, "Result") and
                     (std.mem.eql(u8, seg_name, "Ok") or std.mem.eql(u8, seg_name, "Err")))
                 {
-                    cur = .{ .kind = .builtin_primitive_or_group, .sym_idx = cur_sym_idx };
+                    cur = .{ .kind = .builtin_primitive_or_group, .sym_idx = .none };
                     continue;
                 }
             }
@@ -1964,7 +2307,10 @@ fn stepDocLinkMemberSegments(
             continue;
         }
 
-        if (cur.kind == .inactive_cfg_cst and !cur.cst_node.isNone() and !cur.target_file_id.isNone()) {
+        if ((cur.kind == .inactive_cfg_cst or
+            (cur.kind == .self_type and cur.sym_idx.isNone())) and
+            !cur.cst_node.isNone() and !cur.target_file_id.isNone())
+        {
             const def_view = lookupFileSyntaxTriplet(syntax_ctx, cur.target_file_id) orelse return null;
             cur = findMatchingCstDeclarationInSubtree(
                 def_view.source,
@@ -2611,376 +2957,6 @@ inline fn isContainerCstKind(kind: CstNodeKind) bool {
     };
 }
 
-/// Internal 4-tier `[SymbolPath]` resolver accepting an explicit `enclosing_container_cst` for `@cfg`-inactive containers.
-fn resolveDocLinkTargetWithContainerCst(
-    sym_table: *SymbolTable,
-    type_pool: *const InternPool,
-    interner: *StringInterner,
-    syntax_ctx: DocSyntaxContext,
-    item_cst: CstNodeIndex,
-    item_sym_idx: SymbolIndex,
-    enclosing_container_cst: CstNodeIndex,
-    enclosing_nominal_sym_idx: SymbolIndex,
-    module_scope: ScopeId,
-    link_target: []const u8,
-    touched_files_out: ?*std.ArrayListUnmanaged(FileId),
-) ?DocResolvedTarget {
-    if (link_target.len == 0) return null;
-
-    // Slash module path (`[cx/fs.File]`, `[./fs.File]`, `[../ir.MirBody]`, `[cx/fs]`):
-    if (std.mem.indexOfScalar(u8, link_target, '/') != null) {
-        return resolveSlashModuleDocLink(
-            sym_table,
-            type_pool,
-            interner,
-            syntax_ctx,
-            link_target,
-            touched_files_out,
-        );
-    }
-
-    // Split `Seg0[.Seg1…]`:
-    var segs: [16][]const u8 = undefined;
-    var seg_count: usize = 0;
-    var seg_it = std.mem.splitScalar(u8, link_target, '.');
-    while (seg_it.next()) |piece| {
-        if (piece.len == 0 or seg_count >= segs.len) return null;
-        segs[seg_count] = piece;
-        seg_count += 1;
-    }
-    if (seg_count == 0) return null;
-    const seg0 = segs[0];
-    const rem_segs = segs[1..seg_count];
-
-    // Tier 1: Generic `TypeParams` on the item itself or its enclosing container (`[T]`, `[N]`):
-    if (seg_count == 1) {
-        if (!item_sym_idx.isNone() and item_sym_idx.asInt() < sym_table.countSymbols()) {
-            for (sym_table.getGenericParamSpecs(item_sym_idx)) |gp| {
-                if (std.mem.eql(u8, gp.name_text, seg0)) {
-                    const tp_span = findGenericParamInItemCst(
-                        syntax_ctx.source,
-                        syntax_ctx.file_id,
-                        syntax_ctx.token_buffer,
-                        syntax_ctx.cst_arena,
-                        item_cst,
-                        seg0,
-                    ) orelse sym_table.getSymbol(item_sym_idx).decl_span;
-                    return .{
-                        .kind = .type_param,
-                        .decl_span = tp_span,
-                        .target_file_id = syntax_ctx.file_id,
-                    };
-                }
-            }
-        }
-        if (findGenericParamInItemCst(
-            syntax_ctx.source,
-            syntax_ctx.file_id,
-            syntax_ctx.token_buffer,
-            syntax_ctx.cst_arena,
-            item_cst,
-            seg0,
-        )) |tp_span| {
-            return .{
-                .kind = .type_param,
-                .decl_span = tp_span,
-                .target_file_id = syntax_ctx.file_id,
-            };
-        }
-        if (!enclosing_nominal_sym_idx.isNone() and enclosing_nominal_sym_idx.asInt() < sym_table.countSymbols()) {
-            for (sym_table.getGenericParamSpecs(enclosing_nominal_sym_idx)) |gp| {
-                if (std.mem.eql(u8, gp.name_text, seg0)) {
-                    const tp_span = findGenericParamInItemCst(
-                        syntax_ctx.source,
-                        syntax_ctx.file_id,
-                        syntax_ctx.token_buffer,
-                        syntax_ctx.cst_arena,
-                        enclosing_container_cst,
-                        seg0,
-                    ) orelse sym_table.getSymbol(enclosing_nominal_sym_idx).decl_span;
-                    return .{
-                        .kind = .type_param,
-                        .decl_span = tp_span,
-                        .target_file_id = syntax_ctx.file_id,
-                    };
-                }
-            }
-        }
-        if (findGenericParamInItemCst(
-            syntax_ctx.source,
-            syntax_ctx.file_id,
-            syntax_ctx.token_buffer,
-            syntax_ctx.cst_arena,
-            enclosing_container_cst,
-            seg0,
-        )) |tp_span| {
-            return .{
-                .kind = .type_param,
-                .decl_span = tp_span,
-                .target_file_id = syntax_ctx.file_id,
-            };
-        }
-    }
-
-    // Tier 2: `Self` & Enclosing Container Members (`[Self]`, `[Self.alloc]`, `[field_name]`, `[VariantName]`):
-    const item_is_container = !item_sym_idx.isNone() and item_sym_idx.asInt() < sym_table.countSymbols() and
-        isContainerSymbolKind(sym_table.getSymbol(item_sym_idx).kind);
-    const item_cst_is_container = !item_cst.isNone() and item_cst.asInt() < syntax_ctx.cst_arena.countNodes() and
-        isContainerCstKind(syntax_ctx.cst_arena.getNode(item_cst).kind);
-
-    const active_container_sym: SymbolIndex = if (item_is_container) item_sym_idx else enclosing_nominal_sym_idx;
-    const active_container_cst: CstNodeIndex = if (item_cst_is_container) item_cst else enclosing_container_cst;
-
-    if (std.mem.eql(u8, seg0, "Self")) {
-        if (!active_container_sym.isNone() and active_container_sym.asInt() < sym_table.countSymbols()) {
-            const cont_sym = sym_table.getSymbol(active_container_sym).*;
-            recordTouchedFile(sym_table.allocator, touched_files_out, syntax_ctx.file_id, cont_sym.decl_span.file_id);
-            const self_base = DocResolvedTarget{
-                .kind = .self_type,
-                .sym_idx = active_container_sym,
-                .decl_span = cont_sym.decl_span,
-                .target_file_id = cont_sym.decl_span.file_id,
-                .target_scope = cont_sym.target_scope,
-                .type_id = cont_sym.type_id,
-                .cst_node = cont_sym.cst_node,
-            };
-            if (rem_segs.len == 0) return self_base;
-            if (stepDocLinkMemberSegments(
-                sym_table,
-                type_pool,
-                interner,
-                syntax_ctx,
-                self_base,
-                rem_segs,
-                touched_files_out,
-            )) |resolved_self_mem| {
-                return resolved_self_mem;
-            }
-        } else if (!active_container_cst.isNone()) {
-            const self_base = DocResolvedTarget{
-                .kind = .self_type,
-                .target_file_id = syntax_ctx.file_id,
-                .cst_node = active_container_cst,
-            };
-            if (rem_segs.len == 0) return self_base;
-            if (stepDocLinkMemberSegments(
-                sym_table,
-                type_pool,
-                interner,
-                syntax_ctx,
-                self_base,
-                rem_segs,
-                touched_files_out,
-            )) |resolved_self_mem| {
-                return resolved_self_mem;
-            }
-        }
-    } else if (!active_container_sym.isNone() or !active_container_cst.isNone()) {
-        var tier2_base: ?DocResolvedTarget = null;
-        if (!active_container_sym.isNone() and active_container_sym.asInt() < sym_table.countSymbols()) {
-            const cont_sym = sym_table.getSymbol(active_container_sym).*;
-            if (!cont_sym.target_scope.isNone()) {
-                if (interner.lookup(seg0)) |seg0_id| {
-                    const found_mem = sym_table.lookupInScopeDirect(cont_sym.target_scope, seg0_id, NamespaceMask.ALL);
-                    if (!found_mem.isNone()) {
-                        const unwrapped = sym_table.unwrapAliasSymbolIdx(found_mem);
-                        const mem_sym = sym_table.getSymbol(unwrapped).*;
-                        recordTouchedFile(
-                            sym_table.allocator,
-                            touched_files_out,
-                            syntax_ctx.file_id,
-                            mem_sym.decl_span.file_id,
-                        );
-                        tier2_base = .{
-                            .kind = .symbol,
-                            .sym_idx = unwrapped,
-                            .decl_span = mem_sym.decl_span,
-                            .target_file_id = mem_sym.decl_span.file_id,
-                            .target_scope = mem_sym.target_scope,
-                            .type_id = mem_sym.type_id,
-                            .cst_node = mem_sym.cst_node,
-                        };
-                    }
-                }
-            }
-        }
-        if (tier2_base == null and !active_container_cst.isNone()) {
-            tier2_base = findMatchingCstDeclarationInSubtree(
-                syntax_ctx.source,
-                syntax_ctx.file_id,
-                syntax_ctx.token_buffer,
-                syntax_ctx.cst_arena,
-                active_container_cst,
-                false,
-                seg0,
-            );
-        }
-        if (tier2_base) |base_val| {
-            if (rem_segs.len == 0) return base_val;
-            if (stepDocLinkMemberSegments(
-                sym_table,
-                type_pool,
-                interner,
-                syntax_ctx,
-                base_val,
-                rem_segs,
-                touched_files_out,
-            )) |resolved_mem| {
-                return resolved_mem;
-            }
-        }
-    }
-
-    // Tier 3: Current Module Scope (top-level siblings, `use` aliases, and `@cfg`-inactive CST siblings):
-    {
-        var tier3_base: ?DocResolvedTarget = null;
-        if (!module_scope.isNone()) {
-            if (interner.lookup(seg0)) |seg0_id| {
-                const found_mod_sym = sym_table.lookupInScopeDirect(module_scope, seg0_id, NamespaceMask.ALL);
-                if (!found_mod_sym.isNone()) {
-                    const unwrapped = sym_table.unwrapAliasSymbolIdx(found_mod_sym);
-                    const target_sym = sym_table.getSymbol(unwrapped).*;
-                    recordTouchedFile(
-                        sym_table.allocator,
-                        touched_files_out,
-                        syntax_ctx.file_id,
-                        target_sym.decl_span.file_id,
-                    );
-                    tier3_base = .{
-                        .kind = .symbol,
-                        .sym_idx = unwrapped,
-                        .decl_span = target_sym.decl_span,
-                        .target_file_id = target_sym.decl_span.file_id,
-                        .target_scope = target_sym.target_scope,
-                        .type_id = target_sym.type_id,
-                        .cst_node = target_sym.cst_node,
-                    };
-                }
-            }
-        }
-        if (tier3_base == null) {
-            tier3_base = findMatchingCstDeclarationInSubtree(
-                syntax_ctx.source,
-                syntax_ctx.file_id,
-                syntax_ctx.token_buffer,
-                syntax_ctx.cst_arena,
-                .none,
-                true,
-                seg0,
-            );
-        }
-        if (tier3_base) |base_val| {
-            if (rem_segs.len == 0) return base_val;
-            if (stepDocLinkMemberSegments(
-                sym_table,
-                type_pool,
-                interner,
-                syntax_ctx,
-                base_val,
-                rem_segs,
-                touched_files_out,
-            )) |resolved_mod| {
-                return resolved_mod;
-            }
-        }
-    }
-
-    // Tier 4: `cx` Standard Library Prelude & Built-In Primitives / Type Groups / Traits:
-    if (!sym_table.cx_prelude_scope.isNone() and !sym_table.isCoreKernelFile(syntax_ctx.file_id)) {
-        if (interner.lookup(seg0)) |seg0_id| {
-            const cx_found = sym_table.lookupInScopeDirect(sym_table.cx_prelude_scope, seg0_id, NamespaceMask.ALL);
-            if (!cx_found.isNone()) {
-                const unwrapped = sym_table.unwrapAliasSymbolIdx(cx_found);
-                const cx_sym = sym_table.getSymbol(unwrapped).*;
-                if (sym_table.getSymbol(cx_found).visibility == .public and cx_sym.kind != .module_sym) {
-                    recordTouchedFile(
-                        sym_table.allocator,
-                        touched_files_out,
-                        syntax_ctx.file_id,
-                        cx_sym.decl_span.file_id,
-                    );
-                    const base_cx = DocResolvedTarget{
-                        .kind = .symbol,
-                        .sym_idx = unwrapped,
-                        .decl_span = cx_sym.decl_span,
-                        .target_file_id = cx_sym.decl_span.file_id,
-                        .target_scope = cx_sym.target_scope,
-                        .type_id = cx_sym.type_id,
-                        .cst_node = cx_sym.cst_node,
-                    };
-                    if (rem_segs.len == 0) return base_cx;
-                    if (stepDocLinkMemberSegments(
-                        sym_table,
-                        type_pool,
-                        interner,
-                        syntax_ctx,
-                        base_cx,
-                        rem_segs,
-                        touched_files_out,
-                    )) |resolved_cx| {
-                        return resolved_cx;
-                    }
-                }
-            }
-        }
-    }
-
-    if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(seg0)) |builtin_tid| {
-        const prim_base = DocResolvedTarget{
-            .kind = .builtin_primitive_or_group,
-            .type_id = builtin_tid,
-        };
-        if (rem_segs.len == 0) return prim_base;
-        if (stepDocLinkMemberSegments(
-            sym_table,
-            type_pool,
-            interner,
-            syntax_ctx,
-            prim_base,
-            rem_segs,
-            touched_files_out,
-        )) |resolved_prim| {
-            return resolved_prim;
-        }
-    }
-
-    if (!sym_table.prelude_scope.isNone()) {
-        if (interner.lookup(seg0)) |seg0_id| {
-            const prel_found = sym_table.lookupInScopeDirect(sym_table.prelude_scope, seg0_id, NamespaceMask.ALL);
-            if (!prel_found.isNone()) {
-                const unwrapped = sym_table.unwrapAliasSymbolIdx(prel_found);
-                const prel_sym = sym_table.getSymbol(unwrapped).*;
-                if (!(prel_sym.flags.is_builtin and prel_sym.flags.is_attribute_schema) and
-                    !std.mem.eql(u8, seg0, "cx") and !std.mem.eql(u8, seg0, "core"))
-                {
-                    const prel_base = DocResolvedTarget{
-                        .kind = if (prel_sym.flags.is_builtin) .builtin_primitive_or_group else .symbol,
-                        .sym_idx = unwrapped,
-                        .decl_span = prel_sym.decl_span,
-                        .target_file_id = prel_sym.decl_span.file_id,
-                        .target_scope = prel_sym.target_scope,
-                        .type_id = prel_sym.type_id,
-                    };
-                    if (rem_segs.len == 0) return prel_base;
-                    if (stepDocLinkMemberSegments(
-                        sym_table,
-                        type_pool,
-                        interner,
-                        syntax_ctx,
-                        prel_base,
-                        rem_segs,
-                        touched_files_out,
-                    )) |resolved_prel| {
-                        return resolved_prel;
-                    }
-                }
-            }
-        }
-    }
-
-    return null;
-}
-
 // --------------- Standalone `W0419` Permutation ---------------
 
 /// Builds a standalone `W0419` `SuggestedFix` permuting `!` entries into `(outer_ord, inner_ord)` declaration
@@ -3264,6 +3240,7 @@ fn checkBlockDocLinks(
     pending_diags: *std.ArrayListUnmanaged(PendingBlockDiag),
     active_link_overlays: *std.ArrayListUnmanaged(doc_ast.LinkPatchOverlay),
     touched_files_out: *std.ArrayListUnmanaged(FileId),
+    inactive_cst_files_out: *std.ArrayListUnmanaged(FileId),
 ) !void {
     const start_l: usize = @min(@as(usize, block.first_link), parsed_doc_ast.links.items.len);
     const end_l: usize = @min(start_l + @as(usize, block.link_count), parsed_doc_ast.links.items.len);
@@ -3284,7 +3261,21 @@ fn checkBlockDocLinks(
             module_scope,
             target_text,
             touched_files_out,
-        ) != null) {
+        )) |resolved| {
+            if (resolved.kind == .inactive_cfg_cst and !resolved.target_file_id.isNone()) {
+                recordTouchedFile(
+                    scratch_alloc,
+                    touched_files_out,
+                    syntax_ctx.file_id,
+                    resolved.target_file_id,
+                );
+                recordTouchedFile(
+                    scratch_alloc,
+                    inactive_cst_files_out,
+                    syntax_ctx.file_id,
+                    resolved.target_file_id,
+                );
+            }
             continue;
         }
 
@@ -3521,28 +3512,31 @@ pub fn collectErrorEnumVariants(
         &collected,
     );
 
-    // Mark unqualified name collisions across wrapped sub-error enums:
+    // Mark unqualified name collisions across direct and wrapped sub-error enums in O(V):
     const items = collected.entries.items;
-    for (items, 0..) |*entry_ptr, i| {
-        if (entry_ptr.is_direct) {
-            entry_ptr.is_unambiguous_unqualified = true;
-            continue;
-        }
-        var has_collision = false;
-        for (items, 0..) |other_item, j| {
-            if (i == j) continue;
-            if (std.mem.eql(u8, other_item.variant_name, entry_ptr.variant_name)) {
-                has_collision = true;
-                break;
+    if (items.len > 0) {
+        var variant_freq: std.StringHashMapUnmanaged(u32) = .empty;
+        defer variant_freq.deinit(allocator);
+        try variant_freq.ensureTotalCapacity(allocator, @intCast(items.len));
+        for (items) |entry_item| {
+            const gop = try variant_freq.getOrPut(allocator, entry_item.variant_name);
+            if (gop.found_existing) {
+                gop.value_ptr.* +|= 1;
+            } else {
+                gop.value_ptr.* = 1;
             }
         }
-        entry_ptr.is_unambiguous_unqualified = !has_collision;
+        for (items) |*entry_ptr| {
+            entry_ptr.is_unambiguous_unqualified = entry_ptr.is_direct or
+                (variant_freq.get(entry_ptr.variant_name) orelse 0) <= 1;
+        }
     }
     return collected;
 }
 
-/// Resolves `! Variant:` or `! Outer.Inner:` against `collected` (detecting redundant `OuterEnum.` prefixes for `W0214`).
-pub fn resolveDocErrorVariantPath(
+/// Matches a direct, qualified `@from` (`Wrapper.SubVariant`), or unambiguous unqualified `@from` error path
+/// against `collected` without stripping any leading `outer_enum_name` prefix.
+fn resolveDocErrorVariantPathDirect(
     collected: *const CollectedErrorVariants,
     variant_path: []const u8,
 ) ?ResolvedErrorVariant {
@@ -3553,7 +3547,6 @@ pub fn resolveDocErrorVariantPath(
         const leaf_part = variant_path[last_dot + 1 ..];
         if (prefix_part.len == 0 or leaf_part.len == 0) return null;
 
-        // [1] Match qualified `@from` / `@derive(From)` nested error variant `! Wrapper.SubVariant:`:
         for (collected.entries.items, 0..) |entry_item, idx| {
             if (!entry_item.is_direct and
                 std.mem.eql(u8, entry_item.outer_name, prefix_part) and
@@ -3569,29 +3562,9 @@ pub fn resolveDocErrorVariantPath(
                 };
             }
         }
-
-        // [2] Redundant outer error enum prefix `! ParseIntError.Empty:` -> `! Empty:`:
-        if (collected.outer_enum_name.len > 0 and
-            !collected.has_literal_self_named_variant and
-            std.mem.eql(u8, prefix_part, collected.outer_enum_name))
-        {
-            for (collected.entries.items, 0..) |entry_item, idx| {
-                if (entry_item.is_direct and std.mem.eql(u8, entry_item.variant_name, leaf_part)) {
-                    return .{
-                        .entry_index = idx,
-                        .sym_idx = entry_item.sym_idx,
-                        .decl_span = entry_item.decl_span,
-                        .order_key = entry_item.orderKey(),
-                        .canonical_name = entry_item.variant_name,
-                        .is_redundant_outer_prefix = true,
-                    };
-                }
-            }
-        }
         return null;
     }
 
-    // Unqualified `! Variant:`: direct variants of `E` take priority, followed by unambiguous `@from` variants:
     for (collected.entries.items, 0..) |entry_item, idx| {
         if (entry_item.is_direct and std.mem.eql(u8, entry_item.variant_name, variant_path)) {
             return .{
@@ -3619,6 +3592,458 @@ pub fn resolveDocErrorVariantPath(
             };
         }
     }
+    return null;
+}
+
+/// Resolves `! Variant:` or `! Outer.Inner:` against `collected` (detecting redundant `OuterEnum.` prefixes
+/// on both direct variants and transitive `@from` chains like `! CliError.Io.PermissionDenied:` for `W0214`).
+pub fn resolveDocErrorVariantPath(
+    collected: *const CollectedErrorVariants,
+    variant_path: []const u8,
+) ?ResolvedErrorVariant {
+    if (variant_path.len == 0) return null;
+
+    if (resolveDocErrorVariantPathDirect(collected, variant_path)) |direct_hit| {
+        return direct_hit;
+    }
+
+    if (collected.outer_enum_name.len > 0 and
+        !collected.has_literal_self_named_variant and
+        variant_path.len > collected.outer_enum_name.len + 1 and
+        std.mem.startsWith(u8, variant_path, collected.outer_enum_name) and
+        variant_path[collected.outer_enum_name.len] == '.')
+    {
+        const remainder = variant_path[collected.outer_enum_name.len + 1 ..];
+        if (resolveDocErrorVariantPathDirect(collected, remainder)) |stripped_hit| {
+            return .{
+                .entry_index = stripped_hit.entry_index,
+                .sym_idx = stripped_hit.sym_idx,
+                .decl_span = stripped_hit.decl_span,
+                .order_key = stripped_hit.order_key,
+                .canonical_name = remainder,
+                .is_redundant_outer_prefix = true,
+            };
+        }
+    }
+    return null;
+}
+
+/// Resolves an intra-doc `[SymbolPath]` across the 4-tier priority hierarchy (`TypeParams` -> `Self`/Container ->
+/// Module/`use`/`@cfg`-inactive CST -> `cx` Prelude & Primitives), accepting an explicit `enclosing_container_cst`
+/// for primitive `impl`, multi-target `impl T1 | T2`, and `@cfg`-inactive containers.
+pub fn resolveDocLinkTargetWithContainerCst(
+    sym_table: *SymbolTable,
+    type_pool: *const InternPool,
+    interner: *StringInterner,
+    syntax_ctx: DocSyntaxContext,
+    item_cst: CstNodeIndex,
+    item_sym_idx: SymbolIndex,
+    enclosing_container_cst: CstNodeIndex,
+    enclosing_nominal_sym_idx: SymbolIndex,
+    module_scope: ScopeId,
+    link_target: []const u8,
+    touched_files_out: ?*std.ArrayListUnmanaged(FileId),
+) ?DocResolvedTarget {
+    if (link_target.len == 0) return null;
+
+    // Slash module path (`[cx/fs.File]`, `[./fs.File]`, `[../ir.MirBody]`, `[cx/fs]`):
+    if (std.mem.indexOfScalar(u8, link_target, '/') != null) {
+        return resolveSlashModuleDocLink(
+            sym_table,
+            type_pool,
+            interner,
+            syntax_ctx,
+            link_target,
+            touched_files_out,
+        );
+    }
+
+    // Split `Seg0[.Seg1…]`:
+    var segs: [16][]const u8 = undefined;
+    var seg_count: usize = 0;
+    var seg_it = std.mem.splitScalar(u8, link_target, '.');
+    while (seg_it.next()) |piece| {
+        if (piece.len == 0 or seg_count >= segs.len) return null;
+        segs[seg_count] = piece;
+        seg_count += 1;
+    }
+    if (seg_count == 0) return null;
+    const seg0 = segs[0];
+    const rem_segs = segs[1..seg_count];
+
+    // Tier 1: Generic `TypeParams` on the item itself or its enclosing container (`[T]`, `[N]`):
+    if (seg_count == 1) {
+        if (!item_sym_idx.isNone() and item_sym_idx.asInt() < sym_table.countSymbols()) {
+            for (sym_table.getGenericParamSpecs(item_sym_idx)) |gp| {
+                if (std.mem.eql(u8, gp.name_text, seg0)) {
+                    const tp_span = findGenericParamInItemCst(
+                        syntax_ctx.source,
+                        syntax_ctx.file_id,
+                        syntax_ctx.token_buffer,
+                        syntax_ctx.cst_arena,
+                        item_cst,
+                        seg0,
+                    ) orelse sym_table.getSymbol(item_sym_idx).decl_span;
+                    return .{
+                        .kind = .type_param,
+                        .decl_span = tp_span,
+                        .target_file_id = syntax_ctx.file_id,
+                    };
+                }
+            }
+        }
+        if (findGenericParamInItemCst(
+            syntax_ctx.source,
+            syntax_ctx.file_id,
+            syntax_ctx.token_buffer,
+            syntax_ctx.cst_arena,
+            item_cst,
+            seg0,
+        )) |tp_span| {
+            return .{
+                .kind = .type_param,
+                .decl_span = tp_span,
+                .target_file_id = syntax_ctx.file_id,
+            };
+        }
+        if (!enclosing_nominal_sym_idx.isNone() and enclosing_nominal_sym_idx.asInt() < sym_table.countSymbols()) {
+            for (sym_table.getGenericParamSpecs(enclosing_nominal_sym_idx)) |gp| {
+                if (std.mem.eql(u8, gp.name_text, seg0)) {
+                    const tp_span = findGenericParamInItemCst(
+                        syntax_ctx.source,
+                        syntax_ctx.file_id,
+                        syntax_ctx.token_buffer,
+                        syntax_ctx.cst_arena,
+                        enclosing_container_cst,
+                        seg0,
+                    ) orelse sym_table.getSymbol(enclosing_nominal_sym_idx).decl_span;
+                    return .{
+                        .kind = .type_param,
+                        .decl_span = tp_span,
+                        .target_file_id = syntax_ctx.file_id,
+                    };
+                }
+            }
+        }
+        if (findGenericParamInItemCst(
+            syntax_ctx.source,
+            syntax_ctx.file_id,
+            syntax_ctx.token_buffer,
+            syntax_ctx.cst_arena,
+            enclosing_container_cst,
+            seg0,
+        )) |tp_span| {
+            return .{
+                .kind = .type_param,
+                .decl_span = tp_span,
+                .target_file_id = syntax_ctx.file_id,
+            };
+        }
+    }
+
+    // Tier 2: `Self` & Enclosing Container Members (`[Self]`, `[Self.alloc]`, `[field_name]`, `[VariantName]`):
+    const item_is_container = !item_sym_idx.isNone() and item_sym_idx.asInt() < sym_table.countSymbols() and
+        isContainerSymbolKind(sym_table.getSymbol(item_sym_idx).kind);
+    const item_cst_is_container = !item_cst.isNone() and item_cst.asInt() < syntax_ctx.cst_arena.countNodes() and
+        isContainerCstKind(syntax_ctx.cst_arena.getNode(item_cst).kind);
+
+    const active_container_sym: SymbolIndex = if (item_is_container) item_sym_idx else enclosing_nominal_sym_idx;
+    const active_container_cst: CstNodeIndex = if (item_cst_is_container) item_cst else enclosing_container_cst;
+
+    if (std.mem.eql(u8, seg0, "Self")) {
+        if (!active_container_sym.isNone() and active_container_sym.asInt() < sym_table.countSymbols()) {
+            const cont_sym = sym_table.getSymbol(active_container_sym).*;
+            recordTouchedFile(sym_table.allocator, touched_files_out, syntax_ctx.file_id, cont_sym.decl_span.file_id);
+            const self_base = DocResolvedTarget{
+                .kind = .self_type,
+                .sym_idx = active_container_sym,
+                .decl_span = cont_sym.decl_span,
+                .target_file_id = cont_sym.decl_span.file_id,
+                .target_scope = cont_sym.target_scope,
+                .type_id = cont_sym.type_id,
+                .cst_node = cont_sym.cst_node,
+            };
+            if (rem_segs.len == 0) return self_base;
+            if (stepDocLinkMemberSegments(
+                sym_table,
+                type_pool,
+                interner,
+                syntax_ctx,
+                self_base,
+                rem_segs,
+                touched_files_out,
+            )) |resolved_self_mem| {
+                return resolved_self_mem;
+            }
+        } else if (!active_container_cst.isNone() and
+            active_container_cst.asInt() < syntax_ctx.cst_arena.countNodes())
+        {
+            const cont_rec = syntax_ctx.cst_arena.getNode(active_container_cst);
+            const self_decl_span = if (!cont_rec.token.isNone() and
+                cont_rec.token.asInt() < syntax_ctx.token_buffer.countTokens())
+                syntax_ctx.token_buffer.getTokenSpan(syntax_ctx.file_id, cont_rec.token)
+            else
+                Span.ZERO;
+            var self_tid: TypeId = .err_ty;
+            if (cont_rec.kind == .impl_item) {
+                const impl_target_name = extractImplTargetTypeNameFromCst(
+                    syntax_ctx.source,
+                    syntax_ctx.token_buffer,
+                    syntax_ctx.cst_arena,
+                    active_container_cst,
+                );
+                if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(impl_target_name)) |prim_tid| {
+                    self_tid = prim_tid;
+                }
+            }
+            const self_base = DocResolvedTarget{
+                .kind = .self_type,
+                .decl_span = self_decl_span,
+                .target_file_id = syntax_ctx.file_id,
+                .type_id = self_tid,
+                .cst_node = active_container_cst,
+            };
+            if (rem_segs.len == 0) return self_base;
+            if (stepDocLinkMemberSegments(
+                sym_table,
+                type_pool,
+                interner,
+                syntax_ctx,
+                self_base,
+                rem_segs,
+                touched_files_out,
+            )) |resolved_self_mem| {
+                return resolved_self_mem;
+            }
+        }
+    } else if (!active_container_sym.isNone() or !active_container_cst.isNone()) {
+        var tier2_base: ?DocResolvedTarget = null;
+        if (!active_container_sym.isNone() and active_container_sym.asInt() < sym_table.countSymbols()) {
+            const cont_sym = sym_table.getSymbol(active_container_sym).*;
+            if (!cont_sym.target_scope.isNone()) {
+                if (interner.lookup(seg0)) |seg0_id| {
+                    const found_mem = sym_table.lookupInScopeDirect(cont_sym.target_scope, seg0_id, NamespaceMask.ALL);
+                    if (!found_mem.isNone()) {
+                        const unwrapped = sym_table.unwrapAliasSymbolIdx(found_mem);
+                        const mem_sym = sym_table.getSymbol(unwrapped).*;
+                        recordTouchedFile(
+                            sym_table.allocator,
+                            touched_files_out,
+                            syntax_ctx.file_id,
+                            mem_sym.decl_span.file_id,
+                        );
+                        tier2_base = .{
+                            .kind = .symbol,
+                            .sym_idx = unwrapped,
+                            .decl_span = mem_sym.decl_span,
+                            .target_file_id = mem_sym.decl_span.file_id,
+                            .target_scope = mem_sym.target_scope,
+                            .type_id = mem_sym.type_id,
+                            .cst_node = mem_sym.cst_node,
+                        };
+                    }
+                }
+            }
+        }
+        if (tier2_base == null and !active_container_cst.isNone() and
+            active_container_cst.asInt() < syntax_ctx.cst_arena.countNodes())
+        {
+            if (syntax_ctx.cst_arena.getNode(active_container_cst).kind == .impl_item) {
+                const impl_target_name = extractImplTargetTypeNameFromCst(
+                    syntax_ctx.source,
+                    syntax_ctx.token_buffer,
+                    syntax_ctx.cst_arena,
+                    active_container_cst,
+                );
+                if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(impl_target_name)) |prim_tid| {
+                    if (resolveBuiltinTypeMemberOrAssocConst(sym_table, interner, prim_tid, seg0)) |prim_mem| {
+                        if (!prim_mem.target_file_id.isNone()) {
+                            recordTouchedFile(
+                                sym_table.allocator,
+                                touched_files_out,
+                                syntax_ctx.file_id,
+                                prim_mem.target_file_id,
+                            );
+                        }
+                        tier2_base = prim_mem;
+                    }
+                }
+            }
+            if (tier2_base == null) {
+                tier2_base = findMatchingCstDeclarationInSubtree(
+                    syntax_ctx.source,
+                    syntax_ctx.file_id,
+                    syntax_ctx.token_buffer,
+                    syntax_ctx.cst_arena,
+                    active_container_cst,
+                    false,
+                    seg0,
+                );
+            }
+        }
+        if (tier2_base) |base_val| {
+            if (rem_segs.len == 0) return base_val;
+            if (stepDocLinkMemberSegments(
+                sym_table,
+                type_pool,
+                interner,
+                syntax_ctx,
+                base_val,
+                rem_segs,
+                touched_files_out,
+            )) |resolved_mem| {
+                return resolved_mem;
+            }
+        }
+    }
+
+    // Tier 3: Current Module Scope (top-level siblings, `use` aliases, and `@cfg`-inactive CST siblings):
+    {
+        var tier3_base: ?DocResolvedTarget = null;
+        if (!module_scope.isNone()) {
+            if (interner.lookup(seg0)) |seg0_id| {
+                const found_mod_sym = sym_table.lookupInScopeDirect(module_scope, seg0_id, NamespaceMask.ALL);
+                if (!found_mod_sym.isNone()) {
+                    const unwrapped = sym_table.unwrapAliasSymbolIdx(found_mod_sym);
+                    const target_sym = sym_table.getSymbol(unwrapped).*;
+                    recordTouchedFile(
+                        sym_table.allocator,
+                        touched_files_out,
+                        syntax_ctx.file_id,
+                        target_sym.decl_span.file_id,
+                    );
+                    tier3_base = .{
+                        .kind = .symbol,
+                        .sym_idx = unwrapped,
+                        .decl_span = target_sym.decl_span,
+                        .target_file_id = target_sym.decl_span.file_id,
+                        .target_scope = target_sym.target_scope,
+                        .type_id = target_sym.type_id,
+                        .cst_node = target_sym.cst_node,
+                    };
+                }
+            }
+        }
+        if (tier3_base == null) {
+            tier3_base = findMatchingCstDeclarationInSubtree(
+                syntax_ctx.source,
+                syntax_ctx.file_id,
+                syntax_ctx.token_buffer,
+                syntax_ctx.cst_arena,
+                .none,
+                true,
+                seg0,
+            );
+        }
+        if (tier3_base) |base_val| {
+            if (rem_segs.len == 0) return base_val;
+            if (stepDocLinkMemberSegments(
+                sym_table,
+                type_pool,
+                interner,
+                syntax_ctx,
+                base_val,
+                rem_segs,
+                touched_files_out,
+            )) |resolved_mod| {
+                return resolved_mod;
+            }
+        }
+    }
+
+    // Tier 4: `cx` Standard Library Prelude & Built-In Primitives / Type Groups / Traits:
+    if (!sym_table.cx_prelude_scope.isNone() and !sym_table.isCoreKernelFile(syntax_ctx.file_id)) {
+        if (interner.lookup(seg0)) |seg0_id| {
+            const cx_found = sym_table.lookupInScopeDirect(sym_table.cx_prelude_scope, seg0_id, NamespaceMask.ALL);
+            if (!cx_found.isNone()) {
+                const unwrapped = sym_table.unwrapAliasSymbolIdx(cx_found);
+                const cx_sym = sym_table.getSymbol(unwrapped).*;
+                if (sym_table.getSymbol(cx_found).visibility == .public and cx_sym.kind != .module_sym) {
+                    recordTouchedFile(
+                        sym_table.allocator,
+                        touched_files_out,
+                        syntax_ctx.file_id,
+                        cx_sym.decl_span.file_id,
+                    );
+                    const base_cx = DocResolvedTarget{
+                        .kind = .symbol,
+                        .sym_idx = unwrapped,
+                        .decl_span = cx_sym.decl_span,
+                        .target_file_id = cx_sym.decl_span.file_id,
+                        .target_scope = cx_sym.target_scope,
+                        .type_id = cx_sym.type_id,
+                        .cst_node = cx_sym.cst_node,
+                    };
+                    if (rem_segs.len == 0) return base_cx;
+                    if (stepDocLinkMemberSegments(
+                        sym_table,
+                        type_pool,
+                        interner,
+                        syntax_ctx,
+                        base_cx,
+                        rem_segs,
+                        touched_files_out,
+                    )) |resolved_cx| {
+                        return resolved_cx;
+                    }
+                }
+            }
+        }
+    }
+
+    if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(seg0)) |builtin_tid| {
+        const prim_base = DocResolvedTarget{
+            .kind = .builtin_primitive_or_group,
+            .type_id = builtin_tid,
+        };
+        if (rem_segs.len == 0) return prim_base;
+        if (stepDocLinkMemberSegments(
+            sym_table,
+            type_pool,
+            interner,
+            syntax_ctx,
+            prim_base,
+            rem_segs,
+            touched_files_out,
+        )) |resolved_prim| {
+            return resolved_prim;
+        }
+    }
+
+    if (!sym_table.prelude_scope.isNone()) {
+        if (interner.lookup(seg0)) |seg0_id| {
+            const prel_found = sym_table.lookupInScopeDirect(sym_table.prelude_scope, seg0_id, NamespaceMask.ALL);
+            if (!prel_found.isNone()) {
+                const unwrapped = sym_table.unwrapAliasSymbolIdx(prel_found);
+                const prel_sym = sym_table.getSymbol(unwrapped).*;
+                if (!(prel_sym.flags.is_builtin and prel_sym.flags.is_attribute_schema) and
+                    !std.mem.eql(u8, seg0, "cx") and !std.mem.eql(u8, seg0, "core"))
+                {
+                    const prel_base = DocResolvedTarget{
+                        .kind = if (prel_sym.flags.is_builtin) .builtin_primitive_or_group else .symbol,
+                        .sym_idx = unwrapped,
+                        .decl_span = prel_sym.decl_span,
+                        .target_file_id = prel_sym.decl_span.file_id,
+                        .target_scope = prel_sym.target_scope,
+                        .type_id = prel_sym.type_id,
+                    };
+                    if (rem_segs.len == 0) return prel_base;
+                    if (stepDocLinkMemberSegments(
+                        sym_table,
+                        type_pool,
+                        interner,
+                        syntax_ctx,
+                        prel_base,
+                        rem_segs,
+                        touched_files_out,
+                    )) |resolved_prel| {
+                        return resolved_prel;
+                    }
+                }
+            }
+        }
+    }
+
     return null;
 }
 
@@ -3673,6 +4098,8 @@ pub fn checkFileItemDocs(
 
     var touched_files: std.ArrayListUnmanaged(FileId) = .empty;
     defer touched_files.deinit(allocator);
+    var inactive_cst_files: std.ArrayListUnmanaged(FileId) = .empty;
+    defer inactive_cst_files.deinit(allocator);
 
     const file_id = syntax_ctx.file_id;
     const source = syntax_ctx.source;
@@ -3875,7 +4302,7 @@ pub fn checkFileItemDocs(
             var e_rel: u16 = 0;
             while (e_rel < block.entry_count) : (e_rel += 1) {
                 const ent = parsed_doc_ast.getEntry(@as(usize, block.first_entry) + @as(usize, e_rel));
-                if (effectiveDocEntryKind(ent) != null) {
+                if (effectiveDocEntryKind(ent) != null or isUnconvertibleForeignDocTag(ent)) {
                     const ent_span = Span.init(file_id, ent.sigil_start_byte, @max(ent.header_end_byte, ent.sigil_start_byte + 1));
                     try pending_diags.append(allocator, .{
                         .code = .w0417_invalid_doc_marker,
@@ -3911,6 +4338,7 @@ pub fn checkFileItemDocs(
                 &pending_diags,
                 &active_link_overlays,
                 &touched_files,
+                &inactive_cst_files,
             );
             for (pending_diags.items) |pd| {
                 try sink.emit(.{
@@ -4061,12 +4489,47 @@ pub fn checkFileItemDocs(
         var entry_rel: u16 = 0;
         while (entry_rel < block.entry_count) : (entry_rel += 1) {
             const ent = parsed_doc_ast.getEntry(@as(usize, block.first_entry) + @as(usize, entry_rel));
-            const eff_kind = effectiveDocEntryKind(ent) orelse continue;
             const hdr_span = Span.init(
                 file_id,
                 ent.sigil_start_byte,
                 @max(ent.header_end_byte, ent.sigil_start_byte + 1),
             );
+            if (isUnconvertibleForeignDocTag(ent)) {
+                const sig_start: usize = @min(@as(usize, ent.sigil_start_byte), source.len);
+                const sig_end: usize = @min(sig_start + @max(@as(usize, ent.sigil_byte_len), 1), source.len);
+                const tag_slice = source[sig_start..sig_end];
+                const foreign_msg = switch (ent.recovery) {
+                    .at_param => try std.fmt.allocPrint(
+                        arena_alloc,
+                        "foreign `{s}` tag is missing a target parameter identifier (`invalid-doc-marker`)",
+                        .{tag_slice},
+                    ),
+                    .at_throws => try std.fmt.allocPrint(
+                        arena_alloc,
+                        "foreign `{s}` tag must name a single CoreX error variant (`/| ! Variant: …`) (`invalid-doc-marker`)",
+                        .{tag_slice},
+                    ),
+                    else => try std.fmt.allocPrint(
+                        arena_alloc,
+                        "foreign JSDoc/Doxygen tag `{s}` is not a valid CoreX `/|` contract marker (`invalid-doc-marker`)",
+                        .{tag_slice},
+                    ),
+                };
+                const foreign_lbl: []const u8 = switch (ent.recovery) {
+                    .at_param => "write `/| : param_name: …`",
+                    .at_throws => "write one `/| ! Variant: …` entry per error variant",
+                    else => "use plain `/|` prose or canonical `:`, `=>`, `!`, `?`, `unsafe:` contract sigils",
+                };
+                try pending_diags.append(allocator, .{
+                    .code = .w0417_invalid_doc_marker,
+                    .rule_id = .invalid_doc_marker,
+                    .primary_span = hdr_span,
+                    .message = foreign_msg,
+                    .labels = try makeSinglePrimaryLabel(arena_alloc, hdr_span, foreign_lbl),
+                });
+                continue;
+            }
+            const eff_kind = effectiveDocEntryKind(ent) orelse continue;
             const target_name = ent.nameSlice(source);
             const name_span = if (ent.name_byte_len > 0)
                 Span.init(file_id, ent.name_start_byte, ent.name_start_byte + ent.name_byte_len)
@@ -4107,7 +4570,7 @@ pub fn checkFileItemDocs(
             } else if (allows_generic_params_only) {
                 switch (eff_kind) {
                     .param => {
-                        const is_own_field_name = is_nominal_type and
+                        const is_own_member_name = (is_nominal_type or eff_cst_kind == .trait_item) and
                             findMatchingCstDeclarationInSubtree(
                                 source,
                                 file_id,
@@ -4118,14 +4581,19 @@ pub fn checkFileItemDocs(
                                 target_name,
                             ) != null and
                             cst_sig_order.findGenericIndex(target_name) == null;
-                        if (!has_any_generics or is_own_field_name) {
+                        if (!has_any_generics or is_own_member_name) {
                             is_invalid_marker = true;
-                            invalid_msg = if (is_nominal_type)
+                            invalid_msg = if (eff_cst_kind == .trait_item and is_own_member_name)
+                                "trait methods and associated items are documented with `/|` directly on each member " ++
+                                    "declaration rather than `: name:` on the trait (`invalid-doc-marker`)"
+                            else if (is_nominal_type)
                                 "fields and variants are documented with `/|` directly on each member declaration " ++
                                     "rather than `: name:` on the type (`invalid-doc-marker`)"
                             else
                                 "`: param:` marker is not valid on a non-generic declaration (`invalid-doc-marker`)";
-                            invalid_lbl = if (is_nominal_type)
+                            invalid_lbl = if (eff_cst_kind == .trait_item and is_own_member_name)
+                                "move `/|` onto the trait member declaration itself"
+                            else if (is_nominal_type)
                                 "move `/|` onto the member declaration itself"
                             else
                                 "this declaration has no generic `[T]` parameters";
@@ -4288,8 +4756,8 @@ pub fn checkFileItemDocs(
                 const is_known_val = is_callable and cst_sig_order.findValueIndex(target_name) != null;
 
                 if (!is_known_gen and !is_known_val) {
-                    unknown_param_count += 1;
                     const is_self_param = std.mem.eql(u8, target_name, "self");
+                    if (!is_self_param) unknown_param_count += 1;
                     var w0415_fixes: []const SuggestedFix = &.{};
                     var best_param_opt: ?[]const u8 = null;
 
@@ -4487,13 +4955,26 @@ pub fn checkFileItemDocs(
                         }
                     }
 
+                    const type_res_ctx = DocTypeResolutionContext{
+                        .sym_table = sym_table,
+                        .interner = interner,
+                        .syntax_ctx = syntax_ctx,
+                        .module_scope = module_scope,
+                        .item_cst = item_cst,
+                        .item_sym_idx = item_sym_idx,
+                        .enclosing_container_cst = cont_meta.container_cst,
+                        .enclosing_nominal_sym_idx = cont_meta.container_sym_idx,
+                        .cst_sig_order = &cst_sig_order,
+                    };
                     if (detectPostSigilRedundantType(
                         source,
                         line_zero,
                         ent,
+                        eff_kind == .param,
                         written_ty,
                         resolved_fmt,
                         alt_resolved_fmt,
+                        type_res_ctx,
                     )) |post_hit| {
                         const post_span = Span.init(file_id, post_hit.type_start_byte, post_hit.trim_end_byte);
                         var post_fixes: []const SuggestedFix = &.{};
@@ -4543,10 +5024,12 @@ pub fn checkFileItemDocs(
             // [3.C.5] Rules `W0418` (`unknown-doc-error-variant`) and `W0214` outer error prefix:
             if (eff_kind == .error_variant and target_name.len > 0 and !collected_err_variants.is_generic_or_unresolved) {
                 const first_l = block_lines[@min(@as(usize, ent.first_line_rel), block_lines.len - 1)];
-                const last_l = block_lines[@min(
-                    @as(usize, ent.first_line_rel) + @max(@as(usize, ent.entry_line_count), 1) - 1,
-                    block_lines.len - 1,
-                )];
+                const last_l = block_lines[
+                    @min(
+                        @as(usize, ent.first_line_rel) + @max(@as(usize, ent.entry_line_count), 1) - 1,
+                        block_lines.len - 1,
+                    )
+                ];
                 const eb_range = [2]u32{ first_l.raw_start_byte, last_l.contentEndByte() };
                 try err_byte_ranges.append(allocator, eb_range);
 
@@ -4627,11 +5110,19 @@ pub fn checkFileItemDocs(
                     var best_order_key: ?u32 = null;
 
                     if (std.mem.lastIndexOfScalar(u8, target_name, '.')) |dot_idx| {
-                        const outer_q = target_name[0..dot_idx];
+                        const raw_outer_q = target_name[0..dot_idx];
                         const leaf_q = target_name[dot_idx + 1 ..];
+                        const outer_enum_prefix_stripped = if (collected_err_variants.outer_enum_name.len > 0 and
+                            !collected_err_variants.has_literal_self_named_variant and
+                            raw_outer_q.len > collected_err_variants.outer_enum_name.len + 1 and
+                            std.mem.startsWith(u8, raw_outer_q, collected_err_variants.outer_enum_name) and
+                            raw_outer_q[collected_err_variants.outer_enum_name.len] == '.')
+                            raw_outer_q[collected_err_variants.outer_enum_name.len + 1 ..]
+                        else
+                            raw_outer_q;
                         const is_outer_self = collected_err_variants.outer_enum_name.len > 0 and
                             !collected_err_variants.has_literal_self_named_variant and
-                            std.mem.eql(u8, outer_q, collected_err_variants.outer_enum_name);
+                            std.mem.eql(u8, raw_outer_q, collected_err_variants.outer_enum_name);
 
                         var matcher = JwBestMatcher{
                             .query = leaf_q,
@@ -4641,7 +5132,7 @@ pub fn checkFileItemDocs(
                             if (doc_err_flags[ev_i]) continue;
                             if (is_outer_self and ev_item.is_direct) {
                                 matcher.consider(ev_item.variant_name);
-                            } else if (!ev_item.is_direct and std.mem.eql(u8, ev_item.outer_name, outer_q)) {
+                            } else if (!ev_item.is_direct and std.mem.eql(u8, ev_item.outer_name, outer_enum_prefix_stripped)) {
                                 matcher.consider(ev_item.variant_name);
                             }
                         }
@@ -4649,7 +5140,7 @@ pub fn checkFileItemDocs(
                             best_variant_replacement = if (is_outer_self)
                                 won_leaf
                             else
-                                try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ outer_q, won_leaf });
+                                try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ outer_enum_prefix_stripped, won_leaf });
                             if (resolveDocErrorVariantPath(&collected_err_variants, best_variant_replacement.?)) |rv| {
                                 best_order_key = rv.order_key;
                             }
@@ -4739,7 +5230,7 @@ pub fn checkFileItemDocs(
         }
 
         // [3.D] Rule `W0416` (`partial-doc-params`, Ruff `D417` zero-noise guard):
-        if (is_callable and unknown_param_count == 0) {
+        if (is_callable) {
             var documented_val_count: usize = 0;
             for (doc_val_flags) |is_doc| {
                 if (is_doc) documented_val_count += 1;
@@ -4776,7 +5267,7 @@ pub fn checkFileItemDocs(
                     try missing_names.append(allocator, v_name);
                 }
 
-                if (missing_names.items.len > 0) {
+                if (missing_names.items.len > unknown_param_count) {
                     var list_buf: std.ArrayListUnmanaged(u8) = .empty;
                     for (missing_names.items, 0..) |m_name, m_i| {
                         if (m_i > 0) try list_buf.appendSlice(arena_alloc, ", ");
@@ -4828,6 +5319,7 @@ pub fn checkFileItemDocs(
             &pending_diags,
             &active_link_overlays,
             &touched_files,
+            &inactive_cst_files,
         );
 
         // [3.F] Rule `W0419` (`unsorted-doc-error-variants`):
@@ -5030,12 +5522,14 @@ pub fn checkFileItemDocs(
     }
 
     // [4] Sort touched cross-file `FileId`s deterministically and compute `output_fingerprint`:
-    std.mem.sort(FileId, touched_files.items, {}, struct {
+    const fileIdAsc = struct {
         /// Orders touched `FileId` handles in ascending numeric order.
         fn lessThan(_: void, lhs: FileId, rhs: FileId) bool {
             return lhs.asInt() < rhs.asInt();
         }
-    }.lessThan);
+    }.lessThan;
+    std.mem.sort(FileId, touched_files.items, {}, fileIdAsc);
+    std.mem.sort(FileId, inactive_cst_files.items, {}, fileIdAsc);
 
     const owned_touched: []FileId = if (touched_files.items.len > 0)
         try allocator.dupe(FileId, touched_files.items)
@@ -5043,10 +5537,18 @@ pub fn checkFileItemDocs(
         &.{};
     errdefer if (owned_touched.len > 0) allocator.free(owned_touched);
 
+    const owned_inactive_cst: []FileId = if (inactive_cst_files.items.len > 0)
+        try allocator.dupe(FileId, inactive_cst_files.items)
+    else
+        &.{};
+    errdefer if (owned_inactive_cst.len > 0) allocator.free(owned_inactive_cst);
+
     var fp_hasher = query_db.StructuralHasher.init();
     fp_hasher.updateU32(file_id.asInt());
     fp_hasher.updateU32(@intCast(owned_touched.len));
     for (owned_touched) |tfid| fp_hasher.updateU32(tfid.asInt());
+    fp_hasher.updateU32(@intCast(owned_inactive_cst.len));
+    for (owned_inactive_cst) |cfid| fp_hasher.updateU32(cfid.asInt());
     fp_hasher.updateU32(@intCast(sink.diagnostics.items.len));
     for (sink.diagnostics.items) |diag_item| {
         fp_hasher.updateU16(diag_item.code.asInt());
@@ -5069,6 +5571,7 @@ pub fn checkFileItemDocs(
         .file_id = file_id,
         .diagnostics = sink,
         .touched_files = owned_touched,
+        .inactive_cst_files = owned_inactive_cst,
         .output_fingerprint = fp_hasher.final(),
     };
 }
@@ -5088,14 +5591,19 @@ test "test_doc_check_jaro_winkler_and_type_syntax_classifier" {
     matcher.consider("alignment");
     try std.testing.expectEqualStrings("capacity", matcher.winner().?);
 
-    // Unambiguous CoreX types match, plain capitalized English prose words and bare `[Link]` do NOT:
+    // Unambiguous CoreX types match, plain capitalized English prose words (`Empty?`, `Ready?`) and bare `[Link]` do NOT:
     try std.testing.expect(isUnambiguousCorexTypeSyntax("usize"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("&[u8]"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("&mut [u8]"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("&[Token]"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("[u8; 16]"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("Vec[Token]"));
-    try std.testing.expect(isUnambiguousCorexTypeSyntax("u32!ParseError"));
+    try std.testing.expect(isUnambiguousCorexTypeSyntax("u32?"));
+    try std.testing.expect(isUnambiguousCorexTypeSyntax("Option?"));
+    try std.testing.expect(isUnambiguousCorexTypeSyntax("u32!UnsignedInt"));
+    try std.testing.expect(!isUnambiguousCorexTypeSyntax("Empty?"));
+    try std.testing.expect(!isUnambiguousCorexTypeSyntax("Ready?"));
+    try std.testing.expect(!isUnambiguousCorexTypeSyntax("u32!UnknownProseWord"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("[Token]"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("Note"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("Warning"));

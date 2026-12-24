@@ -794,14 +794,11 @@ fn extendStartByteAcrossAttachedDocBlock(
 
     if (cursor >= region_end) return raw_start_byte;
 
-    // Scan comments inside `[cursor .. region_end)` and extract the trailing contiguous `/|` run:
-    const GapLine = struct {
-        is_outer_doc: bool,
-        start_byte: u32,
-        newlines_after: u32,
-    };
-    var stack_lines: [128]GapLine = undefined;
-    var line_count: usize = 0;
+    // Scan comments inside `[cursor .. region_end)` in O(1) space for the trailing contiguous `/|` run:
+    var has_any_comment = false;
+    var outer_run_start: ?u32 = null;
+    var last_was_outer = false;
+    var newlines_after: u32 = 0;
 
     while (cursor < region_end) {
         const ch_byte = source[cursor];
@@ -810,12 +807,11 @@ fn extendStartByteAcrossAttachedDocBlock(
         } else if (ch_byte == '\r') {
             cursor += 1;
             if (cursor < region_end and source[cursor] == '\n') cursor += 1;
-            if (line_count > 0) stack_lines[line_count - 1].newlines_after += 1;
+            if (has_any_comment) newlines_after += 1;
         } else if (ch_byte == '\n') {
             cursor += 1;
-            if (line_count > 0) stack_lines[line_count - 1].newlines_after += 1;
+            if (has_any_comment) newlines_after += 1;
         } else if (ch_byte == '/' and cursor + 1 < region_end and source[cursor + 1] == '*') {
-            const c_start: u32 = @intCast(cursor);
             cursor += 2;
             var depth: u32 = 1;
             while (cursor < region_end and depth > 0) {
@@ -829,42 +825,37 @@ fn extendStartByteAcrossAttachedDocBlock(
                     cursor += 1;
                 }
             }
-            if (line_count == stack_lines.len) {
-                std.mem.copyForwards(GapLine, stack_lines[0 .. stack_lines.len - 1], stack_lines[1..]);
-                line_count -= 1;
-            }
-            stack_lines[line_count] = .{ .is_outer_doc = false, .start_byte = c_start, .newlines_after = 0 };
-            line_count += 1;
+            has_any_comment = true;
+            outer_run_start = null;
+            last_was_outer = false;
+            newlines_after = 0;
         } else if (ch_byte == '/' and cursor + 1 < region_end and
             (source[cursor + 1] == '/' or source[cursor + 1] == '|' or source[cursor + 1] == '#'))
         {
-            const c_start: u32 = @intCast(cursor);
+            const comment_start_byte: u32 = @intCast(cursor);
             const is_outer = source[cursor + 1] == '|';
             cursor += 2;
             while (cursor < region_end and source[cursor] != '\n' and source[cursor] != '\r') : (cursor += 1) {}
-            if (line_count == stack_lines.len) {
-                std.mem.copyForwards(GapLine, stack_lines[0 .. stack_lines.len - 1], stack_lines[1..]);
-                line_count -= 1;
+            if (is_outer) {
+                if (!(last_was_outer and newlines_after == 1)) {
+                    outer_run_start = comment_start_byte;
+                }
+            } else {
+                outer_run_start = null;
             }
-            stack_lines[line_count] = .{ .is_outer_doc = is_outer, .start_byte = c_start, .newlines_after = 0 };
-            line_count += 1;
+            has_any_comment = true;
+            last_was_outer = is_outer;
+            newlines_after = 0;
         } else {
             cursor += 1;
         }
     }
 
-    if (line_count == 0) return raw_start_byte;
-    const last_cmt = stack_lines[line_count - 1];
-    if (!last_cmt.is_outer_doc or last_cmt.newlines_after >= 2) return raw_start_byte;
-
-    var run_first = line_count - 1;
-    while (run_first > 0 and
-        stack_lines[run_first - 1].is_outer_doc and
-        stack_lines[run_first - 1].newlines_after == 1)
-    {
-        run_first -= 1;
+    if (!last_was_outer or newlines_after >= 2) return raw_start_byte;
+    if (outer_run_start) |run_start_byte| {
+        return @min(run_start_byte, raw_start_byte);
     }
-    return @min(stack_lines[run_first].start_byte, raw_start_byte);
+    return raw_start_byte;
 }
 
 /// Computes the `[start_byte, end_byte)` token span of a CST subtree (`null` if empty/synthesized only).

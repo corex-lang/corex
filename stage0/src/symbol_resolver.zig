@@ -4702,6 +4702,34 @@ pub const SymbolTable = struct {
         };
     }
 
+    /// Resolves the defining `(file_id, mod_scope, pkg_id)` of `sym` across shared or cross-file nominal scopes.
+    inline fn resolveSymbolDefiningContext(
+        self: *const SymbolTable,
+        sym: *const SymbolRecord,
+    ) struct {
+        file_id: FileId,
+        mod_scope: ScopeId,
+        pkg_id: PackageId,
+    } {
+        const decl_scope = self.scope_arena.getScope(sym.scope_id);
+        const def_fid: FileId = if (!sym.decl_span.file_id.isNone())
+            sym.decl_span.file_id
+        else
+            decl_scope.file_id;
+        if (!def_fid.isNone() and decl_scope.file_id != def_fid) {
+            return .{
+                .file_id = def_fid,
+                .mod_scope = self.file_module_scopes.get(def_fid.asInt()) orelse decl_scope.enclosing_module,
+                .pkg_id = self.getFilePackageId(def_fid),
+            };
+        }
+        return .{
+            .file_id = def_fid,
+            .mod_scope = decl_scope.enclosing_module,
+            .pkg_id = decl_scope.pkg_id,
+        };
+    }
+
     /// Returns `true` iff `caller_fid` can both import `sym_idx`'s defining module and access `sym_idx` (`W0217` & LSP auto-import).
     pub fn canAccessSymbolFromFile(
         self: *const SymbolTable,
@@ -4713,20 +4741,18 @@ pub const SymbolTable = struct {
         if (resolved_idx.isNone() or resolved_idx.asInt() >= self.symbols.items.len) return false;
         const target_sym = self.getSymbol(resolved_idx);
         if (target_sym.flags.is_builtin) return true;
-        const def_fid = target_sym.decl_span.file_id;
-        if (!def_fid.isNone() and !self.canImportModule(caller_fid, def_fid)) return false;
+        if (target_sym.scope_id.isNone() or target_sym.scope_id.asInt() >= self.scope_arena.countScopes()) return false;
 
-        const decl_scope = if (!target_sym.scope_id.isNone() and target_sym.scope_id.asInt() < self.scope_arena.countScopes())
-            self.scope_arena.getScope(target_sym.scope_id)
-        else
-            return false;
+        const def_ctx = self.resolveSymbolDefiningContext(target_sym);
+        if (!def_ctx.file_id.isNone() and !self.canImportModule(caller_fid, def_ctx.file_id)) return false;
+
         const caller_scope = self.file_module_scopes.get(caller_fid.asInt()) orelse ScopeId.none;
         const caller_pkg = self.getFilePackageId(caller_fid);
         return self.isVisibilityAllowedForFile(
             target_sym.visibility,
-            def_fid,
-            decl_scope.enclosing_module,
-            decl_scope.pkg_id,
+            def_ctx.file_id,
+            def_ctx.mod_scope,
+            def_ctx.pkg_id,
             caller_fid,
             caller_scope,
             caller_pkg,
@@ -6728,6 +6754,15 @@ pub const SymbolTable = struct {
         else
             sym_idx;
 
+        switch (sym.kind) {
+            .type_param_sym,
+            .const_param_sym,
+            .param_sym,
+            .local_let_sym,
+            .local_var_sym,
+            => return .{ .found = resolved_idx },
+            else => {},
+        }
         if (sym.flags.is_builtin) {
             if (sym.visibility == .pub_pkg) {
                 const caller_pkg_id: PackageId = if (!caller_scope.isNone() and
@@ -6741,22 +6776,21 @@ pub const SymbolTable = struct {
             }
             return .{ .found = resolved_idx };
         }
-        const decl_scope = self.scope_arena.getScope(sym.scope_id);
+        const alias_ctx = self.resolveSymbolDefiningContext(sym);
         const has_caller_rec = !caller_scope.isNone() and caller_scope.asInt() < self.scope_arena.countScopes();
         const caller_pkg_id: PackageId = if (has_caller_rec)
             self.scope_arena.getScope(caller_scope).pkg_id
         else
-            decl_scope.pkg_id;
+            alias_ctx.pkg_id;
         const caller_fid: FileId = if (has_caller_rec)
             self.scope_arena.getScope(caller_scope).file_id
         else
             .none;
-        const alias_fid: FileId = if (!decl_scope.file_id.isNone()) decl_scope.file_id else sym.decl_span.file_id;
         const is_alias_visible = self.isVisibilityAllowedForFile(
             sym.visibility,
-            alias_fid,
-            decl_scope.enclosing_module,
-            decl_scope.pkg_id,
+            alias_ctx.file_id,
+            alias_ctx.mod_scope,
+            alias_ctx.pkg_id,
             caller_fid,
             caller_scope,
             caller_pkg_id,
@@ -6767,16 +6801,12 @@ pub const SymbolTable = struct {
         if (resolved_idx != sym_idx) {
             const target_sym = self.getSymbol(resolved_idx);
             if (!target_sym.flags.is_builtin and @backingInt(sym.visibility) > @backingInt(target_sym.visibility)) {
-                const target_decl_scope = self.scope_arena.getScope(target_sym.scope_id);
-                const target_fid: FileId = if (!target_decl_scope.file_id.isNone())
-                    target_decl_scope.file_id
-                else
-                    target_sym.decl_span.file_id;
+                const target_ctx = self.resolveSymbolDefiningContext(target_sym);
                 if (!self.isVisibilityAllowedForFile(
                     target_sym.visibility,
-                    target_fid,
-                    target_decl_scope.enclosing_module,
-                    target_decl_scope.pkg_id,
+                    target_ctx.file_id,
+                    target_ctx.mod_scope,
+                    target_ctx.pkg_id,
                     caller_fid,
                     caller_scope,
                     caller_pkg_id,
@@ -6788,7 +6818,7 @@ pub const SymbolTable = struct {
         return .{ .found = resolved_idx };
     }
 
-    /// Returns `true` when `sym_idx` is exported at an effective external `pub` boundary (all enclosing nominals/modules `pub`).
+    /// Returns `true` when `sym_idx` is exported at an effective external `pub` boundary (all enclosing nominals/traits/modules `pub`).
     pub fn isEffectivePubBoundary(self: *const SymbolTable, sym_idx: SymbolIndex) bool {
         if (sym_idx.isNone() or sym_idx.asInt() >= self.symbols.items.len) return false;
         const sym = self.getSymbol(sym_idx);
@@ -6797,9 +6827,19 @@ pub const SymbolTable = struct {
         var steps: usize = 0;
         while (!cur_scope.isNone() and cur_scope.asInt() < self.scope_arena.countScopes() and steps <= MAX_SCOPE_DEPTH) : (steps += 1) {
             const scope_rec = self.scope_arena.getScope(cur_scope);
-            if (scope_rec.kind == .nominal_type_scope or scope_rec.kind == .module_scope) {
-                if (!scope_rec.owner_def_id.isNone()) {
-                    if (self.def_to_symbol.get(scope_rec.owner_def_id.asInt())) |owner_idx| {
+            if (scope_rec.kind == .nominal_type_scope or
+                scope_rec.kind == .module_scope or
+                scope_rec.kind == .trait_scope)
+            {
+                const owner_idx_opt: ?SymbolIndex = (if (!scope_rec.owner_def_id.isNone())
+                    self.def_to_symbol.get(scope_rec.owner_def_id.asInt())
+                else
+                    null) orelse (if (scope_rec.kind == .trait_scope)
+                    self.trait_scope_to_symbol.get(cur_scope.asInt())
+                else
+                    null);
+                if (owner_idx_opt) |owner_idx| {
+                    if (!owner_idx.isNone() and owner_idx.asInt() < self.symbols.items.len) {
                         const owner_sym = self.getSymbol(owner_idx);
                         if ((owner_sym.kind == .struct_sym or owner_sym.kind == .enum_sym or
                             owner_sym.kind == .union_sym or owner_sym.kind == .bit_field_sym or

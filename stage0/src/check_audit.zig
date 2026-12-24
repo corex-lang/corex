@@ -5504,7 +5504,7 @@ fn computeCanonicalIntraPackageModuleSpec(
     return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ root_pkg_prefix, target_mod_stem }) catch null;
 }
 
-/// Parsed CST summary of one `SymbolGroupItem` inside `UseItem` for `DR-33` `W0202` brace checking.
+/// Parsed CST summary of one `SymbolGroupItem` inside `UseItem` for `DR-33` `W0202` brace and variant-dot checking.
 const CstUseGroupItemW0202 = struct {
     /// Full bounding token span of this item (`File`, `BufReader as Reader`, `StatusCode.Ok`, or `StatusCode.{Ok}`).
     full_span: Span,
@@ -5514,13 +5514,49 @@ const CstUseGroupItemW0202 = struct {
     single_enum_clean_inner: []const u8 = "",
     /// Type prefix slice including trailing `.` (`"StatusCode."`) when `single_enum_brace_span != null`.
     enum_prefix_dot_slice: []const u8 = "",
+    /// Inline buffer of up to 16 redundant leading `.` deletion spans inside `>= 2`-variant `Type.{.VarA, .VarB}` groups.
+    inline_variant_dot_spans: [16]Span = undefined,
+    /// Count of redundant leading `.` spans stored in `inline_variant_dot_spans`.
+    inline_variant_dot_count: usize = 0,
+    /// Overflow redundant leading `.` spans when a `Type.{…}` group exceeds 16 dotted variants.
+    overflow_variant_dot_spans: std.ArrayListUnmanaged(Span) = .empty,
+
+    /// Releases any overflow span storage back to `allocator`.
+    fn deinit(self: *CstUseGroupItemW0202, allocator: std.mem.Allocator) void {
+        self.overflow_variant_dot_spans.deinit(allocator);
+    }
+
+    /// Returns the slice of redundant leading `.` deletion spans inside `>= 2`-variant `Type.{…}`.
+    fn variantDotSpans(self: *const CstUseGroupItemW0202) []const Span {
+        if (self.overflow_variant_dot_spans.items.len > 0) return self.overflow_variant_dot_spans.items;
+        return self.inline_variant_dot_spans[0..self.inline_variant_dot_count];
+    }
+
+    /// Appends a redundant leading `.` deletion span (`[dot_start .. variant_ident_start)` or `[dot_start .. dot_end)`).
+    fn appendVariantDotSpan(self: *CstUseGroupItemW0202, allocator: std.mem.Allocator, span: Span) !void {
+        if (self.overflow_variant_dot_spans.items.len == 0 and
+            self.inline_variant_dot_count < self.inline_variant_dot_spans.len)
+        {
+            self.inline_variant_dot_spans[self.inline_variant_dot_count] = span;
+            self.inline_variant_dot_count += 1;
+            return;
+        }
+        if (self.overflow_variant_dot_spans.items.len == 0) {
+            try self.overflow_variant_dot_spans.appendSlice(
+                allocator,
+                self.inline_variant_dot_spans[0..self.inline_variant_dot_count],
+            );
+        }
+        try self.overflow_variant_dot_spans.append(allocator, span);
+    }
 };
 
-/// Inspects a `SymbolGroupItem` (or unbraced outer `TYPE_IDENT.{…}`) CST node for 1-item `Type.{SingleVar}` braces.
+/// Inspects a `SymbolGroupItem` (or unbraced outer `TYPE_IDENT.{…}`) CST node for 1-item `Type.{SingleVar}` braces
+/// and redundant leading `.` tokens inside `>= 2`-variant `Type.{.Start, .End}` groups (`DR-33` §2.1).
 fn extractUseGroupItemW0202(
     checker: *const TypeChecker,
     item_cst: CstNodeIndex,
-) CstUseGroupItemW0202 {
+) !CstUseGroupItemW0202 {
     const full_span = symbol_resolver.computeCstSubtreeTokenSpan(
         checker.file_id,
         checker.token_buffer,
@@ -5528,6 +5564,7 @@ fn extractUseGroupItemW0202(
         item_cst,
     );
     var res = CstUseGroupItemW0202{ .full_span = full_span };
+    errdefer res.deinit(checker.allocator);
 
     const start_idx: usize = item_cst.asInt();
     const end_idx: usize = @min(
@@ -5597,11 +5634,63 @@ fn extractUseGroupItemW0202(
                 res.enum_prefix_dot_slice = checker.source[ty_sp.start_byte..dot_sp.end_byte];
             }
         }
+    } else if (!lbrace_tok.isNone() and !rbrace_tok.isNone() and variant_child_count >= 2) {
+        var scan_cur = start_idx + 1;
+        while (scan_cur < end_idx) {
+            const sub_id = CstNodeIndex.fromInt(@intCast(scan_cur));
+            const sub = checker.cst_arena.getNode(sub_id);
+            if (sub.kind == .use_symbol_tree or sub.kind == .use_tree) {
+                const v_end = @min(scan_cur + @max(@as(usize, sub.subtree_size), 1), end_idx);
+                var first_tok: TokenIndex = .none;
+                var second_tok: TokenIndex = .none;
+                var v_cur = scan_cur + 1;
+                while (v_cur < v_end) : (v_cur += 1) {
+                    const v_leaf = checker.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(v_cur)));
+                    if (v_leaf.subtree_size <= 1 and !v_leaf.flags.is_missing_or_injected and
+                        !v_leaf.token.isNone() and v_leaf.token.asInt() < tok_count)
+                    {
+                        if (first_tok.isNone()) {
+                            first_tok = v_leaf.token;
+                        } else {
+                            second_tok = v_leaf.token;
+                            break;
+                        }
+                    }
+                }
+                if (!first_tok.isNone() and checker.token_buffer.getToken(first_tok).kind == .dot) {
+                    const dot_sp = checker.token_buffer.getTokenSpan(checker.file_id, first_tok);
+                    var del_end = dot_sp.end_byte;
+                    if (!second_tok.isNone()) {
+                        const next_sp = checker.token_buffer.getTokenSpan(checker.file_id, second_tok);
+                        if (next_sp.start_byte >= dot_sp.end_byte and next_sp.start_byte <= checker.source.len) {
+                            var is_horiz_ws = true;
+                            for (checker.source[dot_sp.end_byte..next_sp.start_byte]) |ws_byte| {
+                                if (ws_byte != ' ' and ws_byte != '\t') {
+                                    is_horiz_ws = false;
+                                    break;
+                                }
+                            }
+                            if (is_horiz_ws) del_end = next_sp.start_byte;
+                        }
+                    }
+                    if (dot_sp.start_byte < del_end and del_end <= checker.source.len) {
+                        try res.appendVariantDotSpan(
+                            checker.allocator,
+                            Span.init(checker.file_id, dot_sp.start_byte, del_end),
+                        );
+                    }
+                }
+                scan_cur = v_end;
+                continue;
+            }
+            scan_cur += 1;
+        }
     }
     return res;
 }
 
-/// Emits `DR-33` `W0202` (`non-idiomatic-syntax`, `Auto`) on 1-item `use` `{…}` braces and redundant identity `as <leaf>` module aliases.
+/// Emits `DR-33` `W0202` (`non-idiomatic-syntax`, `Auto`) on 1-item `use` `{…}` braces, redundant leading `.` in `Type.{.Start, .End}`,
+/// and redundant identity `as <leaf>` module aliases.
 fn lintFileUseItemsW0202(
     checker: *TypeChecker,
     sink_opt: ?*DiagnosticSink,
@@ -5641,6 +5730,8 @@ fn lintFileUseItemsW0202(
 
         var raw_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
         defer raw_edits.deinit(checker.allocator);
+        var variant_dot_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+        defer variant_dot_edits.deinit(checker.allocator);
 
         var has_identity_alias = false;
         var identity_alias_lex: []const u8 = "";
@@ -5695,9 +5786,12 @@ fn lintFileUseItemsW0202(
             }
         }
 
-        // [2] Enforce universal `arity >= 2` `{…}` brace law across outer `SymbolTree` and inner `VariantTree` (`ADR-33B`):
+        // [2] Enforce universal `arity >= 2` `{…}` brace law and dotless `Type.{Start, End}` variants (`ADR-33B`):
         var has_brace_violation = false;
         var first_brace_diag_span: Span = Span.ZERO;
+        var has_variant_dot_violation = false;
+        var first_variant_dot_diag_span: Span = Span.ZERO;
+        const empty_rep_id = try checker.interner.intern("");
 
         if (!hdr_view.symbol_tree_cst.isNone()) {
             const sym_cst = hdr_view.symbol_tree_cst;
@@ -5711,7 +5805,10 @@ fn lintFileUseItemsW0202(
             var outer_lbrace_tok: TokenIndex = .none;
             var outer_rbrace_tok: TokenIndex = .none;
             var group_items: std.ArrayListUnmanaged(CstUseGroupItemW0202) = .empty;
-            defer group_items.deinit(checker.allocator);
+            defer {
+                for (group_items.items) |*grp_it| grp_it.deinit(checker.allocator);
+                group_items.deinit(checker.allocator);
+            }
 
             var sym_cur = sym_start + 1;
             while (sym_cur < sym_end) {
@@ -5719,7 +5816,7 @@ fn lintFileUseItemsW0202(
                 const sub = checker.cst_arena.getNode(sub_id);
                 if (sub.kind == .use_symbol_tree or sub.kind == .use_tree) {
                     if (!outer_lbrace_tok.isNone() and !has_ident_before_lbrace) {
-                        try group_items.append(checker.allocator, extractUseGroupItemW0202(checker, sub_id));
+                        try group_items.append(checker.allocator, try extractUseGroupItemW0202(checker, sub_id));
                     }
                     sym_cur += @max(@as(usize, sub.subtree_size), 1);
                     continue;
@@ -5748,7 +5845,7 @@ fn lintFileUseItemsW0202(
                     outer_lb_sp.start_byte < outer_rb_sp.end_byte and
                     outer_rb_sp.end_byte <= checker.source.len)
                 {
-                    // Single outer item `{ … }`: collapse BOTH outer braces AND any nested 1-variant `{Ok}` in 1 edit:
+                    // Single outer item `{ … }`: collapse outer braces, any nested 1-variant `{Ok}`, AND any `{.Start, .End}` dots in 1 edit:
                     const item0 = group_items.items[0];
                     const outer_br_span = Span.init(checker.file_id, outer_lb_sp.start_byte, outer_rb_sp.end_byte);
                     has_brace_violation = true;
@@ -5773,6 +5870,20 @@ fn lintFileUseItemsW0202(
                             item0.single_enum_clean_inner,
                         );
                         break :blk_nested try checker.interner.intern(heap_buf);
+                    } else if (item0.variantDotSpans().len > 0) blk_strip_dots: {
+                        var clean_buf: std.ArrayListUnmanaged(u8) = .empty;
+                        defer clean_buf.deinit(checker.allocator);
+                        var copy_pos: u32 = item0.full_span.start_byte;
+                        for (item0.variantDotSpans()) |dot_sp| {
+                            if (dot_sp.start_byte >= copy_pos and dot_sp.end_byte <= item0.full_span.end_byte) {
+                                try clean_buf.appendSlice(checker.allocator, checker.source[copy_pos..dot_sp.start_byte]);
+                                copy_pos = dot_sp.end_byte;
+                            }
+                        }
+                        if (copy_pos < item0.full_span.end_byte) {
+                            try clean_buf.appendSlice(checker.allocator, checker.source[copy_pos..item0.full_span.end_byte]);
+                        }
+                        break :blk_strip_dots try checker.interner.intern(std.mem.trim(u8, clean_buf.items, " \t\r\n"));
                     } else try checker.interner.intern(
                         std.mem.trim(u8, checker.source[item0.full_span.start_byte..item0.full_span.end_byte], " \t\r\n"),
                     );
@@ -5796,12 +5907,30 @@ fn lintFileUseItemsW0202(
                                 .end_byte = inner_br.end_byte,
                                 .replacement_id = try checker.interner.intern(grp_item.single_enum_clean_inner),
                             });
+                        } else {
+                            for (grp_item.variantDotSpans()) |dot_sp| {
+                                if (!has_variant_dot_violation) {
+                                    has_variant_dot_violation = true;
+                                    first_variant_dot_diag_span = Span.init(
+                                        checker.file_id,
+                                        dot_sp.start_byte,
+                                        dot_sp.start_byte + 1,
+                                    );
+                                }
+                                try variant_dot_edits.append(checker.allocator, .{
+                                    .file_id = checker.file_id,
+                                    .start_byte = dot_sp.start_byte,
+                                    .end_byte = dot_sp.end_byte,
+                                    .replacement_id = empty_rep_id,
+                                });
+                            }
                         }
                     }
                 }
             } else if (has_ident_before_lbrace) {
-                // Unbraced outer `use cx/http.StatusCode.{Ok};` with 1-item inner `VariantTree` braces:
-                const unbraced_outer = extractUseGroupItemW0202(checker, sym_cst);
+                // Unbraced outer `use cx/http.StatusCode.{Ok};` or `use ./io.SeekMode.{.Start, .End};`:
+                var unbraced_outer = try extractUseGroupItemW0202(checker, sym_cst);
+                defer unbraced_outer.deinit(checker.allocator);
                 if (unbraced_outer.single_enum_brace_span) |inner_br| {
                     has_brace_violation = true;
                     first_brace_diag_span = inner_br;
@@ -5811,11 +5940,28 @@ fn lintFileUseItemsW0202(
                         .end_byte = inner_br.end_byte,
                         .replacement_id = try checker.interner.intern(unbraced_outer.single_enum_clean_inner),
                     });
+                } else {
+                    for (unbraced_outer.variantDotSpans()) |dot_sp| {
+                        if (!has_variant_dot_violation) {
+                            has_variant_dot_violation = true;
+                            first_variant_dot_diag_span = Span.init(
+                                checker.file_id,
+                                dot_sp.start_byte,
+                                dot_sp.start_byte + 1,
+                            );
+                        }
+                        try variant_dot_edits.append(checker.allocator, .{
+                            .file_id = checker.file_id,
+                            .start_byte = dot_sp.start_byte,
+                            .end_byte = dot_sp.end_byte,
+                            .replacement_id = empty_rep_id,
+                        });
+                    }
                 }
             }
         }
 
-        if (!has_identity_alias and !has_brace_violation) continue;
+        if (!has_identity_alias and !has_brace_violation and !has_variant_dot_violation) continue;
 
         // [3] Emit byte-disjoint `W0202` diagnostics so identity `as <mod>` removal never collides with `W0404` / `W0217`:
         var id_msg_buf: [192]u8 = undefined;
@@ -5864,6 +6010,25 @@ fn lintFileUseItemsW0202(
                 "single-item symbol and variant projections omit `{…}` braces",
                 "unwrap single-symbol braces",
                 brace_edits,
+            );
+        }
+
+        if (has_variant_dot_violation) {
+            var has_any_dot_comment = false;
+            for (variant_dot_edits.items) |ed| {
+                if (hasCommentsInByteRange(checker.source, checker.token_buffer, ed.start_byte, ed.end_byte)) {
+                    has_any_dot_comment = true;
+                    break;
+                }
+            }
+            const dot_edits: []const TextEdit = if (has_any_dot_comment) &.{} else variant_dot_edits.items;
+            try emitIdiomWarning(
+                sink_opt,
+                first_variant_dot_diag_span,
+                "redundant leading `.` before variant in `use` declaration",
+                "variants inside `Type.{…}` omit leading `.` (`DR-33`)",
+                "remove redundant leading `.` before variant",
+                dot_edits,
             );
         }
     }

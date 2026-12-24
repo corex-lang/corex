@@ -2247,3 +2247,56 @@ test "test_phase114b_adr26_std08_sw033_and_sw035_reflection_intrinsics_slices_an
     defer bad_repr_enum.deinit();
     try std.testing.expect(hasDiag(&bad_repr_enum.diagnostics, .e0423_invalid_bitfield_or_enum_cast));
 }
+
+test "test_intern_pool_extra_word_arena_pins_live_views_across_slab_growth_and_reset" {
+    var pool = try InternPool.init(std.testing.allocator);
+    defer pool.deinit();
+
+    const fn_ty = try pool.internFn(
+        .fn_ty,
+        &.{ .i32_ty, .u64_ty, .str_ty },
+        &.{ .let_mode, .inout_mode, .sink_mode },
+        .bool_ty,
+        false,
+    );
+    const tup_ty = try pool.internTuple(&.{ .u8_ty, .u16_ty, .u32_ty, .u64_ty });
+
+    // Capture live `FnSignatureView` and tuple element slice BEFORE forcing multi-slab growth:
+    const pinned_sig = pool.getFnSignatureView(fn_ty).?;
+    const pinned_tup = pool.getTupleElements(tup_ty);
+    const orig_param_ptr = pinned_sig.param_types.ptr;
+    const orig_tup_ptr = pinned_tup.ptr;
+
+    // Intern `3,000` distinct tuples + a jumbo `9,000`-word tuple (> `MAX_SHARED_SLAB_WORDS`):
+    var i: u32 = 0;
+    while (i < 3_000) : (i += 1) {
+        const arr_ty = try pool.internArray(.u8_ty, i + 1, false);
+        _ = try pool.internTuple(&.{ arr_ty, .usize_ty, .bool_ty });
+    }
+    const jumbo_elems = try std.testing.allocator.alloc(TypeId, 9_000);
+    defer std.testing.allocator.free(jumbo_elems);
+    @memset(jumbo_elems, .u32_ty);
+    const jumbo_tup = try pool.internTuple(jumbo_elems);
+    try std.testing.expectEqual(@as(usize, 9_000), pool.getTupleElements(jumbo_tup).len);
+
+    // Original views remain 100% intact at identical pinned slab addresses:
+    try std.testing.expectEqual(orig_param_ptr, pool.getFnSignatureView(fn_ty).?.param_types.ptr);
+    try std.testing.expectEqual(orig_tup_ptr, pool.getTupleElements(tup_ty).ptr);
+    try std.testing.expectEqual(@as(usize, 3), pinned_sig.paramCount());
+    try std.testing.expectEqual(TypeId.i32_ty, pinned_sig.getParamType(0));
+    try std.testing.expectEqual(TypeId.u64_ty, pinned_sig.getParamType(1));
+    try std.testing.expectEqual(TypeId.str_ty, pinned_sig.getParamType(2));
+    try std.testing.expectEqual(ParamMode.inout_mode, pinned_sig.getParamMode(1));
+    try std.testing.expectEqual(ParamMode.sink_mode, pinned_sig.getParamMode(2));
+    try std.testing.expectEqual(@as(usize, 4), pinned_tup.len);
+    try std.testing.expectEqual(TypeId.u64_ty.toU32(), pinned_tup[3]);
+
+    // `resetDynamic` retains allocated slabs and re-interns cleanly without leaks:
+    const retained_slab_count = pool.extra.slabs.items.len;
+    try std.testing.expect(retained_slab_count >= 3);
+    try pool.resetDynamic();
+    try std.testing.expectEqual(retained_slab_count, pool.extra.slabs.items.len);
+    const post_reset_fn = try pool.internFn(.fn_ty, &.{.f64_ty}, &.{.let_mode}, .i64_ty, false);
+    try std.testing.expectEqual(TypeId.f64_ty, pool.getFnSignatureView(post_reset_fn).?.getParamType(0));
+}
+

@@ -717,7 +717,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         \\/| unsafe: First safety doc.
         \\/| unsafe: Duplicate safety doc.
         \\pub unsafe fn dup_all(count: u32): u32?!DupErr => .Ok(.Some(count));
-        ++ "\n",
+    ++ "\n",
         &.{.w0213_duplicate_doc_entry},
         &.{},
     );
@@ -955,7 +955,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         \\/|
         \\/| : first_arg: Documented first operand.
         \\pub fn half_documented(first_arg: i32, second_arg: i32): i32 => first_arg +% second_arg;
-        ++ "\n",
+    ++ "\n",
         &.{.w0416_partial_doc_params},
         &.{},
     );
@@ -1133,7 +1133,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| : seed: Second parameter description.
             \\@expect(duplicate-doc-entry, reason: "verifying Scope-3 @expect across DocBlock")
             \\pub fn guarded_dup(seed: i32): i32 => seed;
-            ++ "\n",
+        ++ "\n",
             &.{},
             &.{ .w0213_duplicate_doc_entry, .w0002_unused_suppression },
         );
@@ -1151,7 +1151,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| : seed: Unique parameter description.
             \\@expect(duplicate-doc-entry, reason: "now stale after removing duplicate")
             \\pub fn stale_dup_expect(seed: i32): i32 => seed;
-            ++ "\n",
+        ++ "\n",
             &.{.w0002_unused_suppression},
             &.{.w0213_duplicate_doc_entry},
         );
@@ -1166,9 +1166,9 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\
             \\/| Wrappable entry line test.
             \\/|
-            ++ "\n/| : seed: Wrappable parameter description containing plain spaces stretching well beyond " ++
-                "column one hundred and fifty so `W0215` reflows onto a hanging indent cleanly.\n" ++
-                "pub fn wrappable_entry(seed: i32): i32 => seed;\n",
+        ++ "\n/| : seed: Wrappable parameter description containing plain spaces stretching well beyond " ++
+            "column one hundred and fifty so `W0215` reflows onto a hanging indent cleanly.\n" ++
+            "pub fn wrappable_entry(seed: i32): i32 => seed;\n",
             &.{.w0215_non_canonical_doc_order},
             &.{.w0124_line_too_long},
         );
@@ -1184,10 +1184,10 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| Fenced example exceeding 150 columns:
             \\/|
             \\/| ```cx
-            ++ "\n/| let non_reflowable_code_line: i32 = 1_i32 + 2_i32 + 3_i32 + 4_i32 + 5_i32 + 6_i32 + 7_i32 + " ++
-                "8_i32 + 9_i32 + 10_i32 + 11_i32 + 12_i32 + 13_i32 + 14_i32 + 15_i32;\n" ++
-                "/| ```\n" ++
-                "pub fn fenced_overlong(seed: i32): i32 => seed;\n",
+        ++ "\n/| let non_reflowable_code_line: i32 = 1_i32 + 2_i32 + 3_i32 + 4_i32 + 5_i32 + 6_i32 + 7_i32 + " ++
+            "8_i32 + 9_i32 + 10_i32 + 11_i32 + 12_i32 + 13_i32 + 14_i32 + 15_i32;\n" ++
+            "/| ```\n" ++
+            "pub fn fenced_overlong(seed: i32): i32 => seed;\n",
             &.{.w0124_line_too_long},
             &.{.w0215_non_canonical_doc_order},
         );
@@ -1224,7 +1224,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| : src: [Span] - Active window.
             \\/| => [Span]: Trimmed.
             \\pub fn trim_span(src: Span): Span => src;
-            ++ "\n",
+        ++ "\n",
             &.{},
             &.{ .w0214_redundant_doc_type, .w0421_broken_doc_link },
         );
@@ -1337,7 +1337,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
         \\/| => Loaded word.
         \\/| unsafe: `raw_ptr` must reference a live aligned `u32` allocation.
         \\pub unsafe fn read_fenced_word(raw_ptr: *u32): u32 => raw_ptr.*;
-        ++ "\n",
+    ++ "\n",
         &.{},
         &.{ .w0420_missing_unsafe_doc, .w0215_non_canonical_doc_order },
     );
@@ -1365,7 +1365,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| * [X] Checked
             \\/| 1. [x] Step
             \\pub fn verify_checklist(item: ValidSym): u32 => item.code;
-            ++ "\n",
+        ++ "\n",
             &.{},
             &.{.w0421_broken_doc_link},
         );
@@ -1379,7 +1379,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\
             \\/| Unmatched ` backtick followed by [CompletelyMissingLinkTarget].
             \\pub fn broken_after_tick(seed: u32): u32 => seed;
-            ++ "\n",
+        ++ "\n",
             &.{.w0421_broken_doc_link},
             &.{},
         );
@@ -1516,7 +1516,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
         \\
         \\/| Active placeholder item.
         \\pub fn active_anchor(): i32 => 1_i32;
-        ++ "\n",
+    ++ "\n",
         &.{},
         &.{.w0416_partial_doc_params},
     );
@@ -1605,7 +1605,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
     }
 
     // [LOW-2]: Unbraced double-dot `use cx/http.StatusCode. .Ok;` is rejected by the parser with a syntax error,
-    //          while valid `use cx/http.StatusCode.Ok;` and braced `SeekMode.{.Start, .End}` succeed:
+    //          canonical `SeekMode.{Start, End}` has zero warnings, and `SeekMode.{.Start, .End}` autofixes via `W0202`:
     {
         var bad_bundle = try buildStandaloneDocBundle(
             allocator,
@@ -1618,10 +1618,77 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
         var ok_bundle = try buildStandaloneDocBundle(
             allocator,
             FileId.fromInt(311),
-            "use cx/http.StatusCode.Ok;\nuse ./io.SeekMode.{.Start, .End};\npub fn anchor(): i32 => 0_i32;\n",
+            "use cx/http.StatusCode.Ok;\nuse ./io.SeekMode.{Start, End};\npub fn anchor(): i32 => 0_i32;\n",
         );
         defer ok_bundle.deinit();
         try std.testing.expect(!ok_bundle.parse_sink.hasErrors());
+
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        try db.setPackageSourceRoot(.root, "D:/p114c_low2/src");
+
+        const io_mod_src =
+            \\/# Seek Mode Primitives
+            \\/#
+            \\/# Exports `SeekMode` for canonical variant projection tests.
+            \\
+            \\/| Cursor seek anchor.
+            \\@derive(Copy, Equatable)
+            \\pub enum SeekMode {
+            \\    /| From start of stream.
+            \\    Start,
+            \\    /| From end of stream.
+            \\    End,
+            \\}
+        ++ "\n";
+        const use_dotted_variants_src =
+            \\/# Consumer With Redundant Variant Dots
+            \\/#
+            \\/# Verifies `W0202` strips leading `.` inside `SeekMode.{.Start, .End}` in 1 pass.
+            \\
+            \\use ./io.SeekMode.{.Start, .End};
+            \\
+            \\/| Checks whether `Start` differs from `End`.
+            \\pub fn is_mode_distinct(): bool => Start != End;
+        ++ "\n";
+
+        const fid_io = try vfs_map.setOverlay("D:/p114c_low2/src/io.cx", io_mod_src, .root);
+        const fid_consumer = try vfs_map.setOverlay("D:/p114c_low2/src/consumer.cx", use_dotted_variants_src, .root);
+        try db.setFilePackageId(fid_io, .root);
+        try db.setFilePath(fid_io, "D:/p114c_low2/src/io.cx");
+        _ = try db.setInput(fid_io, io_mod_src, .low);
+
+        try db.setFilePackageId(fid_consumer, .root);
+        try db.setFilePath(fid_consumer, "D:/p114c_low2/src/consumer.cx");
+        _ = try db.setInput(fid_consumer, use_dotted_variants_src, .low);
+
+        try db.discoverAndMountReachableUseGraph(&.{ fid_consumer, fid_io }, .{ .vfs_map = &vfs_map });
+        try db.setExplicitLintTargetFiles(&.{fid_consumer});
+
+        const pre_sink = try db.projectFileDiagnostics(fid_consumer);
+        try std.testing.expectEqual(@as(u32, 0), pre_sink.error_count);
+        try std.testing.expectEqual(@as(usize, 1), countDiagnosticCode(pre_sink, .w0202_non_idiomatic_construct));
+
+        const fixed_one_pass = try applySinkFixesOnePass(
+            allocator,
+            use_dotted_variants_src,
+            fid_consumer,
+            pre_sink,
+            &db.interner,
+        );
+        defer allocator.free(fixed_one_pass.patched_source);
+        try std.testing.expectEqual(@as(u32, 0), fixed_one_pass.skipped_conflict_count);
+        try std.testing.expectEqual(@as(u32, 1), fixed_one_pass.applied_count);
+        try std.testing.expect(
+            std.mem.indexOf(u8, fixed_one_pass.patched_source, "use ./io.SeekMode.{Start, End};\n") != null,
+        );
+
+        _ = try db.setInput(fid_consumer, fixed_one_pass.patched_source, .low);
+        const post_sink = try db.projectFileDiagnostics(fid_consumer);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
     }
 
     // [LOW-3]: Blank `/|` line between two `: param:` entries sets `DocBlockFlags.has_non_canonical_order == true`
@@ -2101,5 +2168,552 @@ test "test_phase114c_deterministic_prng_2000_doc_ast_fmt_and_dr33_use_fuzz" {
         defer fmt_bundle.deinit();
         try std.testing.expect(!fmt_bundle.parse_sink.hasErrors());
         try assertDocAstByteBijection(&fmt_bundle.parsed_docs, fmt_one.formatted_text.len);
+    }
+}
+
+// --------- Post-Phase Verification Regressions (1-6) ----------
+
+test "test_phase114c_post_phase_use_sort_parser_fmt_w0202_and_upgrader_regressions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [Fix 1] Tier-1 `use` sort orders named external packages strictly before quoted `"url@ver"` specifiers:
+    {
+        const tier1_unsorted =
+            \\use "github.com/acme/alpha@v1.0.0" as alpha_url;
+            \\use zstd/stream.Decoder;
+            \\use "github.com/acme/zeta@v2.0.0" as zeta_url & .Client;
+            \\use serde_json/tape.Tape;
+            \\
+            \\pub fn anchor(): i32 => 0_i32;
+        ++ "\n";
+        var fmt_one = try corex.formatSource(allocator, tier1_unsorted, FileId.fromInt(401));
+        defer fmt_one.deinit(allocator);
+        try std.testing.expect(!fmt_one.has_syntax_errors);
+
+        const p_serde = std.mem.indexOf(u8, fmt_one.formatted_text, "use serde_json/tape.Tape;\n").?;
+        const p_zstd = std.mem.indexOf(u8, fmt_one.formatted_text, "use zstd/stream.Decoder;\n").?;
+        const p_alpha = std.mem.indexOf(u8, fmt_one.formatted_text, "use \"github.com/acme/alpha@v1.0.0\" as alpha_url;\n").?;
+        const p_zeta = std.mem.indexOf(u8, fmt_one.formatted_text, "use \"github.com/acme/zeta@v2.0.0\" as zeta_url & .Client;\n").?;
+        try std.testing.expect(p_serde < p_zstd);
+        try std.testing.expect(p_zstd < p_alpha);
+        try std.testing.expect(p_alpha < p_zeta);
+
+        var fmt_two = try corex.formatSource(allocator, fmt_one.formatted_text, FileId.fromInt(402));
+        defer fmt_two.deinit(allocator);
+        try std.testing.expect(!fmt_two.is_changed);
+    }
+
+    // [Fix 2] Identity `as <prim_type>` (`use ./str as str;`), `parseUseNestedVariantItem` validation,
+    //         `use pkg.{self};` recovery without invalid `use pkg;`, and `use pkg & .Foo;` vs `async` `E0252`:
+    {
+        // (2a) `use ./str as str;` and `pub use ./str as str & .{FmtArgs, String};` parse cleanly and strip in 1 pass:
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        try db.setPackageSourceRoot(.root, "D:/p114c_prim_alias/src");
+
+        const str_mod_src =
+            \\/# String Primitives Facade
+            \\/#
+            \\/# Exports `StrCursor`, `StrSlice`, and `trim_ascii` for identity `as str` verification.
+            \\
+            \\/| Byte cursor record.
+            \\@derive(Copy)
+            \\pub struct StrCursor {
+            \\    /| Current byte index.
+            \\    pub count: u32,
+            \\}
+            \\
+            \\/| Borrowed slice descriptor record.
+            \\@derive(Copy)
+            \\pub struct StrSlice {
+            \\    /| Byte length.
+            \\    pub byte_len: u32,
+            \\}
+            \\
+            \\/| Returns trimmed byte count.
+            \\pub fn trim_ascii(len: u32): u32 => len;
+        ++ "\n";
+        const facade_src =
+            \\/# String Re-Export Facade
+            \\/#
+            \\/# Exercises redundant `as str` module alias removal via `W0202` and `corex fmt`.
+            \\
+            \\pub use ./str as str & .{StrCursor, StrSlice};
+            \\
+            \\/| Combines [./str.trim_ascii] input length from [StrSlice] and [StrCursor].
+            \\pub fn check_str(val: StrSlice, cur: StrCursor): u32 => val.byte_len +% cur.count;
+        ++ "\n";
+
+        var fmt_str = try corex.formatSource(allocator, facade_src, FileId.fromInt(403));
+        defer fmt_str.deinit(allocator);
+        try std.testing.expect(!fmt_str.has_syntax_errors);
+        try std.testing.expect(std.mem.indexOf(u8, fmt_str.formatted_text, "pub use ./str & .{StrCursor, StrSlice};\n") != null);
+
+        const fid_str = try vfs_map.setOverlay("D:/p114c_prim_alias/src/str.cx", str_mod_src, .root);
+        const fid_facade = try vfs_map.setOverlay("D:/p114c_prim_alias/src/lib.cx", facade_src, .root);
+        try db.setFilePackageId(fid_str, .root);
+        try db.setFilePath(fid_str, "D:/p114c_prim_alias/src/str.cx");
+        _ = try db.setInput(fid_str, str_mod_src, .low);
+
+        try db.setFilePackageId(fid_facade, .root);
+        try db.setFilePath(fid_facade, "D:/p114c_prim_alias/src/lib.cx");
+        _ = try db.setInput(fid_facade, facade_src, .low);
+        try db.registerPackageRootFile(.root, fid_facade);
+        try db.discoverAndMountReachableUseGraph(&.{ fid_facade, fid_str }, .{ .vfs_map = &vfs_map });
+        try db.setExplicitLintTargetFiles(&.{fid_facade});
+
+        const pre_sink = try db.projectFileDiagnostics(fid_facade);
+        try std.testing.expectEqual(@as(u32, 0), pre_sink.error_count);
+        try std.testing.expectEqual(@as(usize, 1), countDiagnosticCode(pre_sink, .w0202_non_idiomatic_construct));
+
+        const fixed_str = try applySinkFixesOnePass(allocator, facade_src, fid_facade, pre_sink, &db.interner);
+        defer allocator.free(fixed_str.patched_source);
+        try std.testing.expectEqual(@as(u32, 1), fixed_str.applied_count);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_str.patched_source, "pub use ./str & .{StrCursor, StrSlice};\n") != null);
+
+        _ = try db.setInput(fid_facade, fixed_str.patched_source, .low);
+        const post_sink = try db.projectFileDiagnostics(fid_facade);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
+
+        // Retired `use ./str as str.{String};` still emits `E0253` + 1-pass fix to `use ./str & .String;`:
+        const retired_str_dot = "use ./str as str.{String};\npub fn anchor(): i32 => 0_i32;\n";
+        var retired_str_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(404), retired_str_dot);
+        defer retired_str_bundle.deinit();
+        try std.testing.expect(hasDiagnosticCode(&retired_str_bundle.parse_sink, .e0253_retired_use_tree_self_item));
+        const retired_str_fix = try applySinkFixesOnePass(
+            allocator,
+            retired_str_dot,
+            FileId.fromInt(404),
+            &retired_str_bundle.parse_sink,
+            &retired_str_bundle.interner,
+        );
+        defer allocator.free(retired_str_fix.patched_source);
+        try std.testing.expect(std.mem.indexOf(u8, retired_str_fix.patched_source, "use ./str & .String;\n") != null);
+
+        // `use cx/async as async;` remains rejected with `E0252`:
+        var async_bad_alias = try buildStandaloneDocBundle(
+            allocator,
+            FileId.fromInt(405),
+            "use cx/async as async;\npub fn anchor(): i32 => 0_i32;\n",
+        );
+        defer async_bad_alias.deinit();
+        try std.testing.expect(hasDiagnosticCode(&async_bad_alias.parse_sink, .e0252_invalid_use_placement_or_alias));
+
+        // (2b) `parseUseNestedVariantItem` rejects lowercase `.ident` variants and `as _` on variants with `E0252`:
+        for ([_][]const u8{
+            "use cx/http.StatusCode.ok;\npub fn anchor(): i32 => 0_i32;\n",
+            "use cx/http.StatusCode.{Ok, bad_lower};\npub fn anchor(): i32 => 0_i32;\n",
+            "use cx/http.StatusCode.Ok as _;\npub fn anchor(): i32 => 0_i32;\n",
+            "use cx/http.StatusCode.{Ok as _};\npub fn anchor(): i32 => 0_i32;\n",
+        }, 0..) |bad_var_src, case_i| {
+            var var_bundle = try buildStandaloneDocBundle(
+                allocator,
+                FileId.fromInt(@intCast(410 + case_i)),
+                bad_var_src,
+            );
+            defer var_bundle.deinit();
+            try std.testing.expect(hasDiagnosticCode(&var_bundle.parse_sink, .e0252_invalid_use_placement_or_alias));
+        }
+
+        // Malformed `PascalCase` variant `Bad_Var` triggers `W0201` casing warning:
+        try checkSingleRootSource(
+            allocator,
+            "src/w0201_variant_case.cx",
+            \\/# Variant Casing Warning Check
+            \\/#
+            \\/# Verifies `Bad_Var` in `use` variant projection emits `W0201` (`E0403` allowed on unresolved module).
+            \\
+            \\use cx/http.StatusCode.Bad_Var;
+            \\
+            \\/| Placeholder function.
+            \\pub fn anchor(): i32 => 0_i32;
+        ++ "\n",
+            &.{.w0201_non_canonical_identifier_case},
+            &.{},
+        );
+
+        // (2c) `use pkg.{self};` emits `E0253` WITHOUT suggesting invalid `use pkg;`,
+        //      and `use pkg & .Foo;` distinguishes root `pkg` from `async` in `E0252`:
+        var pkg_self_bundle = try buildStandaloneDocBundle(
+            allocator,
+            FileId.fromInt(420),
+            "use pkg.{self};\npub fn anchor(): i32 => 0_i32;\n",
+        );
+        defer pkg_self_bundle.deinit();
+        try std.testing.expect(hasDiagnosticCode(&pkg_self_bundle.parse_sink, .e0253_retired_use_tree_self_item));
+        for (pkg_self_bundle.parse_sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0253_retired_use_tree_self_item) {
+                try std.testing.expectEqual(@as(usize, 0), diag_item.suggestions.len);
+            }
+        }
+
+        var pkg_amp_bundle = try buildStandaloneDocBundle(
+            allocator,
+            FileId.fromInt(421),
+            "use pkg & .Foo;\npub fn anchor(): i32 => 0_i32;\n",
+        );
+        defer pkg_amp_bundle.deinit();
+        try std.testing.expect(hasDiagnosticCode(&pkg_amp_bundle.parse_sink, .e0252_invalid_use_placement_or_alias));
+        var saw_pkg_msg = false;
+        for (pkg_amp_bundle.parse_sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0252_invalid_use_placement_or_alias) {
+                try std.testing.expect(std.mem.indexOf(u8, diag_item.message, "async") == null);
+                if (std.mem.indexOf(u8, diag_item.message, "`pkg`") != null) saw_pkg_msg = true;
+            }
+        }
+        try std.testing.expect(saw_pkg_msg);
+    }
+
+    // [Fix 3] `corex fmt` strips leading `.` when merging `SeekMode.{.Start}` + `SeekMode.End` (Path A & Path B)
+    //         and wraps `> 100`-column `& .` dual imports within `<= 100` cols in both Path A and Path B:
+    {
+        const merge_variants_src =
+            \\use ./io.SeekMode.{.Start};
+            \\use ./io.SeekMode.End;
+            \\
+            \\// Path-B comment firewall preserving comments while stripping leading variant dots:
+            \\use ./other.SeekMode.{.Start, End};
+            \\
+            \\pub fn anchor(): i32 => 0_i32;
+        ++ "\n";
+        var fmt_merged = try corex.formatSource(allocator, merge_variants_src, FileId.fromInt(430));
+        defer fmt_merged.deinit(allocator);
+        try std.testing.expect(!fmt_merged.has_syntax_errors);
+        try std.testing.expect(std.mem.indexOf(u8, fmt_merged.formatted_text, "use ./io.SeekMode.{End, Start};\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fmt_merged.formatted_text, "use ./other.SeekMode.{End, Start};\n") != null);
+
+        const overlong_dual_src =
+            \\use "github.com/very-long-organization-name/extremely-long-package-repo@v1.2.3/sub" as long_pkg_a & .StatusCode.{Ok, NotFound};
+            \\use "github.com/very-long-organization-name/extremely-long-package-repo@v1.2.3/two" as long_pkg_b & .{AlphaItem, BetaItem};
+            \\// Commented Path-B > 100-col 1-symbol and 2-variant dual imports:
+            \\use "github.com/very-long-organization-name/extremely-long-package-repo@v1.2.3/three" as long_pkg_c & .VeryLongClientSymbol;
+            \\// Second Path-B firewall:
+            \\use "github.com/very-long-organization-name/extremely-long-package-repo@v1.2.3/four" as long_pkg_d & .StatusCode.{Ok, NotFound};
+            \\
+            \\pub fn anchor(): i32 => 0_i32;
+        ++ "\n";
+        var fmt_overlong_p1 = try corex.formatSource(allocator, overlong_dual_src, FileId.fromInt(431));
+        defer fmt_overlong_p1.deinit(allocator);
+        try std.testing.expect(!fmt_overlong_p1.has_syntax_errors);
+
+        var line_it = std.mem.splitScalar(u8, fmt_overlong_p1.formatted_text, '\n');
+        while (line_it.next()) |out_line| {
+            if (doc_ast.countUtf8CodepointsLossy(out_line) > 100) {
+                std.debug.print("Over-100-col formatted use line ({d}): {s}\n", .{ out_line.len, out_line });
+                return error.TestExpectedEqual;
+            }
+        }
+
+        var fmt_overlong_p2 = try corex.formatSource(allocator, fmt_overlong_p1.formatted_text, FileId.fromInt(432));
+        defer fmt_overlong_p2.deinit(allocator);
+        try std.testing.expect(!fmt_overlong_p2.is_changed);
+        try std.testing.expectEqualStrings(fmt_overlong_p1.formatted_text, fmt_overlong_p2.formatted_text);
+    }
+
+    // [Fix 6] `upgrade_rules` (`49` rules, updated `UR-30-03` summary) & `upgrade_engine` (`{self, StatusCode.Ok}` and `cx/async.{self, spawn}`):
+    {
+        try std.testing.expectEqual(@as(usize, 49), corex.upgrade_rules.UPGRADE_RULE_COUNT);
+        const ur3003_desc = corex.upgrade_rules.UpgradeRuleId.ur_30_03_use_self_alias_and_flat_trees.asDescriptor();
+        try std.testing.expect(std.mem.indexOf(u8, ur3003_desc.summary, "'[as <alias>] & .{A, B}'") != null);
+
+        const legacy_use_src =
+            \\/# Legacy Use Brace Tree Upgrade Test
+            \\/#
+            \\/# Exercises `{self, StatusCode.Ok}`, `{self, StatusCode.{.Ok, .NotFound}}`, and `cx/async.{self, spawn}`.
+            \\
+            \\use cx/http.{self, StatusCode.Ok};
+            \\use ./net.{self, StatusCode.{.Ok, .NotFound}};
+            \\use cx/async.{self, spawn};
+            \\
+            \\/| Entrypoint placeholder.
+            \\pub fn anchor(): i32 => 0_i32;
+        ++ "\n";
+        var up_p1 = try corex.upgrade_engine.upgradeSource(allocator, legacy_use_src, FileId.fromInt(440), .{});
+        defer up_p1.deinit(allocator);
+        try std.testing.expect(up_p1.is_changed);
+        try std.testing.expect(!up_p1.is_rolled_back);
+        try std.testing.expect(std.mem.indexOf(u8, up_p1.upgraded_source, "use cx/http & .StatusCode.Ok;\n") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, up_p1.upgraded_source, "use ./net & .StatusCode.{NotFound, Ok};\n") != null,
+        );
+        try std.testing.expect(
+            std.mem.indexOf(u8, up_p1.upgraded_source, "use cx/async as async_mod & .spawn;\n") != null,
+        );
+
+        var up_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(441), up_p1.upgraded_source);
+        defer up_bundle.deinit();
+        try std.testing.expect(!up_bundle.parse_sink.hasErrors());
+
+        var up_p2 = try corex.upgrade_engine.upgradeSource(allocator, up_p1.upgraded_source, FileId.fromInt(442), .{});
+        defer up_p2.deinit(allocator);
+        try std.testing.expect(!up_p2.is_changed);
+    }
+}
+
+test "test_phase114c_post_phase_lint_filter_160_line_doc_and_doc_ast_edge_cases" {
+    const allocator = std.testing.allocator;
+
+    // [Fix 4] `>= 129`-line (`160`-line) `/|` blocks preserve laminar Scope-3 `@allow(W0215)` and `@expect(W0215)`:
+    {
+        var long_doc_builder: std.ArrayListUnmanaged(u8) = .empty;
+        defer long_doc_builder.deinit(allocator);
+        try long_doc_builder.appendSlice(
+            allocator,
+            "/# Large DocBlock Laminar Suppression Check\n/#\n/# Exercises 160-line `/|` blocks.\n\n",
+        );
+
+        // First 160-line block with trailing space on line 0 (`W0215` trigger) suppressed by `@allow(W0215)`:
+        try long_doc_builder.appendSlice(allocator, "/| Non-canonical trailing space on line zero.   \n");
+        var line_i: usize = 1;
+        while (line_i < 160) : (line_i += 1) {
+            try long_doc_builder.print(allocator, "/| Prose line {d} inside 160-line attached docstring.\n", .{line_i});
+        }
+        try long_doc_builder.appendSlice(
+            allocator,
+            "@allow(W0215) // Testing >= 129-line Scope-3 suppression coverage.\npub fn allowed_large_doc(seed: i32): i32 => seed;\n\n",
+        );
+
+        // Second 160-line block with out-of-order entry on line 0 fulfilled by `@expect(non-canonical-doc-order, …)`:
+        try long_doc_builder.appendSlice(allocator, "/| : seed: Out-of-order entry on line zero above prose.\n");
+        line_i = 1;
+        while (line_i < 160) : (line_i += 1) {
+            try long_doc_builder.print(allocator, "/| Prose line {d} below entry in 160-line docstring.\n", .{line_i});
+        }
+        try long_doc_builder.appendSlice(
+            allocator,
+            "@expect(non-canonical-doc-order, reason: \"verifying O(1) 160-line DocBlock @expect range\")\n" ++
+                "pub fn expected_large_doc(seed: i32): i32 => seed;\n",
+        );
+
+        try checkSingleRootSource(
+            allocator,
+            "src/large_160_line_doc_suppression.cx",
+            long_doc_builder.items,
+            &.{},
+            &.{ .w0215_non_canonical_doc_order, .w0002_unused_suppression },
+        );
+    }
+
+    // [Fix 5a] `[Self.Item: Copy, T]` inline associated-type bound does NOT pollute `extractCstDocSignatureOrder`:
+    {
+        const assoc_bound_src =
+            \\/| Processes elements of type `T`.
+            \\/|
+            \\/| : T: Target output element type.
+            \\pub trait CollectInto {
+            \\    /| Associated item type.
+            \\    type Item;
+            \\
+            \\    /| Collects items alongside `T`.
+            \\    /|
+            \\    /| : T: Extra payload parameter.
+            \\    /| : count: Element limit.
+            \\    fn collect_with[Self.Item: Copy, T](&self, count: usize);
+            \\}
+        ++ "\n";
+        var assoc_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(450), assoc_bound_src);
+        defer assoc_bundle.deinit();
+        try std.testing.expect(!assoc_bundle.parse_sink.hasErrors());
+
+        var found_collect_block = false;
+        for (assoc_bundle.parsed_docs.blocks.items) |blk_item| {
+            if (blk_item.attached_cst.isNone()) continue;
+            if (assoc_bundle.cst_arena.getNode(blk_item.attached_cst).kind == .trait_member and blk_item.entry_count == 2) {
+                var sig_order = try doc_ast.extractCstDocSignatureOrder(
+                    allocator,
+                    assoc_bound_src,
+                    &assoc_bundle.token_buffer,
+                    &assoc_bundle.cst_arena,
+                    blk_item.attached_cst,
+                );
+                defer sig_order.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 1), sig_order.genericParams().len);
+                try std.testing.expectEqualStrings("T", sig_order.genericParams()[0]);
+                try std.testing.expectEqual(@as(usize, 1), sig_order.valueParams().len);
+                try std.testing.expectEqualStrings("count", sig_order.valueParams()[0]);
+                found_collect_block = true;
+            }
+        }
+        try std.testing.expect(found_collect_block);
+    }
+
+    // [Fix 5b] `[text](https://…/[Foo])`, `[text][Ref]`, and CommonMark `[RFC9110]: url` link reference definitions:
+    {
+        const md_links_src =
+            \\/# Markdown Link Disambiguation
+            \\/#
+            \\/# Verifies URL destinations, `[text][ref]`, and `[ref]: url` definitions emit zero false `W0421`.
+            \\
+            \\/| Valid in-scope struct.
+            \\@derive(Copy)
+            \\pub struct RealTarget {
+            \\    /| Value field.
+            \\    pub code: u32,
+            \\}
+            \\
+            \\/| Follows [RFC9110] and [spec](https://example.com/api/[NotASymbol]) plus [guide][GuideRef] using [RealTarget].
+            \\/|
+            \\/| [RFC9110]: https://www.rfc-editor.org/rfc/rfc9110/[IgnoredInDef]
+            \\/| [GuideRef]: https://example.com/guide
+            \\pub fn parse_http(target: RealTarget): u32 => target.code;
+        ++ "\n";
+        var link_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(451), md_links_src);
+        defer link_bundle.deinit();
+        try std.testing.expectEqual(@as(usize, 1), link_bundle.parsed_docs.links.items.len);
+        try std.testing.expectEqualStrings("RealTarget", link_bundle.parsed_docs.links.items[0].targetSlice(md_links_src));
+
+        try checkSingleRootSource(
+            allocator,
+            "src/md_links_clean.cx",
+            md_links_src,
+            &.{},
+            &.{.w0421_broken_doc_link},
+        );
+    }
+
+    // [Fix 5c] Unparenthesized `: <ident> = <default_expr>:` (`W0214` 1-pass fix) & JSDoc `@param {T} [x=10] - desc`:
+    {
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        const fid = FileId.fromInt(452);
+        try db.setFilePackageId(fid, .root);
+        try db.setFilePath(fid, "src/unparen_default_and_jsdoc_opt.cx");
+        const default_doc_src =
+            \\/# Unparenthesized Default and JSDoc Optional Param Check
+            \\/#
+            \\/# Verifies `: x = default:` and `@param {u32} [step=10] - …` canonicalize in 1 pass.
+            \\
+            \\/| Formats delimited sequence.
+            \\/|
+            \\/| : limit = 100: Upper element bound.
+            \\/| : sep = ":": Delimiter string containing colon.
+            \\/| @param {u32} [step=10] - Stride between items.
+            \\/| => Encoded length.
+            \\pub fn format_seq(limit: u32, sep: str, step: u32): u32 {
+            \\    _ = sep;
+            \\    return limit +% step;
+            \\}
+        ++ "\n";
+        _ = try db.setInput(fid, default_doc_src, .low);
+        try db.setExplicitLintTargetFiles(&.{fid});
+
+        const pre_sink = try db.projectFileDiagnostics(fid);
+        try std.testing.expect(hasDiagnosticCode(pre_sink, .w0214_redundant_doc_type));
+        try std.testing.expect(hasDiagnosticCode(pre_sink, .w0215_non_canonical_doc_order));
+        try std.testing.expect(!hasDiagnosticCode(pre_sink, .w0421_broken_doc_link));
+
+        const patch_one = try applySinkFixesOnePass(allocator, default_doc_src, fid, pre_sink, &db.interner);
+        defer allocator.free(patch_one.patched_source);
+        try std.testing.expectEqual(@as(u32, 0), patch_one.skipped_conflict_count);
+        try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : limit: Upper element bound.\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : sep: Delimiter string containing colon.\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : step: Stride between items.\n") != null);
+
+        _ = try db.setInput(fid, patch_one.patched_source, .low);
+        const post_sink = try db.projectFileDiagnostics(fid);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
+        try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
+    }
+
+    // [Fix 5d] Unclosed trailing prose code fence auto-closes before hoisted structured entries (Pass-1 idempotent),
+    //          tightened `isVerbatimStructuredContinuation`, `nextAtomicDocWord` (`[0, buf.len())` & double backticks),
+    //          zero-width `LinkPatchOverlay` safety, and trailing-space blank `"/| \n"` detection:
+    {
+        const unclosed_fence_src =
+            \\/| : ptr: Non-null word pointer.
+            \\/| unsafe: Caller must uphold alignment invariants.
+            \\/| Example with unclosed fence hoisted above structured entries:
+            \\/| ```cx
+            \\/| let sample = 42_u32;
+            \\pub unsafe fn read_ptr(ptr: *u32): u32 => ptr.*;
+        ++ "\n";
+        var fence_p1 = try corex.formatSource(allocator, unclosed_fence_src, FileId.fromInt(453));
+        defer fence_p1.deinit(allocator);
+        try std.testing.expect(!fence_p1.has_syntax_errors);
+        try std.testing.expect(std.mem.indexOf(u8, fence_p1.formatted_text, "/| let sample = 42_u32;\n/| ```\n/|\n/| : ptr:") != null);
+
+        var fence_p2 = try corex.formatSource(allocator, fence_p1.formatted_text, FileId.fromInt(454));
+        defer fence_p2.deinit(allocator);
+        try std.testing.expect(!fence_p2.is_changed);
+        try std.testing.expectEqualStrings(fence_p1.formatted_text, fence_p2.formatted_text);
+
+        var post_fence_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(455), fence_p1.formatted_text);
+        defer post_fence_bundle.deinit();
+        try std.testing.expectEqual(@as(u16, 2), post_fence_bundle.parsed_docs.blocks.items[0].entry_count);
+
+        // Mid-sentence `#123`, `|x| x + 1`, `> 0`, and `[0, buf.len())` reflow cleanly while `# Heading` & `| A | B |` stay verbatim:
+        const cont_and_atomic_src =
+            \\/| Evaluates window bounds.
+            \\/|
+            \\/| : count: Must satisfy `count`
+            \\/|     > 0 for issue
+            \\/|     #123 with closure
+            \\/|     |x| x + 1 across `[0, count)` and [0, buf.len()) plus [``a`b``] tail:
+            \\/|     - First bullet item
+            \\/|     | Col | Meaning |
+            \\/|     ### Notes
+            \\pub fn eval_window(count: u32): u32 => count;
+        ++ "\n";
+        var cont_p1 = try corex.formatSource(allocator, cont_and_atomic_src, FileId.fromInt(456));
+        defer cont_p1.deinit(allocator);
+        try std.testing.expect(
+            std.mem.indexOf(
+                u8,
+                cont_p1.formatted_text,
+                "/| : count: Must satisfy `count` > 0 for issue #123 with closure |x| x + 1",
+            ) != null,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     - First bullet item\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     | Col | Meaning |\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     ### Notes\n") != null);
+
+        var cont_p2 = try corex.formatSource(allocator, cont_p1.formatted_text, FileId.fromInt(457));
+        defer cont_p2.deinit(allocator);
+        try std.testing.expect(!cont_p2.is_changed);
+
+        // Zero-width `LinkPatchOverlay` (`start_byte == end_byte`) must never drop source bytes:
+        var ov_bundle = try buildStandaloneDocBundle(
+            allocator,
+            FileId.fromInt(458),
+            "/| Preserves exact characters.\npub fn keep_chars(): i32 => 1_i32;\n",
+        );
+        defer ov_bundle.deinit();
+        const blk0_line0 = ov_bundle.parsed_docs.lines.items[0];
+        const zero_ov = [_]doc_ast.LinkPatchOverlay{.{
+            .start_byte = blk0_line0.contentStartByte(),
+            .end_byte = blk0_line0.contentStartByte(),
+            .replacement = "IGNORED",
+        }};
+        const ov_norm = try doc_ast.formatNormalizedDocBlock(
+            allocator,
+            "/| Preserves exact characters.\npub fn keep_chars(): i32 => 1_i32;\n",
+            &ov_bundle.token_buffer,
+            &ov_bundle.cst_arena,
+            &ov_bundle.parsed_docs,
+            DocBlockId.fromInt(0),
+            .{ .link_overlays = &zero_ov },
+        );
+        defer allocator.free(ov_norm);
+        try std.testing.expectEqualStrings("/| Preserves exact characters.", ov_norm);
+
+        // Trailing-space blank `"/| \n"` sets `has_non_canonical_order == true` and triggers `W0215`:
+        const trailing_sp_blank_src =
+            "/# Blank Doc Line Space Check\n/#\n/# Verifies `/| ` blank line triggers `W0215`.\n\n" ++
+            "/| Summary line.\n/| \n/| Details paragraph.\npub fn trailing_blank_space(): i32 => 1_i32;\n";
+        var blank_sp_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(459), trailing_sp_blank_src);
+        defer blank_sp_bundle.deinit();
+        try std.testing.expect(blank_sp_bundle.parsed_docs.blocks.items[1].flags.has_non_canonical_order);
+
+        try checkSingleRootSource(
+            allocator,
+            "src/trailing_space_blank_doc.cx",
+            trailing_sp_blank_src,
+            &.{.w0215_non_canonical_doc_order},
+            &.{},
+        );
     }
 }

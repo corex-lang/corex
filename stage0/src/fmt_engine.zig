@@ -1093,14 +1093,12 @@ const UseSpecEntry = struct {
     }
 };
 
-/// Single enum variant binding inside `Type.{VarA, VarB as Alias}` (`DR-30` `ADR-30B`).
+/// Single enum variant binding inside `Type.{VarA, VarB as Alias}` (`DR-33` §2.1).
 const CanonicalUseVariant = struct {
     /// Variant identifier lexeme (`PascalCase` or `SCREAMING_SNAKE_CASE`).
     name: []const u8,
     /// Optional `as <Alias>` target lexeme (`null` when unaliased).
     alias: ?[]const u8 = null,
-    /// Whether the source wrote a leading `.` before the variant name (`.VarA` vs `VarA`).
-    has_leading_dot: bool = false,
 
     /// Compares two `CanonicalUseVariant` entries in canonical ASCII order (`name ASC, alias ASC`).
     pub fn lessThan(_: void, lhs: CanonicalUseVariant, rhs: CanonicalUseVariant) bool {
@@ -1152,17 +1150,6 @@ const CanonicalUseSymbol = struct {
     }
 };
 
-/// Counts leading `"../"` parent-directory hops on a Tier-3 relative `mod_path`.
-fn countUseParentClimbHops(mod_path: []const u8) usize {
-    var hops: usize = 0;
-    var offset: usize = 0;
-    while (offset + 3 <= mod_path.len and std.mem.eql(u8, mod_path[offset .. offset + 3], "../")) {
-        hops += 1;
-        offset += 3;
-    }
-    return hops;
-}
-
 /// Merged, deduplicated 4-tier header `use` statement bucket (`DR-33` §3.1 Steps 1–5).
 const CanonicalMergedUse = struct {
     /// Visibility sub-tier (`0` = private, `1` = `pub(super)`, `2` = `pub(pkg)`, `3` = `pub`, `4` = custom).
@@ -1203,12 +1190,13 @@ const CanonicalMergedUse = struct {
         self.* = undefined;
     }
 
-    /// Orders merged `use` buckets by `(private < re-export, tier ASC, ../ hops DESC, mod_path ASC, vis_rank ASC, attrs ASC)`.
+    /// Orders merged `use` buckets by `(private < re-export, tier ASC, named < quoted, ../ hops DESC, mod_path ASC, vis_rank ASC, attrs ASC)`.
     pub fn lessThan(_: void, lhs: CanonicalMergedUse, rhs: CanonicalMergedUse) bool {
         const lhs_is_reexport = lhs.vis_rank != 0;
         const rhs_is_reexport = rhs.vis_rank != 0;
         if (lhs_is_reexport != rhs_is_reexport) return !lhs_is_reexport;
         if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
+        if (lhs.is_string_spec != rhs.is_string_spec) return !lhs.is_string_spec;
         if (lhs.tier == 3) {
             const lhs_hops = countUseParentClimbHops(lhs.mod_path);
             const rhs_hops = countUseParentClimbHops(rhs.mod_path);
@@ -2287,6 +2275,17 @@ fn buildTokenTriviaMeta(
 
 // ----------------- CST Node & Token Utilities -----------------
 
+/// Counts leading `"../"` parent-directory hops on a Tier-3 relative `mod_path`.
+fn countUseParentClimbHops(mod_path: []const u8) usize {
+    var hops: usize = 0;
+    var offset: usize = 0;
+    while (offset + 3 <= mod_path.len and std.mem.eql(u8, mod_path[offset .. offset + 3], "../")) {
+        hops += 1;
+        offset += 3;
+    }
+    return hops;
+}
+
 /// Returns `true` if `token_buffer` contains any lexer-errored, invalid, or synthesized recovery token.
 fn hasAnyErrorOrSynthesizedTokens(token_buffer: *const TokenBuffer) bool {
     const token_count = token_buffer.countTokens();
@@ -3095,45 +3094,6 @@ const CstFormatter = struct {
         return std.mem.startsWith(u8, trimmed, "/#");
     }
 
-    /// Matches an opening CommonMark code fence (```` ``` ```` or `~~~`) on stripped doc content (`lead_spaces <= 3`).
-    fn matchCommonMarkFenceOpen(after_slash_pair: []const u8) ?struct { fence_char: u8, run_len: usize } {
-        const content = if (after_slash_pair.len > 0 and after_slash_pair[0] == ' ')
-            after_slash_pair[1..]
-        else
-            after_slash_pair;
-        var lead_spaces: usize = 0;
-        while (lead_spaces < content.len and content[lead_spaces] == ' ') : (lead_spaces += 1) {}
-        if (lead_spaces > 3) return null;
-        const trimmed_left = content[lead_spaces..];
-        if (trimmed_left.len < 3) return null;
-        const first_ch = trimmed_left[0];
-        if (first_ch != '`' and first_ch != '~') return null;
-        var run_len: usize = 0;
-        while (run_len < trimmed_left.len and trimmed_left[run_len] == first_ch) : (run_len += 1) {}
-        if (run_len < 3) return null;
-        if (first_ch == '`' and std.mem.indexOfScalar(u8, trimmed_left[run_len..], '`') != null) {
-            return null;
-        }
-        return .{ .fence_char = first_ch, .run_len = run_len };
-    }
-
-    /// Returns `true` when `after_slash_pair` closes an active CommonMark code fence (`active_char`, `>= active_len`).
-    fn isCommonMarkFenceClose(after_slash_pair: []const u8, active_char: u8, active_len: usize) bool {
-        const content = if (after_slash_pair.len > 0 and after_slash_pair[0] == ' ')
-            after_slash_pair[1..]
-        else
-            after_slash_pair;
-        var lead_spaces: usize = 0;
-        while (lead_spaces < content.len and content[lead_spaces] == ' ') : (lead_spaces += 1) {}
-        if (lead_spaces > 3) return false;
-        const trimmed_left = content[lead_spaces..];
-        if (trimmed_left.len < active_len or trimmed_left[0] != active_char) return false;
-        var run_len: usize = 0;
-        while (run_len < trimmed_left.len and trimmed_left[run_len] == active_char) : (run_len += 1) {}
-        if (run_len < active_len) return false;
-        return std.mem.trim(u8, trimmed_left[run_len..], " \t").len == 0;
-    }
-
     /// Emits a `/#` or fallback `/|` line with `ADR-24A` 2-byte prefix space normalization while preserving fenced code blocks.
     fn emitNormalizedDocComment(
         self: *CstFormatter,
@@ -3142,17 +3102,27 @@ const CstFormatter = struct {
         active_fence_len: *usize,
     ) !void {
         const after_prefix = trimmed[2..];
+        const stripped_after_space = if (after_prefix.len > 0 and after_prefix[0] == ' ')
+            after_prefix[1..]
+        else
+            after_prefix;
+        var lead_spaces: usize = 0;
+        while (lead_spaces < stripped_after_space.len and stripped_after_space[lead_spaces] == ' ') : (lead_spaces += 1) {}
+        const trimmed_left = stripped_after_space[lead_spaces..];
+
         var is_fence_delim = false;
-        if (active_fence_char.* == 0) {
-            if (matchCommonMarkFenceOpen(after_prefix)) |opened| {
-                active_fence_char.* = opened.fence_char;
-                active_fence_len.* = opened.run_len;
+        if (lead_spaces <= 3) {
+            if (active_fence_char.* == 0) {
+                if (doc_ast_mod.matchOpeningCodeFence(trimmed_left)) |opened| {
+                    active_fence_char.* = opened.fence_char;
+                    active_fence_len.* = opened.run_len;
+                    is_fence_delim = true;
+                }
+            } else if (doc_ast_mod.isClosingCodeFence(trimmed_left, active_fence_char.*, active_fence_len.*)) {
                 is_fence_delim = true;
+                active_fence_char.* = 0;
+                active_fence_len.* = 0;
             }
-        } else if (isCommonMarkFenceClose(after_prefix, active_fence_char.*, active_fence_len.*)) {
-            is_fence_delim = true;
-            active_fence_char.* = 0;
-            active_fence_len.* = 0;
         }
         if (active_fence_char.* != 0 and !is_fence_delim) {
             try self.doc_arena.emitText(trimmed);
@@ -4893,9 +4863,7 @@ const CstFormatter = struct {
                 var var_trailing_comma = false;
                 while (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind != .rbrace) {
                     var_trailing_comma = false;
-                    var has_dot = false;
                     if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
-                        has_dot = true;
                         pos.* += 1;
                         if (pos.* >= toks.len) {
                             sym.deinit(self.allocator);
@@ -4930,7 +4898,6 @@ const CstFormatter = struct {
                     try sym.variants.append(self.allocator, .{
                         .name = v_name,
                         .alias = v_alias,
-                        .has_leading_dot = has_dot,
                     });
                     if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .comma) {
                         var_trailing_comma = true;
@@ -4951,9 +4918,7 @@ const CstFormatter = struct {
             }
 
             // Unbraced 1-variant `Type.Var [as Alias]`:
-            var has_dot = false;
             if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
-                has_dot = true;
                 pos.* += 1;
                 if (pos.* >= toks.len) {
                     sym.deinit(self.allocator);
@@ -4987,7 +4952,6 @@ const CstFormatter = struct {
             try sym.variants.append(self.allocator, .{
                 .name = v_name,
                 .alias = v_alias,
-                .has_leading_dot = has_dot,
             });
             return sym;
         }
@@ -5419,6 +5383,7 @@ const CstFormatter = struct {
             }
             if (dst.explicit_mod_aliases.items.len > 1) {
                 std.mem.sort([]const u8, dst.explicit_mod_aliases.items, {}, struct {
+                    /// Orders explicit module alias slices in ascending ASCII byte order.
                     fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
                         return std.mem.order(u8, lhs, rhs) == .lt;
                     }
@@ -5488,7 +5453,6 @@ const CstFormatter = struct {
         try self.doc_arena.emitSoftLine();
         try self.doc_arena.beginIndent(INDENT_SPACES);
         for (sym.variants.items, 0..) |v_item, v_i| {
-            if (v_item.has_leading_dot) try self.doc_arena.emitText(".");
             try self.doc_arena.emitText(v_item.name);
             if (v_item.alias) |va| {
                 try self.doc_arena.emitText(" as ");
@@ -5526,16 +5490,20 @@ const CstFormatter = struct {
             }
             try self.doc_arena.emitHardLine();
         }
+        var head_cols: usize = @as(usize, self.container_depth) * @as(usize, INDENT_SPACES);
         if (entry.vis_text.len > 0) {
             try self.doc_arena.emitText(entry.vis_text);
             try self.doc_arena.emitText(" ");
+            head_cols += doc_ast_mod.countUtf8CodepointsLossy(entry.vis_text) + 1;
         }
         try self.doc_arena.emitText("use ");
         try self.doc_arena.emitText(entry.mod_path);
+        head_cols += 4 + doc_ast_mod.countUtf8CodepointsLossy(entry.mod_path);
         if (bind_mod) {
             if (mod_alias) |mod_al| {
                 try self.doc_arena.emitText(" as ");
                 try self.doc_arena.emitText(mod_al);
+                head_cols += 4 + doc_ast_mod.countUtf8CodepointsLossy(mod_al);
             }
         }
 
@@ -5549,7 +5517,19 @@ const CstFormatter = struct {
         if (symbols.len == 1) {
             const sym0 = symbols[0];
             if (sym0.variants.items.len >= 2) {
-                // `>= 2` enum variants (`use cx/http.StatusCode.{…};`): wraps inner `StatusCode.{…}` at `+4` spaces if `> 100` cols:
+                // `>= 2` enum variants (`use cx/http.StatusCode.{…};`): break before `& .` at `+4` spaces first
+                // when `head + " & ." + TypeName + ".{"` exceeds `max_line_width`:
+                if (bind_mod and
+                    head_cols + 6 + doc_ast_mod.countUtf8CodepointsLossy(sym0.name) > @as(usize, self.max_line_width))
+                {
+                    try self.doc_arena.beginIndent(INDENT_SPACES);
+                    try self.doc_arena.emitHardLine();
+                    try self.doc_arena.emitText("& .");
+                    try self.emitCanonicalUseSymbol(sym0);
+                    try self.doc_arena.emitText(";");
+                    try self.doc_arena.endIndent(INDENT_SPACES);
+                    return;
+                }
                 try self.doc_arena.emitText(if (bind_mod) " & ." else ".");
                 try self.emitCanonicalUseSymbol(sym0);
                 try self.doc_arena.emitText(";");
@@ -5574,7 +5554,14 @@ const CstFormatter = struct {
         }
 
         // Case 3: `symbols.len >= 2` -> outer `{…}` group (flat if `<= 100` cols, else `+4`-space multi-line):
-        try self.doc_arena.emitText(if (bind_mod) " & .{" else ".{");
+        const break_before_outer_amp = bind_mod and head_cols + 5 > @as(usize, self.max_line_width);
+        if (break_before_outer_amp) {
+            try self.doc_arena.beginIndent(INDENT_SPACES);
+            try self.doc_arena.emitHardLine();
+            try self.doc_arena.emitText("& .{");
+        } else {
+            try self.doc_arena.emitText(if (bind_mod) " & .{" else ".{");
+        }
         const group_mode: GroupMode = if (allow_steerable_break and
             entry.source_count == 1 and
             entry.has_trailing_comma)
@@ -5599,6 +5586,9 @@ const CstFormatter = struct {
         try self.doc_arena.emitSoftLine();
         try self.doc_arena.endGroup();
         try self.doc_arena.emitText("};");
+        if (break_before_outer_amp) {
+            try self.doc_arena.endIndent(INDENT_SPACES);
+        }
     }
 
     /// Emits all canonical `use` lines for `entry`, preserving every distinct module alias (`0` alias loss, `DR-33` §3.1 Step 3).
@@ -5649,15 +5639,17 @@ const CstFormatter = struct {
         child_id: CstNodeIndex,
         is_module_scope: bool,
     ) bool {
+        const prev_kind = self.cst_arena.getNode(prev_id).kind;
+        const curr_kind = self.cst_arena.getNode(child_id).kind;
+        if (prev_kind == .use_item and curr_kind == .use_item) {
+            return true;
+        }
         if (self.isNodeMultilineInSource(prev_id) or self.isNodeMultilineInSource(child_id)) {
             return false;
         }
-        const prev_kind = self.cst_arena.getNode(prev_id).kind;
-        const curr_kind = self.cst_arena.getNode(child_id).kind;
         if ((prev_kind == .const_item and curr_kind == .const_item) or
             (prev_kind == .type_alias_item and curr_kind == .type_alias_item) or
-            (prev_kind == .extern_static_item and curr_kind == .extern_static_item) or
-            (prev_kind == .use_item and curr_kind == .use_item))
+            (prev_kind == .extern_static_item and curr_kind == .extern_static_item))
         {
             return true;
         }
@@ -6309,6 +6301,95 @@ const CstFormatter = struct {
         return last_lex;
     }
 
+    /// Sums the rendered codepoint width of real leaf tokens inside `subtree_cst` for Path-B column measurement.
+    fn measureUseSubtreeFlatCodepoints(self: *const CstFormatter, subtree_cst: CstNodeIndex) usize {
+        if (subtree_cst.isNone()) return 0;
+        const root = self.cst_arena.getNode(subtree_cst);
+        const end_idx: usize = subtree_cst.asInt() + root.subtree_size;
+        var total_cols: usize = 0;
+        var cursor: usize = subtree_cst.asInt();
+        while (cursor < end_idx) : (cursor += 1) {
+            const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (leaf.subtree_size == 1 and !self.shouldSkipLeaf(leaf)) {
+                const tok_rec = self.token_buffer.getToken(leaf.token);
+                if (tok_rec.flags.is_synthesized) continue;
+                const text = self.resolveIdentifierFixText(leaf.token, tok_rec.kind);
+                total_cols += doc_ast_mod.countUtf8CodepointsLossy(text);
+            }
+        }
+        return total_cols;
+    }
+
+    /// Inspects a Path-B `.use_symbol_tree` after `&` and returns the codepoint width up through a retained `{`
+    /// (`2` for `.{…}`, `3 + len(Type)` for `.Type.{…}`), or `null` when 1-item brace unwrapping leaves `0` braces.
+    fn measurePathBSymbolTreeRetainedBracePrefixCols(
+        self: *const CstFormatter,
+        sym_cst: CstNodeIndex,
+        inherited_prefix_cols: usize,
+    ) !?usize {
+        var children: std.ArrayList(CstNodeIndex) = .empty;
+        defer children.deinit(self.allocator);
+        try self.collectDirectChildren(sym_cst, &children);
+
+        var lbrace_pos: ?usize = null;
+        var rbrace_pos: ?usize = null;
+        for (children.items, 0..) |child_id, idx| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.subtree_size == 1 and !child.token.isNone()) {
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (tok_kind == .lbrace and lbrace_pos == null) {
+                    lbrace_pos = idx;
+                } else if (tok_kind == .rbrace) {
+                    rbrace_pos = idx;
+                }
+            }
+        }
+        if (lbrace_pos == null or rbrace_pos == null or rbrace_pos.? <= lbrace_pos.?) {
+            return null;
+        }
+        const lb_idx = lbrace_pos.?;
+        const rb_idx = rbrace_pos.?;
+
+        var pre_brace_cols = inherited_prefix_cols;
+        for (children.items[0..lb_idx]) |pre_id| {
+            pre_brace_cols += self.measureUseSubtreeFlatCodepoints(pre_id);
+        }
+
+        const open_brace_tok = self.cst_arena.getNode(children.items[lb_idx]).token;
+        const close_brace_tok = self.cst_arena.getNode(children.items[rb_idx]).token;
+        var spec_count: usize = 0;
+        var sole_spec_id: CstNodeIndex = .none;
+        var sole_is_self = false;
+        for (children.items[lb_idx + 1 .. rb_idx]) |mid_id| {
+            const mid = self.cst_arena.getNode(mid_id);
+            if (mid.kind == .use_tree or mid.kind == .use_symbol_tree) {
+                spec_count += 1;
+                sole_spec_id = mid_id;
+                const first_tok = self.findFirstTokenInSubtree(mid_id);
+                if (!first_tok.isNone() and self.token_buffer.getToken(first_tok).kind == .kw_self_val) {
+                    sole_is_self = true;
+                }
+            }
+        }
+
+        const has_inner_comments = if (!open_brace_tok.isNone() and !close_brace_tok.isNone())
+            self.hasUnconsumedCommentsInTokenRange(open_brace_tok.asInt(), close_brace_tok.asInt(), true, true)
+        else
+            false;
+
+        if (spec_count == 1 and
+            !sole_is_self and
+            !has_inner_comments and
+            !open_brace_tok.isNone() and
+            !close_brace_tok.isNone() and
+            !self.hasUnconsumedLeadingComments(open_brace_tok) and
+            !self.token_meta[close_brace_tok.asInt()].has_trailing_comments)
+        {
+            return self.measurePathBSymbolTreeRetainedBracePrefixCols(sole_spec_id, pre_brace_cols);
+        }
+        return pre_brace_cols + 1;
+    }
+
     /// Formats a `.use_item` declaration (`[Vis] use <ModuleSpec> [as <IDENT>] [& .SymbolTree];`) in Path-B fallback.
     fn formatUseItem(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
@@ -6325,6 +6406,8 @@ const CstFormatter = struct {
             }
         }
 
+        var head_cols: usize = @as(usize, self.container_depth) * @as(usize, INDENT_SPACES);
+        var prev_emitted_tok: TokenIndex = .none;
         var has_emitted_semi = false;
         var has_entered_sym_tree = false;
         var idx: usize = start_idx;
@@ -6334,6 +6417,9 @@ const CstFormatter = struct {
             if (child.kind == .visibility_modifier) {
                 try self.formatVisibilityModifier(child_id);
                 try self.doc_arena.emitText(" ");
+                head_cols += self.measureUseSubtreeFlatCodepoints(child_id) + 1;
+                const last_vis_tok = self.findLastTokenInSubtree(child_id);
+                if (!last_vis_tok.isNone()) prev_emitted_tok = last_vis_tok;
                 continue;
             }
             if (child.subtree_size == 1 and !child.token.isNone()) {
@@ -6341,9 +6427,13 @@ const CstFormatter = struct {
                 if (tok_kind == .kw_pub) {
                     try self.emitTokenWithTrivia(child.token, "pub", false);
                     try self.doc_arena.emitText(" ");
+                    head_cols += 4;
+                    prev_emitted_tok = child.token;
                 } else if (child.kind == .use_introducer or tok_kind == .kw_use) {
                     try self.emitTokenWithTrivia(child.token, "use", false);
                     try self.doc_arena.emitText(" ");
+                    head_cols += 4;
+                    prev_emitted_tok = child.token;
                 } else if (tok_kind == .kw_as) {
                     // Strip comment-free redundant identity `as <leaf>` in Path B (`use ./fs as fs;` / `use ./fs as fs & .File;`):
                     if (seen_mod_spec and !has_entered_sym_tree and default_leaf.len > 0 and idx + 1 < children.items.len) {
@@ -6376,19 +6466,91 @@ const CstFormatter = struct {
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "as", false);
                     try self.doc_arena.emitText(" ");
+                    head_cols += 4;
+                    prev_emitted_tok = child.token;
                 } else if (tok_kind == .amp) {
                     has_entered_sym_tree = true;
+                    const has_sym_next = idx + 1 < children.items.len and
+                        (self.cst_arena.getNode(children.items[idx + 1]).kind == .use_symbol_tree or
+                            self.cst_arena.getNode(children.items[idx + 1]).kind == .use_tree);
+                    const has_semi_after_sym = has_sym_next and idx + 2 == children.items.len - 1 and blk_semi: {
+                        const tail_node = self.cst_arena.getNode(children.items[idx + 2]);
+                        break :blk_semi tail_node.subtree_size == 1 and
+                            !tail_node.token.isNone() and
+                            self.token_buffer.getToken(tail_node.token).kind == .semi;
+                    };
+                    const can_wrap_tail = has_sym_next and (idx + 2 == children.items.len or has_semi_after_sym);
+                    if (can_wrap_tail) {
+                        const sym_child_id = children.items[idx + 1];
+                        const opt_semi_tok: ?TokenIndex = if (has_semi_after_sym)
+                            self.cst_arena.getNode(children.items[idx + 2]).token
+                        else
+                            null;
+                        const prev_had_trailing_cmt = !prev_emitted_tok.isNone() and
+                            self.token_meta[prev_emitted_tok.asInt()].has_trailing_comments;
+                        const amp_has_leading_cmt = self.hasUnconsumedLeadingComments(child.token);
+                        const retained_brace_cols = try self.measurePathBSymbolTreeRetainedBracePrefixCols(sym_child_id, 0);
+
+                        if (retained_brace_cols == null) {
+                            const mode: GroupMode = if (prev_had_trailing_cmt or amp_has_leading_cmt)
+                                .force_break
+                            else
+                                .auto_fit;
+                            _ = try self.doc_arena.beginGroup(mode);
+                            try self.doc_arena.beginIndent(INDENT_SPACES);
+                            try self.doc_arena.emitLine();
+                            try self.emitTokenWithTrivia(child.token, "&", false);
+                            try self.doc_arena.emitText(" ");
+                            try self.formatUseTree(sym_child_id, false);
+                            if (opt_semi_tok) |semi_tok| {
+                                try self.emitTokenWithTrivia(semi_tok, ";", false);
+                            } else {
+                                try self.doc_arena.emitText(";");
+                            }
+                            has_emitted_semi = true;
+                            try self.doc_arena.endIndent(INDENT_SPACES);
+                            try self.doc_arena.endGroup();
+                            break;
+                        }
+
+                        if (prev_had_trailing_cmt or
+                            amp_has_leading_cmt or
+                            head_cols + 3 + retained_brace_cols.? > @as(usize, self.max_line_width))
+                        {
+                            try self.doc_arena.beginIndent(INDENT_SPACES);
+                            try self.doc_arena.emitHardLine();
+                            try self.emitTokenWithTrivia(child.token, "&", false);
+                            try self.doc_arena.emitText(" ");
+                            try self.formatUseTree(sym_child_id, false);
+                            if (opt_semi_tok) |semi_tok| {
+                                try self.emitTokenWithTrivia(semi_tok, ";", false);
+                            } else {
+                                try self.doc_arena.emitText(";");
+                            }
+                            has_emitted_semi = true;
+                            try self.doc_arena.endIndent(INDENT_SPACES);
+                            break;
+                        }
+                    }
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "&", false);
                     try self.doc_arena.emitText(" ");
+                    prev_emitted_tok = child.token;
                 } else if (tok_kind == .semi) {
                     try self.emitTokenWithTrivia(child.token, ";", false);
                     has_emitted_semi = true;
+                    prev_emitted_tok = child.token;
                 } else {
+                    const tok_txt = self.resolveIdentifierFixText(child.token, tok_kind);
+                    head_cols += doc_ast_mod.countUtf8CodepointsLossy(tok_txt);
                     try self.emitTokenWithTrivia(child.token, null, false);
+                    prev_emitted_tok = child.token;
                 }
             } else if (child.kind == .use_module_spec) {
                 seen_mod_spec = true;
+                head_cols += self.measureUseSubtreeFlatCodepoints(child_id);
+                const last_spec_tok = self.findLastTokenInSubtree(child_id);
+                if (!last_spec_tok.isNone()) prev_emitted_tok = last_spec_tok;
                 try self.formatUseTree(child_id, false);
             } else if (child.kind == .use_tree or child.kind == .use_symbol_tree) {
                 has_entered_sym_tree = true;
@@ -6434,10 +6596,11 @@ const CstFormatter = struct {
                 if (child.subtree_size == 1 and !child.token.isNone()) {
                     const tok_kind = self.token_buffer.getToken(child.token).kind;
                     if (strip_leading_variant_dot and ch_i == 0 and tok_kind == .dot and
-                        !self.hasUnconsumedLeadingComments(child.token) and
                         !self.token_meta[child.token.asInt()].has_trailing_comments)
                     {
-                        self.markSubtreeTokensConsumed(child_id);
+                        try self.emitLeadingTrivia(child.token, false);
+                        self.token_meta[child.token.asInt()].is_token_emitted = true;
+                        self.token_meta[child.token.asInt()].is_trailing_consumed = true;
                         continue;
                     }
                     if (tok_kind == .kw_as) {
@@ -6502,6 +6665,9 @@ const CstFormatter = struct {
                     const end_b: usize = @min(self.source.len, @as(usize, end_rec.byte_offset) + end_rec.byte_len);
                     if (start_b < end_b) {
                         sort_key = std.mem.trim(u8, self.source[start_b..end_b], " \t\r\n");
+                        if (has_type_prefix_before_brace and sort_key.len > 1 and sort_key[0] == '.') {
+                            sort_key = std.mem.trimStart(u8, sort_key[1..], " \t\r\n");
+                        }
                     }
                 }
                 const is_self = std.mem.eql(u8, sort_key, "self") or
@@ -6586,7 +6752,7 @@ const CstFormatter = struct {
         try self.doc_arena.beginIndent(INDENT_SPACES);
 
         for (specs.items, 0..) |spec, spec_i| {
-            try self.formatUseTree(spec.node_idx, false);
+            try self.formatUseTree(spec.node_idx, has_type_prefix_before_brace);
             if (!spec.comma_tok.isNone()) {
                 try self.emitLeadingTrivia(spec.comma_tok, false);
                 self.token_meta[spec.comma_tok.asInt()].is_token_emitted = true;

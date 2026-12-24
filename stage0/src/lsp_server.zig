@@ -1082,8 +1082,16 @@ pub const LspSession = struct {
     trace_mode: TraceMode = .off,
     /// Owned normalized workspace root directory path (`null` when single-file/untitled).
     workspace_root_dir: ?[]u8 = null,
-    /// Owned normalized prefix locating `core/lib.cx` and `stdlib/cx/lib.cx` (`null` when unmounted).
+    /// Owned normalized prefix locating `core/lib.cx` and `stdlib/cx/lib.cx` (`null` when undiscovered).
     stdlib_repo_prefix: ?[]u8 = null,
+    /// Owned normalized realpath directory prefix (`"<real_root>/"`) hosting `core/` and `stdlib/cx/`.
+    stdlib_real_dir_prefix: ?[]u8 = null,
+    /// `true` when `stdlib_repo_prefix` points directly into `workspace_root_dir` (`<ws_root>/core/lib.cx`).
+    is_stdlib_in_workspace_root: bool = false,
+    /// `true` when a workspace `.cx` file scanned during discovery referenced `std_core` / `cx` prelude symbols.
+    workspace_needs_std_core: bool = false,
+    /// `true` once `STD_CORE_CANONICAL_MODULES` has been mounted into `vfs` and `db` on demand.
+    has_mounted_std_core: bool = false,
     /// Owned normalized `corex.toml` path if discovered during `initialize`.
     manifest_path: ?[]u8 = null,
     /// Effective `[lsp]` configuration resolved from `corex.toml` (`DR-25` §3.1 & Ruling 2.2).
@@ -1178,6 +1186,7 @@ pub const LspSession = struct {
         self.mounted_files.deinit(self.allocator);
         if (self.workspace_root_dir) |ws_dir| self.allocator.free(ws_dir);
         if (self.stdlib_repo_prefix) |std_pref| self.allocator.free(std_pref);
+        if (self.stdlib_real_dir_prefix) |real_pref| self.allocator.free(real_pref);
         if (self.manifest_path) |m_path| self.allocator.free(m_path);
         if (self.cached_stray_dotfile_dir) |dot_dir| self.allocator.free(dot_dir);
         self.import_map_cache.deinit();
@@ -1287,6 +1296,38 @@ const StdCoreSymbolSpec = struct {
     submod_name: []const u8,
     /// Canonical `PascalCase` struct or trait symbol name inside `submod_name`.
     symbol_name: []const u8,
+};
+
+/// Package and kernel-privilege classification for a normalized VFS path relative to `core/` or `stdlib/cx/`.
+const StdCorePathClass = struct {
+    /// Owning `PackageId` (`.std_core` for `core/` and `stdlib/cx/`, else `.root`).
+    pkg_id: PackageId,
+    /// `true` when the path resides inside `core/` rather than `stdlib/cx/`.
+    is_core_kernel: bool,
+};
+
+/// Paired innermost documentable CST node and its outermost co-starting documentable wrapper.
+const DocCstPair = struct {
+    /// Innermost documentable `CstNodeIndex` enclosing the queried span.
+    inner_cst: CstNodeIndex,
+    /// Outermost co-starting documentable ancestor sharing `inner_cst.token` (`inner_cst` when none).
+    outer_same_tok_cst: CstNodeIndex,
+};
+
+/// Pre-order documentable CST span record enabling $O(1)$ subtree skipping during live span lookup.
+const DocCstSpanItem = struct {
+    /// Documentable CST node index.
+    cst_node: CstNodeIndex,
+    /// Outermost co-starting documentable ancestor sharing `cst_node.token` (`cst_node` when none).
+    outer_same_tok_cst: CstNodeIndex,
+    /// Byte offset of the first non-synthesized token inside `cst_node`'s subtree.
+    start_byte: u32 = std.math.maxInt(u32),
+    /// End byte offset of the last non-synthesized token inside `cst_node`'s subtree.
+    end_byte: u32 = 0,
+    /// Index in the pre-order `DocCstSpanItem` slice immediately following `cst_node`'s entire subtree.
+    next_sibling_doc_idx: u32 = 0,
+    /// `true` once at least one physical token was observed inside `cst_node`'s subtree.
+    has_tokens: bool = false,
 };
 
 /// Cursor probe coordinate and request ID for LSP unit tests.
@@ -1695,6 +1736,56 @@ const RETIRED_BUILTIN_ATTR_SET = std.StaticStringMap(void).initComptime(.{
     .{ "packed", {} },
     .{ "repr_c", {} },
     .{ "zero_pad", {} },
+});
+
+/// $O(1)$ lookup set of root module and `stdlib/cx/lib.cx` prelude identifiers triggering on-demand `std_core` mounting.
+const STD_CORE_PRELUDE_TRIGGER_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "FMT_SPEC_NONE", {} },
+    .{ "FmtAlign", {} },
+    .{ "FmtArg", {} },
+    .{ "FmtError", {} },
+    .{ "FmtSign", {} },
+    .{ "FmtVerb", {} },
+    .{ "FmtWriter", {} },
+    .{ "Hasher", {} },
+    .{ "Map", {} },
+    .{ "Ordering", {} },
+    .{ "Set", {} },
+    .{ "String", {} },
+    .{ "Vec", {} },
+    .{ "core", {} },
+    .{ "cx", {} },
+});
+
+/// $O(1)$ lookup set of `impl str` method names in `stdlib/cx/str.cx` triggering on-demand `std_core` mounting after `.`.
+const STD_CORE_STR_METHOD_TRIGGER_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "char_indices", {} },
+    .{ "chars", {} },
+    .{ "contains", {} },
+    .{ "display_width", {} },
+    .{ "ends_with", {} },
+    .{ "eq_ascii_ignore_case", {} },
+    .{ "find", {} },
+    .{ "graphemes", {} },
+    .{ "is_ascii", {} },
+    .{ "lines", {} },
+    .{ "parse_float", {} },
+    .{ "parse_int", {} },
+    .{ "replace", {} },
+    .{ "replace_in", {} },
+    .{ "rfind", {} },
+    .{ "rsplit_once", {} },
+    .{ "split", {} },
+    .{ "split_once", {} },
+    .{ "split_whitespace", {} },
+    .{ "starts_with", {} },
+    .{ "strip_prefix", {} },
+    .{ "strip_suffix", {} },
+    .{ "to_ascii_lowercase", {} },
+    .{ "to_ascii_uppercase", {} },
+    .{ "trim", {} },
+    .{ "trim_end", {} },
+    .{ "trim_start", {} },
 });
 
 /// $O(1)$ fallback map from built-in `.std_core` `@attribute_schema` spellings to their `cx.<submod>` struct declarations.
@@ -4210,6 +4301,12 @@ fn mountExternalSubmodulesShallow(
         .medium
     else
         default_durability;
+    if (pkg_id != .std_core) {
+        if (!session.has_mounted_std_core and sourceMightReferenceStdCore(parent_src)) {
+            session.workspace_needs_std_core = true;
+            try ensureWorkspaceCoreStdlibMounted(session);
+        }
+    }
     try session.db.discoverAndMountReachableUseGraph(&.{parent_fid}, .{
         .io = session.io,
         .vfs_map = &session.vfs,
@@ -4247,41 +4344,65 @@ fn mountCxTreeSubmodulesShallow(
     try syncDiscoveredUseEdgesIntoMountedFiles(session);
 }
 
-/// Lazily mounts the 53-file `STD_CORE_CANONICAL_MODULES` (`core/lib.cx`, `stdlib/cx/lib.cx`, & submodules) in `session`.
-fn mountWorkspaceCoreStdlibLazy(
-    session: *LspSession,
-    visited_fids: *std.AutoHashMapUnmanaged(u32, void),
-) !void {
-    const core_durability: Durability = if (session.options.is_internal_core) .medium else .high;
-    var prefix_opt: ?[]u8 = null;
-    defer if (prefix_opt) |owned_p| session.allocator.free(owned_p);
-    var core_path_opt: ?[]u8 = null;
-    defer if (core_path_opt) |owned_c| session.allocator.free(owned_c);
+/// Non-backtracking $O(N)$ scanner returning `true` when `source_text` references `cx`, `core`, `cx` prelude types, or `impl str` methods.
+fn sourceMightReferenceStdCore(source_text: []const u8) bool {
+    var cursor: usize = 0;
+    var prev_non_space_was_dot = false;
+    while (cursor < source_text.len) {
+        const ch_byte = source_text[cursor];
+        if (std.ascii.isAlphabetic(ch_byte) or ch_byte == '_') {
+            const ident_start = cursor;
+            cursor += 1;
+            while (cursor < source_text.len and
+                (std.ascii.isAlphanumeric(source_text[cursor]) or source_text[cursor] == '_')) : (cursor += 1)
+            {}
+            const ident_slice = source_text[ident_start..cursor];
+            if (STD_CORE_PRELUDE_TRIGGER_SET.has(ident_slice)) return true;
+            if (prev_non_space_was_dot and STD_CORE_STR_METHOD_TRIGGER_SET.has(ident_slice)) return true;
+            prev_non_space_was_dot = false;
+        } else if (ch_byte == '.') {
+            prev_non_space_was_dot = !(cursor + 1 < source_text.len and source_text[cursor + 1] == '.');
+            cursor += 1;
+        } else if (ch_byte == ' ' or ch_byte == '\t' or ch_byte == '\r' or ch_byte == '\n') {
+            cursor += 1;
+        } else {
+            prev_non_space_was_dot = false;
+            cursor += 1;
+        }
+    }
+    return false;
+}
 
-    var core_fid: FileId = .none;
+/// Discovers `stdlib_repo_prefix` and `stdlib_real_dir_prefix` in $O(1)$ (`0` `.cx` bytes read) during `initialize`.
+fn discoverStdCoreRepoPrefix(session: *LspSession) !void {
+    session.is_stdlib_in_workspace_root = false;
+    var found_prefix: ?[]u8 = null;
+    errdefer if (found_prefix) |owned_p| session.allocator.free(owned_p);
+    var found_real_core: ?[:0]u8 = null;
+    defer if (found_real_core) |owned_r| session.allocator.free(owned_r);
+
     if (session.workspace_root_dir) |ws_root| {
         const trimmed = std.mem.trimEnd(u8, ws_root, "/");
         const ws_prefix = try std.fmt.allocPrint(session.allocator, "{s}/", .{trimmed});
         const ws_core = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{ws_prefix});
-        if (session.vfs.resolveOrCreatePath(session.io, ws_core, .std_core)) |fid| {
-            prefix_opt = ws_prefix;
-            core_path_opt = ws_core;
-            core_fid = fid;
+        defer session.allocator.free(ws_core);
+        if (std.Io.Dir.cwd().realPathFileAlloc(session.io, ws_core, session.allocator)) |real_os| {
+            found_prefix = ws_prefix;
+            found_real_core = real_os;
+            session.is_stdlib_in_workspace_root = true;
         } else |_| {
-            session.allocator.free(ws_core);
             session.allocator.free(ws_prefix);
         }
     }
 
-    if (core_fid.isNone()) {
-        if (session.vfs.resolveOrCreatePath(session.io, "core/lib.cx", .std_core)) |fid| {
-            prefix_opt = try session.allocator.dupe(u8, "");
-            core_path_opt = try session.allocator.dupe(u8, "core/lib.cx");
-            core_fid = fid;
+    if (found_prefix == null) {
+        if (std.Io.Dir.cwd().realPathFileAlloc(session.io, "core/lib.cx", session.allocator)) |real_os| {
+            found_prefix = try session.allocator.dupe(u8, "");
+            found_real_core = real_os;
         } else |_| {}
     }
 
-    if (core_fid.isNone()) {
+    if (found_prefix == null) {
         if (std.process.executableDirPathAlloc(session.io, session.allocator)) |exe_dir| {
             defer session.allocator.free(exe_dir);
             const rel_parents = [_][]const u8{ "..", "../..", "../../.." };
@@ -4295,23 +4416,56 @@ fn mountWorkspaceCoreStdlibLazy(
                 else
                     try std.fmt.allocPrint(session.allocator, "{s}/", .{norm_dir});
                 const cand_core = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{cand_prefix});
-                if (session.vfs.resolveOrCreatePath(session.io, cand_core, .std_core)) |fid| {
-                    prefix_opt = cand_prefix;
-                    core_path_opt = cand_core;
-                    core_fid = fid;
+                defer session.allocator.free(cand_core);
+                if (std.Io.Dir.cwd().realPathFileAlloc(session.io, cand_core, session.allocator)) |real_os| {
+                    found_prefix = cand_prefix;
+                    found_real_core = real_os;
                     break;
                 } else |_| {
-                    session.allocator.free(cand_core);
                     session.allocator.free(cand_prefix);
                 }
             }
         } else |_| {}
     }
 
-    if (core_fid.isNone()) return;
-    const active_prefix = prefix_opt.?;
+    const next_prefix = found_prefix orelse return;
     if (session.stdlib_repo_prefix) |old_pref| session.allocator.free(old_pref);
-    session.stdlib_repo_prefix = try session.allocator.dupe(u8, active_prefix);
+    session.stdlib_repo_prefix = next_prefix;
+
+    if (found_real_core) |real_core_os| {
+        const norm_real = try normalizeLexicalPosixPathAlloc(session.allocator, real_core_os, false);
+        defer session.allocator.free(norm_real);
+        const suffix = "core/lib.cx";
+        if (norm_real.len >= suffix.len and std.mem.endsWith(u8, norm_real, suffix)) {
+            if (session.stdlib_real_dir_prefix) |old_real| session.allocator.free(old_real);
+            session.stdlib_real_dir_prefix = try session.allocator.dupe(u8, norm_real[0 .. norm_real.len - suffix.len]);
+        }
+    }
+}
+
+/// Mounts the 53-file `STD_CORE_CANONICAL_MODULES` (`core/lib.cx`, `stdlib/cx/lib.cx`, & submodules) once on first demand.
+fn ensureWorkspaceCoreStdlibMounted(session: *LspSession) !void {
+    if (session.has_mounted_std_core) return;
+    if (!session.db.cx_stdlib_root_fid.isNone() or session.db.root_module_files.count() > 0) {
+        session.has_mounted_std_core = true;
+        return;
+    }
+    if (session.stdlib_repo_prefix == null) {
+        try discoverStdCoreRepoPrefix(session);
+    }
+    const active_prefix = session.stdlib_repo_prefix orelse {
+        session.has_mounted_std_core = true;
+        return;
+    };
+
+    const core_durability: Durability = if (session.options.is_internal_core) .medium else .high;
+    const core_full_path = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{active_prefix});
+    defer session.allocator.free(core_full_path);
+    const core_fid = session.vfs.resolveOrCreatePath(session.io, core_full_path, .std_core) catch {
+        session.has_mounted_std_core = true;
+        return;
+    };
+    session.has_mounted_std_core = true;
 
     var cx_fid: FileId = .none;
     var std_seeds: std.ArrayListUnmanaged(FileId) = .empty;
@@ -4322,7 +4476,6 @@ fn mountWorkspaceCoreStdlibLazy(
         defer session.allocator.free(full_mod_path);
         const mod_fid = session.vfs.resolveOrCreatePath(session.io, full_mod_path, .std_core) catch continue;
         _ = session.vfs.getLineIndex(mod_fid) catch {};
-        try visited_fids.put(session.allocator, mod_fid.asInt(), {});
         try session.recordMountedFile(mod_fid);
 
         const is_open_overlay = session.open_doc_versions.contains(mod_fid.asInt());
@@ -4371,11 +4524,46 @@ fn mountWorkspaceCoreStdlibLazy(
         .stdlib_repo_prefix = session.stdlib_repo_prefix,
         .default_durability = core_durability,
     });
+
+    // Re-bind `use cx/…` / `use core/…` edges on any non-`std_core` files mounted prior to on-demand stdlib activation:
+    var prior_user_fids: std.ArrayListUnmanaged(FileId) = .empty;
+    defer prior_user_fids.deinit(session.allocator);
+    for (session.mounted_files.items) |cand_fid| {
+        if (session.db.symbol_table.getFilePackageId(cand_fid) == .std_core) continue;
+        const cand_src = getLiveDocumentSource(session, cand_fid) orelse continue;
+        if (std.mem.indexOf(u8, cand_src, "use ") != null) {
+            try prior_user_fids.append(session.allocator, cand_fid);
+        }
+    }
+    if (prior_user_fids.items.len > 0) {
+        try session.db.discoverAndMountReachableUseGraph(prior_user_fids.items, .{
+            .io = session.io,
+            .vfs_map = &session.vfs,
+            .stdlib_repo_prefix = session.stdlib_repo_prefix,
+            .default_durability = .medium,
+        });
+    }
     try syncDiscoveredUseEdgesIntoMountedFiles(session);
 
     _ = session.db.resolveSignatures(core_fid) catch {};
     if (!cx_fid.isNone()) {
         _ = session.db.resolveSignatures(cx_fid) catch {};
+    }
+}
+
+/// Mounts `STD_CORE_CANONICAL_MODULES` on demand when `is_std_core_doc`, workspace ownership, or `source_text` requires it.
+inline fn ensureStdCoreMountedForDocIfNeeded(
+    session: *LspSession,
+    is_std_core_doc: bool,
+    source_text: []const u8,
+) !void {
+    if (session.has_mounted_std_core) return;
+    if (is_std_core_doc or
+        session.is_stdlib_in_workspace_root or
+        session.workspace_needs_std_core or
+        sourceMightReferenceStdCore(source_text))
+    {
+        try ensureWorkspaceCoreStdlibMounted(session);
     }
 }
 
@@ -4413,7 +4601,7 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
     var visited_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer visited_fids.deinit(session.allocator);
 
-    try mountWorkspaceCoreStdlibLazy(session, &visited_fids);
+    try discoverStdCoreRepoPrefix(session);
 
     const ws_root = session.workspace_root_dir orelse return;
     session.db.setEmbedSandbox(ws_root, null);
@@ -4988,11 +5176,29 @@ fn reloadManifestToolingLive(
     }
 }
 
-/// Classifies whether `norm_path` resides inside a mounted `core/` or `stdlib/cx/` directory (`PackageId.std_core`).
+/// Matches `norm_path` against `<dir_prefix>stdlib/cx/` or `<dir_prefix>core/` (`dir_prefix` ends with `/` or is `""`).
+fn matchStdCoreDirPrefix(
+    norm_path: []const u8,
+    dir_prefix: []const u8,
+) ?StdCorePathClass {
+    const rel_tail: []const u8 = if (dir_prefix.len > 0) blk_rel: {
+        if (!std.mem.startsWith(u8, norm_path, dir_prefix)) return null;
+        break :blk_rel norm_path[dir_prefix.len..];
+    } else norm_path;
+    if (std.mem.startsWith(u8, rel_tail, "stdlib/cx/")) {
+        return .{ .pkg_id = .std_core, .is_core_kernel = false };
+    }
+    if (std.mem.startsWith(u8, rel_tail, "core/")) {
+        return .{ .pkg_id = .std_core, .is_core_kernel = true };
+    }
+    return null;
+}
+
+/// Classifies whether `norm_path` resides inside a mounted or discovered `core/` or `stdlib/cx/` directory (`PackageId.std_core`).
 fn classifyStdCorePath(
     session: *const LspSession,
     norm_path: []const u8,
-) struct { pkg_id: PackageId, is_core_kernel: bool } {
+) StdCorePathClass {
     if (!session.db.cx_stdlib_root_fid.isNone()) {
         const cx_vpath = session.vfs.getFilePath(session.db.cx_stdlib_root_fid);
         if (std.fs.path.dirname(cx_vpath)) |cx_dir| {
@@ -5016,6 +5222,12 @@ fn classifyStdCorePath(
                 return .{ .pkg_id = .std_core, .is_core_kernel = true };
             }
         }
+    }
+    if (session.stdlib_real_dir_prefix) |real_pref| {
+        if (matchStdCoreDirPrefix(norm_path, real_pref)) |hit| return hit;
+    }
+    if (session.stdlib_repo_prefix) |repo_pref| {
+        if (matchStdCoreDirPrefix(norm_path, repo_pref)) |hit| return hit;
     }
     if (session.options.is_internal_core) {
         if (std.mem.indexOf(u8, norm_path, "/stdlib/cx/") != null or std.mem.startsWith(u8, norm_path, "stdlib/cx/")) {
@@ -5073,11 +5285,17 @@ fn resolveDocumentFileId(
 ) !FileId {
     if (raw_uri.len == 0 or raw_uri.len > MAX_LSP_URI_BYTES) return .none;
     const norm_path = try decodeFileUriToNormalizedPath(arena_alloc, raw_uri);
+    const std_cls = classifyStdCorePath(session, norm_path);
+    if (!session.has_mounted_std_core and
+        (std_cls.pkg_id == .std_core or session.is_stdlib_in_workspace_root or session.workspace_needs_std_core))
+    {
+        try ensureWorkspaceCoreStdlibMounted(session);
+    }
     if (lookupMountedFileId(session, norm_path)) |existing_fid| {
         return existing_fid;
     }
-    const std_cls = classifyStdCorePath(session, norm_path);
     if (std_cls.pkg_id == .std_core) {
+        try ensureWorkspaceCoreStdlibMounted(session);
         try refreshStdCoreHubsIfNeeded(session, arena_alloc);
         if (lookupMountedFileId(session, norm_path)) |mounted_fid| {
             return mounted_fid;
@@ -5121,6 +5339,9 @@ fn handleDidOpenNotification(
 
     const norm_path = try decodeFileUriToNormalizedPath(arena_alloc, raw_uri);
     const std_cls = classifyStdCorePath(session, norm_path);
+    if (!isCorexTomlPath(norm_path)) {
+        try ensureStdCoreMountedForDocIfNeeded(session, std_cls.pkg_id == .std_core, doc_text);
+    }
     var pkg_id: PackageId = std_cls.pkg_id;
     var overlay_path: []const u8 = norm_path;
     if (lookupMountedFileId(session, norm_path)) |existing_fid| {
@@ -5245,7 +5466,19 @@ fn handleDidChangeNotificationBatch(
                     try reloadManifestToolingLive(session, fid, norm_path, spliced);
                     return;
                 }
+                const had_std_core = session.has_mounted_std_core;
+                try ensureStdCoreMountedForDocIfNeeded(session, pkg_id == .std_core, spliced);
                 _ = try session.db.setInputWithEdit(fid, spliced, .low, edit_range);
+                if (!had_std_core and session.has_mounted_std_core and std.mem.indexOf(u8, spliced, "use ") != null) {
+                    const child_dur: Durability = if (pkg_id == .std_core) .high else .medium;
+                    session.db.discoverAndMountReachableUseGraph(&.{fid}, .{
+                        .io = session.io,
+                        .vfs_map = &session.vfs,
+                        .stdlib_repo_prefix = session.stdlib_repo_prefix,
+                        .default_durability = child_dur,
+                    }) catch {};
+                    try syncDiscoveredUseEdgesIntoMountedFiles(session);
+                }
                 try queuePushDiagnostics(session, fid);
                 return;
             }
@@ -5258,7 +5491,18 @@ fn handleDidChangeNotificationBatch(
             try reloadManifestToolingLive(session, fid, norm_path, repl_text);
             return;
         }
+        try ensureStdCoreMountedForDocIfNeeded(session, pkg_id == .std_core, repl_text);
         _ = try session.db.setInput(fid, repl_text, .low);
+        if (std.mem.indexOf(u8, repl_text, "use ") != null) {
+            const child_dur: Durability = if (pkg_id == .std_core) .high else .medium;
+            session.db.discoverAndMountReachableUseGraph(&.{fid}, .{
+                .io = session.io,
+                .vfs_map = &session.vfs,
+                .stdlib_repo_prefix = session.stdlib_repo_prefix,
+                .default_durability = child_dur,
+            }) catch {};
+            try syncDiscoveredUseEdgesIntoMountedFiles(session);
+        }
         try queuePushDiagnostics(session, fid);
         return;
     }
@@ -5341,6 +5585,7 @@ fn handleDidChangeNotificationBatch(
         try reloadManifestToolingLive(session, fid, norm_path, working_src);
         return;
     }
+    try ensureStdCoreMountedForDocIfNeeded(session, pkg_id == .std_core, working_src);
     if (!has_full_sync and folded_edit != null) {
         _ = try session.db.setInputWithEdit(fid, working_src, .low, folded_edit.?);
     } else {
@@ -5523,6 +5768,7 @@ fn handleDidChangeWatchedFilesNotification(
                 .limited(vfs_sourcemap.MAX_SOURCE_FILE_BYTES),
             )) |disk_bytes| {
                 const std_cls = classifyStdCorePath(session, norm_path);
+                try ensureStdCoreMountedForDocIfNeeded(session, std_cls.pkg_id == .std_core, disk_bytes);
                 var pkg_id: PackageId = std_cls.pkg_id;
                 var overlay_path: []const u8 = norm_path;
                 if (existing_fid_opt) |existing_fid| {
@@ -7869,6 +8115,8 @@ const LspDocBlockContext = struct {
     item_cst: CstNodeIndex = .none,
     /// Resolved primary `SymbolIndex` declared at `item_cst` (`.none` when `@cfg`-inactive or module doc).
     item_sym_idx: SymbolIndex = .none,
+    /// Nearest enclosing container CST node (`.none` at module top level; includes primitive & multi-target `impl`).
+    enclosing_container_cst: CstNodeIndex = .none,
     /// Nearest enclosing nominal type or trait `SymbolIndex` (`.none` at module top level).
     enclosing_nominal_sym_idx: SymbolIndex = .none,
     /// Nearest enclosing top-level `ItemTreeEntry.def_id` (`.NONE` for `/#` module doc).
@@ -8136,12 +8384,147 @@ fn classifyLspDocCallableReturnInfo(
     };
 }
 
+/// Builds a pre-order `DocCstSpanItem` index across `parsed_art` in a single $O(N_{\text{cst}})$ linear pass.
+fn buildLiveDocumentableCstSpanIndex(
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+    parsed_art: *const query_db.ParsedCstArtifact,
+) ![]const DocCstSpanItem {
+    var items: std.ArrayListUnmanaged(DocCstSpanItem) = .empty;
+    const cst_total = parsed_art.cst_arena.countNodes();
+    const tok_total = parsed_art.token_buffer.countTokens();
+
+    var stack_doc_idx: [128]u32 = undefined;
+    var stack_end_cst: [128]usize = undefined;
+    var depth: usize = 0;
+
+    var cst_i: usize = 0;
+    while (cst_i < cst_total) : (cst_i += 1) {
+        while (depth > 0 and cst_i >= stack_end_cst[depth - 1]) {
+            const popped_doc = stack_doc_idx[depth - 1];
+            depth -= 1;
+            items.items[popped_doc].next_sibling_doc_idx = @intCast(items.items.len);
+            if (depth > 0 and items.items[popped_doc].has_tokens) {
+                const parent_doc = stack_doc_idx[depth - 1];
+                items.items[parent_doc].start_byte = @min(
+                    items.items[parent_doc].start_byte,
+                    items.items[popped_doc].start_byte,
+                );
+                items.items[parent_doc].end_byte = @max(
+                    items.items[parent_doc].end_byte,
+                    items.items[popped_doc].end_byte,
+                );
+                items.items[parent_doc].has_tokens = true;
+            }
+        }
+
+        const cur_id = CstNodeIndex.fromInt(@intCast(cst_i));
+        const rec = parsed_art.cst_arena.getNode(cur_id);
+        if (rec.kind.isDocumentable()) {
+            var outer_same_tok = cur_id;
+            if (!rec.token.isNone()) {
+                var anc_slot: usize = 0;
+                while (anc_slot < depth) : (anc_slot += 1) {
+                    const anc_cst = items.items[stack_doc_idx[anc_slot]].cst_node;
+                    if (parsed_art.cst_arena.getNode(anc_cst).token == rec.token) {
+                        outer_same_tok = anc_cst;
+                        break;
+                    }
+                }
+            }
+
+            const new_doc_idx: u32 = @intCast(items.items.len);
+            const sub_end = @min(cst_i + @max(@as(usize, rec.subtree_size), 1), cst_total);
+            if (depth < stack_doc_idx.len) {
+                try items.append(arena_alloc, .{
+                    .cst_node = cur_id,
+                    .outer_same_tok_cst = outer_same_tok,
+                });
+                stack_doc_idx[depth] = new_doc_idx;
+                stack_end_cst[depth] = sub_end;
+                depth += 1;
+            } else if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, cur_id)) |sp| {
+                try items.append(arena_alloc, .{
+                    .cst_node = cur_id,
+                    .outer_same_tok_cst = outer_same_tok,
+                    .start_byte = sp.start_byte,
+                    .end_byte = sp.end_byte,
+                    .next_sibling_doc_idx = new_doc_idx + 1,
+                    .has_tokens = true,
+                });
+            }
+        }
+
+        if (depth > 0 and rec.subtree_size <= 1 and !rec.flags.is_missing_or_injected and
+            !rec.token.isNone() and rec.token.asInt() < tok_total)
+        {
+            const tok_rec = parsed_art.token_buffer.getToken(rec.token);
+            if (!tok_rec.flags.is_synthesized and tok_rec.kind != .eof) {
+                const top_doc = stack_doc_idx[depth - 1];
+                items.items[top_doc].start_byte = @min(items.items[top_doc].start_byte, tok_rec.byte_offset);
+                items.items[top_doc].end_byte = @max(
+                    items.items[top_doc].end_byte,
+                    tok_rec.byte_offset +| tok_rec.byte_len,
+                );
+                items.items[top_doc].has_tokens = true;
+            }
+        }
+    }
+
+    while (depth > 0) {
+        const popped_doc = stack_doc_idx[depth - 1];
+        depth -= 1;
+        items.items[popped_doc].next_sibling_doc_idx = @intCast(items.items.len);
+        if (depth > 0 and items.items[popped_doc].has_tokens) {
+            const parent_doc = stack_doc_idx[depth - 1];
+            items.items[parent_doc].start_byte = @min(
+                items.items[parent_doc].start_byte,
+                items.items[popped_doc].start_byte,
+            );
+            items.items[parent_doc].end_byte = @max(
+                items.items[parent_doc].end_byte,
+                items.items[popped_doc].end_byte,
+            );
+            items.items[parent_doc].has_tokens = true;
+        }
+    }
+    return items.items;
+}
+
+/// Queries a pre-order `DocCstSpanItem` slice for `target_span` using $O(1)$ disjoint-subtree skipping.
+fn lookupDocumentableCstPairInIndex(doc_items: []const DocCstSpanItem, target_span: Span) DocCstPair {
+    var inner_cst: CstNodeIndex = .none;
+    var outer_same_tok: CstNodeIndex = .none;
+    var best_span_len: u32 = std.math.maxInt(u32);
+    var idx: usize = 0;
+    while (idx < doc_items.len) {
+        const item = doc_items[idx];
+        if (!item.has_tokens) {
+            idx += 1;
+            continue;
+        }
+        if (target_span.start_byte >= item.start_byte and target_span.end_byte <= item.end_byte) {
+            const span_len = item.end_byte -| item.start_byte;
+            if (span_len <= best_span_len) {
+                best_span_len = span_len;
+                inner_cst = item.cst_node;
+                outer_same_tok = item.outer_same_tok_cst;
+            }
+            idx += 1;
+        } else {
+            const skip_to: usize = item.next_sibling_doc_idx;
+            idx = if (skip_to > idx) skip_to else idx + 1;
+        }
+    }
+    return .{ .inner_cst = inner_cst, .outer_same_tok_cst = outer_same_tok };
+}
+
 /// Locates the innermost documentable `CstNodeIndex` (and its outer co-starting wrapper) containing `target_span`.
 fn findLiveDocumentableCstPairForSpan(
     file_id: FileId,
     parsed_art: *const query_db.ParsedCstArtifact,
     target_span: Span,
-) struct { inner_cst: CstNodeIndex, outer_same_tok_cst: CstNodeIndex } {
+) DocCstPair {
     var inner_cst: CstNodeIndex = .none;
     var best_span_len: u32 = std.math.maxInt(u32);
     const cst_total = parsed_art.cst_arena.countNodes();
@@ -8157,7 +8540,10 @@ fn findLiveDocumentableCstPairForSpan(
             &parsed_art.cst_arena,
             cand_id,
         ) orelse continue;
-        if (target_span.start_byte < sub_span.start_byte or target_span.end_byte > sub_span.end_byte) continue;
+        if (target_span.start_byte < sub_span.start_byte or target_span.end_byte > sub_span.end_byte) {
+            cst_i += @max(@as(usize, cand_rec.subtree_size), 1) - 1;
+            continue;
+        }
         const span_len = sub_span.end_byte -| sub_span.start_byte;
         if (span_len <= best_span_len) {
             best_span_len = span_len;
@@ -8172,15 +8558,19 @@ fn findLiveDocumentableCstPairForSpan(
     var outer_same_tok = inner_cst;
     if (!inner_tok.isNone()) {
         var scan_i: usize = 0;
-        while (scan_i < inner_cst.asInt()) : (scan_i += 1) {
+        while (scan_i < inner_cst.asInt()) {
             const anc_id = CstNodeIndex.fromInt(@intCast(scan_i));
             const anc_rec = parsed_art.cst_arena.getNode(anc_id);
-            if (!anc_rec.kind.isDocumentable() or anc_rec.token != inner_tok) continue;
             const anc_end = scan_i + @max(@as(usize, anc_rec.subtree_size), 1);
-            if (inner_cst.asInt() < anc_end) {
+            if (inner_cst.asInt() >= anc_end) {
+                scan_i = anc_end;
+                continue;
+            }
+            if (anc_rec.kind.isDocumentable() and anc_rec.token == inner_tok) {
                 outer_same_tok = anc_id;
                 break;
             }
+            scan_i += 1;
         }
     }
     return .{ .inner_cst = inner_cst, .outer_same_tok_cst = outer_same_tok };
@@ -8236,6 +8626,10 @@ fn populateLiveCstToSymbolMap(
     var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return;
     const bounds = session.db.getFileLiveSymbolBounds(file_id) orelse return;
     const clamped_end = @min(bounds.sym_end, session.db.symbol_table.countSymbols());
+    if (bounds.sym_start >= clamped_end) return;
+
+    var doc_span_index = try buildLiveDocumentableCstSpanIndex(arena_alloc, file_id, parsed_art);
+    var indexed_cst_count = parsed_art.cst_arena.countNodes();
 
     var sym_raw: u32 = bounds.sym_start;
     while (sym_raw < clamped_end) : (sym_raw += 1) {
@@ -8264,9 +8658,13 @@ fn populateLiveCstToSymbolMap(
             parsed_art,
         ) catch sym_rec.decl_span;
         parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return;
+        if (parsed_art.cst_arena.countNodes() != indexed_cst_count) {
+            doc_span_index = try buildLiveDocumentableCstSpanIndex(arena_alloc, file_id, parsed_art);
+            indexed_cst_count = parsed_art.cst_arena.countNodes();
+        }
         if (live_span.file_id != file_id) continue;
 
-        const pair = findLiveDocumentableCstPairForSpan(file_id, parsed_art, live_span);
+        const pair = lookupDocumentableCstPairInIndex(doc_span_index, live_span);
         if (!pair.inner_cst.isNone() and !out_map.contains(pair.inner_cst.asInt())) {
             try out_map.put(arena_alloc, pair.inner_cst.asInt(), sym_idx);
         }
@@ -8306,38 +8704,35 @@ fn resolveLspDocBlockContext(
     }
     ctx.item_sym_idx = item_sym_idx;
 
-    if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, item_cst)) |item_sp| {
-        for (entries) |entry| {
-            if (entry.cst_node == item_cst) {
-                ctx.enclosing_def_id = entry.def_id;
-                break;
-            }
-            const entry_sp = computeCstSubtreeByteSpan(
-                file_id,
-                &parsed_art.token_buffer,
-                &parsed_art.cst_arena,
-                entry.cst_node,
-            ) orelse continue;
-            if (item_sp.start_byte >= entry_sp.start_byte and item_sp.end_byte <= entry_sp.end_byte) {
-                ctx.enclosing_def_id = entry.def_id;
-                break;
-            }
+    const item_raw: usize = item_cst.asInt();
+    for (entries) |entry| {
+        if (entry.cst_node.isNone() or entry.cst_node.asInt() >= cst_total) continue;
+        const entry_start: usize = entry.cst_node.asInt();
+        const entry_end = entry_start + @max(@as(usize, parsed_art.cst_arena.getNode(entry.cst_node).subtree_size), 1);
+        if (item_raw >= entry_start and item_raw < entry_end) {
+            ctx.enclosing_def_id = entry.def_id;
+            break;
         }
     }
 
-    // Walk pre-order ancestors of `item_cst` to detect enclosing container symbols and `unsafe` / `extern` headers:
+    // Walk pre-order ancestors of `item_cst` in $O(\text{depth} \times \text{arity})$ by skipping disjoint subtrees:
     var has_enclosing_unsafe_or_extern = false;
+    var enclosing_container_cst: CstNodeIndex = .none;
     var enclosing_nom: SymbolIndex = .none;
     var anc_i: usize = 0;
-    while (anc_i < item_cst.asInt()) : (anc_i += 1) {
+    while (anc_i < item_raw) {
         const anc_cst = CstNodeIndex.fromInt(@intCast(anc_i));
         const anc_rec = parsed_art.cst_arena.getNode(anc_cst);
         const anc_end = anc_i + @max(@as(usize, anc_rec.subtree_size), 1);
-        if (item_cst.asInt() >= anc_end) continue;
+        if (item_raw >= anc_end) {
+            anc_i = anc_end;
+            continue;
+        }
 
         if (anc_rec.kind == .extern_block_item) {
             has_enclosing_unsafe_or_extern = true;
         } else if (isLspDocContainerCstKind(anc_rec.kind)) {
+            enclosing_container_cst = anc_cst;
             const anc_hdr = inspectLspCstHeaderKeywords(&parsed_art.token_buffer, &parsed_art.cst_arena, anc_cst);
             if (anc_hdr.has_unsafe or anc_hdr.has_extern) has_enclosing_unsafe_or_extern = true;
             var cand_nom = cst_to_sym.get(anc_cst.asInt()) orelse .none;
@@ -8363,7 +8758,9 @@ fn resolveLspDocBlockContext(
             }
             if (!cand_nom.isNone()) enclosing_nom = cand_nom;
         }
+        anc_i += 1;
     }
+    ctx.enclosing_container_cst = enclosing_container_cst;
     ctx.enclosing_nominal_sym_idx = enclosing_nom;
 
     const raw_kind = parsed_art.cst_arena.getNode(item_cst).kind;
@@ -8591,6 +8988,12 @@ fn classifyDocResolvedTargetSemanticStyle(
                     .mod_bits = (style.mod_bits & ~(SEM_MOD_DECLARATION | SEM_MOD_DEFINITION)) | SEM_MOD_DOCUMENTATION,
                 };
             }
+            if (is_after_dot and BUILTIN_VARIANT_SET.has(segment_lex)) {
+                return .{
+                    .tok_type = SEM_TOK_ENUM_MEMBER,
+                    .mod_bits = SEM_MOD_DEFAULT_LIB | SEM_MOD_DOCUMENTATION,
+                };
+            }
             if (is_after_dot and lexer.classifyIdentifierOrKeyword(segment_lex).kind == .const_ident) {
                 return .{
                     .tok_type = SEM_TOK_VARIABLE,
@@ -8816,18 +9219,27 @@ fn appendDocAstSemanticTokenOverlays(
                 .ast_arena = &live_art.ast_arena,
                 .compiler_db = &session.db,
             };
-            const full_resolved = doc_check.resolveDocLinkTarget(
+            var full_resolved = doc_check.resolveDocLinkTargetWithContainerCst(
                 &session.db.symbol_table,
                 &session.db.type_pool,
                 &session.db.interner,
                 syntax_ctx,
                 blk_ctx.item_cst,
                 blk_ctx.item_sym_idx,
+                blk_ctx.enclosing_container_cst,
                 blk_ctx.enclosing_nominal_sym_idx,
                 blk_ctx.module_scope,
                 target_text,
                 null,
             ) orelse continue;
+            if (full_resolved.sym_idx.isNone() and full_resolved.kind == .inactive_cfg_cst and
+                !full_resolved.cst_node.isNone() and full_resolved.target_file_id == file_id)
+            {
+                if (cst_to_sym.get(full_resolved.cst_node.asInt())) |live_sym_idx| {
+                    full_resolved.kind = .symbol;
+                    full_resolved.sym_idx = live_sym_idx;
+                }
+            }
 
             var symbol_tail_offset: usize = 0;
             if (link_item.meta.has_slash_module) {
@@ -8889,20 +9301,30 @@ fn appendDocAstSemanticTokenOverlays(
                             .ast_arena = &refreshed_art.ast_arena,
                             .compiler_db = &session.db,
                         };
-                        break :blk_pref doc_check.resolveDocLinkTarget(
+                        break :blk_pref doc_check.resolveDocLinkTargetWithContainerCst(
                             &session.db.symbol_table,
                             &session.db.type_pool,
                             &session.db.interner,
                             pref_ctx,
                             blk_ctx.item_cst,
                             blk_ctx.item_sym_idx,
+                            blk_ctx.enclosing_container_cst,
                             blk_ctx.enclosing_nominal_sym_idx,
                             blk_ctx.module_scope,
                             target_text[0..seg_end],
                             null,
                         );
                     };
-                    if (seg_resolved_opt) |seg_resolved| {
+                    if (seg_resolved_opt) |raw_seg_resolved| {
+                        var seg_resolved = raw_seg_resolved;
+                        if (seg_resolved.sym_idx.isNone() and seg_resolved.kind == .inactive_cfg_cst and
+                            !seg_resolved.cst_node.isNone() and seg_resolved.target_file_id == file_id)
+                        {
+                            if (cst_to_sym.get(seg_resolved.cst_node.asInt())) |live_sym_idx| {
+                                seg_resolved.kind = .symbol;
+                                seg_resolved.sym_idx = live_sym_idx;
+                            }
+                        }
                         const seg_style = classifyDocResolvedTargetSemanticStyle(
                             session,
                             seg_resolved,
@@ -8989,13 +9411,14 @@ fn appendDocSliceWithRenderedLinks(
                     .ast_arena = &live_art.ast_arena,
                     .compiler_db = &session.db,
                 };
-                if (doc_check.resolveDocLinkTarget(
+                if (doc_check.resolveDocLinkTargetWithContainerCst(
                     &session.db.symbol_table,
                     &session.db.type_pool,
                     &session.db.interner,
                     syntax_ctx,
                     blk_ctx.item_cst,
                     blk_ctx.item_sym_idx,
+                    blk_ctx.enclosing_container_cst,
                     blk_ctx.enclosing_nominal_sym_idx,
                     blk_ctx.module_scope,
                     target_text,
@@ -9543,6 +9966,88 @@ fn extractParamDocEntryMarkdown(
     return "";
 }
 
+/// Inductively resolves segment `wanted_seg_idx` (`0`-based) of a `! Outer.Middle.Leaf:` error variant path
+/// across arbitrarily nested `@from` / `@derive(From)` error enum wrappers, returning `(symbol_index, hover_type_id)`.
+fn resolveDocErrorVariantPathSegmentAtOrdinal(
+    session: *LspSession,
+    collected_err: *const doc_check.CollectedErrorVariants,
+    res_err: doc_check.ResolvedErrorVariant,
+    root_err_ty: TypeId,
+    target_name: []const u8,
+    wanted_seg_idx: usize,
+) struct { sym_idx: SymbolIndex, hover_type_id: TypeId } {
+    var cur_enum_ty: TypeId = root_err_ty;
+    var cur_enum_scope: ScopeId = if (!collected_err.outer_enum_sym.isNone() and
+        collected_err.outer_enum_sym.asInt() < session.db.symbol_table.countSymbols())
+        session.db.symbol_table.getSymbol(collected_err.outer_enum_sym).target_scope
+    else
+        .none;
+
+    var seg_rel_s: usize = 0;
+    var seg_idx: usize = 0;
+    while (seg_rel_s < target_name.len) : (seg_idx += 1) {
+        const seg_rel_e = std.mem.indexOfScalarPos(u8, target_name, seg_rel_s, '.') orelse target_name.len;
+        const seg_lex = target_name[seg_rel_s..seg_rel_e];
+        const is_final_seg = (seg_rel_e == target_name.len);
+
+        var seg_sym: SymbolIndex = .none;
+        const seg_owner_enum_ty: TypeId = cur_enum_ty;
+
+        if (is_final_seg) {
+            seg_sym = res_err.sym_idx;
+        } else if (res_err.is_redundant_outer_prefix and seg_idx == 0) {
+            seg_sym = collected_err.outer_enum_sym;
+        } else if (!cur_enum_scope.isNone()) {
+            if (session.db.interner.lookup(seg_lex)) |seg_id| {
+                const raw_found = session.db.symbol_table.lookupInScopeDirect(
+                    cur_enum_scope,
+                    seg_id,
+                    NamespaceMask.ALL,
+                );
+                seg_sym = session.db.symbol_table.unwrapAliasSymbolIdx(raw_found);
+            }
+            if (!seg_sym.isNone() and seg_sym.asInt() < session.db.symbol_table.countSymbols()) {
+                const var_sym = session.db.symbol_table.getSymbol(seg_sym).*;
+                const base_owner_ty = session.db.type_pool.unwrapUnderlyingType(cur_enum_ty);
+                const subst = type_system.NominalTypeSubst.init(
+                    &session.db.type_pool,
+                    &session.db.symbol_table,
+                    base_owner_ty,
+                );
+                const payload_ty = session.db.type_pool.unwrapUnderlyingType(
+                    subst.lookupExisting(&session.db.type_pool, var_sym.type_id),
+                );
+                const inner_nom_idx = ensureResolvedTargetSymbol(
+                    session,
+                    unwrapTypeToNominalSymbol(&session.db.type_pool, &session.db.symbol_table, payload_ty),
+                );
+                cur_enum_ty = payload_ty;
+                cur_enum_scope = if (!inner_nom_idx.isNone() and
+                    inner_nom_idx.asInt() < session.db.symbol_table.countSymbols())
+                    session.db.symbol_table.getSymbol(inner_nom_idx).target_scope
+                else
+                    .none;
+            } else {
+                cur_enum_scope = .none;
+            }
+        }
+
+        if (seg_idx == wanted_seg_idx) {
+            if (seg_sym.isNone() or seg_sym.asInt() >= session.db.symbol_table.countSymbols()) {
+                return .{ .sym_idx = .none, .hover_type_id = .err_ty };
+            }
+            const resolved_sym = session.db.symbol_table.getSymbol(seg_sym).*;
+            const hover_ty: TypeId = if (resolved_sym.kind == .enum_variant_sym)
+                seg_owner_enum_ty
+            else
+                resolved_sym.type_id;
+            return .{ .sym_idx = seg_sym, .hover_type_id = hover_ty };
+        }
+        seg_rel_s = seg_rel_e + 1;
+    }
+    return .{ .sym_idx = .none, .hover_type_id = .err_ty };
+}
+
 /// Resolves cursor hits on `: param:`, `: T:`, `! Variant:`, `[SymbolPath]`, and `` `param` `` inside `/|` and `/#`.
 fn tryResolveDocstringCursorTarget(
     session: *LspSession,
@@ -9695,32 +10200,21 @@ fn tryResolveDocstringCursorTarget(
                         const abs_e = name_start + @as(u32, @intCast(seg_rel_e));
                         if (cursor_byte >= abs_s and cursor_byte <= abs_e and seg_rel_e > seg_rel_s) {
                             const seg_lex = target_name[seg_rel_s..seg_rel_e];
-                            var matched_sym: SymbolIndex = .none;
-                            if (seg_rel_e == target_name.len) {
-                                matched_sym = res_err.sym_idx;
-                            } else if (res_err.is_redundant_outer_prefix and seg_idx == 0) {
-                                matched_sym = collected_err.outer_enum_sym;
-                            } else if (!collected_err.outer_enum_sym.isNone()) {
-                                const outer_scope = session.db.symbol_table.getSymbol(
-                                    collected_err.outer_enum_sym,
-                                ).target_scope;
-                                if (!outer_scope.isNone()) {
-                                    if (session.db.interner.lookup(seg_lex)) |seg_id| {
-                                        matched_sym = session.db.symbol_table.lookupInScopeDirect(
-                                            outer_scope,
-                                            seg_id,
-                                            NamespaceMask.ALL,
-                                        );
-                                    }
-                                }
-                            }
-                            if (!matched_sym.isNone()) {
+                            const seg_hit = resolveDocErrorVariantPathSegmentAtOrdinal(
+                                session,
+                                &collected_err,
+                                res_err,
+                                blk_ctx.ret_info.err_ty,
+                                target_name,
+                                seg_idx,
+                            );
+                            if (!seg_hit.sym_idx.isNone()) {
                                 return CursorTarget{
                                     .token_index = TokenIndex.fromInt(0),
                                     .resolved_token_kind = lexer.classifyIdentifierOrKeyword(seg_lex).kind,
                                     .token_span = Span.init(file_id, abs_s, abs_e),
-                                    .symbol_index = matched_sym,
-                                    .type_id = session.db.symbol_table.getSymbol(matched_sym).type_id,
+                                    .symbol_index = seg_hit.sym_idx,
+                                    .type_id = seg_hit.hover_type_id,
                                     .enclosing_def_id = blk_ctx.enclosing_def_id,
                                 };
                             }
@@ -9782,13 +10276,14 @@ fn tryResolveDocstringCursorTarget(
                     .ast_arena = &live_art.ast_arena,
                     .compiler_db = &session.db,
                 };
-                if (doc_check.resolveDocLinkTarget(
+                if (doc_check.resolveDocLinkTargetWithContainerCst(
                     &session.db.symbol_table,
                     &session.db.type_pool,
                     &session.db.interner,
                     syntax_ctx,
                     blk_ctx.item_cst,
                     blk_ctx.item_sym_idx,
+                    blk_ctx.enclosing_container_cst,
                     blk_ctx.enclosing_nominal_sym_idx,
                     blk_ctx.module_scope,
                     mod_spec_slice,
@@ -9863,13 +10358,14 @@ fn tryResolveDocstringCursorTarget(
                     .ast_arena = &live_art.ast_arena,
                     .compiler_db = &session.db,
                 };
-                if (doc_check.resolveDocLinkTarget(
+                if (doc_check.resolveDocLinkTargetWithContainerCst(
                     &session.db.symbol_table,
                     &session.db.type_pool,
                     &session.db.interner,
                     syntax_ctx,
                     blk_ctx.item_cst,
                     blk_ctx.item_sym_idx,
+                    blk_ctx.enclosing_container_cst,
                     blk_ctx.enclosing_nominal_sym_idx,
                     blk_ctx.module_scope,
                     target_text[0..seg_end],
@@ -9878,6 +10374,12 @@ fn tryResolveDocstringCursorTarget(
                     var res_sym = resolved.sym_idx;
                     if (res_sym.isNone() and resolved.kind == .type_param) {
                         res_sym = lookupParamOrGenericInItem(session, turn_alloc, blk_ctx, entries, seg_lex);
+                    } else if (res_sym.isNone() and resolved.kind == .inactive_cfg_cst and
+                        !resolved.cst_node.isNone() and resolved.target_file_id == file_id)
+                    {
+                        if (cst_to_sym.get(resolved.cst_node.asInt())) |live_sym_idx| {
+                            res_sym = live_sym_idx;
+                        }
                     }
                     const res_ty = if (!resolved.type_id.isError())
                         resolved.type_id
@@ -11148,14 +11650,17 @@ fn isInsideDeriveAttributeArgs(
     return false;
 }
 
-/// Unwraps `raw_idx` to its live canonical `SymbolIndex` and ensures Pass-2 signatures are resolved on its file.
+/// Unwraps `raw_idx` to its live canonical `SymbolIndex` and ensures Pass-2 signatures are verified at `current_revision`.
 fn ensureResolvedTargetSymbol(session: *LspSession, raw_idx: SymbolIndex) SymbolIndex {
     var canon_idx = resolveLiveCanonicalSymbol(session, raw_idx);
     if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
     const sym = session.db.symbol_table.getSymbol(canon_idx).*;
-    if (!sym.decl_span.file_id.isNone() and !session.db.resolved_signatures.contains(sym.decl_span.file_id.asInt())) {
-        _ = session.db.resolveSignatures(sym.decl_span.file_id) catch {};
-        canon_idx = resolveLiveCanonicalSymbol(session, canon_idx);
+    if (!sym.decl_span.file_id.isNone()) {
+        const sig_key = query_db.QueryKey.forFile(.resolve_signatures, sym.decl_span.file_id).asU64();
+        if (!session.db.in_flight_keys.contains(sig_key)) {
+            _ = session.db.resolveSignatures(sym.decl_span.file_id) catch {};
+            canon_idx = resolveLiveCanonicalSymbol(session, canon_idx);
+        }
     }
     if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
     return canon_idx;
@@ -11163,6 +11668,7 @@ fn ensureResolvedTargetSymbol(session: *LspSession, raw_idx: SymbolIndex) Symbol
 
 /// Resolves the mounted `.std_core` `cx` root scope (when `submod_name` is `""`) or `cx.<submod_name>` module scope.
 fn resolveStdCoreTargetScope(session: *LspSession, submod_name: []const u8) !ScopeId {
+    try ensureWorkspaceCoreStdlibMounted(session);
     var cx_scope = session.db.symbol_table.cx_prelude_scope;
     if (cx_scope.isNone()) {
         if (session.db.interner.lookup("cx")) |cx_id| {
@@ -11181,7 +11687,9 @@ fn resolveStdCoreTargetScope(session: *LspSession, submod_name: []const u8) !Sco
     if (cx_scope.isNone() or cx_scope.asInt() >= session.db.symbol_table.scope_arena.countScopes()) return .none;
 
     const cx_fid = session.db.symbol_table.scope_arena.getScope(cx_scope).file_id;
-    if (!cx_fid.isNone() and !session.db.resolved_signatures.contains(cx_fid.asInt())) {
+    if (!cx_fid.isNone() and
+        !session.db.in_flight_keys.contains(query_db.QueryKey.forFile(.resolve_signatures, cx_fid).asU64()))
+    {
         _ = session.db.resolveSignatures(cx_fid) catch {};
     }
     if (submod_name.len == 0) return cx_scope;
@@ -11194,7 +11702,9 @@ fn resolveStdCoreTargetScope(session: *LspSession, submod_name: []const u8) !Sco
     if (sub_sym.kind != .module_sym or sub_sym.target_scope.isNone()) return .none;
     const sub_rec = session.db.symbol_table.scope_arena.getScope(sub_sym.target_scope);
     if (sub_rec.pkg_id != .std_core) return .none;
-    if (!sub_rec.file_id.isNone() and !session.db.resolved_signatures.contains(sub_rec.file_id.asInt())) {
+    if (!sub_rec.file_id.isNone() and
+        !session.db.in_flight_keys.contains(query_db.QueryKey.forFile(.resolve_signatures, sub_rec.file_id).asU64()))
+    {
         _ = session.db.resolveSignatures(sub_rec.file_id) catch {};
     }
     return session.db.symbol_table.getSymbol(sub_idx).target_scope;
@@ -15607,10 +16117,68 @@ fn handleHoverRequest(
             return writeNullResultFrame(session, out_writer, rpc_id);
         }
         const ty_str = session.db.type_pool.formatType(target.type_id, &session.db.symbol_table, &type_buf);
-        if (BUILTIN_PRIM_HOVER_MAP.get(ty_str)) |prim_spec| {
-            try mw.print("```corex\n{s}\n```\n\n{s}", .{ prim_spec.signature, prim_spec.summary });
-        } else {
-            try mw.print("```corex\n{s}\n```", .{ty_str});
+        var rendered_prim_assoc_const = false;
+        if (eff_tok_kind == .const_ident) {
+            if (getLiveDocumentSource(session, fid)) |live_src| {
+                const sp_start = @min(@as(usize, target.token_span.start_byte), live_src.len);
+                const sp_end = @min(@max(@as(usize, target.token_span.end_byte), sp_start), live_src.len);
+                const const_lex = live_src[sp_start..sp_end];
+                if (type_system.INT_ASSOC_CONST_MAP.has(const_lex) or
+                    type_system.FLOAT_ASSOC_CONST_MAP.has(const_lex))
+                {
+                    var owner_str: []const u8 = ty_str;
+                    var scan_back = sp_start;
+                    while (scan_back > 0 and (live_src[scan_back - 1] == ' ' or live_src[scan_back - 1] == '\t')) : (scan_back -= 1) {}
+                    if (scan_back > 0 and live_src[scan_back - 1] == '.') {
+                        scan_back -= 1;
+                        while (scan_back > 0 and (live_src[scan_back - 1] == ' ' or live_src[scan_back - 1] == '\t')) : (scan_back -= 1) {}
+                        const recv_end = scan_back;
+                        while (scan_back > 0 and (std.ascii.isAlphanumeric(live_src[scan_back - 1]) or
+                            live_src[scan_back - 1] == '_')) : (scan_back -= 1)
+                        {}
+                        if (scan_back < recv_end) {
+                            const recv_lex = live_src[scan_back..recv_end];
+                            if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(recv_lex)) |recv_tid| {
+                                if (recv_tid.isSizedPrimitive()) {
+                                    owner_str = recv_lex;
+                                }
+                            }
+                        }
+                    }
+                    const val_ty_str: []const u8 = if (std.mem.eql(u8, const_lex, "BITS")) "u32" else owner_str;
+                    try mw.print("```corex\npub const {s}.{s}: {s}\n```", .{ owner_str, const_lex, val_ty_str });
+                    if (std.mem.eql(u8, const_lex, "MAX")) {
+                        try mw.print("\n\nMaximum finite value representable by `{s}`.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "MIN")) {
+                        try mw.print("\n\nMinimum finite value representable by `{s}`.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "BITS")) {
+                        try mw.print("\n\nBit width of `{s}`.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "EPSILON")) {
+                        try mw.print(
+                            "\n\nDifference between `1.0` and the next larger representable `{s}`.",
+                            .{owner_str},
+                        );
+                    } else if (std.mem.eql(u8, const_lex, "PI")) {
+                        try mw.print("\n\nCircle circumference-to-diameter ratio (`π`) in `{s}` precision.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "TAU")) {
+                        try mw.print("\n\nFull-turn circle constant (`2π`) in `{s}` precision.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "INFINITY")) {
+                        try mw.print("\n\nIEEE-754 positive infinity (`+∞`) of `{s}`.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "NEG_INFINITY")) {
+                        try mw.print("\n\nIEEE-754 negative infinity (`-∞`) of `{s}`.", .{owner_str});
+                    } else if (std.mem.eql(u8, const_lex, "NAN")) {
+                        try mw.print("\n\nIEEE-754 quiet Not-a-Number (`NaN`) of `{s}`.", .{owner_str});
+                    }
+                    rendered_prim_assoc_const = true;
+                }
+            }
+        }
+        if (!rendered_prim_assoc_const) {
+            if (BUILTIN_PRIM_HOVER_MAP.get(ty_str)) |prim_spec| {
+                try mw.print("```corex\n{s}\n```\n\n{s}", .{ prim_spec.signature, prim_spec.summary });
+            } else {
+                try mw.print("```corex\n{s}\n```", .{ty_str});
+            }
         }
     }
 
@@ -16570,7 +17138,7 @@ fn collectSymbolOccurrencesInFile(
                             }
                             const is_field_init_label = sym.kind == .field_sym and
                                 htok_idx + 1 < hole.tokens.len and hole.tokens[htok_idx + 1].kind == .colon;
-                            const is_named_arg_hole = sym.kind == .param_sym and
+                            const is_named_arg_hole = sym.kind == .param_sym and !htok.is_decl and
                                 htok_idx + 1 < hole.tokens.len and hole.tokens[htok_idx + 1].kind == .colon;
                             try appendUniqueRefHit(arena_alloc, out_hits, .{
                                 .span = cand_sp,
@@ -16853,59 +17421,86 @@ fn collectOwningDocBlockParamHits(
     const param_sym = session.db.symbol_table.getSymbol(param_sym_idx).*;
     if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self")) return;
 
+    const is_type_param = (param_sym.kind == .type_param_sym or param_sym.kind == .const_param_sym);
     const owner_sym_idx = findOwningDeclarationForParamSymbol(session, param_sym_idx);
-    if (owner_sym_idx.isNone()) return;
-    const owner_sym = session.db.symbol_table.getSymbol(owner_sym_idx).*;
-    if (owner_sym.decl_span.file_id != file_id) return;
+    if (owner_sym_idx.isNone() and (!is_type_param or param_sym.owner_def_id.isNone() or
+        param_sym.owner_def_id.fileId() != file_id))
+    {
+        return;
+    }
+    if (!owner_sym_idx.isNone() and session.db.symbol_table.getSymbol(owner_sym_idx).decl_span.file_id != file_id) {
+        return;
+    }
 
     const source = getLiveDocumentSource(session, file_id) orelse return;
     const item_tree_opt = session.db.extractItemTree(file_id) catch null;
     const parsed_doc_ast = session.db.parseDocAst(file_id) catch return;
-    const owner_live_sp = resolveLiveSymbolDeclSpanLsp(session, owner_sym_idx) catch owner_sym.decl_span;
     const parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return;
 
     var target_block_ids: std.ArrayListUnmanaged(doc_ast.DocBlockId) = .empty;
-    const direct_bid = findAttachedDocBlockIdForDecl(
-        parsed_art,
-        parsed_doc_ast,
-        item_tree_opt,
-        owner_live_sp,
-        owner_sym.def_id,
-        owner_sym.cst_node,
-    );
-    if (!direct_bid.isNone()) {
-        try target_block_ids.append(arena_alloc, direct_bid);
-    }
+    var has_primary_owner_block = false;
+    var container_outer_cst: CstNodeIndex = .none;
 
-    // For container generic parameters (`struct Foo[T]`), also scan member `/|` blocks inside `owner_sym`'s subtree:
-    if ((param_sym.kind == .type_param_sym or param_sym.kind == .const_param_sym) and
-        switch (owner_sym.kind) {
+    if (!owner_sym_idx.isNone()) {
+        const owner_sym = session.db.symbol_table.getSymbol(owner_sym_idx).*;
+        const owner_live_sp = resolveLiveSymbolDeclSpanLsp(session, owner_sym_idx) catch owner_sym.decl_span;
+        const direct_bid = findAttachedDocBlockIdForDecl(
+            parsed_art,
+            parsed_doc_ast,
+            item_tree_opt,
+            owner_live_sp,
+            owner_sym.def_id,
+            owner_sym.cst_node,
+        );
+        if (!direct_bid.isNone()) {
+            try target_block_ids.append(arena_alloc, direct_bid);
+            has_primary_owner_block = true;
+        }
+        if (is_type_param and switch (owner_sym.kind) {
             .struct_sym, .enum_sym, .union_sym, .bit_field_sym, .trait_sym => true,
             else => false,
-        })
+        }) {
+            const pair = findLiveDocumentableCstPairForSpan(file_id, parsed_art, owner_live_sp);
+            container_outer_cst = pair.outer_same_tok_cst;
+        }
+    } else if (item_tree_opt) |item_tree| {
+        if (item_tree.getEntry(param_sym.owner_def_id)) |impl_entry| {
+            if (!impl_entry.cst_node.isNone() and impl_entry.cst_node.asInt() < parsed_art.cst_arena.countNodes()) {
+                const impl_bid = parsed_doc_ast.blockForCst(impl_entry.cst_node);
+                if (!impl_bid.isNone()) {
+                    try target_block_ids.append(arena_alloc, impl_bid);
+                    has_primary_owner_block = true;
+                }
+                container_outer_cst = impl_entry.cst_node;
+            }
+        }
+    }
+
+    // For container generic parameters (`struct Foo[T]`, `trait Bar[T]`, `impl[T]`), also scan non-shadowing member `/|` blocks:
+    if (is_type_param and !container_outer_cst.isNone() and
+        container_outer_cst.asInt() < parsed_art.cst_arena.countNodes())
     {
-        const pair = findLiveDocumentableCstPairForSpan(file_id, parsed_art, owner_live_sp);
-        if (!pair.outer_same_tok_cst.isNone()) {
-            const c_start = pair.outer_same_tok_cst.asInt();
-            const c_end = c_start + @max(
-                @as(usize, parsed_art.cst_arena.getNode(pair.outer_same_tok_cst).subtree_size),
-                1,
-            );
-            for (parsed_doc_ast.blocks.items, 0..) |cand_blk, blk_i| {
-                if (cand_blk.flags.is_module_doc or cand_blk.attached_cst.isNone()) continue;
-                const att_raw = cand_blk.attached_cst.asInt();
-                if (att_raw > c_start and att_raw < c_end) {
-                    var child_sig = try doc_ast.extractCstDocSignatureOrder(
-                        arena_alloc,
-                        source,
-                        &parsed_art.token_buffer,
-                        &parsed_art.cst_arena,
-                        cand_blk.attached_cst,
-                    );
-                    defer child_sig.deinit(arena_alloc);
-                    if (child_sig.findGenericIndex(param_sym.name_text) == null) {
-                        try target_block_ids.append(arena_alloc, doc_ast.DocBlockId.fromInt(@intCast(blk_i)));
-                    }
+        const c_start = container_outer_cst.asInt();
+        const c_end = c_start + @max(
+            @as(usize, parsed_art.cst_arena.getNode(container_outer_cst).subtree_size),
+            1,
+        );
+        for (parsed_doc_ast.blocks.items, 0..) |cand_blk, blk_i| {
+            if (cand_blk.flags.is_module_doc or cand_blk.attached_cst.isNone()) continue;
+            const att_raw = cand_blk.attached_cst.asInt();
+            if (att_raw > c_start and att_raw < c_end) {
+                var child_sig = try doc_ast.extractCstDocSignatureOrder(
+                    arena_alloc,
+                    source,
+                    &parsed_art.token_buffer,
+                    &parsed_art.cst_arena,
+                    cand_blk.attached_cst,
+                );
+                defer child_sig.deinit(arena_alloc);
+                if (child_sig.findGenericIndex(param_sym.name_text) == null and
+                    child_sig.findValueIndex(param_sym.name_text) == null)
+                {
+                    try target_block_ids.append(arena_alloc, doc_ast.DocBlockId.fromInt(@intCast(blk_i)));
                 }
             }
         }
@@ -16913,7 +17508,8 @@ fn collectOwningDocBlockParamHits(
 
     for (target_block_ids.items, 0..) |bid, bid_ord| {
         const block = parsed_doc_ast.getBlock(bid) orelse continue;
-        if (bid_ord == 0) {
+        const is_primary_owner_block = (bid_ord == 0 and has_primary_owner_block);
+        if (is_primary_owner_block) {
             const entry_limit: usize = @min(
                 @as(usize, block.entry_count),
                 parsed_doc_ast.entries.len -| @as(usize, block.first_entry),
@@ -16930,8 +17526,10 @@ fn collectOwningDocBlockParamHits(
                     .is_doc_or_named_arg_label = true,
                 }, max_cap);
             }
+        }
 
-            // Scan standalone single-backtick `` `old_name` `` tokens outside code fences:
+        // Scan standalone single-backtick `` `old_name` `` tokens outside code fences (on owning block, plus member blocks for `is_type_param`):
+        if (is_primary_owner_block or is_type_param) {
             for (parsed_doc_ast.blockLines(block)) |line_span| {
                 if (line_span.flags.in_code_fence or line_span.flags.is_fence_delimiter or line_span.flags.is_blank) {
                     continue;
@@ -16983,7 +17581,7 @@ fn collectOwningDocBlockParamHits(
         }
 
         // For generic parameters, also match `[T]` / `` [`T`] `` `DocLinkSpan`s:
-        if (param_sym.kind == .type_param_sym or param_sym.kind == .const_param_sym) {
+        if (is_type_param) {
             for (parsed_doc_ast.blockLinks(block)) |link_item| {
                 if (std.mem.eql(u8, link_item.targetSlice(source), param_sym.name_text)) {
                     try appendUniqueRefHit(arena_alloc, out_hits, .{
@@ -17093,26 +17691,15 @@ fn collectDocAstOccurrencesInFile(
                     const seg_rel_e = std.mem.indexOfScalarPos(u8, target_name, seg_rel_s, '.') orelse target_name.len;
                     const seg_lex = target_name[seg_rel_s..seg_rel_e];
                     if (std.mem.eql(u8, seg_lex, sym.name_text)) {
-                        var seg_sym: SymbolIndex = .none;
-                        if (seg_rel_e == target_name.len) {
-                            seg_sym = res_err.sym_idx;
-                        } else if (res_err.is_redundant_outer_prefix and seg_idx == 0) {
-                            seg_sym = collected_err_opt.?.outer_enum_sym;
-                        } else if (!collected_err_opt.?.outer_enum_sym.isNone()) {
-                            const outer_scope = session.db.symbol_table.getSymbol(
-                                collected_err_opt.?.outer_enum_sym,
-                            ).target_scope;
-                            if (!outer_scope.isNone()) {
-                                if (session.db.interner.lookup(seg_lex)) |seg_id| {
-                                    seg_sym = session.db.symbol_table.lookupInScopeDirect(
-                                        outer_scope,
-                                        seg_id,
-                                        NamespaceMask.ALL,
-                                    );
-                                }
-                            }
-                        }
-                        if (!seg_sym.isNone() and resolveLiveCanonicalSymbol(session, seg_sym) == canonical_sym) {
+                        const seg_hit = resolveDocErrorVariantPathSegmentAtOrdinal(
+                            session,
+                            &collected_err_opt.?,
+                            res_err,
+                            blk_ctx.ret_info.err_ty,
+                            target_name,
+                            seg_idx,
+                        );
+                        if (!seg_hit.sym_idx.isNone() and resolveLiveCanonicalSymbol(session, seg_hit.sym_idx) == canonical_sym) {
                             try appendUniqueRefHit(arena_alloc, out_hits, .{
                                 .span = Span.init(
                                     scan_fid,
@@ -17185,20 +17772,29 @@ fn collectDocAstOccurrencesInFile(
                             .ast_arena = &live_art.ast_arena,
                             .compiler_db = &session.db,
                         };
-                        if (doc_check.resolveDocLinkTarget(
+                        if (doc_check.resolveDocLinkTargetWithContainerCst(
                             &session.db.symbol_table,
                             &session.db.type_pool,
                             &session.db.interner,
                             syntax_ctx,
                             blk_ctx.item_cst,
                             blk_ctx.item_sym_idx,
+                            blk_ctx.enclosing_container_cst,
                             blk_ctx.enclosing_nominal_sym_idx,
                             blk_ctx.module_scope,
                             target_text[0..seg_end],
                             null,
                         )) |resolved| {
-                            if (!resolved.sym_idx.isNone() and
-                                resolveLiveCanonicalSymbol(session, resolved.sym_idx) == canonical_sym)
+                            var eff_sym_idx = resolved.sym_idx;
+                            if (eff_sym_idx.isNone() and resolved.kind == .inactive_cfg_cst and
+                                !resolved.cst_node.isNone() and resolved.target_file_id == scan_fid)
+                            {
+                                if (cst_to_sym.get(resolved.cst_node.asInt())) |live_sym_idx| {
+                                    eff_sym_idx = live_sym_idx;
+                                }
+                            }
+                            if (!eff_sym_idx.isNone() and
+                                resolveLiveCanonicalSymbol(session, eff_sym_idx) == canonical_sym)
                             {
                                 try appendUniqueRefHit(arena_alloc, out_hits, .{
                                     .span = seg_span,
@@ -17733,7 +18329,8 @@ fn collectColocatedImplSiblingSymbols(
                 }
                 for (session.mounted_files.items) |cand_fid| {
                     if (isReadOnlyNonWorkspaceFile(session, cand_fid)) continue;
-                    if (session.db.resolved_signatures.contains(cand_fid.asInt())) continue;
+                    const cand_sig_key = query_db.QueryKey.forFile(.resolve_signatures, cand_fid).asU64();
+                    if (session.db.in_flight_keys.contains(cand_sig_key)) continue;
                     const cand_src = getLiveDocumentSource(session, cand_fid) orelse continue;
                     if (std.mem.indexOf(u8, cand_src, "impl ") == null) continue;
                     _ = session.db.resolveSignatures(cand_fid) catch {};
@@ -21650,20 +22247,29 @@ fn tryHandleDocstringCompletion(
                 .ast_arena = &live_art.ast_arena,
                 .compiler_db = &session.db,
             };
-            if (doc_check.resolveDocLinkTarget(
+            if (doc_check.resolveDocLinkTargetWithContainerCst(
                 &session.db.symbol_table,
                 &session.db.type_pool,
                 &session.db.interner,
                 syntax_ctx,
                 blk_ctx.item_cst,
                 blk_ctx.item_sym_idx,
+                blk_ctx.enclosing_container_cst,
                 blk_ctx.enclosing_nominal_sym_idx,
                 mod_scope,
                 qual_prefix,
                 null,
             )) |qual_res| {
-                if (!qual_res.target_scope.isNone()) {
-                    for (session.db.symbol_table.getScopeMembers(qual_res.target_scope)) |mem_idx| {
+                const eff_qual_scope: ScopeId = if (!qual_res.target_scope.isNone())
+                    qual_res.target_scope
+                else if (!qual_res.type_id.isError()) blk_prim_sc: {
+                    if (qual_res.type_id == .str_ty) {
+                        try ensureWorkspaceCoreStdlibMounted(session);
+                    }
+                    break :blk_prim_sc session.db.symbol_table.getBuiltinTypeMemberScope(qual_res.type_id);
+                } else .none;
+                if (!eff_qual_scope.isNone()) {
+                    for (session.db.symbol_table.getScopeMembers(eff_qual_scope)) |mem_idx| {
                         if (items.items.len >= MAX_COMPLETION_ITEMS) break;
                         const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
                         if (mem_sym.is_derived or mem_sym.sym_extra_flags.is_tuple_struct_ctor) continue;
@@ -22674,6 +23280,7 @@ fn handleCompletionRequest(
                 if (std.mem.eql(u8, recv_lex, "cx") or
                     (session.options.is_internal_core and std.mem.eql(u8, recv_lex, "core")))
                 {
+                    try ensureWorkspaceCoreStdlibMounted(session);
                     const cx_scope = try session.db.symbol_table.ensureCxRootScope(&session.db.interner);
                     resolved_dot_target = .{ .module_ns = cx_scope };
                 } else if (session.db.interner.lookup(recv_lex)) |recv_name_id| {
@@ -26016,6 +26623,106 @@ fn doesRelativeUseSpecStillResolveToTarget(
     return std.mem.eql(u8, joined.written(), new_target_path);
 }
 
+/// Resolves the normalized `.cx` target path referenced by an intra-package slash module specifier (`[./fs.File]`,
+/// `[../sub/fs]`, `[pkg/net/http.Client]`) inside `caller_fid` (`null` for `cx/`, `core/`, or external dependencies).
+fn resolveDocSlashLinkIntraPkgTargetPath(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    caller_path: []const u8,
+    mod_spec_slice: []const u8,
+) !?struct {
+    target_path: []const u8,
+    is_relative: bool,
+    up_hops: usize,
+    rel_subpath: []const u8,
+} {
+    if (mod_spec_slice.len == 0 or std.mem.indexOfScalar(u8, mod_spec_slice, '/') == null) return null;
+    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
+    const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+
+    if (std.mem.startsWith(u8, mod_spec_slice, "./") or std.mem.startsWith(u8, mod_spec_slice, "../")) {
+        var up_hops: usize = 0;
+        var cursor: usize = 0;
+        if (std.mem.startsWith(u8, mod_spec_slice, "./")) {
+            cursor = 2;
+        } else {
+            while (std.mem.startsWith(u8, mod_spec_slice[cursor..], "../")) {
+                up_hops += 1;
+                cursor += 3;
+            }
+        }
+        if (cursor >= mod_spec_slice.len) return null;
+        const rel_subpath = mod_spec_slice[cursor..];
+        var base_dir = caller_dir;
+        var rem_hops = up_hops;
+        while (rem_hops > 0) : (rem_hops -= 1) {
+            if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+                base_dir = base_dir[0..p_sl];
+            } else {
+                base_dir = "";
+            }
+        }
+        const resolved_path = if (base_dir.len > 0)
+            try std.fmt.allocPrint(arena_alloc, "{s}/{s}.cx", .{ base_dir, rel_subpath })
+        else
+            try std.fmt.allocPrint(arena_alloc, "{s}.cx", .{rel_subpath});
+        return .{
+            .target_path = resolved_path,
+            .is_relative = true,
+            .up_hops = up_hops,
+            .rel_subpath = rel_subpath,
+        };
+    }
+
+    if (src_root.len == 0) return null;
+    const first_slash = std.mem.indexOfScalar(u8, mod_spec_slice, '/') orelse return null;
+    const head_lex = mod_spec_slice[0..first_slash];
+    const rel_subpath = mod_spec_slice[first_slash + 1 ..];
+    if (head_lex.len == 0 or rel_subpath.len == 0) return null;
+
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+    const is_own_pkg = std.mem.eql(u8, head_lex, "pkg") or blk_own: {
+        if (session.db.package_names.get(caller_pkg)) |own_s| {
+            break :blk_own std.mem.eql(u8, head_lex, session.db.interner.get(own_s));
+        }
+        break :blk_own false;
+    };
+    if (!is_own_pkg) return null;
+
+    return .{
+        .target_path = try std.fmt.allocPrint(arena_alloc, "{s}/{s}.cx", .{ src_root, rel_subpath }),
+        .is_relative = false,
+        .up_hops = 0,
+        .rel_subpath = rel_subpath,
+    };
+}
+
+/// Evaluates whether a relative `./` or `../` intra-doc slash module prefix from `new_caller_path` still resolves to `new_target_path`.
+fn doesRelativeDocSlashSpecStillResolveToTarget(
+    arena_alloc: std.mem.Allocator,
+    new_caller_path: []const u8,
+    new_target_path: []const u8,
+    up_hops: usize,
+    rel_subpath: []const u8,
+) !bool {
+    if (rel_subpath.len == 0) return false;
+    var base_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, new_caller_path, '/')) |sl| new_caller_path[0..sl] else "";
+    var hops = up_hops;
+    while (hops > 0) : (hops -= 1) {
+        if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+            base_dir = base_dir[0..p_sl];
+        } else {
+            return false;
+        }
+    }
+    const candidate_path = if (base_dir.len > 0)
+        try std.fmt.allocPrint(arena_alloc, "{s}/{s}.cx", .{ base_dir, rel_subpath })
+    else
+        try std.fmt.allocPrint(arena_alloc, "{s}.cx", .{rel_subpath});
+    return std.mem.eql(u8, candidate_path, new_target_path);
+}
+
 /// Handles `workspace/willRenameFiles`: updates `/` module specifiers across workspace `.cx` files on file/folder moves (`DR-30`).
 fn handleWillRenameFilesRequest(
     session: *LspSession,
@@ -26097,7 +26804,14 @@ fn handleWillRenameFilesRequest(
         const new_caller_dir = dirnamePosixRel(effective_caller_path);
         const did_caller_dir_change = !std.mem.eql(u8, old_caller_dir, new_caller_dir);
 
-        if (!did_caller_dir_change and std.mem.indexOf(u8, caller_src, "use ") == null) continue;
+        const might_have_slash_doc_link = std.mem.indexOfScalar(u8, caller_src, '[') != null and
+            std.mem.indexOfScalar(u8, caller_src, '/') != null;
+        if (!did_caller_dir_change and
+            std.mem.indexOf(u8, caller_src, "use ") == null and
+            !might_have_slash_doc_link)
+        {
+            continue;
+        }
 
         const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
         if (computeIntraPkgModStem(src_root, effective_caller_path)) |new_caller_stem| {
@@ -26210,6 +26924,72 @@ fn handleWillRenameFilesRequest(
                 .end_byte = hdr_view.spec_span.end_byte,
                 .replacement = replacement_spec,
             });
+        }
+
+        // Rewrite intra-package slash module prefixes inside `/|` and `/#` intra-doc links (`[./fs.File]`, `[./fs]`):
+        if (session.db.parseDocAst(caller_fid) catch null) |parsed_doc_ast| {
+            for (parsed_doc_ast.blocks.items) |doc_block| {
+                for (parsed_doc_ast.blockLinks(doc_block)) |link_item| {
+                    if (!link_item.meta.has_slash_module) continue;
+                    const target_text = link_item.targetSlice(caller_src);
+                    const last_slash = std.mem.lastIndexOfScalar(u8, target_text, '/') orelse continue;
+                    const dot_after_slash = std.mem.indexOfScalarPos(u8, target_text, last_slash + 1, '.');
+                    const mod_end: usize = dot_after_slash orelse target_text.len;
+                    const mod_spec_slice = target_text[0..mod_end];
+
+                    const doc_link_target = (try resolveDocSlashLinkIntraPkgTargetPath(
+                        session,
+                        arena_alloc,
+                        caller_fid,
+                        caller_path,
+                        mod_spec_slice,
+                    )) orelse continue;
+
+                    const moved_target_opt = try lookupRemappedFileOrDirChild(
+                        arena_alloc,
+                        &renamed_path_map,
+                        renamed_dirs.items,
+                        doc_link_target.target_path,
+                    );
+                    if (moved_target_opt == null and !(did_caller_dir_change and doc_link_target.is_relative)) continue;
+
+                    const effective_target_path = moved_target_opt orelse doc_link_target.target_path;
+                    if (moved_caller_opt != null and moved_target_opt != null and doc_link_target.is_relative) {
+                        if (try doesRelativeDocSlashSpecStillResolveToTarget(
+                            arena_alloc,
+                            effective_caller_path,
+                            effective_target_path,
+                            doc_link_target.up_hops,
+                            doc_link_target.rel_subpath,
+                        )) {
+                            const old_base = std.fs.path.basename(doc_link_target.target_path);
+                            const new_base = std.fs.path.basename(effective_target_path);
+                            if (std.mem.eql(u8, old_base, new_base)) continue;
+                        }
+                    }
+
+                    const new_caller_stem = computeIntraPkgModStem(src_root, effective_caller_path) orelse continue;
+                    const new_target_stem = computeIntraPkgModStem(src_root, effective_target_path) orelse continue;
+                    if (!isValidIntraPkgModuleStem(new_target_stem)) continue;
+                    if (!canCallerAccessIntraPkgTargetStem(new_caller_stem, new_target_stem)) continue;
+
+                    const new_spec = (try computeCanonicalIntraPkgModuleSpec(
+                        session,
+                        arena_alloc,
+                        caller_fid,
+                        effective_caller_path,
+                        effective_target_path,
+                    )) orelse continue;
+                    if (std.mem.eql(u8, mod_spec_slice, new_spec)) continue;
+
+                    try planned_edits.append(arena_alloc, .{
+                        .file_id = caller_fid,
+                        .start_byte = link_item.target_start_byte,
+                        .end_byte = link_item.target_start_byte + @as(u32, @intCast(mod_end)),
+                        .replacement = new_spec,
+                    });
+                }
+            }
         }
     }
 

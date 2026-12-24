@@ -9809,3 +9809,761 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         std.mem.indexOf(u8, findFrameByIdFragment(out_4b.frames, "\"id\":35").?, "\"items\":[]") != null,
     );
 }
+
+test "test_phase114c_post_audit_doc_check_w0214_w0416_w0417_w0420_and_cross_file_cfg_invalidation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "p114c_post_audit_doc_sema");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"p114c-doc-sema\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/lib.cx",
+        "/# Post-Audit Docstring Verification Package\n\npub use ./checks;\npub use ./ext_active;\n",
+    );
+
+    const ext_cfg_v1 =
+        "@cfg(target.os == \"plan9\");\n" ++
+        "/# Plan 9 Platform Overlay\n\n" ++
+        "/| Mounts a Plan 9 namespace.\n" ++
+        "pub fn plan9_mount(): u32 => 1_u32;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/ext_cfg.cx", ext_cfg_v1);
+
+    const ext_active_v1 =
+        "/# Active External Signatures Module\n\n" ++
+        "/| Active cross-file target struct.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct ActiveTarget {\n" ++
+        "    /| Status code.\n" ++
+        "    pub code: u32,\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/ext_active.cx", ext_active_v1);
+
+    const cross_caller_cx =
+        "/# Cross-File Doc Link Caller\n" ++
+        "/#\n" ++
+        "/# References [./ext_cfg.plan9_mount] and [./ext_active.ActiveTarget].\n\n" ++
+        "use ./checks.InternalFenceOps;\n\n" ++
+        "/| Exercises intra-package `pub(pkg)` trait visibility from sibling file.\n" ++
+        "fn check_fence_bound[FenceTy: InternalFenceOps](): u32 => 0_u32;\n\n" ++
+        "/| Dummy implementor satisfying `InternalFenceOps`.\n" ++
+        "struct NoopFence {}\n\n" ++
+        "impl InternalFenceOps for NoopFence {\n" ++
+        "    pub unsafe fn raw_poke(ptr_dst: *mut u8) {\n" ++
+        "        _ = ptr_dst;\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| Returns constant probe.\n" ++
+        "pub fn probe_links(): u32 => check_fence_bound[NoopFence]();\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/cross_caller.cx", cross_caller_cx);
+
+    const clean_rules_cx =
+        "/# Clean Prose & Internal Trait Boundary Checks\n\n" ++
+        "/| Local parse error with `Empty` variant to ensure `Empty?` prose never false-positives.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum LocalParseErr {\n" ++
+        "    /| Input was empty.\n" ++
+        "    Empty,\n" ++
+        "}\n\n" ++
+        "/| First sub-error domain.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum SubErrA {\n" ++
+        "    /| Colliding variant across sub-errors.\n" ++
+        "    SharedCollision,\n" ++
+        "    /| Unique variant in `SubErrA`.\n" ++
+        "    UniqueAlpha,\n" ++
+        "}\n\n" ++
+        "/| Second sub-error domain.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum SubErrB {\n" ++
+        "    /| Colliding variant across sub-errors.\n" ++
+        "    SharedCollision,\n" ++
+        "    /| Unique variant in `SubErrB`.\n" ++
+        "    UniqueBeta,\n" ++
+        "}\n\n" ++
+        "/| Combined error catalog exercising O(V) collision detection.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum CombinedErr {\n" ++
+        "    /| Wraps `SubErrA`.\n" ++
+        "    @from Left(SubErrA),\n" ++
+        "    /| Wraps `SubErrB`.\n" ++
+        "    @from Right(SubErrB),\n" ++
+        "}\n\n" ++
+        "/| Package-internal trait whose `pub unsafe fn` is NOT an external `pub` boundary (`0` `W0420`).\n" ++
+        "pub(pkg) trait InternalFenceOps {\n" ++
+        "    /| Executes package-internal raw memory poke without requiring external `unsafe:` contract.\n" ++
+        "    pub unsafe fn raw_poke(ptr_dst: *mut u8);\n" ++
+        "}\n\n" ++
+        "/| Validates capitalized question prose after `: param:` and `=>` (`0` `W0214`).\n" ++
+        "/|\n" ++
+        "/| : allow_empty: Empty? - When true, permits zero-length slices.\n" ++
+        "/| => Ready?: True once initialization completes.\n" ++
+        "pub fn is_prose_question_allowed(allow_empty: bool): bool => allow_empty;\n\n" ++
+        "/| Resolves unambiguous unqualified `@from` variant and qualified colliding `@from` variant.\n" ++
+        "/|\n" ++
+        "/| : flag_val: Selector value.\n" ++
+        "/| => Validated value.\n" ++
+        "/| ! Left.SharedCollision: Left collision path.\n" ++
+        "/| ! UniqueAlpha: Unambiguous `SubErrA` variant.\n" ++
+        "/| ! UniqueBeta: Unambiguous `SubErrB` variant.\n" ++
+        "pub fn check_collision_ok(flag_val: u32): u32!CombinedErr {\n" ++
+        "    if flag_val == 0_u32 {\n" ++
+        "        return .Err(CombinedErr.Left(SubErrA.UniqueAlpha));\n" ++
+        "    }\n" ++
+        "    return .Ok(flag_val);\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/checks.cx", clean_rules_cx);
+
+    const diag_probes_cx =
+        "/# Positive Diagnostic Regression Probes\n\n" ++
+        "/| In-scope nominal struct for verified `SpanBox?` post-sigil `W0214` detection.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct SpanBox {\n" ++
+        "    /| Byte length.\n" ++
+        "    pub len: u32,\n" ++
+        "}\n\n" ++
+        "/| Leaf IO error.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum LeafIoError {\n" ++
+        "    /| Access denied.\n" ++
+        "    PermissionDenied,\n" ++
+        "}\n\n" ++
+        "/| Top CLI error wrapping `LeafIoError`.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum CliError {\n" ++
+        "    /| Wrapped IO failure.\n" ++
+        "    @from Io(LeafIoError),\n" ++
+        "}\n\n" ++
+        "/| Triggers `W0214` on transitive `CliError.Io.PermissionDenied`, `u32 = 10`, `= 0`, and `SpanBox?`.\n" ++
+        "/|\n" ++
+        "/| : limit_val: u32 = 10 - Maximum count.\n" ++
+        "/| : offset_val: = 0 - Starting offset.\n" ++
+        "/| : box_opt: SpanBox? - Optional in-scope box.\n" ++
+        "/| => Decoded count.\n" ++
+        "/| ! CliError.Io.PermissionDenied: Underlying IO permission failure.\n" ++
+        "pub fn probe_w0214(limit_val: u32 = 10_u32, offset_val: u32 = 0_u32, box_opt: Option[SpanBox]): u32!CliError {\n" ++
+        "    _ = box_opt;\n" ++
+        "    if limit_val == 0_u32 {\n" ++
+        "        return .Err(CliError.Io(LeafIoError.PermissionDenied));\n" ++
+        "    }\n" ++
+        "    return .Ok(limit_val +| offset_val);\n" ++
+        "}\n\n" ++
+        "/| Generic trait documenting `: encode_item:` on the trait header (`W0417`, never `W0415`).\n" ++
+        "/|\n" ++
+        "/| : OutBuf: Destination buffer type.\n" ++
+        "/| : encode_item: Wrongly documented trait method on container.\n" ++
+        "pub trait ItemEncoder[OutBuf] {\n" ++
+        "    /| Encodes a value.\n" ++
+        "    fn encode_item(&mut self, item_val: u32);\n" ++
+        "}\n\n" ++
+        "/| Unconverted foreign JSDoc/Doxygen tags (`@note`, `@throws {A|B}`, targetless `@param`) -> `W0417`.\n" ++
+        "/|\n" ++
+        "/| @note Must run on worker thread.\n" ++
+        "/| @param\n" ++
+        "/| @throws {LeafIoError|CliError} Multi-union foreign throws.\n" ++
+        "pub fn probe_foreign_tags(seed_in: u32): u32 => seed_in;\n\n" ++
+        "/| Receiver `: self:` must not mask `W0416` (`partial-doc-params`) for missing `: second_arg:`.\n" ++
+        "/|\n" ++
+        "/| : self: Receiver instance.\n" ++
+        "/| : first_arg: First operand.\n" ++
+        "pub fn probe_self_w0416(first_arg: u32, second_arg: u32): u32 => first_arg +| second_arg;\n\n" ++
+        "/| Unknown `: bogus_param:` (`1` unknown < `2` missing) must not mask `W0416`.\n" ++
+        "/|\n" ++
+        "/| : alpha_arg: First operand.\n" ++
+        "/| : bogus_param: Unrelated parameter.\n" ++
+        "pub fn probe_unknown_lt_missing_w0416(alpha_arg: u32, beta_arg: u32, gamma_arg: u32): u32 {\n" ++
+        "    return alpha_arg +| beta_arg +| gamma_arg;\n" ++
+        "}\n\n" ++
+        "/| Externally `pub` trait with `pub unsafe fn` missing `unsafe:` still fires `W0420`.\n" ++
+        "pub trait ExternalFenceOps {\n" ++
+        "    /| Missing `unsafe:` precondition on public trait method.\n" ++
+        "    pub unsafe fn ext_poke(ptr_dst: *mut u8);\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/diag_probes.cx", diag_probes_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const ext_cfg_path = try std.fmt.allocPrint(allocator, "{s}/src/ext_cfg.cx", .{ws_dir});
+    defer allocator.free(ext_cfg_path);
+    const ext_cfg_uri = try resolvePathToFileUri(allocator, io, ext_cfg_path);
+    defer allocator.free(ext_cfg_uri);
+    const ext_active_path = try std.fmt.allocPrint(allocator, "{s}/src/ext_active.cx", .{ws_dir});
+    defer allocator.free(ext_active_path);
+    const ext_active_uri = try resolvePathToFileUri(allocator, io, ext_active_path);
+    defer allocator.free(ext_active_uri);
+    const cross_caller_path = try std.fmt.allocPrint(allocator, "{s}/src/cross_caller.cx", .{ws_dir});
+    defer allocator.free(cross_caller_path);
+    const cross_caller_uri = try resolvePathToFileUri(allocator, io, cross_caller_path);
+    defer allocator.free(cross_caller_uri);
+    const checks_path = try std.fmt.allocPrint(allocator, "{s}/src/checks.cx", .{ws_dir});
+    defer allocator.free(checks_path);
+    const checks_uri = try resolvePathToFileUri(allocator, io, checks_path);
+    defer allocator.free(checks_uri);
+    const diag_probes_path = try std.fmt.allocPrint(allocator, "{s}/src/diag_probes.cx", .{ws_dir});
+    defer allocator.free(diag_probes_path);
+    const diag_probes_uri = try resolvePathToFileUri(allocator, io, diag_probes_path);
+    defer allocator.free(diag_probes_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var turn_1: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_1.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}," ++
+                "\"textDocument\":{{\"diagnostic\":{{}}}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &turn_1, init_req);
+    }
+    try appendLspFrame(allocator, &turn_1, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &turn_1, ext_cfg_uri, 1, ext_cfg_v1);
+    try appendDidOpenFrame(allocator, &turn_1, ext_active_uri, 1, ext_active_v1);
+    try appendDidOpenFrame(allocator, &turn_1, cross_caller_uri, 1, cross_caller_cx);
+    try appendDidOpenFrame(allocator, &turn_1, checks_uri, 1, clean_rules_cx);
+    try appendDidOpenFrame(allocator, &turn_1, diag_probes_uri, 1, diag_probes_cx);
+
+    const turn_1_reqs = [_][]const u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{cross_caller_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{checks_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{diag_probes_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/codeAction\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}}," ++
+                "\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":99,\"character\":0}}}}," ++
+                "\"context\":{{\"diagnostics\":[]}}}}}}",
+            .{diag_probes_uri},
+        ),
+    };
+    defer for (turn_1_reqs) |owned_req| allocator.free(owned_req);
+    for (turn_1_reqs) |req_json| try appendLspFrame(allocator, &turn_1, req_json);
+
+    var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
+    defer out_1.deinit(allocator);
+    for (out_1.frames) |frame_json| {
+        try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
+    }
+
+    // [1] `cross_caller.cx` and `checks.cx` (`Empty?`, `Ready?`, `pub(pkg) trait` `pub unsafe fn`, O(V) collision) have `0` warnings:
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out_1.frames, "\"id\":10").?, "\"items\":[]") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out_1.frames, "\"id\":11").?, "\"items\":[]") != null,
+    );
+
+    // [2] Verify positive diagnostics on `diag_probes.cx`:
+    const probes_diag = findFrameByIdFragment(out_1.frames, "\"id\":12").?;
+    // `probe_w0214` emits 4 `W0214`s (`u32 = 10`, `= 0`, `SpanBox?`, and `CliError.Io.PermissionDenied`) and 0 `W0418`s:
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "W0418") == null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "redundant outer error enum prefix `CliError.`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "redundant type `u32 = 10`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "redundant type `= 0`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "redundant type `SpanBox?`") != null);
+    // Quick-fix strips `CliError.` to `Io.PermissionDenied`:
+    const probes_ca = findFrameByIdFragment(out_1.frames, "\"id\":13").?;
+    try std.testing.expect(std.mem.indexOf(u8, probes_ca, "Io.PermissionDenied") != null);
+    // Generic `trait` `: encode_item:` + 3 unconverted foreign `@tag` lines all emit `W0417`:
+    try std.testing.expect(
+        std.mem.indexOf(u8, probes_diag, "trait methods and associated items are documented with `/|`") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "foreign JSDoc/Doxygen tag `@note`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "foreign `@param` tag is missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "foreign `@throws` tag must name a single") != null);
+    // Both `probe_self_w0416` (`missing : second_arg:`) and `probe_unknown_lt_missing_w0416` (`missing : beta_arg:, : gamma_arg:`) emit `W0416`:
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "missing `: second_arg:`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "missing `: beta_arg:`, `: gamma_arg:`") != null);
+    // `pub trait ExternalFenceOps` `pub unsafe fn ext_poke` emits `W0420`:
+    try std.testing.expect(std.mem.indexOf(u8, probes_diag, "W0420") != null);
+
+    // [3] Mutate BOTH `@cfg`-inactive `ext_cfg.cx` (`plan9_mount` -> `plan9_unmount`) and active `ext_active.cx`
+    // (`ActiveTarget` -> `RenamedTarget`) via `didChange`, verifying `cross_caller.cx` invalidates and emits 2 `W0421`s:
+    const ext_cfg_v2 =
+        "@cfg(target.os == \"plan9\");\n" ++
+        "/# Plan 9 Platform Overlay\n\n" ++
+        "/| Unmounts a Plan 9 namespace.\n" ++
+        "pub fn plan9_unmount(): u32 => 1_u32;\n";
+    const ext_active_v2 =
+        "/# Active External Signatures Module\n\n" ++
+        "/| Renamed cross-file target struct.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct RenamedTarget {\n" ++
+        "    /| Status code.\n" ++
+        "    pub code: u32,\n" ++
+        "}\n";
+
+    var turn_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_2.deinit(allocator);
+    for ([_]struct { uri: []const u8, text: []const u8 }{
+        .{ .uri = ext_cfg_uri, .text = ext_cfg_v2 },
+        .{ .uri = ext_active_uri, .text = ext_active_v2 },
+    }) |edit_spec| {
+        var chg_buf = std.Io.Writer.Allocating.init(allocator);
+        defer chg_buf.deinit();
+        try chg_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+        try writeEscapedJsonString(&chg_buf.writer, edit_spec.uri);
+        try chg_buf.writer.writeAll(",\"version\":2},\"contentChanges\":[{\"text\":");
+        try writeEscapedJsonString(&chg_buf.writer, edit_spec.text);
+        try chg_buf.writer.writeAll("}]}}");
+        try appendLspFrame(allocator, &turn_2, chg_buf.written());
+    }
+    {
+        const diag_req_2 = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{cross_caller_uri},
+        );
+        defer allocator.free(diag_req_2);
+        try appendLspFrame(allocator, &turn_2, diag_req_2);
+    }
+    try appendLspFrame(allocator, &turn_2, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn_2, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
+    defer out_2.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out_2.exit_code);
+    const cross_diag_2 = findFrameByIdFragment(out_2.frames, "\"id\":20").?;
+    try std.testing.expect(
+        std.mem.indexOf(u8, cross_diag_2, "unresolved intra-doc symbol link `[./ext_cfg.plan9_mount]`") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, cross_diag_2, "unresolved intra-doc symbol link `[./ext_active.ActiveTarget]`") != null,
+    );
+}
+
+test "test_phase114c_post_audit_lsp_fmt_hole_named_arg_impl_self_transitive_err_builtin_hover_and_will_rename" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PosUtil = struct {
+        const Coord = struct {
+            line: u32,
+            character: u32,
+        };
+
+        fn byteToCoord(text: []const u8, target_byte: usize) Coord {
+            var line_idx: u32 = 0;
+            var col_idx: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_idx += 1;
+                    col_idx = 0;
+                } else if (text[idx] != '\r') {
+                    col_idx += 1;
+                }
+            }
+            return .{ .line = line_idx, .character = col_idx };
+        }
+
+        fn locate(haystack: []const u8, needle: []const u8, inner_offset: usize) Coord {
+            const hit_idx = std.mem.indexOf(u8, haystack, needle).?;
+            return byteToCoord(haystack, hit_idx + inner_offset);
+        }
+
+        fn countSubstr(haystack: []const u8, needle: []const u8) usize {
+            if (needle.len == 0) return 0;
+            var count: usize = 0;
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found_idx| {
+                count += 1;
+                pos = found_idx + needle.len;
+            }
+            return count;
+        }
+    };
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "p114c_post_audit_lsp_features");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"p114c-lsp-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/lib.cx",
+        "/# Phase 11.4c Post-Audit LSP Package\n\npub use ./app;\npub use ./net_err;\n",
+    );
+
+    const net_err_cx =
+        "/# Nested Transitive Error Hierarchy\n\n" ++
+        "/| Lowest-level socket error.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum RawIoError {\n" ++
+        "    /| Peer closed pipe.\n" ++
+        "    BrokenPipe,\n" ++
+        "}\n\n" ++
+        "/| Mid-level transport error.\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum NetError {\n" ++
+        "    /| Wraps `RawIoError`.\n" ++
+        "    @from Io(RawIoError),\n" ++
+        "}\n\n" ++
+        "/| Top-level service error (`2`-level `@from` chain).\n" ++
+        "@derive(Copy, Equatable)\n" ++
+        "pub enum ServiceError {\n" ++
+        "    /| Wraps `NetError`.\n" ++
+        "    @from Net(NetError),\n" ++
+        "}\n\n" ++
+        "/| Helper struct linked via intra-doc slash path.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct PacketMeta {\n" ++
+        "    /| Packet tag.\n" ++
+        "    pub tag: u32,\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/net_err.cx", net_err_cx);
+
+    // Doc-only file with zero `use ` statements referencing `[./net_err.PacketMeta]` and `` [`./net_err`] ``:
+    const doc_notes_cx =
+        "/# Architecture Notes Linking [./net_err.PacketMeta] and [`./net_err`]\n\n" ++
+        "/| Returns protocol version.\n" ++
+        "pub fn protocol_version(): u32 => 1_u32;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/doc_notes.cx", doc_notes_cx);
+
+    const app_cx =
+        "/# Application Entrypoints Exercising Phase 11.4c LSP Fixes\n" ++
+        "/#\n" ++
+        "/# Links built-ins [u32.MAX], [usize.BITS], [Option.None], [Result.Ok], and [./net_err.PacketMeta].\n\n" ++
+        "use ./net_err & .{NetError, RawIoError, ServiceError};\n\n" ++
+        "/| Generic container holding `Elem`.\n" ++
+        "/|\n" ++
+        "/| : Elem: Stored `Elem` payload type.\n" ++
+        "pub struct Holder[Elem] {\n" ++
+        "    /| Direct `Elem` slot and [Elem] link.\n" ++
+        "    pub slot: Elem,\n" ++
+        "}\n\n" ++
+        "impl[ImplElem] Holder[ImplElem] {\n" ++
+        "    /| Borrows the stored `ImplElem` reference and [ImplElem] link.\n" ++
+        "    pub fn peek(&self): &ImplElem => &self.slot;\n\n" ++
+        "    /| Shadowed `ImplElem` method generic whose docstring `ImplElem` stays untouched.\n" ++
+        "    pub fn rebind[ImplElem](&self, next_val: own ImplElem): ImplElem => next_val;\n" ++
+        "}\n\n" ++
+        "/| Left endpoint nominal.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct LeftEp {\n" ++
+        "    /| Port number.\n" ++
+        "    pub port: u32,\n" ++
+        "}\n\n" ++
+        "/| Right endpoint nominal.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct RightEp {\n" ++
+        "    /| Port number.\n" ++
+        "    pub port: u32,\n" ++
+        "}\n\n" ++
+        "impl LeftEp | RightEp {\n" ++
+        "    /| Delegates to [shared_port] on [Self].\n" ++
+        "    pub fn doubled_port(&self): u32 => self.shared_port() *| 2_u32;\n\n" ++
+        "    /| Reads raw port from [Self].\n" ++
+        "    pub fn shared_port(&self): u32 => self.port;\n" ++
+        "}\n\n" ++
+        "impl u32 {\n" ++
+        "    /| Clamps value via [prim_step] on [Self].\n" ++
+        "    fn with_prim_step(self): u32 => self.prim_step();\n\n" ++
+        "    /| Increments primitive [Self].\n" ++
+        "    fn prim_step(self): u32 => self +| 1_u32;\n" ++
+        "}\n\n" ++
+        "/| Scales `base_val` by `scale_factor`.\n" ++
+        "/|\n" ++
+        "/| : base_val: Positional input.\n" ++
+        "/| : scale_factor: Named `scale_factor` multiplier.\n" ++
+        "/| => Scaled product.\n" ++
+        "pub fn apply_scale(base_val: u32, /, scale_factor: u32): u32 => base_val *| scale_factor;\n\n" ++
+        "/| Consumes interpolated runtime format arguments.\n" ++
+        "fn consume_fmt_args(_fmt_payload: FmtArgs): usize => 1_usize;\n\n" ++
+        "/| Sends frame across transport.\n" ++
+        "/|\n" ++
+        "/| : seed_val: Input frame tag.\n" ++
+        "/| => Formatted status length.\n" ++
+        "/| ! Net.Io.BrokenPipe: Nested 2-level pipe failure.\n" ++
+        "pub fn dispatch_frame(seed_val: u32): usize!ServiceError {\n" ++
+        "    if seed_val == 0_u32 {\n" ++
+        "        return .Err(ServiceError.Net(NetError.Io(RawIoError.BrokenPipe)));\n" ++
+        "    }\n" ++
+        "    let pkt_tag = net_err.PacketMeta { tag: seed_val }.tag;\n" ++
+        "    return .Ok(consume_fmt_args(f\"scaled={apply_scale(pkt_tag, scale_factor: 4_u32)} step={seed_val.with_prim_step()}\"));\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/app.cx", app_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const net_err_path = try std.fmt.allocPrint(allocator, "{s}/src/net_err.cx", .{ws_dir});
+    defer allocator.free(net_err_path);
+    const net_err_uri = try resolvePathToFileUri(allocator, io, net_err_path);
+    defer allocator.free(net_err_uri);
+    const transport_err_uri = try std.fmt.allocPrint(allocator, "{s}/src/transport_err.cx", .{ws_uri});
+    defer allocator.free(transport_err_uri);
+    const doc_notes_path = try std.fmt.allocPrint(allocator, "{s}/src/doc_notes.cx", .{ws_dir});
+    defer allocator.free(doc_notes_path);
+    const doc_notes_uri = try resolvePathToFileUri(allocator, io, doc_notes_path);
+    defer allocator.free(doc_notes_uri);
+    const app_path = try std.fmt.allocPrint(allocator, "{s}/src/app.cx", .{ws_dir});
+    defer allocator.free(app_path);
+    const app_uri = try resolvePathToFileUri(allocator, io, app_path);
+    defer allocator.free(app_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}," ++
+                "\"textDocument\":{{\"diagnostic\":{{}}}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, net_err_uri, 1, net_err_cx);
+    try appendDidOpenFrame(allocator, &inbound, doc_notes_uri, 1, doc_notes_cx);
+    try appendDidOpenFrame(allocator, &inbound, app_uri, 1, app_cx);
+
+    const u32_max_pos = PosUtil.locate(app_cx, "[u32.MAX]", "[u32.".len + 1);
+    const usize_bits_pos = PosUtil.locate(app_cx, "[usize.BITS]", "[usize.".len + 1);
+    const opt_none_pos = PosUtil.locate(app_cx, "[Option.None]", "[Option.".len + 1);
+    const res_ok_pos = PosUtil.locate(app_cx, "[Result.Ok]", "[Result.".len + 1);
+
+    const multi_self_pos = PosUtil.locate(app_cx, "on [Self].\n    pub fn doubled_port", "on [".len + 1);
+    const multi_sib_pos = PosUtil.locate(app_cx, "[shared_port]", 2);
+    const prim_self_pos = PosUtil.locate(app_cx, "on [Self].\n    fn with_prim_step", "on [".len + 1);
+    const prim_sib_pos = PosUtil.locate(app_cx, "[prim_step]", 2);
+
+    const err_net_pos = PosUtil.locate(app_cx, "! Net.Io.BrokenPipe:", "! ".len + 1);
+    const err_mid_io_pos = PosUtil.locate(app_cx, "! Net.Io.BrokenPipe:", "! Net.".len + 1);
+    const err_leaf_pos = PosUtil.locate(app_cx, "! Net.Io.BrokenPipe:", "! Net.Io.".len + 2);
+
+    const hole_named_arg_pos = PosUtil.locate(app_cx, "scale_factor: 4_u32", 3);
+    const holder_elem_pos = PosUtil.locate(app_cx, "Direct `Elem` slot", "Direct `".len + 1);
+    const impl_elem_pos = PosUtil.locate(app_cx, "impl[ImplElem]", "impl[".len + 2);
+
+    const rpcPosReq = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            req_id: u32,
+            method: []const u8,
+            uri: []const u8,
+            coord: PosUtil.Coord,
+            extra_tail: []const u8,
+        ) ![]u8 {
+            return std.fmt.allocPrint(
+                alloc,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{{" ++
+                    "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}{s}}}}}",
+                .{ req_id, method, uri, coord.line, coord.character, extra_tail },
+            );
+        }
+    }.build;
+
+    const req_list = [_][]u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{doc_notes_uri},
+        ),
+        // Built-in associated constant & variant hovers:
+        try rpcPosReq(allocator, 10, "textDocument/hover", app_uri, u32_max_pos, ""),
+        try rpcPosReq(allocator, 11, "textDocument/hover", app_uri, usize_bits_pos, ""),
+        try rpcPosReq(allocator, 12, "textDocument/hover", app_uri, opt_none_pos, ""),
+        try rpcPosReq(allocator, 13, "textDocument/hover", app_uri, res_ok_pos, ""),
+        // `[Self]` & `[sibling]` in multi-target `impl` and primitive `impl u32`:
+        try rpcPosReq(allocator, 20, "textDocument/hover", app_uri, multi_self_pos, ""),
+        try rpcPosReq(allocator, 21, "textDocument/hover", app_uri, multi_sib_pos, ""),
+        try rpcPosReq(allocator, 22, "textDocument/definition", app_uri, multi_sib_pos, ""),
+        try rpcPosReq(allocator, 23, "textDocument/hover", app_uri, prim_self_pos, ""),
+        try rpcPosReq(allocator, 24, "textDocument/hover", app_uri, prim_sib_pos, ""),
+        try rpcPosReq(allocator, 25, "textDocument/definition", app_uri, prim_sib_pos, ""),
+        try rpcPosReq(allocator, 26, "textDocument/rename", app_uri, prim_sib_pos, ",\"newName\":\"prim_advance\""),
+        // 2-level transitive `@from` `! Net.Io.BrokenPipe:` hover, definition, and rename on middle segment `Io`:
+        try rpcPosReq(allocator, 30, "textDocument/hover", app_uri, err_net_pos, ""),
+        try rpcPosReq(allocator, 31, "textDocument/hover", app_uri, err_mid_io_pos, ""),
+        try rpcPosReq(allocator, 32, "textDocument/definition", app_uri, err_mid_io_pos, ""),
+        try rpcPosReq(allocator, 33, "textDocument/hover", app_uri, err_leaf_pos, ""),
+        try rpcPosReq(allocator, 34, "textDocument/rename", app_uri, err_mid_io_pos, ",\"newName\":\"TransportIo\""),
+        // `.named_arg` inside `f"…"` interpolation hole hover & bidirectional rename:
+        try rpcPosReq(allocator, 40, "textDocument/hover", app_uri, hole_named_arg_pos, ""),
+        try rpcPosReq(allocator, 41, "textDocument/rename", app_uri, hole_named_arg_pos, ",\"newName\":\"factor_mul\""),
+        // `F2` rename initiated directly on `` `Elem` `` inside `Holder.slot` member docstring + `impl[ImplElem]` shadowing guard:
+        try rpcPosReq(allocator, 50, "textDocument/rename", app_uri, holder_elem_pos, ",\"newName\":\"Payload\""),
+        try rpcPosReq(allocator, 51, "textDocument/rename", app_uri, impl_elem_pos, ",\"newName\":\"ItemTy\""),
+        // `workspace/willRenameFiles` rewriting intra-doc slash links `[./net_err.PacketMeta]` and `` [`./net_err`] ``:
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"workspace/willRenameFiles\",\"params\":{{" ++
+                "\"files\":[{{\"oldUri\":\"{s}\",\"newUri\":\"{s}\"}}]}}}}",
+            .{ net_err_uri, transport_err_uri },
+        ),
+    };
+    defer for (req_list) |owned_req| allocator.free(owned_req);
+    for (req_list) |req_json| try appendLspFrame(allocator, &inbound, req_json);
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var outcome = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), outcome.exit_code);
+    for (outcome.frames) |frame_json| {
+        try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
+    }
+
+    // [1] Zero diagnostics on `app.cx` and `doc_notes.cx`:
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":2").?, "\"items\":[]") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":3").?, "\"items\":[]") != null,
+    );
+
+    // [2] Built-in `[u32.MAX]`, `[usize.BITS]`, `[Option.None]`, and `[Result.Ok]` hovers:
+    const hover_u32_max = findFrameByIdFragment(outcome.frames, "\"id\":10").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_u32_max, "pub const u32.MAX: u32") != null);
+    const hover_usize_bits = findFrameByIdFragment(outcome.frames, "\"id\":11").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_usize_bits, "pub const usize.BITS: u32") != null);
+    const hover_opt_none = findFrameByIdFragment(outcome.frames, "\"id\":12").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_opt_none, "Option[T].None") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_opt_none, "pub enum Option") == null);
+    const hover_res_ok = findFrameByIdFragment(outcome.frames, "\"id\":13").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_res_ok, "Result[T, E].Ok(T)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_res_ok, "pub enum Result") == null);
+
+    // [3] `[Self]` and `[sibling]` inside `impl LeftEp | RightEp` and `impl u32`:
+    const hover_multi_self = findFrameByIdFragment(outcome.frames, "\"id\":20").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_multi_self, "type Self ∈ {LeftEp, RightEp}") != null);
+    const hover_multi_sib = findFrameByIdFragment(outcome.frames, "\"id\":21").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_multi_sib, "pub fn shared_port(&self): u32") != null);
+    const shared_port_decl = PosUtil.locate(app_cx, "pub fn shared_port", "pub fn ".len);
+    const expected_shared_def = try std.fmt.allocPrint(
+        allocator,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ shared_port_decl.line, shared_port_decl.character },
+    );
+    defer allocator.free(expected_shared_def);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":22").?, expected_shared_def) != null,
+    );
+
+    const hover_prim_self = findFrameByIdFragment(outcome.frames, "\"id\":23").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_prim_self, "```corex\\nu32\\n```") != null);
+    const hover_prim_sib = findFrameByIdFragment(outcome.frames, "\"id\":24").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_prim_sib, "fn prim_step(self): u32") != null);
+    const prim_step_decl = PosUtil.locate(app_cx, "fn prim_step", "fn ".len);
+    const expected_prim_def = try std.fmt.allocPrint(
+        allocator,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ prim_step_decl.line, prim_step_decl.character },
+    );
+    defer allocator.free(expected_prim_def);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":25").?, expected_prim_def) != null,
+    );
+    // Rename `[prim_step]` -> `[prim_advance]` + `self.prim_advance()` + `fn prim_advance` = 3 edits:
+    const ren_prim_sib = findFrameByIdFragment(outcome.frames, "\"id\":26").?;
+    try std.testing.expectEqual(@as(usize, 3), PosUtil.countSubstr(ren_prim_sib, "\"newText\":\"prim_advance\""));
+
+    // [4] 2-level transitive `@from` `! Net.Io.BrokenPipe:` hover, definition, and rename on middle segment `Io`:
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":30").?, "ServiceError.Net(NetError)") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":31").?, "NetError.Io(RawIoError)") != null,
+    );
+    const io_var_decl = PosUtil.locate(net_err_cx, "@from Io(RawIoError)", "@from ".len);
+    const expected_io_def = try std.fmt.allocPrint(
+        allocator,
+        "\"uri\":\"{s}\",\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ net_err_uri, io_var_decl.line, io_var_decl.character },
+    );
+    defer allocator.free(expected_io_def);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":32").?, expected_io_def) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":33").?, "RawIoError.BrokenPipe") != null,
+    );
+    // Renaming middle `Io` -> `TransportIo` updates `net_err.cx` (`@from Io`), `! Net.Io.BrokenPipe:`, and `NetError.Io(…)` = 3 edits:
+    const ren_mid_io = findFrameByIdFragment(outcome.frames, "\"id\":34").?;
+    try std.testing.expectEqual(@as(usize, 3), PosUtil.countSubstr(ren_mid_io, "\"newText\":\"TransportIo\""));
+
+    // [5] `.named_arg` inside `f"…"` hole hover and rename (`scale_factor` -> `factor_mul`):
+    const hover_hole_named = findFrameByIdFragment(outcome.frames, "\"id\":40").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_hole_named, "```corex\\nscale_factor: u32\\n```") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_hole_named, "Named `scale_factor` multiplier.") != null);
+    const ren_hole_named = findFrameByIdFragment(outcome.frames, "\"id\":41").?;
+    try std.testing.expect(std.mem.indexOf(u8, ren_hole_named, "scale_factor: factor_mul") == null);
+    // Updates `: scale_factor:`, `` `scale_factor` `` (x2), `scale_factor: u32`, `* scale_factor`, and hole `scale_factor:` = 6 edits:
+    try std.testing.expectEqual(@as(usize, 6), PosUtil.countSubstr(ren_hole_named, "\"newText\":\"factor_mul\""));
+
+    // [6] `F2` rename on `` `Elem` `` inside `Holder.slot` member docstring (`Elem` -> `Payload`) and `impl[ImplElem]` (`ImplElem` -> `ItemTy`):
+    // `Holder[Elem]`: `Holder` doc `` `Elem` `` (x2) + `: Elem:` (x1), `Holder[Elem]` (x1), `slot` doc `` `Elem` `` (x1) + `[Elem]` (x1),
+    // `pub slot: Elem` (x1) = 7 edits.
+    // `impl[ImplElem]`: `impl[ImplElem]` (x1), `Holder[ImplElem]` (x1), `peek` doc `` `ImplElem` `` (x1) + `[ImplElem]` (x1),
+    // `: &ImplElem` (x1) = 5 edits (leaving shadowed `fn rebind[ImplElem]` and its docstring completely untouched!):
+    const ren_holder_elem = findFrameByIdFragment(outcome.frames, "\"id\":50").?;
+    try std.testing.expectEqual(@as(usize, 7), PosUtil.countSubstr(ren_holder_elem, "\"newText\":\"Payload\""));
+    const ren_impl_elem = findFrameByIdFragment(outcome.frames, "\"id\":51").?;
+    try std.testing.expectEqual(@as(usize, 5), PosUtil.countSubstr(ren_impl_elem, "\"newText\":\"ItemTy\""));
+
+    // [7] `workspace/willRenameFiles` (`src/net_err.cx` -> `src/transport_err.cx`):
+    // Rewrites `use ./net_err` AND `[./net_err.PacketMeta]` in `app.cx`, plus `[./net_err.PacketMeta]` and `` [`./net_err`] ``
+    // in `doc_notes.cx` (with zero `as net_err` inside `[…]` links and `[cx/fs.File]` untouched!):
+    const will_ren = findFrameByIdFragment(outcome.frames, "\"id\":60").?;
+    try std.testing.expect(std.mem.indexOf(u8, will_ren, doc_notes_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, will_ren, app_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, will_ren, "\"newText\":\"./transport_err as net_err\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), PosUtil.countSubstr(will_ren, "\"newText\":\"./transport_err\""));
+}

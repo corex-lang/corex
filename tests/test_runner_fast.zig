@@ -70,7 +70,7 @@ pub const phase11_std01_gates_test = @import("unit/phase11_std01_gates_test.zig"
 pub const phase11_step3a_lints_test = @import("unit/phase11_step3a_lints_test.zig");
 /// Comprehensive Phase 11.1c (`RDG-25` Step 3B) `TypeChecker`, Idiom Audit, and `MIR` single-pass lint rules suite.
 pub const phase11_step3b_lints_test = @import("unit/phase11_step3b_lints_test.zig");
-/// Exhaustive Phase 11.1c (`DR-25` §4.4) 50-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
+/// Exhaustive Phase 11.1c (`DR-25` §4.4) 64-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
 pub const dr25_all_44_rules_test = @import("compile_fail/lint/dr25_all_44_rules_test.zig");
 /// Stage 3 Red-Team (`[BUG-01]`–`[BUG-12]`), `E0302` shared-ref move soundness, & CLI/LSP polish regression suite.
 pub const phase11_dr25_redteam_regressions_test = @import("unit/phase11_dr25_redteam_regressions_test.zig");

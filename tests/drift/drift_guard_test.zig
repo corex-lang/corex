@@ -2257,6 +2257,22 @@ test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar
         try std.testing.expect(std.mem.indexOf(u8, tml_bytes, "file-expect") != null);
         try std.testing.expect(std.mem.indexOf(u8, tml_bytes, "file-allow") != null);
         try std.testing.expect(std.mem.indexOf(u8, tml_bytes, "(expect|allow)") != null);
+        try std.testing.expectEqual(@as(usize, 64), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
+        for (diagnostic.DIAGNOSTIC_LINT_CATALOG) |meta| {
+            if (std.mem.indexOf(u8, tml_bytes, meta.slug) == null) {
+                std.debug.print("Missing lint slug `{s}` in `corex.tmLanguage.json`\n", .{meta.slug});
+            }
+            try std.testing.expect(std.mem.indexOf(u8, tml_bytes, meta.slug) != null);
+        }
+        const required_tml_tokens = [_][]const u8{
+            "doc-structured-entries",
+            "punctuation.separator.conjunction.import.corex",
+            "punctuation.accessor.relative.import.corex",
+            "invalid.illegal.retired-as-dot-import.corex",
+        };
+        for (required_tml_tokens) |req_tok| {
+            try std.testing.expect(std.mem.indexOf(u8, tml_bytes, req_tok) != null);
+        }
     } else |_| {}
 }
 
@@ -2318,7 +2334,7 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
             if (proj_sink.diagnostics.items.len > 0) {
                 for (proj_sink.diagnostics.items) |diag_item| {
                     std.debug.print(
-                        "Phase 11.4b zero-warning drift in `{s}` [{s}]: {s}\n",
+                        "Phase 11.4c zero-warning drift in `{s}` [{s}]: {s}\n",
                         .{ path_label, diag_item.code.asCodeStr(), diag_item.message },
                     );
                 }

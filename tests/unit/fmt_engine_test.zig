@@ -1027,8 +1027,8 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_four_tier_use_sorting
         "use cx/col.{Map, Vec};\n" ++
         "use cx/str.String;\n" ++
         "\n" ++
-        "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
         "use serde_json.{Deserializer, Value};\n" ++
+        "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
         "\n" ++
         "use pkg/config.Settings;\n" ++
         "\n" ++

@@ -23,7 +23,7 @@ pub const vfs_sourcemap_test = @import("unit/vfs_sourcemap_test.zig");
 pub const syntax_arenas_test = @import("unit/syntax_arenas_test.zig");
 /// Unit tests for `lexer.zig` (123 `TokenKind`s, 9 `TriviaKind`s, casing, literals, lossless CST).
 pub const lexer_test = @import("unit/lexer_test.zig");
-/// Unit tests for `parser.zig` (lossless CST/AST, 15 Pratt tiers, showcases, recovery, incremental).
+/// Unit tests for `parser.zig` (lossless CST/AST, 14 Pratt tiers, showcases, recovery, incremental).
 pub const parser_test = @import("unit/parser_test.zig");
 /// Unit tests for `query_db.zig` (`CompilerDb`, 14-stage pipeline, Early Cutoff, Durability, `ItemTree`).
 pub const query_db_test = @import("unit/query_db_test.zig");
@@ -73,7 +73,7 @@ pub const phase11_std01_gates_test = @import("unit/phase11_std01_gates_test.zig"
 pub const phase11_step3a_lints_test = @import("unit/phase11_step3a_lints_test.zig");
 /// Comprehensive Phase 11.1c (`RDG-25` Step 3B) `TypeChecker`, Idiom Audit, and `MIR` single-pass lint rules suite.
 pub const phase11_step3b_lints_test = @import("unit/phase11_step3b_lints_test.zig");
-/// Exhaustive Phase 11.1c (`DR-25` §4.4) 49-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
+/// Exhaustive Phase 11.1c (`DR-25` §4.4) 64-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
 pub const dr25_all_44_rules_test = @import("compile_fail/lint/dr25_all_44_rules_test.zig");
 /// Stage 3 Red-Team (`[BUG-01]`–`[BUG-12]`), `E0302` shared-ref move soundness, & CLI/LSP polish regression suite.
 pub const phase11_dr25_redteam_regressions_test = @import("unit/phase11_dr25_redteam_regressions_test.zig");

@@ -159,7 +159,7 @@ pub const UpgradeRuleId = enum(u8) {
     ur_30_01_remove_mod_declarations = 33,
     /// `UR-30-02`: Splits dotted `use` paths at the resolved `ModuleId` boundary into `/` module specs + `.` symbol trees (`E0254`).
     ur_30_02_dual_axis_slash_module_paths = 34,
-    /// `UR-30-03`: Rewrites `{self, …}` to `as <alias>.{…}` and flattens multi-module nested `use` trees (`E0253`).
+    /// `UR-30-03`: Rewrites `{self, …}` to `[as <alias>] & .{…}` and flattens multi-module nested `use` trees (`E0253`).
     ur_30_03_use_self_alias_and_flat_trees = 35,
     /// `UR-30-04`: Expands retired `use path.*;` wildcard globs into explicit sorted `.{SymA, SymB}` lists (`E0251`).
     ur_30_04_expand_glob_imports = 36,
@@ -697,7 +697,7 @@ pub const UPGRADE_RULE_CATALOG: [UPGRADE_RULE_COUNT]UpgradeRuleDescriptor = .{
         .applicability = .machine_applicable,
         .is_mandatory_syntax = true,
         .related_diagnostic = .e0253_retired_use_tree_self_item,
-        .summary = "Rewrite '{self, A, B}' to 'as <alias>.{A, B}' and flatten multi-module nested 'use' trees into 1-module imports.",
+        .summary = "Rewrite '{self, A, B}' to '[as <alias>] & .{A, B}' and flatten multi-module nested 'use' trees into 1-module imports.",
     },
     .{
         .id = .ur_30_04_expand_glob_imports,

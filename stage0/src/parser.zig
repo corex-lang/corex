@@ -4509,8 +4509,29 @@ pub const Parser = struct {
             );
             return;
         }
+        const var_kind = self.token_buffer.getToken(var_tok).kind;
+        if (var_kind != .type_ident and var_kind != .const_ident) {
+            has_item_err = true;
+            try self.emitDiagnosticWithFix(
+                .e0252_invalid_use_placement_or_alias,
+                self.getTokenSpan(var_tok),
+                "variant or associated constant in `Type.{…}` projection must be `PascalCase` or `SCREAMING_SNAKE_CASE` (`DR-33`)",
+                "expected `PascalCase` variant or `SCREAMING_SNAKE_CASE` constant",
+                null,
+                null,
+                null,
+            );
+        } else if (lexer.classifyIdentifierOrKeyword(self.getTokenLexeme(var_tok)).has_case_violation and
+            self.options.raw_lint_candidates_out != null)
+        {
+            const expected_case: IdentifierCase = if (var_kind == .type_ident)
+                .pascal_case
+            else
+                .screaming_snake_case;
+            try self.emitOrUpdateCasingWarning(var_tok, expected_case);
+        }
         if (self.peekKind() == .kw_as) {
-            try self.parseUseSymbolAlias(var_tok, true, &has_item_err);
+            try self.parseUseSymbolAlias(var_tok, false, &has_item_err);
         }
     }
 
@@ -5318,11 +5339,18 @@ pub const Parser = struct {
                     );
                 }
             } else if (!is_inline_string_spec and !last_mod_seg_tok.isNone() and
-                (self.peekKind() == .prim_type or isKeywordKind(self.peekKind())) and
+                self.peekKind() == .prim_type and
+                std.mem.eql(u8, self.peekLexemeNth(0), self.getTokenLexeme(last_mod_seg_tok)))
+            {
+                // Allow redundant identity `as <prim_type>` (`use ./str as str;`, `use ./str as str & .…;`):
+                // if followed by `.`, line 5587 emits `E0253` + fix; otherwise `corex fmt` and `W0202` strip it.
+                mod_alias_tok = try self.consumeLeaf(.token_leaf, .{});
+            } else if (!is_inline_string_spec and !last_mod_seg_tok.isNone() and
+                self.peekKind() == .kw_async and
                 std.mem.eql(u8, self.peekLexemeNth(0), self.getTokenLexeme(last_mod_seg_tok)) and
                 self.peekKindNth(1) == .dot)
             {
-                // Recover retired `DR-30` `as str.{…}` / `as async.{…}` cleanly via `E0253` below:
+                // Recover retired `DR-30` `as async.{…}` cleanly via `E0253` below:
                 mod_alias_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
             } else if (isIdentifierKind(self.peekKind()) or
                 isKeywordKind(self.peekKind()) or
@@ -5656,14 +5684,13 @@ pub const Parser = struct {
                                     }
                                     break :blk_in_al null;
                                 } else if (!last_mod_seg_tok.isNone() and
-                                    self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async and
-                                    canon_sym.len > 0)
+                                    self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async)
                                     "async_mod"
                                 else
                                     null;
 
                                 const can_bind_without_alias = !is_inline_string_spec and
-                                    (canon_sym.len == 0 or default_bindable_leaf.len > 0);
+                                    default_bindable_leaf.len > 0;
                                 if (eff_alias != null or can_bind_without_alias) {
                                     if (canon_sym.len == 0) {
                                         opt_rep = if (eff_alias) |al_str|
@@ -5748,10 +5775,14 @@ pub const Parser = struct {
                                 }
                             }
                         }
+                        const is_async_leaf = !last_mod_seg_tok.isNone() and
+                            self.token_buffer.getToken(last_mod_seg_tok).kind == .kw_async;
                         const err_msg = if (is_inline_string_spec)
                             "inline package `use \"…\" & .…` requires an explicit `as <snake_alias>` module alias before `&` (`DR-33`)"
+                        else if (is_async_leaf)
+                            "dual `use` on reserved module segment `async` requires `as <snake_alias>` before `& .` (`DR-33`)"
                         else
-                            "dual `use` on reserved module segment `async` requires `as <snake_alias>` before `& .` (`DR-33`)";
+                            "dual `use` on root `pkg` namespace requires `as <snake_alias>` before `& .` (`DR-33`)";
                         try self.emitDiagnosticWithFix(
                             .e0252_invalid_use_placement_or_alias,
                             self.getTokenSpan(amp_tok),
@@ -22386,7 +22417,7 @@ test "test_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript_extern
         const node = ast.getNode(nid);
         switch (node.tag) {
             .cast_expr => {
-                saw_cast_modes[@intFromEnum(ast.getCastMode(&tok_buf, nid))] = true;
+                saw_cast_modes[@backingInt(ast.getCastMode(&tok_buf, nid))] = true;
                 try std.testing.expectEqual(TokenKind.kw_as, tok_buf.getToken(ast.getCastAsToken(&tok_buf, nid)).kind);
             },
             .struct_decl => {

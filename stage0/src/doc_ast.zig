@@ -177,7 +177,7 @@ pub const DocEntry = extern struct {
 
 /// 2-byte bit-packed classification metadata for an intra-doc `[SymbolPath]` link.
 pub const DocLinkMeta = packed struct(u16) {
-    /// Clamped count (`1..15`) of dot-separated symbol segments after any `/` module prefix (`0` for module-only `[cx/fs]`).
+    /// Clamped count (`1..15`) of dot-separated symbol segments (`1` for module-only `[cx/fs]`; `0` only on default init).
     segment_count: u4 = 0,
     /// `true` when written with inner backtick delimiters (`` [`SymbolPath`] ``).
     has_inner_backticks: bool = false,
@@ -541,15 +541,6 @@ inline fn isAsciiIdentCont(ch_byte: u8) bool {
     return std.ascii.isAlphanumeric(ch_byte) or ch_byte == '_';
 }
 
-/// Returns `true` if `segment` is a non-empty valid CoreX ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn isValidAsciiIdent(segment: []const u8) bool {
-    if (segment.len == 0 or !isAsciiIdentStart(segment[0])) return false;
-    for (segment[1..]) |ch_byte| {
-        if (!isAsciiIdentCont(ch_byte)) return false;
-    }
-    return true;
-}
-
 /// Returns `true` if `tok_kind` represents a source identifier token in `TokenBuffer`.
 inline fn isIdentTokenKind(tok_kind: TokenKind) bool {
     return tok_kind.isIdentifier();
@@ -560,34 +551,6 @@ inline fn countLeadingSpaces(text: []const u8) usize {
     var count: usize = 0;
     while (count < text.len and text[count] == ' ') : (count += 1) {}
     return count;
-}
-
-/// Counts Unicode codepoints in `utf8_slice`, falling back to byte length on malformed UTF-8.
-pub inline fn countUtf8CodepointsLossy(utf8_slice: []const u8) usize {
-    return std.unicode.utf8CountCodepoints(utf8_slice) catch utf8_slice.len;
-}
-
-/// Checks whether `trimmed_line` opens a CommonMark code fence (```` ``` ```` or `~~~`), returning `(fence_char, run_len)`.
-fn matchOpeningCodeFence(trimmed_line: []const u8) ?struct { fence_char: u8, run_len: usize } {
-    if (trimmed_line.len < 3) return null;
-    const first_ch = trimmed_line[0];
-    if (first_ch != '`' and first_ch != '~') return null;
-    var run_len: usize = 0;
-    while (run_len < trimmed_line.len and trimmed_line[run_len] == first_ch) : (run_len += 1) {}
-    if (run_len < 3) return null;
-    if (first_ch == '`') {
-        if (std.mem.indexOfScalar(u8, trimmed_line[run_len..], '`') != null) return null;
-    }
-    return .{ .fence_char = first_ch, .run_len = run_len };
-}
-
-/// Checks whether `trimmed_line` closes an active CommonMark code fence (`active_char`, `>= active_len`).
-fn isClosingCodeFence(trimmed_line: []const u8, active_char: u8, active_len: usize) bool {
-    if (trimmed_line.len < active_len or trimmed_line[0] != active_char) return false;
-    var run_len: usize = 0;
-    while (run_len < trimmed_line.len and trimmed_line[run_len] == active_char) : (run_len += 1) {}
-    if (run_len < active_len) return false;
-    return std.mem.trim(u8, trimmed_line[run_len..], " \t").len == 0;
 }
 
 /// Scans balanced `open_ch..close_ch` on a single line starting at `open_pos`, returning the index of `close_ch`.
@@ -602,6 +565,92 @@ fn findBalancedCloseOnLine(text: []const u8, open_pos: usize, open_ch: u8, close
             depth -= 1;
             if (depth == 0) return cursor;
         }
+    }
+    return null;
+}
+
+/// Scans from `eq_pos` (`'='`) for a closing `':'` outside balanced `(...)`, `[...]`, `{...}`, `"..."`, `'...'`, and `` `...` ``.
+fn findUnparenthesizedDefaultCloseColon(trimmed: []const u8, eq_pos: usize) ?usize {
+    if (eq_pos >= trimmed.len or trimmed[eq_pos] != '=') return null;
+    if (eq_pos + 1 < trimmed.len and (trimmed[eq_pos + 1] == '=' or trimmed[eq_pos + 1] == '>')) return null;
+
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var cursor = eq_pos + 1;
+
+    while (cursor < trimmed.len) {
+        const ch_byte = trimmed[cursor];
+        if (ch_byte == '"' or ch_byte == '\'') {
+            const quote_ch = ch_byte;
+            cursor += 1;
+            var closed = false;
+            while (cursor < trimmed.len) {
+                if (trimmed[cursor] == '\\') {
+                    cursor = @min(cursor + 2, trimmed.len);
+                    continue;
+                }
+                if (trimmed[cursor] == quote_ch) {
+                    cursor += 1;
+                    closed = true;
+                    break;
+                }
+                cursor += 1;
+            }
+            if (!closed) return null;
+            continue;
+        }
+        if (ch_byte == '`') {
+            var tick_len: usize = 0;
+            while (cursor + tick_len < trimmed.len and trimmed[cursor + tick_len] == '`') : (tick_len += 1) {}
+            var close_scan = cursor + tick_len;
+            var matched_end: ?usize = null;
+            while (close_scan < trimmed.len) {
+                if (trimmed[close_scan] == '`') {
+                    var close_ticks: usize = 0;
+                    while (close_scan + close_ticks < trimmed.len and trimmed[close_scan + close_ticks] == '`') : (close_ticks += 1) {}
+                    if (close_ticks == tick_len) {
+                        matched_end = close_scan + close_ticks;
+                        break;
+                    }
+                    close_scan += close_ticks;
+                } else {
+                    close_scan += 1;
+                }
+            }
+            cursor = matched_end orelse return null;
+            continue;
+        }
+        switch (ch_byte) {
+            '(' => paren_depth += 1,
+            ')' => {
+                if (paren_depth == 0) return null;
+                paren_depth -= 1;
+            },
+            '[' => bracket_depth += 1,
+            ']' => {
+                if (bracket_depth == 0) return null;
+                bracket_depth -= 1;
+            },
+            '{' => brace_depth += 1,
+            '}' => {
+                if (brace_depth == 0) return null;
+                brace_depth -= 1;
+            },
+            ':' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (cursor + 1 < trimmed.len and trimmed[cursor + 1] == ':') {
+                    cursor += 2;
+                    continue;
+                }
+                if (cursor + 1 == trimmed.len or trimmed[cursor + 1] == ' ' or trimmed[cursor + 1] == '\t') {
+                    if (std.mem.trim(u8, trimmed[eq_pos + 1 .. cursor], " \t").len == 0) return null;
+                    return cursor;
+                }
+                return null;
+            },
+            else => {},
+        }
+        cursor += 1;
     }
     return null;
 }
@@ -690,6 +739,24 @@ fn tryParseDocEntryHeader(
                 .name_start_byte = sigil_abs_byte + @as(u32, @intCast(name_start)),
                 .name_byte_len = clampU16WithSaturation(name_slice.len, saturated),
                 .pasted_type_byte_len = clampU16WithSaturation((type_close + 1) - type_open, saturated),
+                .kind = .param,
+                .recovery = .none,
+                .flags = .{
+                    .has_pasted_type_syntax = true,
+                    .is_generic_param = std.ascii.isUpper(name_slice[0]),
+                },
+                .sigil_byte_len = 1,
+            };
+        }
+
+        if (trimmed[cursor] == '=') {
+            const close_colon = findUnparenthesizedDefaultCloseColon(trimmed, cursor) orelse return null;
+            return .{
+                .sigil_start_byte = sigil_abs_byte,
+                .header_end_byte = sigil_abs_byte + @as(u32, @intCast(close_colon + 1)),
+                .name_start_byte = sigil_abs_byte + @as(u32, @intCast(name_start)),
+                .name_byte_len = clampU16WithSaturation(name_slice.len, saturated),
+                .pasted_type_byte_len = clampU16WithSaturation(close_colon - cursor, saturated),
                 .kind = .param,
                 .recovery = .none,
                 .flags = .{
@@ -814,7 +881,40 @@ fn tryParseDocEntryHeader(
                     while (cursor < trimmed.len and (trimmed[cursor] == ' ' or trimmed[cursor] == '\t')) : (cursor += 1) {}
                 }
             }
-            if (cursor < trimmed.len and isAsciiIdentStart(trimmed[cursor])) {
+            if (cursor < trimmed.len and trimmed[cursor] == '[') {
+                if (findBalancedCloseOnLine(trimmed, cursor, '[', ']')) |opt_close| {
+                    var inner_cur = cursor + 1;
+                    while (inner_cur < opt_close and (trimmed[inner_cur] == ' ' or trimmed[inner_cur] == '\t')) : (inner_cur += 1) {}
+                    if (inner_cur < opt_close and isAsciiIdentStart(trimmed[inner_cur])) {
+                        const id_start = inner_cur;
+                        while (inner_cur < opt_close and isAsciiIdentCont(trimmed[inner_cur])) : (inner_cur += 1) {}
+                        const id_end = inner_cur;
+                        while (inner_cur < opt_close and (trimmed[inner_cur] == ' ' or trimmed[inner_cur] == '\t')) : (inner_cur += 1) {}
+                        const is_valid_opt_param = inner_cur == opt_close or
+                            (trimmed[inner_cur] == '=' and
+                                std.mem.trim(u8, trimmed[inner_cur + 1 .. opt_close], " \t").len > 0);
+                        if (is_valid_opt_param) {
+                            const id_slice = trimmed[id_start..id_end];
+                            name_start_byte = sigil_abs_byte + @as(u32, @intCast(id_start));
+                            name_byte_len = clampU16WithSaturation(id_slice.len, saturated);
+                            entry_flags.is_generic_param = std.ascii.isUpper(id_slice[0]);
+                            if (inner_cur < opt_close and trimmed[inner_cur] == '=') {
+                                entry_flags.has_pasted_type_syntax = true;
+                                pasted_len = clampU16WithSaturation(
+                                    @as(usize, pasted_len) + (opt_close - inner_cur),
+                                    saturated,
+                                );
+                            }
+                            cursor = opt_close + 1;
+                            var after_opt = cursor;
+                            while (after_opt < trimmed.len and (trimmed[after_opt] == ' ' or trimmed[after_opt] == '\t')) : (after_opt += 1) {}
+                            if (after_opt < trimmed.len and (trimmed[after_opt] == ':' or trimmed[after_opt] == '-')) {
+                                cursor = after_opt + 1;
+                            }
+                        }
+                    }
+                }
+            } else if (cursor < trimmed.len and isAsciiIdentStart(trimmed[cursor])) {
                 const id_start = cursor;
                 while (cursor < trimmed.len and isAsciiIdentCont(trimmed[cursor])) : (cursor += 1) {}
                 const id_slice = trimmed[id_start..cursor];
@@ -1027,7 +1127,7 @@ fn appendSourceSliceWithLinkOverlays(
     while (cursor < limit_u32) {
         var earliest_opt: ?LinkPatchOverlay = null;
         for (link_overlays) |ov| {
-            if (ov.start_byte >= cursor and ov.end_byte <= limit_u32 and ov.start_byte <= ov.end_byte) {
+            if (ov.start_byte >= cursor and ov.end_byte <= limit_u32 and ov.start_byte < ov.end_byte) {
                 if (earliest_opt == null or ov.start_byte < earliest_opt.?.start_byte) {
                     earliest_opt = ov;
                 }
@@ -1038,7 +1138,7 @@ fn appendSourceSliceWithLinkOverlays(
                 try out_buf.appendSlice(allocator, source[cursor..ov.start_byte]);
             }
             try out_buf.appendSlice(allocator, ov.replacement);
-            cursor = @max(ov.end_byte, cursor + 1);
+            cursor = ov.end_byte;
         } else {
             try out_buf.appendSlice(allocator, source[cursor..limit_u32]);
             break;
@@ -1055,11 +1155,38 @@ fn appendSpaces(
     try out_buf.appendNTimes(allocator, ' ', count);
 }
 
+/// Returns `true` when `trimmed_prev` ends a sentence or lead-in clause allowing a subsequent list or blockquote line.
+inline fn endsParagraphBeforeBlockMarker(trimmed_prev: []const u8) bool {
+    if (trimmed_prev.len == 0) return true;
+    return switch (trimmed_prev[trimmed_prev.len - 1]) {
+        '.', ':', '!', '?', ';' => true,
+        else => false,
+    };
+}
+
 /// Returns `true` if `trimmed_cont` is a Markdown table, list, heading, or blockquote line preserved verbatim.
-fn isVerbatimStructuredContinuation(trimmed_cont: []const u8) bool {
+fn isVerbatimStructuredContinuation(trimmed_cont: []const u8, prev_allows_list_or_quote: bool) bool {
     if (trimmed_cont.len == 0) return true;
     const first_ch = trimmed_cont[0];
-    if (first_ch == '|' or first_ch == '#' or first_ch == '>') return true;
+    if (first_ch == '#') {
+        var hashes: usize = 1;
+        while (hashes < trimmed_cont.len and trimmed_cont[hashes] == '#') : (hashes += 1) {}
+        if (hashes <= 6 and (hashes == trimmed_cont.len or trimmed_cont[hashes] == ' ' or trimmed_cont[hashes] == '\t')) {
+            return true;
+        }
+    }
+    if (first_ch == '|' and trimmed_cont.len >= 2 and trimmed_cont[1] != '|') {
+        if (trimmed_cont[trimmed_cont.len - 1] == '|') return true;
+        if ((trimmed_cont[1] == ' ' or trimmed_cont[1] == '\t' or
+            trimmed_cont[1] == '-' or trimmed_cont[1] == ':') and
+            std.mem.indexOfScalarPos(u8, trimmed_cont, 2, '|') != null)
+        {
+            return true;
+        }
+    }
+    if (!prev_allows_list_or_quote) return false;
+
+    if (first_ch == '>') return true;
     if ((first_ch == '-' or first_ch == '*' or first_ch == '+') and
         trimmed_cont.len >= 2 and trimmed_cont[1] == ' ')
     {
@@ -1080,6 +1207,42 @@ fn isVerbatimStructuredContinuation(trimmed_cont: []const u8) bool {
             trimmed_cont[scan_i + 1] == ' ')
         {
             return true;
+        }
+    }
+    return false;
+}
+
+/// Evaluates whether continuation line `target_line_rel` (`> entry.first_line_rel`) of `entry` is preserved verbatim.
+fn isEntryContinuationLineVerbatim(
+    source: []const u8,
+    block_lines: []const DocLineSpan,
+    entry: DocEntry,
+    target_line_rel: usize,
+) bool {
+    const start_rel: usize = @min(@as(usize, entry.first_line_rel), block_lines.len);
+    if (target_line_rel <= start_rel or target_line_rel >= block_lines.len) return false;
+
+    const line0 = block_lines[start_rel];
+    const line0_start = @min(entry.header_end_byte, line0.contentEndByte());
+    const line0_trimmed = std.mem.trim(u8, source[line0_start..line0.contentEndByte()], " \t");
+    var prev_allows_block = endsParagraphBeforeBlockMarker(line0_trimmed);
+
+    var cur_rel = start_rel + 1;
+    while (cur_rel <= target_line_rel) : (cur_rel += 1) {
+        const cont_line = block_lines[cur_rel];
+        const cont_raw = source[cont_line.contentStartByte()..cont_line.contentEndByte()];
+        const lead_sp = countLeadingSpaces(cont_raw);
+        const stripped_after_4 = if (lead_sp >= 4) cont_raw[4..] else std.mem.trimStart(u8, cont_raw, " \t");
+        const is_verbatim = cont_line.flags.in_code_fence or
+            cont_line.flags.is_fence_delimiter or
+            cont_line.flags.is_blank or
+            lead_sp >= 6 or
+            isVerbatimStructuredContinuation(stripped_after_4, prev_allows_block);
+        if (cur_rel == target_line_rel) return is_verbatim;
+        if (is_verbatim) {
+            prev_allows_block = true;
+        } else {
+            prev_allows_block = endsParagraphBeforeBlockMarker(std.mem.trimEnd(u8, stripped_after_4, " \t"));
         }
     }
     return false;
@@ -1122,9 +1285,25 @@ fn nextAtomicDocWord(text: []const u8, start_pos: usize) ?struct { word: []const
                     var inner_ticks: usize = 0;
                     while (bracket_scan + inner_ticks < text.len and text[bracket_scan + inner_ticks] == '`') : (inner_ticks += 1) {}
                     var inner_close = bracket_scan + inner_ticks;
-                    while (inner_close < text.len and text[inner_close] != '`') : (inner_close += 1) {}
-                    bracket_scan = @min(inner_close + inner_ticks, text.len);
+                    var matched_inner_end: ?usize = null;
+                    while (inner_close < text.len) {
+                        if (text[inner_close] == '`') {
+                            var close_ticks: usize = 0;
+                            while (inner_close + close_ticks < text.len and text[inner_close + close_ticks] == '`') : (close_ticks += 1) {}
+                            if (close_ticks == inner_ticks) {
+                                matched_inner_end = inner_close + close_ticks;
+                                break;
+                            }
+                            inner_close += close_ticks;
+                        } else {
+                            inner_close += 1;
+                        }
+                    }
+                    bracket_scan = matched_inner_end orelse (bracket_scan + inner_ticks);
                     continue;
+                }
+                if (text[bracket_scan] == '[') {
+                    break;
                 }
                 if (text[bracket_scan] == ']') {
                     found_rbracket = bracket_scan;
@@ -1421,6 +1600,8 @@ fn appendFormattedDocEntry(
         );
     }
 
+    var prev_allows_list_or_quote = endsParagraphBeforeBlockMarker(std.mem.trimEnd(u8, prose_acc.items, " \t"));
+
     for (block_lines[start_rel + 1 .. end_rel]) |cont_line| {
         const cont_s = cont_line.contentStartByte();
         const cont_e = cont_line.contentEndByte();
@@ -1431,9 +1612,10 @@ fn appendFormattedDocEntry(
             cont_line.flags.is_fence_delimiter or
             cont_line.flags.is_blank or
             lead_sp >= 6 or
-            isVerbatimStructuredContinuation(stripped_after_4);
+            isVerbatimStructuredContinuation(stripped_after_4, prev_allows_list_or_quote);
 
         if (is_verbatim) {
+            prev_allows_list_or_quote = true;
             if (prose_acc.items.len > 0) {
                 try flushProseAcc(
                     allocator,
@@ -1488,6 +1670,9 @@ fn appendFormattedDocEntry(
                 cont_e,
                 link_overlays,
             );
+            prev_allows_list_or_quote = endsParagraphBeforeBlockMarker(
+                std.mem.trimEnd(u8, prose_acc.items, " \t"),
+            );
         }
     }
 
@@ -1512,6 +1697,223 @@ fn appendFormattedDocEntry(
         try appendSpaces(allocator, out_buf, indent_spaces);
         try out_buf.appendSlice(allocator, "/| ");
         try out_buf.appendSlice(allocator, header_buf.items);
+    }
+}
+
+/// Returns `true` when `prefix` (the line slice before `[`) is a GFM task-list marker (`- `, `* `, `+ `, `1. `, `> - `).
+fn isGfmTaskListPrefix(prefix: []const u8) bool {
+    var cursor: usize = 0;
+    while (cursor < prefix.len) {
+        if (prefix[cursor] == ' ' or prefix[cursor] == '\t' or prefix[cursor] == '>') {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    if (cursor >= prefix.len) return false;
+    if (prefix[cursor] == '-' or prefix[cursor] == '*' or prefix[cursor] == '+') {
+        cursor += 1;
+    } else if (std.ascii.isDigit(prefix[cursor])) {
+        var digits: usize = 0;
+        while (cursor < prefix.len and std.ascii.isDigit(prefix[cursor]) and digits < 9) : (cursor += 1) {
+            digits += 1;
+        }
+        if (digits == 0 or cursor >= prefix.len or (prefix[cursor] != '.' and prefix[cursor] != ')')) {
+            return false;
+        }
+        cursor += 1;
+    } else {
+        return false;
+    }
+    if (cursor >= prefix.len) return false;
+    while (cursor < prefix.len) : (cursor += 1) {
+        if (prefix[cursor] != ' ' and prefix[cursor] != '\t') return false;
+    }
+    return true;
+}
+
+/// Extracts the normalized label of a CommonMark `[ref]: url` link reference definition line, or `null` if not one.
+fn extractCommonMarkLinkRefDefLabel(line_content: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimStart(u8, line_content, " \t");
+    if (trimmed.len < 4 or trimmed[0] != '[') return null;
+
+    var scan: usize = 1;
+    while (scan < trimmed.len and trimmed[scan] != ']' and trimmed[scan] != '[') : (scan += 1) {}
+    if (scan >= trimmed.len or trimmed[scan] != ']') return null;
+    if (scan + 1 >= trimmed.len or trimmed[scan + 1] != ':') return null;
+    if (scan + 2 < trimmed.len and trimmed[scan + 2] != ' ' and trimmed[scan + 2] != '\t') return null;
+
+    var label = std.mem.trim(u8, trimmed[1..scan], " \t");
+    if (label.len >= 3 and label[0] == '`' and label[label.len - 1] == '`') {
+        label = std.mem.trim(u8, label[1 .. label.len - 1], " \t");
+    }
+    if (label.len == 0) return null;
+    return label;
+}
+
+/// Scans `line_span` starting at `scan_start_byte` (skipping any `DocEntry` header) for intra-doc `[SymbolPath]` links.
+fn scanLineDocLinksFromOffset(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    line_span: DocLineSpan,
+    scan_start_byte: u32,
+    line_rel: u16,
+    saturated: *bool,
+    out_links: *std.ArrayListUnmanaged(DocLinkSpan),
+) !void {
+    if (line_span.flags.in_code_fence or line_span.flags.is_fence_delimiter or line_span.flags.is_blank) {
+        return;
+    }
+    const line_content_s: usize = @min(@as(usize, line_span.contentStartByte()), source.len);
+    const content_s: usize = @min(@max(@as(usize, scan_start_byte), line_content_s), source.len);
+    const content_e: usize = @min(@max(@as(usize, line_span.contentEndByte()), content_s), source.len);
+    const content = source[content_s..content_e];
+    const full_line_content = source[line_content_s..content_e];
+    const base_rel_in_line = content_s - line_content_s;
+
+    var cursor: usize = 0;
+    while (cursor < content.len) {
+        // Skip inline backtick code spans `` `…` `` outside `[`:
+        if (content[cursor] == '`') {
+            var tick_len: usize = 0;
+            while (cursor + tick_len < content.len and content[cursor + tick_len] == '`') : (tick_len += 1) {}
+            var close_scan = cursor + tick_len;
+            var found_end: ?usize = null;
+            while (close_scan < content.len) {
+                if (content[close_scan] == '`') {
+                    var close_ticks: usize = 0;
+                    while (close_scan + close_ticks < content.len and content[close_scan + close_ticks] == '`') : (close_ticks += 1) {}
+                    if (close_ticks == tick_len) {
+                        found_end = close_scan + close_ticks;
+                        break;
+                    }
+                    close_scan += close_ticks;
+                } else {
+                    close_scan += 1;
+                }
+            }
+            if (found_end) |end_pos| {
+                cursor = end_pos;
+                continue;
+            }
+            // CommonMark §6.1: an unmatched backtick run is literal text; continue scanning after it:
+            cursor += tick_len;
+            continue;
+        }
+
+        if (content[cursor] != '[') {
+            cursor += 1;
+            continue;
+        }
+
+        const open_pos = cursor;
+        if (open_pos > 0) {
+            const prev_ch = content[open_pos - 1];
+            if (prev_ch == '!') {
+                if (findBalancedCloseOnLine(content, open_pos, '[', ']')) |img_rb| {
+                    if (img_rb + 1 < content.len and content[img_rb + 1] == '(') {
+                        cursor = if (findBalancedCloseOnLine(content, img_rb + 1, '(', ')')) |img_rp|
+                            img_rp + 1
+                        else
+                            img_rb + 2;
+                        continue;
+                    }
+                    if (img_rb + 1 < content.len and content[img_rb + 1] == '[') {
+                        cursor = if (findBalancedCloseOnLine(content, img_rb + 1, '[', ']')) |img_ref_rb|
+                            img_ref_rb + 1
+                        else
+                            img_rb + 2;
+                        continue;
+                    }
+                }
+                cursor += 1;
+                continue;
+            }
+            if (prev_ch == '\\' or prev_ch == '&' or
+                prev_ch == '[' or prev_ch == ']' or prev_ch == ')' or prev_ch == '>' or
+                isAsciiIdentCont(prev_ch))
+            {
+                cursor += 1;
+                continue;
+            }
+        }
+
+        var has_inner_backticks = false;
+        var target_rel_start: usize = open_pos + 1;
+        var target_rel_end: usize = open_pos + 1;
+        var close_pos_opt: ?usize = null;
+
+        if (open_pos + 3 < content.len and content[open_pos + 1] == '`') {
+            var scan_bt = open_pos + 2;
+            while (scan_bt < content.len and content[scan_bt] != '`' and content[scan_bt] != ']') : (scan_bt += 1) {}
+            if (scan_bt + 1 < content.len and content[scan_bt] == '`' and content[scan_bt + 1] == ']') {
+                has_inner_backticks = true;
+                target_rel_start = open_pos + 2;
+                target_rel_end = scan_bt;
+                close_pos_opt = scan_bt + 1;
+            }
+        } else {
+            var scan_rb = open_pos + 1;
+            while (scan_rb < content.len and content[scan_rb] != ']' and
+                content[scan_rb] != '[' and content[scan_rb] != '`') : (scan_rb += 1)
+            {}
+            if (scan_rb < content.len and content[scan_rb] == ']') {
+                target_rel_start = open_pos + 1;
+                target_rel_end = scan_rb;
+                close_pos_opt = scan_rb;
+            }
+        }
+
+        const close_pos = close_pos_opt orelse {
+            cursor += 1;
+            continue;
+        };
+
+        // Reject Markdown `[text](url)`, `[text][ref]`, line-leading `[ref]: url`, and GFM `- [x]` checkboxes:
+        if (close_pos + 1 < content.len and content[close_pos + 1] == '(') {
+            cursor = if (findBalancedCloseOnLine(content, close_pos + 1, '(', ')')) |rp_pos|
+                rp_pos + 1
+            else
+                close_pos + 2;
+            continue;
+        }
+        if (close_pos + 1 < content.len and content[close_pos + 1] == '[') {
+            cursor = if (findBalancedCloseOnLine(content, close_pos + 1, '[', ']')) |rb_pos|
+                rb_pos + 1
+            else
+                close_pos + 2;
+            continue;
+        }
+        if (close_pos + 1 < content.len and content[close_pos + 1] == ':' and
+            std.mem.trimStart(u8, full_line_content[0 .. base_rel_in_line + open_pos], " \t").len == 0)
+        {
+            if (close_pos + 2 == content.len or content[close_pos + 2] == ' ' or content[close_pos + 2] == '\t') {
+                return;
+            }
+            cursor = close_pos + 1;
+            continue;
+        }
+
+        const target_text = content[target_rel_start..target_rel_end];
+        if (!has_inner_backticks and target_text.len == 1 and
+            (target_text[0] == 'x' or target_text[0] == 'X') and
+            (close_pos + 1 == content.len or content[close_pos + 1] == ' ' or content[close_pos + 1] == '\t') and
+            isGfmTaskListPrefix(full_line_content[0 .. base_rel_in_line + open_pos]))
+        {
+            cursor = close_pos + 1;
+            continue;
+        }
+        if (classifyDocLinkTarget(target_text, has_inner_backticks)) |link_meta| {
+            try out_links.append(allocator, .{
+                .raw_open_bracket_byte = @intCast(content_s + open_pos),
+                .target_start_byte = @intCast(content_s + target_rel_start),
+                .raw_total_byte_len = clampU16WithSaturation((close_pos + 1) - open_pos, saturated),
+                .target_byte_len = clampU16WithSaturation(target_text.len, saturated),
+                .meta = link_meta,
+                .line_rel = line_rel,
+            });
+        }
+        cursor = close_pos + 1;
     }
 }
 
@@ -1596,7 +1998,11 @@ fn appendParsedDocBlock(
 
         const content_slice = raw_slice[@min(@as(usize, prefix_len), trimmed_end)..trimmed_end];
         const is_blank_line = std.mem.trim(u8, content_slice, " \t").len == 0;
-        if (!is_blank_line and prefix_len == 2) {
+        if (is_blank_line) {
+            if (!line_has_check_dir and raw_slice.len > 2) {
+                has_non_canonical = true;
+            }
+        } else if (prefix_len == 2) {
             has_non_canonical = true;
         }
         if (!in_fence and !is_fence_delim) {
@@ -1762,6 +2168,65 @@ fn appendParsedDocBlock(
         has_non_canonical = true;
     }
 
+    // Filter out single-segment intra-doc links matching a CommonMark `[ref]: url` definition in this block:
+    if (ast.links.items.len > first_link_idx) {
+        var ref_def_set: std.StringHashMapUnmanaged(void) = .empty;
+        var ref_def_keys: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (ref_def_keys.items) |owned_key| allocator.free(owned_key);
+            ref_def_keys.deinit(allocator);
+            ref_def_set.deinit(allocator);
+        }
+
+        for (block_lines) |line_span| {
+            if (line_span.flags.in_code_fence or line_span.flags.is_fence_delimiter or line_span.flags.is_blank) {
+                continue;
+            }
+            const line_text = source[line_span.contentStartByte()..line_span.contentEndByte()];
+            if (extractCommonMarkLinkRefDefLabel(line_text)) |raw_label| {
+                const lower_key = try allocator.alloc(u8, raw_label.len);
+                for (raw_label, 0..) |ch_byte, idx| {
+                    lower_key[idx] = std.ascii.toLower(ch_byte);
+                }
+                const gop = try ref_def_set.getOrPut(allocator, lower_key);
+                if (gop.found_existing) {
+                    allocator.free(lower_key);
+                } else {
+                    try ref_def_keys.append(allocator, lower_key);
+                }
+            }
+        }
+
+        if (ref_def_set.count() > 0) {
+            var write_idx: usize = first_link_idx;
+            var lower_stack: [128]u8 = undefined;
+            for (ast.links.items[first_link_idx..]) |cand_link| {
+                var is_ref_def_match = false;
+                if (!cand_link.meta.has_slash_module and cand_link.meta.segment_count == 1) {
+                    const target_txt = cand_link.targetSlice(source);
+                    if (target_txt.len <= lower_stack.len) {
+                        for (target_txt, 0..) |ch_byte, idx| {
+                            lower_stack[idx] = std.ascii.toLower(ch_byte);
+                        }
+                        is_ref_def_match = ref_def_set.contains(lower_stack[0..target_txt.len]);
+                    } else {
+                        const heap_lower = try allocator.alloc(u8, target_txt.len);
+                        defer allocator.free(heap_lower);
+                        for (target_txt, 0..) |ch_byte, idx| {
+                            heap_lower[idx] = std.ascii.toLower(ch_byte);
+                        }
+                        is_ref_def_match = ref_def_set.contains(heap_lower);
+                    }
+                }
+                if (!is_ref_def_match) {
+                    ast.links.items[write_idx] = cand_link;
+                    write_idx += 1;
+                }
+            }
+            ast.links.items.len = write_idx;
+        }
+    }
+
     const total_block_entries = ast.entries.len - @as(usize, first_entry_idx);
     const total_block_links = ast.links.items.len - @as(usize, first_link_idx);
     const clamped_entry_count = clampU16WithSaturation(total_block_entries, &saturated);
@@ -1830,13 +2295,15 @@ fn extractSingleParamIdentFromCst(
             cursor += @max(@as(usize, sub_rec.subtree_size), 1);
             continue;
         }
+        if (sub_rec.kind == .named_type) return "";
         const is_leaf = sub_rec.subtree_size <= 1 and !sub_rec.flags.is_bracketed;
         if (is_leaf and !sub_rec.flags.is_missing_or_injected and
             !sub_rec.token.isNone() and sub_rec.token.asInt() < tok_total)
         {
             const tok_rec = token_buffer.getToken(sub_rec.token);
-            if (tok_rec.kind == .colon or tok_rec.kind == .eq or
-                tok_rec.kind == .comma or tok_rec.kind == .rparen or tok_rec.kind == .rbracket)
+            if (tok_rec.kind == .colon or tok_rec.kind == .eq or tok_rec.kind == .dot or
+                tok_rec.kind == .kw_self_type or tok_rec.kind == .comma or
+                tok_rec.kind == .rparen or tok_rec.kind == .rbracket)
             {
                 return "";
             }
@@ -1859,6 +2326,43 @@ fn extractSingleParamIdentFromCst(
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
+
+/// Returns `true` if `segment` is a non-empty valid CoreX ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn isValidAsciiIdent(segment: []const u8) bool {
+    if (segment.len == 0 or !isAsciiIdentStart(segment[0])) return false;
+    for (segment[1..]) |ch_byte| {
+        if (!isAsciiIdentCont(ch_byte)) return false;
+    }
+    return true;
+}
+
+/// Counts Unicode codepoints in `utf8_slice`, falling back to byte length on malformed UTF-8.
+pub inline fn countUtf8CodepointsLossy(utf8_slice: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(utf8_slice) catch utf8_slice.len;
+}
+
+/// Checks whether `trimmed_line` opens a CommonMark code fence (```` ``` ```` or `~~~`), returning `(fence_char, run_len)`.
+pub fn matchOpeningCodeFence(trimmed_line: []const u8) ?struct { fence_char: u8, run_len: usize } {
+    if (trimmed_line.len < 3) return null;
+    const first_ch = trimmed_line[0];
+    if (first_ch != '`' and first_ch != '~') return null;
+    var run_len: usize = 0;
+    while (run_len < trimmed_line.len and trimmed_line[run_len] == first_ch) : (run_len += 1) {}
+    if (run_len < 3) return null;
+    if (first_ch == '`') {
+        if (std.mem.indexOfScalar(u8, trimmed_line[run_len..], '`') != null) return null;
+    }
+    return .{ .fence_char = first_ch, .run_len = run_len };
+}
+
+/// Checks whether `trimmed_line` closes an active CommonMark code fence (`active_char`, `>= active_len`).
+pub fn isClosingCodeFence(trimmed_line: []const u8, active_char: u8, active_len: usize) bool {
+    if (trimmed_line.len < active_len or trimmed_line[0] != active_char) return false;
+    var run_len: usize = 0;
+    while (run_len < trimmed_line.len and trimmed_line[run_len] == active_char) : (run_len += 1) {}
+    if (run_len < active_len) return false;
+    return std.mem.trim(u8, trimmed_line[run_len..], " \t").len == 0;
+}
 
 /// Immutable per-file zero-copy SoA docstring arena cached at `QueryStage.parse_doc_ast(FileId)`.
 pub const DocAst = struct {
@@ -2026,38 +2530,6 @@ pub const DocAst = struct {
     }
 };
 
-/// Returns `true` when `prefix` (the line slice before `[`) is a GFM task-list marker (`- `, `* `, `+ `, `1. `, `> - `).
-fn isGfmTaskListPrefix(prefix: []const u8) bool {
-    var cursor: usize = 0;
-    while (cursor < prefix.len) {
-        if (prefix[cursor] == ' ' or prefix[cursor] == '\t' or prefix[cursor] == '>') {
-            cursor += 1;
-        } else {
-            break;
-        }
-    }
-    if (cursor >= prefix.len) return false;
-    if (prefix[cursor] == '-' or prefix[cursor] == '*' or prefix[cursor] == '+') {
-        cursor += 1;
-    } else if (std.ascii.isDigit(prefix[cursor])) {
-        var digits: usize = 0;
-        while (cursor < prefix.len and std.ascii.isDigit(prefix[cursor]) and digits < 9) : (cursor += 1) {
-            digits += 1;
-        }
-        if (digits == 0 or cursor >= prefix.len or (prefix[cursor] != '.' and prefix[cursor] != ')')) {
-            return false;
-        }
-        cursor += 1;
-    } else {
-        return false;
-    }
-    if (cursor >= prefix.len) return false;
-    while (cursor < prefix.len) : (cursor += 1) {
-        if (prefix[cursor] != ' ' and prefix[cursor] != '\t') return false;
-    }
-    return true;
-}
-
 /// Scans `line_span` for zero-false-positive `[SymbolPath]` / `` [`SymbolPath`] `` links and appends to `out_links`.
 pub fn scanLineDocLinks(
     allocator: std.mem.Allocator,
@@ -2076,141 +2548,6 @@ pub fn scanLineDocLinks(
         saturated,
         out_links,
     );
-}
-
-/// Scans `line_span` starting at `scan_start_byte` (skipping any `DocEntry` header) for intra-doc `[SymbolPath]` links.
-fn scanLineDocLinksFromOffset(
-    allocator: std.mem.Allocator,
-    source: []const u8,
-    line_span: DocLineSpan,
-    scan_start_byte: u32,
-    line_rel: u16,
-    saturated: *bool,
-    out_links: *std.ArrayListUnmanaged(DocLinkSpan),
-) !void {
-    if (line_span.flags.in_code_fence or line_span.flags.is_fence_delimiter or line_span.flags.is_blank) {
-        return;
-    }
-    const line_content_s: usize = @min(@as(usize, line_span.contentStartByte()), source.len);
-    const content_s: usize = @min(@max(@as(usize, scan_start_byte), line_content_s), source.len);
-    const content_e: usize = @min(@max(@as(usize, line_span.contentEndByte()), content_s), source.len);
-    const content = source[content_s..content_e];
-    const full_line_content = source[line_content_s..content_e];
-    const base_rel_in_line = content_s - line_content_s;
-
-    var cursor: usize = 0;
-    while (cursor < content.len) {
-        // Skip inline backtick code spans `` `…` `` outside `[`:
-        if (content[cursor] == '`') {
-            var tick_len: usize = 0;
-            while (cursor + tick_len < content.len and content[cursor + tick_len] == '`') : (tick_len += 1) {}
-            var close_scan = cursor + tick_len;
-            var found_end: ?usize = null;
-            while (close_scan < content.len) {
-                if (content[close_scan] == '`') {
-                    var close_ticks: usize = 0;
-                    while (close_scan + close_ticks < content.len and content[close_scan + close_ticks] == '`') : (close_ticks += 1) {}
-                    if (close_ticks == tick_len) {
-                        found_end = close_scan + close_ticks;
-                        break;
-                    }
-                    close_scan += close_ticks;
-                } else {
-                    close_scan += 1;
-                }
-            }
-            if (found_end) |end_pos| {
-                cursor = end_pos;
-                continue;
-            }
-            // CommonMark §6.1: an unmatched backtick run is literal text; continue scanning after it:
-            cursor += tick_len;
-            continue;
-        }
-
-        if (content[cursor] != '[') {
-            cursor += 1;
-            continue;
-        }
-
-        const open_pos = cursor;
-        if (open_pos > 0) {
-            const prev_ch = content[open_pos - 1];
-            if (prev_ch == '\\' or prev_ch == '!' or prev_ch == '&' or
-                prev_ch == '[' or prev_ch == ']' or prev_ch == ')' or prev_ch == '>' or
-                isAsciiIdentCont(prev_ch))
-            {
-                cursor += 1;
-                continue;
-            }
-        }
-
-        var has_inner_backticks = false;
-        var target_rel_start: usize = open_pos + 1;
-        var target_rel_end: usize = open_pos + 1;
-        var close_pos_opt: ?usize = null;
-
-        if (open_pos + 3 < content.len and content[open_pos + 1] == '`') {
-            var scan_bt = open_pos + 2;
-            while (scan_bt < content.len and content[scan_bt] != '`' and content[scan_bt] != ']') : (scan_bt += 1) {}
-            if (scan_bt + 1 < content.len and content[scan_bt] == '`' and content[scan_bt + 1] == ']') {
-                has_inner_backticks = true;
-                target_rel_start = open_pos + 2;
-                target_rel_end = scan_bt;
-                close_pos_opt = scan_bt + 1;
-            }
-        } else {
-            var scan_rb = open_pos + 1;
-            while (scan_rb < content.len and content[scan_rb] != ']' and
-                content[scan_rb] != '[' and content[scan_rb] != '`') : (scan_rb += 1)
-            {}
-            if (scan_rb < content.len and content[scan_rb] == ']') {
-                target_rel_start = open_pos + 1;
-                target_rel_end = scan_rb;
-                close_pos_opt = scan_rb;
-            }
-        }
-
-        const close_pos = close_pos_opt orelse {
-            cursor += 1;
-            continue;
-        };
-
-        // Reject Markdown `[text](url)`, `[text][ref]`, line-leading `[ref]: url`, and GFM `- [x]` checkboxes:
-        if (close_pos + 1 < content.len and
-            (content[close_pos + 1] == '(' or content[close_pos + 1] == '['))
-        {
-            cursor = close_pos + 1;
-            continue;
-        }
-        if (close_pos + 1 < content.len and content[close_pos + 1] == ':' and
-            std.mem.trimStart(u8, full_line_content[0 .. base_rel_in_line + open_pos], " \t").len == 0)
-        {
-            cursor = close_pos + 1;
-            continue;
-        }
-
-        const target_text = content[target_rel_start..target_rel_end];
-        if (!has_inner_backticks and target_text.len == 1 and
-            (target_text[0] == 'x' or target_text[0] == 'X') and
-            (close_pos + 1 == content.len or content[close_pos + 1] == ' ' or content[close_pos + 1] == '\t') and
-            isGfmTaskListPrefix(full_line_content[0 .. base_rel_in_line + open_pos]))
-        {
-            cursor = close_pos + 1;
-            continue;
-        }
-        if (classifyDocLinkTarget(target_text, has_inner_backticks)) |link_meta| {
-            try out_links.append(allocator, .{
-                .raw_open_bracket_byte = @intCast(content_s + open_pos),
-                .target_start_byte = @intCast(content_s + target_rel_start),
-                .raw_total_byte_len = clampU16WithSaturation((close_pos + 1) - open_pos, saturated),
-                .target_byte_len = clampU16WithSaturation(target_text.len, saturated),
-                .meta = link_meta,
-                .line_rel = line_rel,
-            });
-        }
-        cursor = close_pos + 1;
-    }
 }
 
 /// Coalescing-proof raw-gap sub-scanner building the file's `DocAst` directly from `source`, `token_buffer`, and `cst_arena`.
@@ -2771,6 +3108,8 @@ pub fn formatNormalizedDocBlock(
         // [Step 1 & 2] Emit all non-entry prose lines above structured entries, clamping consecutive blank lines to `1`:
         var has_emitted_prose = false;
         var pending_prose_blank = false;
+        var prose_fence_char: u8 = 0;
+        var prose_fence_len: usize = 0;
         for (block_lines, 0..) |line_item, line_i| {
             if (is_entry_line[line_i]) continue;
             if (line_item.flags.is_blank and !line_item.flags.has_trailing_check_directive) {
@@ -2787,6 +3126,23 @@ pub fn formatNormalizedDocBlock(
             if (!is_first_emitted_line) try out_buf.appendSlice(allocator, line_ending);
             is_first_emitted_line = false;
             has_emitted_prose = true;
+
+            const prose_content = source[line_item.contentStartByte()..line_item.contentEndByte()];
+            const prose_lead_sp = countLeadingSpaces(prose_content);
+            const prose_trimmed_left = prose_content[prose_lead_sp..];
+            if (prose_fence_char == 0) {
+                if (prose_lead_sp <= 3) {
+                    if (matchOpeningCodeFence(prose_trimmed_left)) |opened_fence| {
+                        prose_fence_char = opened_fence.fence_char;
+                        prose_fence_len = opened_fence.run_len;
+                    }
+                }
+            } else if (prose_lead_sp <= 3 and
+                isClosingCodeFence(prose_trimmed_left, prose_fence_char, prose_fence_len))
+            {
+                prose_fence_char = 0;
+                prose_fence_len = 0;
+            }
 
             try appendSpaces(allocator, &out_buf, indent_spaces);
             if (line_item.flags.has_trailing_check_directive) {
@@ -2818,8 +3174,16 @@ pub fn formatNormalizedDocBlock(
             }
         }
 
-        // Insert single blank `/|` separator between non-empty prose and the first structured entry:
+        // Close any unclosed trailing prose code fence before structured entries so Pass 2 never swallows entries:
         if (has_emitted_prose and entry_count > 0) {
+            if (prose_fence_char != 0) {
+                try out_buf.appendSlice(allocator, line_ending);
+                try appendSpaces(allocator, &out_buf, indent_spaces);
+                try out_buf.appendSlice(allocator, "/| ");
+                try out_buf.appendNTimes(allocator, prose_fence_char, prose_fence_len);
+                prose_fence_char = 0;
+                prose_fence_len = 0;
+            }
             try out_buf.appendSlice(allocator, line_ending);
             try appendSpaces(allocator, &out_buf, indent_spaces);
             try out_buf.appendSlice(allocator, "/|");
@@ -2908,9 +3272,21 @@ pub fn formatNormalizedDocBlock(
     var line_cursor: usize = 0;
     var pending_blank = false;
     var has_any_output = false;
+    var fw_prose_fence_char: u8 = 0;
+    var fw_prose_fence_len: usize = 0;
     while (line_cursor < block_lines.len) {
         const line_item = block_lines[line_cursor];
         if (entry_at_line[line_cursor] != std.math.maxInt(u16)) {
+            if (fw_prose_fence_char != 0) {
+                if (!is_first_emitted_line) try out_buf.appendSlice(allocator, line_ending);
+                is_first_emitted_line = false;
+                try appendSpaces(allocator, &out_buf, indent_spaces);
+                try out_buf.appendSlice(allocator, "/| ");
+                try out_buf.appendNTimes(allocator, fw_prose_fence_char, fw_prose_fence_len);
+                fw_prose_fence_char = 0;
+                fw_prose_fence_len = 0;
+                pending_blank = true;
+            }
             const rel_idx = entry_at_line[line_cursor];
             const entry = doc_ast.getEntry(@as(usize, block.first_entry) + @as(usize, rel_idx));
             if ((pending_blank or (has_any_output and run_entries.items.len == 0 and line_cursor > 0 and
@@ -2993,6 +3369,22 @@ pub fn formatNormalizedDocBlock(
         if (!is_first_emitted_line) try out_buf.appendSlice(allocator, line_ending);
         is_first_emitted_line = false;
         has_any_output = true;
+        const fw_content = source[line_item.contentStartByte()..line_item.contentEndByte()];
+        const fw_lead_sp = countLeadingSpaces(fw_content);
+        const fw_trimmed_left = fw_content[fw_lead_sp..];
+        if (fw_prose_fence_char == 0) {
+            if (fw_lead_sp <= 3) {
+                if (matchOpeningCodeFence(fw_trimmed_left)) |opened_fence| {
+                    fw_prose_fence_char = opened_fence.fence_char;
+                    fw_prose_fence_len = opened_fence.run_len;
+                }
+            }
+        } else if (fw_lead_sp <= 3 and
+            isClosingCodeFence(fw_trimmed_left, fw_prose_fence_char, fw_prose_fence_len))
+        {
+            fw_prose_fence_char = 0;
+            fw_prose_fence_len = 0;
+        }
         try appendSpaces(allocator, &out_buf, indent_spaces);
         if (line_item.flags.has_trailing_check_directive) {
             const raw_line_end = findRawPhysicalLineEnd(source, line_item.raw_start_byte);
@@ -3095,11 +3487,19 @@ pub fn doesW0215WrapOverlongDocLine(
         }
     }
     if (found_block_id.isNone()) {
-        for (parsed_doc_ast.blocks.items, 0..) |blk_item, blk_i| {
-            const blk_start: usize = blk_item.first_line;
-            const blk_end: usize = blk_start + @as(usize, blk_item.line_count);
-            if (global_line_idx >= blk_start and global_line_idx < blk_end) {
-                found_block_id = DocBlockId.fromInt(@intCast(blk_i));
+        const blocks_slice = parsed_doc_ast.blocks.items;
+        var blk_low: usize = 0;
+        var blk_high: usize = blocks_slice.len;
+        while (blk_low < blk_high) {
+            const blk_mid = blk_low + (blk_high - blk_low) / 2;
+            const mid_start: usize = blocks_slice[blk_mid].first_line;
+            const mid_end: usize = mid_start + @as(usize, blocks_slice[blk_mid].line_count);
+            if (global_line_idx < mid_start) {
+                blk_high = blk_mid;
+            } else if (global_line_idx >= mid_end) {
+                blk_low = blk_mid + 1;
+            } else {
+                found_block_id = DocBlockId.fromInt(@intCast(blk_mid));
                 break;
             }
         }
@@ -3118,12 +3518,18 @@ pub fn doesW0215WrapOverlongDocLine(
         parsed_doc_ast.entries.len -| @as(usize, block.first_entry),
     );
     var matched_entry_opt: ?DocEntry = null;
-    var entry_i: usize = 0;
-    while (entry_i < entry_count) : (entry_i += 1) {
-        const cand_entry = parsed_doc_ast.getEntry(@as(usize, block.first_entry) + entry_i);
+    var ent_low: usize = 0;
+    var ent_high: usize = entry_count;
+    while (ent_low < ent_high) {
+        const ent_mid = ent_low + (ent_high - ent_low) / 2;
+        const cand_entry = parsed_doc_ast.getEntry(@as(usize, block.first_entry) + ent_mid);
         const ent_start: usize = cand_entry.first_line_rel;
         const ent_end: usize = ent_start + @as(usize, cand_entry.entry_line_count);
-        if (line_rel >= ent_start and line_rel < ent_end) {
+        if (line_rel < ent_start) {
+            ent_high = ent_mid;
+        } else if (line_rel >= ent_end) {
+            ent_low = ent_mid + 1;
+        } else {
             matched_entry_opt = cand_entry;
             break;
         }
@@ -3132,10 +3538,7 @@ pub fn doesW0215WrapOverlongDocLine(
     if (entryHasTrailingDirective(block_lines, entry)) return null;
 
     if (line_rel > entry.first_line_rel) {
-        const cont_raw = source[line_span.contentStartByte()..line_span.contentEndByte()];
-        const lead_sp = countLeadingSpaces(cont_raw);
-        const stripped_after_4 = if (lead_sp >= 4) cont_raw[4..] else std.mem.trimStart(u8, cont_raw, " \t");
-        if (lead_sp >= 6 or isVerbatimStructuredContinuation(stripped_after_4)) return null;
+        if (isEntryContinuationLineVerbatim(source, block_lines, entry, line_rel)) return null;
     }
 
     if (cached_block_id.* != found_block_id) {

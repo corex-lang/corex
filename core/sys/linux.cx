@@ -1380,7 +1380,7 @@ pub unsafe fn linux_sys_statx(
     return linux_syscall(SYS_STATX, dir_fd, path_ptr, flags, mask, statx_out);
 }
 
-/| Typed wrapper invoking `SYS_renameat2(old_dir_fd, old_ptr, new_dir_fd, new_ptr, rename_flags)`.
+/| Typed wrapper invoking `SYS_renameat2(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, rename_flags)`.
 /|
 /| unsafe: `old_path_ptr` and `new_path_ptr` must point to valid NUL-terminated paths under valid directory descriptors or `AT_FDCWD`.
 @inline @no_alloc @no_panic

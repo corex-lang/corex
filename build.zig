@@ -400,11 +400,49 @@ fn configureLlvmBridgeForModule(
     }
 }
 
+/// Unlocks running Windows `corex.exe` images (e.g., an active VS Code `corex lsp` daemon) via atomic
+/// `.old` rename + unlocked inode copy so `InstallArtifact` never fails with Win32 `AccessDenied`.
+fn unlockRunningWindowsToolchainBinaries(io: std.Io) void {
+    if (@import("builtin").os.tag != .windows) return;
+    const cwd = std.Io.Dir.cwd();
+    const bin_dirs = [_][]const u8{
+        "build\\stage0",
+        "zig-out\\bin",
+    };
+    const old_names = [_][]const u8{
+        "corex.exe.old",
+        "corex.exe.old.1",
+        "corex.exe.old.2",
+        "corex.exe.old.3",
+    };
+    for (bin_dirs) |dir_rel| {
+        var bin_dir = cwd.openDir(io, dir_rel, .{}) catch continue;
+        defer bin_dir.close(io);
+        for (old_names) |old_name| {
+            bin_dir.deleteFile(io, old_name) catch {};
+        }
+        if (bin_dir.openFile(io, "corex.exe", .{ .mode = .read_write })) |writable| {
+            writable.close(io);
+            continue;
+        } else |err| switch (err) {
+            error.FileNotFound => continue,
+            else => {},
+        }
+        for (old_names) |old_name| {
+            if (bin_dir.rename("corex.exe", bin_dir, old_name, io)) |_| {
+                bin_dir.copyFile(old_name, bin_dir, "corex.exe", io, .{}) catch {};
+                break;
+            } else |_| {}
+        }
+    }
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 
 /// Configures the CoreX Stage 0 build graph, artifacts, verification suites, and benchmark steps.
 pub fn build(builder: *std.Build) void {
     ensureZigCacheHygiene(builder.allocator, builder.graph.io);
+    unlockRunningWindowsToolchainBinaries(builder.graph.io);
 
     const target = builder.standardTargetOptions(.{});
     const optimize = builder.standardOptimizeOption(.{});

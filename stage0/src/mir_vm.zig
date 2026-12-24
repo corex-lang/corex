@@ -1491,6 +1491,8 @@ pub const MirVm = struct {
 
     /// Bump arena backing `ComptimeAllocation.bytes` and `init_mask` slices (`<= 16B` host alignment).
     arena: BumpArena,
+    /// LIFO scratch bump arena backing synchronous `VmCallFrame` registers, local slots, and snapshots.
+    frame_arena: BumpArena,
     /// 1-based table of `ComptimeAllocation`s (`index 0` is reserved `.null_ptr`).
     allocations: std.ArrayListUnmanaged(ComptimeAllocation) = .empty,
     /// Registered callable functions (`ComptimeAllocId.fromFnIndex(idx)`).
@@ -1605,6 +1607,7 @@ pub const MirVm = struct {
             .memo_cache = memo_cache,
             .options = options,
             .arena = BumpArena.init(allocator),
+            .frame_arena = BumpArena.init(allocator),
         };
         errdefer vm.deinit();
 
@@ -1638,9 +1641,6 @@ pub const MirVm = struct {
     /// Releases all `MirVm` arenas, provenance lists, callable maps, and frames.
     pub fn deinit(self: *MirVm) void {
         for (self.call_stack.items) |*frame| {
-            if (frame.regs.len > 0) self.allocator.free(frame.regs);
-            if (frame.local_ptrs.len > 0) self.allocator.free(frame.local_ptrs);
-            if (frame.owned_stack_allocs.len > 0) self.allocator.free(frame.owned_stack_allocs);
             frame.extra_stack_allocs.deinit(self.allocator);
         }
         self.call_stack.deinit(self.allocator);
@@ -1698,6 +1698,7 @@ pub const MirVm = struct {
         }
         self.interned_dyn_vtable_keys.deinit(self.allocator);
         self.interned_dyn_vtables.deinit(self.allocator);
+        self.frame_arena.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -4995,7 +4996,10 @@ pub const MirVm = struct {
         }
 
         const ret_repr = classifyValueRepr(self.pool, self.sym_table, body.ret_ty, self.options.target_layout);
-        const is_pure_call = self.isPureMemoizableCall(body, arg_slots, alias_places);
+        const is_pure_call = if (self.memo_cache != null)
+            self.isPureMemoizableCall(body, arg_slots, alias_places)
+        else
+            false;
         const body_owner_def = self.resolveBodyOwnerDef(body);
         var callee_key: u64 = (@as(u64, body_owner_def.asInt()) << 32) | @as(u64, body.name.asInt());
         var call_hash: u64 = 0;
@@ -5122,20 +5126,24 @@ pub const MirVm = struct {
             var final_slot = raw_ret_slot;
             if (is_rewindable) {
                 if (ret_repr == .by_value_snapshot and raw_ret_slot.sym_ptr.alloc_id.domain() == .vm_alloc) {
+                    const snap_cp = self.frame_arena.checkpoint();
+                    defer self.frame_arena.restore(snap_cp);
                     const snap_idx = raw_ret_slot.sym_ptr.alloc_id.payloadIndex();
                     const snap_rec = &self.allocations.items[snap_idx];
                     const saved_align = snap_rec.align_log2;
                     const saved_is_mut = snap_rec.is_mutable;
                     const saved_offset = raw_ret_slot.sym_ptr.byte_offset;
-                    const tmp_bytes = self.allocator.dupe(u8, snap_rec.bytes) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_bytes);
-                    const tmp_init = self.allocator.dupe(u64, snap_rec.init_mask) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_init);
-                    const tmp_prov = self.allocator.dupe(
+                    const tmp_bytes = self.frame_arena.allocSlice(u8, snap_rec.bytes.len) catch
+                        return error.OutOfMemory;
+                    @memcpy(tmp_bytes, snap_rec.bytes);
+                    const tmp_init = self.frame_arena.allocSlice(u64, snap_rec.init_mask.len) catch
+                        return error.OutOfMemory;
+                    @memcpy(tmp_init, snap_rec.init_mask);
+                    const tmp_prov = self.frame_arena.allocSlice(
                         ProvenanceEntry,
-                        snap_rec.provenance.items,
+                        snap_rec.provenance.items.len,
                     ) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_prov);
+                    @memcpy(tmp_prov, snap_rec.provenance.items);
 
                     self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
 
@@ -5151,7 +5159,9 @@ pub const MirVm = struct {
                     const fresh_rec = &self.allocations.items[fresh_id.payloadIndex()];
                     @memcpy(fresh_rec.bytes, tmp_bytes);
                     @memcpy(fresh_rec.init_mask, tmp_init);
-                    fresh_rec.provenance.appendSlice(self.allocator, tmp_prov) catch return error.OutOfMemory;
+                    if (tmp_prov.len > 0) {
+                        fresh_rec.provenance.appendSlice(self.allocator, tmp_prov) catch return error.OutOfMemory;
+                    }
                     final_slot = .{ .sym_ptr = .{ .alloc_id = fresh_id, .byte_offset = saved_offset } };
                 } else {
                     self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
@@ -5214,20 +5224,24 @@ pub const MirVm = struct {
                     raw_ret_slot.sym_ptr.alloc_id.domain() == .vm_alloc and
                     raw_ret_slot.sym_ptr.alloc_id.payloadIndex() >= alloc_cp)
                 {
+                    const snap_cp = self.frame_arena.checkpoint();
+                    defer self.frame_arena.restore(snap_cp);
                     const snap_idx = raw_ret_slot.sym_ptr.alloc_id.payloadIndex();
                     const snap_rec = &self.allocations.items[snap_idx];
                     const saved_align = snap_rec.align_log2;
                     const saved_is_mut = snap_rec.is_mutable;
                     const saved_offset = raw_ret_slot.sym_ptr.byte_offset;
-                    const tmp_bytes = self.allocator.dupe(u8, snap_rec.bytes) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_bytes);
-                    const tmp_init = self.allocator.dupe(u64, snap_rec.init_mask) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_init);
-                    const tmp_prov = self.allocator.dupe(
+                    const tmp_bytes = self.frame_arena.allocSlice(u8, snap_rec.bytes.len) catch
+                        return error.OutOfMemory;
+                    @memcpy(tmp_bytes, snap_rec.bytes);
+                    const tmp_init = self.frame_arena.allocSlice(u64, snap_rec.init_mask.len) catch
+                        return error.OutOfMemory;
+                    @memcpy(tmp_init, snap_rec.init_mask);
+                    const tmp_prov = self.frame_arena.allocSlice(
                         ProvenanceEntry,
-                        snap_rec.provenance.items,
+                        snap_rec.provenance.items.len,
                     ) catch return error.OutOfMemory;
-                    defer self.allocator.free(tmp_prov);
+                    @memcpy(tmp_prov, snap_rec.provenance.items);
 
                     self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
 
@@ -5243,7 +5257,9 @@ pub const MirVm = struct {
                     const fresh_rec = &self.allocations.items[fresh_id.payloadIndex()];
                     @memcpy(fresh_rec.bytes, tmp_bytes);
                     @memcpy(fresh_rec.init_mask, tmp_init);
-                    fresh_rec.provenance.appendSlice(self.allocator, tmp_prov) catch return error.OutOfMemory;
+                    if (tmp_prov.len > 0) {
+                        fresh_rec.provenance.appendSlice(self.allocator, tmp_prov) catch return error.OutOfMemory;
+                    }
                     return .{ .sym_ptr = .{ .alloc_id = fresh_id, .byte_offset = saved_offset } };
                 }
                 self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
@@ -5264,47 +5280,35 @@ pub const MirVm = struct {
         alloc_cp: usize,
         has_escaped_out: *bool,
     ) VmEvalError!RegSlot {
+        const frame_cp = self.frame_arena.checkpoint();
+        defer self.frame_arena.restore(frame_cp);
+
         const reg_count = body.insts.len;
         const local_count = body.locals.items.len;
 
         const regs: []RegSlot = if (reg_count > 0)
-            self.allocator.alloc(RegSlot, reg_count) catch return error.OutOfMemory
+            self.frame_arena.allocSlice(RegSlot, reg_count) catch return error.OutOfMemory
         else
             &.{};
-        if (regs.len > 0) @memset(regs, .{ .scalar_u64 = 0 });
 
         const local_ptrs: []SymbolicPtr = if (local_count > 0)
-            self.allocator.alloc(SymbolicPtr, local_count) catch {
-                if (regs.len > 0) self.allocator.free(regs);
-                return error.OutOfMemory;
-            }
+            self.frame_arena.allocSlice(SymbolicPtr, local_count) catch return error.OutOfMemory
         else
             &.{};
         if (local_ptrs.len > 0) @memset(local_ptrs, SymbolicPtr.NULL);
 
         const owned_stack_allocs: []ComptimeAllocId = if (local_count > 0)
-            self.allocator.alloc(ComptimeAllocId, local_count) catch {
-                if (local_ptrs.len > 0) self.allocator.free(local_ptrs);
-                if (regs.len > 0) self.allocator.free(regs);
-                return error.OutOfMemory;
-            }
+            self.frame_arena.allocSlice(ComptimeAllocId, local_count) catch return error.OutOfMemory
         else
             &.{};
         if (owned_stack_allocs.len > 0) @memset(owned_stack_allocs, .none);
 
         // Identify which local slots are referenced by at least one `MirPlace`:
         const is_local_in_place: []bool = if (local_count > 0)
-            self.allocator.alloc(bool, local_count) catch {
-                if (owned_stack_allocs.len > 0) self.allocator.free(owned_stack_allocs);
-                if (local_ptrs.len > 0) self.allocator.free(local_ptrs);
-                if (regs.len > 0) self.allocator.free(regs);
-                return error.OutOfMemory;
-            }
+            self.frame_arena.allocSlice(bool, local_count) catch return error.OutOfMemory
         else
             &.{};
-        defer if (is_local_in_place.len > 0) self.allocator.free(is_local_in_place);
         if (is_local_in_place.len > 0) {
-            @memset(is_local_in_place, false);
             is_local_in_place[0] = true;
             for (body.places.items) |pl_item| {
                 if (pl_item.base < local_count) is_local_in_place[pl_item.base] = true;
@@ -5318,12 +5322,7 @@ pub const MirVm = struct {
             .owned_stack_allocs = owned_stack_allocs,
             .alloc_cp = alloc_cp,
             .call_site_span = call_site_span,
-        }) catch {
-            if (owned_stack_allocs.len > 0) self.allocator.free(owned_stack_allocs);
-            if (local_ptrs.len > 0) self.allocator.free(local_ptrs);
-            if (regs.len > 0) self.allocator.free(regs);
-            return error.OutOfMemory;
-        };
+        }) catch return error.OutOfMemory;
         defer {
             var popped = self.call_stack.pop().?;
             has_escaped_out.* = popped.has_escaped_frame_alloc;
@@ -5346,9 +5345,6 @@ pub const MirVm = struct {
                 }
             }
             popped.extra_stack_allocs.deinit(self.allocator);
-            if (popped.owned_stack_allocs.len > 0) self.allocator.free(popped.owned_stack_allocs);
-            if (popped.local_ptrs.len > 0) self.allocator.free(popped.local_ptrs);
-            if (popped.regs.len > 0) self.allocator.free(popped.regs);
         }
 
         var val_arg_cursor: usize = 0;
@@ -5412,8 +5408,6 @@ pub const MirVm = struct {
         if (body.blocks.items.len == 0) return .{ .scalar_u64 = 0 };
 
         var cur_bb = MirBlockId.fromInt(0);
-        var edge_arg_scratch: std.ArrayListUnmanaged(RegSlot) = .empty;
-        defer edge_arg_scratch.deinit(self.allocator);
 
         while (true) {
             const frame_idx = self.call_stack.items.len - 1;
@@ -5495,14 +5489,14 @@ pub const MirVm = struct {
                 },
                 .br => {
                     const edge = body.extra_edges.items[term.edge_start];
-                    try self.transferEdgeArgs(frame_idx, edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, edge);
                     cur_bb = edge.target_bb;
                 },
                 .cond_br => {
                     const cond_slot = self.call_stack.items[frame_idx].regs[term.cond_or_val];
                     const edge_offset: u32 = if ((cond_slot.scalar_u64 & 1) != 0) 0 else 1;
                     const edge = body.extra_edges.items[term.edge_start + edge_offset];
-                    try self.transferEdgeArgs(frame_idx, edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, edge);
                     cur_bb = edge.target_bb;
                 },
                 .switch_int => {
@@ -5528,7 +5522,7 @@ pub const MirVm = struct {
                         }
                     }
                     const chosen_edge = body.extra_edges.items[chosen_edge_idx];
-                    try self.transferEdgeArgs(frame_idx, chosen_edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, chosen_edge);
                     cur_bb = chosen_edge.target_bb;
                 },
                 .call => {
@@ -5568,20 +5562,35 @@ pub const MirVm = struct {
         self: *MirVm,
         frame_idx: usize,
         edge: mir.MirOutgoingEdge,
-        scratch: *std.ArrayListUnmanaged(RegSlot),
     ) VmEvalError!void {
         if (edge.args_len == 0) return;
         const frame = &self.call_stack.items[frame_idx];
         const body = frame.body;
-        scratch.clearRetainingCapacity();
-        scratch.ensureTotalCapacity(self.allocator, edge.args_len) catch return error.OutOfMemory;
-        for (body.extra_args.items[edge.args_start .. edge.args_start + edge.args_len]) |arg_raw| {
-            scratch.appendAssumeCapacity(frame.regs[arg_raw]);
-        }
         const dst_params = body.getBlockParams(edge.target_bb);
-        const assign_count = @min(dst_params.len, scratch.items.len);
+        const assign_count = @min(dst_params.len, @as(usize, edge.args_len));
+        if (assign_count == 0) return;
+
+        var inline_buf: [32]RegSlot = undefined;
+        if (assign_count <= inline_buf.len) {
+            for (0..assign_count) |param_i| {
+                const arg_raw = body.extra_args.items[edge.args_start + param_i];
+                inline_buf[param_i] = frame.regs[arg_raw];
+            }
+            for (0..assign_count) |param_i| {
+                frame.regs[dst_params[param_i].asInt()] = inline_buf[param_i];
+            }
+            return;
+        }
+
+        const edge_cp = self.frame_arena.checkpoint();
+        defer self.frame_arena.restore(edge_cp);
+        const overflow_buf = self.frame_arena.allocSlice(RegSlot, assign_count) catch return error.OutOfMemory;
         for (0..assign_count) |param_i| {
-            frame.regs[dst_params[param_i].asInt()] = scratch.items[param_i];
+            const arg_raw = body.extra_args.items[edge.args_start + param_i];
+            overflow_buf[param_i] = frame.regs[arg_raw];
+        }
+        for (0..assign_count) |param_i| {
+            frame.regs[dst_params[param_i].asInt()] = overflow_buf[param_i];
         }
     }
 
@@ -5594,10 +5603,15 @@ pub const MirVm = struct {
     ) VmEvalError!RegSlot {
         const caller_body = self.call_stack.items[frame_idx].body;
 
-        var val_args: std.ArrayListUnmanaged(RegSlot) = .empty;
-        defer val_args.deinit(self.allocator);
-        var alias_args: std.ArrayListUnmanaged(SymbolicPtr) = .empty;
-        defer alias_args.deinit(self.allocator);
+        var inline_vals: [16]RegSlot = undefined;
+        var inline_val_len: usize = 0;
+        var overflow_vals: std.ArrayListUnmanaged(RegSlot) = .empty;
+        defer overflow_vals.deinit(self.allocator);
+
+        var inline_aliases: [16]SymbolicPtr = undefined;
+        var inline_alias_len: usize = 0;
+        var overflow_aliases: std.ArrayListUnmanaged(SymbolicPtr) = .empty;
+        defer overflow_aliases.deinit(self.allocator);
 
         // Resolve target callable and optional closure environment captures first:
         var callable_idx: ?u32 = null;
@@ -5646,15 +5660,27 @@ pub const MirVm = struct {
                                 cap_ty,
                                 self.options.target_layout,
                             );
-                            if (cap_lay.byte_size == 0) {
-                                val_args.append(self.allocator, .{ .scalar_u64 = 0 }) catch return error.OutOfMemory;
-                                continue;
+                            const pushed_slot: RegSlot = if (cap_lay.byte_size == 0)
+                                .{ .scalar_u64 = 0 }
+                            else blk_cap: {
+                                cur_off = std.mem.alignForward(u64, cur_off, @max(@as(u64, cap_lay.align_bytes), 1));
+                                const cap_ptr = try self.advanceSymbolicPtr(cap_env_ptr, cur_off);
+                                const loaded_cap = try self.loadTypedSlotFromMemory(cap_ptr, cap_ty);
+                                cur_off += cap_lay.byte_size;
+                                break :blk_cap loaded_cap;
+                            };
+                            if (overflow_vals.items.len == 0 and inline_val_len < inline_vals.len) {
+                                inline_vals[inline_val_len] = pushed_slot;
+                                inline_val_len += 1;
+                            } else {
+                                if (overflow_vals.items.len == 0 and inline_val_len > 0) {
+                                    overflow_vals.appendSlice(
+                                        self.allocator,
+                                        inline_vals[0..inline_val_len],
+                                    ) catch return error.OutOfMemory;
+                                }
+                                overflow_vals.append(self.allocator, pushed_slot) catch return error.OutOfMemory;
                             }
-                            cur_off = std.mem.alignForward(u64, cur_off, @max(@as(u64, cap_lay.align_bytes), 1));
-                            const cap_ptr = try self.advanceSymbolicPtr(cap_env_ptr, cur_off);
-                            const cap_slot = try self.loadTypedSlotFromMemory(cap_ptr, cap_ty);
-                            val_args.append(self.allocator, cap_slot) catch return error.OutOfMemory;
-                            cur_off += cap_lay.byte_size;
                         }
                     }
                 }
@@ -5749,10 +5775,19 @@ pub const MirVm = struct {
             const mode = caller_body.call_arg_modes.items[call_site.modes_start + arg_i];
             const word = caller_body.extra_args.items[call_site.args_start + arg_i];
             if (mode == .let_mode or mode == .sink_mode) {
-                val_args.append(
-                    self.allocator,
-                    self.call_stack.items[frame_idx].regs[word],
-                ) catch return error.OutOfMemory;
+                const arg_val = self.call_stack.items[frame_idx].regs[word];
+                if (overflow_vals.items.len == 0 and inline_val_len < inline_vals.len) {
+                    inline_vals[inline_val_len] = arg_val;
+                    inline_val_len += 1;
+                } else {
+                    if (overflow_vals.items.len == 0 and inline_val_len > 0) {
+                        overflow_vals.appendSlice(
+                            self.allocator,
+                            inline_vals[0..inline_val_len],
+                        ) catch return error.OutOfMemory;
+                    }
+                    overflow_vals.append(self.allocator, arg_val) catch return error.OutOfMemory;
+                }
             } else {
                 const outcome = try self.evalPlace(
                     frame_idx,
@@ -5761,7 +5796,7 @@ pub const MirVm = struct {
                 switch (outcome) {
                     .memory_ptr => |mp| {
                         _ = try self.validateAccess(mp.ptr, 0, 0, true);
-                        if (mp.is_unaligned) {
+                        const pushed_alias: SymbolicPtr = if (mp.is_unaligned) blk_bounce: {
                             const bounce_lay = type_system.computeTypeLayoutWithPool(
                                 self.pool,
                                 self.sym_table,
@@ -5786,9 +5821,19 @@ pub const MirVm = struct {
                                 .bounce_ptr = bounce_ptr,
                                 .byte_size = bounce_lay.byte_size,
                             }) catch return error.OutOfMemory;
-                            alias_args.append(self.allocator, bounce_ptr) catch return error.OutOfMemory;
+                            break :blk_bounce bounce_ptr;
+                        } else mp.ptr;
+                        if (overflow_aliases.items.len == 0 and inline_alias_len < inline_aliases.len) {
+                            inline_aliases[inline_alias_len] = pushed_alias;
+                            inline_alias_len += 1;
                         } else {
-                            alias_args.append(self.allocator, mp.ptr) catch return error.OutOfMemory;
+                            if (overflow_aliases.items.len == 0 and inline_alias_len > 0) {
+                                overflow_aliases.appendSlice(
+                                    self.allocator,
+                                    inline_aliases[0..inline_alias_len],
+                                ) catch return error.OutOfMemory;
+                            }
+                            overflow_aliases.append(self.allocator, pushed_alias) catch return error.OutOfMemory;
                         }
                     },
                     .constant_usize => {
@@ -5804,7 +5849,16 @@ pub const MirVm = struct {
             }
         }
 
-        const call_res = try self.invokeBodyInternal(target_body, val_args.items, alias_args.items, call_span);
+        const val_slice: []const RegSlot = if (overflow_vals.items.len > 0)
+            overflow_vals.items
+        else
+            inline_vals[0..inline_val_len];
+        const alias_slice: []const SymbolicPtr = if (overflow_aliases.items.len > 0)
+            overflow_aliases.items
+        else
+            inline_aliases[0..inline_alias_len];
+
+        const call_res = try self.invokeBodyInternal(target_body, val_slice, alias_slice, call_span);
         for (unaligned_bounces.items) |wb| {
             if (wb.byte_size > 0) {
                 try self.copyMemoryRange(wb.orig_ptr, wb.bounce_ptr, wb.byte_size, 0);
@@ -14114,8 +14168,6 @@ pub const MirVm = struct {
         }
 
         var cur_bb = start_bb;
-        var edge_arg_scratch: std.ArrayListUnmanaged(RegSlot) = .empty;
-        defer edge_arg_scratch.deinit(self.allocator);
 
         while (true) {
             const frame_idx = self.call_stack.items.len - 1;
@@ -14200,14 +14252,14 @@ pub const MirVm = struct {
                 },
                 .br => {
                     const edge = body.extra_edges.items[term.edge_start];
-                    try self.transferEdgeArgs(frame_idx, edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, edge);
                     cur_bb = edge.target_bb;
                 },
                 .cond_br => {
                     const cond_slot = self.call_stack.items[frame_idx].regs[term.cond_or_val];
                     const edge_offset: u32 = if ((cond_slot.scalar_u64 & 1) != 0) 0 else 1;
                     const edge = body.extra_edges.items[term.edge_start + edge_offset];
-                    try self.transferEdgeArgs(frame_idx, edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, edge);
                     cur_bb = edge.target_bb;
                 },
                 .switch_int => {
@@ -14233,7 +14285,7 @@ pub const MirVm = struct {
                         }
                     }
                     const chosen_edge = body.extra_edges.items[chosen_edge_idx];
-                    try self.transferEdgeArgs(frame_idx, chosen_edge, &edge_arg_scratch);
+                    try self.transferEdgeArgs(frame_idx, chosen_edge);
                     cur_bb = chosen_edge.target_bb;
                 },
                 .call => {

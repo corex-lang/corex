@@ -300,6 +300,127 @@ pub const ParamMode = enum(u2) {
     set_mode = 3,
 };
 
+/// Pinned slab arena storing variable-length `u32` type payloads without reallocating live slices.
+pub const ExtraWordArena = struct {
+    /// Allocated `u32` backing slabs; existing slab buffers never move until `deinit`.
+    slabs: std.ArrayListUnmanaged([]u32) = .empty,
+    /// Initialized word count (`0 .. slabs.items[i].len`) for each slab `i`.
+    slab_used: std.ArrayListUnmanaged(u32) = .empty,
+    /// Index of the current shared packing slab (`std.math.maxInt(u32)` when none is active).
+    active_slab: u32 = std.math.maxInt(u32),
+
+    /// Number of low handle bits encoding the intra-slab word offset (`0 .. 8,191`).
+    pub const OFFSET_BITS: u5 = 13;
+    /// Maximum word capacity packed into a shared slab (`8,192` words = `32 KiB`).
+    pub const MAX_SHARED_SLAB_WORDS: usize = @as(usize, 1) << OFFSET_BITS;
+    /// Bitmask extracting the intra-slab word offset from a packed `u32` handle.
+    pub const OFFSET_MASK: u32 = (@as(u32, 1) << OFFSET_BITS) - 1;
+    /// Initial shared slab capacity (`512` words = `2 KiB`) keeping small `InternPool`s compact.
+    pub const INITIAL_SLAB_WORDS: usize = 512;
+
+    /// Releases all allocated `u32` slabs and metadata lists back to `allocator`.
+    pub fn deinit(self: *ExtraWordArena, allocator: std.mem.Allocator) void {
+        for (self.slabs.items) |slab| {
+            allocator.free(slab);
+        }
+        self.slabs.deinit(allocator);
+        self.slab_used.deinit(allocator);
+        self.* = undefined;
+    }
+
+    /// Resets all slab cursors to `0` while retaining every allocated slab buffer for reuse.
+    pub fn clearRetainingCapacity(self: *ExtraWordArena) void {
+        @memset(self.slab_used.items, 0);
+        self.active_slab = if (self.slabs.items.len > 0) 0 else std.math.maxInt(u32);
+    }
+
+    /// Appends `words` contiguously into a pinned slab and returns its packed `(slab << 13) | off` handle.
+    pub fn appendSlice(
+        self: *ExtraWordArena,
+        allocator: std.mem.Allocator,
+        words: []const u32,
+    ) !u32 {
+        if (words.len == 0) return 0;
+
+        if (words.len <= MAX_SHARED_SLAB_WORDS) {
+            if (self.active_slab < self.slabs.items.len) {
+                const cur_idx: usize = self.active_slab;
+                const cur_used: usize = self.slab_used.items[cur_idx];
+                const cur_cap: usize = @min(self.slabs.items[cur_idx].len, MAX_SHARED_SLAB_WORDS);
+                if (cur_used + words.len <= cur_cap) {
+                    @memcpy(self.slabs.items[cur_idx][cur_used .. cur_used + words.len], words);
+                    self.slab_used.items[cur_idx] = @intCast(cur_used + words.len);
+                    return (@as(u32, @intCast(cur_idx)) << OFFSET_BITS) | @as(u32, @intCast(cur_used));
+                }
+            }
+
+            var scan_idx: usize = if (self.active_slab < self.slabs.items.len) self.active_slab + 1 else 0;
+            while (scan_idx < self.slabs.items.len) : (scan_idx += 1) {
+                if (self.slab_used.items[scan_idx] == 0 and self.slabs.items[scan_idx].len >= words.len) {
+                    @memcpy(self.slabs.items[scan_idx][0..words.len], words);
+                    self.slab_used.items[scan_idx] = @intCast(words.len);
+                    self.active_slab = @intCast(scan_idx);
+                    return @as(u32, @intCast(scan_idx)) << OFFSET_BITS;
+                }
+            }
+
+            const doubled_prev = if (self.slabs.items.len == 0)
+                INITIAL_SLAB_WORDS
+            else
+                @min(self.slabs.items[self.slabs.items.len - 1].len *| 2, MAX_SHARED_SLAB_WORDS);
+            const slab_cap = @min(
+                MAX_SHARED_SLAB_WORDS,
+                @max(@max(INITIAL_SLAB_WORDS, doubled_prev), words.len),
+            );
+            try self.slabs.ensureUnusedCapacity(allocator, 1);
+            try self.slab_used.ensureUnusedCapacity(allocator, 1);
+            const new_slab = try allocator.alloc(u32, slab_cap);
+            @memcpy(new_slab[0..words.len], words);
+            const new_idx: u32 = @intCast(self.slabs.items.len);
+            self.slabs.appendAssumeCapacity(new_slab);
+            self.slab_used.appendAssumeCapacity(@intCast(words.len));
+            self.active_slab = new_idx;
+            return new_idx << OFFSET_BITS;
+        }
+
+        // Jumbo payload (`words.len > MAX_SHARED_SLAB_WORDS`): place at offset `0` in a dedicated slab
+        // without disturbing `self.active_slab` packing for normal signatures.
+        for (self.slabs.items, 0..) |retained_slab, scan_idx| {
+            if (self.slab_used.items[scan_idx] == 0 and retained_slab.len >= words.len) {
+                @memcpy(retained_slab[0..words.len], words);
+                self.slab_used.items[scan_idx] = @intCast(words.len);
+                return @as(u32, @intCast(scan_idx)) << OFFSET_BITS;
+            }
+        }
+        try self.slabs.ensureUnusedCapacity(allocator, 1);
+        try self.slab_used.ensureUnusedCapacity(allocator, 1);
+        const jumbo_slab = try allocator.alloc(u32, words.len);
+        @memcpy(jumbo_slab[0..words.len], words);
+        const jumbo_idx: u32 = @intCast(self.slabs.items.len);
+        self.slabs.appendAssumeCapacity(jumbo_slab);
+        self.slab_used.appendAssumeCapacity(@intCast(words.len));
+        return jumbo_idx << OFFSET_BITS;
+    }
+
+    /// Returns the initialized slab suffix starting at `handle` (`&.{}` if out of bounds).
+    pub inline fn getTailFrom(self: *const ExtraWordArena, handle: u32) []const u32 {
+        const slab_idx: usize = handle >> OFFSET_BITS;
+        const word_off: usize = handle & OFFSET_MASK;
+        if (slab_idx >= self.slabs.items.len) return &.{};
+        const used: usize = self.slab_used.items[slab_idx];
+        if (word_off > used) return &.{};
+        return self.slabs.items[slab_idx][word_off..used];
+    }
+
+    /// Returns an exact `len`-word slice starting at `handle`, or `null` when out of bounds.
+    pub inline fn getSliceOpt(self: *const ExtraWordArena, handle: u32, len: usize) ?[]const u32 {
+        if (len == 0) return &.{};
+        const tail = self.getTailFrom(handle);
+        if (len > tail.len) return null;
+        return tail[0..len];
+    }
+};
+
 /// 14-byte SoA type record (`1B tag + 1B flags + 4B hash + 4B lhs + 4B rhs = 14B` across SoA columns).
 pub const TypeNode = struct {
     /// Structural category of the type (`1` byte).
@@ -719,7 +840,7 @@ pub const SubstitutionMap = struct {
                 const subst_elems = try pool.allocator.alloc(TypeId, arity);
                 defer pool.allocator.free(subst_elems);
                 for (0..arity) |i| {
-                    const raw_elem = pool.extra.items[node.lhs + i];
+                    const raw_elem = pool.getTupleElements(ty)[i];
                     subst_elems[i] = try self.applyBounded(
                         pool,
                         TypeId.fromInt(raw_elem),
@@ -5491,8 +5612,8 @@ pub const InternPool = struct {
     allocator: std.mem.Allocator,
     /// 14-byte zero-padding SoA `TypeNode` table indexed by `TypeId.toU32()`.
     nodes: std.MultiArrayList(TypeNode) = .empty,
-    /// Flat `u32` payload trail storing tuple elements, function parameter lists, and refinement bounds.
-    extra: std.ArrayListUnmanaged(u32) = .empty,
+    /// Pinned `u32` slab arena storing tuple elements, function parameter lists, and refinement bounds.
+    extra: ExtraWordArena = .{},
     /// Map from 32-bit structural hash to candidate `TypeId` bucket for $O(1)$ deduplication.
     dedup_buckets: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(TypeId)) = .empty,
     /// Explicit backing integer `TypeId` (`enum Name: BackingInt`) keyed by nominal `enum_ty.toU32()` (`ADR-22D`).
@@ -5789,24 +5910,23 @@ pub const InternPool = struct {
                 const cand = self.getNode(cand_id);
                 if (cand.tag == tag and
                     @as(u8, @bitCast(cand.flags.structuralIdentityFlags())) == @as(u8, @bitCast(id_flags)) and
-                    cand.rhs == rhs and
-                    cand.lhs + extra_slice.len <= self.extra.items.len)
+                    cand.rhs == rhs)
                 {
-                    const existing_slice = self.extra.items[cand.lhs .. cand.lhs + extra_slice.len];
-                    if (std.mem.eql(u32, existing_slice, extra_slice)) {
-                        if (tag != .struct_ty and tag != .enum_ty and tag != .union_ty and
-                            tag != .bit_field_ty and tag != .trait_ty)
-                        {
-                            self.nodes.items(.flags)[cand_id.toU32()] = flags;
+                    if (self.extra.getSliceOpt(cand.lhs, extra_slice.len)) |existing_slice| {
+                        if (std.mem.eql(u32, existing_slice, extra_slice)) {
+                            if (tag != .struct_ty and tag != .enum_ty and tag != .union_ty and
+                                tag != .bit_field_ty and tag != .trait_ty)
+                            {
+                                self.nodes.items(.flags)[cand_id.toU32()] = flags;
+                            }
+                            return cand_id;
                         }
-                        return cand_id;
                     }
                 }
             }
         }
 
-        const extra_start: u32 = @intCast(self.extra.items.len);
-        try self.extra.appendSlice(self.allocator, extra_slice);
+        const extra_start = try self.extra.appendSlice(self.allocator, extra_slice);
 
         const new_id = TypeId.fromInt(@intCast(self.nodes.len));
         try self.nodes.append(self.allocator, .{
@@ -5859,11 +5979,13 @@ pub const InternPool = struct {
             const cand = self.getNode(cand_id);
             if (cand.tag == tag and
                 @as(u8, @bitCast(cand.flags.structuralIdentityFlags())) == @as(u8, @bitCast(id_flags)) and
-                cand.rhs == rhs and
-                cand.lhs + extra_slice.len <= self.extra.items.len and
-                std.mem.eql(u32, self.extra.items[cand.lhs .. cand.lhs + extra_slice.len], extra_slice))
+                cand.rhs == rhs)
             {
-                return cand_id;
+                if (self.extra.getSliceOpt(cand.lhs, extra_slice.len)) |existing_slice| {
+                    if (std.mem.eql(u32, existing_slice, extra_slice)) {
+                        return cand_id;
+                    }
+                }
             }
         }
         return null;
@@ -5898,11 +6020,11 @@ pub const InternPool = struct {
                 cand.rhs == base_node.rhs and
                 (cand.lhs & GENERIC_NOMINAL_INST_MASK) == GENERIC_NOMINAL_INST_TAG)
             {
-                const start_idx: usize = cand.lhs & ~GENERIC_NOMINAL_INST_MASK;
-                if (start_idx + words_slice.len <= self.extra.items.len and
-                    std.mem.eql(u32, self.extra.items[start_idx .. start_idx + words_slice.len], words_slice))
-                {
-                    return cand_id;
+                const start_handle: u32 = cand.lhs & ~GENERIC_NOMINAL_INST_MASK;
+                if (self.extra.getSliceOpt(start_handle, words_slice.len)) |existing_slice| {
+                    if (std.mem.eql(u32, existing_slice, words_slice)) {
+                        return cand_id;
+                    }
                 }
             }
         }
@@ -6441,24 +6563,24 @@ pub const InternPool = struct {
                     cand.rhs == base_node.rhs and
                     (cand.lhs & GENERIC_NOMINAL_INST_MASK) == GENERIC_NOMINAL_INST_TAG)
                 {
-                    const start_idx: usize = cand.lhs & ~GENERIC_NOMINAL_INST_MASK;
-                    if (start_idx + extra_words.items.len <= self.extra.items.len and
-                        std.mem.eql(u32, self.extra.items[start_idx .. start_idx + extra_words.items.len], extra_words.items))
-                    {
-                        return cand_id;
+                    const start_handle: u32 = cand.lhs & ~GENERIC_NOMINAL_INST_MASK;
+                    if (self.extra.getSliceOpt(start_handle, extra_words.items.len)) |existing_slice| {
+                        if (std.mem.eql(u32, existing_slice, extra_words.items)) {
+                            return cand_id;
+                        }
                     }
                 }
             }
         }
 
-        const extra_start: u32 = @intCast(self.extra.items.len);
-        try self.extra.appendSlice(self.allocator, extra_words.items);
+        const extra_start = try self.extra.appendSlice(self.allocator, extra_words.items);
+        if ((extra_start & GENERIC_NOMINAL_INST_MASK) != 0) return error.OutOfMemory;
         const new_id = TypeId.fromInt(@intCast(self.nodes.len));
         try self.nodes.append(self.allocator, .{
             .tag = base_node.tag,
             .flags = flags,
             .hash = struct_hash,
-            .lhs = GENERIC_NOMINAL_INST_TAG | (extra_start & ~GENERIC_NOMINAL_INST_MASK),
+            .lhs = GENERIC_NOMINAL_INST_TAG | extra_start,
             .rhs = base_node.rhs,
         });
         try gop.value_ptr.append(self.allocator, new_id);
@@ -6471,11 +6593,11 @@ pub const InternPool = struct {
         if (node.tag != .struct_ty and node.tag != .enum_ty and
             node.tag != .union_ty and node.tag != .trait_ty) return &.{};
         if ((node.lhs & GENERIC_NOMINAL_INST_MASK) != GENERIC_NOMINAL_INST_TAG) return &.{};
-        const start_idx: usize = node.lhs & ~GENERIC_NOMINAL_INST_MASK;
-        if (start_idx >= self.extra.items.len) return &.{};
-        const count: usize = self.extra.items[start_idx];
-        if (start_idx + 1 + count > self.extra.items.len) return &.{};
-        return self.extra.items[start_idx + 1 .. start_idx + 1 + count];
+        const tail = self.extra.getTailFrom(node.lhs & ~GENERIC_NOMINAL_INST_MASK);
+        if (tail.len == 0) return &.{};
+        const count: usize = tail[0];
+        if (1 + count > tail.len) return &.{};
+        return tail[1 .. 1 + count];
     }
 
     /// Interns a `type New = distinct Base;` type (`distinct_ty`).
@@ -6545,8 +6667,8 @@ pub const InternPool = struct {
     /// Decodes the `RefinementBounds` of a `.refined_ty` node.
     pub fn getRefinementBounds(self: *const InternPool, refined_ty: TypeId) ?RefinementBounds {
         const node = self.getNode(refined_ty);
-        if (node.tag != .refined_ty or node.lhs + 11 > self.extra.items.len) return null;
-        const words = self.extra.items[node.lhs .. node.lhs + 11];
+        if (node.tag != .refined_ty) return null;
+        const words = self.extra.getSliceOpt(node.lhs, 11) orelse return null;
         const min_u: u128 = (@as(u128, words[2])) |
             (@as(u128, words[3]) << 32) |
             (@as(u128, words[4]) << 64) |
@@ -6594,19 +6716,19 @@ pub const InternPool = struct {
     /// Decodes a `.user_group` `TypeId` into its `UserTypeGroupView`.
     pub fn getUserGroupView(self: *const InternPool, group_ty: TypeId) ?UserTypeGroupView {
         const node = self.getNode(group_ty);
-        if (node.tag != .user_group or node.lhs + 6 > self.extra.items.len) return null;
-        const header = self.extra.items[node.lhs .. node.lhs + 6];
+        if (node.tag != .user_group) return null;
+        const tail = self.extra.getTailFrom(node.lhs);
+        if (tail.len < 6) return null;
+        const header = tail[0..6];
         const exact_len: usize = header[3];
         const tilde_len: usize = header[4];
-        const exact_start: usize = node.lhs + 6;
-        const tilde_start: usize = exact_start + exact_len;
-        if (tilde_start + tilde_len > self.extra.items.len) return null;
+        if (6 + exact_len + tilde_len > tail.len) return null;
         return .{
             .sym_idx = SymbolIndex.fromInt(header[0]),
             .prim_mask = header[1],
             .tilde_prim_mask = header[2],
-            .exact_members = self.extra.items[exact_start .. exact_start + exact_len],
-            .tilde_members = self.extra.items[tilde_start .. tilde_start + tilde_len],
+            .exact_members = tail[6 .. 6 + exact_len],
+            .tilde_members = tail[6 + exact_len .. 6 + exact_len + tilde_len],
             .has_open_capability = (header[5] & 1) != 0,
         };
     }
@@ -6823,24 +6945,26 @@ pub const InternPool = struct {
     pub fn getFnSignatureView(self: *const InternPool, fn_ty: TypeId) ?FnSignatureView {
         const node = self.getNode(fn_ty);
         if (node.tag != .fn_ty and node.tag != .closure_ty) return null;
-        if (node.lhs >= self.extra.items.len) return null;
-        const raw_hdr = self.extra.items[node.lhs];
+        const tail = self.extra.getTailFrom(node.lhs);
+        if (tail.len == 0) return null;
+        const raw_hdr = tail[0];
         const arity: usize = raw_hdr & 0xFFFF;
         const contracts: FnPtrContractMask = @bitCast(@as(u8, @truncate(raw_hdr >> 16)));
         const raw_tier: u8 = @truncate((raw_hdr >> 24) & 0x03);
-        const capture_tier: OwnershipTier = if (raw_tier <= 2) @fromBackingInt(@intCast(raw_tier)) else .copy_tier;
+        const capture_tier: OwnershipTier = if (raw_tier <= 2)
+            @fromBackingInt(@intCast(raw_tier))
+        else
+            .copy_tier;
         const has_linear_capture = ((raw_hdr >> 26) & 1) != 0;
         const is_variadic = ((raw_hdr >> 27) & 1) != 0;
         const is_c_abi = ((raw_hdr >> 28) & 1) != 0;
         const is_async = ((raw_hdr >> 29) & 1) != 0;
         const has_env_capture = ((raw_hdr >> 30) & 1) != 0;
-        const params_start: usize = node.lhs + 1;
-        const modes_start: usize = params_start + arity;
-        if (modes_start + arity > self.extra.items.len) return null;
+        if (1 + arity * 2 > tail.len) return null;
         return .{
             .ret_ty = TypeId.fromInt(node.rhs),
-            .param_types = self.extra.items[params_start .. params_start + arity],
-            .param_modes = self.extra.items[modes_start .. modes_start + arity],
+            .param_types = tail[1 .. 1 + arity],
+            .param_modes = tail[1 + arity .. 1 + arity * 2],
             .contracts = contracts,
             .capture_tier = capture_tier,
             .has_linear_capture = has_linear_capture,
@@ -6887,10 +7011,7 @@ pub const InternPool = struct {
     pub fn getTupleElements(self: *const InternPool, tuple_ty: TypeId) []const u32 {
         const node = self.getNode(tuple_ty);
         if (node.tag != .tuple_ty) return &.{};
-        const start: usize = node.lhs;
-        const count: usize = node.rhs;
-        if (start + count > self.extra.items.len) return &.{};
-        return self.extra.items[start .. start + count];
+        return self.extra.getSliceOpt(node.lhs, node.rhs) orelse &.{};
     }
 
     /// Formats `ty` into caller-provided `buf` (zero heap allocations).
@@ -13348,12 +13469,7 @@ pub const TypeChecker = struct {
                 try self.pruneCfgDisabledScopeItemsRecursive(prim_scope);
             }
         }
-        try self.resolveScopeSignaturesRecursive(mod_scope);
-        for (self.sym_table.prim_inherent_scopes) |prim_scope| {
-            if (!prim_scope.isNone() and prim_scope != mod_scope) {
-                try self.resolveScopeSignaturesRecursive(prim_scope);
-            }
-        }
+        try self.resolveScopeSignaturesRecursiveWithPhase(mod_scope, .initial_defer_impl_members);
         try self.propagateNominalFlagsFixpoint();
         if (self.ast_arena.countNodes() > 0) {
             const root_node = self.ast_arena.getNode(.root);
@@ -13363,6 +13479,12 @@ pub const TypeChecker = struct {
                     root_node.rhs.payload,
                 );
                 try self.registerImplTraitPairsInItemSlice(mod_scope, root_items);
+            }
+        }
+        try self.resolveScopeSignaturesRecursiveWithPhase(mod_scope, .deferred_impl_members_only);
+        for (self.sym_table.prim_inherent_scopes) |prim_scope| {
+            if (!prim_scope.isNone() and prim_scope != mod_scope) {
+                try self.resolveScopeSignaturesRecursiveWithPhase(prim_scope, .deferred_impl_members_only);
             }
         }
         try self.propagateNominalFlagsFixpoint();
@@ -13887,7 +14009,28 @@ pub const TypeChecker = struct {
     }
 
     /// Recursively resolves declarations in `scope_id` and its child module/type scopes.
+    /// Pass-1 signature resolution phase controlling whether `impl` members wait for `registerImplTraitPairsInItemSlice`.
+    const SignatureResolvePhase = enum(u8) {
+        /// Resolves all signatures immediately in one sweep.
+        all = 0,
+        /// Resolves nominal types, aliases, fields, traits, and top-level items while deferring `impl` members.
+        initial_defer_impl_members = 1,
+        /// Resolves only deferred `impl` members not already resolved by `registerImplTraitPairsInItemSlice`.
+        deferred_impl_members_only = 2,
+    };
+
+    /// Resolves all nominal types, aliases, fields, variants, traits, constants, and functions in `scope_id`.
     fn resolveScopeSignaturesRecursive(self: *TypeChecker, scope_id: ScopeId) anyerror!void {
+        return self.resolveScopeSignaturesRecursiveWithPhase(scope_id, .all);
+    }
+
+    /// Phase-parameterized worker for `resolveScopeSignaturesRecursive` so `impl[U] Type[U]` headers bind before member signatures.
+    fn resolveScopeSignaturesRecursiveWithPhase(
+        self: *TypeChecker,
+        scope_id: ScopeId,
+        phase: SignatureResolvePhase,
+    ) anyerror!void {
+        const scope_rec = self.sym_table.scope_arena.getScope(scope_id);
         const saved_scope = self.current_scope;
         const saved_item_sig = self.is_in_item_signature;
         self.current_scope = scope_id;
@@ -13903,110 +14046,112 @@ pub const TypeChecker = struct {
         );
         defer self.allocator.free(members_copy);
 
-        // [1] Pre-assign nominal `TypeId` handles for structs, enums, unions, bit_fields, and traits:
-        for (members_copy) |sym_idx| {
-            if (self.isSymbolCfgDisabled(sym_idx)) continue;
-            const sym = self.sym_table.getSymbol(sym_idx).*;
-            if (sym.flags.is_builtin or sym.flags.is_imported) continue;
-            if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.file_id) continue;
-            const nominal_ty: ?TypeId = if (!sym.type_id.isError())
-                switch (sym.kind) {
-                    .struct_sym, .enum_sym, .union_sym, .bit_field_sym, .trait_sym => sym.type_id,
-                    else => null,
-                }
-            else switch (sym.kind) {
-                .struct_sym => try self.pool.internNominal(
-                    .struct_ty,
-                    sym.def_id.asInt(),
-                    sym_idx,
-                    false,
-                    sym.flags.is_must_use,
-                    sym.contract_flags.is_secret,
-                ),
-                .enum_sym => try self.pool.internNominal(
-                    .enum_ty,
-                    sym.def_id.asInt(),
-                    sym_idx,
-                    !sym.contract_flags.is_linear,
-                    sym.flags.is_must_use,
-                    sym.contract_flags.is_secret,
-                ),
-                .union_sym => try self.pool.internNominal(
-                    .union_ty,
-                    sym.def_id.asInt(),
-                    sym_idx,
-                    !sym.contract_flags.is_linear,
-                    sym.flags.is_must_use,
-                    sym.contract_flags.is_secret,
-                ),
-                .bit_field_sym => blk: {
-                    var backing_ty: TypeId = .u32_ty;
-                    if (!sym.ast_node.isNone()) {
-                        const bf_ast = self.ast_arena.getNode(sym.ast_node);
-                        if (bf_ast.lhs.tag == .node) {
-                            backing_ty = try self.resolveTypeAst(NodeIndex.fromInt(bf_ast.lhs.payload));
-                            if (self.pool.getTag(backing_ty) == .tuple_ty) {
-                                const tup_elems = self.pool.getTupleElements(backing_ty);
-                                if (tup_elems.len == 1) {
-                                    backing_ty = TypeId.fromInt(tup_elems[0]);
+        if (phase != .deferred_impl_members_only) {
+            // [1] Pre-assign nominal `TypeId` handles for structs, enums, unions, bit_fields, and traits:
+            for (members_copy) |sym_idx| {
+                if (self.isSymbolCfgDisabled(sym_idx)) continue;
+                const sym = self.sym_table.getSymbol(sym_idx).*;
+                if (sym.flags.is_builtin or sym.flags.is_imported) continue;
+                if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.file_id) continue;
+                const nominal_ty: ?TypeId = if (!sym.type_id.isError())
+                    switch (sym.kind) {
+                        .struct_sym, .enum_sym, .union_sym, .bit_field_sym, .trait_sym => sym.type_id,
+                        else => null,
+                    }
+                else switch (sym.kind) {
+                    .struct_sym => try self.pool.internNominal(
+                        .struct_ty,
+                        sym.def_id.asInt(),
+                        sym_idx,
+                        false,
+                        sym.flags.is_must_use,
+                        sym.contract_flags.is_secret,
+                    ),
+                    .enum_sym => try self.pool.internNominal(
+                        .enum_ty,
+                        sym.def_id.asInt(),
+                        sym_idx,
+                        !sym.contract_flags.is_linear,
+                        sym.flags.is_must_use,
+                        sym.contract_flags.is_secret,
+                    ),
+                    .union_sym => try self.pool.internNominal(
+                        .union_ty,
+                        sym.def_id.asInt(),
+                        sym_idx,
+                        !sym.contract_flags.is_linear,
+                        sym.flags.is_must_use,
+                        sym.contract_flags.is_secret,
+                    ),
+                    .bit_field_sym => blk: {
+                        var backing_ty: TypeId = .u32_ty;
+                        if (!sym.ast_node.isNone()) {
+                            const bf_ast = self.ast_arena.getNode(sym.ast_node);
+                            if (bf_ast.lhs.tag == .node) {
+                                backing_ty = try self.resolveTypeAst(NodeIndex.fromInt(bf_ast.lhs.payload));
+                                if (self.pool.getTag(backing_ty) == .tuple_ty) {
+                                    const tup_elems = self.pool.getTupleElements(backing_ty);
+                                    if (tup_elems.len == 1) {
+                                        backing_ty = TypeId.fromInt(tup_elems[0]);
+                                    }
                                 }
                             }
                         }
-                    }
-                    break :blk try self.pool.internNominal(
-                        .bit_field_ty,
-                        backing_ty.toU32(),
+                        break :blk try self.pool.internNominal(
+                            .bit_field_ty,
+                            backing_ty.toU32(),
+                            sym_idx,
+                            true,
+                            sym.flags.is_must_use,
+                            sym.contract_flags.is_secret,
+                        );
+                    },
+                    .trait_sym => try self.pool.internNominal(
+                        .trait_ty,
+                        sym.def_id.asInt(),
                         sym_idx,
-                        true,
-                        sym.flags.is_must_use,
-                        sym.contract_flags.is_secret,
-                    );
-                },
-                .trait_sym => try self.pool.internNominal(
-                    .trait_ty,
-                    sym.def_id.asInt(),
-                    sym_idx,
-                    false,
-                    false,
-                    false,
-                ),
-                else => null,
-            };
-            if (nominal_ty) |tid| {
-                self.sym_table.getSymbolMut(sym_idx).type_id = tid;
-                try self.sym_table.type_to_symbol.put(self.allocator, tid.toU32(), sym_idx);
-                if (!sym.target_scope.isNone()) {
-                    try self.ensureSelfAliasInTargetScope(sym.target_scope, tid);
+                        false,
+                        false,
+                        false,
+                    ),
+                    else => null,
+                };
+                if (nominal_ty) |tid| {
+                    self.sym_table.getSymbolMut(sym_idx).type_id = tid;
+                    try self.sym_table.type_to_symbol.put(self.allocator, tid.toU32(), sym_idx);
+                    if (!sym.target_scope.isNone()) {
+                        try self.ensureSelfAliasInTargetScope(sym.target_scope, tid);
+                    }
                 }
             }
-        }
 
-        // [2] Resolve `type` aliases, `distinct` newtypes, `is` range refinements, and user Type Groups:
-        for (members_copy) |sym_idx| {
-            if (self.isSymbolCfgDisabled(sym_idx)) continue;
-            const sym = self.sym_table.getSymbol(sym_idx).*;
-            if (sym.flags.is_builtin or sym.flags.is_imported) continue;
-            if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.file_id) continue;
-            switch (sym.kind) {
-                .type_alias_sym, .distinct_type_sym, .refined_type_sym, .type_group_sym => {
-                    const saved_dep = self.is_in_deprecated_context;
-                    const saved_allow = self.active_allow_mask;
-                    const saved_chk = self.current_checking_sym;
-                    self.is_in_deprecated_context = saved_dep or sym.extra_flags.is_deprecated;
-                    self.active_allow_mask = saved_allow.merge(self.sym_table.getSymbolAllowMask(sym_idx));
-                    self.current_checking_sym = sym_idx;
-                    defer {
-                        self.is_in_deprecated_context = saved_dep;
-                        self.active_allow_mask = saved_allow;
-                        self.current_checking_sym = saved_chk;
-                    }
-                    const resolved_ty = try self.resolveTypeAliasSymbol(sym_idx);
-                    self.sym_table.getSymbolMut(sym_idx).type_id = resolved_ty;
-                    if (sym.kind != .type_alias_sym) {
-                        try self.sym_table.type_to_symbol.put(self.allocator, resolved_ty.toU32(), sym_idx);
-                    }
-                },
-                else => {},
+            // [2] Resolve `type` aliases, `distinct` newtypes, `is` range refinements, and user Type Groups:
+            for (members_copy) |sym_idx| {
+                if (self.isSymbolCfgDisabled(sym_idx)) continue;
+                const sym = self.sym_table.getSymbol(sym_idx).*;
+                if (sym.flags.is_builtin or sym.flags.is_imported) continue;
+                if (!sym.decl_span.file_id.isNone() and sym.decl_span.file_id != self.file_id) continue;
+                switch (sym.kind) {
+                    .type_alias_sym, .distinct_type_sym, .refined_type_sym, .type_group_sym => {
+                        const saved_dep = self.is_in_deprecated_context;
+                        const saved_allow = self.active_allow_mask;
+                        const saved_chk = self.current_checking_sym;
+                        self.is_in_deprecated_context = saved_dep or sym.extra_flags.is_deprecated;
+                        self.active_allow_mask = saved_allow.merge(self.sym_table.getSymbolAllowMask(sym_idx));
+                        self.current_checking_sym = sym_idx;
+                        defer {
+                            self.is_in_deprecated_context = saved_dep;
+                            self.active_allow_mask = saved_allow;
+                            self.current_checking_sym = saved_chk;
+                        }
+                        const resolved_ty = try self.resolveTypeAliasSymbol(sym_idx);
+                        self.sym_table.getSymbolMut(sym_idx).type_id = resolved_ty;
+                        if (sym.kind != .type_alias_sym) {
+                            try self.sym_table.type_to_symbol.put(self.allocator, resolved_ty.toU32(), sym_idx);
+                        }
+                    },
+                    else => {},
+                }
             }
         }
 
@@ -14032,39 +14177,51 @@ pub const TypeChecker = struct {
                     if (!sym.target_scope.isNone() and
                         self.sym_table.scope_arena.getScope(sym.target_scope).file_id == self.file_id)
                     {
-                        try self.resolveScopeSignaturesRecursive(sym.target_scope);
+                        try self.resolveScopeSignaturesRecursiveWithPhase(sym.target_scope, phase);
                     }
                 },
                 .struct_sym, .union_sym, .bit_field_sym => {
-                    try self.resolveStructOrBitFieldFields(sym_idx);
-                    self.stampNominalSerdeSkipFlags(sym_idx);
-                    if (sym.derive_mask.hasAny()) {
-                        try self.registerDerivedTraitHeaders(sym_idx);
+                    if (phase != .deferred_impl_members_only) {
+                        try self.resolveStructOrBitFieldFields(sym_idx);
+                        self.stampNominalSerdeSkipFlags(sym_idx);
+                        if (sym.derive_mask.hasAny()) {
+                            try self.registerDerivedTraitHeaders(sym_idx);
+                        }
                     }
                     if (!sym.target_scope.isNone()) {
-                        try self.resolveScopeSignaturesRecursive(sym.target_scope);
+                        try self.resolveScopeSignaturesRecursiveWithPhase(sym.target_scope, phase);
                     }
                 },
                 .enum_sym => {
-                    try self.resolveEnumVariantPayloads(sym_idx);
-                    self.stampNominalSerdeSkipFlags(sym_idx);
-                    if (sym.derive_mask.hasAny()) {
-                        try self.registerDerivedTraitHeaders(sym_idx);
+                    if (phase != .deferred_impl_members_only) {
+                        try self.resolveEnumVariantPayloads(sym_idx);
+                        self.stampNominalSerdeSkipFlags(sym_idx);
+                        if (sym.derive_mask.hasAny()) {
+                            try self.registerDerivedTraitHeaders(sym_idx);
+                        }
                     }
                     if (!sym.target_scope.isNone()) {
-                        try self.resolveScopeSignaturesRecursive(sym.target_scope);
+                        try self.resolveScopeSignaturesRecursiveWithPhase(sym.target_scope, phase);
                     }
                 },
                 .trait_sym => {
-                    try self.resolveTraitHeader(sym_idx);
-                    if (!sym.target_scope.isNone()) {
-                        try self.resolveScopeSignaturesRecursive(sym.target_scope);
+                    if (phase != .deferred_impl_members_only) {
+                        try self.resolveTraitHeader(sym_idx);
+                        if (!sym.target_scope.isNone()) {
+                            try self.resolveScopeSignaturesRecursiveWithPhase(sym.target_scope, phase);
+                        }
                     }
                 },
                 .const_sym => {
+                    const is_impl_member_in_nominal = scope_rec.kind == .nominal_type_scope and
+                        (scope_rec.owner_def_id.isNone() or
+                            (!sym.owner_def_id.isNone() and sym.owner_def_id != scope_rec.owner_def_id));
+                    if (phase == .initial_defer_impl_members and is_impl_member_in_nominal) continue;
+                    if (phase == .deferred_impl_members_only and !is_impl_member_in_nominal) continue;
                     try self.ensureConstSymbolResolved(sym_idx);
                 },
                 .extern_static_sym => {
+                    if (phase == .deferred_impl_members_only) continue;
                     if (!sym.ast_node.isNone()) {
                         const static_node = self.ast_arena.getNode(sym.ast_node);
                         const static_ty: TypeId = if (static_node.lhs.tag == .node)
@@ -14095,6 +14252,11 @@ pub const TypeChecker = struct {
                     }
                 },
                 .fn_sym => {
+                    const is_impl_member_in_nominal = scope_rec.kind == .nominal_type_scope and
+                        (scope_rec.owner_def_id.isNone() or
+                            (!sym.owner_def_id.isNone() and sym.owner_def_id != scope_rec.owner_def_id));
+                    if (phase == .initial_defer_impl_members and is_impl_member_in_nominal) continue;
+                    if (phase == .deferred_impl_members_only and !is_impl_member_in_nominal) continue;
                     try self.resolveFnSignatureSymbol(sym_idx);
                 },
                 else => {},
@@ -23347,9 +23509,13 @@ pub const TypeChecker = struct {
         var eval_scope = sym.scope_id;
         if (self.impl_member_self_ty.get(const_sym_idx.asInt())) |explicit_self_ty| {
             if (!explicit_self_ty.isError()) {
+                const const_bridge_parent = if (self.impl_member_hdr_scope.get(const_sym_idx.asInt())) |hdr_sc|
+                    (if (!hdr_sc.isNone()) hdr_sc else sym.scope_id)
+                else
+                    sym.scope_id;
                 eval_scope = try self.sym_table.scope_arena.allocScope(
                     .impl_scope,
-                    sym.scope_id,
+                    const_bridge_parent,
                     sym.owner_def_id,
                     self.file_id,
                     .{},
@@ -23473,9 +23639,16 @@ pub const TypeChecker = struct {
                 }
             }
             const local_mod_scope = local_mod_opt orelse fn_sym.scope_id;
+            const hdr_parent_scope = if (explicit_impl_self != null)
+                if (self.impl_member_hdr_scope.get(fn_sym_idx.asInt())) |hdr_sc|
+                    (if (!hdr_sc.isNone()) hdr_sc else local_mod_scope)
+                else
+                    local_mod_scope
+            else
+                local_mod_scope;
             const bridge_scope = try self.sym_table.scope_arena.allocScope(
                 .impl_scope,
-                local_mod_scope,
+                hdr_parent_scope,
                 fn_sym.owner_def_id,
                 self.file_id,
                 .{},
@@ -23483,27 +23656,6 @@ pub const TypeChecker = struct {
             if (explicit_impl_self) |self_ty| {
                 if (!self_ty.isError()) {
                     try self.ensureSelfAliasInTargetScope(bridge_scope, self_ty);
-                }
-                if (self.impl_member_hdr_scope.get(fn_sym_idx.asInt())) |hdr_sc| {
-                    if (!hdr_sc.isNone()) {
-                        for (self.sym_table.getScopeMembers(hdr_sc)) |hdr_mem_idx| {
-                            const hdr_mem = self.sym_table.getSymbol(hdr_mem_idx).*;
-                            if (hdr_mem.kind == .type_param_sym or hdr_mem.kind == .const_param_sym) {
-                                if (hdr_mem.kind != .const_param_sym and hdr_mem.type_id.isError()) continue;
-                                _ = try self.sym_table.defineSymbol(.{
-                                    .name = hdr_mem.name,
-                                    .name_text = hdr_mem.name_text,
-                                    .kind = hdr_mem.kind,
-                                    .namespace = hdr_mem.namespace,
-                                    .visibility = .private,
-                                    .flags = .{ .is_used = true, .is_builtin = true },
-                                    .sym_extra_flags = hdr_mem.sym_extra_flags,
-                                    .scope_id = bridge_scope,
-                                    .type_id = hdr_mem.type_id,
-                                }, null);
-                            }
-                        }
-                    }
                 }
             } else if (!fn_sym.scope_id.isNone()) {
                 for (self.sym_table.getScopeMembers(fn_sym.scope_id)) |owner_mem_idx| {
@@ -24755,6 +24907,10 @@ pub const TypeChecker = struct {
         else
             try self.pool.internTypeParam(bound_ty, name_sym);
 
+        const scope_owner_def = if (!fn_scope.isNone() and fn_scope.asInt() < self.sym_table.scope_arena.countScopes())
+            self.sym_table.scope_arena.getScope(fn_scope).owner_def_id
+        else
+            DefId.NONE;
         _ = try self.sym_table.defineSymbol(.{
             .name = name_sym,
             .name_text = self.interner.get(name_sym),
@@ -24764,6 +24920,8 @@ pub const TypeChecker = struct {
             .flags = .{ .is_used = true },
             .sym_extra_flags = .{ .has_explicit_bound = !is_const_param and has_explicit_bound },
             .scope_id = fn_scope,
+            .owner_def_id = scope_owner_def,
+            .cst_node = CstNodeIndex.fromInt(@intCast(cst_start)),
             .decl_span = self.token_buffer.getTokenSpan(self.file_id, name_tok),
             .type_id = param_ty,
         }, self.diagnostic_sink);
@@ -40056,6 +40214,7 @@ pub const TypeChecker = struct {
                         .ident_expr,
                         .reified_type,
                         .self_val,
+                        .named_arg,
                         .named_type,
                         .prim_type,
                         .int_lit,
@@ -45248,9 +45407,9 @@ pub const TypeChecker = struct {
                             try self.ensureConstSymbolResolved(sym_idx);
                         }
                         if (sym.kind == .enum_variant_sym) {
-                        return self.synthEnumVariantValueType(target_idx, .none);
-                    }
-                    return self.sym_table.getSymbol(target_idx).type_id;
+                            return self.synthEnumVariantValueType(target_idx, .none);
+                        }
+                        return self.sym_table.getSymbol(target_idx).type_id;
                     },
                     .private_error => |priv_idx| {
                         if (self.diagnostic_sink) |sink| {
@@ -48125,7 +48284,7 @@ pub const TypeChecker = struct {
                     defer if (cooked_field) |bytes| self.allocator.free(bytes);
                     const field_name = dr24_field orelse cooked_field orelse
                         (if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "");
-                if ((target_node.tag == .slice_ty or target_node.tag == .array_ty or target_ty == .str_ty) and
+                    if ((target_node.tag == .slice_ty or target_node.tag == .array_ty or target_ty == .str_ty) and
                         std.mem.eql(u8, field_name, "len"))
                     {
                         return self.recordNodeType(callee_id, .usize_ty);
@@ -50608,7 +50767,7 @@ pub const TypeChecker = struct {
                 } else if (sym.kind == .const_sym) {
                     if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
                         if (disc_val >= 0 and disc_val <= 4) {
-                            resolved_order = @enumFromInt(@as(u8, @intCast(disc_val)));
+                            resolved_order = @fromBackingInt(@intCast(@as(u8, @intCast(disc_val))));
                         }
                     }
                 } else if (!sym.flags.is_comptime) {
@@ -50622,7 +50781,7 @@ pub const TypeChecker = struct {
                 }
             } else if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
                 if (disc_val >= 0 and disc_val <= 4) {
-                    resolved_order = @enumFromInt(@as(u8, @intCast(disc_val)));
+                    resolved_order = @fromBackingInt(@intCast(@as(u8, @intCast(disc_val))));
                 }
             }
         }
@@ -57920,11 +58079,10 @@ pub const TypeChecker = struct {
             ),
             .tuple_ty => blk_tup: {
                 if (exp_node.rhs != act_node.rhs or exp_node.rhs == 0) break :blk_tup null;
-                const arity: usize = exp_node.rhs;
-                for (
-                    self.pool.extra.items[exp_node.lhs .. exp_node.lhs + arity],
-                    self.pool.extra.items[act_node.lhs .. act_node.lhs + arity],
-                ) |exp_el, act_el| {
+                const exp_elems = self.pool.getTupleElements(exp_ty);
+                const act_elems = self.pool.getTupleElements(act_ty);
+                if (exp_elems.len != act_elems.len) break :blk_tup null;
+                for (exp_elems, act_elems) |exp_el, act_el| {
                     if (self.findCrossMajorNominalPairBounded(
                         TypeId.fromInt(exp_el),
                         TypeId.fromInt(act_el),

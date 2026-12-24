@@ -9517,6 +9517,83 @@ fn collectTypedClosureFatArrowFixes(
     }
 }
 
+/// Returns `true` when `trimmed` is a 1-level `PascalCase` `Type.Variant` or `Type.{VarA, VarB}` projection (`DR-33`).
+fn isOneLevelEnumVariantProjection(trimmed: []const u8) bool {
+    const dot_pos = std.mem.indexOfScalar(u8, trimmed, '.') orelse return false;
+    const head = std.mem.trim(u8, trimmed[0..dot_pos], " \t");
+    if (head.len == 0 or !std.ascii.isUpper(head[0])) return false;
+    for (head) |ch_byte| {
+        if (!std.ascii.isAlphanumeric(ch_byte) and ch_byte != '_') return false;
+    }
+
+    const after_dot = std.mem.trimStart(u8, trimmed[dot_pos + 1 ..], " \t\r\n");
+    if (after_dot.len == 0) return false;
+
+    if (after_dot[0] == '{') {
+        if (after_dot[after_dot.len - 1] != '}') return false;
+        const inner = after_dot[1 .. after_dot.len - 1];
+        if (std.mem.indexOfAny(u8, inner, "/{}") != null) return false;
+        var saw_variant = false;
+        var comma_iter = std.mem.splitScalar(u8, inner, ',');
+        while (comma_iter.next()) |raw_var| {
+            var var_part = std.mem.trim(u8, raw_var, " \t\r\n");
+            if (var_part.len == 0) continue;
+            if (var_part[0] == '.') {
+                var_part = std.mem.trimStart(u8, var_part[1..], " \t");
+            }
+            if (var_part.len == 0 or !std.ascii.isUpper(var_part[0])) return false;
+            if (std.mem.indexOfScalar(u8, var_part, '.') != null) return false;
+            saw_variant = true;
+        }
+        return saw_variant;
+    }
+
+    if (std.mem.indexOfAny(u8, after_dot, "./{}") != null) return false;
+    return std.ascii.isUpper(after_dot[0]);
+}
+
+/// Normalizes a 1-level `Type.{.VarA, .VarB}` / `Type.{Var}` projection to canonical `DR-33` `Type.{VarA, VarB}` / `Type.Var`.
+fn normalizeOneLevelEnumVariantProjectionAlloc(
+    allocator: std.mem.Allocator,
+    trimmed: []const u8,
+) ![]u8 {
+    const dot_pos = std.mem.indexOfScalar(u8, trimmed, '.') orelse return allocator.dupe(u8, trimmed);
+    const head = std.mem.trim(u8, trimmed[0..dot_pos], " \t");
+    const after_dot = std.mem.trimStart(u8, trimmed[dot_pos + 1 ..], " \t\r\n");
+    if (after_dot.len == 0 or after_dot[0] != '{' or after_dot[after_dot.len - 1] != '}') {
+        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ head, after_dot });
+    }
+
+    var variants: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer variants.deinit(allocator);
+    var comma_iter = std.mem.splitScalar(u8, after_dot[1 .. after_dot.len - 1], ',');
+    while (comma_iter.next()) |raw_var| {
+        var var_part = std.mem.trim(u8, raw_var, " \t\r\n");
+        if (var_part.len == 0) continue;
+        if (var_part[0] == '.') {
+            var_part = std.mem.trimStart(u8, var_part[1..], " \t");
+        }
+        if (var_part.len > 0) {
+            try variants.append(allocator, var_part);
+        }
+    }
+
+    if (variants.items.len == 1) {
+        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ head, variants.items[0] });
+    }
+
+    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+    try out_buf.appendSlice(allocator, head);
+    try out_buf.appendSlice(allocator, ".{");
+    for (variants.items, 0..) |var_str, idx| {
+        if (idx > 0) try out_buf.appendSlice(allocator, ", ");
+        try out_buf.appendSlice(allocator, var_str);
+    }
+    try out_buf.append(allocator, '}');
+    return out_buf.toOwnedSlice(allocator);
+}
+
 /// Recursively flattens a multi-module `use` tree interior into `(mod_suffix, sym_tail)` leaf import lines (`UR-30-03`).
 fn flattenLegacyUseBraceTreeAlloc(
     allocator: std.mem.Allocator,
@@ -9535,6 +9612,11 @@ fn flattenLegacyUseBraceTreeAlloc(
     var has_nested_submod = false;
     var direct_syms: std.ArrayListUnmanaged([]const u8) = .empty;
     defer direct_syms.deinit(allocator);
+    var owned_norm_syms: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_norm_syms.items) |owned_s| allocator.free(owned_s);
+        owned_norm_syms.deinit(allocator);
+    }
 
     for (elems.items) |elem| {
         const trimmed = std.mem.trim(u8, elem, " \t\r\n");
@@ -9555,22 +9637,13 @@ fn flattenLegacyUseBraceTreeAlloc(
             }
         }
 
-        // Distinguish valid 1-level `Type.{.VarA, .VarB}` (variants start with `.` after `{` and `Type` is PascalCase)
+        // Distinguish valid 1-level `Type.Variant` / `Type.{VarA, VarB}` (`Type` is `PascalCase`)
         // from multi-module nested paths (`io.Reader`, `fs.{File, open}`, `io/Reader`):
-        const is_enum_variant_tree = blk_enum_tree: {
-            const brace_pos = std.mem.indexOfScalar(u8, trimmed, '{') orelse break :blk_enum_tree false;
-            if (brace_pos < 2 or trimmed[brace_pos - 1] != '.') break :blk_enum_tree false;
-            const head = std.mem.trim(u8, trimmed[0 .. brace_pos - 1], " \t");
-            if (head.len == 0 or !std.ascii.isUpper(head[0]) or
-                std.mem.indexOfAny(u8, head, "./") != null)
-            {
-                break :blk_enum_tree false;
-            }
-            const after_brace = std.mem.trimStart(u8, trimmed[brace_pos + 1 ..], " \t\r\n");
-            break :blk_enum_tree after_brace.len > 0 and after_brace[0] == '.';
-        };
-
-        if (!is_enum_variant_tree and (std.mem.indexOfAny(u8, trimmed, "./{") != null)) {
+        if (isOneLevelEnumVariantProjection(trimmed)) {
+            const norm_proj = try normalizeOneLevelEnumVariantProjectionAlloc(allocator, trimmed);
+            try owned_norm_syms.append(allocator, norm_proj);
+            try direct_syms.append(allocator, norm_proj);
+        } else if (std.mem.indexOfAny(u8, trimmed, "./{") != null) {
             has_nested_submod = true;
         } else {
             try direct_syms.append(allocator, trimmed);
@@ -9587,8 +9660,16 @@ fn flattenLegacyUseBraceTreeAlloc(
         }
         break :blk_leaf base_mod_prefix[last_sep..];
     };
+    const is_reserved_async_leaf = std.mem.eql(u8, default_leaf, "async");
     const non_identity_alias: ?[]const u8 = if (self_alias) |al_str|
-        (if (!std.mem.eql(u8, al_str, default_leaf)) al_str else null)
+        (if (is_reserved_async_leaf and std.mem.eql(u8, al_str, "async"))
+            "async_mod"
+        else if (!is_reserved_async_leaf and std.mem.eql(u8, al_str, default_leaf))
+            null
+        else
+            al_str)
+    else if (has_self_entry and is_reserved_async_leaf)
+        "async_mod"
     else
         null;
 
@@ -9652,19 +9733,11 @@ fn flattenLegacyUseBraceTreeAlloc(
         {
             continue;
         }
+        // Skip valid 1-level `Type.Var` / `Type.{VarA, VarB}` projections already emitted in `direct_syms`:
+        if (isOneLevelEnumVariantProjection(trimmed)) continue;
+
         const brace_opt = std.mem.indexOfScalar(u8, trimmed, '{');
         if (brace_opt) |b_pos| {
-            // Skip valid 1-level `Type.{.Var}` already emitted in `direct_syms`:
-            if (b_pos >= 2 and trimmed[b_pos - 1] == '.') {
-                const head = std.mem.trim(u8, trimmed[0 .. b_pos - 1], " \t");
-                const after_b = std.mem.trimStart(u8, trimmed[b_pos + 1 ..], " \t\r\n");
-                if (head.len > 0 and std.ascii.isUpper(head[0]) and
-                    std.mem.indexOfAny(u8, head, "./") == null and
-                    after_b.len > 0 and after_b[0] == '.')
-                {
-                    continue;
-                }
-            }
             if (trimmed[trimmed.len - 1] != '}') continue;
             const sub_prefix_raw = std.mem.trimEnd(u8, trimmed[0..b_pos], " \t./");
             var sub_norm = try allocator.alloc(u8, sub_prefix_raw.len);
@@ -9739,7 +9812,7 @@ fn flattenLegacyUseBraceTreeAlloc(
     return true;
 }
 
-/// Collects `UR-30-03` fixes rewriting `{self, …}` to `as <alias>.{…}` and flattening multi-module nested `use` trees (`E0253`).
+/// Collects `UR-30-03` fixes rewriting `{self, …}` to `[as <alias>] & .{…}` and flattening multi-module nested `use` trees (`E0253`).
 fn collectUseSelfAliasAndFlatTreesFixes(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -10925,7 +10998,7 @@ fn collectUnrollPipelineOperatorFixes(
         const lhs_last_rec = tok_buf.getToken(TokenIndex.fromInt(ti - 1));
         var acc = try allocator.dupe(
             u8,
-            std.mem.trim(u8, source[lhs_first_rec.byte_offset .. lhs_last_rec.byte_offset +| lhs_last_rec.byte_len], " \t\r\n"),
+            std.mem.trim(u8, source[lhs_first_rec.byte_offset..lhs_last_rec.byte_offset +| lhs_last_rec.byte_len], " \t\r\n"),
         );
         defer allocator.free(acc);
 
@@ -14540,8 +14613,7 @@ fn collectCanonicalImportLocalityAndBarrelsTier3Fixes(
             (sym_dot_tok.asInt() + 2 == sp.last_tok.asInt() or
                 (sym_dot_tok.asInt() + 4 == sp.last_tok.asInt() and
                     tok_buf.getToken(TokenIndex.fromInt(sym_dot_tok.asInt() + 2)).kind == .kw_as));
-        if (is_single_barrel_sym)
-        {
+        if (is_single_barrel_sym) {
             const sym_tok = TokenIndex.fromInt(sym_dot_tok.asInt() + 1);
             const sym_rec = tok_buf.getToken(sym_tok);
             if (sym_rec.kind == .ident or sym_rec.kind == .type_ident or sym_rec.kind == .const_ident) {
