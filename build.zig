@@ -400,6 +400,35 @@ fn configureLlvmBridgeForModule(
     }
 }
 
+/// Compiles and runs `tools/gen_llm_guide_deflate.zig` to produce the build-time `llm_guide.deflate` asset.
+fn buildEmbeddedLlmGuideDeflate(builder: *std.Build) std.Build.LazyPath {
+    const deflate_tool_mod = builder.createModule(.{
+        .root_source_file = builder.path("tools/gen_llm_guide_deflate.zig"),
+        .target = builder.graph.host,
+        .optimize = .safe,
+    });
+    const deflate_tool_exe = builder.addExecutable(.{
+        .name = "gen_llm_guide_deflate",
+        .root_module = deflate_tool_mod,
+    });
+    const run_deflate = builder.addRunArtifact(deflate_tool_exe);
+    run_deflate.addFileArg(builder.path("docs/llm_guide.md"));
+    return run_deflate.addOutputFileArg("llm_guide.deflate");
+}
+
+/// Wires shared build options, embedded raw-DEFLATE assets, and optional LLVM bridge into a `corex` `root.zig` module.
+fn configureCorexRootModule(
+    builder: *std.Build,
+    mod: *std.Build.Module,
+    build_options: *std.Build.Step.Options,
+    llm_guide_deflate: std.Build.LazyPath,
+    llvm_prefix_opt: ?[]const u8,
+) void {
+    mod.addOptions("build_options", build_options);
+    mod.addAnonymousImport("llm_guide.deflate", .{ .root_source_file = llm_guide_deflate });
+    configureLlvmBridgeForModule(builder, mod, llvm_prefix_opt);
+}
+
 /// Unlocks running Windows `corex.exe` images (e.g., an active VS Code `corex lsp` daemon) via atomic
 /// `.old` rename + unlocked inode copy so `InstallArtifact` never fails with Win32 `AccessDenied`.
 fn unlockRunningWindowsToolchainBinaries(io: std.Io) void {
@@ -470,6 +499,7 @@ pub fn build(builder: *std.Build) void {
 
     const build_options = builder.addOptions();
     build_options.addOption(bool, "has_llvm_cpp_bridge", llvm_prefix_opt != null);
+    const llm_guide_deflate = buildEmbeddedLlmGuideDeflate(builder);
 
     // [1] Define the canonical `corex` Stage 0 library module rooted at `stage0/src/root.zig`:
     const corex_mod = builder.addModule("corex", .{
@@ -477,8 +507,7 @@ pub fn build(builder: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    corex_mod.addOptions("build_options", build_options);
-    configureLlvmBridgeForModule(builder, corex_mod, llvm_prefix_opt);
+    configureCorexRootModule(builder, corex_mod, build_options, llm_guide_deflate, llvm_prefix_opt);
 
     // [2] Build the `corex` CLI executable and install into `build/stage0/` and `zig-out/bin/`:
     const exe_mod = builder.createModule(.{
@@ -545,8 +574,7 @@ pub fn build(builder: *std.Build) void {
             .target = target,
             .optimize = fast_test_optimize,
         });
-        created_mod.addOptions("build_options", build_options);
-        configureLlvmBridgeForModule(builder, created_mod, llvm_prefix_opt);
+        configureCorexRootModule(builder, created_mod, build_options, llm_guide_deflate, llvm_prefix_opt);
         break :blk_fast created_mod;
     };
     const fast_test_mod = builder.createModule(.{
@@ -562,10 +590,19 @@ pub fn build(builder: *std.Build) void {
         .root_module = fast_test_mod,
         .filters = ext_test_filters,
     });
-    builder.step(
+    const test_fast_step = builder.step(
         "test-fast",
         "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 16 heavy fuzzers)",
-    ).dependOn(&builder.addRunArtifact(fast_tests).step);
+    );
+    if (test_file_opt == null and test_filter_opt != null) {
+        const fast_root_unit_tests = builder.addTest(.{
+            .name = "corex-stage0-unit-fast",
+            .root_module = fast_corex_mod,
+            .filters = test_filters,
+        });
+        test_fast_step.dependOn(&builder.addRunArtifact(fast_root_unit_tests).step);
+    }
+    test_fast_step.dependOn(&builder.addRunArtifact(fast_tests).step);
 
     // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`; omit COFF `-fstrip` on Windows):
     const bench_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
@@ -579,8 +616,7 @@ pub fn build(builder: *std.Build) void {
             .optimize = bench_optimize,
             .strip = !is_windows_target,
         });
-        created_bench_mod.addOptions("build_options", build_options);
-        configureLlvmBridgeForModule(builder, created_bench_mod, llvm_prefix_opt);
+        configureCorexRootModule(builder, created_bench_mod, build_options, llm_guide_deflate, llvm_prefix_opt);
         break :blk_bench created_bench_mod;
     };
     const bench0_exe_mod = builder.createModule(.{

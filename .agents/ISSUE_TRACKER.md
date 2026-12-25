@@ -19,7 +19,7 @@ Tracks **Tier-2 (cross-cutting non-blocking)** and **Tier-3 (phase-blocking)** b
 
 | ID | Subsystem | Summary & Root Cause | Planned Fix & Verification |
 | :--- | :--- | :--- | :--- |
-| – | – | *No open escalated or staged issues.* | – |
+| `ISS-014` | `stage0/src/*.zig` (`corex-stage0-unit`) | `49 / 321` inline `test` blocks inside pre-`Phase 11.4d` Stage 0 modules (`parser`, `fmt_engine`, `doc_check`, `check_audit`, `lsp_server`, `symbol_resolver`, `type_system`, `hir`, `mir`, `mir_sast`, `mir_vm`, `mir_opt`, `codegen_c`, `codegen_llvm`, `diff_oracle`) retain pre-`Phase 11.4b`/`11.4c` `.cx` test snippets (`SW-033` implicit braced tail returns `E0401`, `ADR-31A` `u64 as i32` `E0451`, and `DR-33` `fmt` layout) because `zig build test-fast` runs canonical `tests/test_runner_fast.zig` (`100%` updated across Phases 11.4a–11.4d; `100%` of `Phase 11.4d` inline tests also pass). | Ask user whether to modernize those 49 inline `.cx` test snippets across `stage0/src/*.zig` in a dedicated cleanup pass and enable `corex-stage0-unit-fast` unconditionally, or leave them until `stage0/` is retired in `Phase 12.7b`. |
 
 ---
 

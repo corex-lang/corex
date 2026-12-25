@@ -984,7 +984,7 @@ pub fn tryBuildLiteralEscapeHover(
 
 // ---------------------------------------- TESTS ----------------------------------------
 
-test "unicode_escape_hover: printable, dot/asterisk, space, control, confusable, byte, and raw-string guards" {
+test "test_unicode_escape_hover_printable_dot_asterisk_space_control_confusable_byte_and_raw_guards" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();

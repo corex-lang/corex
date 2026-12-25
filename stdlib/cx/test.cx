@@ -182,6 +182,18 @@ pub(super) struct TestHarnessSlab {
     pub(super) ever_hit_edges: usize,
     /| Active `*mut opaque` (`*mut sim.SimWorld`) bound during `sim.run_with_seed` (`null` outside `--sim`).
     pub(super) active_sim_world: *mut opaque,
+    /| Pointer to active test item UTF-8 name bytes (`null` when idle).
+    pub(super) active_test_ptr: *u8,
+    /| Byte length of `active_test_ptr`.
+    pub(super) active_test_len: usize,
+    /| Pointer to active fuzz or property candidate bytes (`null` outside `fuzz`/`prop` execution).
+    pub(super) active_fuzz_ptr: *u8,
+    /| Byte length of `active_fuzz_ptr`.
+    pub(super) active_fuzz_len: usize,
+    /| 1-based candidate evaluation counter for the active fuzz or property target.
+    pub(super) active_fuzz_runs: u64,
+    /| Active 64-bit deterministic `SimWorld` or `fuzz`/`prop` PRNG seed.
+    pub(super) active_seed: u64,
     /| Count of passed test items recorded by `run_*` runner hooks.
     pub(super) passed_tests: u32,
     /| Count of failed test items recorded by `run_*` runner hooks.
@@ -198,8 +210,14 @@ pub(super) struct TestHarnessSlab {
     pub(super) atexit_registered: u8,
     /| `true` once `dump_sancov_at_exit` has flushed telemetry or `.sancov` output in this process.
     pub(super) has_dumped_sancov: bool,
+    /| Active execution mode (`0` = `unit`, `1` = `sim`, `2` = `fuzz`/`prop`).
+    pub(super) active_mode: u8,
+    /| Cached `COREX_TEST_FORMAT` probe state (`0` = unprobed, `1` = pretty, `2` = `ndjson`/`json`).
+    pub(super) ndjson_format_state: u8,
+    /| `true` once a structured `\x1ECX_TEST_EVT` failure event has been emitted for the active test.
+    pub(super) has_emitted_fail_evt: bool,
     /| Reserved alignment padding (`0`).
-    _pad: [u8; 6],
+    _pad: [u8; 3],
     /| Bounded table of disjoint `__sancov_cntrs` section spans across DSOs and translation units.
     pub(super) cntrs_spans: [SancovCntrSpan; 64],
     /| Bounded table of disjoint `__sancov_pcs` section spans across DSOs and translation units.
@@ -253,6 +271,24 @@ pub(super) const HEX_DIGITS_LOWER: [u8; 16] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
     b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
 ];
+
+/| Active test execution mode tag for normal unit tests (`0`).
+const TEST_MODE_UNIT: u8 = 0_u8;
+
+/| Active test execution mode tag for `SimWorld` (`--sim`) runs (`1`).
+const TEST_MODE_SIM: u8 = 1_u8;
+
+/| Active test execution mode tag for graybox `--fuzz` and `@derive(Arbitrary)` property runs (`2`).
+const TEST_MODE_FUZZ: u8 = 2_u8;
+
+/| Maximum fuzz candidate bytes encoded inline inside `fuzz_fail` IPC `"input_hex"` payloads (`4,096`).
+const MAX_IPC_FUZZ_HEX_BYTES: usize = 4_096_usize;
+
+/| Maximum decoded replay bytes accepted from `COREX_FUZZ_INPUT_HEX` (`65,536`).
+const MAX_FUZZ_REPLAY_BYTES: usize = 65_536_usize;
+
+/| Maximum hexadecimal character length accepted in `COREX_FUZZ_INPUT_HEX` (`131,072`).
+const MAX_FUZZ_REPLAY_HEX_CHARS: usize = MAX_FUZZ_REPLAY_BYTES * 2_usize;
 
 comptime {
     @compile_assert(
@@ -312,7 +348,9 @@ pub(super) fn deref_initialized_slab(slab_ptr: *mut TestHarnessSlab, /): (&mut T
 }
 
 /| Lazily maps `TestHarnessSlab` (`1` x `64 KiB` page) with re-entrancy and canary protection under `--fuzz`.
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc @no_panic
+@no_fuzz_instrument
+@std_cap_boundary(clears: [env, unsafe_op, alloc, may_panic])
+@no_alloc @no_panic
 pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
@@ -334,6 +372,14 @@ pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
     hdr.slab_ptr = (*mut TestHarnessSlab).from_addr(SLAB_INIT_SENTINEL);
     enter_alloc_exempt();
     let alloc_res = System.alloc_pages(@size_of[TestHarnessSlab]());
+    var init_ndjson_state = 1_u8;
+    if alloc_res is .Ok(_) {
+        var fmt_buf: [u8; 32] = [0_u8; 32];
+        if env.get_var_buf("COREX_TEST_FORMAT", &mut fmt_buf) is .Ok(fmt_val)
+            and (fmt_val == "ndjson" or fmt_val == "json") {
+            init_ndjson_state = 2_u8;
+        }
+    }
     exit_alloc_exempt();
     if alloc_res is .Ok(raw_pages) {
         let mapped = raw_pages.cast[TestHarnessSlab]();
@@ -341,6 +387,7 @@ pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
             unsafe {
                 @memset(mapped as *mut opaque, 0_u8, @size_of[TestHarnessSlab]());
                 mapped.*.magic = TEST_SLAB_MAGIC;
+                mapped.*.ndjson_format_state = init_ndjson_state;
             }
             hdr.slab_ptr = mapped;
             return mapped;
@@ -952,6 +999,526 @@ fn record_runner_outcome(did_pass: bool, was_skipped: bool, /) {
     }
 }
 
+/| Decodes a single ASCII hexadecimal byte into `0..=15`, returning `.None` on non-hex input.
+@no_fuzz_instrument
+fn decode_hex_nibble(ch_byte: u8, /): u8? {
+    if ch_byte >= b'0' and ch_byte <= b'9' {
+        return .Some(ch_byte - b'0');
+    } else if ch_byte >= b'a' and ch_byte <= b'f' {
+        return .Some((ch_byte - b'a') + 10_u8);
+    } else if ch_byte >= b'A' and ch_byte <= b'F' {
+        return .Some((ch_byte - b'A') + 10_u8);
+    }
+    return .None;
+}
+
+/| Decodes an optional-`0x`-prefixed hexadecimal string into raw bytes (`""` or `"0x"` yields empty `Vec[u8]`).
+@no_fuzz_instrument
+fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? {
+    let raw: &[u8] = hex_text.as_bytes();
+    var start_idx: usize = 0;
+    var end_idx: usize = raw.len();
+    while start_idx < end_idx and raw.get_copy(start_idx) is .Some(lead) {
+        if lead == b' ' or lead == b'\t' or lead == b'\r' or lead == b'\n' {
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+    while end_idx > start_idx {
+        let tail_idx: usize = end_idx -% 1_usize;
+        if raw.get_copy(tail_idx) is .Some(tail)
+            and (tail == b' ' or tail == b'\t' or tail == b'\r' or tail == b'\n') {
+            end_idx = tail_idx;
+        } else {
+            break;
+        }
+    }
+    if (end_idx -% start_idx) >= 2_usize
+        and raw.get_copy(start_idx) == .Some(b'0')
+        and (
+            raw.get_copy(start_idx +% 1_usize) == .Some(b'x')
+                or raw.get_copy(start_idx +% 1_usize) == .Some(b'X')
+        ) {
+        start_idx +%= 2_usize;
+    }
+    let hex_len: usize = end_idx -% start_idx;
+    if hex_len == 0_usize {
+        return .Some(Vec[u8].new());
+    }
+    if hex_len > MAX_FUZZ_REPLAY_HEX_CHARS or (hex_len & 1_usize) != 0_usize {
+        return .None;
+    }
+    var decoded = Vec[u8].with_capacity(hex_len >> 1_usize);
+    var pos: usize = start_idx;
+    while pos +% 1_usize < end_idx {
+        let hi_byte: u8 = raw.get_copy(pos) orelse return .None;
+        let lo_byte: u8 = raw.get_copy(pos +% 1_usize) orelse return .None;
+        let nibble_hi: u8 = decode_hex_nibble(hi_byte) orelse return .None;
+        let nibble_lo: u8 = decode_hex_nibble(lo_byte) orelse return .None;
+        decoded.push((nibble_hi << 4_u8) | nibble_lo);
+        pos +%= 2_usize;
+    }
+    return .Some(own decoded);
+}
+
+/| Reads `COREX_FUZZ_INPUT_HEX`, returning `(0, [])` when unset, `(1, bytes)` when valid, or `(2, [])` when malformed.
+@no_fuzz_instrument @std_cap_boundary(clears: [env])
+fn read_env_fuzz_input_hex(): (u8, Vec[u8]) {
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    return match env.get_var("COREX_FUZZ_INPUT_HEX") {
+        .Ok(raw_hex) => match decode_fuzz_input_hex_bytes(raw_hex.as_str()) {
+            .Some(decoded_vec) => (1_u8, own decoded_vec),
+            .None => (2_u8, Vec[u8].new()),
+        },
+        .Err(.NotPresent) => (0_u8, Vec[u8].new()),
+        .Err(_) => (2_u8, Vec[u8].new()),
+    };
+}
+
+/| Consumes `buf` immediately so its `AutoDrop` runs inside the caller's active exemption scope.
+@no_fuzz_instrument
+fn consume_exempt_fuzz_bytes_inner(buf: own Vec[u8], /) {
+    _ = buf;
+}
+
+/| Releases `buf` inside an allocation-telemetry exemption scope to keep `AllocTelemetryTls` balanced.
+@no_fuzz_instrument
+fn drop_exempt_fuzz_bytes(buf: own Vec[u8], /) {
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    consume_exempt_fuzz_bytes_inner(own buf);
+}
+
+/| Appends 16 uppercase hexadecimal digits (`0x` prefix included) for `val` into `dst`.
+@no_fuzz_instrument
+fn append_u64_hex_0x_upper(dst: &mut Vec[u8], val: u64, /) {
+    dst.extend_from_slice(b"0x");
+    var nib_idx: usize = 0;
+    while nib_idx < 16_usize {
+        let shift_bits = ((15_usize -% nib_idx) * 4_usize) as u64;
+        let nib = ((val >> shift_bits) & 0x0F_u64) as% u8;
+        dst.push(if nib < 10_u8 => b'0' +% nib else b'A' +% (nib -% 10_u8));
+        nib_idx += 1;
+    }
+}
+
+/| Appends lowercase hexadecimal byte pairs for `bytes` (clamped to `MAX_IPC_FUZZ_HEX_BYTES`) into `dst`.
+@no_fuzz_instrument
+fn append_bytes_hex_lower(dst: &mut Vec[u8], bytes: &[u8], /) {
+    var taken: usize = 0;
+    for byte_val in bytes {
+        if taken >= MAX_IPC_FUZZ_HEX_BYTES {
+            break;
+        }
+        let hi_idx = (byte_val >> 4_u8) as usize;
+        let lo_idx = (byte_val & 0x0F_u8) as usize;
+        if hi_idx < HEX_DIGITS_LOWER.len() {
+            dst.push(HEX_DIGITS_LOWER[hi_idx]);
+        }
+        if lo_idx < HEX_DIGITS_LOWER.len() {
+            dst.push(HEX_DIGITS_LOWER[lo_idx]);
+        }
+        taken += 1;
+    }
+}
+
+/| Formats `data` (clamped to `MAX_IPC_FUZZ_HEX_BYTES`) as a lowercase hexadecimal `String`.
+@no_fuzz_instrument
+fn format_bytes_hex_summary(data: &[u8], /): String {
+    let clamped_len: usize = if data.len() <= MAX_IPC_FUZZ_HEX_BYTES => data.len()
+        else MAX_IPC_FUZZ_HEX_BYTES;
+    var hex_buf = Vec[u8].with_capacity(clamped_len * 2_usize);
+    append_bytes_hex_lower(&mut hex_buf, data);
+    var out = String.new();
+    if str_from_valid_utf8(hex_buf.as_slice()) is .Some(hex_txt) {
+        out.push_str(hex_txt);
+    }
+    return own out;
+}
+
+/| Appends decimal digits of `val` into `dst` without intermediate `String` allocation.
+@no_fuzz_instrument
+fn append_u64_decimal(dst: &mut Vec[u8], val: u64, /) {
+    var div = 1_u64;
+    while (val / div) >= 10_u64 {
+        div *= 10_u64;
+    }
+    while div > 0_u64 {
+        dst.push(b'0' +% (((val / div) % 10_u64) as% u8));
+        div /= 10_u64;
+    }
+}
+
+/| Appends an RFC 8259 JSON-escaped double-quoted UTF-8 string for `text` into `dst`.
+@no_fuzz_instrument
+fn append_json_string(dst: &mut Vec[u8], text: str, /) {
+    dst.push(b'"');
+    for byte_val in text.as_bytes() {
+        if byte_val == b'"' {
+            dst.extend_from_slice(b"\\\"");
+        } else if byte_val == b'\\' {
+            dst.extend_from_slice(b"\\\\");
+        } else if byte_val == 0x08_u8 {
+            dst.extend_from_slice(b"\\b");
+        } else if byte_val == 0x0C_u8 {
+            dst.extend_from_slice(b"\\f");
+        } else if byte_val == b'\n' {
+            dst.extend_from_slice(b"\\n");
+        } else if byte_val == b'\r' {
+            dst.extend_from_slice(b"\\r");
+        } else if byte_val == b'\t' {
+            dst.extend_from_slice(b"\\t");
+        } else if byte_val < 0x20_u8 {
+            dst.extend_from_slice(b"\\u00");
+            let hi_idx = (byte_val >> 4_u8) as usize;
+            let lo_idx = (byte_val & 0x0F_u8) as usize;
+            if hi_idx < HEX_DIGITS_LOWER.len() {
+                dst.push(HEX_DIGITS_LOWER[hi_idx]);
+            }
+            if lo_idx < HEX_DIGITS_LOWER.len() {
+                dst.push(HEX_DIGITS_LOWER[lo_idx]);
+            }
+        } else {
+            dst.push(byte_val);
+        }
+    }
+    dst.push(b'"');
+}
+
+/| Returns `true` when `COREX_TEST_FORMAT` (`"ndjson"` or `"json"`) requests structured IPC frames on `stderr`.
+@no_fuzz_instrument @std_cap_boundary(clears: [env, unsafe_op])
+fn is_ndjson_test_format_enabled(): bool {
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        if not slab.active_sim_world.is_null() {
+            return slab.ndjson_format_state == 2_u8;
+        }
+        var fmt_buf: [u8; 32] = [0_u8; 32];
+        var is_machine = false;
+        if env.get_var_buf("COREX_TEST_FORMAT", &mut fmt_buf) is .Ok(fmt_val) {
+            is_machine = fmt_val == "ndjson" or fmt_val == "json";
+        }
+        slab.ndjson_format_state = if is_machine => 2_u8 else 1_u8;
+        return is_machine;
+    }
+    var fallback_buf: [u8; 32] = [0_u8; 32];
+    if env.get_var_buf("COREX_TEST_FORMAT", &mut fallback_buf) is .Ok(fmt_val) {
+        return fmt_val == "ndjson" or fmt_val == "json";
+    }
+    return false;
+}
+
+/| Installs active test name, execution `mode`, and `seed` into `TestHarnessSlab` before invoking a test body.
+@no_fuzz_instrument @std_cap_boundary(clears: [env, unsafe_op])
+fn begin_active_test_context(name: str, mode: u8, seed: u64, /) {
+    _ = is_ndjson_test_format_enabled();
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        let name_bytes: &[u8] = name.as_bytes();
+        slab.active_test_ptr = if name_bytes.is_empty() => .null else name_bytes.as_ptr();
+        slab.active_test_len = name_bytes.len();
+        slab.active_fuzz_ptr = .null;
+        slab.active_fuzz_len = 0_usize;
+        slab.active_fuzz_runs = 0_u64;
+        slab.active_seed = seed;
+        slab.active_mode = mode;
+        slab.has_emitted_fail_evt = false;
+    }
+}
+
+/| Records the active fuzz or property candidate slice and 1-based evaluation count in `TestHarnessSlab`.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn set_active_fuzz_candidate(cand_bytes: &[u8], run_count: u64, /) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.active_fuzz_ptr = if cand_bytes.is_empty() => .null else cand_bytes.as_ptr();
+        slab.active_fuzz_len = cand_bytes.len();
+        slab.active_fuzz_runs = run_count;
+    }
+}
+
+/| Clears active test and fuzz candidate pointers in `TestHarnessSlab`, returning whether a failure event already fired.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn has_cleared_active_test_with_prior_evt(): bool {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        let did_emit: bool = slab.has_emitted_fail_evt;
+        slab.active_test_ptr = .null;
+        slab.active_test_len = 0_usize;
+        slab.active_fuzz_ptr = .null;
+        slab.active_fuzz_len = 0_usize;
+        slab.active_fuzz_runs = 0_u64;
+        slab.active_mode = TEST_MODE_UNIT;
+        slab.has_emitted_fail_evt = false;
+        return did_emit;
+    }
+    return false;
+}
+
+/| Appends `--filter="<escaped_name>"` (escaping `"` and `\`) into `dst` for portable CLI replay commands.
+@no_fuzz_instrument
+fn append_quoted_replay_filter_arg(dst: &mut Vec[u8], test_name: str, /) {
+    dst.extend_from_slice(b"--filter=\"");
+    for byte_val in test_name.as_bytes() {
+        if byte_val == b'"' or byte_val == b'\\' {
+            dst.push(b'\\');
+        }
+        dst.push(byte_val);
+    }
+    dst.push(b'"');
+}
+
+/| Emits a `\x1ECX_TEST_EVT:{…}\x1F` `test_fail` JSON frame to `stderr` when `COREX_TEST_FORMAT=ndjson`.
+@no_fuzz_instrument @std_cap_boundary(clears: [env, fs, blocking_sync, unsafe_op, indirect_opaque])
+fn emit_test_fail_ipc_frame(
+    test_name: str,
+    is_sim_mode: bool,
+    seed_val: u64,
+    sim_time_ns: u64,
+    file_path: str,
+    line_1b: u32,
+    col_1b: u32,
+    msg_text: str,
+    has_diff: bool,
+    diff_op: str,
+    diff_actual: str,
+    diff_expect: str,
+    /,
+) {
+    if not is_ndjson_test_format_enabled() {
+        return;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+
+    var frame = Vec[u8].with_capacity(512_usize);
+    frame.push(0x1E_u8);
+    frame.extend_from_slice(b"CX_TEST_EVT:{\"v\":1,\"k\":\"test_fail\",\"test\":");
+    append_json_string(&mut frame, test_name);
+    frame.extend_from_slice(if is_sim_mode => b",\"mode\":\"sim\"" else b",\"mode\":\"unit\"");
+    if is_sim_mode {
+        frame.extend_from_slice(b",\"seed\":\"");
+        append_u64_hex_0x_upper(&mut frame, seed_val);
+        frame.extend_from_slice(b"\",\"sim_time_ns\":");
+        append_u64_decimal(&mut frame, sim_time_ns);
+    }
+    frame.extend_from_slice(b",\"file\":");
+    append_json_string(&mut frame, if file_path.is_empty() => "<cli>" else file_path);
+    frame.extend_from_slice(b",\"span\":[0,0,");
+    append_u64_decimal(&mut frame, if line_1b > 0_u32 => line_1b as u64 else 1_u64);
+    frame.push(b',');
+    append_u64_decimal(&mut frame, if col_1b > 0_u32 => col_1b as u64 else 1_u64);
+    frame.push(b']');
+    if not msg_text.is_empty() {
+        frame.extend_from_slice(b",\"msg\":");
+        append_json_string(&mut frame, msg_text);
+    }
+    if has_diff {
+        frame.extend_from_slice(b",\"diff\":{\"op\":");
+        append_json_string(&mut frame, diff_op);
+        frame.extend_from_slice(b",\"actual\":");
+        append_json_string(&mut frame, diff_actual);
+        frame.extend_from_slice(b",\"expect\":");
+        append_json_string(&mut frame, diff_expect);
+        frame.push(b'}');
+    }
+
+    var replay_buf = Vec[u8].with_capacity(96_usize +% test_name.len());
+    if is_sim_mode {
+        replay_buf.extend_from_slice(b"corex test --sim --seed=");
+        append_u64_hex_0x_upper(&mut replay_buf, seed_val);
+        replay_buf.push(b' ');
+    } else {
+        replay_buf.extend_from_slice(b"corex test ");
+    }
+    append_quoted_replay_filter_arg(&mut replay_buf, test_name);
+    frame.extend_from_slice(b",\"replay\":");
+    if str_from_valid_utf8(replay_buf.as_slice()) is .Some(replay_txt) {
+        append_json_string(&mut frame, replay_txt);
+    } else {
+        append_json_string(&mut frame, "corex test");
+    }
+    frame.push(b'}');
+    frame.push(0x1F_u8);
+
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.has_emitted_fail_evt = true;
+    }
+    if str_from_valid_utf8(frame.as_slice()) is .Some(frame_txt) {
+        eprintln(frame_txt);
+    }
+}
+
+/| Emits a `\x1ECX_TEST_EVT:{…}\x1F` `fuzz_fail` JSON frame to `stderr` when `COREX_TEST_FORMAT=ndjson`.
+@no_fuzz_instrument @std_cap_boundary(clears: [env, fs, blocking_sync, unsafe_op, indirect_opaque])
+fn emit_fuzz_fail_ipc_frame(
+    test_name: str,
+    runs_val: u64,
+    shrunk_len: u64,
+    seed_val: u64,
+    input_bytes: &[u8],
+    file_path: str,
+    line_1b: u32,
+    col_1b: u32,
+    msg_text: str,
+    /,
+) {
+    if not is_ndjson_test_format_enabled() {
+        return;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+
+    let safe_runs: u64 = if runs_val > 0_u64 => runs_val else 1_u64;
+    let clamped_in: usize = if input_bytes.len() <= MAX_IPC_FUZZ_HEX_BYTES => input_bytes.len()
+        else MAX_IPC_FUZZ_HEX_BYTES;
+    var hex_bytes = Vec[u8].with_capacity(clamped_in * 2_usize);
+    append_bytes_hex_lower(&mut hex_bytes, input_bytes);
+
+    var frame = Vec[u8].with_capacity(512_usize +% hex_bytes.len());
+    frame.push(0x1E_u8);
+    frame.extend_from_slice(b"CX_TEST_EVT:{\"v\":1,\"k\":\"fuzz_fail\",\"test\":");
+    append_json_string(&mut frame, test_name);
+    frame.extend_from_slice(b",\"runs\":");
+    append_u64_decimal(&mut frame, safe_runs);
+    frame.extend_from_slice(b",\"shrunk\":");
+    append_u64_decimal(&mut frame, shrunk_len);
+    frame.extend_from_slice(b",\"seed\":\"");
+    append_u64_hex_0x_upper(&mut frame, seed_val);
+    frame.extend_from_slice(b"\",\"input_hex\":\"");
+    frame.extend_from_slice(hex_bytes.as_slice());
+    frame.push(b'"');
+
+    if not input_bytes.is_empty()
+        and input_bytes.len() <= 256_usize
+        and str_from_valid_utf8(input_bytes) is .Some(valid_utf8) {
+        frame.extend_from_slice(b",\"input_str\":");
+        append_json_string(&mut frame, valid_utf8);
+    }
+    if not file_path.is_empty() {
+        frame.extend_from_slice(b",\"file\":");
+        append_json_string(&mut frame, file_path);
+        frame.extend_from_slice(b",\"span\":[0,0,");
+        append_u64_decimal(&mut frame, if line_1b > 0_u32 => line_1b as u64 else 1_u64);
+        frame.push(b',');
+        append_u64_decimal(&mut frame, if col_1b > 0_u32 => col_1b as u64 else 1_u64);
+        frame.push(b']');
+    }
+    if not msg_text.is_empty() {
+        frame.extend_from_slice(b",\"msg\":");
+        append_json_string(&mut frame, msg_text);
+    }
+
+    var replay_buf = Vec[u8].with_capacity(96_usize +% hex_bytes.len() +% test_name.len());
+    replay_buf.extend_from_slice(b"corex test --fuzz-input=0x");
+    replay_buf.extend_from_slice(hex_bytes.as_slice());
+    replay_buf.push(b' ');
+    append_quoted_replay_filter_arg(&mut replay_buf, test_name);
+    frame.extend_from_slice(b",\"replay\":");
+    if str_from_valid_utf8(replay_buf.as_slice()) is .Some(replay_txt) {
+        append_json_string(&mut frame, replay_txt);
+    } else {
+        append_json_string(&mut frame, "corex test --fuzz");
+    }
+    frame.push(b'}');
+    frame.push(0x1F_u8);
+
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.has_emitted_fail_evt = true;
+    }
+    if str_from_valid_utf8(frame.as_slice()) is .Some(frame_txt) {
+        eprintln(frame_txt);
+    }
+}
+
+/| Emits a framed `test_fail` or `fuzz_fail` IPC event before `panic(…)` when `COREX_TEST_FORMAT=ndjson` is active.
+@no_fuzz_instrument @std_cap_boundary(clears: [env, fs, blocking_sync, unsafe_op, indirect_opaque])
+fn emit_assertion_ipc_event(
+    loc: SourceLoc,
+    msg_text: str,
+    has_diff: bool,
+    diff_op: str,
+    diff_actual: str,
+    diff_expect: str,
+    /,
+) {
+    if not is_ndjson_test_format_enabled() {
+        return;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+
+    var test_name = if not loc.fn_name.is_empty() => loc.fn_name else "test";
+    var mode_tag = TEST_MODE_UNIT;
+    var seed_val = 0_u64;
+    var sim_time_ns = 0_u64;
+    var fuzz_runs = 1_u64;
+    var fuzz_input: &[u8] = &[];
+
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        if slab.has_emitted_fail_evt {
+            return;
+        }
+        if not slab.active_test_ptr.is_null() and slab.active_test_len > 0_usize {
+            let raw_name: &[u8] = unsafe {
+                @slice_from_raw_parts(slab.active_test_ptr, slab.active_test_len)
+            };
+            if str_from_valid_utf8(raw_name) is .Some(active_name) {
+                test_name = active_name;
+            }
+        }
+        mode_tag = slab.active_mode;
+        seed_val = slab.active_seed;
+        fuzz_runs = if slab.active_fuzz_runs > 0_u64 => slab.active_fuzz_runs else 1_u64;
+        if not slab.active_fuzz_ptr.is_null() and slab.active_fuzz_len > 0_usize {
+            fuzz_input = unsafe {
+                @slice_from_raw_parts(slab.active_fuzz_ptr, slab.active_fuzz_len)
+            };
+        }
+        let world_ptr = slab.active_sim_world.cast[sim.SimWorld]();
+        if not world_ptr.is_null() {
+            if mode_tag == TEST_MODE_UNIT {
+                mode_tag = TEST_MODE_SIM;
+            }
+            let world_ref: &sim.SimWorld = unsafe {
+                &world_ptr.*
+            };
+            seed_val = world_ref.cfg.seed;
+            sim_time_ns = world_ref.monotonic_ns -| sim.SIM_INITIAL_MONO_NS;
+        }
+    }
+
+    if mode_tag == TEST_MODE_FUZZ {
+        emit_fuzz_fail_ipc_frame(
+            test_name,
+            fuzz_runs,
+            fuzz_input.len() as u64,
+            seed_val,
+            fuzz_input,
+            loc.file,
+            loc.line,
+            loc.col,
+            msg_text,
+        );
+        return;
+    }
+
+    emit_test_fail_ipc_frame(
+        test_name,
+        mode_tag == TEST_MODE_SIM,
+        seed_val,
+        sim_time_ns,
+        loc.file,
+        loc.line,
+        loc.col,
+        msg_text,
+        has_diff,
+        diff_op,
+        diff_actual,
+        diff_expect,
+    );
+}
+
 /| Spawns `current_exe()` isolated to `COREX_TEST_SINGLE_CHILD=name` and verifies panic exit (plus `expected_panic_msg` in `stderr`).
 fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
     let exe_path: PathBuf = env.current_exe() catch {
@@ -962,6 +1529,7 @@ fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
         let status_res = Command
             .new(exe_path.as_path())
             .env("COREX_TEST_SINGLE_CHILD", name)
+            .env("COREX_TEST_FORMAT", "pretty")
             .stdout(Stdio.null())
             .stderr(Stdio.null())
             .status();
@@ -974,6 +1542,7 @@ fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
     let out_res = Command
         .new(exe_path.as_path())
         .env("COREX_TEST_SINGLE_CHILD", name)
+        .env("COREX_TEST_FORMAT", "pretty")
         .output();
     if out_res is .Ok(child_out) {
         if child_out.status.is_success() {
@@ -1156,6 +1725,7 @@ fn run_fuzz_loop(
         let cand_slice: &[u8] = unsafe {
             @slice_from_raw_parts(mut_buf.as_slice().as_ptr(), new_len)
         };
+        set_active_fuzz_candidate(cand_slice, slab_ref.active_fuzz_runs +% 1_u64);
         if on_candidate(cand_slice) {
             did_fail.* = true;
             break;
@@ -1879,6 +2449,15 @@ pub fn assert_eq[T: Equatable & Debug](
     let msg_txt = String.fmt(f"{msg}");
     let prefix_note: String = if msg_txt.is_empty() => String.new()
         else String.fmt(f": {msg_txt.as_str()}");
+    let fail_hdr = String.fmt(f"assertion `left == right` failed{prefix_note.as_str()}");
+    emit_assertion_ipc_event(
+        loc,
+        fail_hdr.as_str(),
+        true,
+        "==",
+        left_dbg.as_str(),
+        right_dbg.as_str(),
+    );
     let has_newline: bool = contains_substr_bytes(left_dbg.as_bytes(), b"\n")
         or contains_substr_bytes(right_dbg.as_bytes(), b"\n");
     let sides_txt = String.fmt(f"  left:  {left_dbg.as_str()}\n  right: {right_dbg.as_str()}");
@@ -1889,12 +2468,12 @@ pub fn assert_eq[T: Equatable & Debug](
             right_dbg.as_str(),
         );
         panic(
-            f"assertion `left == right` failed{prefix_note.as_str()}\n{sides_txt.as_str()}\n{diff_txt.as_str()}",
+            f"{fail_hdr.as_str()}\n{sides_txt.as_str()}\n{diff_txt.as_str()}",
             loc: loc,
         );
     }
     panic(
-        f"assertion `left == right` failed{prefix_note.as_str()}\n{sides_txt.as_str()}",
+        f"{fail_hdr.as_str()}\n{sides_txt.as_str()}",
         loc: loc,
     );
 }
@@ -1911,12 +2490,24 @@ pub fn assert_ne[T: Equatable & Debug](
     if left.* != right.* {
         return;
     }
+    let left_dbg = String.fmt(f"{left:?}");
+    let right_dbg = String.fmt(f"{right:?}");
     let msg_txt = String.fmt(f"{msg}");
-    if msg_txt.is_empty() {
-        panic(f"assertion `left != right` failed\n  both equal: {left:?}", loc: loc);
-    }
+    let fail_hdr: String = if msg_txt.is_empty() {
+        String.from_str("assertion `left != right` failed")
+    } else {
+        String.fmt(f"assertion `left != right` failed: {msg_txt.as_str()}")
+    };
+    emit_assertion_ipc_event(
+        loc,
+        fail_hdr.as_str(),
+        true,
+        "!=",
+        left_dbg.as_str(),
+        right_dbg.as_str(),
+    );
     panic(
-        f"assertion `left != right` failed: {msg_txt.as_str()}\n  both equal: {left:?}",
+        f"{fail_hdr.as_str()}\n  both equal: {left_dbg.as_str()}",
         loc: loc,
     );
 }
@@ -1926,6 +2517,14 @@ pub fn assert_str_eq(expected: str, actual: str, /, *, loc: SourceLoc = @caller_
     if expected == actual {
         return;
     }
+    emit_assertion_ipc_event(
+        loc,
+        "assertion `expected == actual` (str) failed",
+        true,
+        "==",
+        actual,
+        expected,
+    );
     let diff_txt: String = format_unified_diff_string("assert_str_eq", expected, actual);
     panic(
         f"assertion `expected == actual` (str) failed\n{diff_txt.as_str()}",
@@ -1957,6 +2556,16 @@ pub fn assert_bytes_eq(expected: &[u8], actual: &[u8], /, *, loc: SourceLoc = @c
     let hdr_txt = String.fmt(
         f"bytes mismatch at index {mismatch_idx} (expected len {expected.len()}, actual len {actual.len()})",
     );
+    let act_hex = format_bytes_hex_summary(actual);
+    let exp_hex = format_bytes_hex_summary(expected);
+    emit_assertion_ipc_event(
+        loc,
+        hdr_txt.as_str(),
+        true,
+        "==",
+        act_hex.as_str(),
+        exp_hex.as_str(),
+    );
     panic(
         f"assertion `expected == actual` failed: {hdr_txt.as_str()}\n{exp_dump.as_str()}{act_dump.as_str()}",
         loc: loc,
@@ -1975,8 +2584,18 @@ pub fn assert_matches[T: Debug](
     if pred(value) {
         return;
     }
+    let actual_dbg = String.fmt(f"{value:?}");
+    let fail_hdr = String.fmt(f"assertion failed: value did not match `{expected_pattern}`");
+    emit_assertion_ipc_event(
+        loc,
+        fail_hdr.as_str(),
+        true,
+        "matches",
+        actual_dbg.as_str(),
+        expected_pattern,
+    );
     panic(
-        f"assertion failed: value did not match `{expected_pattern}`\n  actual: {value:?}",
+        f"{fail_hdr.as_str()}\n  actual: {actual_dbg.as_str()}",
         loc: loc,
     );
 }
@@ -1997,8 +2616,21 @@ pub fn assert_approx_eq[T: Float](
         or math.approx_eq_ulp(actual, expected, max_ulps: max_ulps) {
         return;
     }
+    let actual_txt = String.fmt(f"{actual}");
+    let expect_txt = String.fmt(f"{expected}");
+    emit_assertion_ipc_event(
+        loc,
+        "assertion `approx_eq` failed",
+        true,
+        "approx_eq",
+        actual_txt.as_str(),
+        expect_txt.as_str(),
+    );
+    let tol_summary = String.fmt(
+        f"  abs_tol={abs_tol}, rel_tol={rel_tol}, max_ulps={max_ulps}",
+    );
     panic(
-        f"assertion `approx_eq` failed\n  actual:   {actual}\n  expected: {expected}\n  abs_tol={abs_tol}, rel_tol={rel_tol}, max_ulps={max_ulps}",
+        f"assertion `approx_eq` failed\n  actual:   {actual_txt.as_str()}\n  expected: {expect_txt.as_str()}\n{tol_summary.as_str()}",
         loc: loc,
     );
 }
@@ -2018,7 +2650,11 @@ pub fn assert_snapshot(
     )
         or contains_substr_bytes(name_bytes, b":");
     if name.is_empty() or has_abs_or_drive or contains_substr_bytes(name_bytes, b"..") {
-        panic(f"assert_snapshot: invalid path traversal in snapshot name `{name}`", loc: loc);
+        let bad_msg = String.fmt(
+            f"assert_snapshot: invalid path traversal in snapshot name `{name}`",
+        );
+        emit_assertion_ipc_event(loc, bad_msg.as_str(), false, "", "", "");
+        panic(bad_msg.as_str(), loc: loc);
     }
     let norm_actual: String = normalize_lf_string(actual);
     let snap_path: String = if name.ends_with(".snap") => String.fmt(f"{snap_dir}/{name}")
@@ -2037,34 +2673,41 @@ pub fn assert_snapshot(
 
     if is_update_mode {
         if is_ci_env {
-            panic(
+            let ci_msg = String.fmt(
                 f"assert_snapshot: refusing `COREX_UPDATE_SNAPSHOTS=1` while `CI` is active (`{snap_path.as_str()}`)",
-                loc: loc,
             );
+            emit_assertion_ipc_event(loc, ci_msg.as_str(), false, "", "", "");
+            panic(ci_msg.as_str(), loc: loc);
         }
         cx.fs.create_dir_all(snap_dir) catch |mkdir_err| {
-            panic(
+            let mkdir_msg = String.fmt(
                 f"assert_snapshot: failed to create snapshot directory `{snap_dir}`: {mkdir_err}",
-                loc: loc,
             );
+            emit_assertion_ipc_event(loc, mkdir_msg.as_str(), false, "", "", "");
+            panic(mkdir_msg.as_str(), loc: loc);
         };
         cx.fs.write_atomic(
             snap_path.as_str(),
             norm_actual.as_bytes(),
             durability: .CrashSafe,
         ) catch |write_err| {
-            panic(
+            let write_msg = String.fmt(
                 f"assert_snapshot: failed atomic write to `{snap_path.as_str()}`: {write_err}",
-                loc: loc,
             );
+            emit_assertion_ipc_event(loc, write_msg.as_str(), false, "", "", "");
+            panic(write_msg.as_str(), loc: loc);
         };
         return;
     }
 
     let raw_expected: String = cx.fs.read_to_string(snap_path.as_str()) catch {
+        let missing_msg = String.fmt(
+            f"assert_snapshot: missing golden snapshot `{snap_path.as_str()}`",
+        );
+        emit_assertion_ipc_event(loc, missing_msg.as_str(), false, "", "", "");
         let help_hint = "  help: re-run locally with `corex test --update-snapshots`";
         panic(
-            f"assert_snapshot: missing golden snapshot `{snap_path.as_str()}`\n{help_hint}",
+            f"{missing_msg.as_str()}\n{help_hint}",
             loc: loc,
         );
     };
@@ -2072,6 +2715,15 @@ pub fn assert_snapshot(
     if norm_expected.as_str() == norm_actual.as_str() {
         return;
     }
+    let mismatch_hdr = String.fmt(f"golden snapshot mismatch in `{snap_path.as_str()}`");
+    emit_assertion_ipc_event(
+        loc,
+        mismatch_hdr.as_str(),
+        true,
+        "snapshot",
+        norm_actual.as_str(),
+        norm_expected.as_str(),
+    );
     let diff_txt: String = format_unified_diff_string(
         snap_path.as_str(),
         norm_expected.as_str(),
@@ -2079,7 +2731,7 @@ pub fn assert_snapshot(
     );
     let accept_hint = "  help: review diff and run `corex test --update-snapshots` to accept";
     panic(
-        f"golden snapshot mismatch in `{snap_path.as_str()}`\n{diff_txt.as_str()}{accept_hint}",
+        f"{mismatch_hdr.as_str()}\n{diff_txt.as_str()}{accept_hint}",
         loc: loc,
     );
 }
@@ -2121,7 +2773,25 @@ pub fn run_unit_test(
             record_runner_outcome(true, true);
             return true;
         }
+        _ = is_ndjson_test_format_enabled();
         let panicked: bool = did_child_test_panic(name, expected_panic_msg);
+        if not panicked {
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                "expected panic, but test returned normally or missed expected substring",
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         record_runner_outcome(panicked, false);
         return panicked;
     }
@@ -2138,29 +2808,72 @@ pub fn run_unit_test(
             max_steps: 100_000,
             check_determinism: false,
         };
+        begin_active_test_context(name, TEST_MODE_SIM, eff_seed);
         let sim_started = Instant.now();
         if sim.run_with_seed(
             sim_cfg,
             || {
                 test_fn();
             },
-        ) is .Err(_) {
+        ) is .Err(sim_err) {
+            if not has_cleared_active_test_with_prior_evt() {
+                let sim_msg = String.fmt(f"simulation invariant violation: {sim_err:?}");
+                emit_test_fail_ipc_frame(
+                    name,
+                    true,
+                    eff_seed,
+                    0_u64,
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    sim_msg.as_str(),
+                    false,
+                    "",
+                    "",
+                    "",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(f"  {glyphs.FAIL} {name} (simulation invariant violation)");
             record_runner_outcome(false, false);
             return false;
         }
         let sim_elapsed_ms: u64 = Instant.now().duration_since(sim_started).as_millis();
         if timeout_ms > 0_u64 and sim_elapsed_ms > timeout_ms {
+            if not has_cleared_active_test_with_prior_evt() {
+                let to_msg = String.fmt(
+                    f"exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms",
+                );
+                emit_test_fail_ipc_frame(
+                    name,
+                    true,
+                    eff_seed,
+                    0_u64,
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    to_msg.as_str(),
+                    false,
+                    "",
+                    "",
+                    "",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(
                 f"  {glyphs.FAIL} {name} (exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms)",
             );
             record_runner_outcome(false, false);
             return false;
         }
+        _ = has_cleared_active_test_with_prior_evt();
         record_runner_outcome(true, false);
         return true;
     }
 
+    if not has_reactor {
+        begin_active_test_context(name, TEST_MODE_UNIT, 0_u64);
+    }
     let was_off: bool = snapshot_alloc_telemetry().mode == 0_u8;
     if was_off {
         reset_and_release_tls_scratch_arenas();
@@ -2178,6 +2891,24 @@ pub fn run_unit_test(
         disable_alloc_telemetry();
     }
     if not has_reactor and timeout_ms > 0_u64 and elapsed_ms > timeout_ms {
+        if not has_cleared_active_test_with_prior_evt() {
+            let to_msg = String.fmt(f"exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms");
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                to_msg.as_str(),
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         eprintln(
             f"  {glyphs.FAIL} {name} (exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms)",
         );
@@ -2189,11 +2920,34 @@ pub fn run_unit_test(
     if leaked_sys or leaked_slab {
         let delta_sys: u64 = after.live_system_blocks -| before.live_system_blocks;
         let delta_slab: u64 = after.live_arena_slabs -| before.live_arena_slabs;
+        if not has_reactor and not has_cleared_active_test_with_prior_evt() {
+            let leak_msg = String.fmt(
+                f"memory leak: {delta_sys} System block(s), {delta_slab} Arena slab(s)",
+            );
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                leak_msg.as_str(),
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         eprintln(
             f"  {glyphs.FAIL} {name} (memory leak: {delta_sys} System block(s), {delta_slab} Arena slab(s))",
         );
         record_runner_outcome(false, false);
         return false;
+    }
+    if not has_reactor {
+        _ = has_cleared_active_test_with_prior_evt();
     }
     record_runner_outcome(true, false);
     return true;
@@ -2237,7 +2991,25 @@ pub fn run_unit_test_fallible[E](
             record_runner_outcome(true, true);
             return true;
         }
+        _ = is_ndjson_test_format_enabled();
         let panicked: bool = did_child_test_panic(name, expected_panic_msg);
+        if not panicked {
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                "expected panic, but test returned normally or missed expected substring",
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         record_runner_outcome(panicked, false);
         return panicked;
     }
@@ -2256,6 +3028,7 @@ pub fn run_unit_test_fallible[E](
             max_steps: 100_000,
             check_determinism: false,
         };
+        begin_active_test_context(name, TEST_MODE_SIM, eff_seed);
         let sim_started = Instant.now();
         if sim.run_with_seed(
             sim_cfg,
@@ -2266,28 +3039,87 @@ pub fn run_unit_test_fallible[E](
                     }
                 }
             },
-        ) is .Err(_) {
+        ) is .Err(sim_err) {
+            if not has_cleared_active_test_with_prior_evt() {
+                let sim_msg = String.fmt(f"simulation invariant violation: {sim_err:?}");
+                emit_test_fail_ipc_frame(
+                    name,
+                    true,
+                    eff_seed,
+                    0_u64,
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    sim_msg.as_str(),
+                    false,
+                    "",
+                    "",
+                    "",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(f"  {glyphs.FAIL} {name} (simulation invariant violation)");
             record_runner_outcome(false, false);
             return false;
         }
         let sim_elapsed_ms: u64 = Instant.now().duration_since(sim_started).as_millis();
         if did_err {
+            if not has_cleared_active_test_with_prior_evt() {
+                emit_test_fail_ipc_frame(
+                    name,
+                    true,
+                    eff_seed,
+                    0_u64,
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    "fallible unit test returned .Err",
+                    false,
+                    "",
+                    "",
+                    "",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(f"  {glyphs.FAIL} {name} (returned .Err)");
             record_runner_outcome(false, false);
             return false;
         }
         if timeout_ms > 0_u64 and sim_elapsed_ms > timeout_ms {
+            if not has_cleared_active_test_with_prior_evt() {
+                let to_msg = String.fmt(
+                    f"exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms",
+                );
+                emit_test_fail_ipc_frame(
+                    name,
+                    true,
+                    eff_seed,
+                    0_u64,
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    to_msg.as_str(),
+                    false,
+                    "",
+                    "",
+                    "",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(
                 f"  {glyphs.FAIL} {name} (exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms)",
             );
             record_runner_outcome(false, false);
             return false;
         }
+        _ = has_cleared_active_test_with_prior_evt();
         record_runner_outcome(true, false);
         return true;
     }
 
+    if not has_reactor {
+        begin_active_test_context(name, TEST_MODE_UNIT, 0_u64);
+    }
     let was_off: bool = snapshot_alloc_telemetry().mode == 0_u8;
     if was_off {
         reset_and_release_tls_scratch_arenas();
@@ -2305,11 +3137,46 @@ pub fn run_unit_test_fallible[E](
         disable_alloc_telemetry();
     }
     if res is .Err(_) {
+        if not has_reactor and not has_cleared_active_test_with_prior_evt() {
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                "fallible unit test returned .Err",
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         eprintln(f"  {glyphs.FAIL} {name} (returned .Err)");
         record_runner_outcome(false, false);
         return false;
     }
     if not has_reactor and timeout_ms > 0_u64 and elapsed_ms > timeout_ms {
+        if not has_cleared_active_test_with_prior_evt() {
+            let to_msg = String.fmt(f"exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms");
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                to_msg.as_str(),
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         eprintln(
             f"  {glyphs.FAIL} {name} (exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms)",
         );
@@ -2321,9 +3188,29 @@ pub fn run_unit_test_fallible[E](
             after.live_system_blocks > before.live_system_blocks
                 or after.live_arena_slabs > before.live_arena_slabs
         ) {
+        if not has_reactor and not has_cleared_active_test_with_prior_evt() {
+            emit_test_fail_ipc_frame(
+                name,
+                false,
+                0_u64,
+                0_u64,
+                "<cli>",
+                1_u32,
+                1_u32,
+                "memory leak detected after test",
+                false,
+                "",
+                "",
+                "",
+            );
+            _ = has_cleared_active_test_with_prior_evt();
+        }
         eprintln(f"  {glyphs.FAIL} {name} (memory leak detected after test)");
         record_runner_outcome(false, false);
         return false;
+    }
+    if not has_reactor {
+        _ = has_cleared_active_test_with_prior_evt();
     }
     record_runner_outcome(true, false);
     return true;
@@ -2340,14 +3227,51 @@ pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
         record_runner_outcome(true, true);
         return true;
     }
+    let fuzz_seed: u64 = wyhash.hash(name.as_bytes(), 0xF022_5EED_u64);
+    begin_active_test_context(name, TEST_MODE_FUZZ, fuzz_seed);
+
+    let (hex_status, hex_bytes) = read_env_fuzz_input_hex();
+    if hex_status == 2_u8 {
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        emit_fuzz_fail_ipc_frame(
+            name,
+            1_u64,
+            0_u64,
+            fuzz_seed,
+            &[],
+            "<cli>",
+            1_u32,
+            1_u32,
+            "invalid hexadecimal byte string in `COREX_FUZZ_INPUT_HEX`",
+        );
+        _ = has_cleared_active_test_with_prior_evt();
+        eprintln(f"  {glyphs.FAIL} {name} (invalid hexadecimal string in COREX_FUZZ_INPUT_HEX)");
+        record_runner_outcome(false, false);
+        return false;
+    }
+    if hex_status == 1_u8 {
+        set_active_fuzz_candidate(hex_bytes.as_slice(), 1_u64);
+        target_fn(hex_bytes.as_slice());
+        _ = has_cleared_active_test_with_prior_evt();
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        record_runner_outcome(true, false);
+        return true;
+    }
+    drop_exempt_fuzz_bytes(own hex_bytes);
+
     let s0: [u8; 0] = [];
     let s1: [u8; 1] = [0_u8];
     let s2: [u8; 5] = [b'c', b'o', b'r', b'e', b'x'];
     let s3: [u8; 16] = [0xA5_u8; 16];
+    set_active_fuzz_candidate(&s0, 1_u64);
     target_fn(&s0);
+    set_active_fuzz_candidate(&s1, 2_u64);
     target_fn(&s1);
+    set_active_fuzz_candidate(&s2, 3_u64);
     target_fn(&s2);
+    set_active_fuzz_candidate(&s3, 4_u64);
     target_fn(&s3);
+    var run_counter = 4_u64;
 
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
@@ -2361,6 +3285,8 @@ pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
         let comm_slice: &[Vec[u8]] = committed.as_slice();
         var c_i: usize = 0;
         while c_i < comm_slice.len() {
+            run_counter +%= 1_u64;
+            set_active_fuzz_candidate(comm_slice[c_i].as_slice(), run_counter);
             target_fn(comm_slice[c_i].as_slice());
             c_i += 1;
         }
@@ -2378,6 +3304,7 @@ pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
             false
         },
     );
+    _ = has_cleared_active_test_with_prior_evt();
     record_runner_outcome(true, false);
     return true;
 }
@@ -2393,6 +3320,57 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
         record_runner_outcome(true, true);
         return true;
     }
+    let fuzz_seed: u64 = wyhash.hash(name.as_bytes(), 0xF022_5EED_u64);
+    begin_active_test_context(name, TEST_MODE_FUZZ, fuzz_seed);
+
+    let (hex_status, hex_bytes) = read_env_fuzz_input_hex();
+    if hex_status == 2_u8 {
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        emit_fuzz_fail_ipc_frame(
+            name,
+            1_u64,
+            0_u64,
+            fuzz_seed,
+            &[],
+            "<cli>",
+            1_u32,
+            1_u32,
+            "invalid hexadecimal byte string in `COREX_FUZZ_INPUT_HEX`",
+        );
+        _ = has_cleared_active_test_with_prior_evt();
+        eprintln(f"  {glyphs.FAIL} {name} (invalid hexadecimal string in COREX_FUZZ_INPUT_HEX)");
+        record_runner_outcome(false, false);
+        return false;
+    }
+    if hex_status == 1_u8 {
+        set_active_fuzz_candidate(hex_bytes.as_slice(), 1_u64);
+        if target_fn(hex_bytes.as_slice()) is .Err(_) {
+            if not has_cleared_active_test_with_prior_evt() {
+                emit_fuzz_fail_ipc_frame(
+                    name,
+                    1_u64,
+                    hex_bytes.len() as u64,
+                    fuzz_seed,
+                    hex_bytes.as_slice(),
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    "fuzz target returned .Err on COREX_FUZZ_INPUT_HEX replay",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
+            drop_exempt_fuzz_bytes(own hex_bytes);
+            eprintln(f"  {glyphs.FAIL} {name} (failed on COREX_FUZZ_INPUT_HEX replay)");
+            record_runner_outcome(false, false);
+            return false;
+        }
+        _ = has_cleared_active_test_with_prior_evt();
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        record_runner_outcome(true, false);
+        return true;
+    }
+    drop_exempt_fuzz_bytes(own hex_bytes);
+
     let shrink_ms: u64 = read_env_u64_opt("COREX_FUZZ_SHRINK_TIME_MS")
         orelse fuzz.DEFAULT_SHRINK_BUDGET_MS;
     let s0: [u8; 0] = [];
@@ -2402,6 +3380,8 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
     let builtin_seeds: [&[u8]; 4] = [&s0, &s1, &s2, &s3];
     var b_i: usize = 0;
     while b_i < builtin_seeds.len() {
+        let seed_run = (b_i as u64) +% 1_u64;
+        set_active_fuzz_candidate(builtin_seeds[b_i], seed_run);
         if target_fn(builtin_seeds[b_i]) is .Err(_) {
             let shrunk: Vec[u8] = fuzz.shrink_shortlex(
                 builtin_seeds[b_i],
@@ -2410,6 +3390,20 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
                 budget_ms: shrink_ms,
             );
             _ = fuzz.save_crash_artifact(name, shrunk.as_slice()).ok();
+            if not has_cleared_active_test_with_prior_evt() {
+                emit_fuzz_fail_ipc_frame(
+                    name,
+                    seed_run,
+                    shrunk.len() as u64,
+                    fuzz_seed,
+                    shrunk.as_slice(),
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    "fuzz target returned .Err",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(f"  {glyphs.FAIL} {name} (minimized failure to {shrunk.len()} byte(s))");
             record_runner_outcome(false, false);
             return false;
@@ -2417,6 +3411,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
         b_i += 1;
     }
 
+    var run_counter = 4_u64;
     let reactor_slot = context.reactor;
     let has_reactor: bool = not (
         unsafe {
@@ -2429,7 +3424,24 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
         let comm_slice: &[Vec[u8]] = committed.as_slice();
         var c_i: usize = 0;
         while c_i < comm_slice.len() {
-            if target_fn(comm_slice[c_i].as_slice()) is .Err(_) {
+            run_counter +%= 1_u64;
+            let artifact_slice = comm_slice[c_i].as_slice();
+            set_active_fuzz_candidate(artifact_slice, run_counter);
+            if target_fn(artifact_slice) is .Err(_) {
+                if not has_cleared_active_test_with_prior_evt() {
+                    emit_fuzz_fail_ipc_frame(
+                        name,
+                        run_counter,
+                        artifact_slice.len() as u64,
+                        fuzz_seed,
+                        artifact_slice,
+                        "<cli>",
+                        1_u32,
+                        1_u32,
+                        "regression failure on committed .cxfuzz artifact",
+                    );
+                    _ = has_cleared_active_test_with_prior_evt();
+                }
                 eprintln(
                     f"  {glyphs.FAIL} {name} (regression failure on committed .cxfuzz artifact)",
                 );
@@ -2449,6 +3461,13 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
         &mut did_fail,
         |cand_slice: &[u8]|: bool {
             if target_fn(cand_slice) is .Err(_) {
+                let crash_runs: u64 = if deref_initialized_slab(ensure_harness_slab()) is .Some(
+                    slab_cur,
+                ) {
+                    slab_cur.active_fuzz_runs
+                } else {
+                    1_u64
+                };
                 let shrunk: Vec[u8] = fuzz.shrink_shortlex(
                     cand_slice,
                     &[],
@@ -2458,6 +3477,20 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
                 if not has_reactor {
                     _ = fuzz.save_crash_artifact(name, shrunk.as_slice()).ok();
                 }
+                if not has_cleared_active_test_with_prior_evt() {
+                    emit_fuzz_fail_ipc_frame(
+                        name,
+                        crash_runs,
+                        shrunk.len() as u64,
+                        fuzz_seed,
+                        shrunk.as_slice(),
+                        "<cli>",
+                        1_u32,
+                        1_u32,
+                        "fuzz target returned .Err",
+                    );
+                    _ = has_cleared_active_test_with_prior_evt();
+                }
                 eprintln(
                     f"  {glyphs.FAIL} {name} (minimized fuzz failure to {shrunk.len()} byte(s))",
                 );
@@ -2466,6 +3499,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
             false
         },
     );
+    _ = has_cleared_active_test_with_prior_evt();
     if did_fail {
         record_runner_outcome(false, false);
         return false;
@@ -2490,14 +3524,52 @@ pub fn run_prop_test[T: Arbitrary](
         record_runner_outcome(true, true);
         return true;
     }
+    let prop_seed: u64 = wyhash.hash(name.as_bytes(), 0x9209_7E57_u64);
+    begin_active_test_context(name, TEST_MODE_FUZZ, prop_seed);
+
+    let (hex_status, hex_bytes) = read_env_fuzz_input_hex();
+    if hex_status == 2_u8 {
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        emit_fuzz_fail_ipc_frame(
+            name,
+            1_u64,
+            0_u64,
+            prop_seed,
+            &[],
+            "<cli>",
+            1_u32,
+            1_u32,
+            "invalid hexadecimal byte string in `COREX_FUZZ_INPUT_HEX`",
+        );
+        _ = has_cleared_active_test_with_prior_evt();
+        eprintln(f"  {glyphs.FAIL} {name} (invalid hexadecimal string in COREX_FUZZ_INPUT_HEX)");
+        record_runner_outcome(false, false);
+        return false;
+    }
+    if hex_status == 1_u8 {
+        set_active_fuzz_candidate(hex_bytes.as_slice(), 1_u64);
+        {
+            var replay_cur = ChoiceCursor.fast(hex_bytes.as_slice());
+            if arbitrary_value[T](&mut replay_cur) is .Ok(replay_val) {
+                target_fn(own replay_val);
+            }
+        }
+        _ = has_cleared_active_test_with_prior_evt();
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        record_runner_outcome(true, false);
+        return true;
+    }
+    drop_exempt_fuzz_bytes(own hex_bytes);
+
     let total_runs: usize = if (prop_runs as usize) > 1_usize => prop_runs as usize else 1_usize;
     let zero_seed: [u8; 64] = [0_u8; 64];
+    set_active_fuzz_candidate(&zero_seed, 1_u64);
     var zero_cur = ChoiceCursor.fast(&zero_seed);
     if arbitrary_value[T](&mut zero_cur) is .Ok(zero_val) {
         target_fn(own zero_val);
     }
 
-    var prng = sim.SimPrng.from_seed(wyhash.hash(name.as_bytes(), 0x9209_7E57_u64));
+    var prng = sim.SimPrng.from_seed(prop_seed);
     var raw_buf: [u8; 128] = [0_u8; 128];
     var run_i: usize = 0;
     while run_i < total_runs {
@@ -2514,12 +3586,14 @@ pub fn run_prop_test[T: Arbitrary](
             }
             w_i += 1;
         }
+        set_active_fuzz_candidate(&raw_buf, (run_i as u64) +% 2_u64);
         var cur = ChoiceCursor.fast(&raw_buf);
         if arbitrary_value[T](&mut cur) is .Ok(generated) {
             target_fn(own generated);
         }
         run_i += 1;
     }
+    _ = has_cleared_active_test_with_prior_evt();
     record_runner_outcome(true, false);
     return true;
 }
@@ -2540,10 +3614,69 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
         record_runner_outcome(true, true);
         return true;
     }
+    let prop_seed: u64 = wyhash.hash(name.as_bytes(), 0x9209_7E57_u64);
+    begin_active_test_context(name, TEST_MODE_FUZZ, prop_seed);
+
+    let (hex_status, hex_bytes) = read_env_fuzz_input_hex();
+    if hex_status == 2_u8 {
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        emit_fuzz_fail_ipc_frame(
+            name,
+            1_u64,
+            0_u64,
+            prop_seed,
+            &[],
+            "<cli>",
+            1_u32,
+            1_u32,
+            "invalid hexadecimal byte string in `COREX_FUZZ_INPUT_HEX`",
+        );
+        _ = has_cleared_active_test_with_prior_evt();
+        eprintln(f"  {glyphs.FAIL} {name} (invalid hexadecimal string in COREX_FUZZ_INPUT_HEX)");
+        record_runner_outcome(false, false);
+        return false;
+    }
+    if hex_status == 1_u8 {
+        set_active_fuzz_candidate(hex_bytes.as_slice(), 1_u64);
+        var did_replay_err = false;
+        {
+            var replay_cur = ChoiceCursor.fast(hex_bytes.as_slice());
+            if arbitrary_value[T](&mut replay_cur) is .Ok(replay_val)
+                and target_fn(own replay_val) is .Err(_) {
+                did_replay_err = true;
+            }
+        }
+        if did_replay_err {
+            if not has_cleared_active_test_with_prior_evt() {
+                emit_fuzz_fail_ipc_frame(
+                    name,
+                    1_u64,
+                    hex_bytes.len() as u64,
+                    prop_seed,
+                    hex_bytes.as_slice(),
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    "property counterexample failed on COREX_FUZZ_INPUT_HEX replay",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
+            drop_exempt_fuzz_bytes(own hex_bytes);
+            eprintln(f"  {glyphs.FAIL} {name} (property failed on COREX_FUZZ_INPUT_HEX replay)");
+            record_runner_outcome(false, false);
+            return false;
+        }
+        _ = has_cleared_active_test_with_prior_evt();
+        drop_exempt_fuzz_bytes(own hex_bytes);
+        record_runner_outcome(true, false);
+        return true;
+    }
+    drop_exempt_fuzz_bytes(own hex_bytes);
+
     let total_runs: usize = if (prop_runs as usize) > 1_usize => prop_runs as usize else 1_usize;
     let shrink_ms: u64 = read_env_u64_opt("COREX_FUZZ_SHRINK_TIME_MS")
         orelse fuzz.DEFAULT_SHRINK_BUDGET_MS;
-    var prng = sim.SimPrng.from_seed(wyhash.hash(name.as_bytes(), 0x9209_7E57_u64));
+    var prng = sim.SimPrng.from_seed(prop_seed);
     var raw_buf: [u8; 128] = [0_u8; 128];
     var run_i: usize = 0;
     while run_i <= total_runs {
@@ -2562,6 +3695,8 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
                 w_i += 1;
             }
         }
+        let eval_run = (run_i as u64) +% 1_u64;
+        set_active_fuzz_candidate(&raw_buf, eval_run);
         var cur = ChoiceCursor.fast(&raw_buf);
         if arbitrary_value[T](&mut cur) is .Ok(generated) and target_fn(own generated) is .Err(_) {
             var rec_cur = ChoiceCursor.recording(&raw_buf);
@@ -2578,6 +3713,20 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
                 },
                 budget_ms: shrink_ms,
             );
+            if not has_cleared_active_test_with_prior_evt() {
+                emit_fuzz_fail_ipc_frame(
+                    name,
+                    eval_run,
+                    shrunk.len() as u64,
+                    prop_seed,
+                    shrunk.as_slice(),
+                    "<cli>",
+                    1_u32,
+                    1_u32,
+                    "property counterexample returned .Err",
+                );
+                _ = has_cleared_active_test_with_prior_evt();
+            }
             eprintln(
                 f"  {glyphs.FAIL} {name} (property counterexample shrunk to {shrunk.len()} choice byte(s))",
             );
@@ -2586,6 +3735,7 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
         }
         run_i += 1;
     }
+    _ = has_cleared_active_test_with_prior_evt();
     record_runner_outcome(true, false);
     return true;
 }
@@ -3377,4 +4527,61 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
         enable_alloc_telemetry();
     }
     assert(deref_initialized_slab(slab_ptr) is .Some(_));
+}
+
+/| Helper callback validating single-run `COREX_FUZZ_INPUT_HEX` replay on `run_fuzz_bytes`.
+fn _replay_fuzz_bytes_cb(data: &[u8], /) {
+    let expected: [u8; 4] = [0xFF_u8, 0x00_u8, 0xFE_u8, 0x01_u8];
+    assert_bytes_eq(&expected, data);
+}
+
+/| Helper callback validating single-run `COREX_FUZZ_INPUT_HEX` replay on `run_fuzz_bytes_fallible`.
+fn _replay_fuzz_fallible_cb(data: &[u8], /): unit!u8 {
+    if data.get_copy(0_usize) is .Some(first_byte) {
+        return .Err(first_byte);
+    }
+    return .Ok(());
+}
+
+test "COREX_FUZZ_INPUT_HEX deterministic single-run decoding and JSON escaping" {
+    if decode_fuzz_input_hex_bytes("") is .Some(empty_a) {
+        assert(empty_a.is_empty());
+    } else {
+        assert(false);
+    }
+    if decode_fuzz_input_hex_bytes("  0x  ") is .Some(empty_b) {
+        assert(empty_b.is_empty());
+    } else {
+        assert(false);
+    }
+    if decode_fuzz_input_hex_bytes("0Xff00FE01") is .Some(four_bytes) {
+        let expected_four: [u8; 4] = [0xFF_u8, 0x00_u8, 0xFE_u8, 0x01_u8];
+        assert_bytes_eq(&expected_four, four_bytes.as_slice());
+    } else {
+        assert(false);
+    }
+    assert(decode_fuzz_input_hex_bytes("0x123") is .None);
+    assert(decode_fuzz_input_hex_bytes("zz00") is .None);
+
+    var json_buf = Vec[u8].new();
+    append_json_string(&mut json_buf, "a\"b\\c\n\t");
+    if str_from_valid_utf8(json_buf.as_slice()) is .Some(escaped_txt) {
+        assert_str_eq("\"a\\\"b\\\\c\\n\\t\"", escaped_txt);
+    } else {
+        assert(false);
+    }
+
+    unsafe {
+        cx.env.set_var("COREX_FUZZ_INPUT_HEX", "0xff00FE01") catch {};
+    }
+    assert(run_fuzz_bytes("hex_replay_probe", _replay_fuzz_bytes_cb));
+
+    unsafe {
+        cx.env.set_var("COREX_FUZZ_INPUT_HEX", "") catch {};
+    }
+    assert(run_fuzz_bytes_fallible[u8]("hex_empty_replay_probe", _replay_fuzz_fallible_cb));
+
+    unsafe {
+        cx.env.remove_var("COREX_FUZZ_INPUT_HEX") catch {};
+    }
 }

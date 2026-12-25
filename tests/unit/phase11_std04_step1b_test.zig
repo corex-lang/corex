@@ -643,7 +643,7 @@ test "test_step1b_cli_test_and_bench_flags_help_and_synthesized_runners" {
 
     // [1] `parseArgs`, typo hints, and default `--release` mode on `corex bench`:
     {
-        try std.testing.expectEqual(@as(usize, 13), router.TEST_FLAGS.len);
+        try std.testing.expectEqual(@as(usize, 16), router.TEST_FLAGS.len);
         try std.testing.expectEqual(@as(usize, 9), router.BENCH_FLAGS.len);
         try std.testing.expectEqualStrings("--check-determinism", router.suggestFlagForSubcommand("--check-determinsm", .@"test").?);
         try std.testing.expectEqualStrings("--update-snapshots", router.suggestFlagForSubcommand("--update-snapshot", .@"test").?);

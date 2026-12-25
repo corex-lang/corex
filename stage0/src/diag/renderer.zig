@@ -245,15 +245,23 @@ pub const DiagnosticRenderer = struct {
             }
             try self.renderDiagnostic(writer, diagnostic);
         }
-        if (sink.has_reached_limit) {
+        if (sink.has_reached_limit or sink.truncated_error_count > 0) {
             if (sink.countDiagnostics() > 0) {
                 try writer.writeByte('\n');
             }
             try self.style_config.writeStyled(writer, .warning, "warning");
-            try writer.print(
-                ": aborting due to {d} previous errors (maximum error limit reached)\n",
-                .{sink.max_errors},
-            );
+            const shown_errors = if (sink.error_count > 0) sink.error_count else sink.max_errors;
+            if (sink.truncated_error_count > 0) {
+                try writer.print(
+                    ": aborting due to {d} previous errors ({d} additional error(s) suppressed; maximum error limit reached)\n",
+                    .{ shown_errors, sink.truncated_error_count },
+                );
+            } else {
+                try writer.print(
+                    ": aborting due to {d} previous errors (maximum error limit reached)\n",
+                    .{shown_errors},
+                );
+            }
         }
     }
 
@@ -825,5 +833,19 @@ test "test_renderer_bijective_lint_slug_header_and_non_lint_warnings" {
     try std.testing.expectEqualStrings(
         "⚠︎ warning[W0314]: bounds not statically discharged\n",
         non_lint_writer.buffered(),
+    );
+
+    // [3] Truncated error footer mentions `truncated_error_count` when excess errors were suppressed:
+    var capped_sink = DiagnosticSink.initWithLimit(std.testing.allocator, 1);
+    defer capped_sink.deinit();
+    try capped_sink.emit(.{ .code = .e0302_use_after_move, .severity = .err, .message = "first error" });
+    try capped_sink.emit(.{ .code = .e0302_use_after_move, .severity = .err, .message = "second error" });
+    try capped_sink.emit(.{ .code = .e0302_use_after_move, .severity = .err, .message = "third error" });
+
+    var trunc_buf: [512]u8 = undefined;
+    var trunc_writer = std.Io.Writer.fixed(&trunc_buf);
+    try renderer_inst.renderAll(&trunc_writer, &capped_sink);
+    try std.testing.expect(
+        std.mem.indexOf(u8, trunc_writer.buffered(), "2 additional error(s) suppressed; maximum error limit reached") != null,
     );
 }

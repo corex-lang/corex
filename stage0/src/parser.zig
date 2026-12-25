@@ -22431,8 +22431,15 @@ test "test_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript_extern
             .assoc_type_arg => saw_assoc_type_arg = true,
             .reified_type => saw_reified_type = true,
             .mode_type => {
-                if (!node.main_token.isNone() and std.mem.eql(u8, tok_buf.getLexeme(canonical_11_4b_src, node.main_token), "dyn")) {
-                    saw_dyn_mode_type = true;
+                if (!node.main_token.isNone()) {
+                    const main_rec = tok_buf.getToken(node.main_token);
+                    if (std.mem.eql(
+                        u8,
+                        canonical_11_4b_src[main_rec.byte_offset .. main_rec.byte_offset + main_rec.byte_len],
+                        "dyn",
+                    )) {
+                        saw_dyn_mode_type = true;
+                    }
                 }
             },
             else => {},

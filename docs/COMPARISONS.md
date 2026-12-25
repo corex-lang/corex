@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4c`); **`[v0.0.1]`** = scheduled in `Phase 11.4d–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4d`); **`[v0.0.1]`** = scheduled in `Phase 11.4e–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -40,6 +40,7 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 | **Module Discovery & Import Hygiene** | **Strict `1 File == 1 Module` (`0` `mod` files) + `/` module / `.` symbol / `& .` dual `use` (`0` `*` globs, `{…}` iff `>= 2`) + `internal/` jailing** `[Live]` | `mod foo;` double-bookkeeping + `mod.rs` + `*` globs | `@import("path.zig")` strings (no visibility jailing) | `#include` textual re-parsing / unfinished C++20 `module` | Flat multi-file dir packages (`readdir`, no sub-visibility) | Runtime `sys.path` + `__init__.py` + `import *` |
 | **Columnar `@soa` Data Layout** | **First-class `@soa Vec[T]` & `&[mut] @soa [T]` slices (`0` macro boilerplate)** `[Live]` | External proc-macro crates (`soa_derive`) | `std.MultiArrayList(T)` (verbose field/slice APIs) | Manual parallel pointer arrays | Manual struct-of-slices | `numpy` / `polars` (FFI/heap boundary) |
 | **Compiler-Integrated Linter & Hygiene** | **64 warning-only `W0xxx` rules (`40` `Auto` + `7` `Unsafe` fixes + verified `/\|` doc contracts + self-cleaning `@expect`)** `[Live]` | Separate `clippy` pass (`#[allow]` rots unless `#[expect]`) | Minimal compiler warnings (no built-in linter) | External `clang-tidy` (slow AST reparse, noisy `#pragma`s) | `go vet` + external `golangci-lint` | External `ruff` / `pylint` (`# noqa` drift) |
+| **AI-Agent CLI, `< 5 ms` `corex doc` & `--llm-guide`** | **`150–400 B` NDJSON/SARIF (`wit` + `fixes` + `--fix-code`) + `--explain` + `< 5 ms` `corex doc` (inline `T!E` + contracts) + `< 4 KiB` `--llm-guide`** `[Live]` | Multi-KB `rustc --message-format=json`; HTML-only `cargo doc` | Plain stderr; local browser `zig std` server | Unstructured stderr; external `doxygen` / `clangd` | Plain `go doc` (no verified contracts or structured fixes) | Runtime `pydoc` (no static contracts or machine fixes) |
 | **Legacy Syntax Baggage** | **Zero** (`corex fmt` + `corex upgrade` 4-tier layout/token/CST/type rewriter) `[Live]` | Editions accumulate (`2015`–`2024`, async/pin tech debt) | Pre-1.0 churn (manual upgrades) | 40+ years of legacy footguns | Minimal (`gofmt` / `go fix`) | Python 2→3 scars, typing legacy |
 
 ---
@@ -118,6 +119,12 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 -   **`simdjson`-Class 64-Byte Tape JSON, Lossless `@soa` TOML v1.1 & `@secret`-Safe `@derive` (`cx/serde`):** Unifies zero-copy `8 B` `TapeWord` JSON (`4 x Simd[u8, 16]` + borrow-free SWAR, `Schubfach` / `Eisel–Lemire` floats, bounded LSP `Content-Length` framing), lossless `@soa` `8 B` `TomlToken` + `16 B` `TomlCstNode` TOML v1.1 (`TomlEditor` surgical edits preserving every `#` comment), and OOM-DoS-capped LEB128/ZigZag binary wire encoding – while rejecting `@secret` serialization at compile time (`E0402`).
 -   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx/test`, `cx/bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), graybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
 
+### 3.11 First-Class AI-Agent Toolchain: Token-Minimal NDJSON, `< 5 ms` `corex doc` & Embedded `--llm-guide` (`[Live]`)
+
+-   **Token-Minimal Streaming `--format=ndjson|json|sarif` & Surgical Auto-Repair (`ADR-28A`):** Emits pure `stdout` NDJSON (`150–400 B` per `diag`, `~6–10x` smaller than `rustc --message-format=json`, with zero ANSI noise or source-line duplication), batch JSON, and OASIS `SARIF 2.1.0` across `corex check`, `corex build`, `corex test`, and `corex upgrade` (`E0022` on invalid format). Every diagnostic carries lazy `O(log L)` 4-integer `[start_byte, end_byte, line_1b, col_1b_utf8]` spans, bijective `E0xxx` / `W0xxx/kebab-slug` codes, minimal-hop `DR-17` `wit` witness chains, byte-exact `TransactionalPatcher` `fixes` (`"app": "auto" | "unsafe" | "placeholder"`, preserving pre-fix `"fixed": true` audit records under `--fix` / `--fix-unsafe` / `--fix-code=<codes_or_slugs>`), `--max-errors=<N>` truncation tracking, `<= 250`-token `--explain=<code_or_slug>` invariant cards, and deterministic `corex test --fuzz-input=0x<hex>` counterexample replay.
+-   **Sub-5 ms Zero-Daemon `corex doc` With 1-Turn Inline `T!E` Expansion (`ADR-28B`):** Queries any standard-library, dependency, or local workspace module/symbol (`corex doc cx/fs.write_atomic`, `--signatures`, `--search`, `--format=pretty|md|json`, `E0021` Jaro–Winkler typo hints) in `< 1 ms` via `<tree_blake3>.cxd` binary sidecars (`64 B` `CxdHeader` / `CxdSymbolRecord`) or `< 4 ms` via `LosslessCstArena` `subtree_size` body-skipping + single-`DefId` `FnRegionSummary` projection – expanding `T!E` / `T?!E` / `Future[T!E]` error-enum variants inline up to `@from` depth `2` (`MAX_INLINE_ERR_VARIANTS = 16`) alongside verified `@no_alloc`, `@no_panic`, `@no_block`, `max_stack`, and OS/FFI capability footers in a single turn.
+-   **`< 4 KiB` Embedded `corex doc --llm-guide` & Zero-Sprawl `corex init` (`ADR-28C`–`28D`):** Inflates a `2,623 B` raw-DEFLATE `.rodata` CoreX v1.0 Negative-Transfer & MVS cheat sheet (`<= 2,500` BPE tokens, compile-checked across all 5 drift-guard gates) in `< 35 µs` with zero heap allocation, while `corex init` (`< 5 ms`) embeds a 1-line `corex doc --llm-guide` discovery header in `corex.toml` and gates the 18-line vendor-neutral `AGENTS.md` strictly behind opt-in `corex init --agents`.
+
 ---
 
 ## 4. Head-to-Head Language Comparisons
@@ -141,7 +148,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 -   **How CoreX Wins:**
     -   **Eliminates UAF, double-free, uninitialized reads (`&out` `E0422`), exclusivity bugs (`E0305`), misaligned packed borrows (`E0441`), silent `CWE-195`/`CWE-197` cast truncation (`E0451`), and static OOB (`E0307`) at compile time** while keeping C-identical struct layout control (`@repr(C, packed: true, align: 64, zero_pad: true)`, auto-width `bit_field Name: u32` / `[u8; N]` with `Int[W]` & `_: W = 0`, `enum Name: u8`, `*opaque`) (`[Live]`).
     -   **Explicit `own` moves and `Copy`-gated value parameters (`E0420`, `E0421`)** eliminate hidden C++ copy constructors (`[Live]`).
-    -   **All-in-one `< 1 MB` binary** (`build`, `run`, `test`, `bench`, `fmt`, `check`, `lsp`, `upgrade`, `translate-c`) replacing CMake + Ninja + clang-format + clang-tidy + AddressSanitizer + GoogleTest (`[Live]` / `[v0.0.1]`).
+    -   **All-in-one `< 1 MB` binary** (`build`, `run`, `test`, `bench`, `fmt`, `check`, `doc`, `init`, `lsp`, `upgrade`, `translate-c`) replacing CMake + Ninja + clang-format + clang-tidy + AddressSanitizer + GoogleTest (`[Live]` / `[v0.0.1]`).
 
 ### 4.3 CoreX vs. Zig
 

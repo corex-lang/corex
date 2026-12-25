@@ -322,12 +322,14 @@ test "test_cli_router_internal_core_flag_on_fmt_and_upgrade" {
 // ---------------- Translate-C & Cross-Compile -----------------
 
 test "test_cli_alphabetical_subcommands_help_snapshot_and_cross_compile_flags" {
-    // [1] Verify 9 alphabetical `CLI_SUBCOMMANDS` / `SUBCOMMANDS` (`0..8`) and $O(1)$ `fromName` lookup:
+    // [1] Verify 11 alphabetical `CLI_SUBCOMMANDS` / `SUBCOMMANDS` (`0..10`) and $O(1)$ `fromName` lookup:
     const expected_subcommands = [_][]const u8{
         "bench",
         "build",
         "check",
+        "doc",
         "fmt",
+        "init",
         "lsp",
         "run",
         "test",

@@ -5564,8 +5564,28 @@ pub const CompilerDb = struct {
     active_fuzz_instrumented: bool = false,
     /// `true` when deterministic simulation mode (`--sim` / `--sim-strict`) is active (`W0332` & `@cfg(sim)`).
     is_sim_mode: bool = false,
+    /// Per-sink error cap floor (`--max-errors`) ensuring internal `DiagnosticSink`s never clip early at `100` (`ADR-28A`).
+    max_errors_per_sink: u32 = diagnostic.DEFAULT_MAX_ERRORS,
     /// Optional active set recording `FileId`s whose `comptime` bodies execute during `lowerDefToHirSpecialized`.
     spec_observed_files: ?*std.AutoHashMapUnmanaged(u32, void) = null,
+
+    /// Updates the internal per-sink error limit (`@max(limit, DEFAULT_MAX_ERRORS)` applied to internal sinks).
+    pub fn setMaxErrors(self: *CompilerDb, limit: u32) void {
+        self.max_errors_per_sink = if (limit == 0)
+            diagnostic.HARD_MAX_ERRORS
+        else
+            @min(limit, diagnostic.HARD_MAX_ERRORS);
+    }
+
+    /// Returns the effective internal `DiagnosticSink` limit (`>= DEFAULT_MAX_ERRORS`).
+    inline fn effectiveInternalSinkMaxErrors(self: *const CompilerDb) u32 {
+        return @max(self.max_errors_per_sink, diagnostic.DEFAULT_MAX_ERRORS);
+    }
+
+    /// Constructs a new internal `DiagnosticSink` configured with `self.effectiveInternalSinkMaxErrors()`.
+    inline fn initInternalSink(self: *const CompilerDb) DiagnosticSink {
+        return DiagnosticSink.initWithLimit(self.allocator, self.effectiveInternalSinkMaxErrors());
+    }
 
     /// Initializes a new `CompilerDb` instance bound to `allocator`.
     pub fn init(allocator: std.mem.Allocator) !CompilerDb {
@@ -7247,7 +7267,12 @@ pub const CompilerDb = struct {
         label_text: []const u8,
         help_opt: ?[]const u8,
     ) !void {
-        const disc_sink = try resetOrCreateExistingDiagSink(&self.discovery_diagnostics, self.allocator, caller_fid.asInt());
+        const disc_sink = try resetOrCreateExistingDiagSink(
+            &self.discovery_diagnostics,
+            self.allocator,
+            caller_fid.asInt(),
+            self.effectiveInternalSinkMaxErrors(),
+        );
         for (disc_sink.asSlice()) |existing_d| {
             if (existing_d.code == code and
                 existing_d.primary_span.start_byte == span.start_byte and
@@ -7286,10 +7311,13 @@ pub const CompilerDb = struct {
         sink_map: *std.AutoHashMapUnmanaged(u32, DiagnosticSink),
         allocator: std.mem.Allocator,
         raw_key: u32,
+        max_errors: u32,
     ) !*DiagnosticSink {
         const gop = try sink_map.getOrPut(allocator, raw_key);
         if (!gop.found_existing) {
-            gop.value_ptr.* = DiagnosticSink.init(allocator);
+            gop.value_ptr.* = DiagnosticSink.initWithLimit(allocator, max_errors);
+        } else if (max_errors > gop.value_ptr.max_errors) {
+            gop.value_ptr.max_errors = max_errors;
         }
         return gop.value_ptr;
     }
@@ -8682,7 +8710,7 @@ pub const CompilerDb = struct {
         const db: *CompilerDb = @fieldParentPtr("symbol_table", sym_table);
         if (header_path.len == 0) return .none;
 
-        var local_sink = DiagnosticSink.init(db.allocator);
+        var local_sink = db.initInternalSink();
         defer local_sink.deinit();
         const active_sink = diagnostic_sink orelse &local_sink;
 
@@ -9961,7 +9989,7 @@ pub const CompilerDb = struct {
         const file_id = def_id.fileId();
         const src_opt = if (self.source_inputs.getPtr(file_id.asInt())) |in_ptr| in_ptr.owned_text else null;
         const parsed_snap_opt = self.parsed_artifacts.get(file_id.asInt());
-        var scratch_sink = DiagnosticSink.init(self.allocator);
+        var scratch_sink = self.initInternalSink();
         defer scratch_sink.deinit();
 
         const elab_ok = if (mir_sast.analyzeAndElaborateMirModule(
@@ -10311,7 +10339,7 @@ pub const CompilerDb = struct {
             self.spec_observed_files = prev_obs_files;
         }
 
-        var local_diag = DiagnosticSink.init(self.allocator);
+        var local_diag = self.initInternalSink();
         defer local_diag.deinit();
         const eval_hook = mir_vm.makeComptimeEvalHook(self, top_def_id.asInt());
         const side_snap_opt = self.def_side_tables.get(top_def_id.asInt());
@@ -10388,7 +10416,7 @@ pub const CompilerDb = struct {
             self.symbol_table.is_internal_core = self.isCoreAllowedForFile(file_id);
             defer self.symbol_table.is_internal_core = was_sast_core;
 
-            var sast_scratch_sink = DiagnosticSink.init(self.allocator);
+            var sast_scratch_sink = self.initInternalSink();
             defer sast_scratch_sink.deinit();
             if (mir_sast.analyzeAndElaborateMirModule(
                 self.allocator,
@@ -11614,7 +11642,7 @@ pub const CompilerDb = struct {
             }
         }
 
-        var local_opt_sink = DiagnosticSink.init(out_allocator);
+        var local_opt_sink = DiagnosticSink.initWithLimit(out_allocator, self.effectiveInternalSinkMaxErrors());
         defer local_opt_sink.deinit();
         const active_opt_sink = if (diagnostic_sink) |ext_sink| ext_sink else &local_opt_sink;
 
@@ -11729,23 +11757,24 @@ pub const CompilerDb = struct {
                     for (proj.diagnostics.items) |diag_item| {
                         ext_sink.emit(diag_item) catch return error.OutOfMemory;
                     }
+                    ext_sink.truncated_error_count +|= proj.truncated_error_count;
                 }
                 for (active_defs.items) |active_def_id| {
                     if (self.getHirDiagnostics(active_def_id)) |hir_sink| {
                         for (hir_sink.diagnostics.items) |diag_item| {
                             ext_sink.emit(diag_item) catch return error.OutOfMemory;
                         }
+                        ext_sink.truncated_error_count +|= hir_sink.truncated_error_count;
                     }
                     if (self.getMirDiagnostics(active_def_id)) |mir_sink| {
                         for (mir_sink.diagnostics.items) |diag_item| {
                             ext_sink.emit(diag_item) catch return error.OutOfMemory;
                         }
+                        ext_sink.truncated_error_count +|= mir_sink.truncated_error_count;
                     }
-                    if (self.getComptimeDiagnostics(active_def_id)) |ct_sink| {
-                        for (ct_sink.diagnostics.items) |diag_item| {
-                            ext_sink.emit(diag_item) catch return error.OutOfMemory;
-                        }
-                    }
+                }
+                if (ext_sink.truncated_error_count > 0) {
+                    ext_sink.has_reached_limit = true;
                 }
             }
             return error.FrontendErrors;
@@ -11768,7 +11797,7 @@ pub const CompilerDb = struct {
         // Materialize reachable `@embed_bytes` constants per body:
         var blob_store = mir.MirBlobStore.init(self.allocator);
         defer blob_store.deinit();
-        var local_embed_sink = DiagnosticSink.init(self.allocator);
+        var local_embed_sink = self.initInternalSink();
         defer local_embed_sink.deinit();
         const active_embed_sink = if (options.diagnostic_sink) |ext_sink| ext_sink else &local_embed_sink;
         const active_io = if (options.io) |io_handle| io_handle else self.embed_io;
@@ -12397,6 +12426,7 @@ pub const CompilerDb = struct {
         };
 
         const parsed_ptr = gop.value_ptr;
+        parsed_ptr.diagnostics.max_errors = self.effectiveInternalSinkMaxErrors();
         const is_c_import_virtual = file_id.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE;
         const use_file_cfg_cutoff = !self.is_ide_lossless_mode and
             !is_c_import_virtual and
@@ -12672,12 +12702,14 @@ pub const CompilerDb = struct {
         sink_map: *std.AutoHashMapUnmanaged(u32, DiagnosticSink),
         allocator: std.mem.Allocator,
         raw_key: u32,
+        max_errors: u32,
     ) !*DiagnosticSink {
         const gop = try sink_map.getOrPut(allocator, raw_key);
         if (!gop.found_existing) {
-            gop.value_ptr.* = DiagnosticSink.init(allocator);
+            gop.value_ptr.* = DiagnosticSink.initWithLimit(allocator, max_errors);
         } else {
             gop.value_ptr.resetRetainingCapacity();
+            gop.value_ptr.max_errors = max_errors;
         }
         return gop.value_ptr;
     }
@@ -12687,12 +12719,14 @@ pub const CompilerDb = struct {
         sink_map: *std.AutoHashMapUnmanaged(u64, DiagnosticSink),
         allocator: std.mem.Allocator,
         raw_key: u64,
+        max_errors: u32,
     ) !*DiagnosticSink {
         const gop = try sink_map.getOrPut(allocator, raw_key);
         if (!gop.found_existing) {
-            gop.value_ptr.* = DiagnosticSink.init(allocator);
+            gop.value_ptr.* = DiagnosticSink.initWithLimit(allocator, max_errors);
         } else {
             gop.value_ptr.resetRetainingCapacity();
+            gop.value_ptr.max_errors = max_errors;
         }
         return gop.value_ptr;
     }
@@ -12761,6 +12795,7 @@ pub const CompilerDb = struct {
             &self.comptime_diagnostics,
             self.allocator,
             def_id.asInt(),
+            self.effectiveInternalSinkMaxErrors(),
         );
         try self.emitComptimeCycleIntoSink(sink, def_id);
     }
@@ -13335,6 +13370,7 @@ pub const CompilerDb = struct {
             &self.sig_diagnostics,
             self.allocator,
             target_fid.asInt(),
+            self.effectiveInternalSinkMaxErrors(),
         );
         if (self.discovery_diagnostics.getPtr(target_fid.asInt())) |disc_sink| {
             for (disc_sink.asSlice()) |disc_diag| {
@@ -13921,7 +13957,12 @@ pub const CompilerDb = struct {
                 }
 
                 const member_sig_sink = self.sig_diagnostics.getPtr(member_fid.asInt()) orelse
-                    try resetOrCreateDefDiagSink(&self.sig_diagnostics, self.allocator, member_fid.asInt());
+                    try resetOrCreateDefDiagSink(
+                        &self.sig_diagnostics,
+                        self.allocator,
+                        member_fid.asInt(),
+                        self.effectiveInternalSinkMaxErrors(),
+                    );
                 const newly_bound = symbol_resolver.resolveFileUseImportsPass(
                     &self.symbol_table,
                     &self.interner,
@@ -13975,7 +14016,12 @@ pub const CompilerDb = struct {
         }
 
         const cx_sig_sink = self.sig_diagnostics.getPtr(cx_fid.asInt()) orelse
-            try resetOrCreateDefDiagSink(&self.sig_diagnostics, self.allocator, cx_fid.asInt());
+            try resetOrCreateDefDiagSink(
+                &self.sig_diagnostics,
+                self.allocator,
+                cx_fid.asInt(),
+                self.effectiveInternalSinkMaxErrors(),
+            );
         symbol_resolver.resolveFileUseImports(
             &self.symbol_table,
             &self.interner,
@@ -14464,10 +14510,11 @@ pub const CompilerDb = struct {
                     self.symbol_table.cfg_env = prev_cfg_env;
                 }
 
-                var local_sig_sink = if (self.sig_diagnostics.fetchRemove(file_id.asInt())) |removed_kv|
-                    removed_kv.value
-                else
-                    DiagnosticSink.init(self.allocator);
+                var local_sig_sink = if (self.sig_diagnostics.fetchRemove(file_id.asInt())) |removed_kv| blk_sig: {
+                    var reused_sig = removed_kv.value;
+                    reused_sig.max_errors = self.effectiveInternalSinkMaxErrors();
+                    break :blk_sig reused_sig;
+                } else self.initInternalSink();
                 var is_sig_sink_installed = false;
                 errdefer if (!is_sig_sink_installed) local_sig_sink.deinit();
                 const sig_sink = &local_sig_sink;
@@ -15145,7 +15192,7 @@ pub const CompilerDb = struct {
                 self.symbol_table.cfg_env = prev_cfg;
             }
 
-            var scratch_sink = DiagnosticSink.init(self.allocator);
+            var scratch_sink = self.initInternalSink();
             defer scratch_sink.deinit();
 
             var checker = TypeChecker.init(
@@ -15480,8 +15527,9 @@ pub const CompilerDb = struct {
                 var local_body_sink = if (self.body_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
                     var reused_sink = removed_kv.value;
                     reused_sink.resetRetainingCapacity();
+                    reused_sink.max_errors = self.effectiveInternalSinkMaxErrors();
                     break :blk_reuse reused_sink;
-                } else DiagnosticSink.init(self.allocator);
+                } else self.initInternalSink();
                 var is_body_sink_installed = false;
                 errdefer if (!is_body_sink_installed) local_body_sink.deinit();
                 const body_sink = &local_body_sink;
@@ -16189,7 +16237,7 @@ pub const CompilerDb = struct {
 
         var fallback_store: ?hir.HirStore = null;
         defer if (fallback_store) |*fs| fs.deinit();
-        var hir_scratch_sink = DiagnosticSink.init(self.allocator);
+        var hir_scratch_sink = self.initInternalSink();
         defer hir_scratch_sink.deinit();
 
         const forwardHirComptimeErrors = struct {
@@ -16288,7 +16336,7 @@ pub const CompilerDb = struct {
             break :blk_fallback &fallback_store.?;
         };
 
-        var mir_scratch_sink = DiagnosticSink.init(self.allocator);
+        var mir_scratch_sink = self.initInternalSink();
         defer mir_scratch_sink.deinit();
 
         var ext_sub_stores: std.ArrayListUnmanaged(*const hir.HirStore) = .empty;
@@ -16580,7 +16628,7 @@ pub const CompilerDb = struct {
                         return;
                     }
 
-                    var spec_sink = DiagnosticSink.init(db.allocator);
+                    var spec_sink = db.initInternalSink();
                     defer spec_sink.deinit();
                     const maybe_bundle: ?*const mir.MirModuleBundle = db.buildSpecializedDefMirBundle(
                         callee_def,
@@ -16694,7 +16742,7 @@ pub const CompilerDb = struct {
         else
             typed_body.error_count > 0;
 
-        var local_sast_sink = DiagnosticSink.init(self.allocator);
+        var local_sast_sink = self.initInternalSink();
         var is_sink_installed = false;
         errdefer if (!is_sink_installed) local_sast_sink.deinit();
 
@@ -16796,7 +16844,7 @@ pub const CompilerDb = struct {
                     sast_res.deinit();
                     has_live_sast_res = false;
                     local_sast_sink.deinit();
-                    local_sast_sink = DiagnosticSink.init(self.allocator);
+                    local_sast_sink = self.initInternalSink();
                     for (active_bodies.items) |*body_item| body_item.deinit();
                     active_bodies.clearRetainingCapacity();
 
@@ -17419,6 +17467,23 @@ pub const CompilerDb = struct {
             };
         }
 
+        const rebased_witness: ?diagnostic.DiagnosticWitness = if (diag_item.witness) |src_wit| blk_wit: {
+            const rebased_hops = try arena_alloc.alloc(diagnostic.WitnessHop, src_wit.hops.len);
+            for (src_wit.hops, 0..) |hop_item, hop_i| {
+                rebased_hops[hop_i] = .{
+                    .fn_symbol = hop_item.fn_symbol,
+                    .span = rebaseSpanForFile(hop_item.span, file_id, min_origin_byte, byte_delta),
+                    .reason = hop_item.reason,
+                    .cross_file = hop_item.cross_file,
+                };
+            }
+            break :blk_wit .{
+                .contract_or_pkg = src_wit.contract_or_pkg,
+                .violating_effect_or_budget = src_wit.violating_effect_or_budget,
+                .hops = rebased_hops,
+            };
+        } else null;
+
         try proj_sink.emit(.{
             .code = diag_item.code,
             .severity = effective_severity,
@@ -17427,6 +17492,8 @@ pub const CompilerDb = struct {
             .labels = rebased_labels,
             .notes = diag_item.notes,
             .suggestions = rebased_suggestions,
+            .witness = rebased_witness,
+            .was_applied_by_fix = diag_item.was_applied_by_fix,
         });
     }
 
@@ -17488,6 +17555,8 @@ pub const CompilerDb = struct {
             .labels = dup_labels,
             .notes = dup_notes,
             .suggestions = dup_fixes,
+            .witness = diag_item.witness,
+            .was_applied_by_fix = diag_item.was_applied_by_fix,
         });
     }
 
@@ -20342,8 +20411,9 @@ pub const CompilerDb = struct {
         var local_proj_sink = if (self.projected_file_diagnostics.fetchRemove(file_id.asInt())) |removed_kv| blk_reuse: {
             var reused_sink = removed_kv.value;
             reused_sink.resetRetainingCapacity();
+            reused_sink.max_errors = self.effectiveInternalSinkMaxErrors();
             break :blk_reuse reused_sink;
-        } else DiagnosticSink.init(self.allocator);
+        } else self.initInternalSink();
         var is_proj_sink_installed = false;
         errdefer if (!is_proj_sink_installed) local_proj_sink.deinit();
         const proj_sink = &local_proj_sink;
@@ -20354,6 +20424,7 @@ pub const CompilerDb = struct {
             null;
 
         if (self.parsed_artifacts.getPtr(file_id.asInt())) |parsed_ptr| {
+            proj_sink.truncated_error_count +|= parsed_ptr.diagnostics.truncated_error_count;
             for (parsed_ptr.diagnostics.asSlice()) |diag_item| {
                 filterAndRebaseDiagnosticIntoSink(
                     proj_sink,
@@ -20439,6 +20510,7 @@ pub const CompilerDb = struct {
 
         if (is_lint_target) {
             const doc_chk = try self.checkItemDocs(file_id);
+            proj_sink.truncated_error_count +|= doc_chk.diagnostics.truncated_error_count;
             for (doc_chk.diagnostics.asSlice()) |doc_diag| {
                 filterAndCloneSweepDiagnosticIntoSink(
                     proj_sink,
@@ -20453,6 +20525,7 @@ pub const CompilerDb = struct {
         }
 
         if (self.sig_diagnostics.getPtr(file_id.asInt())) |sig_sink| {
+            proj_sink.truncated_error_count +|= sig_sink.truncated_error_count;
             for (sig_sink.asSlice()) |diag_item| {
                 filterAndRebaseDiagnosticIntoSink(
                     proj_sink,
@@ -20470,6 +20543,7 @@ pub const CompilerDb = struct {
 
         for (def_snaps) |snap| {
             if (self.body_diagnostics.getPtr(snap.def_id.asInt())) |body_sink| {
+                proj_sink.truncated_error_count +|= body_sink.truncated_error_count;
                 for (body_sink.asSlice()) |diag_item| {
                     filterAndRebaseDiagnosticIntoSink(
                         proj_sink,
@@ -20485,6 +20559,7 @@ pub const CompilerDb = struct {
                 }
             }
             if (self.sast_diagnostics.getPtr(snap.def_id.asInt())) |sast_sink| {
+                proj_sink.truncated_error_count +|= sast_sink.truncated_error_count;
                 for (sast_sink.asSlice()) |diag_item| {
                     filterAndRebaseDiagnosticIntoSink(
                         proj_sink,
@@ -20500,6 +20575,7 @@ pub const CompilerDb = struct {
                 }
             }
             if (self.comptime_diagnostics.getPtr(snap.def_id.asInt())) |ct_sink| {
+                proj_sink.truncated_error_count +|= ct_sink.truncated_error_count;
                 for (ct_sink.asSlice()) |diag_item| {
                     filterAndRebaseDiagnosticIntoSink(
                         proj_sink,
@@ -20559,7 +20635,7 @@ pub const CompilerDb = struct {
                     &file_inactive_cfg_idents,
                 ) catch return error.OutOfMemory;
 
-                var sym_sweep_sink = DiagnosticSink.init(self.allocator);
+                var sym_sweep_sink = self.initInternalSink();
                 defer sym_sweep_sink.deinit();
 
                 if (eff_rules.isEnabled(.confusable_ident)) {
@@ -20783,10 +20859,14 @@ pub const CompilerDb = struct {
         proj_sink.diagnostics.items.len = dedup_len;
         proj_sink.error_count = recomputed_errs;
         proj_sink.warning_count = recomputed_warns;
+        if (proj_sink.truncated_error_count > 0 or proj_sink.error_count >= proj_sink.max_errors) {
+            proj_sink.has_reached_limit = true;
+        }
 
         var proj_hasher = StructuralHasher.init();
         proj_hasher.updateU32(file_id.asInt());
         proj_hasher.updateU32(@intCast(dedup_len));
+        proj_hasher.updateU32(proj_sink.truncated_error_count);
         for (proj_sink.diagnostics.items) |diag_item| {
             proj_hasher.updateU16(diag_item.code.asInt());
             proj_hasher.updateU8(@backingInt(diag_item.severity));
@@ -20794,6 +20874,7 @@ pub const CompilerDb = struct {
             proj_hasher.updateU32(diag_item.primary_span.end_byte);
             proj_hasher.updateBytes(diag_item.message);
             proj_hasher.updateU32(@intCast(diag_item.suggestions.len));
+            proj_hasher.updateU8(@intFromBool(diag_item.witness != null));
         }
         const proj_fp = proj_hasher.final();
         if (self.projected_file_diagnostics.fetchPut(
@@ -20823,7 +20904,12 @@ pub const CompilerDb = struct {
         if (self.item_trees.getPtr(file_id.asInt())) |tree_ptr| {
             if (tree_ptr.getEntry(def_id)) |entry| {
                 if (entry.kind == .extern_static or entry.kind == .ffi_extern_block) {
-                    _ = try resetOrCreateDefDiagSink(&self.hir_diagnostics, self.allocator, def_id.asInt());
+                    _ = try resetOrCreateDefDiagSink(
+                        &self.hir_diagnostics,
+                        self.allocator,
+                        def_id.asInt(),
+                        self.effectiveInternalSinkMaxErrors(),
+                    );
                     var empty_store = hir.HirStore.init(self.allocator, file_id);
                     empty_store.target_layout = active_layout;
                     const empty_fp = computeHirStoreFingerprint(
@@ -20848,8 +20934,9 @@ pub const CompilerDb = struct {
         var local_hir_sink = if (self.hir_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
             var reused_sink = removed_kv.value;
             reused_sink.resetRetainingCapacity();
+            reused_sink.max_errors = self.effectiveInternalSinkMaxErrors();
             break :blk_reuse reused_sink;
-        } else DiagnosticSink.init(self.allocator);
+        } else self.initInternalSink();
         errdefer local_hir_sink.deinit();
 
         const is_hir_including_tests = try self.isIncludingTestsForFile(file_id);
@@ -20983,8 +21070,9 @@ pub const CompilerDb = struct {
         var local_mir_sink = if (self.mir_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
             var reused_sink = removed_kv.value;
             reused_sink.resetRetainingCapacity();
+            reused_sink.max_errors = self.effectiveInternalSinkMaxErrors();
             break :blk_reuse reused_sink;
-        } else DiagnosticSink.init(self.allocator);
+        } else self.initInternalSink();
         var is_mir_sink_installed = false;
         errdefer if (!is_mir_sink_installed) local_mir_sink.deinit();
         const mir_sink = &local_mir_sink;
@@ -21085,7 +21173,7 @@ pub const CompilerDb = struct {
         const mir_art = try self.buildDefMirArtifact(def_id);
         try self.unwindIfCanceled();
 
-        var local_ct_sink = DiagnosticSink.init(self.allocator);
+        var local_ct_sink = self.initInternalSink();
         var is_ct_sink_installed = false;
         defer if (!is_ct_sink_installed) local_ct_sink.deinit();
         const ct_sink: *DiagnosticSink = &local_ct_sink;
@@ -21155,7 +21243,7 @@ pub const CompilerDb = struct {
                 try cloned_bodies.append(self.allocator, dup_body);
             }
 
-            var gate_sink = DiagnosticSink.init(self.allocator);
+            var gate_sink = self.initInternalSink();
             defer gate_sink.deinit();
 
             if (mir_sast.analyzeAndElaborateMirModule(
@@ -21206,6 +21294,7 @@ pub const CompilerDb = struct {
                             .message = dup_msg,
                             .labels = dup_labels,
                             .notes = dup_notes,
+                            .witness = diag_item.witness,
                         });
                     }
                 }
@@ -21387,8 +21476,9 @@ pub const CompilerDb = struct {
         var local_opt_sink = if (self.opt_diagnostics.fetchRemove(mode_key.asU64())) |removed_kv| blk_reuse: {
             var reused_sink = removed_kv.value;
             reused_sink.resetRetainingCapacity();
+            reused_sink.max_errors = self.effectiveInternalSinkMaxErrors();
             break :blk_reuse reused_sink;
-        } else DiagnosticSink.init(self.allocator);
+        } else self.initInternalSink();
         var is_opt_sink_installed = false;
         errdefer if (!is_opt_sink_installed) local_opt_sink.deinit();
         const opt_sink = &local_opt_sink;

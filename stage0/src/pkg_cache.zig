@@ -14,6 +14,7 @@ const mem_foundation = @import("mem_foundation.zig");
 const vfs_sourcemap = @import("vfs_sourcemap.zig");
 const diagnostic = @import("diag/diagnostic.zig");
 const pkg_manifest = @import("pkg_manifest.zig");
+const pkg_cxd_seam = @import("pkg_cxd_seam.zig");
 const codegen_abi = @import("codegen_abi.zig");
 
 const Span = mem_foundation.Span;
@@ -121,6 +122,8 @@ pub const CacheKeyDomain = enum(u8) {
     cxi_summary = 2,
     /// RFC 6962 transparency-log Merkle tiles (`3`).
     tlog_tile = 3,
+    /// Binary `.cxd` documentation sidecars paired with `.cxi` (`4`).
+    cxd_doc = 4,
 };
 
 /// Exact 40-byte (`320`-bit, `0` padding) lookup key for `BoundedMetadataLru`.
@@ -477,6 +480,68 @@ pub const PkgCache = struct {
             span,
         );
         try self.metadata_lru.put(.{ .digest = cxi_blake3, .domain = .cxi_summary }, cxi_bytes);
+    }
+
+    /// Atomically validates and publishes an 8-byte-aligned `.cxd` documentation sidecar under `cxi/<2-hex>/<62-hex>.cxd`.
+    pub fn publishCxdSidecar(
+        self: *PkgCache,
+        io: std.Io,
+        cxd_bytes: []const u8,
+        key_blake3: [32]u8,
+        sink: ?*DiagnosticSink,
+        span: Span,
+    ) !void {
+        _ = pkg_cxd_seam.CxdView.parseAndValidate(cxd_bytes) catch {
+            try emitIntegrityDiagnostic(sink, span, "staged `.cxd` documentation sidecar failed structural validation");
+            return error.CacheIntegrityMismatch;
+        };
+        try self.publishImmutableArtifact(
+            io,
+            "cxi",
+            ".cxd",
+            cxd_bytes,
+            key_blake3,
+            sink,
+            span,
+        );
+        try self.metadata_lru.put(.{ .digest = key_blake3, .domain = .cxd_doc }, cxd_bytes);
+    }
+
+    /// Loads and validates `<key_blake3>.cxd` into a caller-owned `align(8)` buffer (`null` on miss, `E0015` on corruption).
+    pub fn loadOptionalVerifiedCxdSidecar(
+        self: *PkgCache,
+        io: std.Io,
+        key_blake3: [32]u8,
+        sink: ?*DiagnosticSink,
+        span: Span,
+    ) !?struct {
+        owned_bytes: []align(8) u8,
+        view: pkg_cxd_seam.CxdView,
+    } {
+        const cache_key = LruCacheKey{ .digest = key_blake3, .domain = .cxd_doc };
+        if (self.metadata_lru.get(cache_key)) |cached_slice| {
+            const owned_copy = try self.allocator.alignedAlloc(u8, .@"8", cached_slice.len);
+            errdefer self.allocator.free(owned_copy);
+            @memcpy(owned_copy, cached_slice);
+            const parsed_view = pkg_cxd_seam.CxdView.parseAndValidate(owned_copy) catch {
+                try emitIntegrityDiagnostic(sink, span, "in-memory `.cxd` documentation sidecar failed validation");
+                return error.CacheIntegrityMismatch;
+            };
+            return .{ .owned_bytes = owned_copy, .view = parsed_view };
+        }
+
+        const raw_bytes = self.readShardedArtifactAligned8(io, "cxi", ".cxd", key_blake3) catch |read_err| switch (read_err) {
+            error.FileNotFound => return null,
+            else => return read_err,
+        };
+        errdefer self.allocator.free(raw_bytes);
+
+        const parsed_view = pkg_cxd_seam.CxdView.parseAndValidate(raw_bytes) catch {
+            try emitIntegrityDiagnostic(sink, span, "cached `.cxd` documentation sidecar is corrupt or tampered");
+            return error.CacheIntegrityMismatch;
+        };
+        try self.metadata_lru.put(cache_key, raw_bytes);
+        return .{ .owned_bytes = raw_bytes, .view = parsed_view };
     }
 
     /// Returns a borrowed 8-byte-aligned `.cxtree` slice from `metadata_lru` on hit (zero-alloc), or loads & caches from disk.

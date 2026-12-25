@@ -2236,7 +2236,7 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
     try std.testing.expectEqual(@as(usize, 158), @typeInfo(CstNodeKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 100), @typeInfo(AstTag).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(syntax.AstNode));
-    try std.testing.expectEqual(@as(usize, 245), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 247), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 64), corex.diagnostic.RuleId.COUNT);
     try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), corex.diagnostic.ALL_RULES_MASK);
 

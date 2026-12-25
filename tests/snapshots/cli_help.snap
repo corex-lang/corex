@@ -7,7 +7,9 @@ Commands:
   ▸ bench        Run statistical performance benchmarks and emit monochrome report tables
   ▸ build        Compile a CoreX package or source file into a native or WebAssembly artifact
   ▸ check        Run fast syntax, type, region, and SAST verification without codegen
+  ▸ doc          Query symbol signatures, inline error sets, contracts, and the LLM guide
   ▸ fmt          Format CoreX source files canonically using the lossless CST
+  ▸ init         Initialize a canonical CoreX package workspace in <5 ms
   ▸ lsp          Start the CoreX Language Server Protocol (LSP) daemon over stdio
   ▸ run          Compile and immediately execute a CoreX binary
   ▸ test         Compile and execute unit, snapshot, and safety verification suites

@@ -137,11 +137,25 @@ pub const CheckFixOptions = struct {
     allow_unsafe_fixes: bool = false,
     /// Optional explicit candidate `FileId` slice (`null` auto-discovers all editable lint-target files).
     candidate_files: ?[]const FileId = null,
+    /// Optional `--fix-code` bitset indexed by `@backingInt(DiagnosticCode)` (`null` allows all codes).
+    fix_code_bitset: ?std.StaticBitSet(256) = null,
+    /// Optional sink receiving winning diagnostics (`was_applied_by_fix = true`); cleared on rollback.
+    applied_audit_sink: ?*DiagnosticSink = null,
+    /// When `true`, populates `CheckFixReport.applied_audit_diags` (caller must invoke `report.deinit`).
+    collect_applied_audit_diags: bool = false,
 };
 
-/// Execution telemetry and rollback outcome returned by `applyCheckFixesOnDb`.
+/// Pre-fix UTF-8 source buffer snapshot for an edited `FileId`, preserving pre-fix `Span4` coordinates.
+pub const PreFixFileSnapshot = struct {
+    /// Target `FileId` whose source buffer was modified during `applyCheckFixesOnDb`.
+    file_id: FileId,
+    /// Original UTF-8 source bytes captured prior to Pass 0 mutations (owned by `CheckFixReport.audit_arena`).
+    source: []const u8,
+};
+
+/// Execution telemetry, rollback outcome, and optional `"fixed": true` audit log returned by `applyCheckFixesOnDb`.
 pub const CheckFixReport = struct {
-    /// Total `.machine_applicable` `SuggestedFix` bundles applied across all passes (`0` on rollback).
+    /// Total eligible `SuggestedFix` bundles applied across all passes (`0` on rollback).
     applied_fix_count: u32 = 0,
     /// Number of editable `.root` files whose final bytes differ from the pre-fix snapshot.
     modified_file_count: u32 = 0,
@@ -149,6 +163,35 @@ pub const CheckFixReport = struct {
     pass_count: u8 = 0,
     /// `true` if the Rollback Guard reverted all edits due to new syntax errors or increased error count.
     is_rolled_back: bool = false,
+    /// Deep-cloned winning diagnostics (`was_applied_by_fix == true`) when `collect_applied_audit_diags` is set.
+    applied_audit_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty,
+    /// Pre-fix source buffers for modified files when `collect_applied_audit_diags` is set (owned by `audit_arena`).
+    pre_fix_snapshots: []const PreFixFileSnapshot = &.{},
+    /// Backing bump arena owning strings and slices inside `applied_audit_diags` (`null` when uncollected).
+    audit_arena: ?mem_foundation.BumpArena = null,
+
+    /// Releases `applied_audit_diags` and its backing `audit_arena` when populated.
+    pub fn deinit(self: *CheckFixReport, allocator: std.mem.Allocator) void {
+        self.applied_audit_diags.deinit(allocator);
+        self.pre_fix_snapshots = &.{};
+        if (self.audit_arena) |*arena_val| {
+            arena_val.deinit();
+            self.audit_arena = null;
+        }
+    }
+};
+
+/// Alias of `CheckFixReport` matching `ADR-28A` `CheckFixSummary` terminology.
+pub const CheckFixSummary = CheckFixReport;
+
+/// Multi-file `SuggestedFix` candidate paired with its originating `Diagnostic` for `--fix` audit tracking.
+const MultiFileFixCandidate = struct {
+    /// Original multi-file `SuggestedFix` retaining its `.applicability`.
+    fix: SuggestedFix,
+    /// Originating diagnostic carrying `fix` as its single suggestion and `was_applied_by_fix = true`.
+    origin_diag: diagnostic.Diagnostic,
+    /// Snapshot index of the file where `origin_diag` was emitted (emitted at most once across touched files).
+    primary_snap_idx: usize,
 };
 
 /// Canonical capability bit metadata pairing an `EffectCapabilityMask` bit with its `DR-17` name.
@@ -7782,21 +7825,115 @@ fn runFullCheckAcrossSnapshots(
     };
 }
 
-/// Appends eligible `SuggestedFix` items from `proj_sink` targeting `file_id` into `out_fixes`.
-fn appendProjectedFixesForFile(
+/// Returns `true` when `code` is permitted by `fix_code_bitset` (or when no filter bitset is active).
+fn isDiagCodeAllowedByFixFilter(
+    code: diagnostic.DiagnosticCode,
+    fix_code_bitset: ?std.StaticBitSet(256),
+) bool {
+    const bitset = fix_code_bitset orelse return true;
+    return bitset.isSet(code.asInt());
+}
+
+/// Deep-clones `src_diag` (including `labels`, `notes`, `suggestions`, and `witness`) into `arena`.
+fn cloneDiagnosticIntoBumpArena(
+    arena: *mem_foundation.BumpArena,
+    src_diag: diagnostic.Diagnostic,
+) !diagnostic.Diagnostic {
+    const cloned_labels = try arena.allocSlice(diagnostic.LabeledSpan, src_diag.labels.len);
+    for (src_diag.labels, 0..) |label_item, i| {
+        cloned_labels[i] = .{
+            .span = label_item.span,
+            .label = try arena.dupe(u8, label_item.label),
+            .style = label_item.style,
+        };
+    }
+
+    const cloned_notes = try arena.allocSlice([]const u8, src_diag.notes.len);
+    for (src_diag.notes, 0..) |note_text, i| {
+        cloned_notes[i] = try arena.dupe(u8, note_text);
+    }
+
+    const cloned_suggestions = try arena.allocSlice(SuggestedFix, src_diag.suggestions.len);
+    for (src_diag.suggestions, 0..) |sug_item, i| {
+        cloned_suggestions[i] = .{
+            .message = try arena.dupe(u8, sug_item.message),
+            .applicability = sug_item.applicability,
+            .priority = sug_item.priority,
+            .edits = try arena.dupe(TextEdit, sug_item.edits),
+        };
+    }
+
+    const cloned_witness: ?diagnostic.DiagnosticWitness = if (src_diag.witness) |src_wit|
+        try diagnostic.cloneWitnessInArena(arena, src_wit)
+    else
+        null;
+
+    return .{
+        .code = src_diag.code,
+        .severity = src_diag.severity,
+        .primary_span = src_diag.primary_span,
+        .message = try arena.dupe(u8, src_diag.message),
+        .labels = cloned_labels,
+        .notes = cloned_notes,
+        .suggestions = cloned_suggestions,
+        .witness = cloned_witness,
+        .was_applied_by_fix = src_diag.was_applied_by_fix,
+    };
+}
+
+/// Appends a winning `Diagnostic` (`was_applied_by_fix = true`) into configured audit collectors.
+fn recordWinningAuditDiagnostic(
     allocator: std.mem.Allocator,
+    options: CheckFixOptions,
+    report_audit_arena: *?mem_foundation.BumpArena,
+    report_audit_diags: *std.ArrayListUnmanaged(diagnostic.Diagnostic),
+    winning_diag: diagnostic.Diagnostic,
+) !void {
+    var tagged_diag = winning_diag;
+    tagged_diag.was_applied_by_fix = true;
+
+    if (options.applied_audit_sink) |sink_ptr| {
+        try sink_ptr.emit(tagged_diag);
+    }
+    if (report_audit_arena.*) |*arena_val| {
+        try report_audit_diags.append(
+            allocator,
+            try cloneDiagnosticIntoBumpArena(arena_val, tagged_diag),
+        );
+    }
+}
+
+/// Appends eligible `SuggestedFix` items (deep-cloned into `pass_arena`) and paired audit diagnostics.
+fn appendProjectedFixesForFile(
+    pass_arena: *mem_foundation.BumpArena,
     db: *CompilerDb,
     file_id: FileId,
     proj_sink: *const DiagnosticSink,
     allow_unsafe_fixes: bool,
+    fix_code_bitset: ?std.StaticBitSet(256),
     out_fixes: *std.ArrayListUnmanaged(SuggestedFix),
+    out_fix_diags: *std.ArrayListUnmanaged(?diagnostic.Diagnostic),
 ) !void {
+    const pass_alloc = pass_arena.asAllocator();
     const has_file_errors = proj_sink.hasErrors();
     for (proj_sink.diagnostics.items) |diag_item| {
+        if (!isDiagCodeAllowedByFixFilter(diag_item.code, fix_code_bitset)) continue;
+
         if (diag_item.code == .e0220_retired_bang_prefix and diag_item.suggestions.len == 0) {
-            if (try db.resolveBangFixSuggestion(file_id, diag_item.primary_span)) |bang_fix| {
+            var base_diag = try cloneDiagnosticIntoBumpArena(pass_arena, diag_item);
+            if (try db.resolveBangFixSuggestion(file_id, base_diag.primary_span)) |bang_fix| {
                 if (bang_fix.applicability == .machine_applicable and bang_fix.edits.len > 0) {
-                    try out_fixes.append(allocator, bang_fix);
+                    const one_sug = try pass_arena.allocSlice(SuggestedFix, 1);
+                    one_sug[0] = .{
+                        .message = try pass_arena.dupe(u8, bang_fix.message),
+                        .applicability = bang_fix.applicability,
+                        .priority = bang_fix.priority,
+                        .edits = try pass_arena.dupe(TextEdit, bang_fix.edits),
+                    };
+                    base_diag.suggestions = one_sug;
+                    base_diag.was_applied_by_fix = true;
+                    try out_fixes.append(pass_alloc, one_sug[0]);
+                    try out_fix_diags.append(pass_alloc, base_diag);
                 }
                 continue;
             }
@@ -7817,9 +7954,12 @@ fn appendProjectedFixesForFile(
                 }
             }
             if (is_all_same_file) {
-                var promoted_fix = sug_item;
-                promoted_fix.applicability = .machine_applicable;
-                try out_fixes.append(allocator, promoted_fix);
+                var audit_diag = diag_item;
+                audit_diag.suggestions = (&sug_item)[0..1];
+                audit_diag.was_applied_by_fix = true;
+                const cloned_diag = try cloneDiagnosticIntoBumpArena(pass_arena, audit_diag);
+                try out_fixes.append(pass_alloc, cloned_diag.suggestions[0]);
+                try out_fix_diags.append(pass_alloc, cloned_diag);
             }
         }
     }
@@ -8747,13 +8887,28 @@ pub fn applyCheckFixesOnDb(
         snapshots.deinit(allocator);
     }
 
+    if (options.applied_audit_sink) |sink_ptr| {
+        sink_ptr.resetRetainingCapacity();
+    }
+
     try collectEditableRootCandidates(allocator, db, options, &snapshots);
     if (snapshots.items.len == 0) return .{};
+
+    var report_audit_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty;
+    var report_audit_arena: ?mem_foundation.BumpArena = if (options.collect_applied_audit_diags)
+        mem_foundation.BumpArena.init(allocator)
+    else
+        null;
+    errdefer {
+        report_audit_diags.deinit(allocator);
+        if (report_audit_arena) |*arena_val| arena_val.deinit();
+        if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
+    }
 
     // [1] Establish pre-fix baseline error count and per-file syntax error status:
     const baseline_check = try runFullCheckAcrossSnapshots(db, snapshots.items, true);
 
-    // [2] Iterate `0 .. MAX_CHECK_FIX_PASSES` applying disjoint `.machine_applicable` fixes per file:
+    // [2] Iterate `0 .. MAX_CHECK_FIX_PASSES` applying disjoint eligible fixes per file:
     var total_applied_fixes: u32 = 0;
     var passes_executed: u8 = 0;
 
@@ -8777,27 +8932,35 @@ pub fn applyCheckFixesOnDb(
         const snap_count = snapshots.items.len;
         const file_has_errors = try pass_alloc.alloc(bool, snap_count);
         const per_file_fixes = try pass_alloc.alloc(std.ArrayListUnmanaged(SuggestedFix), snap_count);
+        const per_file_fix_diags = try pass_alloc.alloc(
+            std.ArrayListUnmanaged(?diagnostic.Diagnostic),
+            snap_count,
+        );
         for (snapshots.items, 0..) |snap_item, idx| {
             const sink_ptr = try db.projectFileDiagnostics(snap_item.file_id);
             file_has_errors[idx] = sink_ptr.hasErrors();
             per_file_fixes[idx] = .empty;
+            per_file_fix_diags[idx] = .empty;
         }
 
         // Collect multi-file atomic `SuggestedFix`es (`W0201`, `W0206`, `W0207`, `W0413`) and single-file fixes:
-        var multi_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
+        var multi_fixes: std.ArrayListUnmanaged(MultiFileFixCandidate) = .empty;
         for (snapshots.items, 0..) |snap_item, idx| {
             const proj_sink = try db.projectFileDiagnostics(snap_item.file_id);
             try appendProjectedFixesForFile(
-                pass_alloc,
+                &pass_arena,
                 db,
                 snap_item.file_id,
                 proj_sink,
                 options.allow_unsafe_fixes,
+                options.fix_code_bitset,
                 &per_file_fixes[idx],
+                &per_file_fix_diags[idx],
             );
             if (file_has_errors[idx]) continue;
             const refreshed_sink = try db.projectFileDiagnostics(snap_item.file_id);
             for (refreshed_sink.diagnostics.items) |diag_item| {
+                if (!isDiagCodeAllowedByFixFilter(diag_item.code, options.fix_code_bitset)) continue;
                 for (diag_item.suggestions) |sug_item| {
                     const is_eligible = sug_item.applicability == .machine_applicable or
                         (options.allow_unsafe_fixes and sug_item.applicability == .maybe_incorrect);
@@ -8816,7 +8979,15 @@ pub fn applyCheckFixesOnDb(
                         }
                     }
                     if (has_other_file and all_targets_valid) {
-                        try multi_fixes.append(pass_alloc, sug_item);
+                        var origin_diag = diag_item;
+                        origin_diag.suggestions = (&sug_item)[0..1];
+                        origin_diag.was_applied_by_fix = true;
+                        const cloned_origin = try cloneDiagnosticIntoBumpArena(&pass_arena, origin_diag);
+                        try multi_fixes.append(pass_alloc, .{
+                            .fix = cloned_origin.suggestions[0],
+                            .origin_diag = cloned_origin,
+                            .primary_snap_idx = idx,
+                        });
                     }
                 }
             }
@@ -8827,9 +8998,9 @@ pub fn applyCheckFixesOnDb(
             const accepted_spans = try pass_alloc.alloc(std.ArrayListUnmanaged(Span), snap_count);
             for (accepted_spans) |*sp_list| sp_list.* = .empty;
 
-            for (multi_fixes.items) |m_fix| {
+            for (multi_fixes.items) |multi_cand| {
                 var has_conflict = false;
-                for (m_fix.edits, 0..) |ed_a, ea_i| {
+                for (multi_cand.fix.edits, 0..) |ed_a, ea_i| {
                     const t_idx = snap_idx_by_fid.get(ed_a.file_id.asInt()).?;
                     for (accepted_spans[t_idx].items) |acc_sp| {
                         if (!(ed_a.end_byte < acc_sp.start_byte or ed_a.start_byte > acc_sp.end_byte)) {
@@ -8838,7 +9009,7 @@ pub fn applyCheckFixesOnDb(
                         }
                     }
                     if (has_conflict) break;
-                    for (m_fix.edits[0..ea_i]) |ed_b| {
+                    for (multi_cand.fix.edits[0..ea_i]) |ed_b| {
                         if (ed_a.file_id == ed_b.file_id and
                             !(ed_a.end_byte <= ed_b.start_byte or ed_a.start_byte >= ed_b.end_byte))
                         {
@@ -8850,7 +9021,8 @@ pub fn applyCheckFixesOnDb(
                 }
                 if (has_conflict) continue;
 
-                for (m_fix.edits) |ed_item| {
+                var has_attached_origin = false;
+                for (multi_cand.fix.edits) |ed_item| {
                     const t_idx = snap_idx_by_fid.get(ed_item.file_id.asInt()).?;
                     try accepted_spans[t_idx].append(
                         pass_alloc,
@@ -8859,11 +9031,24 @@ pub fn applyCheckFixesOnDb(
                     const one_edit = try pass_alloc.alloc(TextEdit, 1);
                     one_edit[0] = ed_item;
                     try per_file_fixes[t_idx].insert(pass_alloc, 0, .{
-                        .message = m_fix.message,
-                        .applicability = .machine_applicable,
+                        .message = multi_cand.fix.message,
+                        .applicability = multi_cand.fix.applicability,
                         .priority = .type_migration,
                         .edits = one_edit,
                     });
+                    const attached_diag: ?diagnostic.Diagnostic = if (!has_attached_origin and
+                        t_idx == multi_cand.primary_snap_idx)
+                    blk_attach: {
+                        has_attached_origin = true;
+                        break :blk_attach multi_cand.origin_diag;
+                    } else null;
+                    try per_file_fix_diags[t_idx].insert(pass_alloc, 0, attached_diag);
+                }
+                if (!has_attached_origin and multi_cand.fix.edits.len > 0) {
+                    const first_idx = snap_idx_by_fid.get(multi_cand.fix.edits[0].file_id.asInt()).?;
+                    if (per_file_fix_diags[first_idx].items.len > 0) {
+                        per_file_fix_diags[first_idx].items[0] = multi_cand.origin_diag;
+                    }
                 }
             }
         }
@@ -8871,13 +9056,18 @@ pub fn applyCheckFixesOnDb(
         var pass_applied_fixes: u32 = 0;
         for (snapshots.items, 0..) |*snap, idx| {
             if (per_file_fixes[idx].items.len == 0) continue;
+            const candidate_mask = try pass_alloc.alloc(bool, per_file_fixes[idx].items.len);
             const current_src = try db.getSourceText(snap.file_id);
-            const patch_outcome = try TransactionalPatcher.apply(
+            const patch_outcome = try TransactionalPatcher.applyWithOptions(
                 allocator,
                 current_src,
                 snap.file_id,
                 per_file_fixes[idx].items,
                 &db.interner,
+                .{
+                    .allow_unsafe_fixes = options.allow_unsafe_fixes,
+                    .out_applied_candidate_mask = candidate_mask,
+                },
             );
             defer allocator.free(patch_outcome.patched_source);
 
@@ -8885,6 +9075,18 @@ pub fn applyCheckFixesOnDb(
                 pass_applied_fixes += patch_outcome.applied_count;
                 total_applied_fixes += patch_outcome.applied_count;
                 snap.is_modified = true;
+                for (candidate_mask, 0..) |did_win, cand_i| {
+                    if (!did_win or cand_i >= per_file_fix_diags[idx].items.len) continue;
+                    if (per_file_fix_diags[idx].items[cand_i]) |winning_diag| {
+                        try recordWinningAuditDiagnostic(
+                            allocator,
+                            options,
+                            &report_audit_arena,
+                            &report_audit_diags,
+                            winning_diag,
+                        );
+                    }
+                }
                 try updateFileOverlayAndDb(db, options, snap.*, patch_outcome.patched_source);
             }
         }
@@ -8893,6 +9095,9 @@ pub fn applyCheckFixesOnDb(
     }
 
     if (total_applied_fixes == 0) {
+        report_audit_diags.deinit(allocator);
+        if (report_audit_arena) |*arena_val| arena_val.deinit();
+        if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
         return .{
             .applied_fix_count = 0,
             .modified_file_count = 0,
@@ -8995,34 +9200,61 @@ pub fn applyCheckFixesOnDb(
     }
 
     _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
-    for (snapshots.items) |snap| {
-        if (!snap.is_modified or snap.disk_script_prefix != null) continue;
-        const post_fmt_sink = try db.projectFileDiagnostics(snap.file_id);
-        if (!post_fmt_sink.hasErrors()) {
-            var w0002_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
-            defer w0002_fixes.deinit(allocator);
-            for (post_fmt_sink.diagnostics.items) |diag_item| {
-                if (diag_item.code != .w0002_unused_suppression) continue;
-                if (std.mem.indexOf(u8, diag_item.message, "non-idiomatic-syntax") == null) continue;
-                for (diag_item.suggestions) |sug_item| {
-                    if (sug_item.edits.len == 0) continue;
-                    var promoted = sug_item;
-                    promoted.applicability = .machine_applicable;
-                    try w0002_fixes.append(allocator, promoted);
+    if (isDiagCodeAllowedByFixFilter(.w0002_unused_suppression, options.fix_code_bitset)) {
+        for (snapshots.items) |snap| {
+            if (!snap.is_modified or snap.disk_script_prefix != null) continue;
+            const post_fmt_sink = try db.projectFileDiagnostics(snap.file_id);
+            if (!post_fmt_sink.hasErrors()) {
+                var w0002_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
+                defer w0002_fixes.deinit(allocator);
+                var w0002_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty;
+                defer w0002_diags.deinit(allocator);
+                var w0002_sug_arena = mem_foundation.BumpArena.init(allocator);
+                defer w0002_sug_arena.deinit();
+
+                for (post_fmt_sink.diagnostics.items) |diag_item| {
+                    if (diag_item.code != .w0002_unused_suppression) continue;
+                    if (std.mem.indexOf(u8, diag_item.message, "non-idiomatic-syntax") == null) continue;
+                    for (diag_item.suggestions) |sug_item| {
+                        if (sug_item.edits.len == 0) continue;
+                        const one_sug = try w0002_sug_arena.allocSlice(SuggestedFix, 1);
+                        one_sug[0] = sug_item;
+                        var audit_diag = diag_item;
+                        audit_diag.suggestions = one_sug;
+                        audit_diag.was_applied_by_fix = true;
+                        try w0002_fixes.append(allocator, sug_item);
+                        try w0002_diags.append(allocator, audit_diag);
+                    }
                 }
-            }
-            if (w0002_fixes.items.len > 0) {
-                const fmt_src = try db.getSourceText(snap.file_id);
-                const pruned = try TransactionalPatcher.apply(
-                    allocator,
-                    fmt_src,
-                    snap.file_id,
-                    w0002_fixes.items,
-                    &db.interner,
-                );
-                defer allocator.free(pruned.patched_source);
-                if (pruned.applied_count > 0 and !std.mem.eql(u8, pruned.patched_source, fmt_src)) {
-                    try updateFileOverlayAndDb(db, options, snap, pruned.patched_source);
+                if (w0002_fixes.items.len > 0) {
+                    const w0002_mask = try allocator.alloc(bool, w0002_fixes.items.len);
+                    defer allocator.free(w0002_mask);
+                    const fmt_src = try db.getSourceText(snap.file_id);
+                    const pruned = try TransactionalPatcher.applyWithOptions(
+                        allocator,
+                        fmt_src,
+                        snap.file_id,
+                        w0002_fixes.items,
+                        &db.interner,
+                        .{
+                            .allow_unsafe_fixes = true,
+                            .out_applied_candidate_mask = w0002_mask,
+                        },
+                    );
+                    defer allocator.free(pruned.patched_source);
+                    if (pruned.applied_count > 0 and !std.mem.eql(u8, pruned.patched_source, fmt_src)) {
+                        for (w0002_mask, 0..) |did_win, cand_i| {
+                            if (!did_win or cand_i >= w0002_diags.items.len) continue;
+                            try recordWinningAuditDiagnostic(
+                                allocator,
+                                options,
+                                &report_audit_arena,
+                                &report_audit_diags,
+                                w0002_diags.items[cand_i],
+                            );
+                        }
+                        try updateFileOverlayAndDb(db, options, snap, pruned.patched_source);
+                    }
                 }
             }
         }
@@ -9032,6 +9264,9 @@ pub fn applyCheckFixesOnDb(
     const post_check = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
     if (post_check.has_new_syntax_errors or post_check.total_errors > baseline_check.total_errors) {
         try rollbackSnapshotsInMemory(db, options, snapshots.items);
+        report_audit_diags.deinit(allocator);
+        if (report_audit_arena) |*arena_val| arena_val.deinit();
+        if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
         return .{
             .applied_fix_count = 0,
             .modified_file_count = 0,
@@ -9102,11 +9337,35 @@ pub fn applyCheckFixesOnDb(
         _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
     }
 
+    var pre_fix_snapshots_slice: []const PreFixFileSnapshot = &.{};
+    if (report_audit_arena) |*arena_val| {
+        var mod_snap_count: usize = 0;
+        for (snapshots.items) |snap_item| {
+            if (snap_item.is_modified) mod_snap_count += 1;
+        }
+        if (mod_snap_count > 0) {
+            const snap_out = try arena_val.allocSlice(PreFixFileSnapshot, mod_snap_count);
+            var out_i: usize = 0;
+            for (snapshots.items) |snap_item| {
+                if (!snap_item.is_modified) continue;
+                snap_out[out_i] = .{
+                    .file_id = snap_item.file_id,
+                    .source = try arena_val.dupe(u8, snap_item.original_bytes),
+                };
+                out_i += 1;
+            }
+            pre_fix_snapshots_slice = snap_out;
+        }
+    }
+
     return .{
         .applied_fix_count = total_applied_fixes,
         .modified_file_count = modified_files,
         .pass_count = passes_executed,
         .is_rolled_back = false,
+        .applied_audit_diags = report_audit_diags,
+        .pre_fix_snapshots = pre_fix_snapshots_slice,
+        .audit_arena = report_audit_arena,
     };
 }
 
@@ -10455,4 +10714,58 @@ test "test_phase114a_w0211_w0216_w0217_w0220_w0221_and_internal_jail_guard" {
     try std.testing.expect(saw_w0217);
     try std.testing.expect(saw_w0220);
     try std.testing.expect(saw_w0221);
+}
+
+test "test_phase114d_fix_code_filter_and_applied_audit_diags" {
+    var interner = try StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var vfs = VfsSourceMap.init(std.testing.allocator, &interner);
+    defer vfs.deinit(std.testing.io);
+    var db = try CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+
+    const sample_src =
+        "/# Filter Sample\n/#\n/# Exercises targeted `--fix-code` filtering.\n\n" ++
+        "/| Computes doubled count.\n" ++
+        "pub fn compute_double(count: i32): i32 {\n" ++
+        "    var total = count + count;\n" ++
+        "    return (total);\n" ++
+        "}\n";
+
+    const fid = try vfs.setOverlay("src/filter_sample.cx", sample_src, .root);
+    _ = try db.setInput(fid, sample_src, .low);
+    try db.setFilePath(fid, "src/filter_sample.cx");
+    try db.setExplicitLintTargetFiles(&.{fid});
+
+    // [1] Filter strictly to `W0405` (`unused-mut-binding`), leaving `W0202` (`(total)`) untouched:
+    var only_w0405: std.StaticBitSet(256) = .empty;
+    try std.testing.expect(diagnostic.parseFixCodeFilter("unused-mut-binding", &only_w0405) == null);
+
+    var audit_sink = DiagnosticSink.init(std.testing.allocator);
+    defer audit_sink.deinit();
+
+    var fix_rep = try applyCheckFixesOnDb(std.testing.allocator, &db, .{
+        .vfs = &vfs,
+        .is_writing_to_disk = false,
+        .candidate_files = &.{fid},
+        .fix_code_bitset = only_w0405,
+        .applied_audit_sink = &audit_sink,
+        .collect_applied_audit_diags = true,
+    });
+    defer fix_rep.deinit(std.testing.allocator);
+
+    try std.testing.expect(!fix_rep.is_rolled_back);
+    try std.testing.expectEqual(@as(u32, 1), fix_rep.applied_fix_count);
+    try std.testing.expectEqual(@as(usize, 1), fix_rep.applied_audit_diags.items.len);
+    try std.testing.expectEqual(@as(usize, 1), audit_sink.countDiagnostics());
+    try std.testing.expect(fix_rep.applied_audit_diags.items[0].was_applied_by_fix);
+    try std.testing.expectEqual(
+        diagnostic.DiagnosticCode.w0405_unused_mut_binding,
+        fix_rep.applied_audit_diags.items[0].code,
+    );
+
+    // [2] Confirm `W0202` was not fixed during the `W0405`-only pass:
+    const mid_src = try db.getSourceText(fid);
+    try std.testing.expect(std.mem.indexOf(u8, mid_src, "let total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mid_src, "(total)") != null);
 }

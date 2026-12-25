@@ -30,6 +30,7 @@ const pkg_cache = @import("pkg_cache.zig");
 const codegen_abi = @import("codegen_abi.zig");
 const upgrade_rules = @import("upgrade_rules.zig");
 const diagnostic = @import("diag/diagnostic.zig");
+const json_renderer = @import("diag/json_renderer.zig");
 const style = @import("cli/style.zig");
 const box_draw = @import("cli/box_draw.zig");
 
@@ -118,9 +119,31 @@ pub const UpgradeOptions = struct {
     extra_pending_items: []const PendingUpgradeItem = &.{},
     /// `true` when upgrading a synthetic single-expression wrapper (`{expr}` hole) that must skip `formatSource`.
     skip_post_format: bool = false,
+    /// `true` when machine output (`ndjson` / `json` / `sarif`) suppresses human status banners.
+    suppress_human_output: bool = false,
+    /// Optional collector receiving one `UpgradedFileReport` per modified file for `"k": "upgraded"` wire records.
+    upgraded_reports_out: ?*std.ArrayListUnmanaged(UpgradedFileReport) = null,
 };
 
 // ----------------- Upgrade Outcomes & Reports -----------------
+
+/// Per-file machine-readable upgrade telemetry for `"k": "upgraded"` NDJSON/JSON emission (`DR-28` `ADR-28A`).
+pub const UpgradedFileReport = struct {
+    /// Upgraded `.cx` or `corex.toml` path (owned by caller allocator).
+    file_path: []u8,
+    /// Bitmask of applied `UpgradeRuleId` variants (`bit i == 1` for `@intFromEnum(rule_id) == i`).
+    rules_mask: u64 = 0,
+    /// Number of transactionally applied `SuggestedFix` bundles (`>= 1`).
+    edits_applied: u32 = 1,
+    /// Optional non-`UR-*` rule label (e.g., `"edition-2026"` or `"W0403"`) when `rules_mask == 0`.
+    fallback_rule_label: ?[]const u8 = null,
+
+    /// Releases `file_path` using `allocator`.
+    pub fn deinit(self: *UpgradedFileReport, allocator: std.mem.Allocator) void {
+        allocator.free(self.file_path);
+        self.* = undefined;
+    }
+};
 
 /// Result of running the Zero-Legacy upgrade pipeline on a single `.cx` source buffer.
 pub const FileUpgradeResult = struct {
@@ -134,6 +157,8 @@ pub const FileUpgradeResult = struct {
     passes_executed: u8 = 0,
     /// Total number of `SuggestedFix` bundles transactionally applied across all passes.
     applied_edit_count: u32 = 0,
+    /// Bitmask of `UpgradeRuleId` variants applied across all passes.
+    applied_rules_mask: u64 = 0,
     /// `true` if the post-upgrade syntax-error-count soundness guard rolled back to baseline.
     is_rolled_back: bool = false,
 
@@ -446,6 +471,8 @@ const PerFileState = struct {
     passes_run: u8 = 0,
     /// Total `SuggestedFix` bundles transactionally applied to this file.
     edits_applied: u32 = 0,
+    /// Bitmask of `UpgradeRuleId` rules applied across passes.
+    applied_rules_mask: u64 = 0,
 };
 
 // --------------------------------------- CONSTS ----------------------------------------
@@ -1718,23 +1745,82 @@ fn maskFrontmatterBytesInPlace(buffer: []u8, mask_len: usize) void {
     }
 }
 
+/// Extracts an `UpgradeRuleId` bitmask from a `SuggestedFix.message` containing `"UR-XX-YY"`.
+fn extractAppliedRuleBitFromMessage(message: []const u8) u64 {
+    if (message.len < 8) return 0;
+    var offset: usize = 0;
+    while (offset + 8 <= message.len) : (offset += 1) {
+        if ((message[offset] == 'U' or message[offset] == 'u') and
+            (message[offset + 1] == 'R' or message[offset + 1] == 'r') and
+            message[offset + 2] == '-' and
+            message[offset + 5] == '-')
+        {
+            if (upgrade_rules.lookupUpgradeRule(message[offset .. offset + 8])) |rule_id| {
+                return toRuleBit(rule_id);
+            }
+        }
+    }
+    return 0;
+}
+
+/// Records or merges an `UpgradedFileReport` inside `reports_out` when non-null.
+fn recordUpgradedFileReport(
+    allocator: std.mem.Allocator,
+    reports_out_opt: ?*std.ArrayListUnmanaged(UpgradedFileReport),
+    file_path: []const u8,
+    rules_mask: u64,
+    edits_applied: u32,
+    fallback_rule_label: ?[]const u8,
+) !void {
+    const reports_out = reports_out_opt orelse return;
+    for (reports_out.items) |*existing| {
+        if (std.mem.eql(u8, existing.file_path, file_path)) {
+            existing.rules_mask |= rules_mask;
+            existing.edits_applied +|= edits_applied;
+            if (existing.fallback_rule_label == null) {
+                existing.fallback_rule_label = fallback_rule_label;
+            }
+            return;
+        }
+    }
+    try reports_out.append(allocator, .{
+        .file_path = try allocator.dupe(u8, file_path),
+        .rules_mask = rules_mask,
+        .edits_applied = @max(edits_applied, 1),
+        .fallback_rule_label = fallback_rule_label,
+    });
+}
+
 /// Applies accumulated fixes in `collector` onto `current_buf` via `TransactionalPatcher`, updating `current_buf`.
 fn applyCollectedFixesInMemory(
     allocator: std.mem.Allocator,
     current_buf: *[]u8,
     collector: *FixCollector,
+    applied_rules_mask_out: ?*u64,
 ) !u32 {
     if (collector.fixes.items.len == 0) return 0;
-    const outcome = try TransactionalPatcher.apply(
+    const applied_candidates = try allocator.alloc(bool, collector.fixes.items.len);
+    defer allocator.free(applied_candidates);
+    @memset(applied_candidates, false);
+
+    const outcome = try TransactionalPatcher.applyWithOptions(
         allocator,
         current_buf.*,
         collector.file_id,
         collector.fixes.items,
         collector.interner,
+        .{ .out_applied_candidate_mask = applied_candidates },
     );
     if (outcome.applied_count == 0 or std.mem.eql(u8, current_buf.*, outcome.patched_source)) {
         allocator.free(outcome.patched_source);
         return 0;
+    }
+    if (applied_rules_mask_out) |mask_ptr| {
+        for (collector.fixes.items, 0..) |fix_item, idx| {
+            if (applied_candidates[idx]) {
+                mask_ptr.* |= extractAppliedRuleBitFromMessage(fix_item.message);
+            }
+        }
     }
     allocator.free(current_buf.*);
     current_buf.* = outcome.patched_source;
@@ -17884,6 +17970,136 @@ pub fn renderUpgradeRuleExplanation(
     try CardRenderer.init(style_config).renderCard(writer, title_line, card_lines.items);
 }
 
+/// Writes a single `UPGRADE_RULE_CATALOG` descriptor JSON object (with optional NDJSON `"v":1,"k":"rule"` header).
+fn writeUpgradeRuleCatalogItemJson(
+    writer: *std.Io.Writer,
+    descriptor: UpgradeRuleDescriptor,
+    include_ndjson_kind: bool,
+) !void {
+    if (include_ndjson_kind) {
+        try writer.writeAll("{\"v\":1,\"k\":\"rule\",\"code\":");
+    } else {
+        try writer.writeAll("{\"code\":");
+    }
+    try json_renderer.writeJsonString(writer, descriptor.rule_code);
+    try writer.writeAll(",\"tier\":");
+    try json_renderer.writeJsonString(writer, descriptor.tier.asLabel());
+    try writer.writeAll(",\"wave\":");
+    try json_renderer.writeJsonString(writer, descriptor.wave.asSpecCode());
+    try writer.print(",\"mandatory\":{s},\"related_diagnostic\":", .{
+        if (descriptor.is_mandatory_syntax) "true" else "false",
+    });
+    if (descriptor.related_diagnostic) |diag_code| {
+        try json_renderer.writeJsonString(writer, diag_code.asCodeStr());
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"summary\":");
+    try json_renderer.writeJsonString(writer, descriptor.summary);
+    try writer.writeByte('}');
+}
+
+/// Serializes all 49 canonical `UPGRADE_RULE_CATALOG` rules in machine-readable `json`, `ndjson`, or `sarif` format.
+pub fn renderUpgradeRuleCatalogJson(
+    writer: *std.Io.Writer,
+    format: diagnostic.CliDiagFormat,
+) !void {
+    switch (format) {
+        .pretty => {},
+        .ndjson => {
+            for (upgrade_rules.UPGRADE_RULE_CATALOG) |entry| {
+                try writeUpgradeRuleCatalogItemJson(writer, entry, true);
+                try writer.writeByte('\n');
+            }
+        },
+        .json => {
+            try writer.print(
+                "{{\"v\":1,\"cmd\":\"upgrade\",\"count\":{d},\"rules\":[",
+                .{upgrade_rules.UPGRADE_RULE_CATALOG.len},
+            );
+            for (upgrade_rules.UPGRADE_RULE_CATALOG, 0..) |entry, idx| {
+                if (idx > 0) try writer.writeByte(',');
+                try writeUpgradeRuleCatalogItemJson(writer, entry, false);
+            }
+            try writer.writeAll("]}\n");
+        },
+        .sarif => {
+            try writer.writeAll("{\"$schema\":");
+            try json_renderer.writeJsonString(writer, json_renderer.SARIF_2_1_0_SCHEMA_URI);
+            try writer.writeAll(
+                ",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"corex\"," ++
+                    "\"informationUri\":\"https://corex-lang.org\",\"rules\":[",
+            );
+            for (upgrade_rules.UPGRADE_RULE_CATALOG, 0..) |entry, idx| {
+                if (idx > 0) try writer.writeByte(',');
+                const example = UPGRADE_RULE_EXAMPLES[entry.id.asInt()];
+                try writer.writeAll("{\"id\":");
+                try json_renderer.writeJsonString(writer, entry.rule_code);
+                try writer.writeAll(",\"shortDescription\":{\"text\":");
+                try json_renderer.writeJsonString(writer, entry.summary);
+                try writer.writeAll("},\"fullDescription\":{\"text\":");
+                try json_renderer.writeJsonString(writer, example.explanation);
+                try writer.writeAll("},\"defaultConfiguration\":{\"level\":\"");
+                try writer.writeAll(if (entry.is_mandatory_syntax) "error" else "warning");
+                try writer.writeAll("\"}}");
+            }
+            try writer.writeAll("]}},\"results\":[]}]}\n");
+        },
+    }
+}
+
+/// Serializes a single-line JSON or SARIF 2.1.0 explanation object for `rule_id` (`corex upgrade --explain=UR-XX-YY`).
+pub fn renderUpgradeRuleExplanationJson(
+    writer: *std.Io.Writer,
+    rule_id: UpgradeRuleId,
+    format: diagnostic.CliDiagFormat,
+) !void {
+    const descriptor = rule_id.asDescriptor();
+    const example = UPGRADE_RULE_EXAMPLES[rule_id.asInt()];
+
+    if (format == .sarif) {
+        try writer.writeAll("{\"$schema\":");
+        try json_renderer.writeJsonString(writer, json_renderer.SARIF_2_1_0_SCHEMA_URI);
+        try writer.writeAll(
+            ",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"corex\"," ++
+                "\"informationUri\":\"https://corex-lang.org\",\"rules\":[{\"id\":",
+        );
+        try json_renderer.writeJsonString(writer, descriptor.rule_code);
+        try writer.writeAll(",\"shortDescription\":{\"text\":");
+        try json_renderer.writeJsonString(writer, descriptor.summary);
+        try writer.writeAll("},\"fullDescription\":{\"text\":");
+        try json_renderer.writeJsonString(writer, example.explanation);
+        try writer.writeAll("},\"defaultConfiguration\":{\"level\":\"");
+        try writer.writeAll(if (descriptor.is_mandatory_syntax) "error" else "warning");
+        try writer.writeAll("\"}}]}},\"results\":[]}]}\n");
+        return;
+    }
+
+    try writer.writeAll("{\"code\":");
+    try json_renderer.writeJsonString(writer, descriptor.rule_code);
+    try writer.writeAll(",\"tier\":");
+    try json_renderer.writeJsonString(writer, descriptor.tier.asLabel());
+    try writer.writeAll(",\"wave\":");
+    try json_renderer.writeJsonString(writer, descriptor.wave.asSpecCode());
+    try writer.print(",\"mandatory\":{s},\"related_diagnostic\":", .{
+        if (descriptor.is_mandatory_syntax) "true" else "false",
+    });
+    if (descriptor.related_diagnostic) |diag_code| {
+        try json_renderer.writeJsonString(writer, diag_code.asCodeStr());
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"summary\":");
+    try json_renderer.writeJsonString(writer, descriptor.summary);
+    try writer.writeAll(",\"explanation\":");
+    try json_renderer.writeJsonString(writer, example.explanation);
+    try writer.writeAll(",\"before\":");
+    try json_renderer.writeJsonString(writer, example.before_cx);
+    try writer.writeAll(",\"after\":");
+    try json_renderer.writeJsonString(writer, example.after_cx);
+    try writer.writeAll("}\n");
+}
+
 // ---------------- Source & Workspace Upgraders ----------------
 
 /// Upgrades all registered workspace `.cx` `file_ids` in `db` across `0..MAX_SYNERGY_PASSES` with cross-file Tier 3 resolution.
@@ -17990,7 +18206,12 @@ pub fn upgradeWorkspaceFilesInDb(
             defer collector.deinit();
 
             try collectSubstageATier1Fixes(allocator, states[i].working_masked_cx, fid, options, &collector);
-            const applied_a = try applyCollectedFixesInMemory(allocator, &states[i].working_masked_cx, &collector);
+            const applied_a = try applyCollectedFixesInMemory(
+                allocator,
+                &states[i].working_masked_cx,
+                &collector,
+                &states[i].applied_rules_mask,
+            );
             if (applied_a > 0) {
                 states[i].edits_applied += applied_a;
                 has_changed_in_pass = true;
@@ -18006,7 +18227,12 @@ pub fn upgradeWorkspaceFilesInDb(
             defer collector.deinit();
 
             try collectSubstageBTier2Fixes(allocator, states[i].working_masked_cx, fid, options, &collector);
-            const applied_b = try applyCollectedFixesInMemory(allocator, &states[i].working_masked_cx, &collector);
+            const applied_b = try applyCollectedFixesInMemory(
+                allocator,
+                &states[i].working_masked_cx,
+                &collector,
+                &states[i].applied_rules_mask,
+            );
             if (applied_b > 0) {
                 states[i].edits_applied += applied_b;
                 has_changed_in_pass = true;
@@ -18049,7 +18275,12 @@ pub fn upgradeWorkspaceFilesInDb(
             defer collector.deinit();
 
             try collectSubstageCTier3FixesForFile(allocator, db, fid, options, &collector);
-            const applied_c = try applyCollectedFixesInMemory(allocator, &states[i].working_masked_cx, &collector);
+            const applied_c = try applyCollectedFixesInMemory(
+                allocator,
+                &states[i].working_masked_cx,
+                &collector,
+                &states[i].applied_rules_mask,
+            );
             if (applied_c > 0) {
                 states[i].edits_applied += applied_c;
                 has_changed_in_pass = true;
@@ -18177,6 +18408,7 @@ pub fn upgradeWorkspaceFilesInDb(
             .is_skipped_generated = false,
             .passes_executed = st.passes_run,
             .applied_edit_count = st.edits_applied,
+            .applied_rules_mask = st.applied_rules_mask,
             .is_rolled_back = false,
         };
         initialized_count += 1;
@@ -18840,6 +19072,14 @@ fn executeTier0WorkspaceLayoutAlloc(
             path_slot.* = target_p;
             try claimed_targets.put(allocator, target_p, {});
             upgraded_cx_count.* += 1;
+            try recordUpgradedFileReport(
+                allocator,
+                options.upgraded_reports_out,
+                target_p,
+                toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                1,
+                null,
+            );
         } else {
             allocator.free(target_p);
         }
@@ -18930,6 +19170,14 @@ fn executeTier0WorkspaceLayoutAlloc(
                                 } else {
                                     try codegen_abi.writeArtifactAtomic(io, allocator, child_p, with_cfg);
                                     upgraded_cx_count.* += 1;
+                                    try recordUpgradedFileReport(
+                                        allocator,
+                                        options.upgraded_reports_out,
+                                        child_p,
+                                        toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                                        1,
+                                        null,
+                                    );
                                 }
                             }
                         }
@@ -19101,6 +19349,14 @@ fn executeTier0WorkspaceLayoutAlloc(
             try codegen_abi.writeArtifactAtomic(io, allocator, sub_file_path, child_buf.items);
             try active_paths.append(allocator, sub_file_path);
             upgraded_cx_count.* += 1;
+            try recordUpgradedFileReport(
+                allocator,
+                options.upgraded_reports_out,
+                sub_file_path,
+                toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                1,
+                null,
+            );
 
             const rel_sub_spec = if (is_hub)
                 try std.fmt.allocPrint(allocator, "./{s}", .{mod_name})
@@ -19138,10 +19394,24 @@ fn executeTier0WorkspaceLayoutAlloc(
             } else {
                 var mut_parent = try allocator.dupe(u8, parent_bytes);
                 defer allocator.free(mut_parent);
-                const applied_p = try applyCollectedFixesInMemory(allocator, &mut_parent, &parent_collector);
+                var parent_rules_mask: u64 = 0;
+                const applied_p = try applyCollectedFixesInMemory(
+                    allocator,
+                    &mut_parent,
+                    &parent_collector,
+                    &parent_rules_mask,
+                );
                 if (applied_p > 0) {
                     try codegen_abi.writeArtifactAtomic(io, allocator, parent_path, mut_parent);
                     upgraded_cx_count.* += 1;
+                    try recordUpgradedFileReport(
+                        allocator,
+                        options.upgraded_reports_out,
+                        parent_path,
+                        parent_rules_mask | toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                        applied_p,
+                        null,
+                    );
                 }
             }
         }
@@ -19281,6 +19551,14 @@ pub fn executeUpgradePaths(
             } else {
                 try codegen_abi.writeArtifactAtomic(io, allocator, path_str, res.upgraded_source);
                 upgraded_cx_count += 1;
+                try recordUpgradedFileReport(
+                    allocator,
+                    options.upgraded_reports_out,
+                    path_str,
+                    res.applied_rules_mask,
+                    @max(res.applied_edit_count, 1),
+                    if (res.applied_rules_mask == 0) "W0403" else null,
+                );
             }
         }
     }
@@ -19304,6 +19582,14 @@ pub fn executeUpgradePaths(
                 } else {
                     try codegen_abi.writeArtifactAtomic(io, allocator, toml_path, manifest_res.upgraded_toml);
                     upgraded_manifest_count += 1;
+                    try recordUpgradedFileReport(
+                        allocator,
+                        options.upgraded_reports_out,
+                        toml_path,
+                        0,
+                        @max(manifest_res.applied_edit_count, 1),
+                        "edition-2026",
+                    );
 
                     const ws_dir = std.fs.path.dirname(toml_path) orelse ".";
                     const lock_path = try std.fs.path.join(allocator, &.{ ws_dir, "corex.lock" });
@@ -19366,6 +19652,9 @@ pub fn executeUpgradePaths(
                 try pending_list.append(allocator, extra_item);
             }
         }
+        if (options.suppress_human_output) {
+            return if (pending_list.items.len == 0) 0 else 1;
+        }
         return renderUpgradeCheckReport(
             stdout_writer,
             stderr_writer,
@@ -19375,14 +19664,16 @@ pub fn executeUpgradePaths(
         );
     }
 
-    var summary_buf: [160]u8 = undefined;
-    const summary_msg = std.fmt.bufPrint(
-        &summary_buf,
-        "upgraded {d} source file(s) and {d} manifest(s) to canonical CoreX 2026",
-        .{ upgraded_cx_count, upgraded_manifest_count },
-    ) catch "upgraded workspace to canonical CoreX 2026";
-    try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, "upgrade", summary_msg);
-    try stdout_writer.writeByte('\n');
+    if (!options.suppress_human_output) {
+        var summary_buf: [160]u8 = undefined;
+        const summary_msg = std.fmt.bufPrint(
+            &summary_buf,
+            "upgraded {d} source file(s) and {d} manifest(s) to canonical CoreX 2026",
+            .{ upgraded_cx_count, upgraded_manifest_count },
+        ) catch "upgraded workspace to canonical CoreX 2026";
+        try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, "upgrade", summary_msg);
+        try stdout_writer.writeByte('\n');
+    }
     return 0;
 }
 

@@ -44,11 +44,13 @@ const AstArena = syntax_arenas.AstArena;
 const Diagnostic = diagnostic.Diagnostic;
 const DiagnosticCode = diagnostic.DiagnosticCode;
 const DiagnosticSink = diagnostic.DiagnosticSink;
+const DiagnosticWitness = diagnostic.DiagnosticWitness;
 const LabeledSpan = diagnostic.LabeledSpan;
 const Severity = diagnostic.Severity;
 const TextEdit = diagnostic.TextEdit;
 const SuggestedFix = diagnostic.SuggestedFix;
 const FixApplicability = diagnostic.FixApplicability;
+const WitnessHop = diagnostic.WitnessHop;
 const SymbolIndex = symbol_resolver.SymbolIndex;
 const SymbolKind = symbol_resolver.SymbolKind;
 const SymbolRecord = symbol_resolver.SymbolRecord;
@@ -4649,6 +4651,33 @@ fn emitSastDiag(
     secondary_b: ?LabeledSpan,
     help_note: ?[]const u8,
 ) !void {
+    return emitSastDiagWithWitness(
+        sink_opt,
+        code,
+        severity,
+        primary_span,
+        message,
+        primary_label,
+        secondary_a,
+        secondary_b,
+        help_note,
+        null,
+    );
+}
+
+/// Emits a structured Phase 6 diagnostic carrying an optional `DR-17` `DiagnosticWitness` chain (`ADR-28A`).
+fn emitSastDiagWithWitness(
+    sink_opt: ?*DiagnosticSink,
+    code: DiagnosticCode,
+    severity: Severity,
+    primary_span: Span,
+    message: []const u8,
+    primary_label: []const u8,
+    secondary_a: ?LabeledSpan,
+    secondary_b: ?LabeledSpan,
+    help_note: ?[]const u8,
+    witness_opt: ?DiagnosticWitness,
+) !void {
     const sink = sink_opt orelse return;
     const arena_alloc = sink.arena.asAllocator();
 
@@ -4691,6 +4720,7 @@ fn emitSastDiag(
         .message = try arena_alloc.dupe(u8, message),
         .labels = try arena_alloc.dupe(LabeledSpan, label_list[0..label_len]),
         .notes = notes_slice,
+        .witness = witness_opt,
     });
 }
 
@@ -22587,6 +22617,260 @@ fn formatWitnessChainNote(
     return try buf.toOwnedSlice(alloc);
 }
 
+/// Resolves the source display name of `slot` inside `store` for structured `WitnessHop` emission.
+fn resolveWitnessSlotSymbolName(
+    store: *const FnSummaryStore,
+    sym_table: *const SymbolTable,
+    interner_opt: ?*const StringInterner,
+    slot: u32,
+) []const u8 {
+    if (slot >= store.summaries.len) return "<indirect>";
+    const sym_idx = store.symbol_indices[slot];
+    if (!sym_idx.isNone() and sym_idx.asInt() < sym_table.symbols.items.len) {
+        return sym_table.getSymbol(sym_idx).name_text;
+    }
+    if (interner_opt) |interner| {
+        if (store.names[slot] != .empty) return interner.get(store.names[slot]);
+    }
+    return "<closure>";
+}
+
+/// Resolves a `site_token` belonging to `slot` in `store` into an exact source `Span`.
+fn resolveWitnessSlotTokenSpan(
+    store: *const FnSummaryStore,
+    sym_table: *const SymbolTable,
+    active_file_id: FileId,
+    config: SastConfig,
+    slot: u32,
+    site_token: TokenIndex,
+    fallback_span: Span,
+) Span {
+    const slot_fid = if (slot < store.file_ids.len and !store.file_ids[slot].isNone())
+        store.file_ids[slot]
+    else
+        active_file_id;
+    if (!site_token.isNone()) {
+        if (resolveFileSyntaxCtx(slot_fid, active_file_id, config)) |syntax_ctx| {
+            if (site_token.asInt() < syntax_ctx.tokens.countTokens()) {
+                return syntax_ctx.tokens.getTokenSpan(slot_fid, site_token);
+            }
+        }
+        const local_resolved = resolveTokenSpan(slot_fid, site_token, config, fallback_span);
+        if (local_resolved.start_byte != 0 or local_resolved.end_byte != 0) {
+            return local_resolved;
+        }
+    }
+    if (slot < store.symbol_indices.len) {
+        const sym_idx = store.symbol_indices[slot];
+        if (!sym_idx.isNone() and sym_idx.asInt() < sym_table.symbols.items.len) {
+            return sym_table.getSymbol(sym_idx).decl_span;
+        }
+    }
+    return fallback_span;
+}
+
+/// Maps the violating bits on a terminal `WitnessCallEdge` to its canonical `ADR-28A` leaf reason label.
+fn classifyWitnessLeafReason(edge: WitnessCallEdge, forbidden_mask: u16) ?[]const u8 {
+    const hit_bits = blk: {
+        const direct = edge.meta().edge_effects_bits & forbidden_mask;
+        break :blk if (direct != 0) direct else forbidden_mask;
+    };
+    if ((hit_bits & EffectCapabilityMask.ALLOC_BIT) != 0) return "alloc";
+    if ((hit_bits & EffectCapabilityMask.MAY_PANIC_BIT) != 0) return "may_panic";
+    if ((hit_bits & (1 << 0)) != 0) return "fs";
+    if ((hit_bits & (1 << 1)) != 0) return "net";
+    if ((hit_bits & (1 << 2)) != 0) return "env";
+    if ((hit_bits & (1 << 3)) != 0) return "process";
+    if ((hit_bits & (1 << 4)) != 0) return "ffi";
+    if ((hit_bits & (1 << 5)) != 0) return "unsafe_op";
+    if ((hit_bits & (1 << 8)) != 0) return "clock";
+    if ((hit_bits & (1 << 9)) != 0) return "entropy";
+    if ((hit_bits & (1 << 10)) != 0) return "blocking_sync";
+    if ((hit_bits & (1 << 11)) != 0) return "indirect_opaque";
+    return null;
+}
+
+/// Builds a heap-allocated `[]WitnessHop` chain from `steps` (or a single root hop when `steps` is empty).
+fn buildStructuredWitnessHopsAlloc(
+    allocator: std.mem.Allocator,
+    store: *const FnSummaryStore,
+    sym_table: *const SymbolTable,
+    interner_opt: ?*const StringInterner,
+    active_file_id: FileId,
+    config: SastConfig,
+    root_slot: u32,
+    root_fallback_span: Span,
+    steps: []const WitnessStep,
+    forbidden_mask: u16,
+    explicit_leaf_reason: ?[]const u8,
+) ![]WitnessHop {
+    var hops: std.ArrayListUnmanaged(WitnessHop) = .empty;
+    errdefer hops.deinit(allocator);
+
+    if (steps.len == 0) {
+        try hops.append(allocator, .{
+            .fn_symbol = resolveWitnessSlotSymbolName(store, sym_table, interner_opt, root_slot),
+            .span = root_fallback_span,
+            .reason = explicit_leaf_reason,
+        });
+        return hops.toOwnedSlice(allocator);
+    }
+
+    for (steps, 0..) |step_item, i| {
+        const is_last = (i + 1 == steps.len);
+        const ext_callee_sym: ?SymbolIndex = if (is_last and
+            step_item.callee_slot == mir.NONE_U32 and
+            step_item.edge.callee_def != mir.NONE_U32)
+            sym_table.def_to_symbol.get(step_item.edge.callee_def)
+        else
+            null;
+        const has_trailing_callee = is_last and
+            (step_item.callee_slot != mir.NONE_U32 or
+                (ext_callee_sym != null and !ext_callee_sym.?.isNone() and
+                    ext_callee_sym.?.asInt() < sym_table.symbols.items.len));
+
+        const leaf_reason = explicit_leaf_reason orelse classifyWitnessLeafReason(step_item.edge, forbidden_mask);
+        try hops.append(allocator, .{
+            .fn_symbol = resolveWitnessSlotSymbolName(store, sym_table, interner_opt, step_item.caller_slot),
+            .span = resolveWitnessSlotTokenSpan(
+                store,
+                sym_table,
+                active_file_id,
+                config,
+                step_item.caller_slot,
+                step_item.edge.site_token,
+                root_fallback_span,
+            ),
+            .reason = if (is_last and !has_trailing_callee) leaf_reason else null,
+        });
+
+        if (has_trailing_callee) {
+            if (step_item.callee_slot != mir.NONE_U32) {
+                try hops.append(allocator, .{
+                    .fn_symbol = resolveWitnessSlotSymbolName(store, sym_table, interner_opt, step_item.callee_slot),
+                    .span = resolveWitnessSlotTokenSpan(
+                        store,
+                        sym_table,
+                        active_file_id,
+                        config,
+                        step_item.callee_slot,
+                        .none,
+                        root_fallback_span,
+                    ),
+                    .reason = leaf_reason,
+                });
+            } else if (ext_callee_sym) |callee_idx| {
+                const callee_rec = sym_table.getSymbol(callee_idx).*;
+                try hops.append(allocator, .{
+                    .fn_symbol = callee_rec.name_text,
+                    .span = callee_rec.decl_span,
+                    .reason = leaf_reason,
+                });
+            }
+        }
+    }
+
+    return hops.toOwnedSlice(allocator);
+}
+
+/// Reconstructs the heaviest worst-case stack or `.await` frame call-chain hops from `root_slot` (`E0316` / `E0317`).
+fn buildStackOrAsyncFrameWitnessHopsAlloc(
+    allocator: std.mem.Allocator,
+    store: *const FnSummaryStore,
+    sym_table: *const SymbolTable,
+    interner_opt: ?*const StringInterner,
+    active_file_id: FileId,
+    config: SastConfig,
+    root_slot: u32,
+    decl_span: Span,
+    await_edges_only: bool,
+) ![]WitnessHop {
+    var hops: std.ArrayListUnmanaged(WitnessHop) = .empty;
+    errdefer hops.deinit(allocator);
+
+    const fn_count = store.summaries.len;
+    if (root_slot >= fn_count) {
+        try hops.append(allocator, .{ .fn_symbol = "<unknown>", .span = decl_span });
+        return hops.toOwnedSlice(allocator);
+    }
+
+    const visited = try allocator.alloc(bool, fn_count);
+    defer allocator.free(visited);
+    @memset(visited, false);
+
+    var cur_slot = root_slot;
+    var depth: usize = 0;
+    while (depth < 32 and cur_slot < fn_count) : (depth += 1) {
+        visited[cur_slot] = true;
+        var best_edge: ?WitnessCallEdge = null;
+        var best_child_slot: u32 = mir.NONE_U32;
+        var best_bytes: u32 = 0;
+
+        for (store.getEdges(cur_slot)) |edge| {
+            if (await_edges_only and edge.meta().edge_kind != .await_suspend) continue;
+            if (edge.callee_def == mir.NONE_U32) {
+                if (!await_edges_only and
+                    (edge.meta().edge_kind == .indirect_fn_ptr or edge.meta().edge_kind == .indirect_vtable))
+                {
+                    best_edge = edge;
+                    best_child_slot = mir.NONE_U32;
+                    best_bytes = FnRegionSummary.STACK_UNBOUNDED;
+                    break;
+                }
+                continue;
+            }
+            const child_slot = store.node_key_to_slot.get(edge.callee_def) orelse continue;
+            if (visited[child_slot]) {
+                best_edge = edge;
+                best_child_slot = child_slot;
+                best_bytes = FnRegionSummary.STACK_UNBOUNDED;
+                break;
+            }
+            const child_bytes = store.summaries[child_slot].max_subtree_bytes;
+            if (best_edge == null or child_bytes > best_bytes) {
+                best_edge = edge;
+                best_child_slot = child_slot;
+                best_bytes = child_bytes;
+            }
+        }
+
+        if (best_edge) |chosen_edge| {
+            const is_cycle_or_indirect = best_child_slot == mir.NONE_U32 or visited[best_child_slot];
+            try hops.append(allocator, .{
+                .fn_symbol = resolveWitnessSlotSymbolName(store, sym_table, interner_opt, cur_slot),
+                .span = resolveWitnessSlotTokenSpan(
+                    store,
+                    sym_table,
+                    active_file_id,
+                    config,
+                    cur_slot,
+                    chosen_edge.site_token,
+                    decl_span,
+                ),
+                .reason = if (is_cycle_or_indirect) "recursion_or_indirect" else null,
+            });
+            if (is_cycle_or_indirect) break;
+            cur_slot = best_child_slot;
+        } else {
+            try hops.append(allocator, .{
+                .fn_symbol = resolveWitnessSlotSymbolName(store, sym_table, interner_opt, cur_slot),
+                .span = resolveWitnessSlotTokenSpan(
+                    store,
+                    sym_table,
+                    active_file_id,
+                    config,
+                    cur_slot,
+                    .none,
+                    decl_span,
+                ),
+            });
+            break;
+        }
+    }
+
+    return hops.toOwnedSlice(allocator);
+}
+
 /// Descriptor for a single basic block slice inside a vacated non-`Copy` `inout` `subscript` window.
 const VacatedWindowBlockSlice = struct {
     /// Index of the basic block covered by this vacated window slice.
@@ -25117,7 +25401,24 @@ fn runPass3SummaryContractsAndSandbox(
                         .{ sum.max_subtree_bytes, budget },
                     );
                 defer allocator.free(msg);
-                try emitSastDiag(
+                var budget_str_buf: [32]u8 = undefined;
+                const violating_stack_str: []const u8 = if (sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED)
+                    "unbounded"
+                else
+                    (std.fmt.bufPrint(&budget_str_buf, "{d} B", .{sum.max_subtree_bytes}) catch "exceeded");
+                const stack_hops = try buildStackOrAsyncFrameWitnessHopsAlloc(
+                    allocator,
+                    &store,
+                    sym_table,
+                    interner_opt,
+                    body.file_id,
+                    config,
+                    slot_idx,
+                    decl_span,
+                    false,
+                );
+                defer allocator.free(stack_hops);
+                try emitSastDiagWithWitness(
                     config.diagnostic_sink,
                     .e0316_max_stack_budget_exceeded,
                     .err,
@@ -25127,6 +25428,11 @@ fn runPass3SummaryContractsAndSandbox(
                     null,
                     null,
                     "eliminate recursion/indirect dispatch or reduce large stack locals",
+                    .{
+                        .contract_or_pkg = "@max_stack",
+                        .violating_effect_or_budget = violating_stack_str,
+                        .hops = stack_hops,
+                    },
                 );
             }
         }
@@ -25173,7 +25479,24 @@ fn runPass3SummaryContractsAndSandbox(
                 .label = "recursive or largest `.await` suspension point here",
                 .style = .secondary,
             } else null;
-            try emitSastDiag(
+            var frame_str_buf: [32]u8 = undefined;
+            const violating_frame_str: []const u8 = if (sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED)
+                "unbounded"
+            else
+                (std.fmt.bufPrint(&frame_str_buf, "{d} B", .{sum.max_subtree_bytes}) catch "exceeded");
+            const async_hops = try buildStackOrAsyncFrameWitnessHopsAlloc(
+                allocator,
+                &store,
+                sym_table,
+                interner_opt,
+                body.file_id,
+                config,
+                slot_idx,
+                decl_span,
+                true,
+            );
+            defer allocator.free(async_hops);
+            try emitSastDiagWithWitness(
                 config.diagnostic_sink,
                 .e0317_async_inline_frame_exceeded,
                 .err,
@@ -25183,6 +25506,11 @@ fn runPass3SummaryContractsAndSandbox(
                 sec_await,
                 null,
                 "break `.await` recursion via an arena/heap indirection or move large buffers into an arena",
+                .{
+                    .contract_or_pkg = "async_inline_frame",
+                    .violating_effect_or_budget = violating_frame_str,
+                    .hops = async_hops,
+                },
             );
         }
 
@@ -25207,7 +25535,21 @@ fn runPass3SummaryContractsAndSandbox(
                 resolveTokenSpan(body.file_id, steps[0].edge.site_token, config, decl_span)
             else
                 decl_span;
-            try emitSastDiag(
+            const alloc_hops = try buildStructuredWitnessHopsAlloc(
+                allocator,
+                &store,
+                sym_table,
+                interner_opt,
+                body.file_id,
+                config,
+                slot_idx,
+                prim_span,
+                steps,
+                EffectCapabilityMask.ALLOC_BIT,
+                "alloc",
+            );
+            defer allocator.free(alloc_hops);
+            try emitSastDiagWithWitness(
                 config.diagnostic_sink,
                 .e0320_no_alloc_contract_violation,
                 .err,
@@ -25217,6 +25559,11 @@ fn runPass3SummaryContractsAndSandbox(
                 if (steps.len > 0) .{ .span = decl_span, .label = "`@no_alloc` contract declared here", .style = .secondary } else null,
                 null,
                 note_opt orelse "use a caller-provided `BumpArena` or `Context.scratch` instead of `Context.allocator`",
+                .{
+                    .contract_or_pkg = "@no_alloc",
+                    .violating_effect_or_budget = "alloc",
+                    .hops = alloc_hops,
+                },
             );
         }
 
@@ -25241,7 +25588,21 @@ fn runPass3SummaryContractsAndSandbox(
                 resolveTokenSpan(body.file_id, steps[0].edge.site_token, config, decl_span)
             else
                 decl_span;
-            try emitSastDiag(
+            const panic_hops = try buildStructuredWitnessHopsAlloc(
+                allocator,
+                &store,
+                sym_table,
+                interner_opt,
+                body.file_id,
+                config,
+                slot_idx,
+                prim_span,
+                steps,
+                EffectCapabilityMask.MAY_PANIC_BIT,
+                null,
+            );
+            defer allocator.free(panic_hops);
+            try emitSastDiagWithWitness(
                 config.diagnostic_sink,
                 .e0321_no_panic_contract_violation,
                 .err,
@@ -25251,6 +25612,11 @@ fn runPass3SummaryContractsAndSandbox(
                 if (steps.len > 0) .{ .span = decl_span, .label = "`@no_panic` contract declared here", .style = .secondary } else null,
                 null,
                 note_opt orelse "prove bounds/overflow checks statically or use wrapping/checked `Result` APIs",
+                .{
+                    .contract_or_pkg = "@no_panic",
+                    .violating_effect_or_budget = "may_panic",
+                    .hops = panic_hops,
+                },
             );
             has_emitted_e0321 = true;
         }
@@ -25276,7 +25642,24 @@ fn runPass3SummaryContractsAndSandbox(
                 resolveTokenSpan(body.file_id, steps[0].edge.site_token, config, decl_span)
             else
                 decl_span;
-            try emitSastDiag(
+            const hit_blocking_bits = inferred.asBits() & EffectCapabilityMask.BLOCKING_BITS;
+            const block_cap_str = try formatEffectBitsList(allocator, hit_blocking_bits);
+            defer allocator.free(block_cap_str);
+            const block_hops = try buildStructuredWitnessHopsAlloc(
+                allocator,
+                &store,
+                sym_table,
+                interner_opt,
+                body.file_id,
+                config,
+                slot_idx,
+                prim_span,
+                steps,
+                EffectCapabilityMask.BLOCKING_BITS,
+                null,
+            );
+            defer allocator.free(block_hops);
+            try emitSastDiagWithWitness(
                 config.diagnostic_sink,
                 .e0322_no_block_contract_violation,
                 .err,
@@ -25286,6 +25669,11 @@ fn runPass3SummaryContractsAndSandbox(
                 if (steps.len > 0) .{ .span = decl_span, .label = "`@no_block` contract declared here", .style = .secondary } else null,
                 null,
                 note_opt orelse "move blocking operations off the non-blocking path",
+                .{
+                    .contract_or_pkg = "@no_block",
+                    .violating_effect_or_budget = block_cap_str,
+                    .hops = block_hops,
+                },
             );
         }
 
@@ -25311,7 +25699,30 @@ fn runPass3SummaryContractsAndSandbox(
                                     .e0323_trait_impl_effect_escalation,
                                     decl_span,
                                 )) {
-                                    try emitSastDiag(
+                                    const trait_contract_name: []const u8, const trait_eff_name: []const u8, const trait_mask: u16 =
+                                        if (t_mem.contract_flags.is_no_alloc and inferred.alloc)
+                                            .{ "@no_alloc", "alloc", EffectCapabilityMask.ALLOC_BIT }
+                                        else if (t_mem.contract_flags.is_no_panic and inferred.may_panic)
+                                            .{ "@no_panic", "may_panic", EffectCapabilityMask.MAY_PANIC_BIT }
+                                        else
+                                            .{ "@no_block", "blocking", EffectCapabilityMask.BLOCKING_BITS };
+                                    const trait_steps = try store.reconstructShortestWitness(allocator, slot_idx, trait_mask);
+                                    defer allocator.free(trait_steps);
+                                    const trait_hops = try buildStructuredWitnessHopsAlloc(
+                                        allocator,
+                                        &store,
+                                        sym_table,
+                                        interner_opt,
+                                        body.file_id,
+                                        config,
+                                        slot_idx,
+                                        decl_span,
+                                        trait_steps,
+                                        trait_mask,
+                                        null,
+                                    );
+                                    defer allocator.free(trait_hops);
+                                    try emitSastDiagWithWitness(
                                         config.diagnostic_sink,
                                         .e0323_trait_impl_effect_escalation,
                                         .err,
@@ -25325,6 +25736,11 @@ fn runPass3SummaryContractsAndSandbox(
                                         },
                                         null,
                                         "remove the forbidden allocation/panic/blocking effect from the `impl` body",
+                                        .{
+                                            .contract_or_pkg = trait_contract_name,
+                                            .violating_effect_or_budget = trait_eff_name,
+                                            .hops = trait_hops,
+                                        },
                                     );
                                 }
                             }
@@ -25431,7 +25847,12 @@ fn runPass3SummaryContractsAndSandbox(
                     const site_span = resolveTokenSpan(body.file_id, win.site_token, config, decl_span);
                     if (cs_mask.has_no_panic) {
                         if (!has_emitted_e0321) {
-                            try emitSastDiag(
+                            const vacated_hop = [1]WitnessHop{.{
+                                .fn_symbol = resolveWitnessSlotSymbolName(&store, sym_table, interner_opt, slot_idx),
+                                .span = site_span,
+                                .reason = "vacated_subscript_panic",
+                            }};
+                            try emitSastDiagWithWitness(
                                 config.diagnostic_sink,
                                 .e0321_no_panic_contract_violation,
                                 .err,
@@ -25441,6 +25862,11 @@ fn runPass3SummaryContractsAndSandbox(
                                 null,
                                 null,
                                 "prove inner operations panic-free before mutating through a non-`Copy` `subscript`",
+                                .{
+                                    .contract_or_pkg = "@no_panic",
+                                    .violating_effect_or_budget = "may_panic",
+                                    .hops = &vacated_hop,
+                                },
                             );
                             has_emitted_e0321 = true;
                         }
@@ -25600,7 +26026,21 @@ fn runPass3SummaryContractsAndSandbox(
                     resolveTokenSpan(body.file_id, steps[0].edge.site_token, config, decl_span)
                 else
                     decl_span;
-                try emitSastDiag(
+                const ct_hops = try buildStructuredWitnessHopsAlloc(
+                    allocator,
+                    &store,
+                    sym_table,
+                    interner_opt,
+                    body.file_id,
+                    config,
+                    slot_idx,
+                    prim_span,
+                    steps,
+                    forbidden_ct,
+                    null,
+                );
+                defer allocator.free(ct_hops);
+                try emitSastDiagWithWitness(
                     config.diagnostic_sink,
                     .e0325_comptime_sandbox_violation,
                     .err,
@@ -25610,6 +26050,11 @@ fn runPass3SummaryContractsAndSandbox(
                     null,
                     null,
                     note_opt orelse "remove `fs`, `net`, `env`, `process`, `ffi`, `unsafe_op`, `clock`, and `entropy` from `comptime`",
+                    .{
+                        .contract_or_pkg = "comptime",
+                        .violating_effect_or_budget = cap_str,
+                        .hops = ct_hops,
+                    },
                 );
             }
         }
@@ -26052,6 +26497,7 @@ fn buildShortestWorkspaceCapWitness(
     start_idx: usize,
     forbidden_bits: u16,
     out_leaf_span: *?LabeledSpan,
+    out_structured_hops: ?*std.ArrayListUnmanaged(WitnessHop),
 ) !?[]u8 {
     const pkg_count = packages.len;
     if (start_idx >= pkg_count) return null;
@@ -26093,19 +26539,21 @@ fn buildShortestWorkspaceCapWitness(
 
     const leaf_idx = found_leaf orelse return null;
     const leaf_pkg = packages[leaf_idx];
-    if (!leaf_pkg.first_cap_leaf_span.file_id.isNone()) {
+    const resolved_leaf_span: Span = if (!leaf_pkg.first_cap_leaf_span.file_id.isNone()) blk_active_leaf: {
         out_leaf_span.* = .{
             .span = leaf_pkg.first_cap_leaf_span,
             .label = "capability originates in this package item",
             .style = .secondary,
         };
-    } else if (!leaf_pkg.first_inactive_cap_span.file_id.isNone()) {
+        break :blk_active_leaf leaf_pkg.first_cap_leaf_span;
+    } else if (!leaf_pkg.first_inactive_cap_span.file_id.isNone()) blk_inactive_leaf: {
         out_leaf_span.* = .{
             .span = leaf_pkg.first_inactive_cap_span,
             .label = "dormant capability inside inactive `@cfg` branch here",
             .style = .secondary,
         };
-    }
+        break :blk_inactive_leaf leaf_pkg.first_inactive_cap_span;
+    } else leaf_pkg.policy.policy_span;
 
     var chain_indices: [64]usize = undefined;
     var chain_len: usize = 0;
@@ -26131,18 +26579,37 @@ fn buildShortestWorkspaceCapWitness(
         try note_buf.appendSlice(allocator, packages[step_idx].package_name);
         if (rev_i > 0) {
             const next_step_pkg = packages[chain_indices[rev_i - 1]].pkg_id;
+            var matched_cw: ?CrossPackageCallWitness = null;
             for (call_witnesses) |cw| {
                 if (cw.caller_pkg == packages[step_idx].pkg_id and cw.callee_pkg == next_step_pkg and
                     cw.caller_label.len > 0)
                 {
                     try note_buf.append(allocator, '.');
                     try note_buf.appendSlice(allocator, cw.caller_label);
+                    matched_cw = cw;
                     break;
                 }
             }
-        } else if (leaf_pkg.first_cap_leaf_name.len > 0) {
-            try note_buf.append(allocator, '.');
-            try note_buf.appendSlice(allocator, leaf_pkg.first_cap_leaf_name);
+            if (out_structured_hops) |hops_out| {
+                try hops_out.append(allocator, .{
+                    .fn_symbol = if (matched_cw) |cw| cw.caller_label else packages[step_idx].package_name,
+                    .span = if (matched_cw) |cw| cw.call_span else packages[step_idx].policy.policy_span,
+                });
+            }
+        } else {
+            if (leaf_pkg.first_cap_leaf_name.len > 0) {
+                try note_buf.append(allocator, '.');
+                try note_buf.appendSlice(allocator, leaf_pkg.first_cap_leaf_name);
+            }
+            if (out_structured_hops) |hops_out| {
+                try hops_out.append(allocator, .{
+                    .fn_symbol = if (leaf_pkg.first_cap_leaf_name.len > 0)
+                        leaf_pkg.first_cap_leaf_name
+                    else
+                        leaf_pkg.package_name,
+                    .span = resolved_leaf_span,
+                });
+            }
         }
         try note_buf.append(allocator, '`');
     }
@@ -26252,7 +26719,11 @@ pub fn verifyPackageCapPolicy(
             .{ policy.package_name, cap_names },
         );
         defer allocator.free(msg);
-        try emitSastDiag(
+        const pkg_hop = [1]WitnessHop{.{
+            .fn_symbol = policy.package_name,
+            .span = policy.policy_span,
+        }};
+        try emitSastDiagWithWitness(
             diagnostic_sink,
             .e0324_package_capability_violation,
             .err,
@@ -26262,6 +26733,11 @@ pub fn verifyPackageCapPolicy(
             null,
             null,
             "grant the capability in `[dependencies]` policy or remove the offending call chain",
+            .{
+                .contract_or_pkg = policy.package_name,
+                .violating_effect_or_budget = cap_names,
+                .hops = &pkg_hop,
+            },
         );
     }
 
@@ -26372,6 +26848,8 @@ pub fn verifyWorkspaceCapabilitySandbox(
             const cap_names = try formatEffectBitsList(allocator, unauthorized_self);
             defer allocator.free(cap_names);
             var leaf_label: ?LabeledSpan = null;
+            var ws_hops: std.ArrayListUnmanaged(WitnessHop) = .empty;
+            defer ws_hops.deinit(allocator);
             const witness_note = try buildShortestWorkspaceCapWitness(
                 allocator,
                 packages,
@@ -26382,6 +26860,7 @@ pub fn verifyWorkspaceCapabilitySandbox(
                 idx,
                 unauthorized_self,
                 &leaf_label,
+                &ws_hops,
             );
             defer if (witness_note) |wn_buf| allocator.free(wn_buf);
             const base_help = "grant the capability in `[dependencies]` / update `corex.lock` or remove the offending dependency path";
@@ -26396,7 +26875,7 @@ pub fn verifyWorkspaceCapabilitySandbox(
                 .{ pkg_in.package_name, cap_names },
             );
             defer allocator.free(msg);
-            try emitSastDiag(
+            try emitSastDiagWithWitness(
                 diagnostic_sink,
                 .e0324_package_capability_violation,
                 .err,
@@ -26406,6 +26885,11 @@ pub fn verifyWorkspaceCapabilitySandbox(
                 leaf_label,
                 null,
                 full_note,
+                .{
+                    .contract_or_pkg = pkg_in.package_name,
+                    .violating_effect_or_budget = cap_names,
+                    .hops = ws_hops.items,
+                },
             );
         }
 
@@ -26453,6 +26937,8 @@ pub fn verifyWorkspaceCapabilitySandbox(
         const cap_names = try formatEffectBitsList(allocator, edge_unauthorized);
         defer allocator.free(cap_names);
         var leaf_label: ?LabeledSpan = null;
+        var edge_hops: std.ArrayListUnmanaged(WitnessHop) = .empty;
+        defer edge_hops.deinit(allocator);
         const witness_note = try buildShortestWorkspaceCapWitness(
             allocator,
             packages,
@@ -26463,6 +26949,7 @@ pub fn verifyWorkspaceCapabilitySandbox(
             caller_idx,
             edge_unauthorized,
             &leaf_label,
+            &edge_hops,
         );
         defer if (witness_note) |wn_buf| allocator.free(wn_buf);
         const edge_help = "add the capability to `allow_caps` on this dependency edge or replace the transitive dependency";
@@ -26481,7 +26968,7 @@ pub fn verifyWorkspaceCapabilitySandbox(
             .{ callee_display, packages[caller_idx].package_name, cap_names },
         );
         defer allocator.free(msg);
-        try emitSastDiag(
+        try emitSastDiagWithWitness(
             diagnostic_sink,
             .e0324_package_capability_violation,
             .err,
@@ -26491,6 +26978,11 @@ pub fn verifyWorkspaceCapabilitySandbox(
             leaf_label,
             null,
             edge_full_note,
+            .{
+                .contract_or_pkg = callee_display,
+                .violating_effect_or_budget = cap_names,
+                .hops = edge_hops.items,
+            },
         );
     }
 

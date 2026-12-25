@@ -82,22 +82,32 @@ pub const diff_oracle = @import("diff_oracle.zig");
 pub const pkg_conflict_seam = @import("pkg_conflict_seam.zig");
 /// Phase-9 `< 35` LOC binary `.cxi` public-interface & capability digest seam (`DR-17` §4.3, `DR-20` `D-08`).
 pub const pkg_cxi_seam = @import("pkg_cxi_seam.zig");
+/// Memory-mapped binary `.cxd` documentation & contract index format (`DR-28` §2.3).
+pub const pkg_cxd_seam = @import("pkg_cxd_seam.zig");
 /// `corex.toml` manifest, `.cx` script frontmatter, SemVer 2.0.0, and `corex.lock` v1 parser/patcher (`DR-11` §1).
 pub const pkg_manifest = @import("pkg_manifest.zig");
 /// Content-addressable `COREX_HOME` `.cxtree`/blob cache, Bao `.obao` streaming, Ed25519 + RFC 6962 proofs, and `vendor/` (`DR-11` §2).
 pub const pkg_cache = @import("pkg_cache.zig");
 /// Hybrid `Bounded-MVS` + `100,000`-step `PubGrub CDCL` package/feature resolver and auto-sync engine (`DR-11` §3, `DR-16`).
 pub const pkg_resolver = @import("pkg_resolver.zig");
+/// High-density CLI & AI-agent documentation engine (`corex doc` & `--llm-guide`, `DR-28`).
+pub const doc_engine = @import("doc_engine.zig");
 /// Monochrome Unicode glyph registry, `ColorMode`, and ANSI SGR styling helpers.
 pub const style = @import("cli/style.zig");
 /// Rounded Unicode card, aligned table, and 1/8th-block progress bar renderers.
 pub const box_draw = @import("cli/box_draw.zig");
+/// Deterministic `corex init` workspace scaffolder (`DR-28` `ADR-28C`).
+pub const init_scaffold = @import("cli/init_scaffold.zig");
 /// Dynamic CLI subcommand/flag metadata registry, Levenshtein typo hints, and command router.
 pub const router = @import("cli/router.zig");
 /// Diagnostic severity, `DiagnosticCode` catalog, `DiagnosticSink`, and `TransactionalPatcher`.
 pub const diagnostic = @import("diag/diagnostic.zig");
+/// Zero-file 247-code `--explain` card registry (`DR-28` `ADR-28A`).
+pub const explain_cards = @import("diag/explain_cards.zig");
 /// Single-line, multi-line, and cross-file monochrome diagnostic snippet renderer.
 pub const renderer = @import("diag/renderer.zig");
+/// Versioned NDJSON, batch JSON, SARIF 2.1.0, and `cx.test` IPC renderer (`DR-28` `ADR-28A`).
+pub const json_renderer = @import("diag/json_renderer.zig");
 /// Statistical performance benchmark harness and monochrome table reporter.
 pub const bench_harness = @import("bench/harness.zig");
 
@@ -834,8 +844,70 @@ pub const ResolveOptions = pkg_resolver.ResolveOptions;
 pub const resolveProjectGraph = pkg_resolver.resolveProjectGraph;
 
 // ---------------- Diagnostics & CLI Re-Exports ----------------
-/// Canonical alphabetical 9-entry CLI subcommand descriptor table.
+/// Canonical alphabetical CLI subcommand descriptor table.
 pub const CLI_SUBCOMMANDS = router.CLI_SUBCOMMANDS;
+/// Canonical CLI diagnostic and machine-readable wire output format (`pretty`, `ndjson`, `json`, `sarif`).
+pub const CliDiagFormat = diagnostic.CliDiagFormat;
+/// Static 247-code `--explain` card entry (`DR-28` `ADR-28A`).
+pub const ExplainCardSpec = explain_cards.ExplainCardSpec;
+/// Resolved `--explain` card view pairing catalog metadata with canonical `bad_cx` / `good_cx` examples.
+pub const ExplainCardView = explain_cards.ExplainCardView;
+/// Canonical 247-entry `--explain` card catalog indexed by `DiagnosticCode`.
+pub const EXPLAIN_CARDS = explain_cards.EXPLAIN_CARDS;
+/// Streaming NDJSON, batch JSON, SARIF 2.1.0, and `cx.test` IPC wire renderer (`DR-28` `ADR-28A`).
+pub const JsonDiagRenderer = json_renderer.JsonDiagRenderer;
+/// Hybrid 4-integer `[start_byte_0b, end_byte_0b, start_line_1b, start_col_1b_utf8]` span tuple (`ADR-28A`).
+pub const Span4 = json_renderer.Span4;
+/// Pre-fix source buffer and `LineIndex` override for resolving `"fixed": true` audit diagnostic spans.
+pub const SourceOverride = json_renderer.SourceOverride;
+/// Resolved start and end coordinates used for OASIS `SARIF 2.1.0` `region` objects.
+pub const SarifRegion = json_renderer.SarifRegion;
+/// NDJSON/JSON `v == 1` stream header metadata (`"k": "hdr"`).
+pub const StreamHeader = json_renderer.StreamHeader;
+/// Emitted build artifact metadata record (`"k": "artifact"`).
+pub const ArtifactEvent = json_renderer.ArtifactEvent;
+/// Emitted Zero-Legacy source/manifest migration record (`"k": "upgraded"`).
+pub const UpgradeEvent = json_renderer.UpgradeEvent;
+/// Execution tier for a structured `cx.test` failure event.
+pub const TestExecMode = json_renderer.TestExecMode;
+/// Structured left/right assertion diff payload inside `TestFailureEvent`.
+pub const TestDiffPayload = json_renderer.TestDiffPayload;
+/// Structured unit/simulation test failure record (`"k": "test_fail"`).
+pub const TestFailureEvent = json_renderer.TestFailureEvent;
+/// Structured fuzzing failure & replay seed record (`"k": "fuzz_fail"`).
+pub const FuzzFailureEvent = json_renderer.FuzzFailureEvent;
+/// Polymorphic batch JSON stream event record (`DR-28` `ADR-28A`).
+pub const StreamEvent = json_renderer.StreamEvent;
+/// Terminal summary record (`"k": "sum"`) closing an NDJSON/JSON command stream.
+pub const StreamSummary = json_renderer.StreamSummary;
+/// Fixed 64-byte `extern struct` `.cxd` sidecar header (`DR-28` §2.3).
+pub const CxdHeader = pkg_cxd_seam.CxdHeader;
+/// Fixed 64-byte `extern struct` `.cxd` symbol record (`DR-28` §2.3).
+pub const CxdSymbolRecord = pkg_cxd_seam.CxdSymbolRecord;
+/// Fixed 16-byte `extern struct` `.cxd` cold symbol metadata record (`DR-28` §2.3).
+pub const CxdSymbolMeta = pkg_cxd_seam.CxdSymbolMeta;
+/// Fixed 16-byte `extern struct` `.cxd` parent-to-children index record (`DR-28` §2.3).
+pub const CxdChildIndex = pkg_cxd_seam.CxdChildIndex;
+/// Fixed 16-byte `extern struct` `.cxd` structured `/|` contract entry (`DR-28` §2.3).
+pub const CxdDocEntry = pkg_cxd_seam.CxdDocEntry;
+/// Fixed 40-byte `extern struct` `.cxd` error enum variant record (`DR-28` §2.3).
+pub const CxdErrorVariant = pkg_cxd_seam.CxdErrorVariant;
+/// Deterministic binary `.cxd` sidecar serializer.
+pub const CxdBuilder = pkg_cxd_seam.CxdBuilder;
+/// Zero-copy validated `.cxd` sidecar view.
+pub const CxdView = pkg_cxd_seam.CxdView;
+/// Output format selector for `corex doc` (`pretty`, `md`, `json`).
+pub const DocOutputFormat = doc_engine.DocOutputFormat;
+/// Canonical sorted `corex doc` CLI flag table.
+pub const DOC_FLAGS = doc_engine.DOC_FLAGS;
+/// Raw-DEFLATE compressed `docs/llm_guide.md` `.rodata` slice (`<= 4,096` bytes).
+pub const EMBEDDED_LLM_GUIDE_DEFLATE = doc_engine.EMBEDDED_LLM_GUIDE_DEFLATE;
+/// Canonical sorted `corex init` CLI flag table.
+pub const INIT_FLAGS = init_scaffold.INIT_FLAGS;
+/// Canonical `src/main.cx` starter template emitted by `corex init`.
+pub const CANONICAL_MAIN_CX_TEMPLATE = init_scaffold.CANONICAL_MAIN_CX_TEMPLATE;
+/// First-line AI-agent orientation comment emitted in `corex.toml` by `corex init`.
+pub const COREX_TOML_AGENT_HINT_LINE = init_scaffold.COREX_TOML_AGENT_HINT_LINE;
 /// Monochrome Unicode glyph registry.
 pub const Glyphs = style.Glyphs;
 /// Terminal ANSI color policy (`auto`, `always`, `never`).
@@ -913,6 +985,7 @@ test "test_root_module_references_all_phase0_submodules" {
     _ = upgrade_rules;
     _ = upgrade_engine;
     _ = unicode_confusables;
+    _ = unicode_escape_hover;
     _ = lint_filter;
     _ = doc_ast;
     _ = doc_check;
@@ -937,13 +1010,18 @@ test "test_root_module_references_all_phase0_submodules" {
     _ = diff_oracle;
     _ = pkg_conflict_seam;
     _ = pkg_cxi_seam;
+    _ = pkg_cxd_seam;
     _ = pkg_manifest;
     _ = pkg_cache;
     _ = pkg_resolver;
+    _ = doc_engine;
     _ = style;
     _ = box_draw;
+    _ = init_scaffold;
     _ = router;
     _ = diagnostic;
+    _ = explain_cards;
     _ = renderer;
+    _ = json_renderer;
     _ = bench_harness;
 }

@@ -13,8 +13,12 @@ const mem = @import("../mem_foundation.zig");
 const vfs = @import("../vfs_sourcemap.zig");
 const style = @import("style.zig");
 const box_draw = @import("box_draw.zig");
+const init_scaffold = @import("init_scaffold.zig");
 const diag = @import("../diag/diagnostic.zig");
+const explain_cards = @import("../diag/explain_cards.zig");
 const renderer = @import("../diag/renderer.zig");
+const json_renderer = @import("../diag/json_renderer.zig");
+const doc_engine = @import("../doc_engine.zig");
 const bench_harness = @import("../bench/harness.zig");
 const fmt_engine = @import("../fmt_engine.zig");
 const lint_filter = @import("../lint_filter.zig");
@@ -39,8 +43,10 @@ const ColorMode = style.ColorMode;
 const Glyphs = style.Glyphs;
 const StyleConfig = style.StyleConfig;
 const CardRenderer = box_draw.CardRenderer;
+const CliDiagFormat = diag.CliDiagFormat;
 const DiagnosticSink = diag.DiagnosticSink;
 const DiagnosticRenderer = renderer.DiagnosticRenderer;
+const JsonDiagRenderer = json_renderer.JsonDiagRenderer;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
@@ -52,18 +58,22 @@ pub const SubcommandId = enum(u8) {
     build = 1,
     /// `corex check` – run fast syntax, type, region, and SAST verification without codegen (`2`).
     check = 2,
-    /// `corex fmt` – format CoreX source files canonically using the lossless CST (`3`).
-    fmt = 3,
-    /// `corex lsp` – start the CoreX Language Server Protocol (LSP) daemon over stdio (`4`).
-    lsp = 4,
-    /// `corex run` – compile and immediately execute a CoreX binary (`5`).
-    run = 5,
-    /// `corex test` – compile and execute unit, snapshot, and safety verification suites (`6`).
-    @"test" = 6,
-    /// `corex translate-c` – translate a C11/C23 header into canonical CoreX (`.cx`) bindings (`7`).
-    translate_c = 7,
-    /// `corex upgrade` – apply automated AST/CST migrations and machine-applicable fixes (`8`).
-    upgrade = 8,
+    /// `corex doc` – query symbol signatures, inline error sets, contracts, and the LLM guide (`3`).
+    doc = 3,
+    /// `corex fmt` – format CoreX source files canonically using the lossless CST (`4`).
+    fmt = 4,
+    /// `corex init` – initialize a canonical CoreX package workspace (`5`).
+    init = 5,
+    /// `corex lsp` – start the CoreX Language Server Protocol (LSP) daemon over stdio (`6`).
+    lsp = 6,
+    /// `corex run` – compile and immediately execute a CoreX binary (`7`).
+    run = 7,
+    /// `corex test` – compile and execute unit, snapshot, and safety verification suites (`8`).
+    @"test" = 8,
+    /// `corex translate-c` – translate a C11/C23 header into canonical CoreX (`.cx`) bindings (`9`).
+    translate_c = 9,
+    /// `corex upgrade` – apply automated AST/CST migrations and machine-applicable fixes (`10`).
+    upgrade = 10,
 
     /// Ergonomic identifier alias for `.@"test"`.
     pub const test_cmd: SubcommandId = .@"test";
@@ -140,6 +150,26 @@ pub const FmtFlagDescriptor = struct {
     summary: []const u8,
 };
 
+/// Subcommand-specific CLI option identifiers for `corex build` (`BUILD_FLAGS`).
+pub const BuildFlagId = enum(u8) {
+    /// `--explain=<code_or_slug>` – display rule contract and bad/good `.cx` rewrite card (`0`).
+    explain = 0,
+    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic and artifact wire format (`1`).
+    format = 1,
+};
+
+/// Static metadata entry in `BUILD_FLAGS` describing `corex build` flags.
+pub const BuildFlagDescriptor = struct {
+    /// Strongly typed `corex build` flag enum tag.
+    id: BuildFlagId,
+    /// Canonical long flag token (e.g., `"--format"`).
+    long_flag: []const u8,
+    /// Optional value placeholder suffix (e.g., `"=<pretty|ndjson|json|sarif>"`).
+    value_suffix: ?[]const u8 = null,
+    /// Concise one-line summary displayed in `corex build --help`.
+    summary: []const u8,
+};
+
 /// Subcommand-specific CLI option identifiers for `corex check` (`CHECK_FLAGS`).
 pub const CheckFlagId = enum(u8) {
     /// `--caps` – render supply-chain package capability audit table (`0`).
@@ -148,16 +178,22 @@ pub const CheckFlagId = enum(u8) {
     deny_warnings = 1,
     /// `--disable=<rule,…>` – disable specific lint rules for this invocation (`2`).
     disable = 2,
-    /// `--explain-caps[=<pkg[,cap]>]` – render shortest call-chain capability witnesses (`3`).
-    explain_caps = 3,
-    /// `--fix` – apply machine-applicable compiler and lint autofixes (`4`).
-    fix = 4,
-    /// `--fix-unsafe` – apply both machine-applicable and unsafe (`MaybeIncorrect`) autofixes (`5`).
-    fix_unsafe = 5,
-    /// `--only=<rule,…>` – run exclusively the specified lint rules (`6`).
-    only = 6,
-    /// `--unsafe-fixes` – include unsafe (`MaybeIncorrect`) autofixes when paired with `--fix` (`7`).
-    unsafe_fixes = 7,
+    /// `--explain=<code_or_slug>` – display rule contract and bad/good `.cx` rewrite card (`3`).
+    explain = 3,
+    /// `--explain-caps[=<pkg[,cap]>]` – render shortest call-chain capability witnesses (`4`).
+    explain_caps = 4,
+    /// `--fix` – apply machine-applicable compiler and lint autofixes (`5`).
+    fix = 5,
+    /// `--fix-code=<code_or_slug,…>` – apply autofixes only for matching diagnostic codes/slugs (`6`).
+    fix_code = 6,
+    /// `--fix-unsafe` – apply both machine-applicable and unsafe (`MaybeIncorrect`) autofixes (`7`).
+    fix_unsafe = 7,
+    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic wire output format (`8`).
+    format = 8,
+    /// `--only=<rule,…>` – run exclusively the specified lint rules (`9`).
+    only = 9,
+    /// `--unsafe-fixes` – include unsafe (`MaybeIncorrect`) autofixes when paired with `--fix` (`10`).
+    unsafe_fixes = 10,
 };
 
 /// Static metadata entry in `CHECK_FLAGS` describing `corex check` flags.
@@ -178,14 +214,18 @@ pub const UpgradeFlagId = enum(u8) {
     accept_caps = 0,
     /// `--check` – verify conformance without writing files to disk (`1`).
     check = 1,
-    /// `--explain=<rule>` – display rule rationale and before/after `.cx` examples (`2`).
+    /// `--explain=<rule_or_code>` – display rule rationale and before/after `.cx` examples (`2`).
     explain = 2,
-    /// `--internal-core` – permit direct `core.*` kernel imports without `E0218` (`3`).
-    internal_core = 3,
-    /// `--list` – list all canonical Zero-Legacy upgrade rules (`4`).
-    list = 4,
-    /// `--rule=<id,…>` – run only the specified comma-separated upgrade rule IDs (`5`).
-    rule = 5,
+    /// `--format=<pretty|ndjson|json|sarif>` – select upgrade wire output format (`3`).
+    format = 3,
+    /// `--internal-core` – permit direct `core.*` kernel imports without `E0218` (`4`).
+    internal_core = 4,
+    /// `--list` – list all canonical Zero-Legacy upgrade rules (`5`).
+    list = 5,
+    /// `--max-errors=<n>` – cap maximum error diagnostics emitted (`6`).
+    max_errors = 6,
+    /// `--rule=<id,…>` – run only the specified comma-separated upgrade rule IDs (`7`).
+    rule = 7,
 };
 
 /// Static metadata entry in `UPGRADE_FLAGS` describing `corex upgrade` flags.
@@ -222,30 +262,36 @@ pub const LspFlagDescriptor = struct {
 pub const TestFlagId = enum(u8) {
     /// `--check-determinism` – verify bit-exact `ExecutionDigest` replay across repeated `--sim` runs (`0`).
     check_determinism = 0,
-    /// `--filter=<pattern>` – run only `test` items whose name or module matches `<pattern>` (`1`).
-    filter = 1,
-    /// `--fuzz-max-len=<bytes>` – maximum mutated input byte length in `--fuzz` mode (`2`).
-    fuzz_max_len = 2,
-    /// `--fuzz-runs=<count>` – maximum fuzzing iterations to execute before exiting (`3`).
-    fuzz_runs = 3,
-    /// `--fuzz-shrink-time=<ms>` – post-crash shortlex shrinking time budget in milliseconds (`4`).
-    fuzz_shrink_time = 4,
-    /// `--fuzz-time=<ms>` – maximum total fuzzing duration in milliseconds (`5`).
-    fuzz_time = 5,
-    /// `--fuzz-timeout=<ms>` – per-iteration hang detection timeout in milliseconds (`6`).
-    fuzz_timeout = 6,
-    /// `--jobs=<n>` / `-j` – number of parallel test or fuzz worker threads (`7`).
-    jobs = 7,
-    /// `--seed=<u64>` – seed deterministic `context.rng_seed` PRNG (`8`).
-    seed = 8,
-    /// `--sim` – execute tests under deterministic simulation mode (`9`).
-    sim = 9,
-    /// `--sim-seeds=<count>` – number of deterministic `--sim` seeds to sweep (`10`).
-    sim_seeds = 10,
-    /// `--sim-strict` – promote `W0332` pointer-to-integer ASLR entropy warnings to errors (`11`).
-    sim_strict = 11,
-    /// `--update-snapshots` / `-u` – atomically update golden `.snap` files on mismatch (`12`).
-    update_snapshots = 12,
+    /// `--explain=<code_or_slug>` – display rule contract and bad/good `.cx` rewrite card (`1`).
+    explain = 1,
+    /// `--filter=<pattern>` – run only `test` items whose name or module matches `<pattern>` (`2`).
+    filter = 2,
+    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic and test failure wire format (`3`).
+    format = 3,
+    /// `--fuzz-input=<hex>` – deterministically replay a single hex-encoded counterexample (`4`).
+    fuzz_input = 4,
+    /// `--fuzz-max-len=<bytes>` – maximum mutated input byte length in `--fuzz` mode (`5`).
+    fuzz_max_len = 5,
+    /// `--fuzz-runs=<count>` – maximum fuzzing iterations to execute before exiting (`6`).
+    fuzz_runs = 6,
+    /// `--fuzz-shrink-time=<ms>` – post-crash shortlex shrinking time budget in milliseconds (`7`).
+    fuzz_shrink_time = 7,
+    /// `--fuzz-time=<ms>` – maximum total fuzzing duration in milliseconds (`8`).
+    fuzz_time = 8,
+    /// `--fuzz-timeout=<ms>` – per-iteration hang detection timeout in milliseconds (`9`).
+    fuzz_timeout = 9,
+    /// `--jobs=<n>` / `-j` – number of parallel test or fuzz worker threads (`10`).
+    jobs = 10,
+    /// `--seed=<u64>` – seed deterministic `context.rng_seed` PRNG (`11`).
+    seed = 11,
+    /// `--sim` – execute tests under deterministic simulation mode (`12`).
+    sim = 12,
+    /// `--sim-seeds=<count>` – number of deterministic `--sim` seeds to sweep (`13`).
+    sim_seeds = 13,
+    /// `--sim-strict` – promote `W0332` pointer-to-integer ASLR entropy warnings to errors (`14`).
+    sim_strict = 14,
+    /// `--update-snapshots` / `-u` – atomically update golden `.snap` files on mismatch (`15`).
+    update_snapshots = 15,
 };
 
 /// Static metadata entry in `TEST_FLAGS` describing `corex test` flags.
@@ -411,22 +457,24 @@ pub const CompileFlagId = enum(u8) {
     locked = 15,
     /// `--manifest-path=<path>` – explicit path to `corex.toml` or single-file `.cx` script (`16`).
     manifest_path = 16,
-    /// `--no-default-features` – do not activate the `default` feature on the target package (`17`).
-    no_default_features = 17,
-    /// `--offline` – resolve and build strictly from local `COREX_HOME` cache (`18`).
-    offline = 18,
-    /// `--ofmt=<c|llvm>` – select Tier A (`c`) or Tier B (`llvm`) codegen backend (`19`).
-    ofmt = 19,
-    /// `--output=<path>` / `-o` – write compiled artifact to `<path>` (`20`).
-    output = 20,
-    /// `--release` – compile in production release mode (`21`).
-    release = 21,
-    /// `--sast-strict` – emit `W0314` warnings on unproven bounds checks (`22`).
-    sast_strict = 22,
-    /// `--target=<triple>` – select cross-compilation target triple (`23`).
-    target = 23,
-    /// `--verify-checksums` – re-verify `BLAKE3` digests of all cached `.cxtree` and blob artifacts (`24`).
-    verify_checksums = 24,
+    /// `--max-errors=<n>` – cap maximum error diagnostics emitted before stopping (`17`).
+    max_errors = 17,
+    /// `--no-default-features` – do not activate the `default` feature on the target package (`18`).
+    no_default_features = 18,
+    /// `--offline` – resolve and build strictly from local `COREX_HOME` cache (`19`).
+    offline = 19,
+    /// `--ofmt=<c|llvm>` – select Tier A (`c`) or Tier B (`llvm`) codegen backend (`20`).
+    ofmt = 20,
+    /// `--output=<path>` / `-o` – write compiled artifact to `<path>` (`21`).
+    output = 21,
+    /// `--release` – compile in production release mode (`22`).
+    release = 22,
+    /// `--sast-strict` – emit `W0314` warnings on unproven bounds checks (`23`).
+    sast_strict = 23,
+    /// `--target=<triple>` – select cross-compilation target triple (`24`).
+    target = 24,
+    /// `--verify-checksums` – re-verify `BLAKE3` digests of all cached `.cxtree` and blob artifacts (`25`).
+    verify_checksums = 25,
 };
 
 /// Static metadata entry in `COMPILE_FLAGS` describing `build`/`run`/`check`/`test` flags.
@@ -575,6 +623,20 @@ pub const ExecuteSubcommandAction = struct {
     bench_warmup_ms: ?u64 = null,
     /// Whether `corex bench --quick` / `-q` fast inner-loop sampling was requested.
     is_bench_quick: bool = false,
+    /// Diagnostic and machine-readable wire output format (`pretty`, `ndjson`, `json`, or `sarif`).
+    diag_format: CliDiagFormat = .pretty,
+    /// Optional explicit `--max-errors=<N>` CLI cap (`null` uses format default; `0` = `1000`).
+    max_errors_cli: ?u32 = null,
+    /// Optional `--explain=<code_or_slug>` selector on `build`, `check`, or `test`.
+    explain_selector: ?[]const u8 = null,
+    /// `true` when `--fix-code=<codes_or_slugs>` restricted `corex check` autofixes.
+    has_fix_code_filter: bool = false,
+    /// 256-bit `DiagnosticCode` allowlist populated by `--fix-code`.
+    fix_code_bitset: std.StaticBitSet(256) = std.StaticBitSet(256).empty,
+    /// Optional lowercase hex byte string passed via `corex test --fuzz-input=<hex>`.
+    fuzz_input_hex: ?[]const u8 = null,
+    /// Raw subcommand arguments forwarded to `doc_engine.runDocCommand` or `init_scaffold.runInitCommand`.
+    raw_subcommand_args: []const []const u8 = &.{},
 };
 
 /// Resolved CLI action produced by `parseArgs`.
@@ -733,6 +795,22 @@ pub const ParsedCommand = struct {
     is_bench_quick: bool = false,
     /// Arguments passed after `--` (forwarded to the child executable on `corex run`).
     run_args: []const []const u8 = &.{},
+    /// Diagnostic and machine-readable wire output format (`pretty`, `ndjson`, `json`, or `sarif`).
+    diag_format: CliDiagFormat = .pretty,
+    /// Detected subcommand (preserved even when `action == .invalid` for NDJSON/JSON `"cmd"` headers).
+    diag_subcommand: ?SubcommandId = null,
+    /// Optional explicit `--max-errors=<N>` CLI cap (`null` uses format default; `0` = `1000`).
+    max_errors_cli: ?u32 = null,
+    /// Optional `--explain=<code_or_slug>` selector on `build`, `check`, or `test`.
+    explain_selector: ?[]const u8 = null,
+    /// `true` when `--fix-code=<codes_or_slugs>` restricted `corex check` autofixes.
+    has_fix_code_filter: bool = false,
+    /// 256-bit `DiagnosticCode` allowlist populated by `--fix-code`.
+    fix_code_bitset: std.StaticBitSet(256) = std.StaticBitSet(256).empty,
+    /// Optional lowercase hex byte string passed via `corex test --fuzz-input=<hex>`.
+    fuzz_input_hex: ?[]const u8 = null,
+    /// Raw subcommand arguments forwarded to `doc_engine.runDocCommand` or `init_scaffold.runInitCommand`.
+    raw_subcommand_args: []const []const u8 = &.{},
 };
 
 // --------------------------------------- CONSTS ----------------------------------------
@@ -765,10 +843,22 @@ pub const SUBCOMMANDS = [_]SubcommandDescriptor{
         .summary = "Run fast syntax, type, region, and SAST verification without codegen",
     },
     .{
+        .id = .doc,
+        .name = "doc",
+        .usage = "[symbol]",
+        .summary = "Query symbol signatures, inline error sets, contracts, and the LLM guide",
+    },
+    .{
         .id = .fmt,
         .name = "fmt",
         .usage = "[path…]",
         .summary = "Format CoreX source files canonically using the lossless CST",
+    },
+    .{
+        .id = .init,
+        .name = "init",
+        .usage = "[name]",
+        .summary = "Initialize a canonical CoreX package workspace in <5 ms",
     },
     .{
         .id = .lsp,
@@ -802,8 +892,14 @@ pub const SUBCOMMANDS = [_]SubcommandDescriptor{
     },
 };
 
-/// Canonical Phase 8 alias for the 9-entry alphabetical `SUBCOMMANDS` registry.
+/// Canonical alias for the alphabetical `SUBCOMMANDS` registry.
 pub const CLI_SUBCOMMANDS = SUBCOMMANDS;
+
+/// Canonical alphabetical `corex doc` option table (`DR-28` `ADR-28B` & `ADR-28C`).
+pub const DOC_FLAGS = doc_engine.DOC_FLAGS;
+
+/// Canonical alphabetical `corex init` option table (`DR-28` `ADR-28C`).
+pub const INIT_FLAGS = init_scaffold.INIT_FLAGS;
 
 /// $O(1)$ compile-time lookup table mapping CLI subcommand tokens to `SubcommandId`.
 const SUBCOMMAND_NAME_MAP = std.StaticStringMap(SubcommandId).initComptime(blk: {
@@ -858,7 +954,23 @@ pub const FMT_FLAGS = [_]FmtFlagDescriptor{
     },
 };
 
-/// Canonical alphabetical `corex check` option table (`DR-14`, `DR-17`, & `DR-25` §3.3).
+/// Canonical alphabetical `corex build` option table (`DR-28` `ADR-28A`).
+pub const BUILD_FLAGS = [_]BuildFlagDescriptor{
+    .{
+        .id = .explain,
+        .long_flag = "--explain",
+        .value_suffix = "=<code_or_slug>",
+        .summary = "Display rule contract and violating vs. canonical `.cx` examples",
+    },
+    .{
+        .id = .format,
+        .long_flag = "--format",
+        .value_suffix = "=<pretty|ndjson|json|sarif>",
+        .summary = "Select diagnostic and artifact wire output format (default: pretty)",
+    },
+};
+
+/// Canonical alphabetical `corex check` option table (`DR-14`, `DR-17`, `DR-25` §3.3, & `DR-28` `ADR-28A`).
 pub const CHECK_FLAGS = [_]CheckFlagDescriptor{
     .{
         .id = .caps,
@@ -877,6 +989,12 @@ pub const CHECK_FLAGS = [_]CheckFlagDescriptor{
         .summary = "Disable specific lint rules (`kebab-case` slug or `W0xxx` code)",
     },
     .{
+        .id = .explain,
+        .long_flag = "--explain",
+        .value_suffix = "=<code_or_slug>",
+        .summary = "Display rule contract and violating vs. canonical `.cx` examples",
+    },
+    .{
         .id = .explain_caps,
         .long_flag = "--explain-caps",
         .value_suffix = "[=<pkg[,cap]>]",
@@ -888,9 +1006,21 @@ pub const CHECK_FLAGS = [_]CheckFlagDescriptor{
         .summary = "Apply machine-applicable compiler and lint autofixes",
     },
     .{
+        .id = .fix_code,
+        .long_flag = "--fix-code",
+        .value_suffix = "=<code_or_slug,…>",
+        .summary = "Apply autofixes restricted to matching diagnostic codes or lint slugs",
+    },
+    .{
         .id = .fix_unsafe,
         .long_flag = "--fix-unsafe",
         .summary = "Apply both machine-applicable and unsafe (`MaybeIncorrect`) autofixes",
+    },
+    .{
+        .id = .format,
+        .long_flag = "--format",
+        .value_suffix = "=<pretty|ndjson|json|sarif>",
+        .summary = "Select diagnostic wire output format (default: pretty)",
     },
     .{
         .id = .only,
@@ -905,7 +1035,7 @@ pub const CHECK_FLAGS = [_]CheckFlagDescriptor{
     },
 };
 
-/// Canonical alphabetical `corex upgrade` option table (`DR-14`, `DR-17`, `DR-21`, & `DR-22`).
+/// Canonical alphabetical `corex upgrade` option table (`DR-14`, `DR-17`, `DR-21`, `DR-22`, & `DR-28`).
 pub const UPGRADE_FLAGS = [_]UpgradeFlagDescriptor{
     .{
         .id = .accept_caps,
@@ -921,8 +1051,14 @@ pub const UPGRADE_FLAGS = [_]UpgradeFlagDescriptor{
     .{
         .id = .explain,
         .long_flag = "--explain",
-        .value_suffix = "=<rule>",
-        .summary = "Display detailed documentation and examples for an upgrade rule",
+        .value_suffix = "=<rule_or_code>",
+        .summary = "Display detailed documentation and examples for an upgrade or diagnostic rule",
+    },
+    .{
+        .id = .format,
+        .long_flag = "--format",
+        .value_suffix = "=<pretty|ndjson|json|sarif>",
+        .summary = "Select upgrade wire output format (default: pretty)",
     },
     .{
         .id = .internal_core,
@@ -936,6 +1072,12 @@ pub const UPGRADE_FLAGS = [_]UpgradeFlagDescriptor{
             "List all {d} canonical Zero-Legacy upgrade rules",
             .{upgrade_rules.UPGRADE_RULE_COUNT},
         ),
+    },
+    .{
+        .id = .max_errors,
+        .long_flag = "--max-errors",
+        .value_suffix = "=<n>",
+        .summary = "Cap maximum error diagnostics emitted before stopping (`0` = 1000)",
     },
     .{
         .id = .rule,
@@ -958,6 +1100,15 @@ pub const LSP_FLAGS = [_]LspFlagDescriptor{
         .summary = "Communicate over JSON-RPC 2.0 standard input/output (default)",
     },
 };
+
+/// $O(1)$ compile-time lookup table mapping `corex build` long flags to `BuildFlagId`.
+const BUILD_FLAG_MAP = std.StaticStringMap(BuildFlagId).initComptime(blk: {
+    var entries: [BUILD_FLAGS.len]struct { []const u8, BuildFlagId } = undefined;
+    for (BUILD_FLAGS, 0..) |descriptor, i| {
+        entries[i] = .{ descriptor.long_flag, descriptor.id };
+    }
+    break :blk entries;
+});
 
 /// $O(1)$ compile-time lookup table mapping `corex fmt` long flags to `FmtFlagId`.
 const FMT_FLAG_MAP = std.StaticStringMap(FmtFlagId).initComptime(blk: {
@@ -995,7 +1146,7 @@ const LSP_FLAG_MAP = std.StaticStringMap(LspFlagId).initComptime(blk: {
     break :blk entries;
 });
 
-/// Canonical alphabetical `corex test` option table (`DR-18`, `STD-01` §3.3 & `STD-04` §3).
+/// Canonical alphabetical `corex test` option table (`DR-18`, `DR-28`, `STD-01` §3.3 & `STD-04` §3).
 pub const TEST_FLAGS = [_]TestFlagDescriptor{
     .{
         .id = .check_determinism,
@@ -1003,10 +1154,28 @@ pub const TEST_FLAGS = [_]TestFlagDescriptor{
         .summary = "Verify bit-exact `ExecutionDigest` replay across repeated `--sim` runs",
     },
     .{
+        .id = .explain,
+        .long_flag = "--explain",
+        .value_suffix = "=<code_or_slug>",
+        .summary = "Display rule contract and violating vs. canonical `.cx` examples",
+    },
+    .{
         .id = .filter,
         .long_flag = "--filter",
         .value_suffix = "=<pattern>",
         .summary = "Run only `test` items whose name or module matches `<pattern>`",
+    },
+    .{
+        .id = .format,
+        .long_flag = "--format",
+        .value_suffix = "=<pretty|ndjson|json|sarif>",
+        .summary = "Select diagnostic and test failure wire output format (default: pretty)",
+    },
+    .{
+        .id = .fuzz_input,
+        .long_flag = "--fuzz-input",
+        .value_suffix = "=<hex>",
+        .summary = "Deterministically replay a single hex-encoded fuzz counterexample",
     },
     .{
         .id = .fuzz_max_len,
@@ -1078,7 +1247,10 @@ pub const TEST_FLAGS = [_]TestFlagDescriptor{
 /// $O(1)$ compile-time lookup table mapping `corex test` long and short flags to `TestFlagId`.
 const TEST_FLAG_MAP = std.StaticStringMap(TestFlagId).initComptime(.{
     .{ "--check-determinism", .check_determinism },
+    .{ "--explain", .explain },
     .{ "--filter", .filter },
+    .{ "--format", .format },
+    .{ "--fuzz-input", .fuzz_input },
     .{ "--fuzz-max-len", .fuzz_max_len },
     .{ "--fuzz-runs", .fuzz_runs },
     .{ "--fuzz-shrink-time", .fuzz_shrink_time },
@@ -1318,6 +1490,12 @@ pub const COMPILE_FLAGS = [_]CompileFlagDescriptor{
         .summary = "Explicit path to `corex.toml` or single-file `.cx` script",
     },
     .{
+        .id = .max_errors,
+        .long_flag = "--max-errors",
+        .value_suffix = "=<n>",
+        .summary = "Cap maximum error diagnostics emitted before stopping (`0` = 1000)",
+    },
+    .{
         .id = .no_default_features,
         .long_flag = "--no-default-features",
         .value_suffix = null,
@@ -1370,6 +1548,8 @@ pub const COMPILE_FLAGS = [_]CompileFlagDescriptor{
 
 /// Maximum CLI `-F` / `--features` tokens accepted per invocation (`AGENTS.md` §2).
 const MAX_CLI_FEATURES: usize = 256;
+/// Maximum hexadecimal characters accepted by `--fuzz-input` (`64 KiB` = `65,536` decoded bytes).
+pub const MAX_FUZZ_REPLAY_HEX_CHARS: usize = 131_072;
 /// Maximum parent directory hops searched upward when discovering `corex.toml`.
 const MAX_MANIFEST_ANCESTOR_HOPS: usize = 64;
 
@@ -1389,6 +1569,687 @@ const SKIPPED_WALK_DIR_SET = std.StaticStringMap(void).initComptime(.{
 var next_run_scratch_seq = std.atomic.Value(u32).init(1);
 
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Streaming NDJSON v1, Batch JSON, and SARIF 2.1.0 output state shared across CLI command stages (`ADR-28A`).
+const MachineOutputCollector = struct {
+    /// General allocator owning batch JSON event buffers and copied metadata strings.
+    allocator: std.mem.Allocator,
+    /// Active non-pretty wire output format (`ndjson`, `json`, or `sarif`).
+    format: CliDiagFormat,
+    /// Canonical subcommand string (`"check"`, `"build"`, `"test"`, `"upgrade"`, or `"cli"`).
+    cmd_name: []const u8,
+    /// Destination `stdout` writer receiving pure JSON / NDJSON / SARIF bytes.
+    stdout_writer: *std.Io.Writer,
+    /// Outer `VfsSourceMap` living for the full `runCli` invocation.
+    outer_source_map: *vfs.VfsSourceMap,
+    /// Outer `StringInterner` living for the full `runCli` invocation.
+    outer_interner: *mem.StringInterner,
+    /// Monotonic start timestamp captured at `runCli` entry for `sum.ms`.
+    start_ts: std.Io.Clock.Timestamp,
+    /// Effective `--max-errors` cap governing emitted error diagnostics.
+    max_errors: u32,
+    /// `true` once the NDJSON `"k": "hdr"` line has been written to `stdout_writer`.
+    has_emitted_ndjson_header: bool = false,
+    /// Optional workspace or standalone package name (`owned`).
+    pkg_name: ?[]u8 = null,
+    /// Optional 64-bit simulation or fuzz PRNG seed (`"0x{X:0>16}"`).
+    seed: ?u64 = null,
+    /// Optional workspace root directory stripped from emitted POSIX relative paths (`owned`).
+    workspace_root: ?[]u8 = null,
+    /// Total unfixed `.err` diagnostics emitted into the stream.
+    errors_emitted: u32 = 0,
+    /// Total unfixed `.warning` diagnostics emitted into the stream.
+    warnings_emitted: u32 = 0,
+    /// Total excess `.err` diagnostics suppressed by `max_errors`.
+    truncated_errors: u32 = 0,
+    /// Cursor tracking already-emitted diagnostics in `runCli`'s outer `DiagnosticSink`.
+    outer_sink_cursor: usize = 0,
+    /// Cursor tracking already-folded `truncated_error_count` in `runCli`'s outer `DiagnosticSink`.
+    outer_sink_truncated: u32 = 0,
+    /// Total autofixes or upgrade edits applied (`sum.fixed`).
+    fixed_count: u32 = 0,
+    /// Optional count of passed test items (`corex test`).
+    passed_tests: ?u32 = null,
+    /// Optional count of failed test items (`corex test`).
+    failed_tests: ?u32 = null,
+    /// Pre-serialized JSON event objects (without trailing `\n`) accumulated for `--format=json`.
+    batch_raw_events: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Deep-cloned diagnostics (with `TextEdit.replacement_id` re-interned into `outer_interner`) for `--format=sarif`.
+    sarif_sink: DiagnosticSink,
+
+    /// Initializes a `MachineOutputCollector` starting monotonic timing via `io`.
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        format: CliDiagFormat,
+        cmd_name: []const u8,
+        stdout_writer: *std.Io.Writer,
+        outer_source_map: *vfs.VfsSourceMap,
+        outer_interner: *mem.StringInterner,
+        max_errors: u32,
+        seed: ?u64,
+    ) MachineOutputCollector {
+        return .{
+            .allocator = allocator,
+            .format = format,
+            .cmd_name = cmd_name,
+            .stdout_writer = stdout_writer,
+            .outer_source_map = outer_source_map,
+            .outer_interner = outer_interner,
+            .start_ts = std.Io.Clock.Timestamp.now(io, .awake),
+            .max_errors = max_errors,
+            .seed = seed,
+            .sarif_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32)),
+        };
+    }
+
+    /// Releases owned batch JSON strings, metadata buffers, and `sarif_sink`.
+    fn deinit(self: *MachineOutputCollector) void {
+        if (self.pkg_name) |pkg_buf| self.allocator.free(pkg_buf);
+        if (self.workspace_root) |ws_buf| self.allocator.free(ws_buf);
+        for (self.batch_raw_events.items) |raw_obj| self.allocator.free(raw_obj);
+        self.batch_raw_events.deinit(self.allocator);
+        self.sarif_sink.deinit();
+        self.* = undefined;
+    }
+
+    /// Updates `(pkg_name, workspace_root, seed)` metadata lazily prior to NDJSON/JSON header emission.
+    fn setMetadata(
+        self: *MachineOutputCollector,
+        pkg_opt: ?[]const u8,
+        workspace_root_opt: ?[]const u8,
+        seed_opt: ?u64,
+    ) !void {
+        if (pkg_opt) |pkg_str| {
+            if (pkg_str.len > 0) {
+                if (self.pkg_name) |old_pkg| self.allocator.free(old_pkg);
+                self.pkg_name = try self.allocator.dupe(u8, pkg_str);
+            }
+        }
+        if (workspace_root_opt) |ws_str| {
+            if (ws_str.len > 0) {
+                if (self.workspace_root) |old_ws| self.allocator.free(old_ws);
+                self.workspace_root = try self.allocator.dupe(u8, ws_str);
+            }
+        }
+        if (seed_opt) |seed_val| {
+            self.seed = seed_val;
+        }
+    }
+
+    /// Constructs a `JsonDiagRenderer` bound to `active_source_map` and `active_interner`.
+    fn makeRenderer(
+        self: *const MachineOutputCollector,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) JsonDiagRenderer {
+        return JsonDiagRenderer.init(
+            active_source_map orelse self.outer_source_map,
+            active_interner orelse self.outer_interner,
+            self.workspace_root,
+        );
+    }
+
+    /// Writes the NDJSON v1 `"k": "hdr"` line once on `stdout_writer`.
+    fn ensureNdjsonHeader(self: *MachineOutputCollector) !void {
+        if (self.format != .ndjson or self.has_emitted_ndjson_header) return;
+        self.has_emitted_ndjson_header = true;
+        try self.makeRenderer(null, null).writeStreamHeader(self.stdout_writer, .{
+            .cmd = self.cmd_name,
+            .pkg = self.pkg_name,
+            .seed = self.seed,
+        });
+    }
+
+    /// Clones `diag_item` into `sarif_sink`, re-interning `TextEdit.replacement_id` strings into `outer_interner`.
+    fn appendClonedSarifDiag(
+        self: *MachineOutputCollector,
+        diag_item: diag.Diagnostic,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        const before_len = self.sarif_sink.diagnostics.items.len;
+        try self.sarif_sink.emit(diag_item);
+        if (self.sarif_sink.diagnostics.items.len <= before_len) return;
+        const src_interner = active_interner orelse return;
+        if (src_interner == self.outer_interner) return;
+
+        const cloned_ptr = &self.sarif_sink.diagnostics.items[self.sarif_sink.diagnostics.items.len - 1];
+        if (cloned_ptr.suggestions.len == 0) return;
+        const arena_alloc = self.sarif_sink.arena.asAllocator();
+        const mut_fixes = try arena_alloc.alloc(diag.SuggestedFix, cloned_ptr.suggestions.len);
+        for (cloned_ptr.suggestions, 0..) |fix_item, fix_i| {
+            const mut_edits = try arena_alloc.alloc(diag.TextEdit, fix_item.edits.len);
+            for (fix_item.edits, 0..) |edit_item, edit_i| {
+                var updated_edit = edit_item;
+                if (!edit_item.replacement_id.isNone() and edit_item.replacement_id.asInt() < src_interner.countStrings()) {
+                    updated_edit.replacement_id = try self.outer_interner.intern(src_interner.get(edit_item.replacement_id));
+                } else {
+                    updated_edit.replacement_id = .empty;
+                }
+                mut_edits[edit_i] = updated_edit;
+            }
+            mut_fixes[fix_i] = .{
+                .message = fix_item.message,
+                .applicability = fix_item.applicability,
+                .priority = fix_item.priority,
+                .edits = mut_edits,
+            };
+        }
+        cloned_ptr.suggestions = mut_fixes;
+    }
+
+    /// Emits `"fixed": true` audit diagnostics using pre-fix source coordinates ahead of live post-fix diagnostics.
+    fn emitFixedAuditDiags(
+        self: *MachineOutputCollector,
+        fixed_diags: []const diag.Diagnostic,
+        pre_fix_snapshots: []const check_audit.PreFixFileSnapshot,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+        applied_fix_count: u32,
+    ) !void {
+        self.fixed_count +|= applied_fix_count;
+        if (self.format == .sarif or fixed_diags.len == 0) return;
+
+        var overrides: std.ArrayListUnmanaged(json_renderer.SourceOverride) = .empty;
+        defer {
+            for (overrides.items) |*ov_item| ov_item.line_index.deinit(self.allocator);
+            overrides.deinit(self.allocator);
+        }
+        try overrides.ensureTotalCapacity(self.allocator, pre_fix_snapshots.len);
+        for (pre_fix_snapshots) |snap_item| {
+            var built_index = try vfs.LineIndex.build(self.allocator, snap_item.source);
+            errdefer built_index.deinit(self.allocator);
+            overrides.appendAssumeCapacity(.{
+                .file_id = snap_item.file_id,
+                .source = snap_item.source,
+                .line_index = built_index,
+            });
+        }
+
+        var jrend = self.makeRenderer(active_source_map, active_interner);
+        jrend.source_overrides = overrides.items;
+        for (fixed_diags) |fixed_item| {
+            if (fixed_item.severity != .err and fixed_item.severity != .warning) continue;
+            if (self.format == .ndjson) {
+                try self.ensureNdjsonHeader();
+                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, fixed_item);
+            } else if (self.format == .json) {
+                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+                errdefer alloc_writer.deinit();
+                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, fixed_item)) {
+                    const owned_slice = try alloc_writer.toOwnedSlice();
+                    errdefer self.allocator.free(owned_slice);
+                    try self.batch_raw_events.append(self.allocator, owned_slice);
+                } else {
+                    alloc_writer.deinit();
+                }
+            }
+        }
+    }
+
+    /// Emits a single live `.err` or `.warning` diagnostic while enforcing `max_errors` and tracking `truncated_errors`.
+    fn emitDiagnostic(
+        self: *MachineOutputCollector,
+        diag_item: diag.Diagnostic,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        if (diag_item.severity == .err) {
+            if (self.errors_emitted >= self.max_errors) {
+                self.truncated_errors +|= 1;
+                return;
+            }
+            self.errors_emitted +|= 1;
+        } else if (diag_item.severity == .warning) {
+            self.warnings_emitted +|= 1;
+        } else {
+            return;
+        }
+
+        const jrend = self.makeRenderer(active_source_map, active_interner);
+        switch (self.format) {
+            .pretty => {},
+            .ndjson => {
+                try self.ensureNdjsonHeader();
+                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, diag_item);
+            },
+            .json => {
+                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+                errdefer alloc_writer.deinit();
+                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, diag_item)) {
+                    const owned_slice = try alloc_writer.toOwnedSlice();
+                    errdefer self.allocator.free(owned_slice);
+                    try self.batch_raw_events.append(self.allocator, owned_slice);
+                } else {
+                    alloc_writer.deinit();
+                }
+            },
+            .sarif => {
+                try self.appendClonedSarifDiag(diag_item, active_interner);
+            },
+        }
+    }
+
+    /// Emits all diagnostics in `sink_ptr` and folds `sink_ptr.truncated_error_count` into `truncated_errors`.
+    fn emitSink(
+        self: *MachineOutputCollector,
+        sink_ptr: *const DiagnosticSink,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        for (sink_ptr.asSlice()) |diag_item| {
+            try self.emitDiagnostic(diag_item, active_source_map, active_interner);
+        }
+        self.truncated_errors +|= sink_ptr.truncated_error_count;
+    }
+
+    /// Incrementally emits newly appended diagnostics from `runCli`'s outer `sink_ptr` without mutating `sink_ptr`.
+    fn emitOuterSinkIncremental(
+        self: *MachineOutputCollector,
+        sink_ptr: *const DiagnosticSink,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        const all_items = sink_ptr.asSlice();
+        if (self.outer_sink_cursor < all_items.len) {
+            for (all_items[self.outer_sink_cursor..]) |diag_item| {
+                try self.emitDiagnostic(diag_item, active_source_map, active_interner);
+            }
+            self.outer_sink_cursor = all_items.len;
+        }
+        if (sink_ptr.truncated_error_count > self.outer_sink_truncated) {
+            self.truncated_errors +|= (sink_ptr.truncated_error_count - self.outer_sink_truncated);
+            self.outer_sink_truncated = sink_ptr.truncated_error_count;
+        }
+    }
+
+    /// Emits a `corex build` `"k": "artifact"` record.
+    fn recordArtifact(self: *MachineOutputCollector, file_path: []const u8, target_triple: []const u8) !void {
+        const jrend = self.makeRenderer(null, null);
+        const event: json_renderer.ArtifactEvent = .{ .file = file_path, .target = target_triple };
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeArtifactEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeArtifactEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        }
+    }
+
+    /// Emits a `corex upgrade` `"k": "upgraded"` record and increments `fixed_count`.
+    fn recordUpgrade(
+        self: *MachineOutputCollector,
+        file_path: []const u8,
+        rules_slice: []const []const u8,
+        edits_applied: u32,
+    ) !void {
+        const clamped_edits = @max(edits_applied, 1);
+        self.fixed_count +|= clamped_edits;
+        const jrend = self.makeRenderer(null, null);
+        const event: json_renderer.UpgradeEvent = .{
+            .file = file_path,
+            .rules = rules_slice,
+            .edits_applied = clamped_edits,
+        };
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeUpgradeEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeUpgradeEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        }
+    }
+
+    /// Emits a pre-normalized `cx.test` IPC JSON object (`owned_json_obj`, taking ownership in `.json` mode).
+    fn recordRawJsonEventOwned(self: *MachineOutputCollector, owned_json_obj: []u8) !void {
+        if (self.format == .ndjson) {
+            defer self.allocator.free(owned_json_obj);
+            try self.ensureNdjsonHeader();
+            try self.stdout_writer.writeAll(owned_json_obj);
+            try self.stdout_writer.writeByte('\n');
+        } else if (self.format == .json) {
+            try self.batch_raw_events.append(self.allocator, owned_json_obj);
+        } else {
+            self.allocator.free(owned_json_obj);
+        }
+    }
+
+    /// Emits a fallback `TestFailureEvent` (`"k": "test_fail"`) when a runner fails without IPC frames.
+    fn recordTestFailure(
+        self: *MachineOutputCollector,
+        event: json_renderer.TestFailureEvent,
+        active_source_map: ?*vfs.VfsSourceMap,
+    ) !void {
+        const jrend = self.makeRenderer(active_source_map, null);
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeTestFailureEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeTestFailureEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        } else if (self.format == .sarif) {
+            try self.sarif_sink.emit(.{
+                .code = .e0007_codegen_backend_failure,
+                .severity = .err,
+                .message = event.msg orelse event.test_name,
+            });
+        }
+    }
+
+    /// Emits a fallback `FuzzFailureEvent` (`"k": "fuzz_fail"`) when a fuzz runner fails without IPC frames.
+    fn recordFuzzFailure(
+        self: *MachineOutputCollector,
+        event: json_renderer.FuzzFailureEvent,
+        active_source_map: ?*vfs.VfsSourceMap,
+    ) !void {
+        const jrend = self.makeRenderer(active_source_map, null);
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeFuzzFailureEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeFuzzFailureEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        } else if (self.format == .sarif) {
+            try self.sarif_sink.emit(.{
+                .code = .e0007_codegen_backend_failure,
+                .severity = .err,
+                .message = event.msg orelse event.test_name,
+            });
+        }
+    }
+
+    /// Records final `(passed, failed)` counts for `corex test` summary emission.
+    fn setTestCounts(self: *MachineOutputCollector, passed_count: u32, failed_count: u32) void {
+        self.passed_tests = passed_count;
+        self.failed_tests = failed_count;
+    }
+
+    /// Finalizes the NDJSON `"k": "sum"` line, batch JSON envelope, or SARIF 2.1.0 report onto `stdout_writer`.
+    fn finish(self: *MachineOutputCollector, io: std.Io, force_fail: bool) !void {
+        const end_ts = std.Io.Clock.Timestamp.now(io, .awake);
+        const raw_ns = self.start_ts.durationTo(end_ts).raw.nanoseconds;
+        const elapsed_ns: u64 = @intCast(@max(@as(i96, 0), raw_ns));
+        const is_ok = !force_fail and self.errors_emitted == 0 and (self.failed_tests orelse 0) == 0;
+        const summary: json_renderer.StreamSummary = .{
+            .ok = is_ok,
+            .errors = self.errors_emitted,
+            .warnings = self.warnings_emitted,
+            .fixed = self.fixed_count,
+            .passed = self.passed_tests,
+            .failed = self.failed_tests,
+            .truncated = self.truncated_errors,
+            .elapsed_ns = elapsed_ns,
+        };
+        const header: json_renderer.StreamHeader = .{
+            .cmd = self.cmd_name,
+            .pkg = self.pkg_name,
+            .seed = self.seed,
+        };
+        const jrend = self.makeRenderer(null, null);
+        switch (self.format) {
+            .pretty => {},
+            .ndjson => {
+                try self.ensureNdjsonHeader();
+                try jrend.writeStreamSummary(self.stdout_writer, summary);
+            },
+            .json => {
+                const stream_events = try self.allocator.alloc(
+                    json_renderer.StreamEvent,
+                    self.batch_raw_events.items.len,
+                );
+                defer self.allocator.free(stream_events);
+                for (self.batch_raw_events.items, 0..) |raw_obj, idx| {
+                    stream_events[idx] = .{ .raw_json_object = raw_obj };
+                }
+                try jrend.writeBatchJsonEnvelope(
+                    self.stdout_writer,
+                    header,
+                    &.{},
+                    &.{},
+                    stream_events,
+                    summary,
+                );
+            },
+            .sarif => {
+                try jrend.writeSarifReport(
+                    self.stdout_writer,
+                    self.sarif_sink.asSlice(),
+                    COREX_VERSION,
+                );
+            },
+        }
+    }
+};
+
+/// Renders `sink_ptr` to `stderr_writer` (enforcing `max_errors_limit` across files) or forwards to `collector_opt`.
+fn renderOrCollectSinkCapped(
+    allocator: std.mem.Allocator,
+    collector_opt: ?*MachineOutputCollector,
+    active_source_map: *vfs.VfsSourceMap,
+    active_interner: *const mem.StringInterner,
+    diag_renderer: DiagnosticRenderer,
+    stderr_writer: *std.Io.Writer,
+    sink_ptr: *const DiagnosticSink,
+    pretty_errors_io: ?*u32,
+    max_errors_limit: u32,
+) !void {
+    if (sink_ptr.diagnostics.items.len == 0 and sink_ptr.truncated_error_count == 0) return;
+    if (collector_opt) |collector| {
+        try collector.emitSink(sink_ptr, active_source_map, active_interner);
+        return;
+    }
+    if (pretty_errors_io) |emitted_ptr| {
+        if ((sink_ptr.error_count > 0 and emitted_ptr.* +| sink_ptr.error_count > max_errors_limit) or
+            sink_ptr.truncated_error_count > 0)
+        {
+            const was_already_truncated = emitted_ptr.* > max_errors_limit;
+            var capped_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32));
+            defer capped_sink.deinit();
+            var local_suppressed: u32 = sink_ptr.truncated_error_count;
+            for (sink_ptr.diagnostics.items) |diag_item| {
+                if (diag_item.severity == .err) {
+                    if (emitted_ptr.* >= max_errors_limit) {
+                        emitted_ptr.* +|= 1;
+                        local_suppressed +|= 1;
+                        continue;
+                    }
+                    emitted_ptr.* +|= 1;
+                }
+                try capped_sink.emit(diag_item);
+            }
+            if (sink_ptr.truncated_error_count > 0) {
+                emitted_ptr.* +|= sink_ptr.truncated_error_count;
+            }
+            if (!was_already_truncated and (local_suppressed > 0 or sink_ptr.has_reached_limit)) {
+                capped_sink.truncated_error_count = local_suppressed;
+                capped_sink.has_reached_limit = true;
+                capped_sink.max_errors = max_errors_limit;
+                capped_sink.error_count = max_errors_limit;
+            }
+            if (capped_sink.diagnostics.items.len > 0 or
+                capped_sink.has_reached_limit or
+                capped_sink.truncated_error_count > 0)
+            {
+                try diag_renderer.renderAll(stderr_writer, &capped_sink);
+            }
+            return;
+        }
+        emitted_ptr.* +|= sink_ptr.error_count;
+    }
+    if (sink_ptr.diagnostics.items.len == 0 and !sink_ptr.has_reached_limit and sink_ptr.truncated_error_count == 0) {
+        return;
+    }
+    try diag_renderer.renderAll(stderr_writer, sink_ptr);
+}
+
+/// Flushes newly emitted diagnostics in `runCli`'s outer `sink_ptr` once to `collector_opt` or `stderr_writer`.
+fn flushOuterCliSink(
+    allocator: std.mem.Allocator,
+    collector_opt: ?*MachineOutputCollector,
+    source_map: *vfs.VfsSourceMap,
+    interner: *const mem.StringInterner,
+    diag_renderer: DiagnosticRenderer,
+    stderr_writer: *std.Io.Writer,
+    sink_ptr: *DiagnosticSink,
+    max_errors_limit: u32,
+) !void {
+    if (collector_opt) |collector| {
+        try collector.emitOuterSinkIncremental(sink_ptr, source_map, interner);
+        return;
+    }
+    if (sink_ptr.diagnostics.items.len == 0 and sink_ptr.truncated_error_count == 0) return;
+    var pretty_errs: u32 = 0;
+    try renderOrCollectSinkCapped(
+        allocator,
+        null,
+        source_map,
+        interner,
+        diag_renderer,
+        stderr_writer,
+        sink_ptr,
+        &pretty_errs,
+        max_errors_limit,
+    );
+    sink_ptr.diagnostics.clearRetainingCapacity();
+    sink_ptr.truncated_error_count = 0;
+    sink_ptr.has_reached_limit = false;
+}
+
+/// Emits `E0022` (`e0022_invalid_cli_output_format`) for an unrecognized or empty `--format` CLI selector.
+fn emitInvalidCliFormatDiagnostic(
+    sink: *DiagnosticSink,
+    raw_fmt_val: []const u8,
+    expected_desc: []const u8,
+    help_note: []const u8,
+) !void {
+    const arena_alloc = sink.arena.asAllocator();
+    const message = if (raw_fmt_val.len == 0)
+        try std.fmt.allocPrint(arena_alloc, "missing CLI output format for `--format`; expected {s}", .{expected_desc})
+    else
+        try std.fmt.allocPrint(
+            arena_alloc,
+            "invalid CLI output format `{s}` for `--format`; expected {s}",
+            .{ raw_fmt_val, expected_desc },
+        );
+    try sink.emit(.{
+        .code = .e0022_invalid_cli_output_format,
+        .severity = .err,
+        .message = message,
+        .notes = &.{help_note},
+    });
+}
+
+/// Outcome of parsing a `--fuzz-input=<hex>` counterexample payload.
+const FuzzInputHexResult = union(enum) {
+    /// Validated lowercase hexadecimal byte string (`<= MAX_FUZZ_REPLAY_HEX_CHARS`).
+    ok: []const u8,
+    /// Odd length or non-hexadecimal character encountered.
+    invalid_hex: void,
+    /// Hexadecimal byte string exceeds `MAX_FUZZ_REPLAY_HEX_CHARS` (`64 KiB`).
+    exceeds_max_bytes: void,
+};
+
+/// Returns `true` when `token` is `--format` or `--format=…` so missing-value flags never swallow format selectors.
+inline fn isFormatFlagToken(token: []const u8) bool {
+    return std.mem.eql(u8, token, "--format") or std.mem.startsWith(u8, token, "--format=");
+}
+
+/// Validates and normalizes a `--fuzz-input=<hex>` argument (`<= 64 KiB`) to lowercase hexadecimal.
+fn parseAndNormalizeFuzzInputHex(arena_alloc: std.mem.Allocator, raw_input: []const u8) !FuzzInputHexResult {
+    var trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+        trimmed = trimmed[2..];
+    }
+    if (trimmed.len > MAX_FUZZ_REPLAY_HEX_CHARS) return .exceeds_max_bytes;
+    if ((trimmed.len % 2) != 0) return .invalid_hex;
+    const normalized = try arena_alloc.alloc(u8, trimmed.len);
+    for (trimmed, 0..) |ch_byte, idx| {
+        if (!std.ascii.isHex(ch_byte)) return .invalid_hex;
+        normalized[idx] = std.ascii.toLower(ch_byte);
+    }
+    return .{ .ok = normalized };
+}
+
+/// Parses `(passed, failed)` test counts from `cx.test` `stdout`/`stderr` banners, falling back to discovered count.
+fn extractCxTestPassFailCounts(
+    stdout_bytes: []const u8,
+    stderr_bytes: []const u8,
+    discovered_count: usize,
+    ipc_fail_count: usize,
+    did_fail: bool,
+) struct { passed: u32, failed: u32 } {
+    if (std.mem.indexOf(u8, stderr_bytes, "suite summary: ")) |sum_pos| {
+        const after_sum = stderr_bytes[sum_pos + "suite summary: ".len ..];
+        if (std.mem.indexOf(u8, after_sum, " passed, ")) |pass_end| {
+            const parsed_pass = std.fmt.parseUnsigned(u32, std.mem.trim(u8, after_sum[0..pass_end], " "), 10) catch null;
+            const after_comma = after_sum[pass_end + " passed, ".len ..];
+            if (std.mem.indexOf(u8, after_comma, " failed")) |fail_end| {
+                const parsed_fail = std.fmt.parseUnsigned(
+                    u32,
+                    std.mem.trim(u8, after_comma[0..fail_end], " "),
+                    10,
+                ) catch null;
+                if (parsed_pass != null and parsed_fail != null) {
+                    return .{
+                        .passed = parsed_pass.?,
+                        .failed = @max(parsed_fail.?, if (did_fail) @as(u32, 1) else 0),
+                    };
+                }
+            }
+        }
+    }
+    if (!did_fail and ipc_fail_count == 0) {
+        if (std.mem.indexOf(u8, stdout_bytes, " passed")) |passed_pos| {
+            var num_start = passed_pos;
+            while (num_start > 0 and std.ascii.isDigit(stdout_bytes[num_start - 1])) : (num_start -= 1) {}
+            if (num_start < passed_pos) {
+                if (std.fmt.parseUnsigned(u32, stdout_bytes[num_start..passed_pos], 10)) |exact_passed| {
+                    return .{ .passed = exact_passed, .failed = 0 };
+                } else |_| {}
+            }
+        }
+        return .{ .passed = @intCast(discovered_count), .failed = 0 };
+    }
+    const total_u32: u32 = @intCast(discovered_count);
+    const failed_u32: u32 = @max(@as(u32, @intCast(ipc_fail_count)), if (did_fail) @as(u32, 1) else 0);
+    return .{
+        .passed = total_u32 -| @min(failed_u32, total_u32),
+        .failed = failed_u32,
+    };
+}
+
+/// Extracts the first informative failure message line from raw `cx.test` / VM / oracle `stderr_bytes`.
+fn extractFallbackTestFailureMsg(stderr_bytes: []const u8, default_msg: []const u8) []const u8 {
+    var line_it = std.mem.splitScalar(u8, stderr_bytes, '\n');
+    while (line_it.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (std.mem.indexOf(u8, trimmed, json_renderer.CX_TEST_IPC_PREFIX) != null) continue;
+        return trimmed;
+    }
+    return default_msg;
+}
+
+/// Resolves `arg_text` in $O(1)$ against `BUILD_FLAGS` via `BUILD_FLAG_MAP` without hardcoded string drift.
+fn matchBuildFlag(arg_text: []const u8) ?BuildFlagId {
+    return BUILD_FLAG_MAP.get(arg_text);
+}
 
 /// Resolves `arg_text` in $O(1)$ against `FMT_FLAGS` via `FMT_FLAG_MAP` without hardcoded string drift.
 fn matchFmtFlag(arg_text: []const u8) ?FmtFlagId {
@@ -1505,7 +2366,10 @@ fn tryExtractStringFlagValue(
         return true;
     }
     if (std.mem.eql(u8, arg_text, long_flag) or std.mem.eql(u8, arg_text, short_flag)) {
-        if (arg_idx.* + 1 >= raw_args.len or raw_args[arg_idx.* + 1].len == 0) {
+        if (arg_idx.* + 1 >= raw_args.len or
+            raw_args[arg_idx.* + 1].len == 0 or
+            isFormatFlagToken(raw_args[arg_idx.* + 1]))
+        {
             try emitMissingCliArgDiagnostic(sink, missing_msg, missing_help);
             out_value.* = null;
         } else {
@@ -1910,19 +2774,34 @@ fn renderBuildSinkFiltered(
     sink: *const DiagnosticSink,
     diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    pretty_errors_io: *u32,
+    max_errors_limit: u32,
     has_errors_io: *bool,
     warning_count_io: *u32,
 ) !void {
-    if (sink.diagnostics.items.len == 0) return;
+    if (sink.diagnostics.items.len == 0 and sink.truncated_error_count == 0) return;
+    const active_vfs = diag_renderer.source_map;
     if (!db.isLintTargetFile(file_id)) {
-        var non_lint_sink = DiagnosticSink.init(allocator);
+        var non_lint_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32));
         defer non_lint_sink.deinit();
+        non_lint_sink.truncated_error_count = sink.truncated_error_count;
         for (sink.diagnostics.items) |diag_item| {
             if (diag_item.code.asLintRuleId() != null) continue;
             try non_lint_sink.emit(diag_item);
         }
-        if (non_lint_sink.diagnostics.items.len > 0) {
-            try diag_renderer.renderAll(stderr_writer, &non_lint_sink);
+        if (non_lint_sink.diagnostics.items.len > 0 or non_lint_sink.truncated_error_count > 0) {
+            try renderOrCollectSinkCapped(
+                allocator,
+                collector_opt,
+                active_vfs,
+                &db.interner,
+                diag_renderer,
+                stderr_writer,
+                &non_lint_sink,
+                pretty_errors_io,
+                max_errors_limit,
+            );
             if (non_lint_sink.hasErrors()) has_errors_io.* = true;
             warning_count_io.* +|= countWarningsInSink(&non_lint_sink);
         }
@@ -1933,8 +2812,9 @@ fn renderBuildSinkFiltered(
     const sup_table = try db.suppressionTable(file_id);
     var tracker = try lint_filter.FulfillmentTracker.init(allocator, sup_table);
     defer tracker.deinit(allocator);
-    var filtered_sink = DiagnosticSink.init(allocator);
+    var filtered_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32));
     defer filtered_sink.deinit();
+    filtered_sink.truncated_error_count = sink.truncated_error_count;
 
     for (sink.diagnostics.items) |diag_item| {
         if (diag_item.code.asLintRuleId()) |rule_id| {
@@ -1947,8 +2827,18 @@ fn renderBuildSinkFiltered(
         }
         try filtered_sink.emit(diag_item);
     }
-    if (filtered_sink.diagnostics.items.len > 0) {
-        try diag_renderer.renderAll(stderr_writer, &filtered_sink);
+    if (filtered_sink.diagnostics.items.len > 0 or filtered_sink.truncated_error_count > 0) {
+        try renderOrCollectSinkCapped(
+            allocator,
+            collector_opt,
+            active_vfs,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            &filtered_sink,
+            pretty_errors_io,
+            max_errors_limit,
+        );
         if (filtered_sink.hasErrors()) has_errors_io.* = true;
         warning_count_io.* +|= countWarningsInSink(&filtered_sink);
     }
@@ -1962,9 +2852,12 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
     raw_diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
     is_check_only: bool,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !struct { has_errors: bool, warning_count: u32 } {
+    const active_vfs = raw_diag_renderer.source_map;
     const diag_renderer = DiagnosticRenderer.init(
-        raw_diag_renderer.source_map,
+        active_vfs,
         &db.interner,
         raw_diag_renderer.style_config,
     );
@@ -1976,6 +2869,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
 
     var has_errors = false;
     var warning_count: u32 = 0;
+    var pretty_errors_emitted: u32 = 0;
 
     if (is_check_only) {
         var has_std_core_root = false;
@@ -1993,32 +2887,38 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
         }
 
         for (reachable_files.items) |mod_fid| {
-            if (has_std_core_root and !db.isLintTargetFile(mod_fid)) {
+            if ((has_std_core_root and !db.isLintTargetFile(mod_fid)) or
+                (!has_std_core_root and db.getFilePackageId(mod_fid) == .std_core and !db.isLintTargetFile(mod_fid)))
+            {
                 const parsed_art = try db.parseCst(mod_fid);
                 if (parsed_art.diagnostics.hasErrors()) {
-                    try diag_renderer.renderAll(stderr_writer, &parsed_art.diagnostics);
+                    try renderOrCollectSinkCapped(
+                        allocator,
+                        collector_opt,
+                        active_vfs,
+                        &db.interner,
+                        diag_renderer,
+                        stderr_writer,
+                        &parsed_art.diagnostics,
+                        &pretty_errors_emitted,
+                        max_errors_limit,
+                    );
                     has_errors = true;
                 }
                 const sig_err_count = (try db.resolveSignatures(mod_fid)).error_count;
                 if (db.getSignatureDiagnostics(mod_fid)) |sig_sink| {
                     if (sig_sink.hasErrors()) {
-                        try diag_renderer.renderAll(stderr_writer, sig_sink);
-                        has_errors = true;
-                    }
-                }
-                if (sig_err_count > 0) has_errors = true;
-                continue;
-            }
-            if (!has_std_core_root and db.getFilePackageId(mod_fid) == .std_core and !db.isLintTargetFile(mod_fid)) {
-                const parsed_art = try db.parseCst(mod_fid);
-                if (parsed_art.diagnostics.hasErrors()) {
-                    try diag_renderer.renderAll(stderr_writer, &parsed_art.diagnostics);
-                    has_errors = true;
-                }
-                const sig_err_count = (try db.resolveSignatures(mod_fid)).error_count;
-                if (db.getSignatureDiagnostics(mod_fid)) |sig_sink| {
-                    if (sig_sink.hasErrors()) {
-                        try diag_renderer.renderAll(stderr_writer, sig_sink);
+                        try renderOrCollectSinkCapped(
+                            allocator,
+                            collector_opt,
+                            active_vfs,
+                            &db.interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sig_sink,
+                            &pretty_errors_emitted,
+                            max_errors_limit,
+                        );
                         has_errors = true;
                     }
                 }
@@ -2027,8 +2927,18 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
             }
 
             const proj_sink = try db.projectFileDiagnostics(mod_fid);
-            if (proj_sink.diagnostics.items.len > 0) {
-                try diag_renderer.renderAll(stderr_writer, proj_sink);
+            if (proj_sink.diagnostics.items.len > 0 or proj_sink.truncated_error_count > 0) {
+                try renderOrCollectSinkCapped(
+                    allocator,
+                    collector_opt,
+                    active_vfs,
+                    &db.interner,
+                    diag_renderer,
+                    stderr_writer,
+                    proj_sink,
+                    &pretty_errors_emitted,
+                    max_errors_limit,
+                );
                 warning_count +|= countWarningsInSink(proj_sink);
             }
             if (proj_sink.hasErrors()) {
@@ -2049,8 +2959,18 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                             },
                         };
                     if (db.getComptimeDiagnostics(entry.def_id)) |ct_sink| {
-                        if (ct_sink.diagnostics.items.len > 0) {
-                            try diag_renderer.renderAll(stderr_writer, ct_sink);
+                        if (ct_sink.diagnostics.items.len > 0 or ct_sink.truncated_error_count > 0) {
+                            try renderOrCollectSinkCapped(
+                                allocator,
+                                collector_opt,
+                                active_vfs,
+                                &db.interner,
+                                diag_renderer,
+                                stderr_writer,
+                                ct_sink,
+                                &pretty_errors_emitted,
+                                max_errors_limit,
+                            );
                             warning_count +|= countWarningsInSink(ct_sink);
                         }
                         if (ct_sink.hasErrors()) has_errors = true;
@@ -2073,6 +2993,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
             &parsed_art.diagnostics,
             diag_renderer,
             stderr_writer,
+            collector_opt,
+            &pretty_errors_emitted,
+            max_errors_limit,
             &has_errors,
             &warning_count,
         );
@@ -2082,7 +3005,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
             const sup_table = try db.suppressionTable(mod_fid);
             if (sup_table.directive_errors.len > 0) {
                 has_errors = true;
-                var dir_err_sink = DiagnosticSink.init(allocator);
+                var dir_err_sink = DiagnosticSink.initWithLimit(allocator, max_errors_limit);
                 defer dir_err_sink.deinit();
                 try lint_filter.emitDirectiveErrorsIntoSink(
                     try db.getSourceText(mod_fid),
@@ -2090,7 +3013,17 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     sup_table,
                     &dir_err_sink,
                 );
-                try diag_renderer.renderAll(stderr_writer, &dir_err_sink);
+                try renderOrCollectSinkCapped(
+                    allocator,
+                    collector_opt,
+                    active_vfs,
+                    &db.interner,
+                    diag_renderer,
+                    stderr_writer,
+                    &dir_err_sink,
+                    &pretty_errors_emitted,
+                    max_errors_limit,
+                );
             }
         }
 
@@ -2103,6 +3036,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 sig_sink,
                 diag_renderer,
                 stderr_writer,
+                collector_opt,
+                &pretty_errors_emitted,
+                max_errors_limit,
                 &has_errors,
                 &warning_count,
             );
@@ -2128,6 +3064,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 body_sink,
                 diag_renderer,
                 stderr_writer,
+                collector_opt,
+                &pretty_errors_emitted,
+                max_errors_limit,
                 &has_errors,
                 &warning_count,
             );
@@ -2144,6 +3083,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 sast_sink,
                 diag_renderer,
                 stderr_writer,
+                collector_opt,
+                &pretty_errors_emitted,
+                max_errors_limit,
                 &has_errors,
                 &warning_count,
             );
@@ -2168,6 +3110,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     ct_sink,
                     diag_renderer,
                     stderr_writer,
+                    collector_opt,
+                    &pretty_errors_emitted,
+                    max_errors_limit,
                     &has_errors,
                     &warning_count,
                 );
@@ -2188,6 +3133,8 @@ fn verifyAndRenderModuleDiagnostics(
     root_files: []const mem.FileId,
     diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !bool {
     return (try verifyAndRenderModuleDiagnosticsWithWarnings(
         allocator,
@@ -2196,6 +3143,8 @@ fn verifyAndRenderModuleDiagnostics(
         diag_renderer,
         stderr_writer,
         false,
+        collector_opt,
+        max_errors_limit,
     )).has_errors;
 }
 
@@ -2788,9 +3737,21 @@ fn renderCompileFailureDiagnostics(
     sink: *DiagnosticSink,
     diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !void {
-    if (sink.diagnostics.items.len > 0) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+    const active_vfs = diag_renderer.source_map;
+    if (sink.diagnostics.items.len > 0 or sink.truncated_error_count > 0) {
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            active_vfs,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return;
     }
     var combined_verify: std.ArrayListUnmanaged(mem.FileId) = .empty;
@@ -2801,12 +3762,31 @@ fn renderCompileFailureDiagnostics(
     for (verify_files) |vfid| {
         if (vfid != primary_root_fid) try combined_verify.append(allocator, vfid);
     }
-    if (try verifyAndRenderModuleDiagnostics(allocator, db, combined_verify.items, diag_renderer, stderr_writer)) {
+    if (try verifyAndRenderModuleDiagnostics(
+        allocator,
+        db,
+        combined_verify.items,
+        diag_renderer,
+        stderr_writer,
+        collector_opt,
+        max_errors_limit,
+    )) {
         return;
     }
     if (db.getOptimizedMirDiagnostics(primary_root_fid, is_release_mode)) |opt_sink| {
-        if (opt_sink.diagnostics.items.len > 0) {
-            try diag_renderer.renderAll(stderr_writer, opt_sink);
+        if (opt_sink.diagnostics.items.len > 0 or opt_sink.truncated_error_count > 0) {
+            var opt_pretty_errs: u32 = 0;
+            try renderOrCollectSinkCapped(
+                allocator,
+                collector_opt,
+                active_vfs,
+                &db.interner,
+                diag_renderer,
+                stderr_writer,
+                opt_sink,
+                &opt_pretty_errs,
+                max_errors_limit,
+            );
             return;
         }
     }
@@ -2816,7 +3796,16 @@ fn renderCompileFailureDiagnostics(
         .primary_span = mem.Span.init(primary_root_fid, 0, 0),
         .message = "module compilation aborted due to front-end or MIR verification errors",
     });
-    try diag_renderer.renderAll(stderr_writer, sink);
+    try flushOuterCliSink(
+        allocator,
+        collector_opt,
+        active_vfs,
+        &db.interner,
+        diag_renderer,
+        stderr_writer,
+        sink,
+        max_errors_limit,
+    );
 }
 
 /// Returns `true` when `raw_ty` unwraps to a shared byte slice (`&[u8]` or `[u8]`).
@@ -3420,6 +4409,12 @@ fn buildChildRunnerEnvironMap(
     }
     var num_buf: [32]u8 = undefined;
     if (exec_info.subcommand == .@"test") {
+        if (exec_info.diag_format.isMachineFormat()) {
+            try child_env.put("COREX_TEST_FORMAT", "ndjson");
+        }
+        if (exec_info.fuzz_input_hex) |fuzz_hex| {
+            try child_env.put("COREX_FUZZ_INPUT_HEX", fuzz_hex);
+        }
         if (exec_info.is_sim_mode or exec_info.sim_seed != null or
             exec_info.sim_seeds != null or exec_info.is_sim_strict or exec_info.is_check_determinism)
         {
@@ -3514,11 +4509,24 @@ fn executeCxTestOrBenchSuite(
     stdout_style: StyleConfig,
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !u8 {
     const is_bench_sub = exec_info.subcommand == .bench;
     const sub_label = if (is_bench_sub) "bench" else "test";
+    const is_machine = collector_opt != null;
+    var pretty_errs: u32 = 0;
     if (try rejectForbiddenUpdateSnapshots(sink, exec_info, environ_map, false)) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
     const prev_fuzz = db.active_fuzz_instrumented;
@@ -3575,7 +4583,16 @@ fn executeCxTestOrBenchSuite(
             }
         }
         if (has_sim_strict_violation) {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                &db.interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         }
     }
@@ -3603,9 +4620,107 @@ fn executeCxTestOrBenchSuite(
 
     const base_sim_seed: u64 = exec_info.sim_seed orelse
         if (is_sim_requested) @as(u64, 0x9E37_79B9_7F4A_7C15) else 0;
+    if (collector_opt) |collector| {
+        const hdr_seed: ?u64 = if (is_sim_requested or exec_info.sim_seed != null) base_sim_seed else null;
+        try collector.setMetadata(primary_stem, workspace_root, hdr_seed);
+    }
 
     var child_env = try buildChildRunnerEnvironMap(allocator, environ_map, exec_info);
     defer child_env.deinit();
+
+    // Helper for synthesizing a fallback `test_fail` or `fuzz_fail` event when a runner fails without IPC frames:
+    const emitFallbackRunnerFailure = struct {
+        fn emit(
+            alloc: std.mem.Allocator,
+            col: *MachineOutputCollector,
+            smap: *vfs.VfsSourceMap,
+            cdb: *query_db.CompilerDb,
+            items: []const DiscoveredRunnerItem,
+            fallback_fid: mem.FileId,
+            stem_label: []const u8,
+            info: ExecuteSubcommandAction,
+            active_seed_opt: ?u64,
+            mode: json_renderer.TestExecMode,
+            raw_stderr: []const u8,
+            default_msg: []const u8,
+        ) !void {
+            const first_opt: ?DiscoveredRunnerItem = if (items.len > 0) items[0] else null;
+            const test_name = if (first_opt) |it| it.display_name else stem_label;
+            const item_fid = if (first_opt) |it| it.file_id else fallback_fid;
+            const decl_span = if (first_opt) |it|
+                cdb.symbol_table.getSymbol(it.sym_idx).decl_span
+            else
+                mem.Span.init(item_fid, 0, 0);
+            const span4 = json_renderer.resolveSpan4(smap, decl_span);
+            const raw_path = if (!item_fid.isNone()) smap.getFilePath(item_fid) else "<cli>";
+            const msg_slice = extractFallbackTestFailureMsg(raw_stderr, default_msg);
+
+            const is_fuzz_item = if (first_opt) |it|
+                (it.param_count == 1 or info.is_fuzz_enabled or info.fuzz_input_hex != null)
+            else
+                (info.is_fuzz_enabled or info.fuzz_input_hex != null);
+
+            const needs_filter_quotes = test_name.len == 0 or
+                std.mem.indexOfAny(u8, test_name, " \t\r\n\"'\\$&|;()<>?*[]`!#") != null;
+            var filter_arg_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer filter_arg_buf.deinit(alloc);
+            if (needs_filter_quotes) {
+                try filter_arg_buf.appendSlice(alloc, "--filter=\"");
+                for (test_name) |ch_byte| {
+                    if (ch_byte == '"' or ch_byte == '\\') {
+                        try filter_arg_buf.append(alloc, '\\');
+                    }
+                    try filter_arg_buf.append(alloc, ch_byte);
+                }
+                try filter_arg_buf.append(alloc, '"');
+            } else {
+                try filter_arg_buf.appendSlice(alloc, "--filter=");
+                try filter_arg_buf.appendSlice(alloc, test_name);
+            }
+
+            if (is_fuzz_item) {
+                const hex_in = info.fuzz_input_hex orelse "";
+                const replay_cmd = try std.fmt.allocPrint(
+                    alloc,
+                    "corex test --fuzz-input=0x{s} {s}",
+                    .{ hex_in, filter_arg_buf.items },
+                );
+                defer alloc.free(replay_cmd);
+                try col.recordFuzzFailure(.{
+                    .test_name = test_name,
+                    .runs = 1,
+                    .shrunk = @intCast(hex_in.len / 2),
+                    .seed = active_seed_opt orelse 0,
+                    .file = raw_path,
+                    .span = span4,
+                    .input_hex = hex_in,
+                    .msg = msg_slice,
+                    .replay = replay_cmd,
+                }, smap);
+            } else {
+                const replay_cmd = if (mode == .diff_backends)
+                    try std.fmt.allocPrint(alloc, "corex test --diff-backends {s}", .{filter_arg_buf.items})
+                else if (active_seed_opt) |sd|
+                    try std.fmt.allocPrint(
+                        alloc,
+                        "corex test --sim --seed=0x{X:0>16} {s}",
+                        .{ sd, filter_arg_buf.items },
+                    )
+                else
+                    try std.fmt.allocPrint(alloc, "corex test {s}", .{filter_arg_buf.items});
+                defer alloc.free(replay_cmd);
+                try col.recordTestFailure(.{
+                    .test_name = test_name,
+                    .mode = mode,
+                    .seed = active_seed_opt,
+                    .file = raw_path,
+                    .span = span4,
+                    .msg = msg_slice,
+                    .replay = replay_cmd,
+                }, smap);
+            }
+        }
+    }.emit;
 
     // [2] Preserve standalone `fn main` verification when no `test` / `bench` items are present:
     if (discovered_items.items.len == 0 and has_standalone_main and active_filter == null) {
@@ -3631,25 +4746,56 @@ fn executeCxTestOrBenchSuite(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
                         if (sink.hasErrors()) {
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                source_map,
+                                &db.interner,
+                                diag_renderer,
+                                stderr_writer,
+                                sink,
+                                max_errors_limit,
+                            );
                         }
                         return 1;
                     },
                 };
                 defer oracle_report.deinit(allocator);
                 if (!oracle_report.is_all_matching) {
-                    try stderr_writer.writeAll(oracle_report.rendered_diff_table);
+                    if (collector_opt) |collector| {
+                        try emitFallbackRunnerFailure(
+                            allocator,
+                            collector,
+                            source_map,
+                            db,
+                            &.{},
+                            main_fid,
+                            primary_stem,
+                            exec_info,
+                            if (is_sim_requested or exec_info.sim_seed != null) base_sim_seed else null,
+                            .diff_backends,
+                            oracle_report.rendered_diff_table,
+                            "4-tier differential backend mismatch",
+                        );
+                        collector.setTestCounts(0, 1);
+                    } else {
+                        try stderr_writer.writeAll(oracle_report.rendered_diff_table);
+                    }
                     return 1;
                 }
             }
-            var msg_buf: [128]u8 = undefined;
-            const status_msg = std.fmt.bufPrint(
-                &msg_buf,
-                "4-tier differential oracle verified ({d} module(s))",
-                .{tested_main_count},
-            ) catch "4-tier differential oracle verified";
-            try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, status_msg);
-            try stdout_writer.writeByte('\n');
+            if (collector_opt) |collector| {
+                collector.setTestCounts(@intCast(tested_main_count), 0);
+            } else {
+                var msg_buf: [128]u8 = undefined;
+                const status_msg = std.fmt.bufPrint(
+                    &msg_buf,
+                    "4-tier differential oracle verified ({d} module(s))",
+                    .{tested_main_count},
+                ) catch "4-tier differential oracle verified";
+                try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, status_msg);
+                try stdout_writer.writeByte('\n');
+            }
             return 0;
         }
         if (is_sim_requested) {
@@ -3662,6 +4808,8 @@ fn executeCxTestOrBenchSuite(
                         base_sim_seed
                     else
                         base_sim_seed +% (@as(u64, seed_i) *% 0x9E37_79B9_7F4A_7C15);
+                    var vm_trap_sink = DiagnosticSink.init(allocator);
+                    defer vm_trap_sink.deinit();
                     var sim_out = diff_oracle.runSimulatedVmOnDb(
                         allocator,
                         db,
@@ -3674,25 +4822,65 @@ fn executeCxTestOrBenchSuite(
                             .workspace_root = workspace_root,
                             .comptime_step_limit = exec_info.comptime_step_limit,
                             .sim_seed = iter_seed,
-                            .diagnostic_sink = sink,
+                            .diagnostic_sink = &vm_trap_sink,
                         },
                     ) catch |sim_err| switch (sim_err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => {
-                            if (sink.hasErrors()) {
-                                try diag_renderer.renderAll(stderr_writer, sink);
+                            if (vm_trap_sink.hasErrors()) {
+                                try renderOrCollectSinkCapped(
+                                    allocator,
+                                    collector_opt,
+                                    source_map,
+                                    &db.interner,
+                                    diag_renderer,
+                                    stderr_writer,
+                                    &vm_trap_sink,
+                                    &pretty_errs,
+                                    max_errors_limit,
+                                );
                             }
                             return 1;
                         },
                     };
                     defer sim_out.deinit(allocator);
-                    if (seed_i == 0) {
+                    if (!is_machine and seed_i == 0) {
                         if (sim_out.stdout_bytes.len > 0) try stdout_writer.writeAll(sim_out.stdout_bytes);
                         if (sim_out.stderr_bytes.len > 0) try stderr_writer.writeAll(sim_out.stderr_bytes);
                     }
                     if (sim_out.has_trapped or sim_out.exit_code != 0) {
-                        if (sink.hasErrors()) {
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                        if (collector_opt) |collector| {
+                            const trap_msg = if (vm_trap_sink.diagnostics.items.len > 0)
+                                vm_trap_sink.diagnostics.items[0].message
+                            else
+                                "simulated VM execution trapped or exited non-zero";
+                            try emitFallbackRunnerFailure(
+                                allocator,
+                                collector,
+                                source_map,
+                                db,
+                                &.{},
+                                main_fid,
+                                primary_stem,
+                                exec_info,
+                                iter_seed,
+                                .sim,
+                                sim_out.stderr_bytes,
+                                trap_msg,
+                            );
+                            collector.setTestCounts(0, 1);
+                        } else if (vm_trap_sink.hasErrors()) {
+                            try renderOrCollectSinkCapped(
+                                allocator,
+                                null,
+                                source_map,
+                                &db.interner,
+                                diag_renderer,
+                                stderr_writer,
+                                &vm_trap_sink,
+                                &pretty_errs,
+                                max_errors_limit,
+                            );
                         }
                         return if (sim_out.exit_code > 0 and sim_out.exit_code <= 255)
                             @intCast(sim_out.exit_code)
@@ -3717,14 +4905,36 @@ fn executeCxTestOrBenchSuite(
                         ) catch return 1;
                         defer replay_out.deinit(allocator);
                         if (!sim_out.eql(replay_out)) {
-                            try stderr_writer.writeAll("✗ --check-determinism: replay output diverged across identical seed\n");
+                            if (collector_opt) |collector| {
+                                try emitFallbackRunnerFailure(
+                                    allocator,
+                                    collector,
+                                    source_map,
+                                    db,
+                                    &.{},
+                                    main_fid,
+                                    primary_stem,
+                                    exec_info,
+                                    iter_seed,
+                                    .sim,
+                                    "",
+                                    "--check-determinism: replay output diverged across identical seed",
+                                );
+                                collector.setTestCounts(0, 1);
+                            } else {
+                                try stderr_writer.writeAll(
+                                    "✗ --check-determinism: replay output diverged across identical seed\n",
+                                );
+                            }
                             return 1;
                         }
                     }
                 }
             }
         }
-        if (!is_bench_sub or exec_info.bench_format == .table) {
+        if (collector_opt) |collector| {
+            collector.setTestCounts(1, 0);
+        } else if (!is_bench_sub or exec_info.bench_format == .table) {
             try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, primary_stem);
             try stdout_writer.writeByte('\n');
         }
@@ -3732,6 +4942,10 @@ fn executeCxTestOrBenchSuite(
     }
 
     if (discovered_items.items.len == 0) {
+        if (collector_opt) |collector| {
+            collector.setTestCounts(0, 0);
+            return 0;
+        }
         if (is_bench_sub and exec_info.bench_format != .table) {
             if (exec_info.bench_format == .json) {
                 try stdout_writer.writeAll("{\"suite\":\"");
@@ -4081,6 +5295,37 @@ fn executeCxTestOrBenchSuite(
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
                 const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
                 try runner_body_src.appendSlice(allocator, tail);
+            } else if (exec_info.fuzz_input_hex) |replay_hex| {
+                const byte_count = replay_hex.len / 2;
+                try runner_body_src.appendSlice(allocator, "    {\n        let replay_buf: [u8; ");
+                const len_str = std.fmt.bufPrint(&line_buf, "{d}] = [", .{byte_count}) catch unreachable;
+                try runner_body_src.appendSlice(allocator, len_str);
+                var hex_i: usize = 0;
+                while (hex_i + 1 < replay_hex.len) : (hex_i += 2) {
+                    if (hex_i > 0) try runner_body_src.appendSlice(allocator, ", ");
+                    const byte_lit = std.fmt.bufPrint(
+                        &line_buf,
+                        "0x{s}_u8",
+                        .{replay_hex[hex_i .. hex_i + 2]},
+                    ) catch unreachable;
+                    try runner_body_src.appendSlice(allocator, byte_lit);
+                }
+                try runner_body_src.appendSlice(allocator, "];\n");
+                if (item.is_fallible_result) {
+                    const replay_call = std.fmt.bufPrint(
+                        &line_buf,
+                        "        if {s}(&replay_buf) is .Err(_) {{ return 1; }}\n    }}\n",
+                        .{fn_alias_name},
+                    ) catch unreachable;
+                    try runner_body_src.appendSlice(allocator, replay_call);
+                } else {
+                    const replay_call = std.fmt.bufPrint(
+                        &line_buf,
+                        "        {s}(&replay_buf);\n    }}\n",
+                        .{fn_alias_name},
+                    ) catch unreachable;
+                    try runner_body_src.appendSlice(allocator, replay_call);
+                }
             } else {
                 try runner_body_src.appendSlice(
                     allocator,
@@ -4230,29 +5475,78 @@ fn executeCxTestOrBenchSuite(
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 if (sink.hasErrors()) {
-                    try diag_renderer.renderAll(stderr_writer, sink);
+                    try flushOuterCliSink(
+                        allocator,
+                        collector_opt,
+                        source_map,
+                        &db.interner,
+                        diag_renderer,
+                        stderr_writer,
+                        sink,
+                        max_errors_limit,
+                    );
                 }
                 return 1;
             },
         };
         defer oracle_report.deinit(allocator);
         if (!oracle_report.is_all_matching) {
-            try stderr_writer.writeAll(oracle_report.rendered_diff_table);
+            if (collector_opt) |collector| {
+                const jrend = collector.makeRenderer(source_map, &db.interner);
+                var ipc_objs: std.ArrayListUnmanaged([]u8) = .empty;
+                defer ipc_objs.deinit(allocator);
+                try jrend.extractCxTestIpcEventObjectsAlloc(allocator, oracle_report.rendered_diff_table, &ipc_objs);
+                const ipc_count = ipc_objs.items.len;
+                for (ipc_objs.items) |owned_obj| {
+                    try collector.recordRawJsonEventOwned(owned_obj);
+                }
+                if (ipc_count == 0) {
+                    try emitFallbackRunnerFailure(
+                        allocator,
+                        collector,
+                        source_map,
+                        db,
+                        discovered_items.items,
+                        runner_fid,
+                        primary_stem,
+                        exec_info,
+                        if (is_sim_requested or exec_info.sim_seed != null) base_sim_seed else null,
+                        .diff_backends,
+                        oracle_report.rendered_diff_table,
+                        "4-tier differential backend mismatch",
+                    );
+                }
+                const counts = extractCxTestPassFailCounts(
+                    "",
+                    oracle_report.rendered_diff_table,
+                    discovered_items.items.len,
+                    ipc_count,
+                    true,
+                );
+                collector.setTestCounts(counts.passed, counts.failed);
+            } else {
+                try stderr_writer.writeAll(oracle_report.rendered_diff_table);
+            }
             return 1;
         }
-        var msg_buf: [128]u8 = undefined;
-        const status_msg = std.fmt.bufPrint(
-            &msg_buf,
-            "4-tier differential oracle verified ({d} {s})",
-            .{ discovered_items.items.len, if (is_bench_sub) "benchmark(s)" else "test(s)" },
-        ) catch "4-tier differential oracle verified";
-        try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, status_msg);
-        try stdout_writer.writeByte('\n');
+        if (collector_opt) |collector| {
+            collector.setTestCounts(@intCast(discovered_items.items.len), 0);
+        } else {
+            var msg_buf: [128]u8 = undefined;
+            const status_msg = std.fmt.bufPrint(
+                &msg_buf,
+                "4-tier differential oracle verified ({d} {s})",
+                .{ discovered_items.items.len, if (is_bench_sub) "benchmark(s)" else "test(s)" },
+            ) catch "4-tier differential oracle verified";
+            try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, status_msg);
+            try stdout_writer.writeByte('\n');
+        }
         return 0;
     }
 
     if (is_sim_requested) {
         const sweep_count: u32 = exec_info.sim_seeds orelse 1;
+        var last_sim_passed: u32 = @intCast(discovered_items.items.len);
         var seed_i: u32 = 0;
         while (seed_i < sweep_count) : (seed_i += 1) {
             const iter_seed = if (seed_i == 0)
@@ -4262,6 +5556,8 @@ fn executeCxTestOrBenchSuite(
             var iter_seed_buf: [32]u8 = undefined;
             const iter_seed_str = std.fmt.bufPrint(&iter_seed_buf, "{d}", .{iter_seed}) catch "0";
             try child_env.put("COREX_SIM_SEED", iter_seed_str);
+            var vm_trap_sink = DiagnosticSink.init(allocator);
+            defer vm_trap_sink.deinit();
             var sim_out = diff_oracle.runSimulatedVmOnDb(
                 allocator,
                 db,
@@ -4275,30 +5571,96 @@ fn executeCxTestOrBenchSuite(
                     .extra_file_ids = target_fids,
                     .comptime_step_limit = exec_info.comptime_step_limit,
                     .sim_seed = iter_seed,
-                    .diagnostic_sink = sink,
+                    .diagnostic_sink = &vm_trap_sink,
                 },
             ) catch |sim_err| switch (sim_err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    if (sink.hasErrors()) {
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                    if (vm_trap_sink.hasErrors()) {
+                        try renderOrCollectSinkCapped(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            &db.interner,
+                            diag_renderer,
+                            stderr_writer,
+                            &vm_trap_sink,
+                            &pretty_errs,
+                            max_errors_limit,
+                        );
                     }
                     return 1;
                 },
             };
             defer sim_out.deinit(allocator);
-            if (seed_i == 0) {
+            if (!is_machine and seed_i == 0) {
                 if (sim_out.stdout_bytes.len > 0) try stdout_writer.writeAll(sim_out.stdout_bytes);
                 if (sim_out.stderr_bytes.len > 0) try stderr_writer.writeAll(sim_out.stderr_bytes);
             }
             if (sim_out.has_trapped or sim_out.exit_code != 0) {
-                if (sink.hasErrors()) {
-                    try diag_renderer.renderAll(stderr_writer, sink);
+                if (collector_opt) |collector| {
+                    const jrend = collector.makeRenderer(source_map, &db.interner);
+                    var ipc_objs: std.ArrayListUnmanaged([]u8) = .empty;
+                    defer ipc_objs.deinit(allocator);
+                    try jrend.extractCxTestIpcEventObjectsAlloc(allocator, sim_out.stderr_bytes, &ipc_objs);
+                    const ipc_count = ipc_objs.items.len;
+                    for (ipc_objs.items) |owned_obj| {
+                        try collector.recordRawJsonEventOwned(owned_obj);
+                    }
+                    if (ipc_count == 0) {
+                        const trap_msg = if (vm_trap_sink.diagnostics.items.len > 0)
+                            vm_trap_sink.diagnostics.items[0].message
+                        else
+                            "simulated VM test execution failed";
+                        try emitFallbackRunnerFailure(
+                            allocator,
+                            collector,
+                            source_map,
+                            db,
+                            discovered_items.items,
+                            runner_fid,
+                            primary_stem,
+                            exec_info,
+                            iter_seed,
+                            .sim,
+                            sim_out.stderr_bytes,
+                            trap_msg,
+                        );
+                    }
+                    const counts = extractCxTestPassFailCounts(
+                        sim_out.stdout_bytes,
+                        sim_out.stderr_bytes,
+                        discovered_items.items.len,
+                        ipc_count,
+                        true,
+                    );
+                    collector.setTestCounts(counts.passed, counts.failed);
+                } else if (vm_trap_sink.hasErrors()) {
+                    try renderOrCollectSinkCapped(
+                        allocator,
+                        null,
+                        source_map,
+                        &db.interner,
+                        diag_renderer,
+                        stderr_writer,
+                        &vm_trap_sink,
+                        &pretty_errs,
+                        max_errors_limit,
+                    );
                 }
                 return if (sim_out.exit_code > 0 and sim_out.exit_code <= 255)
                     @intCast(sim_out.exit_code)
                 else
                     1;
+            }
+            if (seed_i == 0) {
+                last_sim_passed = extractCxTestPassFailCounts(
+                    sim_out.stdout_bytes,
+                    sim_out.stderr_bytes,
+                    discovered_items.items.len,
+                    0,
+                    false,
+                ).passed;
             }
             for (fallback_panic_aliases.items) |panic_idx| {
                 const panic_item = discovered_items.items[panic_idx];
@@ -4333,8 +5695,32 @@ fn executeCxTestOrBenchSuite(
                 ) catch return 1;
                 defer p_out.deinit(allocator);
                 if (!p_out.has_trapped) {
-                    try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
-                    try stderr_writer.writeAll(" (expected panic did not occur)\n");
+                    if (collector_opt) |collector| {
+                        try emitFallbackRunnerFailure(
+                            allocator,
+                            collector,
+                            source_map,
+                            db,
+                            &.{panic_item},
+                            panic_item.file_id,
+                            primary_stem,
+                            exec_info,
+                            iter_seed,
+                            .sim,
+                            "",
+                            "expected panic did not occur",
+                        );
+                        collector.setTestCounts(@as(u32, @intCast(discovered_items.items.len)) -| 1, 1);
+                    } else {
+                        try stdout_style.writeStatusHeader(
+                            stderr_writer,
+                            .err,
+                            Glyphs.FAILURE,
+                            sub_label,
+                            panic_item.display_name,
+                        );
+                        try stderr_writer.writeAll(" (expected panic did not occur)\n");
+                    }
                     return 1;
                 }
                 if (panic_item.attr_meta.expected_panic_msg_expr) |raw_exp_lit| {
@@ -4345,8 +5731,32 @@ fn executeCxTestOrBenchSuite(
                     else
                         raw_exp_lit;
                     if (exp_sub.len > 0 and std.mem.indexOf(u8, p_out.stderr_bytes, exp_sub) == null) {
-                        try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
-                        try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                        if (collector_opt) |collector| {
+                            try emitFallbackRunnerFailure(
+                                allocator,
+                                collector,
+                                source_map,
+                                db,
+                                &.{panic_item},
+                                panic_item.file_id,
+                                primary_stem,
+                                exec_info,
+                                iter_seed,
+                                .sim,
+                                p_out.stderr_bytes,
+                                "panic message did not match expected substring",
+                            );
+                            collector.setTestCounts(@as(u32, @intCast(discovered_items.items.len)) -| 1, 1);
+                        } else {
+                            try stdout_style.writeStatusHeader(
+                                stderr_writer,
+                                .err,
+                                Glyphs.FAILURE,
+                                sub_label,
+                                panic_item.display_name,
+                            );
+                            try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                        }
                         return 1;
                     }
                 }
@@ -4375,19 +5785,41 @@ fn executeCxTestOrBenchSuite(
                 ) catch return 1;
                 defer replay_out.deinit(allocator);
                 if (!sim_out.eql(replay_out)) {
-                    try stderr_writer.writeAll("✗ --check-determinism: replay output diverged across identical seed\n");
+                    if (collector_opt) |collector| {
+                        try emitFallbackRunnerFailure(
+                            allocator,
+                            collector,
+                            source_map,
+                            db,
+                            discovered_items.items,
+                            runner_fid,
+                            primary_stem,
+                            exec_info,
+                            iter_seed,
+                            .sim,
+                            "",
+                            "--check-determinism: replay output diverged across identical seed",
+                        );
+                        collector.setTestCounts(0, 1);
+                    } else {
+                        try stderr_writer.writeAll("✗ --check-determinism: replay output diverged across identical seed\n");
+                    }
                     return 1;
                 }
             }
         }
-        var sim_msg_buf: [160]u8 = undefined;
-        const sim_msg = std.fmt.bufPrint(
-            &sim_msg_buf,
-            "{s} ({d} passed)",
-            .{ primary_stem, discovered_items.items.len },
-        ) catch primary_stem;
-        try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, sim_msg);
-        try stdout_writer.writeByte('\n');
+        if (collector_opt) |collector| {
+            collector.setTestCounts(last_sim_passed, 0);
+        } else {
+            var sim_msg_buf: [160]u8 = undefined;
+            const sim_msg = std.fmt.bufPrint(
+                &sim_msg_buf,
+                "{s} ({d} passed)",
+                .{ primary_stem, discovered_items.items.len },
+            ) catch primary_stem;
+            try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, sim_msg);
+            try stdout_writer.writeByte('\n');
+        }
         return 0;
     }
 
@@ -4405,7 +5837,16 @@ fn executeCxTestOrBenchSuite(
             ),
             .notes = &.{"help: pass `--sim` for deterministic VM execution or `corex check --target=<triple>`"},
         });
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -4456,6 +5897,8 @@ fn executeCxTestOrBenchSuite(
                 sink,
                 diag_renderer,
                 stderr_writer,
+                collector_opt,
+                max_errors_limit,
             );
             return 1;
         },
@@ -4471,28 +5914,74 @@ fn executeCxTestOrBenchSuite(
             .severity = .err,
             .message = "failed to spawn compiled CoreX runner executable",
         });
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     };
     defer allocator.free(child_res.stdout);
     defer allocator.free(child_res.stderr);
 
-    if (child_res.stdout.len > 0) try stdout_writer.writeAll(child_res.stdout);
-    if (child_res.stderr.len > 0) try stderr_writer.writeAll(child_res.stderr);
+    if (!is_machine) {
+        if (child_res.stdout.len > 0) try stdout_writer.writeAll(child_res.stdout);
+        if (child_res.stderr.len > 0) try stderr_writer.writeAll(child_res.stderr);
+    }
 
     const exit_status: u8 = switch (child_res.term) {
         .exited => |status_code| status_code,
         else => if (builtin.os.tag == .windows) 101 else 134,
     };
     if (exit_status != 0) {
-        var fail_buf: [160]u8 = undefined;
-        const fail_msg = std.fmt.bufPrint(
-            &fail_buf,
-            "{s} (exited with code {d})",
-            .{ primary_stem, exit_status },
-        ) catch primary_stem;
-        try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, fail_msg);
-        try stderr_writer.writeByte('\n');
+        if (collector_opt) |collector| {
+            const jrend = collector.makeRenderer(source_map, &db.interner);
+            var ipc_objs: std.ArrayListUnmanaged([]u8) = .empty;
+            defer ipc_objs.deinit(allocator);
+            try jrend.extractCxTestIpcEventObjectsAlloc(allocator, child_res.stderr, &ipc_objs);
+            const ipc_count = ipc_objs.items.len;
+            for (ipc_objs.items) |owned_obj| {
+                try collector.recordRawJsonEventOwned(owned_obj);
+            }
+            if (ipc_count == 0) {
+                try emitFallbackRunnerFailure(
+                    allocator,
+                    collector,
+                    source_map,
+                    db,
+                    discovered_items.items,
+                    runner_fid,
+                    primary_stem,
+                    exec_info,
+                    exec_info.sim_seed,
+                    .unit,
+                    child_res.stderr,
+                    "test runner process exited with non-zero status",
+                );
+            }
+            const counts = extractCxTestPassFailCounts(
+                child_res.stdout,
+                child_res.stderr,
+                discovered_items.items.len,
+                ipc_count,
+                true,
+            );
+            collector.setTestCounts(counts.passed, counts.failed);
+        } else {
+            var fail_buf: [160]u8 = undefined;
+            const fail_msg = std.fmt.bufPrint(
+                &fail_buf,
+                "{s} (exited with code {d})",
+                .{ primary_stem, exit_status },
+            ) catch primary_stem;
+            try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, fail_msg);
+            try stderr_writer.writeByte('\n');
+        }
         return exit_status;
     }
 
@@ -4547,6 +6036,8 @@ fn executeCxTestOrBenchSuite(
                 sink,
                 diag_renderer,
                 stderr_writer,
+                collector_opt,
+                max_errors_limit,
             );
             return 1;
         };
@@ -4563,8 +6054,32 @@ fn executeCxTestOrBenchSuite(
             else => true,
         };
         if (!did_panic) {
-            try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
-            try stderr_writer.writeAll(" (expected panic did not occur)\n");
+            if (collector_opt) |collector| {
+                try emitFallbackRunnerFailure(
+                    allocator,
+                    collector,
+                    source_map,
+                    db,
+                    &.{panic_item},
+                    panic_item.file_id,
+                    primary_stem,
+                    exec_info,
+                    exec_info.sim_seed,
+                    .unit,
+                    "",
+                    "expected panic did not occur",
+                );
+                collector.setTestCounts(@as(u32, @intCast(discovered_items.items.len)) -| 1, 1);
+            } else {
+                try stdout_style.writeStatusHeader(
+                    stderr_writer,
+                    .err,
+                    Glyphs.FAILURE,
+                    sub_label,
+                    panic_item.display_name,
+                );
+                try stderr_writer.writeAll(" (expected panic did not occur)\n");
+            }
             return 1;
         }
         if (panic_item.attr_meta.expected_panic_msg_expr) |raw_exp_lit| {
@@ -4575,11 +6090,47 @@ fn executeCxTestOrBenchSuite(
             else
                 raw_exp_lit;
             if (exp_sub.len > 0 and std.mem.indexOf(u8, panic_res.stderr, exp_sub) == null) {
-                try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
-                try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                if (collector_opt) |collector| {
+                    try emitFallbackRunnerFailure(
+                        allocator,
+                        collector,
+                        source_map,
+                        db,
+                        &.{panic_item},
+                        panic_item.file_id,
+                        primary_stem,
+                        exec_info,
+                        exec_info.sim_seed,
+                        .unit,
+                        panic_res.stderr,
+                        "panic message did not match expected substring",
+                    );
+                    collector.setTestCounts(@as(u32, @intCast(discovered_items.items.len)) -| 1, 1);
+                } else {
+                    try stdout_style.writeStatusHeader(
+                        stderr_writer,
+                        .err,
+                        Glyphs.FAILURE,
+                        sub_label,
+                        panic_item.display_name,
+                    );
+                    try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                }
                 return 1;
             }
         }
+    }
+
+    if (collector_opt) |collector| {
+        const counts = extractCxTestPassFailCounts(
+            child_res.stdout,
+            child_res.stderr,
+            discovered_items.items.len,
+            0,
+            false,
+        );
+        collector.setTestCounts(counts.passed, counts.failed);
+        return 0;
     }
 
     if (is_bench_sub and exec_info.bench_format != .table) {
@@ -4633,14 +6184,46 @@ fn executePackageOrScriptWorkflow(
     stderr_style: StyleConfig,
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !u8 {
     const diag_renderer = DiagnosticRenderer.init(source_map, interner, stderr_style);
     const active_target = exec_info.target_spec orelse codegen_abi.TargetSpec.host();
     const is_effective_frozen = exec_info.is_frozen or env_cfg.is_hermetic;
     const is_effective_locked = exec_info.is_locked or is_effective_frozen;
     const is_effective_offline = exec_info.is_offline or is_effective_frozen;
+    if (collector_opt) |collector| {
+        const init_pkg_name: ?[]const u8 = if (manifest_bundle.root_manifest.package) |pkg_meta|
+            (if (!pkg_meta.name_kebab.isNone() and interner.get(pkg_meta.name_kebab).len > 0)
+                interner.get(pkg_meta.name_kebab)
+            else
+                null)
+        else if (manifest_bundle.primary_member_index) |prim_idx| blk_prim: {
+            if (prim_idx < manifest_bundle.members.len) {
+                if (manifest_bundle.members[prim_idx].manifest.package) |mem_pkg| {
+                    if (!mem_pkg.name_kebab.isNone() and interner.get(mem_pkg.name_kebab).len > 0) {
+                        break :blk_prim interner.get(mem_pkg.name_kebab);
+                    }
+                }
+            }
+            break :blk_prim null;
+        } else if (script_entry_path) |s_path|
+            std.fs.path.stem(s_path)
+        else
+            null;
+        try collector.setMetadata(init_pkg_name, manifest_bundle.workspace_root_dir, null);
+    }
     if (try rejectForbiddenUpdateSnapshots(sink, exec_info, environ_map, env_cfg.is_hermetic)) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -4667,7 +6250,16 @@ fn executePackageOrScriptWorkflow(
             sink,
         );
         if (sink.hasErrors()) {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         }
     } else |_| {}
@@ -4698,7 +6290,16 @@ fn executePackageOrScriptWorkflow(
     );
     if (resolved_opt == null or sink.hasErrors()) {
         if (resolved_opt) |*res_g| res_g.deinit(allocator);
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
     var resolved = resolved_opt.?;
@@ -4741,6 +6342,7 @@ fn executePackageOrScriptWorkflow(
 
     var db = try query_db.CompilerDb.init(allocator);
     defer db.deinit();
+    db.setMaxErrors(max_errors_limit);
     db.setPackageGraphMounted(true);
     db.setVfsSourceMap(source_map);
     db.setSastStrict(exec_info.is_sast_strict);
@@ -4837,7 +6439,16 @@ fn executePackageOrScriptWorkflow(
                         .message = "missing or unreadable `.cxtree` package manifest in `COREX_HOME`",
                     });
                 }
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             };
             defer allocator.free(cxtree_bytes);
@@ -4859,7 +6470,16 @@ fn executePackageOrScriptWorkflow(
                                     .message = "missing or corrupt cached blob during `--verify-checksums`",
                                 });
                             }
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                source_map,
+                                interner,
+                                diag_renderer,
+                                stderr_writer,
+                                sink,
+                                max_errors_limit,
+                            );
                             return 1;
                         };
                         defer allocator.free(verified_b);
@@ -4870,7 +6490,16 @@ fn executePackageOrScriptWorkflow(
                                 .primary_span = pkg_node.manifest_span,
                                 .message = "cached blob byte length does not match `.cxtree` `file_size`",
                             });
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                source_map,
+                                interner,
+                                diag_renderer,
+                                stderr_writer,
+                                sink,
+                                max_errors_limit,
+                            );
                             return 1;
                         }
                         const hex = std.fmt.bytesToHex(t_entry.file_blake3, .lower);
@@ -4893,7 +6522,16 @@ fn executePackageOrScriptWorkflow(
                                     .primary_span = pkg_node.manifest_span,
                                     .message = "unreadable companion `.obao` Bao outboard file in `COREX_HOME`",
                                 });
-                                try diag_renderer.renderAll(stderr_writer, sink);
+                                try flushOuterCliSink(
+                                    allocator,
+                                    collector_opt,
+                                    source_map,
+                                    interner,
+                                    diag_renderer,
+                                    stderr_writer,
+                                    sink,
+                                    max_errors_limit,
+                                );
                                 return 1;
                             }
                             const obao_fallback = try std.fmt.allocPrint(
@@ -4915,7 +6553,16 @@ fn executePackageOrScriptWorkflow(
                                         .primary_span = pkg_node.manifest_span,
                                         .message = "missing or unreadable `.obao` Bao outboard for `>= 64 KiB` cached blob",
                                     });
-                                    try diag_renderer.renderAll(stderr_writer, sink);
+                                    try flushOuterCliSink(
+                                        allocator,
+                                        collector_opt,
+                                        source_map,
+                                        interner,
+                                        diag_renderer,
+                                        stderr_writer,
+                                        sink,
+                                        max_errors_limit,
+                                    );
                                     return 1;
                                 }
                                 break :blk_obao null;
@@ -4930,7 +6577,16 @@ fn executePackageOrScriptWorkflow(
                                 sink,
                                 pkg_node.manifest_span,
                             ) catch {
-                                try diag_renderer.renderAll(stderr_writer, sink);
+                                try flushOuterCliSink(
+                                    allocator,
+                                    collector_opt,
+                                    source_map,
+                                    interner,
+                                    diag_renderer,
+                                    stderr_writer,
+                                    sink,
+                                    max_errors_limit,
+                                );
                                 return 1;
                             };
                         }
@@ -4942,7 +6598,16 @@ fn executePackageOrScriptWorkflow(
                         .primary_span = pkg_node.manifest_span,
                         .message = "cached `.cxtree` failed `--verify-checksums` structural validation",
                     });
-                    try diag_renderer.renderAll(stderr_writer, sink);
+                    try flushOuterCliSink(
+                        allocator,
+                        collector_opt,
+                        source_map,
+                        interner,
+                        diag_renderer,
+                        stderr_writer,
+                        sink,
+                        max_errors_limit,
+                    );
                     return 1;
                 }
             }
@@ -4976,7 +6641,16 @@ fn executePackageOrScriptWorkflow(
                         .{ pkg_node.canonical_name, entry_rel },
                     ),
                 });
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             };
             node_root_fid = source_map.path_to_file_id.get(vpath_id) orelse .none;
@@ -4987,7 +6661,16 @@ fn executePackageOrScriptWorkflow(
                     .primary_span = pkg_node.manifest_span,
                     .message = "failed to resolve mounted `.cxtree` root `FileId`",
                 });
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
             if (!(try mountSeedFileIntoDb(source_map, &db, node_root_fid, entry_vpath, .high, pkg_node.pkg_id, false))) {
@@ -5014,7 +6697,16 @@ fn executePackageOrScriptWorkflow(
                         ),
                     });
                 }
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
             try graph_seed_fids.append(allocator, node_root_fid);
@@ -5111,7 +6803,16 @@ fn executePackageOrScriptWorkflow(
                             ),
                             .notes = &.{"help: verify `[lib].path` or run `corex upgrade` to migrate `src/root.cx` -> `src/lib.cx`"},
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     };
                     _ = try mountSeedFileIntoDb(source_map, &db, lib_fid, lib_full_path, .low, .root, false);
@@ -5150,7 +6851,16 @@ fn executePackageOrScriptWorkflow(
                                     .{bin_full_path},
                                 ),
                             });
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                source_map,
+                                interner,
+                                diag_renderer,
+                                stderr_writer,
+                                sink,
+                                max_errors_limit,
+                            );
                             return 1;
                         };
                         _ = try mountSeedFileIntoDb(source_map, &db, bin_fid, bin_full_path, .low, .root, false);
@@ -5185,7 +6895,16 @@ fn executePackageOrScriptWorkflow(
                                     .{bin_full_path},
                                 ),
                             });
-                            try diag_renderer.renderAll(stderr_writer, sink);
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                source_map,
+                                interner,
+                                diag_renderer,
+                                stderr_writer,
+                                sink,
+                                max_errors_limit,
+                            );
                             return 1;
                         }
                     }
@@ -5228,7 +6947,16 @@ fn executePackageOrScriptWorkflow(
                         else
                             &.{},
                     });
-                    try diag_renderer.renderAll(stderr_writer, sink);
+                    try flushOuterCliSink(
+                        allocator,
+                        collector_opt,
+                        source_map,
+                        interner,
+                        diag_renderer,
+                        stderr_writer,
+                        sink,
+                        max_errors_limit,
+                    );
                     return 1;
                 };
                 if (pkg_node.pkg_id == .root) {
@@ -5446,6 +7174,9 @@ fn executePackageOrScriptWorkflow(
             try db.collectMountedPackageFiles(pkg_id, list_ptr);
         }
     }
+    if (collector_opt) |collector| {
+        try collector.setMetadata(primary_stem, manifest_bundle.workspace_root_dir, null);
+    }
 
     // [4] Run front-end, typechecker, MIR SAST, and comptime verification across ALL mounted packages:
     var root_verify_slices: std.ArrayListUnmanaged(mem.FileId) = .empty;
@@ -5484,16 +7215,30 @@ fn executePackageOrScriptWorkflow(
             try fix_candidate_slices.append(allocator, cand_fid);
         }
     }
-    const check_fix_report: ?check_audit.CheckFixReport = if (exec_info.subcommand == .check and exec_info.is_fix_mode)
+    var check_fix_report: ?check_audit.CheckFixReport = if (exec_info.subcommand == .check and exec_info.is_fix_mode)
         try check_audit.applyCheckFixesOnDb(allocator, &db, .{
             .io = io,
             .vfs = source_map,
             .is_writing_to_disk = true,
             .allow_unsafe_fixes = exec_info.allow_unsafe_fixes,
             .candidate_files = fix_candidate_slices.items,
+            .fix_code_bitset = if (exec_info.has_fix_code_filter) exec_info.fix_code_bitset else null,
+            .collect_applied_audit_diags = collector_opt != null,
         })
     else
         null;
+    defer if (check_fix_report) |*fix_rep_mut| fix_rep_mut.deinit(allocator);
+    if (collector_opt) |collector| {
+        if (check_fix_report) |fix_rep| {
+            try collector.emitFixedAuditDiags(
+                fix_rep.applied_audit_diags.items,
+                fix_rep.pre_fix_snapshots,
+                source_map,
+                &db.interner,
+                fix_rep.applied_fix_count,
+            );
+        }
+    }
 
     const mod_diag = try verifyAndRenderModuleDiagnosticsWithWarnings(
         allocator,
@@ -5502,6 +7247,8 @@ fn executePackageOrScriptWorkflow(
         diag_renderer,
         stderr_writer,
         exec_info.subcommand == .check,
+        collector_opt,
+        max_errors_limit,
     );
     if (mod_diag.has_errors and
         !(exec_info.subcommand == .check and (exec_info.is_check_caps or exec_info.is_explain_caps)))
@@ -5514,7 +7261,16 @@ fn executePackageOrScriptWorkflow(
             .severity = .err,
             .message = "cached `.cxtree` blob failed lazy BLAKE3 integrity verification",
         });
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -5536,13 +7292,25 @@ fn executePackageOrScriptWorkflow(
     defer allocator.free(cap_reports);
 
     const total_warnings = mod_diag.warning_count +| countWarningsInSink(sink);
-    if (sink.diagnostics.items.len > 0) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+    if (sink.diagnostics.items.len > 0 or sink.truncated_error_count > 0) {
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            &db.interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
     }
 
     var has_caps_audit_escalation = false;
     if (exec_info.subcommand == .check and exec_info.is_check_caps) {
-        const audit_rep = try check_audit.renderCapabilityAuditTable(allocator, &db, stdout_writer, .{
+        var scratch_caps = std.Io.Writer.Allocating.init(allocator);
+        defer scratch_caps.deinit();
+        const caps_writer = if (collector_opt != null) &scratch_caps.writer else stdout_writer;
+        const audit_rep = try check_audit.renderCapabilityAuditTable(allocator, &db, caps_writer, .{
             .style_config = stdout_style,
             .resolved_graph = &resolved,
             .pkg_files_map = &pkg_files_slices,
@@ -5554,9 +7322,12 @@ fn executePackageOrScriptWorkflow(
         if (audit_rep.has_escalation) has_caps_audit_escalation = true;
     }
     if (exec_info.subcommand == .check and exec_info.is_explain_caps) {
-        var explain_sink = DiagnosticSink.init(allocator);
+        var explain_sink = DiagnosticSink.initWithLimit(allocator, max_errors_limit);
         defer explain_sink.deinit();
-        const exp_rep = try check_audit.renderExplainCapsReport(allocator, &db, stdout_writer, &explain_sink, .{
+        var scratch_exp = std.Io.Writer.Allocating.init(allocator);
+        defer scratch_exp.deinit();
+        const exp_writer = if (collector_opt != null) &scratch_exp.writer else stdout_writer;
+        const exp_rep = try check_audit.renderExplainCapsReport(allocator, &db, exp_writer, &explain_sink, .{
             .style_config = stdout_style,
             .vfs = source_map,
             .resolved_graph = &resolved,
@@ -5564,8 +7335,19 @@ fn executePackageOrScriptWorkflow(
             .target_pkg_arg = exec_info.explain_caps_pkg,
             .target_cap_arg = exec_info.explain_caps_cap,
         });
-        if (explain_sink.diagnostics.items.len > 0) {
-            try diag_renderer.renderAll(stderr_writer, &explain_sink);
+        if (explain_sink.diagnostics.items.len > 0 or explain_sink.truncated_error_count > 0) {
+            var exp_pretty_errs: u32 = 0;
+            try renderOrCollectSinkCapped(
+                allocator,
+                collector_opt,
+                source_map,
+                &db.interner,
+                diag_renderer,
+                stderr_writer,
+                &explain_sink,
+                &exp_pretty_errs,
+                max_errors_limit,
+            );
         }
         if (exp_rep.has_cli_error or explain_sink.hasErrors()) return 1;
     }
@@ -5574,7 +7356,9 @@ fn executePackageOrScriptWorkflow(
         return 1;
     }
     if (exec_info.subcommand == .check and exec_info.is_deny_warnings and total_warnings > 0) {
-        try check_audit.renderDenyWarningsSummary(stderr_style, stderr_writer, total_warnings);
+        if (collector_opt == null) {
+            try check_audit.renderDenyWarningsSummary(stderr_style, stderr_writer, total_warnings);
+        }
         return 1;
     }
 
@@ -5607,7 +7391,16 @@ fn executePackageOrScriptWorkflow(
                             .{pkg_node.canonical_name},
                         ),
                     });
-                    try diag_renderer.renderAll(stderr_writer, sink);
+                    try flushOuterCliSink(
+                        allocator,
+                        collector_opt,
+                        source_map,
+                        interner,
+                        diag_renderer,
+                        stderr_writer,
+                        sink,
+                        max_errors_limit,
+                    );
                     return 1;
                 }
             }
@@ -5652,6 +7445,7 @@ fn executePackageOrScriptWorkflow(
 
     switch (exec_info.subcommand) {
         .check => {
+            if (collector_opt != null) return 0;
             if (check_fix_report) |fix_rep| {
                 if (!exec_info.is_check_caps and !exec_info.is_explain_caps) {
                     try check_audit.renderCheckFixSummary(stdout_style, stdout_writer, fix_rep);
@@ -5738,20 +7532,26 @@ fn executePackageOrScriptWorkflow(
                                 sink,
                                 diag_renderer,
                                 stderr_writer,
+                                collector_opt,
+                                max_errors_limit,
                             );
                             return 1;
                         },
                     };
                     defer multi_art.deinit(allocator);
 
-                    try stdout_style.writeStatusHeader(
-                        stdout_writer,
-                        .success,
-                        Glyphs.SUCCESS,
-                        "build",
-                        bin_out_path,
-                    );
-                    try stdout_writer.writeByte('\n');
+                    if (collector_opt) |collector| {
+                        try collector.recordArtifact(bin_out_path, active_target.asTripleStr());
+                    } else {
+                        try stdout_style.writeStatusHeader(
+                            stdout_writer,
+                            .success,
+                            Glyphs.SUCCESS,
+                            "build",
+                            bin_out_path,
+                        );
+                        try stdout_writer.writeByte('\n');
+                    }
                 }
                 return 0;
             }
@@ -5830,20 +7630,26 @@ fn executePackageOrScriptWorkflow(
                         sink,
                         diag_renderer,
                         stderr_writer,
+                        collector_opt,
+                        max_errors_limit,
                     );
                     return 1;
                 },
             };
             defer build_art.deinit(allocator);
 
-            try stdout_style.writeStatusHeader(
-                stdout_writer,
-                .success,
-                Glyphs.SUCCESS,
-                "build",
-                final_out_path,
-            );
-            try stdout_writer.writeByte('\n');
+            if (collector_opt) |collector| {
+                try collector.recordArtifact(final_out_path, active_target.asTripleStr());
+            } else {
+                try stdout_style.writeStatusHeader(
+                    stdout_writer,
+                    .success,
+                    Glyphs.SUCCESS,
+                    "build",
+                    final_out_path,
+                );
+                try stdout_writer.writeByte('\n');
+            }
             return 0;
         },
         .run => {
@@ -5856,7 +7662,16 @@ fn executePackageOrScriptWorkflow(
                     .message = "cannot execute cross-compiled target directly via `corex run`",
                     .notes = &.{"help: use `corex build --target=<triple>` to emit a cross-target binary"},
                 });
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
 
@@ -5926,6 +7741,8 @@ fn executePackageOrScriptWorkflow(
                         sink,
                         diag_renderer,
                         stderr_writer,
+                        collector_opt,
+                        max_errors_limit,
                     );
                     return 1;
                 },
@@ -5952,7 +7769,16 @@ fn executePackageOrScriptWorkflow(
                     .severity = .err,
                     .message = "failed to spawn compiled CoreX executable",
                 });
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             };
             defer allocator.free(child_res.stdout);
@@ -5984,6 +7810,8 @@ fn executePackageOrScriptWorkflow(
                 stdout_style,
                 stdout_writer,
                 stderr_writer,
+                collector_opt,
+                max_errors_limit,
             );
         },
         else => return 0,
@@ -6007,9 +7835,20 @@ fn executeManifestTomlMode(
     stderr_style: StyleConfig,
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !u8 {
     const toml_fid = (try loadSourceFileIntoVfs(io, source_map, toml_path, sink)) orelse {
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     };
     var bundle = pkg_manifest.loadWorkspaceManifestBundle(
@@ -6034,13 +7873,31 @@ fn executeManifestTomlMode(
                     ),
                 });
             }
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         },
     };
     defer bundle.deinit();
     if (sink.hasErrors()) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -6081,7 +7938,16 @@ fn executeManifestTomlMode(
         }
     }
     if (sink.hasErrors()) {
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -6106,6 +7972,8 @@ fn executeManifestTomlMode(
         stderr_style,
         stdout_writer,
         stderr_writer,
+        collector_opt,
+        max_errors_limit,
     );
 }
 
@@ -6123,6 +7991,8 @@ fn tryExecutePackageOrScriptMode(
     stderr_style: StyleConfig,
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !?u8 {
     if (!isCompileSubcommand(exec_info.subcommand)) return null;
     const diag_renderer = DiagnosticRenderer.init(source_map, interner, stderr_style);
@@ -6203,6 +8073,8 @@ fn tryExecutePackageOrScriptMode(
             stderr_style,
             stdout_writer,
             stderr_writer,
+            collector_opt,
+            max_errors_limit,
         );
     }
 
@@ -6227,6 +8099,8 @@ fn tryExecutePackageOrScriptMode(
                 stderr_style,
                 stdout_writer,
                 stderr_writer,
+                collector_opt,
+                max_errors_limit,
             );
         }
         try sink.emit(.{
@@ -6234,7 +8108,16 @@ fn tryExecutePackageOrScriptMode(
             .severity = .err,
             .message = "cannot enforce `--locked` / `--frozen` without a `corex.toml` manifest or `corex.lock`",
         });
-        try diag_renderer.renderAll(stderr_writer, sink);
+        try flushOuterCliSink(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            diag_renderer,
+            stderr_writer,
+            sink,
+            max_errors_limit,
+        );
         return 1;
     }
 
@@ -6248,7 +8131,16 @@ fn tryExecutePackageOrScriptMode(
         ) catch {
             if (has_explicit_pkg_flags) {
                 _ = try loadSourceFileIntoVfs(io, source_map, script_path, sink);
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
             return null;
@@ -6262,11 +8154,29 @@ fn tryExecutePackageOrScriptMode(
         var fm_arena = mem.BumpArena.init(allocator);
         defer fm_arena.deinit();
         const extracted_fm = (try pkg_manifest.extractScriptFrontmatter(&fm_arena, raw_fid, raw_script, sink)) orelse {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         };
         if (sink.hasErrors()) {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         }
 
@@ -6293,7 +8203,16 @@ fn tryExecutePackageOrScriptMode(
             sink,
         );
         if (sink.hasErrors()) {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         }
 
@@ -6329,6 +8248,8 @@ fn tryExecutePackageOrScriptMode(
                         stderr_style,
                         stdout_writer,
                         stderr_writer,
+                        collector_opt,
+                        max_errors_limit,
                     );
                 }
             }
@@ -6362,7 +8283,16 @@ fn tryExecutePackageOrScriptMode(
             );
             defer parsed_fm.doc.deinit(allocator);
             if (sink.hasErrors()) {
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
             script_manifest = parsed_fm.manifest;
@@ -6435,6 +8365,8 @@ fn tryExecutePackageOrScriptMode(
             stderr_style,
             stdout_writer,
             stderr_writer,
+            collector_opt,
+            max_errors_limit,
         );
     }
 
@@ -6755,16 +8687,39 @@ fn executeUpgradeSubcommand(
     stderr_style: StyleConfig,
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
+    collector_opt: ?*MachineOutputCollector,
+    max_errors_limit: u32,
 ) !u8 {
     const diag_renderer = DiagnosticRenderer.init(source_map, interner, stderr_style);
 
-    // [1] Informational `--list` and `--explain=<rule>` modes:
+    // [1] Informational `--list` and `--explain=<rule_or_code>` modes:
     if (exec_info.is_upgrade_list) {
-        try upgrade_engine.renderUpgradeRuleList(allocator, stdout_writer, stdout_style);
+        if (exec_info.diag_format.isMachineFormat()) {
+            try upgrade_engine.renderUpgradeRuleCatalogJson(stdout_writer, exec_info.diag_format);
+        } else {
+            try upgrade_engine.renderUpgradeRuleList(allocator, stdout_writer, stdout_style);
+        }
         return 0;
     }
     if (exec_info.upgrade_explain_rule) |rule_str| {
-        const rule_id = upgrade_rules.lookupUpgradeRule(rule_str) orelse {
+        if (upgrade_rules.lookupUpgradeRule(rule_str)) |rule_id| {
+            if (exec_info.diag_format.isMachineFormat()) {
+                try upgrade_engine.renderUpgradeRuleExplanationJson(
+                    stdout_writer,
+                    rule_id,
+                    exec_info.diag_format,
+                );
+            } else {
+                try upgrade_engine.renderUpgradeRuleExplanation(allocator, stdout_writer, stdout_style, rule_id);
+            }
+            return 0;
+        }
+        if (explain_cards.resolveExplainSelector(rule_str)) |diag_code| {
+            try explain_cards.renderExplainCard(stdout_writer, diag_code, exec_info.diag_format, stdout_style);
+            return 0;
+        }
+        const trimmed_rule = std.mem.trim(u8, rule_str, " \t\r\n");
+        if (std.ascii.startsWithIgnoreCase(trimmed_rule, "UR-")) {
             try sink.emit(.{
                 .code = .e0001_unknown_cli_flag,
                 .severity = .err,
@@ -6780,11 +8735,22 @@ fn executeUpgradeSubcommand(
                     ),
                 },
             });
-            try diag_renderer.renderAll(stderr_writer, sink);
-            return 1;
-        };
-        try upgrade_engine.renderUpgradeRuleExplanation(allocator, stdout_writer, stdout_style, rule_id);
-        return 0;
+        } else {
+            try explain_cards.emitUnknownExplainSelectorDiagnostic(sink, rule_str);
+        }
+        if (!exec_info.diag_format.isMachineFormat() or collector_opt != null) {
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
+        }
+        return 1;
     }
 
     // [2] Validate `--rule=<id,…>` and `--accept-caps[=<cap,…>]`:
@@ -6802,7 +8768,16 @@ fn executeUpgradeSubcommand(
                 ),
                 .notes = &.{"help: run `corex upgrade --list` to see valid rule IDs (e.g., `--rule=UR-21-00,UR-22-04`)"},
             });
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         };
         has_explicit_rule_filter = true;
@@ -6823,7 +8798,16 @@ fn executeUpgradeSubcommand(
                     "help: valid capabilities are `fs`, `net`, `env`, `process`, `ffi`, `unsafe_op`, `clock`, `entropy`",
                 },
             });
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         };
     }
@@ -6849,7 +8833,16 @@ fn executeUpgradeSubcommand(
                     "no `corex.toml` manifest or `.cx` source files found in current directory",
                     "help: pass a `.cx` file, `corex.toml` manifest, or directory to `corex upgrade`",
                 );
-                try diag_renderer.renderAll(stderr_writer, sink);
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    source_map,
+                    interner,
+                    diag_renderer,
+                    stderr_writer,
+                    sink,
+                    max_errors_limit,
+                );
                 return 1;
             }
         }
@@ -6895,10 +8888,109 @@ fn executeUpgradeSubcommand(
             }
         }
         if (sink.hasErrors()) {
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         }
     }
+
+    if (collector_opt) |collector| {
+        const ws_dir: ?[]const u8 = if (owned_manifest_path) |mp_str|
+            (std.fs.path.dirname(mp_str) orelse ".")
+        else
+            null;
+        var owned_upg_pkg_name: ?[]u8 = null;
+        defer if (owned_upg_pkg_name) |pkg_buf| allocator.free(pkg_buf);
+        if (owned_manifest_path) |mp_str| {
+            if (std.Io.Dir.cwd().readFileAlloc(
+                io,
+                mp_str,
+                allocator,
+                .limited(pkg_manifest.MAX_TOML_BYTES),
+            )) |raw_toml| {
+                defer allocator.free(raw_toml);
+                const cfg_env = pkg_manifest.CfgEnv.fromTargetSpec(
+                    exec_info.target_spec orelse codegen_abi.TargetSpec.host(),
+                    true,
+                );
+                if (upgrade_engine.upgradeManifestToml(
+                    allocator,
+                    raw_toml,
+                    mem.FileId.fromInt(1),
+                    &cfg_env,
+                    .{},
+                )) |upg_toml_val| {
+                    var upg_toml = upg_toml_val;
+                    defer upg_toml.deinit(allocator);
+                    var meta_arena = mem.BumpArena.init(allocator);
+                    defer meta_arena.deinit();
+                    var meta_interner = try mem.StringInterner.init(allocator);
+                    defer meta_interner.deinit();
+                    if (pkg_manifest.parseManifest(
+                        allocator,
+                        &meta_arena,
+                        &meta_interner,
+                        mem.FileId.fromInt(1),
+                        upg_toml.upgraded_toml,
+                        &cfg_env,
+                        null,
+                    )) |parsed_meta_val| {
+                        var parsed_meta = parsed_meta_val;
+                        defer parsed_meta.doc.deinit(allocator);
+                        if (parsed_meta.manifest.package) |pkg_meta| {
+                            if (!pkg_meta.name_kebab.isNone()) {
+                                const name_str = meta_interner.get(pkg_meta.name_kebab);
+                                if (name_str.len > 0) {
+                                    owned_upg_pkg_name = try allocator.dupe(u8, name_str);
+                                }
+                            }
+                        }
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
+        try collector.setMetadata(owned_upg_pkg_name, ws_dir, null);
+    }
+
+    var upgraded_reports: std.ArrayListUnmanaged(upgrade_engine.UpgradedFileReport) = .empty;
+    defer {
+        for (upgraded_reports.items) |*rep_item| rep_item.deinit(allocator);
+        upgraded_reports.deinit(allocator);
+    }
+
+    const flushUpgradedReportsToCollector = struct {
+        fn flush(
+            col_opt: ?*MachineOutputCollector,
+            reports: []const upgrade_engine.UpgradedFileReport,
+        ) !void {
+            const col = col_opt orelse return;
+            var rules_buf: [upgrade_rules.UPGRADE_RULE_COUNT][]const u8 = undefined;
+            for (reports) |rep_item| {
+                var rule_len: usize = 0;
+                for (upgrade_rules.UPGRADE_RULE_CATALOG) |cat_entry| {
+                    if ((rep_item.rules_mask & cat_entry.id.bitMask()) != 0 and rule_len < rules_buf.len) {
+                        rules_buf[rule_len] = cat_entry.rule_code;
+                        rule_len += 1;
+                    }
+                }
+                if (rule_len == 0) {
+                    if (rep_item.fallback_rule_label) |fb_lbl| {
+                        rules_buf[0] = fb_lbl;
+                        rule_len = 1;
+                    }
+                }
+                try col.recordUpgrade(rep_item.file_path, rules_buf[0..rule_len], rep_item.edits_applied);
+            }
+        }
+    }.flush;
 
     var env_cfg = try resolveToolchainEnvConfig(allocator, environ_map);
     defer env_cfg.deinit(allocator);
@@ -6915,6 +9007,8 @@ fn executeUpgradeSubcommand(
         .io = io,
         .corex_home_dir = env_cfg.corex_home_dir,
         .environ_map = environ_map,
+        .suppress_human_output = collector_opt != null,
+        .upgraded_reports_out = if (collector_opt != null) &upgraded_reports else null,
     };
 
     var cx_const_slices = try allocator.alloc([]const u8, cx_paths.items.len);
@@ -6960,7 +9054,16 @@ fn executeUpgradeSubcommand(
                                 .{toml_path},
                             ),
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                     else => {
@@ -6973,7 +9076,16 @@ fn executeUpgradeSubcommand(
                                 .{toml_path},
                             ),
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                 };
@@ -7011,7 +9123,16 @@ fn executeUpgradeSubcommand(
                                 .{lock_path},
                             ),
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                     else => {
@@ -7024,7 +9145,16 @@ fn executeUpgradeSubcommand(
                                 .{lock_path},
                             ),
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                 };
@@ -7043,6 +9173,28 @@ fn executeUpgradeSubcommand(
                 defer accept_outcome.deinit(allocator);
 
                 if (accept_outcome.has_denied_cap_violation or accept_outcome.unaccepted_escalation_bits != 0) {
+                    if (collector_opt != null) {
+                        try sink.emit(.{
+                            .code = .e0324_package_capability_violation,
+                            .severity = .err,
+                            .message = try std.fmt.allocPrint(
+                                sink.arena.asAllocator(),
+                                "package `{s}` exceeds authorized capability policy during `corex upgrade --accept-caps`",
+                                .{accept_outcome.offending_package},
+                            ),
+                        });
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
+                        return 1;
+                    }
                     return try upgrade_engine.renderCapabilityEscalationError(
                         allocator,
                         stderr_writer,
@@ -7083,7 +9235,16 @@ fn executeUpgradeSubcommand(
                             .severity = .err,
                             .message = "input file exceeds the maximum size limit during `corex upgrade`",
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                     else => {
@@ -7092,11 +9253,23 @@ fn executeUpgradeSubcommand(
                             .severity = .err,
                             .message = "failed to read or write workspace files during `corex upgrade`",
                         });
-                        try diag_renderer.renderAll(stderr_writer, sink);
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            diag_renderer,
+                            stderr_writer,
+                            sink,
+                            max_errors_limit,
+                        );
                         return 1;
                     },
                 };
-                if (upg_code != 0 or exec_info.is_check_only) return upg_code;
+                if (upg_code != 0 or exec_info.is_check_only) {
+                    try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+                    return upg_code;
+                }
 
                 if (!exec_info.is_check_only) {
                     if (accept_outcome.is_toml_changed) {
@@ -7117,7 +9290,16 @@ fn executeUpgradeSubcommand(
                                         .{toml_path},
                                     ),
                                 });
-                                try diag_renderer.renderAll(stderr_writer, sink);
+                                try flushOuterCliSink(
+                                    allocator,
+                                    collector_opt,
+                                    source_map,
+                                    interner,
+                                    diag_renderer,
+                                    stderr_writer,
+                                    sink,
+                                    max_errors_limit,
+                                );
                                 return 1;
                             },
                         };
@@ -7141,19 +9323,29 @@ fn executeUpgradeSubcommand(
                                             .{lock_path},
                                         ),
                                     });
-                                    try diag_renderer.renderAll(stderr_writer, sink);
+                                    try flushOuterCliSink(
+                                        allocator,
+                                        collector_opt,
+                                        source_map,
+                                        interner,
+                                        diag_renderer,
+                                        stderr_writer,
+                                        sink,
+                                        max_errors_limit,
+                                    );
                                     return 1;
                                 },
                             };
                         }
                     }
                 }
+                try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
                 return 0;
             }
         }
     }
 
-    return upgrade_engine.executeUpgradePaths(
+    const final_upg_code = upgrade_engine.executeUpgradePaths(
         allocator,
         io,
         cx_const_slices,
@@ -7172,7 +9364,16 @@ fn executeUpgradeSubcommand(
                 .severity = .err,
                 .message = "input file exceeds the maximum size limit during `corex upgrade`",
             });
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         },
         else => {
@@ -7185,10 +9386,21 @@ fn executeUpgradeSubcommand(
                     .{@errorName(upg_err)},
                 ),
             });
-            try diag_renderer.renderAll(stderr_writer, sink);
+            try flushOuterCliSink(
+                allocator,
+                collector_opt,
+                source_map,
+                interner,
+                diag_renderer,
+                stderr_writer,
+                sink,
+                max_errors_limit,
+            );
             return 1;
         },
     };
+    try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+    return final_upg_code;
 }
 
 /// Parses a comma-separated `--disable=<r1,r2>` or `--only=<r1,r2>` rule list into `filter_io` (`E0019` on error).
@@ -7317,10 +9529,28 @@ pub fn runSuiteOnMountedDb(
     stdout_writer: *std.Io.Writer,
     stderr_writer: *std.Io.Writer,
 ) !u8 {
-    var sink = DiagnosticSink.init(allocator);
+    const eff_limit = diag.resolveEffectiveMaxErrors(exec_info.max_errors_cli, exec_info.diag_format);
+    db.setMaxErrors(eff_limit);
+    var sink = DiagnosticSink.initWithLimit(allocator, eff_limit);
     defer sink.deinit();
     const diag_renderer = DiagnosticRenderer.init(source_map, &db.interner, StyleConfig.MONOCHROME);
-    return executeCxTestOrBenchSuite(
+    var collector_inst: ?MachineOutputCollector = if (exec_info.diag_format.isMachineFormat())
+        MachineOutputCollector.init(
+            allocator,
+            io,
+            exec_info.diag_format,
+            exec_info.subcommand.asName(),
+            stdout_writer,
+            source_map,
+            &db.interner,
+            eff_limit,
+            exec_info.sim_seed,
+        )
+    else
+        null;
+    defer if (collector_inst) |*col_ptr| col_ptr.deinit();
+
+    const suite_rc = try executeCxTestOrBenchSuite(
         allocator,
         io,
         environ_map,
@@ -7338,7 +9568,14 @@ pub fn runSuiteOnMountedDb(
         StyleConfig.MONOCHROME,
         stdout_writer,
         stderr_writer,
+        if (collector_inst != null) &collector_inst.? else null,
+        eff_limit,
     );
+    if (collector_inst) |*col_ptr| {
+        try col_ptr.emitOuterSinkIncremental(&sink, source_map, &db.interner);
+        try col_ptr.finish(io, suite_rc != 0);
+    }
+    return suite_rc;
 }
 
 /// Resolves `COREX_HOME` and `COREX_HERMETIC=1` from `environ_map` (`DR-11` §3.5).
@@ -7449,6 +9686,31 @@ pub fn suggestFlagForSubcommand(unknown_flag: []const u8, subcommand: ?Subcomman
                 best_match = fmt_desc.long_flag;
             }
         }
+    } else if (subcommand == .doc) {
+        for (DOC_FLAGS) |doc_desc| {
+            const doc_dist = computeLevenshteinDistance(flag_name, doc_desc.long_flag);
+            if (doc_dist < best_distance) {
+                best_distance = doc_dist;
+                best_match = doc_desc.long_flag;
+            }
+            if (!is_long_input) {
+                if (doc_desc.short_flag) |short_str| {
+                    const short_dist = computeLevenshteinDistance(flag_name, short_str);
+                    if (short_dist < best_distance) {
+                        best_distance = short_dist;
+                        best_match = short_str;
+                    }
+                }
+            }
+        }
+    } else if (subcommand == .init) {
+        for (INIT_FLAGS) |init_desc| {
+            const init_dist = computeLevenshteinDistance(flag_name, init_desc.long_flag);
+            if (init_dist < best_distance) {
+                best_distance = init_dist;
+                best_match = init_desc.long_flag;
+            }
+        }
     } else if (subcommand == .upgrade) {
         for (UPGRADE_FLAGS) |upg_desc| {
             const upg_dist = computeLevenshteinDistance(flag_name, upg_desc.long_flag);
@@ -7483,7 +9745,15 @@ pub fn suggestFlagForSubcommand(unknown_flag: []const u8, subcommand: ?Subcomman
             }
         }
     } else if (subcommand) |sub_id| {
-        if (sub_id == .check) {
+        if (sub_id == .build) {
+            for (BUILD_FLAGS) |bld_desc| {
+                const bld_dist = computeLevenshteinDistance(flag_name, bld_desc.long_flag);
+                if (bld_dist < best_distance) {
+                    best_distance = bld_dist;
+                    best_match = bld_desc.long_flag;
+                }
+            }
+        } else if (sub_id == .check) {
             for (CHECK_FLAGS) |chk_desc| {
                 const chk_dist = computeLevenshteinDistance(flag_name, chk_desc.long_flag);
                 if (chk_dist < best_distance) {
@@ -7548,8 +9818,99 @@ pub fn suggestFlagForSubcommand(unknown_flag: []const u8, subcommand: ?Subcomman
     return best_match;
 }
 
-/// Parses CLI arguments (excluding `argv[0]`), emitting `E0001`/`E0002`/`E0003`/`E0006` into `sink` on error.
+/// Parses CLI arguments (excluding `argv[0]`), emitting `E0001`–`E0006`/`E0019`/`E0022` into `sink` on error.
 pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCommand {
+    // [0] Pre-scan subcommand, `--format`, and `--max-errors` so `sink.max_errors` and `diag_format` hold from byte 0:
+    var prescan_fmt: CliDiagFormat = .pretty;
+    {
+        var prescan_sub: ?SubcommandId = null;
+        var has_seen_first_pos = false;
+        for (raw_args, 0..) |cand_tok, cand_i| {
+            if (std.mem.eql(u8, cand_tok, "--")) break;
+            if (std.mem.startsWith(u8, cand_tok, "-")) continue;
+            if (cand_i > 0) {
+                const prev_tok = raw_args[cand_i - 1];
+                if (std.mem.eql(u8, prev_tok, "--color") or
+                    std.mem.eql(u8, prev_tok, "--format") or
+                    std.mem.eql(u8, prev_tok, "--max-errors") or
+                    std.mem.eql(u8, prev_tok, "--explain") or
+                    std.mem.eql(u8, prev_tok, "--fix-code") or
+                    std.mem.eql(u8, prev_tok, "--manifest-path") or
+                    std.mem.eql(u8, prev_tok, "--target") or
+                    std.mem.eql(u8, prev_tok, "--ofmt") or
+                    std.mem.eql(u8, prev_tok, "--link") or
+                    std.mem.eql(u8, prev_tok, "--comptime-limit") or
+                    std.mem.eql(u8, prev_tok, "--output") or
+                    std.mem.eql(u8, prev_tok, "-o") or
+                    std.mem.eql(u8, prev_tok, "--features") or
+                    std.mem.eql(u8, prev_tok, "-F") or
+                    std.mem.eql(u8, prev_tok, "--define") or
+                    std.mem.eql(u8, prev_tok, "-D") or
+                    std.mem.eql(u8, prev_tok, "--include-dir") or
+                    std.mem.eql(u8, prev_tok, "-I") or
+                    std.mem.eql(u8, prev_tok, "--lib") or
+                    std.mem.eql(u8, prev_tok, "-l") or
+                    std.mem.eql(u8, prev_tok, "--lib-dir") or
+                    std.mem.eql(u8, prev_tok, "-L"))
+                {
+                    continue;
+                }
+            }
+            if (!has_seen_first_pos) {
+                has_seen_first_pos = true;
+                prescan_sub = SubcommandId.fromName(cand_tok);
+                break;
+            }
+        }
+
+        var prescan_max_err: ?u32 = null;
+        var ps_idx: usize = 0;
+        while (ps_idx < raw_args.len) : (ps_idx += 1) {
+            const ps_tok = raw_args[ps_idx];
+            if (std.mem.eql(u8, ps_tok, "--")) break;
+            if (!std.mem.startsWith(u8, ps_tok, "-")) continue;
+
+            if (prescan_sub != .bench and std.mem.startsWith(u8, ps_tok, "--format=")) {
+                const raw_fval = ps_tok["--format=".len..];
+                if (prescan_sub == .doc) {
+                    if (std.mem.eql(u8, raw_fval, "json")) {
+                        prescan_fmt = .json;
+                    } else if (doc_engine.DocOutputFormat.parse(raw_fval) != null) {
+                        prescan_fmt = .pretty;
+                    }
+                } else if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
+                    prescan_fmt = valid_fmt;
+                }
+            } else if (prescan_sub != .bench and std.mem.eql(u8, ps_tok, "--format")) {
+                if (ps_idx + 1 < raw_args.len and !std.mem.startsWith(u8, raw_args[ps_idx + 1], "-")) {
+                    ps_idx += 1;
+                    const raw_fval = raw_args[ps_idx];
+                    if (prescan_sub == .doc) {
+                        if (std.mem.eql(u8, raw_fval, "json")) {
+                            prescan_fmt = .json;
+                        } else if (doc_engine.DocOutputFormat.parse(raw_fval) != null) {
+                            prescan_fmt = .pretty;
+                        }
+                    } else if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
+                        prescan_fmt = valid_fmt;
+                    }
+                }
+            } else if (std.mem.startsWith(u8, ps_tok, "--max-errors=")) {
+                if (parseBoundedU64Flag(ps_tok["--max-errors=".len..], 0, 1_000_000)) |valid_lim| {
+                    prescan_max_err = @intCast(valid_lim);
+                }
+            } else if (std.mem.eql(u8, ps_tok, "--max-errors")) {
+                if (ps_idx + 1 < raw_args.len and !isFormatFlagToken(raw_args[ps_idx + 1])) {
+                    ps_idx += 1;
+                    if (parseBoundedU64Flag(raw_args[ps_idx], 0, 1_000_000)) |valid_lim| {
+                        prescan_max_err = @intCast(valid_lim);
+                    }
+                }
+            }
+        }
+        sink.max_errors = diag.resolveEffectiveMaxErrors(prescan_max_err, prescan_fmt);
+    }
+
     const arena_alloc = sink.arena.asAllocator();
     var color_mode: ColorMode = .auto;
     var has_help_flag = false;
@@ -7617,6 +9978,15 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
     var bench_save_baseline: ?[]const u8 = null;
     var bench_warmup_ms: ?u64 = null;
     var is_bench_quick = false;
+    var diag_format: CliDiagFormat = prescan_fmt;
+    var pre_subcommand_format_flag: ?[]const u8 = null;
+    var max_errors_cli: ?u32 = null;
+    var explain_selector: ?[]const u8 = null;
+    var has_fix_code_filter = false;
+    var fix_code_bitset: std.StaticBitSet(256) = .empty;
+    var fuzz_input_hex: ?[]const u8 = null;
+    var raw_subcommand_args_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var doc_has_query_arg = false;
     var selected_subcommand: ?SubcommandId = null;
     var positional_list: std.ArrayListUnmanaged([]const u8) = .empty;
     var is_after_double_dash = false;
@@ -7637,6 +10007,9 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
         if (!is_after_double_dash and std.mem.eql(u8, arg_text, "--")) {
             is_after_double_dash = true;
             pre_dash_count = positional_list.items.len;
+            if (selected_subcommand == .doc or selected_subcommand == .init) {
+                try raw_subcommand_args_list.append(arena_alloc, arg_text);
+            }
             continue;
         }
 
@@ -7644,6 +10017,11 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             const is_compile_sub = (selected_subcommand != null and isCompileSubcommand(selected_subcommand.?)) or
                 (selected_subcommand == null and has_direct_script_target);
             const is_compile_or_translate = is_compile_sub or selected_subcommand == .translate_c;
+            const supports_cli_diag_format = selected_subcommand == .build or selected_subcommand == .check or
+                selected_subcommand == .@"test" or selected_subcommand == .upgrade or
+                (selected_subcommand == null and !has_direct_script_target);
+            const supports_diag_explain = selected_subcommand == .build or selected_subcommand == .check or
+                selected_subcommand == .@"test";
             const is_ofmt_spelling = std.mem.eql(u8, arg_text, "-ofmt") or
                 std.mem.startsWith(u8, arg_text, "-ofmt=");
             var extracted_str: ?[]const u8 = null;
@@ -7652,7 +10030,315 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 has_help_flag = true;
             } else if (std.mem.eql(u8, arg_text, "-V") or std.mem.eql(u8, arg_text, "--version")) {
                 has_version_flag = true;
-            } else if (selected_subcommand == .fmt and blk_fmt: {
+            } else if (selected_subcommand == .doc and !std.mem.startsWith(u8, arg_text, "--color")) {
+                try raw_subcommand_args_list.append(arena_alloc, arg_text);
+                if (std.mem.eql(u8, arg_text, "--llm-guide")) {
+                    // Validated switch.
+                } else if (std.mem.eql(u8, arg_text, "--internal-core")) {
+                    is_internal_core = true;
+                } else if (std.mem.eql(u8, arg_text, "--signatures")) {
+                    if (arg_idx + 1 < raw_args.len and !std.mem.startsWith(u8, raw_args[arg_idx + 1], "-") and !doc_has_query_arg) {
+                        arg_idx += 1;
+                        doc_has_query_arg = true;
+                        try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
+                    }
+                } else if (std.mem.startsWith(u8, arg_text, "--signatures=")) {
+                    if (arg_text["--signatures=".len..].len > 0) doc_has_query_arg = true;
+                } else if (std.mem.eql(u8, arg_text, "--search")) {
+                    if (arg_idx + 1 >= raw_args.len or
+                        raw_args[arg_idx + 1].len == 0 or
+                        isFormatFlagToken(raw_args[arg_idx + 1]))
+                    {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--search` requires a `<query>` argument",
+                            "help: usage: `corex doc --search <query>`",
+                        );
+                    } else {
+                        arg_idx += 1;
+                        doc_has_query_arg = true;
+                        try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
+                    }
+                } else if (std.mem.startsWith(u8, arg_text, "--search=")) {
+                    if (arg_text["--search=".len..].len == 0) {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--search=` requires a non-empty `<query>` argument",
+                            "help: usage: `corex doc --search=<query>`",
+                        );
+                    } else {
+                        doc_has_query_arg = true;
+                    }
+                } else if (std.mem.eql(u8, arg_text, "--format")) {
+                    if (arg_idx + 1 >= raw_args.len) {
+                        try emitInvalidCliFormatDiagnostic(
+                            sink,
+                            "",
+                            "`pretty`, `md`, or `json`",
+                            "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
+                        );
+                    } else {
+                        arg_idx += 1;
+                        const next_doc_fmt = raw_args[arg_idx];
+                        try raw_subcommand_args_list.append(arena_alloc, next_doc_fmt);
+                        if (doc_engine.DocOutputFormat.parse(next_doc_fmt)) |parsed_doc_fmt| {
+                            diag_format = if (parsed_doc_fmt == .json) .json else .pretty;
+                        } else {
+                            try emitInvalidCliFormatDiagnostic(
+                                sink,
+                                next_doc_fmt,
+                                "`pretty`, `md`, or `json`",
+                                "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
+                            );
+                        }
+                    }
+                } else if (std.mem.startsWith(u8, arg_text, "--format=")) {
+                    const raw_doc_fmt = arg_text["--format=".len..];
+                    if (doc_engine.DocOutputFormat.parse(raw_doc_fmt)) |parsed_doc_fmt| {
+                        diag_format = if (parsed_doc_fmt == .json) .json else .pretty;
+                    } else {
+                        try emitInvalidCliFormatDiagnostic(
+                            sink,
+                            raw_doc_fmt,
+                            "`pretty`, `md`, or `json`",
+                            "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
+                        );
+                    }
+                } else if (std.mem.eql(u8, arg_text, "--out") or std.mem.eql(u8, arg_text, "-o")) {
+                    if (arg_idx + 1 >= raw_args.len or
+                        raw_args[arg_idx + 1].len == 0 or
+                        isFormatFlagToken(raw_args[arg_idx + 1]))
+                    {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--out` requires a destination file `<path>`",
+                            "help: pass `--out=<path>` or `-o <path>`",
+                        );
+                    } else {
+                        arg_idx += 1;
+                        output_path = try arena_alloc.dupe(u8, raw_args[arg_idx]);
+                        try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
+                    }
+                } else if (std.mem.startsWith(u8, arg_text, "--out=")) {
+                    const out_val = arg_text["--out=".len..];
+                    if (out_val.len == 0) {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--out=` requires a non-empty file `<path>`",
+                            "help: pass `--out=<path>`",
+                        );
+                    } else {
+                        output_path = try arena_alloc.dupe(u8, out_val);
+                    }
+                } else if (std.mem.eql(u8, arg_text, "--pkg")) {
+                    if (arg_idx + 1 >= raw_args.len or
+                        raw_args[arg_idx + 1].len == 0 or
+                        isFormatFlagToken(raw_args[arg_idx + 1]))
+                    {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--pkg` requires a dependency package `<name>`",
+                            "help: pass `--pkg=<name>` or `--pkg <name>`",
+                        );
+                    } else {
+                        arg_idx += 1;
+                        try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
+                    }
+                } else if (std.mem.startsWith(u8, arg_text, "--pkg=")) {
+                    if (arg_text["--pkg=".len..].len == 0) {
+                        try emitMissingCliArgDiagnostic(
+                            sink,
+                            "`--pkg=` requires a non-empty dependency `<name>`",
+                            "help: pass `--pkg=<name>`",
+                        );
+                    }
+                } else {
+                    try emitUnknownFlagDiagnostic(sink, arg_text, .doc);
+                }
+            } else if (selected_subcommand == .init and !std.mem.startsWith(u8, arg_text, "--color")) {
+                if (std.mem.eql(u8, arg_text, "--agents")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
+                } else {
+                    try emitUnknownFlagDiagnostic(sink, arg_text, .init);
+                }
+            } else if (supports_cli_diag_format and std.mem.startsWith(u8, arg_text, "--format=")) {
+                if (selected_subcommand == null) pre_subcommand_format_flag = arg_text;
+                const raw_dfmt = arg_text["--format=".len..];
+                if (CliDiagFormat.parse(raw_dfmt)) |parsed_dfmt| {
+                    diag_format = parsed_dfmt;
+                } else {
+                    try emitInvalidCliFormatDiagnostic(
+                        sink,
+                        raw_dfmt,
+                        "`pretty`, `ndjson`, `json`, or `sarif`",
+                        "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
+                    );
+                }
+            } else if (supports_cli_diag_format and std.mem.eql(u8, arg_text, "--format")) {
+                if (selected_subcommand == null) pre_subcommand_format_flag = arg_text;
+                if (arg_idx + 1 >= raw_args.len) {
+                    try emitInvalidCliFormatDiagnostic(
+                        sink,
+                        "",
+                        "`pretty`, `ndjson`, `json`, or `sarif`",
+                        "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
+                    );
+                } else {
+                    arg_idx += 1;
+                    const next_dfmt = raw_args[arg_idx];
+                    if (CliDiagFormat.parse(next_dfmt)) |parsed_dfmt| {
+                        diag_format = parsed_dfmt;
+                    } else {
+                        try emitInvalidCliFormatDiagnostic(
+                            sink,
+                            next_dfmt,
+                            "`pretty`, `ndjson`, `json`, or `sarif`",
+                            "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
+                        );
+                    }
+                }
+            } else if (supports_diag_explain and try tryExtractStringFlagValue(
+                raw_args,
+                &arg_idx,
+                "--explain",
+                "",
+                "missing diagnostic code or lint rule slug for `--explain`",
+                "help: pass `--explain=E0321` or `--explain unused-mut-binding`",
+                sink,
+                &extracted_str,
+            )) {
+                if (extracted_str) |sel_str| {
+                    explain_selector = sel_str;
+                }
+            } else if ((is_compile_sub or selected_subcommand == .upgrade) and try tryExtractStringFlagValue(
+                raw_args,
+                &arg_idx,
+                "--max-errors",
+                "",
+                "missing error count limit for `--max-errors`",
+                "help: pass `--max-errors=20` (`0` = 1000 hard cap)",
+                sink,
+                &extracted_str,
+            )) {
+                if (extracted_str) |raw_max_err| {
+                    if (parseBoundedU64Flag(raw_max_err, 0, 1_000_000)) |valid_max_err| {
+                        max_errors_cli = @intCast(valid_max_err);
+                    } else {
+                        try sink.emit(.{
+                            .code = .e0001_unknown_cli_flag,
+                            .severity = .err,
+                            .message = try std.fmt.allocPrint(
+                                arena_alloc,
+                                "invalid `--max-errors` value `{s}`; expected unsigned integer in `0..=1000000`",
+                                .{raw_max_err},
+                            ),
+                        });
+                    }
+                }
+            } else if (selected_subcommand == .check and try tryExtractStringFlagValue(
+                raw_args,
+                &arg_idx,
+                "--fix-code",
+                "",
+                "missing diagnostic code or lint rule slug(s) for `--fix-code`",
+                "help: pass `--fix-code=E0446` or `--fix-code=E0446,unused-import`",
+                sink,
+                &extracted_str,
+            )) {
+                if (extracted_str) |fix_csv| {
+                    var step_bitset: std.StaticBitSet(256) = .empty;
+                    if (diag.parseFixCodeFilter(fix_csv, &step_bitset)) |bad_tok| {
+                        const is_wildcard = std.mem.eql(u8, bad_tok, "*");
+                        const notes_slice: []const []const u8 = if (!is_wildcard) blk_hint: {
+                            if (explain_cards.suggestClosestExplainSelector(bad_tok)) |closest_sel| {
+                                const hint_arr = try arena_alloc.alloc([]const u8, 1);
+                                hint_arr[0] = try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "help: did you mean `{s}`?",
+                                    .{closest_sel},
+                                );
+                                break :blk_hint hint_arr;
+                            }
+                            break :blk_hint &.{};
+                        } else &.{"help: list explicit diagnostic codes (`E0446`) or lint slugs (`unused-import`)"};
+                        try sink.emit(.{
+                            .code = .e0019_invalid_lint_rule_or_glob,
+                            .severity = .err,
+                            .message = if (is_wildcard)
+                                try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "wildcard selector `{s}` is forbidden in `--fix-code`",
+                                    .{bad_tok},
+                                )
+                            else
+                                try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "unknown diagnostic code or lint rule selector `{s}` in `--fix-code`",
+                                    .{bad_tok},
+                                ),
+                            .notes = notes_slice,
+                        });
+                    } else {
+                        has_fix_code_filter = true;
+                        fix_code_bitset.setUnion(step_bitset);
+                        is_fix_mode = true;
+                    }
+                }
+            } else if (selected_subcommand == .@"test" and std.mem.startsWith(u8, arg_text, "--fuzz-input=")) {
+                const raw_hex = arg_text["--fuzz-input=".len..];
+                switch (try parseAndNormalizeFuzzInputHex(arena_alloc, raw_hex)) {
+                    .ok => |norm_hex| fuzz_input_hex = norm_hex,
+                    .exceeds_max_bytes => try sink.emit(.{
+                        .code = .e0001_unknown_cli_flag,
+                        .severity = .err,
+                        .message = "`--fuzz-input` payload exceeds maximum 64 KiB replay size (`131072` hex chars)",
+                    }),
+                    .invalid_hex => try sink.emit(.{
+                        .code = .e0001_unknown_cli_flag,
+                        .severity = .err,
+                        .message = try std.fmt.allocPrint(
+                            arena_alloc,
+                            "invalid hexadecimal counterexample `{s}` for `--fuzz-input`; expected even-length hex bytes",
+                            .{raw_hex},
+                        ),
+                    }),
+                }
+            } else if (selected_subcommand == .@"test" and std.mem.eql(u8, arg_text, "--fuzz-input")) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
+                    try emitMissingCliArgDiagnostic(
+                        sink,
+                        "missing hex byte string for `--fuzz-input`",
+                        "help: pass `--fuzz-input=<hex>` (e.g., `--fuzz-input=0x2d30`)",
+                    );
+                } else {
+                    arg_idx += 1;
+                    const next_hex = raw_args[arg_idx];
+                    switch (try parseAndNormalizeFuzzInputHex(arena_alloc, next_hex)) {
+                        .ok => |norm_hex| fuzz_input_hex = norm_hex,
+                        .exceeds_max_bytes => try sink.emit(.{
+                            .code = .e0001_unknown_cli_flag,
+                            .severity = .err,
+                            .message = "`--fuzz-input` payload exceeds maximum 64 KiB replay size (`131072` hex chars)",
+                        }),
+                        .invalid_hex => try sink.emit(.{
+                            .code = .e0001_unknown_cli_flag,
+                            .severity = .err,
+                            .message = try std.fmt.allocPrint(
+                                arena_alloc,
+                                "invalid hexadecimal counterexample `{s}` for `--fuzz-input`; expected even-length hex bytes",
+                                .{next_hex},
+                            ),
+                        }),
+                    }
+                }
+            } else if (selected_subcommand == .build and blk_bld: {
+                if (matchBuildFlag(arg_text)) |bld_flag| {
+                    switch (bld_flag) {
+                        .explain, .format => break :blk_bld false,
+                    }
+                }
+                break :blk_bld false;
+            }) {} else if (selected_subcommand == .fmt and blk_fmt: {
                 if (matchFmtFlag(arg_text)) |fmt_flag| {
                     switch (fmt_flag) {
                         .check => is_check_only = true,
@@ -7750,7 +10436,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                             allow_unsafe_fixes = true;
                         },
                         .unsafe_fixes => has_unsafe_fixes_flag = true,
-                        .disable, .only => break :blk_chk false,
+                        .disable, .explain, .fix_code, .format, .only => break :blk_chk false,
                     }
                     break :blk_chk true;
                 }
@@ -7987,7 +10673,10 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                             is_sim_mode = true;
                         },
                         .update_snapshots => is_update_snapshots = true,
+                        .explain,
                         .filter,
+                        .format,
+                        .fuzz_input,
                         .fuzz_max_len,
                         .fuzz_runs,
                         .fuzz_shrink_time,
@@ -8027,29 +10716,38 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |pat_str| {
                     bench_filter = pat_str;
                 }
-            } else if (selected_subcommand == .bench and try tryExtractStringFlagValue(
-                raw_args,
-                &arg_idx,
-                "--format",
-                "",
-                "missing report format for `--format`; expected `table`, `json`, or `csv`",
-                "help: pass `--format=table`, `--format=json`, or `--format=csv`",
-                sink,
-                &extracted_str,
-            )) {
-                if (extracted_str) |raw_bfmt| {
-                    if (BenchReportFormat.parse(raw_bfmt)) |parsed_bfmt| {
+            } else if (selected_subcommand == .bench and std.mem.startsWith(u8, arg_text, "--format=")) {
+                const raw_bfmt = arg_text["--format=".len..];
+                if (BenchReportFormat.parse(raw_bfmt)) |parsed_bfmt| {
+                    bench_format = parsed_bfmt;
+                } else {
+                    try emitInvalidCliFormatDiagnostic(
+                        sink,
+                        raw_bfmt,
+                        "`table`, `json`, or `csv`",
+                        "help: pass `--format=table`, `--format=json`, or `--format=csv`",
+                    );
+                }
+            } else if (selected_subcommand == .bench and std.mem.eql(u8, arg_text, "--format")) {
+                if (arg_idx + 1 >= raw_args.len) {
+                    try emitInvalidCliFormatDiagnostic(
+                        sink,
+                        "",
+                        "`table`, `json`, or `csv`",
+                        "help: pass `--format=table`, `--format=json`, or `--format=csv`",
+                    );
+                } else {
+                    arg_idx += 1;
+                    const next_bfmt = raw_args[arg_idx];
+                    if (BenchReportFormat.parse(next_bfmt)) |parsed_bfmt| {
                         bench_format = parsed_bfmt;
                     } else {
-                        try sink.emit(.{
-                            .code = .e0001_unknown_cli_flag,
-                            .severity = .err,
-                            .message = try std.fmt.allocPrint(
-                                arena_alloc,
-                                "invalid `--format` value `{s}`; expected `table`, `json`, or `csv`",
-                                .{raw_bfmt},
-                            ),
-                        });
+                        try emitInvalidCliFormatDiagnostic(
+                            sink,
+                            next_bfmt,
+                            "`table`, `json`, or `csv`",
+                            "help: pass `--format=table`, `--format=json`, or `--format=csv`",
+                        );
                     }
                 }
             } else if (selected_subcommand == .bench and try tryExtractStringFlagValue(
@@ -8219,7 +10917,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         .check => is_check_only = true,
                         .internal_core => is_internal_core = true,
                         .list => is_upgrade_list = true,
-                        .explain, .rule => break :blk_upg false,
+                        .explain, .format, .max_errors, .rule => break :blk_upg false,
                     }
                     break :blk_upg true;
                 }
@@ -8363,7 +11061,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     try emitInvalidLinkModeDiagnostic(sink, raw_link);
                 }
             } else if (is_compile_sub and std.mem.eql(u8, arg_text, "--link")) {
-                if (arg_idx + 1 >= raw_args.len) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing linkage mode for `--link`; expected `auto`, `static`, or `dynamic`",
@@ -8385,7 +11083,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     try emitInvalidOutputFormatDiagnostic(sink, raw_fmt);
                 }
             } else if (is_compile_sub and std.mem.eql(u8, arg_text, "--ofmt")) {
-                if (arg_idx + 1 >= raw_args.len) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing backend format for `--ofmt`; expected `c` or `llvm`",
@@ -8421,7 +11119,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     sink,
                 );
             } else if (is_compile_or_translate and std.mem.eql(u8, arg_text, "--target")) {
-                if (arg_idx + 1 >= raw_args.len) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing target triple for `--target`",
@@ -8443,7 +11141,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     try emitInvalidComptimeLimitDiagnostic(sink, raw_val);
                 }
             } else if (is_compile_sub and std.mem.eql(u8, arg_text, "--comptime-limit")) {
-                if (arg_idx + 1 >= raw_args.len) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing step count for `--comptime-limit`; expected positive integer",
@@ -8466,7 +11164,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     try emitInvalidColorValueDiagnostic(sink, raw_val);
                 }
             } else if (std.mem.eql(u8, arg_text, "--color")) {
-                if (arg_idx + 1 >= raw_args.len) {
+                if (arg_idx + 1 >= raw_args.len or isFormatFlagToken(raw_args[arg_idx + 1])) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing value for `--color`; expected `auto`, `always`, or `never`",
@@ -8490,17 +11188,102 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
         if (selected_subcommand == null) {
             if (SubcommandId.fromName(arg_text)) |sub_id| {
                 selected_subcommand = sub_id;
+                if (pre_subcommand_format_flag) |pre_fmt_flag| {
+                    if (sub_id == .doc) {
+                        if (diag_format == .json) {
+                            try raw_subcommand_args_list.append(arena_alloc, "--format=json");
+                        } else if (diag_format == .pretty) {
+                            try raw_subcommand_args_list.append(arena_alloc, "--format=pretty");
+                        } else {
+                            try emitInvalidCliFormatDiagnostic(
+                                sink,
+                                diag_format.asStr(),
+                                "`pretty`, `md`, or `json`",
+                                "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
+                            );
+                            diag_format = .pretty;
+                        }
+                    } else if (sub_id == .bench) {
+                        if (diag_format == .json) {
+                            bench_format = .json;
+                            diag_format = .pretty;
+                        } else {
+                            try emitInvalidCliFormatDiagnostic(
+                                sink,
+                                diag_format.asStr(),
+                                "`table`, `json`, or `csv`",
+                                "help: pass `--format=table`, `--format=json`, or `--format=csv`",
+                            );
+                            diag_format = .pretty;
+                        }
+                    } else if (sub_id != .build and sub_id != .check and sub_id != .@"test" and sub_id != .upgrade) {
+                        try emitUnknownFlagDiagnostic(sink, pre_fmt_flag, sub_id);
+                    }
+                }
             } else if (std.mem.endsWith(u8, arg_text, ".cx")) {
                 selected_subcommand = .run;
                 is_direct_script_invocation = true;
                 try positional_list.append(arena_alloc, arg_text);
+                if (pre_subcommand_format_flag) |pre_fmt_flag| {
+                    try emitUnknownFlagDiagnostic(sink, pre_fmt_flag, .run);
+                }
             } else {
                 try emitUnknownSubcommandDiagnostic(sink, arg_text);
             }
         } else {
+            if (selected_subcommand == .doc) {
+                if (doc_has_query_arg) {
+                    try emitMissingCliArgDiagnostic(
+                        sink,
+                        try std.fmt.allocPrint(
+                            arena_alloc,
+                            "unexpected extra positional argument `{s}` for `corex doc`",
+                            .{arg_text},
+                        ),
+                        "help: pass a single `<symbol>` or `<module>` path",
+                    );
+                } else {
+                    doc_has_query_arg = true;
+                }
+                try raw_subcommand_args_list.append(arena_alloc, arg_text);
+            } else if (selected_subcommand == .init) {
+                if (std.mem.trim(u8, arg_text, " \t\r\n").len == 0) {
+                    try emitMissingCliArgDiagnostic(
+                        sink,
+                        "target directory name for `corex init` cannot be empty",
+                        "help: pass a valid package directory name or omit `[name]` to initialize `.`",
+                    );
+                } else if (positional_list.items.len >= 1) {
+                    try emitMissingCliArgDiagnostic(
+                        sink,
+                        try std.fmt.allocPrint(
+                            arena_alloc,
+                            "unexpected extra positional argument `{s}` for `corex init`",
+                            .{arg_text},
+                        ),
+                        "help: usage: `corex init [name] [--agents]`",
+                    );
+                }
+                try raw_subcommand_args_list.append(arena_alloc, arg_text);
+            }
             try positional_list.append(arena_alloc, arg_text);
         }
     }
+
+    if (pre_subcommand_format_flag != null and
+        selected_subcommand == null and
+        !has_help_flag and
+        !has_version_flag and
+        !sink.hasErrors())
+    {
+        try emitMissingCliArgDiagnostic(
+            sink,
+            "missing subcommand for `--format`",
+            "help: pass `check`, `build`, `test`, `upgrade`, or `doc`",
+        );
+    }
+
+    sink.max_errors = diag.resolveEffectiveMaxErrors(max_errors_cli, diag_format);
 
     if (has_unsafe_fixes_flag) {
         if (!is_fix_mode) {
@@ -8516,10 +11299,21 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
     }
 
     if (sink.hasErrors()) {
-        return .{ .color_mode = color_mode, .action = .invalid };
+        return .{
+            .color_mode = color_mode,
+            .diag_format = diag_format,
+            .diag_subcommand = selected_subcommand,
+            .max_errors_cli = max_errors_cli,
+            .action = .invalid,
+        };
     }
     if (has_help_flag) {
-        return .{ .color_mode = color_mode, .action = .{ .show_help = selected_subcommand } };
+        return .{
+            .color_mode = color_mode,
+            .diag_format = diag_format,
+            .diag_subcommand = selected_subcommand,
+            .action = .{ .show_help = selected_subcommand },
+        };
     }
     if (has_version_flag) {
         return .{ .color_mode = color_mode, .action = .show_version };
@@ -8596,6 +11390,14 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             .bench_warmup_ms = bench_warmup_ms,
             .is_bench_quick = is_bench_quick,
             .run_args = forwarded_run_args,
+            .diag_format = diag_format,
+            .diag_subcommand = sub_id,
+            .max_errors_cli = max_errors_cli,
+            .explain_selector = explain_selector,
+            .has_fix_code_filter = has_fix_code_filter,
+            .fix_code_bitset = fix_code_bitset,
+            .fuzz_input_hex = fuzz_input_hex,
+            .raw_subcommand_args = raw_subcommand_args_list.items,
             .action = .{
                 .execute_subcommand = .{
                     .subcommand = sub_id,
@@ -8663,6 +11465,13 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     .bench_save_baseline = bench_save_baseline,
                     .bench_warmup_ms = bench_warmup_ms,
                     .is_bench_quick = is_bench_quick,
+                    .diag_format = diag_format,
+                    .max_errors_cli = max_errors_cli,
+                    .explain_selector = explain_selector,
+                    .has_fix_code_filter = has_fix_code_filter,
+                    .fix_code_bitset = fix_code_bitset,
+                    .fuzz_input_hex = fuzz_input_hex,
+                    .raw_subcommand_args = raw_subcommand_args_list.items,
                 },
             },
         };
@@ -8740,7 +11549,22 @@ pub fn renderSubcommandHelp(
     );
     try writer.writeByte('\n');
 
-    if (subcommand == .check) {
+    if (subcommand == .build) {
+        try style_config.writeStyled(writer, .bold, "Build Options:");
+        try writer.writeByte('\n');
+        for (BUILD_FLAGS) |bld_desc| {
+            try renderOptionLine(
+                writer,
+                style_config,
+                null,
+                bld_desc.long_flag,
+                bld_desc.value_suffix,
+                34,
+                bld_desc.summary,
+            );
+        }
+        try writer.writeByte('\n');
+    } else if (subcommand == .check) {
         try style_config.writeStyled(writer, .bold, "Check Options:");
         try writer.writeByte('\n');
         for (CHECK_FLAGS) |chk_desc| {
@@ -8847,6 +11671,36 @@ pub fn renderSubcommandHelp(
             );
         }
         try writer.writeByte('\n');
+    } else if (subcommand == .doc) {
+        try style_config.writeStyled(writer, .bold, "Doc Options:");
+        try writer.writeByte('\n');
+        for (DOC_FLAGS) |doc_desc| {
+            try renderOptionLine(
+                writer,
+                style_config,
+                doc_desc.short_flag,
+                doc_desc.long_flag,
+                doc_desc.value_suffix,
+                30,
+                doc_desc.summary,
+            );
+        }
+        try writer.writeByte('\n');
+    } else if (subcommand == .init) {
+        try style_config.writeStyled(writer, .bold, "Init Options:");
+        try writer.writeByte('\n');
+        for (INIT_FLAGS) |init_desc| {
+            try renderOptionLine(
+                writer,
+                style_config,
+                null,
+                init_desc.long_flag,
+                init_desc.value_suffix,
+                22,
+                init_desc.summary,
+            );
+        }
+        try writer.writeByte('\n');
     } else if (subcommand == .lsp) {
         try style_config.writeStyled(writer, .bold, "LSP Options:");
         try writer.writeByte('\n');
@@ -8910,9 +11764,30 @@ pub fn runCli(
         .is_color_enabled = style.isColorEnabled(parsed_cmd.color_mode, io, std.Io.File.stderr(), environ_map),
     };
 
+    const eff_max_errors = diag.resolveEffectiveMaxErrors(parsed_cmd.max_errors_cli, parsed_cmd.diag_format);
+    sink.max_errors = eff_max_errors;
+    const outer_diag_renderer = DiagnosticRenderer.init(&source_map, &interner, stderr_style);
+
     switch (parsed_cmd.action) {
         .invalid => {
-            try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
+            if (parsed_cmd.diag_format.isMachineFormat()) {
+                var invalid_collector = MachineOutputCollector.init(
+                    allocator,
+                    io,
+                    parsed_cmd.diag_format,
+                    if (parsed_cmd.diag_subcommand) |sub_id| sub_id.asName() else "check",
+                    stdout_writer,
+                    &source_map,
+                    &interner,
+                    eff_max_errors,
+                    null,
+                );
+                defer invalid_collector.deinit();
+                try invalid_collector.emitOuterSinkIncremental(&sink, &source_map, &interner);
+                try invalid_collector.finish(io, true);
+            } else {
+                try outer_diag_renderer.renderAll(stderr_writer, &sink);
+            }
             return 1;
         },
         .show_help => |sub_opt| {
@@ -8928,6 +11803,60 @@ pub fn runCli(
             return 0;
         },
         .execute_subcommand => |exec_info| {
+            // [1] Fast `< 5 ms` dispatch for `corex doc` and `corex init`:
+            if (exec_info.subcommand == .doc) {
+                return doc_engine.runDocCommand(
+                    allocator,
+                    io,
+                    environ_map,
+                    exec_info.raw_subcommand_args,
+                    COREX_VERSION,
+                    stdout_style,
+                    stderr_style,
+                    stdout_writer,
+                    stderr_writer,
+                );
+            }
+            if (exec_info.subcommand == .init) {
+                return init_scaffold.runInitCommand(
+                    allocator,
+                    io,
+                    exec_info.raw_subcommand_args,
+                    stdout_style,
+                    stderr_style,
+                    stdout_writer,
+                    stderr_writer,
+                );
+            }
+
+            // [2] Zero-daemon `< 2 ms` `--explain=<code_or_slug>` card lookup on `build`, `check`, and `test`:
+            if (exec_info.explain_selector) |sel_str| {
+                if (explain_cards.resolveExplainSelector(sel_str)) |diag_code| {
+                    try explain_cards.renderExplainCard(stdout_writer, diag_code, exec_info.diag_format, stdout_style);
+                    return 0;
+                }
+                try explain_cards.emitUnknownExplainSelectorDiagnostic(&sink, sel_str);
+                if (exec_info.diag_format.isMachineFormat()) {
+                    var exp_err_col = MachineOutputCollector.init(
+                        allocator,
+                        io,
+                        exec_info.diag_format,
+                        exec_info.subcommand.asName(),
+                        stdout_writer,
+                        &source_map,
+                        &interner,
+                        eff_max_errors,
+                        null,
+                    );
+                    defer exp_err_col.deinit();
+                    try exp_err_col.emitOuterSinkIncremental(&sink, &source_map, &interner);
+                    try exp_err_col.finish(io, true);
+                } else {
+                    try outer_diag_renderer.renderAll(stderr_writer, &sink);
+                }
+                return 1;
+            }
+
             if (exec_info.subcommand == .bench and
                 exec_info.positional_args.len == 0 and
                 exec_info.manifest_path == null)
@@ -8974,7 +11903,7 @@ pub fn runCli(
                         ),
                         .notes = &.{"help: run `corex lsp` or `corex lsp --stdio` without positional arguments"},
                     });
-                    try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
+                    try outer_diag_renderer.renderAll(stderr_writer, &sink);
                     return 1;
                 }
                 return lsp_server.runServerStdio(allocator, io, environ_map, .{
@@ -8982,7 +11911,25 @@ pub fn runCli(
                 });
             }
             if (exec_info.subcommand == .upgrade) {
-                return executeUpgradeSubcommand(
+                const is_upg_explain_or_list = exec_info.is_upgrade_list or exec_info.upgrade_explain_rule != null;
+                var upg_collector_inst: ?MachineOutputCollector =
+                    if (!is_upg_explain_or_list and exec_info.diag_format.isMachineFormat())
+                        MachineOutputCollector.init(
+                            allocator,
+                            io,
+                            exec_info.diag_format,
+                            "upgrade",
+                            stdout_writer,
+                            &source_map,
+                            &interner,
+                            eff_max_errors,
+                            null,
+                        )
+                    else
+                        null;
+                defer if (upg_collector_inst) |*col_ptr| col_ptr.deinit();
+
+                const upg_rc = try executeUpgradeSubcommand(
                     allocator,
                     io,
                     environ_map,
@@ -8994,7 +11941,29 @@ pub fn runCli(
                     stderr_style,
                     stdout_writer,
                     stderr_writer,
+                    if (upg_collector_inst != null) &upg_collector_inst.? else null,
+                    eff_max_errors,
                 );
+                if (upg_collector_inst) |*col_ptr| {
+                    try col_ptr.emitOuterSinkIncremental(&sink, &source_map, &interner);
+                    try col_ptr.finish(io, upg_rc != 0);
+                } else if (upg_rc != 0 and is_upg_explain_or_list and exec_info.diag_format.isMachineFormat()) {
+                    var exp_upg_col = MachineOutputCollector.init(
+                        allocator,
+                        io,
+                        exec_info.diag_format,
+                        "upgrade",
+                        stdout_writer,
+                        &source_map,
+                        &interner,
+                        eff_max_errors,
+                        null,
+                    );
+                    defer exp_upg_col.deinit();
+                    try exp_upg_col.emitOuterSinkIncremental(&sink, &source_map, &interner);
+                    try exp_upg_col.finish(io, true);
+                }
+                return upg_rc;
             }
             if (exec_info.subcommand == .fmt) {
                 var fmt_bundle_opt: ?pkg_manifest.WorkspaceManifestBundle = null;
@@ -9297,9 +12266,52 @@ pub fn runCli(
                 }
             }
 
+            var collector_inst: ?MachineOutputCollector = if (effective_exec_info.diag_format.isMachineFormat())
+                MachineOutputCollector.init(
+                    allocator,
+                    io,
+                    effective_exec_info.diag_format,
+                    effective_exec_info.subcommand.asName(),
+                    stdout_writer,
+                    &source_map,
+                    &interner,
+                    eff_max_errors,
+                    effective_exec_info.sim_seed,
+                )
+            else
+                null;
+            defer if (collector_inst) |*col_ptr| col_ptr.deinit();
+            const collector_opt: ?*MachineOutputCollector = if (collector_inst != null) &collector_inst.? else null;
+
+            const finishWithExit = struct {
+                fn done(
+                    col_ptr_opt: ?*MachineOutputCollector,
+                    io_h: std.Io,
+                    outer_sink: *const DiagnosticSink,
+                    smap: *vfs.VfsSourceMap,
+                    str_int: *const mem.StringInterner,
+                    rc: u8,
+                ) !u8 {
+                    if (col_ptr_opt) |col_ptr| {
+                        try col_ptr.emitOuterSinkIncremental(outer_sink, smap, str_int);
+                        try col_ptr.finish(io_h, rc != 0);
+                    }
+                    return rc;
+                }
+            }.done;
+
             if (try rejectForbiddenUpdateSnapshots(&sink, effective_exec_info, environ_map, false)) {
-                try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
-                return 1;
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    &source_map,
+                    &interner,
+                    outer_diag_renderer,
+                    stderr_writer,
+                    &sink,
+                    eff_max_errors,
+                );
+                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
             }
 
             if (try tryExecutePackageOrScriptMode(
@@ -9315,8 +12327,10 @@ pub fn runCli(
                 stderr_style,
                 stdout_writer,
                 stderr_writer,
+                collector_opt,
+                eff_max_errors,
             )) |pkg_exit_code| {
-                return pkg_exit_code;
+                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, pkg_exit_code);
             }
 
             var expanded_paths: std.ArrayListUnmanaged([]u8) = .empty;
@@ -9337,8 +12351,17 @@ pub fn runCli(
                         "no `corex.toml` manifest or `.cx` source files found in current directory",
                         "help: pass a `.cx` source file, `corex.toml` manifest, or directory",
                     );
-                    try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
-                    return 1;
+                    try flushOuterCliSink(
+                        allocator,
+                        collector_opt,
+                        &source_map,
+                        &interner,
+                        outer_diag_renderer,
+                        stderr_writer,
+                        &sink,
+                        eff_max_errors,
+                    );
+                    return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                 }
             } else {
                 for (input_positional) |raw_arg| {
@@ -9380,8 +12403,17 @@ pub fn runCli(
                 try cx_file_paths.append(allocator, file_arg);
             }
             if (sink.hasErrors()) {
-                try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
-                return 1;
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    &source_map,
+                    &interner,
+                    outer_diag_renderer,
+                    stderr_writer,
+                    &sink,
+                    eff_max_errors,
+                );
+                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
             }
             if (cx_file_ids.items.len == 0) {
                 try emitMissingCliArgDiagnostic(
@@ -9389,11 +12421,24 @@ pub fn runCli(
                     "no `.cx` source files found in specified target",
                     "help: pass a `.cx` source file or a directory containing `.cx` modules",
                 );
-                try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
-                return 1;
+                try flushOuterCliSink(
+                    allocator,
+                    collector_opt,
+                    &source_map,
+                    &interner,
+                    outer_diag_renderer,
+                    stderr_writer,
+                    &sink,
+                    eff_max_errors,
+                );
+                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
             }
 
             if (isCompileSubcommand(effective_exec_info.subcommand) and cx_file_ids.items.len > 0) {
+                const standalone_stem = std.fs.path.stem(cx_file_paths.items[0]);
+                if (collector_opt) |col_ptr| {
+                    try col_ptr.setMetadata(standalone_stem, embed_sandbox_root, null);
+                }
                 if (effective_exec_info.subcommand == .check) {
                     _ = try pkg_manifest.checkStrayToolConfigDotfiles(
                         io,
@@ -9402,15 +12447,22 @@ pub fn runCli(
                         &sink,
                     );
                     if (sink.hasErrors()) {
-                        try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(
+                        try flushOuterCliSink(
+                            allocator,
+                            collector_opt,
+                            &source_map,
+                            &interner,
+                            outer_diag_renderer,
                             stderr_writer,
                             &sink,
+                            eff_max_errors,
                         );
-                        return 1;
+                        return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                     }
                 }
                 var db = try query_db.CompilerDb.init(allocator);
                 defer db.deinit();
+                db.setMaxErrors(eff_max_errors);
                 db.setVfsSourceMap(&source_map);
                 db.setSastStrict(effective_exec_info.is_sast_strict);
                 if (effective_exec_info.is_internal_core) {
@@ -9473,7 +12525,7 @@ pub fn runCli(
                 }
                 try db.setExplicitLintTargetFiles(explicit_lint_files.items);
 
-                const check_fix_report: ?check_audit.CheckFixReport =
+                var check_fix_report: ?check_audit.CheckFixReport =
                     if (effective_exec_info.subcommand == .check and effective_exec_info.is_fix_mode)
                         try check_audit.applyCheckFixesOnDb(allocator, &db, .{
                             .io = io,
@@ -9481,9 +12533,26 @@ pub fn runCli(
                             .is_writing_to_disk = true,
                             .allow_unsafe_fixes = effective_exec_info.allow_unsafe_fixes,
                             .candidate_files = explicit_lint_files.items,
+                            .fix_code_bitset = if (effective_exec_info.has_fix_code_filter)
+                                effective_exec_info.fix_code_bitset
+                            else
+                                null,
+                            .collect_applied_audit_diags = collector_opt != null,
                         })
                     else
                         null;
+                defer if (check_fix_report) |*fix_rep_mut| fix_rep_mut.deinit(allocator);
+                if (collector_opt) |col_ptr| {
+                    if (check_fix_report) |fix_rep| {
+                        try col_ptr.emitFixedAuditDiags(
+                            fix_rep.applied_audit_diags.items,
+                            fix_rep.pre_fix_snapshots,
+                            &source_map,
+                            &db.interner,
+                            fix_rep.applied_fix_count,
+                        );
+                    }
+                }
 
                 const diag_renderer = DiagnosticRenderer.init(&source_map, &interner, stderr_style);
                 const mod_diag = try verifyAndRenderModuleDiagnosticsWithWarnings(
@@ -9493,23 +12562,27 @@ pub fn runCli(
                     diag_renderer,
                     stderr_writer,
                     effective_exec_info.subcommand == .check,
+                    collector_opt,
+                    eff_max_errors,
                 );
                 if (mod_diag.has_errors and
                     !(effective_exec_info.subcommand == .check and
                         (effective_exec_info.is_check_caps or effective_exec_info.is_explain_caps)))
                 {
-                    return 1;
+                    return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                 }
 
                 switch (effective_exec_info.subcommand) {
                     .check => {
-                        const standalone_stem = std.fs.path.stem(cx_file_paths.items[0]);
                         var has_caps_escalation = false;
                         if (effective_exec_info.is_check_caps) {
+                            var scratch_caps = std.Io.Writer.Allocating.init(allocator);
+                            defer scratch_caps.deinit();
+                            const caps_writer = if (collector_opt != null) &scratch_caps.writer else stdout_writer;
                             const audit_rep = try check_audit.renderCapabilityAuditTable(
                                 allocator,
                                 &db,
-                                stdout_writer,
+                                caps_writer,
                                 .{
                                     .style_config = stdout_style,
                                     .standalone_files = cx_file_ids.items,
@@ -9520,12 +12593,15 @@ pub fn runCli(
                             if (audit_rep.has_escalation) has_caps_escalation = true;
                         }
                         if (effective_exec_info.is_explain_caps) {
-                            var explain_sink = DiagnosticSink.init(allocator);
+                            var explain_sink = DiagnosticSink.initWithLimit(allocator, eff_max_errors);
                             defer explain_sink.deinit();
+                            var scratch_exp = std.Io.Writer.Allocating.init(allocator);
+                            defer scratch_exp.deinit();
+                            const exp_writer = if (collector_opt != null) &scratch_exp.writer else stdout_writer;
                             const exp_rep = try check_audit.renderExplainCapsReport(
                                 allocator,
                                 &db,
-                                stdout_writer,
+                                exp_writer,
                                 &explain_sink,
                                 .{
                                     .style_config = stdout_style,
@@ -9536,19 +12612,39 @@ pub fn runCli(
                                     .target_cap_arg = effective_exec_info.explain_caps_cap,
                                 },
                             );
-                            if (explain_sink.diagnostics.items.len > 0) {
-                                try diag_renderer.renderAll(stderr_writer, &explain_sink);
+                            if (explain_sink.diagnostics.items.len > 0 or explain_sink.truncated_error_count > 0) {
+                                var exp_pretty_errs: u32 = 0;
+                                try renderOrCollectSinkCapped(
+                                    allocator,
+                                    collector_opt,
+                                    &source_map,
+                                    &db.interner,
+                                    diag_renderer,
+                                    stderr_writer,
+                                    &explain_sink,
+                                    &exp_pretty_errs,
+                                    eff_max_errors,
+                                );
                             }
-                            if (exp_rep.has_cli_error or explain_sink.hasErrors()) return 1;
+                            if (exp_rep.has_cli_error or explain_sink.hasErrors()) {
+                                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
+                            }
                         }
-                        if (mod_diag.has_errors or has_caps_escalation) return 1;
+                        if (mod_diag.has_errors or has_caps_escalation) {
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
+                        }
                         if (effective_exec_info.is_deny_warnings and mod_diag.warning_count > 0) {
-                            try check_audit.renderDenyWarningsSummary(
-                                stderr_style,
-                                stderr_writer,
-                                mod_diag.warning_count,
-                            );
-                            return 1;
+                            if (collector_opt == null) {
+                                try check_audit.renderDenyWarningsSummary(
+                                    stderr_style,
+                                    stderr_writer,
+                                    mod_diag.warning_count,
+                                );
+                            }
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
+                        }
+                        if (collector_opt != null) {
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 0);
                         }
                         if (check_fix_report) |fix_rep| {
                             if (!effective_exec_info.is_check_caps and !effective_exec_info.is_explain_caps) {
@@ -9632,12 +12728,18 @@ pub fn runCli(
                                     &sink,
                                     diag_renderer,
                                     stderr_writer,
+                                    collector_opt,
+                                    eff_max_errors,
                                 );
-                                return 1;
+                                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                             },
                         };
                         defer build_art.deinit(allocator);
 
+                        if (collector_opt) |col_ptr| {
+                            try col_ptr.recordArtifact(final_out_path, active_target.asTripleStr());
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 0);
+                        }
                         try stdout_style.writeStatusHeader(
                             stdout_writer,
                             .success,
@@ -9659,8 +12761,17 @@ pub fn runCli(
                                 .message = "cannot execute cross-compiled target directly via `corex run`",
                                 .notes = &.{"help: use `corex build --target=<triple>` to emit a cross-target binary"},
                             });
-                            try diag_renderer.renderAll(stderr_writer, &sink);
-                            return 1;
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                &source_map,
+                                &interner,
+                                diag_renderer,
+                                stderr_writer,
+                                &sink,
+                                eff_max_errors,
+                            );
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                         }
 
                         const scratch_dir = try std.fmt.allocPrint(
@@ -9717,8 +12828,10 @@ pub fn runCli(
                                     &sink,
                                     diag_renderer,
                                     stderr_writer,
+                                    collector_opt,
+                                    eff_max_errors,
                                 );
-                                return 1;
+                                return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                             },
                         };
                         defer run_art.deinit(allocator);
@@ -9749,8 +12862,17 @@ pub fn runCli(
                                 .severity = .err,
                                 .message = "failed to spawn compiled CoreX executable",
                             });
-                            try diag_renderer.renderAll(stderr_writer, &sink);
-                            return 1;
+                            try flushOuterCliSink(
+                                allocator,
+                                collector_opt,
+                                &source_map,
+                                &interner,
+                                diag_renderer,
+                                stderr_writer,
+                                &sink,
+                                eff_max_errors,
+                            );
+                            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 1);
                         };
                         defer allocator.free(child_res.stdout);
                         defer allocator.free(child_res.stderr);
@@ -9763,7 +12885,7 @@ pub fn runCli(
                         };
                     },
                     .@"test", .bench => {
-                        return try executeCxTestOrBenchSuite(
+                        const suite_rc = try executeCxTestOrBenchSuite(
                             allocator,
                             io,
                             environ_map,
@@ -9773,7 +12895,7 @@ pub fn runCli(
                             effective_exec_info,
                             cx_file_ids.items,
                             explicit_lint_files.items,
-                            std.fs.path.stem(cx_file_paths.items[0]),
+                            standalone_stem,
                             embed_sandbox_root,
                             effective_exec_info.extra_libs,
                             areAllCoreKernelTargetPaths(cx_file_paths.items),
@@ -9781,12 +12903,15 @@ pub fn runCli(
                             stdout_style,
                             stdout_writer,
                             stderr_writer,
+                            collector_opt,
+                            eff_max_errors,
                         );
+                        return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, suite_rc);
                     },
                     else => {},
                 }
             }
-            return 0;
+            return try finishWithExit(collector_opt, io, &sink, &source_map, &interner, 0);
         },
     }
 }
@@ -9794,7 +12919,8 @@ pub fn runCli(
 // ---------------------------------------- MAIN -----------------------------------------
 
 comptime {
-    std.debug.assert(SUBCOMMANDS.len == 9);
+    @setEvalBranchQuota(10_000);
+    std.debug.assert(SUBCOMMANDS.len == 11);
     std.debug.assert(CLI_SUBCOMMANDS.len == SUBCOMMANDS.len);
     std.debug.assert(SUBCOMMAND_NAME_MAP.keys().len == SUBCOMMANDS.len);
     for (SUBCOMMANDS, 0..) |descriptor, i| {
@@ -9807,6 +12933,20 @@ comptime {
     for (GLOBAL_FLAGS, 0..) |flag_desc, i| {
         std.debug.assert(@backingInt(flag_desc.id) == i);
     }
+    std.debug.assert(BUILD_FLAGS.len == 2);
+    for (BUILD_FLAGS, 0..) |bld_desc, i| {
+        std.debug.assert(@backingInt(bld_desc.id) == i);
+        if (i > 0) {
+            std.debug.assert(std.mem.order(u8, BUILD_FLAGS[i - 1].long_flag, bld_desc.long_flag) == .lt);
+        }
+    }
+    std.debug.assert(DOC_FLAGS.len == 7);
+    for (DOC_FLAGS, 0..) |doc_desc, i| {
+        std.debug.assert(@backingInt(doc_desc.id) == i);
+        if (i > 0) {
+            std.debug.assert(std.mem.order(u8, DOC_FLAGS[i - 1].long_flag, doc_desc.long_flag) == .lt);
+        }
+    }
     std.debug.assert(FMT_FLAGS.len == 3);
     for (FMT_FLAGS, 0..) |fmt_desc, i| {
         std.debug.assert(@backingInt(fmt_desc.id) == i);
@@ -9814,14 +12954,21 @@ comptime {
             std.debug.assert(std.mem.order(u8, FMT_FLAGS[i - 1].long_flag, fmt_desc.long_flag) == .lt);
         }
     }
-    std.debug.assert(CHECK_FLAGS.len == 8);
+    std.debug.assert(INIT_FLAGS.len == 1);
+    for (INIT_FLAGS, 0..) |init_desc, i| {
+        std.debug.assert(@backingInt(init_desc.id) == i);
+        if (i > 0) {
+            std.debug.assert(std.mem.order(u8, INIT_FLAGS[i - 1].long_flag, init_desc.long_flag) == .lt);
+        }
+    }
+    std.debug.assert(CHECK_FLAGS.len == 11);
     for (CHECK_FLAGS, 0..) |chk_desc, i| {
         std.debug.assert(@backingInt(chk_desc.id) == i);
         if (i > 0) {
             std.debug.assert(std.mem.order(u8, CHECK_FLAGS[i - 1].long_flag, chk_desc.long_flag) == .lt);
         }
     }
-    std.debug.assert(UPGRADE_FLAGS.len == 6);
+    std.debug.assert(UPGRADE_FLAGS.len == 8);
     for (UPGRADE_FLAGS, 0..) |upg_desc, i| {
         std.debug.assert(@backingInt(upg_desc.id) == i);
         if (i > 0) {
@@ -9835,7 +12982,7 @@ comptime {
             std.debug.assert(std.mem.order(u8, LSP_FLAGS[i - 1].long_flag, lsp_desc.long_flag) == .lt);
         }
     }
-    std.debug.assert(TEST_FLAGS.len == 13);
+    std.debug.assert(TEST_FLAGS.len == 16);
     for (TEST_FLAGS, 0..) |tst_desc, i| {
         std.debug.assert(@backingInt(tst_desc.id) == i);
         if (i > 0) {
@@ -9856,7 +13003,7 @@ comptime {
             std.debug.assert(std.mem.order(u8, TRANSLATE_C_FLAGS[i - 1].long_flag, tc_desc.long_flag) == .lt);
         }
     }
-    std.debug.assert(COMPILE_FLAGS.len == 25);
+    std.debug.assert(COMPILE_FLAGS.len == 26);
     for (COMPILE_FLAGS, 0..) |comp_desc, i| {
         std.debug.assert(@backingInt(comp_desc.id) == i);
         if (i > 0) {
@@ -9868,12 +13015,16 @@ comptime {
 }
 
 test "test_cli_router_subcommands_flags_and_typo_suggestions" {
-    try std.testing.expectEqual(@as(usize, 9), CLI_SUBCOMMANDS.len);
-    try std.testing.expectEqual(@as(usize, 8), CHECK_FLAGS.len);
-    try std.testing.expectEqual(@as(usize, 6), UPGRADE_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 11), CLI_SUBCOMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 2), BUILD_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 11), CHECK_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 7), DOC_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 1), INIT_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 8), UPGRADE_FLAGS.len);
     try std.testing.expectEqual(@as(usize, 2), LSP_FLAGS.len);
     try std.testing.expectEqual(@as(usize, 5), TRANSLATE_C_FLAGS.len);
-    try std.testing.expectEqual(@as(usize, 25), COMPILE_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 16), TEST_FLAGS.len);
+    try std.testing.expectEqual(@as(usize, 26), COMPILE_FLAGS.len);
     try std.testing.expectEqualStrings("build", suggestSubcommand("biuld").?);
     try std.testing.expectEqualStrings("check", suggestSubcommand("chck").?);
     try std.testing.expectEqualStrings("translate-c", suggestSubcommand("translate-x").?);
@@ -10060,8 +13211,8 @@ test "test_direct_script_invocation_and_dual_lib_bin_scope" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] Direct `corex script.cx arg1` and `corex --offline script.cx` route to `.run` with 9 canonical subcommands:
-    try std.testing.expectEqual(@as(usize, 9), SUBCOMMANDS.len);
+    // [1] Direct `corex script.cx arg1` and `corex --offline script.cx` route to `.run` with 11 canonical subcommands:
+    try std.testing.expectEqual(@as(usize, 11), SUBCOMMANDS.len);
     {
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();

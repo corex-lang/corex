@@ -36,27 +36,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `stdlib/cx/serde.cx:8891-9016` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
 
-### `SW-008` – First-Class AI-Agent Toolchain, Structured Diagnostics & Zero-Hallucination Context (`Dedicated DR Recommended`)
-
--   **Category:** `Docstring & IDE UX` / `CLI & Agent Ergonomics` (User-Requested Priority – **Dedicated `Deep research` Recommended**)
--   **Problem & Friction:**
-    -   Go and Rust lead AI code-generation benchmarks because Go eliminates syntactic ambiguity while Rust provides a strict, deterministic compiler feedback loop – yet no LLM has CoreX (`.cx`) in its pre-training weights prior to public launch.
-    -   Without compact, machine-readable compiler feedback and zero-token-waste CLI introspection, coding agents must regex-parse ANSI box-drawing diagnostics, read multi-thousand-line `stdlib/cx/*.cx` source files to discover signatures/contracts, or guess Rust/Zig/TS syntax on first attempt.
--   **Candidate CoreX Design(s) (To Synthesize via Dedicated `DR-XX`):**
-    1.  **Token-Minimal Structured Diagnostics & Patching (`corex check --format=json` / `ndjson`):**
-        -   Emit compact, schema-versioned JSON/NDJSON diagnostics (extending the taxonomy hook in `stage0/src/diag/diagnostic.zig:684`) carrying exact UTF-8 byte & 1-based line/col spans, `E0xxx` / `W0xxx/slug` codes, `DR-17` shortest call-chain capability/contract witnesses, and machine-applicable `SuggestedFix` replacement spans (plus single-command targeted application) so agents converge in 1 iteration without regex scraping.
-    2.  **Sub-5 ms CLI API & Contract Introspection (`corex doc <symbol_or_module>`):**
-        -   Allow agents (and humans) to query exact canonical signatures, `/` & `*` parameter zones, `T!E` error-enum variants, `/|` docstrings, and compiler-inferred `@no_alloc` / `@no_panic` / `@no_block` / `@max_stack` / `EffectCapabilityMask` summaries directly from the terminal (e.g., `corex doc cx.col.Map`, `corex doc --signatures cx.fs`) in `< 5 ms` without loading raw implementation bodies into context.
-    3.  **Self-Contained Language & Ownership Spec Embedded in Binary (`corex doc --llm-guide` & `corex init` Agent Rules):**
-        -   Embed a version-exact, ultra-dense (~150–250 line) CoreX v1.0 grammar, MVS ownership (`&`, `&mut`, `own`, `&out`), error-handling (`T!E`, `?`, `catch`, `orelse`, `is`, `:=`), and anti-hallucination delta cheat sheet directly inside the `< 1 MB` `corex` binary (`corex doc --llm-guide`), and optionally wire `corex init` (`Stage L0`) to emit a minimal pointer/rule snippet so any coding agent in any offline workspace writes idiomatic `.cx` on turn 1.
-    4.  **Agent-Native `corex-lang.org` Endpoints (`Stage L2` Post-`v0.0.1`):**
-        -   Generate `/llms.txt`, `/llms-full.txt`, and deterministic `.md` API mirrors (`corex-lang.org/api/cx.fs.md` from `cx-api-docs.json`) alongside human HTML pages for zero-noise agentic browsing.
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (pure CLI/diagnostic renderer, `corex doc`, `corex init`, and `cx-api-docs.json` surfaces).
-    -   **Why a Dedicated `DR` First Pays Off:** A focused `Deep research` report benchmarking how modern coding agents (Claude Code, Antigravity, Codex, Cursor) consume `rustc --message-format=json`, `go doc`, `zig zen`, `oxlint`, MCP/CLI introspection, and `llms.txt` schemas will let us design the highest-signal, lowest-token JSON schema and `--llm-guide` density from first principles before self-hosting the CLI in `Phase 12.7` / `Stage L0`.
--   **Real Call-Site Evidence:**
-    -   Applies to `100%` of agent-assisted CoreX workflows across `stage0/src/diag/{diagnostic,renderer}.zig`, `stage0/src/cli/router.zig` (`Phase 12.7` `compiler/main.cx`), `Stage L0` (`corex init` & `corex doc`), and `Stage L2` (`corex-lang/website`).
-
 ### `SW-028` – `W0404` Unused-Import Tracking Across Inline `test` / `bench` Items When `is_including_tests == false`
 
 -   **Category:** `Syntax Refinement` / `Docstring & IDE UX`
@@ -292,6 +271,96 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   Surfaced during `Phase 11.4b` Stage-5 differential `SW-035` test authoring (`stage0/src/parser.zig:15819`).
 
+### `SW-041` – Auto-Slice Method Receiver Coercion on Fixed-Size Arrays (`[T; N]` → `&[T]` / `&mut [T]`)
+
+-   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Fixed-size arrays `[T; N]` already coerce implicitly to `&[T]` at function parameter boundaries and under `SW-023` `arr[a..b]` range slicing, whereas calling `@no_panic` inherent slice methods such as `.get_copy(idx)`, `.get_range(a, b)`, or `.as_slice()` directly on a `[T; N]` receiver fails (`E0403`) unless authors introduce an intermediate `let view: &[T] = &arr;` binding or write `arr[0..N].get_copy(idx)`.
+-   **Candidate CoreX Design(s):**
+    -   Allow inherent slice method lookup on `[T; N]` receivers to auto-borrow into `&[T]` (or `&mut [T]` on `var` / `&mut [T; N]` places) whenever `[T; N]` has no shadowing fixed-array method of the same name:
+
+        ```cx
+        // Before (stdlib/cx/test.cx:270, 1089, 1146):
+        let digits: &[u8] = &HEX_DIGITS_LOWER;
+        let hi_hex = digits.get_copy((byte_val >> 4_u32) as usize) orelse b'0';
+
+        // After (direct `@no_panic` slice method call on `[u8; 16]`):
+        let hi_hex = HEX_DIGITS_LOWER.get_copy((byte_val >> 4_u32) as usize) orelse b'0';
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` inherent method resolution fallback coercing `[T; N]` receiver to `&[T]` / `&mut [T]`).
+-   **Real Call-Site Evidence:**
+    -   Surfaced in `stdlib/cx/test.cx:270, 1089, 1146` (`HEX_DIGITS_LOWER: [u8; 16]` hex encoder under `--sast-strict` `W0314`) and fixed-array lookup tables across `stdlib/cx/`.
+
+### `SW-042` – Explicit Scoped Early-Drop Helper `mem.drop[T](value: own T, /)` in `core/mem` & `cx/mem`
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   In CoreX MIR drop elaboration (`stage0/src/mir_sast.zig:15838`), an unmoved `own` formal parameter drops at the function's `return` terminator *after* block-level `defer` statements execute. Releasing an `AutoDrop` container (`Vec[u8]`, `String`) *before* a `defer` guard unwinds (e.g., freeing telemetry-exempt fuzz buffers before `defer exit_alloc_exempt();` or releasing buffers before unlocking a mutex) currently requires defining a private no-op sink helper `fn consume(buf: own Vec[u8], /) {}`.
+-   **Candidate CoreX Design(s):**
+    -   Provide canonical `@inline(always) pub fn drop[T](value: own T, /) {}` in `core/mem.cx` (re-exported by `stdlib/cx/mem.cx`) for explicit, self-documenting MVS early drops:
+
+        ```cx
+        // Before (stdlib/cx/test.cx:1080-1095, 1 private helper + 12 call sites):
+        fn consume_exempt_fuzz_bytes_inner(buf: own Vec[u8], /) { _ = buf.len(); }
+        fn drop_exempt_fuzz_bytes(buf: own Vec[u8], /) {
+            enter_alloc_exempt();
+            defer exit_alloc_exempt();
+            consume_exempt_fuzz_bytes_inner(own buf);
+        }
+
+        // After:
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        mem.drop(own buf);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` generic 1-line function in `core/mem.cx`; `@linear` types remain statically rejected from `mem.drop` unless `T` satisfies `AutoDrop`/`Copy`, preserving `@linear` non-droppability).
+-   **Real Call-Site Evidence:**
+    -   `stdlib/cx/test.cx:1080-1095` (`1` sink helper + `12` early-drop call sites across `run_fuzz_bytes`, `run_fuzz_bytes_fallible`, `run_prop_test`, and `run_prop_test_fallible`).
+
+### `SW-043` – Parameter-Order & By-Value Scalar Symmetry Across `cx/test` `assert_eq` / `assert_str_eq` / `assert_approx_eq`
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Live `Phase 11.4d` dogfooding of `corex doc --signatures cx/test` highlighted two minor asymmetries across `stdlib/cx/test.cx:2235-2355`:
+        1.  `assert_eq[T: Equatable & Debug](left: &T, right: &T, /)` requires explicit `&` borrows on both operands even for trivial `Copy` scalars (`assert_eq(&count_units[SaveError](), &1_u32);`), whereas `assert_str_eq(expected: str, actual: str)` and `assert_approx_eq[T: Float](actual: T, expected: T)` take values directly.
+        2.  Parameter naming flips between `(left, right)`, `(expected, actual)` (`assert_str_eq`, `assert_bytes_eq`), and `(actual, expected)` (`assert_approx_eq`).
+-   **Candidate CoreX Design(s):**
+    -   Standardize parameter naming across `cx/test` assertions (`(left, right)` on symmetric equality assertions and consistent `(actual, expected)` or `(expected, actual)` on asymmetric assertions) and evaluate whether `assert_eq` should accept `Copy` values or leverage universal `&T` call-site auto-ref solely on assertion helpers.
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/test.cx` signature/docstring refinement).
+-   **Real Call-Site Evidence:**
+    -   `stdlib/cx/test.cx:2235, 2261, 2286, 2305, 2345` and `tests/unit/phase114d_cli_doc_ndjson_test.zig:1476-1525`.
+
+### `SW-044` – Canonical `@no_alloc @no_panic` Hexadecimal Byte-Slice Encoding & Decoding in `cx/str`
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Hexadecimal lookup tables and nibble encoders/decoders (`0x`-prefixed or raw) are currently hand-rolled `11` separate times across `stdlib/cx/` (`decode_hex_nibble`, `decode_fuzz_input_hex_bytes`, `push_hex_byte_upper`, `append_u64_hex_0x_upper`, `append_bytes_hex_lower` in `stdlib/cx/test.cx`; corpus hex naming in `stdlib/cx/test/fuzz.cx`; and `\uXXXX` hex parsers in `stdlib/cx/serde/json.cx`), and will recur heavily across `Phase 12` `compiler/*.cx` (`BLAKE3` `.cxi`/`.cxd` digests, `SemanticTokensCache` `resultId`s, C99/LLVM escapes, and `--fuzz-input` parsing).
+-   **Candidate CoreX Design(s):**
+    -   Pair `SW-030` (`u8.decode_hex_nibble(self): u8?`) with `@no_alloc @no_panic` `cx/str.encode_hex_into(bytes: &[u8], dst: &mut [u8], /, *, upper: bool = false): str?` and `cx/str.decode_hex_into(hex_text: str, dst: &mut [u8], /): usize?`, plus allocating `cx/str.encode_hex` / `cx/str.decode_hex` convenience helpers:
+
+        ```cx
+        // Before (stdlib/cx/test.cx:1004-1063, 60 LOC of manual trimming + 0x stripping + nibble decoding):
+        fn decode_hex_nibble(ch_byte: u8, /): u8? { … }
+        fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? { … }
+
+        // After (4 LOC):
+        fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? {
+            let trimmed = hex_text.trim();
+            let body = trimmed.strip_prefix("0x", ignore_ascii_case: true) orelse trimmed;
+            return if body.len() <= MAX_FUZZ_REPLAY_HEX_CHARS => cx.str.decode_hex(body).ok() else .None;
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/str.cx` helpers, tree-shaken when unused).
+-   **Real Call-Site Evidence:**
+    -   `11` duplicate hex codecs across `3` modules (`stdlib/cx/test.cx:269, 844, 1004, 1017, 1097, 1109, 1129`; `stdlib/cx/test/fuzz.cx:1369-1373`; `stdlib/cx/serde/json.cx:288, 620, 1567-1568`).
+
 ---
 
 ## 3. Decided & Rejected Ledger
@@ -304,6 +373,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
 | `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery + `UR-26-03` trailing-semicolon cleanup). |
 | `SW-007` | Safe borrow-propagating `match` ergonomics on `&Enum` & `@repr(C)` tagged unions | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: transparent `match &Enum` outer deref with explicit `&x` / `&mut x` payload borrows and `E0446` diagnostics across native and `@repr(C)` tagged enums). |
+| `SW-008` | First-class AI-agent toolchain, token-minimal NDJSON/SARIF diagnostics, `< 5 ms` `corex doc` & embedded `--llm-guide` | Approved & Implemented | `DR-28` `ADR-28A`–`28D` (`Phase 11.4d`: `--format=pretty\|ndjson\|json\|sarif` across `check`/`build`/`test`/`upgrade` (`E0022`), `150–400 B` `Span4` + `DR-17` `wit` + `TransactionalPatcher` `fixes` + `"fixed": true` audit retention, `--fix-code`, `--max-errors`, `<= 250`-token `--explain`, `--fuzz-input=<hex>`, `< 1 ms` `.cxd` / `< 4 ms` CST `corex doc` (`E0021`) with 1-turn inline `T!E` variant expansion & `FnRegionSummary` contracts, `2,623 B` raw-DEFLATE `.rodata` `corex doc --llm-guide` enforced by 5 drift gates, and zero-sprawl `corex init [--agents]`). |
 | `SW-009` | Safe `@no_panic` inherent slice indexing (`get_copy` / `get_range`) & `&[]` empty slice coercion | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: `@no_alloc @no_panic` `[T].get`, `get_mut`, `get_copy`, `get_range`, `get_range_mut` + bidirectional `&[] → &[T]` empty slice coercion). |
 | `SW-010` | Canonical null raw-pointer constructor (`.null` / `(*T).null`) vs. `@default_init[*T]()` | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: contextual `.null` and `(*[mut] T).null` strictly on nullable raw pointers `*T` / `*mut T`, rejecting safe references via `E0449`). |
 | `SW-011` | `@cfg(key != "value")` inequality predicate support | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `!=` inequality in `@cfg` AST/manifest evaluation + `UR-26-03` `corex upgrade` rewrite). |
