@@ -29,6 +29,7 @@ pub const CxdParseError = error{
     LengthMismatch,
     BodyDigestMismatch,
     InvalidEnumDiscriminant,
+    InvalidEnumTag,
     InvalidReservedBytes,
     InvalidUtf8StringSlab,
     StringSpanOutOfBounds,
@@ -690,6 +691,48 @@ pub const CxdView = struct {
     /// Validated UTF-8 string slab (`string_slab_bytes` bytes).
     string_slab: []const u8,
 
+    /// Projects an $O(1)$ `CxdView` over an already-verified 8-byte-aligned `.cxd` buffer (`BoundedMetadataLru` fast path).
+    pub fn fromVerifiedAlignedBytes(aligned_bytes: []align(8) const u8) CxdParseError!CxdView {
+        if (aligned_bytes.len < @sizeOf(CxdHeader)) return error.BufferTooSmall;
+        if (aligned_bytes.len > MAX_CXD_BYTES) return error.BufferTooLarge;
+        if ((@intFromPtr(aligned_bytes.ptr) & 7) != 0) return error.UnalignedBuffer;
+
+        const hdr = std.mem.bytesAsValue(CxdHeader, aligned_bytes[0..64]);
+        if (!std.mem.eql(u8, &hdr.magic, "CXD1")) return error.InvalidMagic;
+        if (hdr.version != CXD_SCHEMA_VERSION) return error.UnsupportedVersion;
+        if (hdr.flags != 0) return error.UnsupportedFlags;
+
+        const sym_count: usize = hdr.symbol_count;
+        const entry_count: usize = hdr.entry_count;
+        const err_count: usize = hdr.error_variant_count;
+        const slab_len: usize = hdr.string_slab_bytes;
+
+        const sym_bytes = std.math.mul(usize, sym_count, @sizeOf(CxdSymbolRecord)) catch return error.SizeOverflow;
+        const meta_bytes = std.math.mul(usize, sym_count, @sizeOf(CxdSymbolMeta)) catch return error.SizeOverflow;
+        const child_bytes = std.math.mul(usize, sym_count, @sizeOf(CxdChildIndex)) catch return error.SizeOverflow;
+        const entry_bytes = std.math.mul(usize, entry_count, @sizeOf(CxdDocEntry)) catch return error.SizeOverflow;
+        const err_bytes = std.math.mul(usize, err_count, @sizeOf(CxdErrorVariant)) catch return error.SizeOverflow;
+
+        const sym_off: usize = @sizeOf(CxdHeader);
+        const meta_off = std.math.add(usize, sym_off, sym_bytes) catch return error.SizeOverflow;
+        const child_off = std.math.add(usize, meta_off, meta_bytes) catch return error.SizeOverflow;
+        const entry_off = std.math.add(usize, child_off, child_bytes) catch return error.SizeOverflow;
+        const err_off = std.math.add(usize, entry_off, entry_bytes) catch return error.SizeOverflow;
+        const slab_off = std.math.add(usize, err_off, err_bytes) catch return error.SizeOverflow;
+        const total_expected = std.math.add(usize, slab_off, slab_len) catch return error.SizeOverflow;
+        if (total_expected != aligned_bytes.len) return error.LengthMismatch;
+
+        return .{
+            .header = hdr,
+            .symbols = @alignCast(std.mem.bytesAsSlice(CxdSymbolRecord, aligned_bytes[sym_off..meta_off])),
+            .metas = @alignCast(std.mem.bytesAsSlice(CxdSymbolMeta, aligned_bytes[meta_off..child_off])),
+            .children = @alignCast(std.mem.bytesAsSlice(CxdChildIndex, aligned_bytes[child_off..entry_off])),
+            .entries = @alignCast(std.mem.bytesAsSlice(CxdDocEntry, aligned_bytes[entry_off..err_off])),
+            .error_variants = @alignCast(std.mem.bytesAsSlice(CxdErrorVariant, aligned_bytes[err_off..slab_off])),
+            .string_slab = aligned_bytes[slab_off..total_expected],
+        };
+    }
+
     /// Validates an untrusted `.cxd` byte buffer (`<= 32 MiB`, `align(8)`, `BLAKE3`, bounds, sort, UTF-8).
     pub fn parseAndValidate(bytes: []const u8) CxdParseError!CxdView {
         // [1] Enforce size bounds, 8-byte pointer alignment, magic, version, and zeroed flags:
@@ -739,6 +782,9 @@ pub const CxdView = struct {
         var i: usize = 0;
         while (i < sym_count) : (i += 1) {
             const rec_base = sym_off + i * @sizeOf(CxdSymbolRecord);
+            if ((aligned_bytes[rec_base + 51] & 0xF0) != 0) {
+                return error.InvalidEnumTag;
+            }
             if (aligned_bytes[rec_base + 55] > @intFromEnum(CxdSymbolKind.constant)) {
                 return error.InvalidEnumDiscriminant;
             }
@@ -849,6 +895,9 @@ pub const CxdView = struct {
             try validateUtf8Subslice(slab, ent.doc_str_off, ent.doc_byte_len);
         }
         for (err_slice) |err_var| {
+            if ((err_var.flags & ~(CXD_ERR_VAR_FROM_DELEGATE | CXD_ERR_VAR_STRUCT_SUMMARY)) != 0) {
+                return error.InvalidEnumTag;
+            }
             if (err_var._reserved != 0) return error.InvalidReservedBytes;
             try validateUtf8Subslice(slab, err_var.name_str_off, err_var.name_byte_len);
             try validateUtf8Subslice(slab, err_var.doc_str_off, err_var.doc_byte_len);
@@ -1021,6 +1070,7 @@ comptime {
     std.debug.assert(@alignOf(CxdHeader) == 8);
     std.debug.assert(@sizeOf(CxdSymbolRecord) == 64);
     std.debug.assert(@alignOf(CxdSymbolRecord) == 8);
+    std.debug.assert(@offsetOf(CxdSymbolRecord, "inferred_effects") == 50);
     std.debug.assert(@offsetOf(CxdSymbolRecord, "kind") == 55);
     std.debug.assert(@offsetOf(CxdSymbolRecord, "_pad") == 57);
     std.debug.assert(@sizeOf(CxdSymbolMeta) == 16);
@@ -1247,6 +1297,23 @@ test "test_cxd_builder_round_trip_child_order_and_untrusted_corruption_hardening
     mut_entries[0].name_byte_len = 32;
     std.mem.bytesAsValue(CxdHeader, corrupted[0..64]).body_blake3_lo64 = computeBodyBlake3Lo64(corrupted[64..]);
     try std.testing.expectError(error.StringSpanOutOfBounds, CxdView.parseAndValidate(corrupted));
+
+    // Verify reserved high nibble in `EffectCapabilityMask` (`rec_base + 51` `& 0xF0`) is rejected:
+    @memcpy(corrupted, cxd_bytes);
+    corrupted[@sizeOf(CxdHeader) + 51] |= 0x10;
+    std.mem.bytesAsValue(CxdHeader, corrupted[0..64]).body_blake3_lo64 = computeBodyBlake3Lo64(corrupted[64..]);
+    try std.testing.expectError(error.InvalidEnumTag, CxdView.parseAndValidate(corrupted));
+
+    // Verify undefined `CxdErrorVariant.flags` bits are rejected:
+    @memcpy(corrupted, cxd_bytes);
+    const err_off = entry_off + 2 * @sizeOf(CxdDocEntry);
+    const mut_errs = std.mem.bytesAsSlice(
+        CxdErrorVariant,
+        corrupted[err_off .. err_off + 2 * @sizeOf(CxdErrorVariant)],
+    );
+    mut_errs[0].flags = 0x0004;
+    std.mem.bytesAsValue(CxdHeader, corrupted[0..64]).body_blake3_lo64 = computeBodyBlake3Lo64(corrupted[64..]);
+    try std.testing.expectError(error.InvalidEnumTag, CxdView.parseAndValidate(corrupted));
 }
 
 test "test_cxd_collision_safe_lower_bound_disambiguates_identical_hashes_by_fqn" {

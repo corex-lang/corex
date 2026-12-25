@@ -386,6 +386,171 @@ fn walkDirectoryZeroRetiredHubFiles(
 /// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 53-module `CompilerDb`.
 var has_verified_phase114d_gate4_in_shared_db: bool = false;
 
+/// Splits a Markdown table row on unescaped `|` delimiters (preserving `\|` inside inline code spans).
+fn splitMarkdownTableRowUnescapedPipes(row_line: []const u8, out_cols: *[8][]const u8) usize {
+    const trimmed_row = std.mem.trim(u8, row_line, " \t");
+    if (trimmed_row.len < 2 or trimmed_row[0] != '|') return 0;
+    var col_count: usize = 0;
+    var cell_start: usize = 1;
+    var idx: usize = 1;
+    while (idx < trimmed_row.len) : (idx += 1) {
+        if (trimmed_row[idx] == '|' and trimmed_row[idx - 1] != '\\') {
+            if (col_count < out_cols.len) {
+                out_cols[col_count] = std.mem.trim(u8, trimmed_row[cell_start..idx], " \t");
+                col_count += 1;
+            }
+            cell_start = idx + 1;
+        }
+    }
+    return col_count;
+}
+
+/// Verifies bidirectional exact set equality (and zero duplicates) between `` `…` `` spans in `clause_text` and `expected_items`.
+fn expectExactBacktickSetParity(
+    allocator: std.mem.Allocator,
+    clause_label: []const u8,
+    clause_text: []const u8,
+    expected_items: []const []const u8,
+) !void {
+    var parsed_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer parsed_set.deinit(allocator);
+    var expected_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer expected_set.deinit(allocator);
+
+    for (expected_items) |exp_item| {
+        try expected_set.put(allocator, exp_item, {});
+    }
+
+    var cursor: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, clause_text, cursor, '`')) |open_tick| {
+        const close_tick = std.mem.indexOfScalarPos(u8, clause_text, open_tick + 1, '`') orelse
+            return error.UnclosedBacktickInLlmGuideClause;
+        const tok_slice = clause_text[open_tick + 1 .. close_tick];
+        if (parsed_set.contains(tok_slice)) {
+            std.debug.print(
+                "Phase 11.4d Gate 3 duplicate `{s}` in `{s}` clause\n",
+                .{ tok_slice, clause_label },
+            );
+            return error.DuplicateItemInLlmGuideClause;
+        }
+        if (!expected_set.contains(tok_slice)) {
+            std.debug.print(
+                "Phase 11.4d Gate 3 unexpected `{s}` in `{s}` clause\n",
+                .{ tok_slice, clause_label },
+            );
+            return error.UnexpectedItemInLlmGuideClause;
+        }
+        try parsed_set.put(allocator, tok_slice, {});
+        cursor = close_tick + 1;
+    }
+
+    for (expected_items) |exp_item| {
+        if (!parsed_set.contains(exp_item)) {
+            std.debug.print(
+                "Phase 11.4d Gate 3 missing canonical `{s}` in `{s}` clause\n",
+                .{ exp_item, clause_label },
+            );
+            return error.MissingCanonicalItemInLlmGuideClause;
+        }
+    }
+    try std.testing.expectEqual(expected_set.count(), parsed_set.count());
+}
+
+/// Validates every flag, value, and positional argument of an extracted `corex doc …` invocation against `DOC_FLAGS`.
+fn validateGuideDocSubcommandArgs(raw_sub_args: []const []const u8) !void {
+    var positional_count: usize = 0;
+    var arg_i: usize = 0;
+    while (arg_i < raw_sub_args.len) : (arg_i += 1) {
+        const tok = raw_sub_args[arg_i];
+        if (!std.mem.startsWith(u8, tok, "-")) {
+            positional_count += 1;
+            continue;
+        }
+        const eq_opt = std.mem.indexOfScalar(u8, tok, '=');
+        const flag_name = if (eq_opt) |eq_i| tok[0..eq_i] else tok;
+        var matched_desc: ?corex.doc_engine.DocFlagDescriptor = null;
+        for (corex.DOC_FLAGS) |doc_flag| {
+            if (std.mem.eql(u8, flag_name, doc_flag.long_flag) or
+                (doc_flag.short_flag != null and std.mem.eql(u8, flag_name, doc_flag.short_flag.?)))
+            {
+                matched_desc = doc_flag;
+                break;
+            }
+        }
+        const desc = matched_desc orelse return error.UnknownDocFlagInLlmGuide;
+        if (desc.value_suffix != null) {
+            const flag_val: []const u8 = if (eq_opt) |eq_i| blk_eq: {
+                try std.testing.expect(eq_i + 1 < tok.len);
+                break :blk_eq tok[eq_i + 1 ..];
+            } else blk_next: {
+                try std.testing.expect(arg_i + 1 < raw_sub_args.len);
+                arg_i += 1;
+                try std.testing.expect(raw_sub_args[arg_i].len > 0);
+                break :blk_next raw_sub_args[arg_i];
+            };
+            if (desc.id == .format) {
+                try std.testing.expect(corex.doc_engine.DocOutputFormat.parse(flag_val) != null);
+            }
+        } else {
+            try std.testing.expect(eq_opt == null);
+        }
+    }
+    try std.testing.expect(positional_count <= 1);
+}
+
+/// Validates every flag, value, and positional argument of an extracted `corex init …` invocation against `INIT_FLAGS`.
+fn validateGuideInitSubcommandArgs(raw_sub_args: []const []const u8) !void {
+    var positional_count: usize = 0;
+    var arg_i: usize = 0;
+    while (arg_i < raw_sub_args.len) : (arg_i += 1) {
+        const tok = raw_sub_args[arg_i];
+        if (!std.mem.startsWith(u8, tok, "-")) {
+            positional_count += 1;
+            continue;
+        }
+        const eq_opt = std.mem.indexOfScalar(u8, tok, '=');
+        const flag_name = if (eq_opt) |eq_i| tok[0..eq_i] else tok;
+        var matched_desc: ?corex.init_scaffold.InitFlagDescriptor = null;
+        for (corex.INIT_FLAGS) |init_flag| {
+            if (std.mem.eql(u8, flag_name, init_flag.long_flag)) {
+                matched_desc = init_flag;
+                break;
+            }
+        }
+        const desc = matched_desc orelse return error.UnknownInitFlagInLlmGuide;
+        if (desc.value_suffix != null) {
+            if (eq_opt) |eq_i| {
+                try std.testing.expect(eq_i + 1 < tok.len);
+            } else {
+                try std.testing.expect(arg_i + 1 < raw_sub_args.len);
+                arg_i += 1;
+                try std.testing.expect(raw_sub_args[arg_i].len > 0);
+            }
+        } else {
+            try std.testing.expect(eq_opt == null);
+        }
+    }
+    try std.testing.expect(positional_count <= 1);
+}
+
+/// Asserts that `opt_text` contains none of the internal research/tracker prefixes (`DR-`, `SW-`, `ADR-`, `RDG-`, `STD-`).
+fn expectZeroScaffoldingTagsInCardField(
+    code_str: []const u8,
+    field_name: []const u8,
+    opt_text: ?[]const u8,
+) !void {
+    const text = opt_text orelse return;
+    for ([_][]const u8{ "DR-", "SW-", "ADR-", "RDG-", "STD-" }) |tag_prefix| {
+        if (std.mem.indexOf(u8, text, tag_prefix) != null) {
+            std.debug.print(
+                "Explain card `{s}` field `{s}` leaked internal tag `{s}`\n",
+                .{ code_str, field_name, tag_prefix },
+            );
+            return error.LeakedScaffoldingTagInExplainCard;
+        }
+    }
+}
+
 /// Formats and `--sast-strict` compiles every ```cx block in `docs/llm_guide.md` and `CANONICAL_MAIN_CX_TEMPLATE` in `db`.
 fn verifyPhase114dGate4ExemplarsInDb(
     allocator: std.mem.Allocator,
@@ -394,6 +559,10 @@ fn verifyPhase114dGate4ExemplarsInDb(
     vfs_map: *corex.VfsSourceMap,
     mount_seed_fids: []const corex.FileId,
 ) !void {
+    const prev_internal = db.is_internal_core;
+    try db.setInternalCore(false);
+    defer db.setInternalCore(prev_internal) catch {};
+
     const raw_guide = try std.Io.Dir.cwd().readFileAlloc(
         io,
         "docs/llm_guide.md",
@@ -2918,11 +3087,12 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
     try std.testing.expect(guide_bpe_tokens >= 1800 and guide_bpe_tokens <= 2500);
 
     // [2] Gate 2 (`DR-28` §3.1): Typography & Zero-Scaffolding (`0` `\t`, `0` `\r`, `0` `U+2014`, `0` `...`, `0` emojis, `0` tags):
-    try std.testing.expect(std.mem.indexOfScalar(u8, raw_guide, '\t') == null);
-    try std.testing.expect(std.mem.indexOfScalar(u8, raw_guide, '\r') == null);
-    try std.testing.expect(std.mem.indexOf(u8, raw_guide, "\xE2\x80\x94") == null);
-    try std.testing.expect(std.mem.indexOf(u8, raw_guide, "...") == null);
-    try std.testing.expect(!style.hasBannedEmoji(raw_guide));
+    try std.testing.expect(std.mem.indexOfScalar(u8, guide_text, '\t') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, guide_text, '\r') == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, inflated_buf.written(), '\r') == null);
+    try std.testing.expect(std.mem.indexOf(u8, guide_text, "\xE2\x80\x94") == null);
+    try std.testing.expect(std.mem.indexOf(u8, guide_text, "...") == null);
+    try std.testing.expect(!style.hasBannedEmoji(guide_text));
     for ([_][]const u8{ "DR-", "SW-", "ADR-", "RDG-", "STD-" }) |tag_prefix| {
         var tag_pos: usize = 0;
         while (std.mem.indexOfPos(u8, guide_text, tag_pos, tag_prefix)) |found_idx| {
@@ -2932,24 +3102,48 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         }
     }
 
-    // [3] Gate 3 (`DR-28` §3.1): Compiler Table & Negative-Transfer Contrast Table Parity:
+    // [3] Gate 3 (`DR-28` §3.1): Bidirectional Compiler Table & Negative-Transfer Contrast Table Parity:
     const sec1_idx = std.mem.indexOf(u8, guide_text, "## 1. Agent CLI Workflow").?;
     const sec2_idx = std.mem.indexOf(u8, guide_text, "## 2. Negative-Transfer Contrast Table").?;
     const sec3_idx = std.mem.indexOf(u8, guide_text, "## 3. Lexical, MVS & `/|` Rules").?;
     const sec4_idx = std.mem.indexOf(u8, guide_text, "## 4. Canonical CoreX v1.0 Exemplars").?;
     try std.testing.expect(sec1_idx < sec2_idx and sec2_idx < sec3_idx and sec3_idx < sec4_idx);
 
-    const sec1_text = guide_text[sec1_idx..sec2_idx];
     const sec2_text = guide_text[sec2_idx..sec3_idx];
     const sec3_text = guide_text[sec3_idx..sec4_idx];
 
+    const retired_always_patterns = [_][]const u8{
+        "use a.{B}",
+        "as a.{B, C}",
+        "{self,",
+        "->",
+        "/| ->",
+        "/\\| ->",
+        "let mut",
+        "Vec<",
+        "distinct",
+        "#soa",
+    };
     var contrast_row_count: usize = 0;
     var sec2_lines = std.mem.splitScalar(u8, sec2_text, '\n');
     while (sec2_lines.next()) |row_line| {
         if (std.mem.startsWith(u8, row_line, "| ") and
             !std.mem.startsWith(u8, row_line, "| Domain |") and
-            !std.mem.startsWith(u8, row_line, "| :---"))
+            !std.mem.startsWith(u8, row_line, "| :-"))
         {
+            var row_cols: [8][]const u8 = undefined;
+            const col_count = splitMarkdownTableRowUnescapedPipes(row_line, &row_cols);
+            try std.testing.expectEqual(@as(usize, 3), col_count);
+            try std.testing.expect(row_cols[0].len > 0 and row_cols[1].len > 0 and row_cols[2].len > 0);
+            for (retired_always_patterns) |retired_pat| {
+                if (std.mem.indexOf(u8, row_cols[2], retired_pat) != null) {
+                    std.debug.print(
+                        "Phase 11.4d Gate 3 retired syntax `{s}` in Column 3 (`ALWAYS Write`): `{s}`\n",
+                        .{ retired_pat, row_cols[2] },
+                    );
+                    return error.RetiredSyntaxInAlwaysWriteColumn;
+                }
+            }
             contrast_row_count += 1;
         }
     }
@@ -2958,58 +3152,82 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
     try std.testing.expect(std.mem.indexOf(u8, sec2_text, "& .") != null);
     try std.testing.expect(std.mem.indexOf(u8, sec2_text, "{ return x; }") != null);
 
-    var sec3_backticks: std.StringHashMapUnmanaged(void) = .empty;
-    defer sec3_backticks.deinit(allocator);
-    {
-        var cursor: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, sec3_text, cursor, '`')) |open_tick| {
-            const close_tick = std.mem.indexOfScalarPos(u8, sec3_text, open_tick + 1, '`') orelse break;
-            try sec3_backticks.put(allocator, sec3_text[open_tick + 1 .. close_tick], {});
-            cursor = close_tick + 1;
-        }
-    }
+    // Bidirectional exact set equality across `Scalars`, `Groups`, `MemoryOrder`, and `/|` sigils:
+    const scalars_hdr = "Scalars:";
+    const groups_hdr = ". Groups:";
+    const mem_order_hdr = ". `MemoryOrder`:";
+    const sigils_hdr = "`/|` sigils:";
+    const links_hdr = " (links:";
 
-    var verified_prim_count: usize = 0;
+    const scalars_start = (std.mem.indexOf(u8, sec3_text, scalars_hdr) orelse
+        return error.MissingScalarsClause) + scalars_hdr.len;
+    const groups_marker = std.mem.indexOfPos(u8, sec3_text, scalars_start, groups_hdr) orelse
+        return error.MissingGroupsClause;
+    const groups_start = groups_marker + groups_hdr.len;
+    const mem_order_marker = std.mem.indexOfPos(u8, sec3_text, groups_start, mem_order_hdr) orelse
+        return error.MissingMemoryOrderClause;
+    const mem_order_start = mem_order_marker + mem_order_hdr.len;
+    const mem_order_end = std.mem.indexOfPos(u8, sec3_text, mem_order_start, ".\n") orelse
+        return error.MissingMemoryOrderClauseEnd;
+    const sigils_start = (std.mem.indexOfPos(u8, sec3_text, mem_order_end, sigils_hdr) orelse
+        return error.MissingDocSigilsClause) + sigils_hdr.len;
+    const sigils_end = std.mem.indexOfPos(u8, sec3_text, sigils_start, links_hdr) orelse
+        return error.MissingDocSigilsClauseEnd;
+
+    var canonical_prims: [20][]const u8 = undefined;
+    var prim_len: usize = 0;
     for (lexer.KEYWORD_OR_PRIM_MAP.keys(), lexer.KEYWORD_OR_PRIM_MAP.values()) |kw_key, kw_kind| {
         if (kw_kind == .prim_type) {
-            if (!sec3_backticks.contains(kw_key)) {
-                std.debug.print("Phase 11.4d Gate 3 missing primitive `{s}` in Section 3\n", .{kw_key});
-            }
-            try std.testing.expect(sec3_backticks.contains(kw_key));
-            verified_prim_count += 1;
+            try std.testing.expect(prim_len < canonical_prims.len);
+            canonical_prims[prim_len] = kw_key;
+            prim_len += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 20), verified_prim_count);
+    try std.testing.expectEqual(@as(usize, 20), prim_len);
+    try expectExactBacktickSetParity(
+        allocator,
+        "Scalars",
+        sec3_text[scalars_start..groups_marker],
+        canonical_prims[0..prim_len],
+    );
 
-    var active_group_slots: usize = 0;
-    var slot_id: u32 = 32;
-    while (slot_id <= 44) : (slot_id += 1) {
-        if (corex.TypeId.fromInt(slot_id).isBuiltinGroup()) active_group_slots += 1;
+    var canonical_groups: [13][]const u8 = undefined;
+    var group_len: usize = 0;
+    for (corex.symbol_resolver.BUILTIN_TYPES_AND_GROUPS) |builtin_entry| {
+        if (builtin_entry.is_group) {
+            try std.testing.expect(builtin_entry.type_id.isBuiltinGroup());
+            try std.testing.expect(group_len < canonical_groups.len);
+            canonical_groups[group_len] = builtin_entry.name;
+            group_len += 1;
+        }
     }
-    try std.testing.expectEqual(@as(usize, 12), active_group_slots);
-    for ([_][]const u8{
-        "Number",
-        "Integer",
-        "Signed",
-        "Unsigned",
-        "Float",
-        "Scalar",
-        "Bytes",
-        "Equatable",
-        "Comparable",
-        "Hash",
-        "Copy",
-        "FromBytes",
-        "IntoBytes",
-    }) |group_or_trait| {
-        try std.testing.expect(sec3_backticks.contains(group_or_trait));
-    }
-    for ([_][]const u8{ "Relaxed", "Acquire", "Release", "AcqRel", "SeqCst" }) |mem_order| {
-        try std.testing.expect(sec3_backticks.contains(mem_order));
-    }
-    for ([_][]const u8{ ": param:", "=>", "! Variant:", "?", "unsafe:" }) |doc_sigil| {
-        try std.testing.expect(sec3_backticks.contains(doc_sigil));
-    }
+    try std.testing.expectEqual(@as(usize, 13), group_len);
+    try expectExactBacktickSetParity(
+        allocator,
+        "Groups",
+        sec3_text[groups_start..mem_order_marker],
+        canonical_groups[0..group_len],
+    );
+
+    const canonical_mem_orders = [_][]const u8{ "Relaxed", "Acquire", "Release", "AcqRel", "SeqCst" };
+    try expectExactBacktickSetParity(
+        allocator,
+        "MemoryOrder",
+        sec3_text[mem_order_start..mem_order_end],
+        &canonical_mem_orders,
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 6),
+        std.enums.values(corex.doc_ast.DocEntryKind).len,
+    );
+    const canonical_doc_sigils = [_][]const u8{ ": param:", "=>", "! Variant:", "?", "unsafe:" };
+    try expectExactBacktickSetParity(
+        allocator,
+        "/| sigils",
+        sec3_text[sigils_start..sigils_end],
+        &canonical_doc_sigils,
+    );
 
     // [4] Gate 4 (`DR-28` §3.1): `corex fmt` Idempotency (`<= 100` cols) + `CompilerDb` `--sast-strict` Zero-Warning Check:
     var saw_stdlib_test_cx = false;
@@ -3079,21 +3297,12 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
     }
 
     // [5] Gate 5 (`DR-28` §3.1): CLI Flag Parity, `.cxd` Layouts, `E0021`/`E0022`, & 247-Code `--explain` Completeness:
-    var doc_flag_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer doc_flag_set.deinit(allocator);
-    for (corex.DOC_FLAGS) |doc_flag| {
-        try doc_flag_set.put(allocator, doc_flag.long_flag, {});
-        if (doc_flag.short_flag) |short_s| {
-            try doc_flag_set.put(allocator, short_s, {});
-        }
-    }
-
     var dry_run_cmd_count: usize = 0;
     {
         var cursor: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, sec1_text, cursor, '`')) |open_tick| {
-            const close_tick = std.mem.indexOfScalarPos(u8, sec1_text, open_tick + 1, '`') orelse break;
-            const span_text = sec1_text[open_tick + 1 .. close_tick];
+        while (std.mem.indexOfScalarPos(u8, guide_text[0..sec4_idx], cursor, '`')) |open_tick| {
+            const close_tick = std.mem.indexOfScalarPos(u8, guide_text[0..sec4_idx], open_tick + 1, '`') orelse break;
+            const span_text = guide_text[open_tick + 1 .. close_tick];
             cursor = close_tick + 1;
             if (!std.mem.startsWith(u8, span_text, "corex ")) continue;
 
@@ -3112,13 +3321,10 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
             const parsed = try router.parseArgs(argv_buf[0..arg_count], &cli_sink);
             try std.testing.expect(!cli_sink.hasErrors());
             try std.testing.expect(parsed.action == .execute_subcommand);
-            if (parsed.action.execute_subcommand.subcommand == .doc) {
-                for (parsed.raw_subcommand_args) |doc_tok| {
-                    if (std.mem.startsWith(u8, doc_tok, "-")) {
-                        const eq_idx = std.mem.indexOfScalar(u8, doc_tok, '=') orelse doc_tok.len;
-                        try std.testing.expect(doc_flag_set.contains(doc_tok[0..eq_idx]));
-                    }
-                }
+            switch (parsed.action.execute_subcommand.subcommand) {
+                .doc => try validateGuideDocSubcommandArgs(parsed.raw_subcommand_args),
+                .init => try validateGuideInitSubcommandArgs(parsed.raw_subcommand_args),
+                else => {},
             }
             dry_run_cmd_count += 1;
         }
@@ -3175,9 +3381,20 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
     }
 
     try std.testing.expectEqual(@as(usize, 247), corex.EXPLAIN_CARDS.len);
-    for (diagnostic.DIAGNOSTIC_CATALOG) |descriptor| {
+    for (diagnostic.DIAGNOSTIC_CATALOG, 0..) |descriptor, card_idx| {
+        const spec = corex.explain_cards.EXPLAIN_CARDS[card_idx];
+        try std.testing.expectEqual(descriptor.code, spec.code);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "custom_title", spec.custom_title);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "custom_contract", spec.custom_contract);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "bad_note", spec.bad_note);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "good_note", spec.good_note);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "bad_cx", spec.bad_cx);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "good_cx", spec.good_cx);
+
         const card = corex.explain_cards.lookupExplainCard(descriptor.code_str).?;
         try std.testing.expectEqual(descriptor.code, card.code);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "title", card.title);
+        try expectZeroScaffoldingTagsInCardField(descriptor.code_str, "contract", card.contract);
         if (descriptor.code.asLintRuleId()) |rule_id| {
             try std.testing.expectEqual(
                 descriptor.code,

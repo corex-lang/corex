@@ -821,3 +821,287 @@ test "test_cli_cache_and_default_build_dirs_stamp_non_overwriting_gitignore" {
         std.Io.Dir.cwd().openFile(io, custom_out_dir ++ "/.gitignore", .{ .mode = .read_only }),
     );
 }
+
+// -------- Pre-Subcommand Format, Fix-Code & Hex Tests ---------
+
+test "test_cli_doc_short_o_equals_presubcommand_format_and_unsupported_format_rejection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `corex doc -o=out.md`, `corex --format=md doc cx/fs`, and `corex --format csv bench` parse cleanly:
+    {
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+
+        const parsed_doc_o = try router.parseArgs(&.{ "doc", "--llm-guide", "-o=build/guide.md" }, &sink);
+        try std.testing.expect(!sink.hasErrors());
+        try std.testing.expectEqual(router.SubcommandId.doc, parsed_doc_o.action.execute_subcommand.subcommand);
+        try std.testing.expectEqualStrings("build/guide.md", parsed_doc_o.output_path.?);
+
+        const parsed_pre_doc = try router.parseArgs(&.{ "--format=md", "doc", "cx/fs" }, &sink);
+        try std.testing.expect(!sink.hasErrors());
+        try std.testing.expectEqual(router.SubcommandId.doc, parsed_pre_doc.action.execute_subcommand.subcommand);
+        try std.testing.expectEqual(corex.CliDiagFormat.pretty, parsed_pre_doc.diag_format);
+
+        const parsed_pre_bench = try router.parseArgs(&.{ "--format", "csv", "bench" }, &sink);
+        try std.testing.expect(!sink.hasErrors());
+        try std.testing.expectEqual(router.SubcommandId.bench, parsed_pre_bench.action.execute_subcommand.subcommand);
+        try std.testing.expectEqual(router.BenchReportFormat.csv, parsed_pre_bench.bench_format);
+        try std.testing.expectEqual(corex.CliDiagFormat.pretty, parsed_pre_bench.diag_format);
+    }
+
+    // [2] End-to-end `corex doc --llm-guide -o=<path>` writes the LLM guide file atomically:
+    const tmp_doc_out = ".zig-cache/test_cli_doc_dash_o_eq.md";
+    std.Io.Dir.cwd().deleteFile(io, tmp_doc_out) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_doc_out) catch {};
+    {
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            null,
+            &.{ "doc", "--llm-guide", "-o=" ++ tmp_doc_out },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expectEqual(@as(usize, 0), err_w.buffered().len);
+        const written_guide = try std.Io.Dir.cwd().readFileAlloc(io, tmp_doc_out, allocator, .limited(64 * 1024));
+        defer allocator.free(written_guide);
+        try std.testing.expect(written_guide.len > 500);
+    }
+
+    // [3] `corex fmt --format=ndjson`, `corex --format=ndjson fmt`, and `corex --format=ndjson run a.cx`
+    // must reject `--format` with `E0001` in `.pretty` mode on `stderr` without bogus `"cmd":"fmt"` NDJSON on `stdout`:
+    for ([_][]const []const u8{
+        &.{ "--color=never", "fmt", "--format=ndjson" },
+        &.{ "--color=never", "--format=ndjson", "fmt" },
+        &.{ "--color=never", "--format=ndjson", "run", "a.cx" },
+        &.{ "--color=never", "--format=ndjson", "a.cx" },
+    }) |unsupported_fmt_args| {
+        var out_buf: [2048]u8 = undefined;
+        var err_buf: [2048]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(allocator, io, null, unsupported_fmt_args, &out_w, &err_w);
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expectEqual(@as(usize, 0), out_w.buffered().len);
+        try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "error[E0001]") != null);
+    }
+}
+
+test "test_cli_fix_code_empty_and_forbidden_selectors_surgical_no_fmt_and_fuzz_hex_normalization" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `--fix-code` empty segments (`"E0446,"`, `",W0405"`) and forbidden category/blanket selectors emit `E0019`:
+    for ([_][]const u8{ "E0446,", ",W0405", "style", "all", "*", "warnings" }) |bad_fix_csv| {
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        const parsed = try router.parseArgs(&.{ "check", "--fix-code", bad_fix_csv, "main.cx" }, &sink);
+        try std.testing.expectEqual(router.CommandAction.invalid, parsed.action);
+        try std.testing.expect(sink.hasErrors());
+        try std.testing.expectEqual(corex.DiagnosticCode.e0019_invalid_lint_rule_or_glob, sink.asSlice()[0].code);
+    }
+    {
+        var empty_sink = DiagnosticSink.init(allocator);
+        defer empty_sink.deinit();
+        _ = try router.parseArgs(&.{ "check", "--fix-code=E0446,", "main.cx" }, &empty_sink);
+        try std.testing.expect(
+            std.mem.indexOf(u8, empty_sink.asSlice()[0].message, "empty rule selector segment") != null,
+        );
+
+        var cat_sink = DiagnosticSink.init(allocator);
+        defer cat_sink.deinit();
+        _ = try router.parseArgs(&.{ "check", "--fix-code=style", "main.cx" }, &cat_sink);
+        try std.testing.expect(
+            std.mem.indexOf(u8, cat_sink.asSlice()[0].message, "blanket or category selector `style`") != null,
+        );
+    }
+
+    // [2] Surgical `--fix-code=unused-mut-binding` patches ONLY `var -> let` without running whole-file `fmt_engine`:
+    const surgical_path = ".zig-cache/test_cli_surgical_fix_code_no_fmt.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = surgical_path,
+        .data =
+        \\/# Surgical Fix-Code No-Fmt Fixture
+        \\/#
+        \\/# Preserves intentional unformatted spacing and `(value)` parens under `--fix-code=W0405`.
+        \\
+        \\/| Doubles `input_val`.
+        \\pub fn double_val(input_val: i32, /): i32 {
+        \\    var   result_val = input_val +   input_val;
+        \\    return (result_val);
+        \\}
+        ++ "\n",
+    });
+    defer std.Io.Dir.cwd().deleteFile(io, surgical_path) catch {};
+    {
+        var out_buf: [4096]u8 = undefined;
+        var err_buf: [4096]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            null,
+            &.{ "--color=never", "check", "--fix-code=unused-mut-binding", surgical_path },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const after_src = try std.Io.Dir.cwd().readFileAlloc(io, surgical_path, allocator, .limited(16 * 1024));
+        defer allocator.free(after_src);
+        try std.testing.expect(std.mem.indexOf(u8, after_src, "let   result_val = input_val +   input_val;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, after_src, "return (result_val);") != null);
+    }
+
+    // [3] `router.parseAndNormalizeFuzzInputHex` edge cases:
+    var hex_arena = corex.mem_foundation.BumpArena.init(allocator);
+    defer hex_arena.deinit();
+    const arena_alloc = hex_arena.asAllocator();
+
+    try std.testing.expectEqualStrings(
+        "deadbeef09",
+        (try router.parseAndNormalizeFuzzInputHex(arena_alloc, "  0XDeAdBeEf09 \n")).ok,
+    );
+    try std.testing.expectEqualStrings("", (try router.parseAndNormalizeFuzzInputHex(arena_alloc, "0x")).ok);
+    try std.testing.expect((try router.parseAndNormalizeFuzzInputHex(arena_alloc, "0x123")) == .invalid_hex);
+    try std.testing.expect((try router.parseAndNormalizeFuzzInputHex(arena_alloc, "12gz")) == .invalid_hex);
+
+    const oversized_hex = try allocator.alloc(u8, router.MAX_FUZZ_REPLAY_HEX_CHARS + 2);
+    defer allocator.free(oversized_hex);
+    @memset(oversized_hex, 'a');
+    try std.testing.expect(
+        (try router.parseAndNormalizeFuzzInputHex(arena_alloc, oversized_hex)) == .exceeds_max_bytes,
+    );
+}
+
+test "test_cli_multifile_pretty_max_errors_footer_upgrade_check_ndjson_and_init_hardening" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const scratch_dir = ".zig-cache/test_cli_slice_a_regressions";
+    std.Io.Dir.cwd().deleteTree(io, scratch_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, scratch_dir) catch {};
+
+    // [1] Multi-file `.pretty` `--max-errors=2` aggregates suppressed counts into a single trailing footer:
+    const err_file_a = scratch_dir ++ "/err_a.cx";
+    const err_file_b = scratch_dir ++ "/err_b.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = err_file_a,
+        .data = "pub fn bad_a(): i32 { let first_x = miss_a1; let second_x = miss_a2; return first_x + second_x; }\n",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = err_file_b,
+        .data = "pub fn bad_b(): i32 { let first_y = miss_b1; let second_y = miss_b2; return first_y + second_y; }\n",
+    });
+    {
+        var out_buf: [2048]u8 = undefined;
+        var err_buf: [8192]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            null,
+            &.{ "--color=never", "check", "--max-errors=2", err_file_a, err_file_b },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        const stderr_text = err_w.buffered();
+        const first_footer = std.mem.indexOf(u8, stderr_text, "aborting due to 2 previous errors").?;
+        try std.testing.expect(
+            std.mem.indexOfPos(u8, stderr_text, first_footer + 1, "aborting due to") == null,
+        );
+        try std.testing.expect(
+            std.mem.indexOf(u8, stderr_text, "2 additional error(s) suppressed; maximum error limit reached") != null,
+        );
+    }
+
+    // [2] `corex upgrade --check --format=ndjson|json|sarif` reports pending files/rules, and `--explain` has `"v": 1`:
+    const legacy_file = scratch_dir ++ "/pending_arrow.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = legacy_file,
+        .data = "pub fn old_sig(val: i32) -> i32 {\n    return val;\n}\n",
+    });
+    {
+        var out_buf: [8192]u8 = undefined;
+        var err_buf: [2048]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            null,
+            &.{ "upgrade", "--check", "--format=json", legacy_file },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expectEqual(@as(usize, 0), err_w.buffered().len);
+        var parsed_upg = try std.json.parseFromSlice(std.json.Value, allocator, out_w.buffered(), .{});
+        defer parsed_upg.deinit();
+        const events = parsed_upg.value.object.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expect(std.mem.indexOf(u8, events[0].object.get("msg").?.string, "UR-29-00") != null);
+        try std.testing.expect(!parsed_upg.value.object.get("sum").?.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), parsed_upg.value.object.get("sum").?.object.get("fixed").?.integer);
+
+        out_w = std.Io.Writer.fixed(&out_buf);
+        err_w = std.Io.Writer.fixed(&err_buf);
+        const exp_rc = try router.runCli(
+            allocator,
+            io,
+            null,
+            &.{ "upgrade", "--explain=UR-29-00", "--format=json" },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), exp_rc);
+        var parsed_exp = try std.json.parseFromSlice(std.json.Value, allocator, out_w.buffered(), .{});
+        defer parsed_exp.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed_exp.value.object.get("v").?.integer);
+    }
+
+    // [3] `corex init` rejects `..` / control chars with `E0001` and `runInitCommand` handles `--help` cleanly:
+    for ([_][]const u8{ "..", "sub/..", "bad\x07dir" }) |bad_init_dir| {
+        var out_buf: [512]u8 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try corex.init_scaffold.runInitCommand(
+            allocator,
+            io,
+            &.{bad_init_dir},
+            StyleConfig.MONOCHROME,
+            StyleConfig.MONOCHROME,
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "E0001") != null);
+    }
+    {
+        var out_buf: [1024]u8 = undefined;
+        var err_buf: [512]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const help_rc = try corex.init_scaffold.runInitCommand(
+            allocator,
+            io,
+            &.{"--help"},
+            StyleConfig.MONOCHROME,
+            StyleConfig.MONOCHROME,
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), help_rc);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "corex init") != null);
+    }
+}

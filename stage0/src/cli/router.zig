@@ -813,6 +813,524 @@ pub const ParsedCommand = struct {
     raw_subcommand_args: []const []const u8 = &.{},
 };
 
+/// Outcome of parsing a `--fuzz-input=<hex>` counterexample payload.
+pub const FuzzInputHexResult = union(enum) {
+    /// Validated lowercase hexadecimal byte string (`<= MAX_FUZZ_REPLAY_HEX_CHARS`).
+    ok: []const u8,
+    /// Odd length or non-hexadecimal character encountered.
+    invalid_hex: void,
+    /// Hexadecimal byte string exceeds `MAX_FUZZ_REPLAY_HEX_CHARS` (`64 KiB`).
+    exceeds_max_bytes: void,
+};
+
+/// Cross-file `.pretty` error cap and deferred truncation-footer state (`--max-errors`).
+const PrettyErrorCapState = struct {
+    /// Number of `.err` diagnostics rendered to `stderr_writer` so far (`<= max_errors`).
+    emitted_errors: u32 = 0,
+    /// Total excess `.err` diagnostics suppressed across all files in the run.
+    truncated_errors: u32 = 0,
+    /// Total diagnostics (`.err` or `.warning`) rendered so far (inserts blank separator line when `> 0`).
+    rendered_diag_count: u32 = 0,
+    /// `true` once any file sink or cross-file total reached `max_errors`.
+    has_reached_limit: bool = false,
+};
+
+/// Key-value tuple entry used to populate `StaticStringMap(void)` tables at `comptime`.
+const FlagVoidKv = struct { []const u8, void };
+
+/// Streaming NDJSON v1, Batch JSON, and SARIF 2.1.0 output state shared across CLI command stages (`ADR-28A`).
+const MachineOutputCollector = struct {
+    /// General allocator owning batch JSON event buffers and copied metadata strings.
+    allocator: std.mem.Allocator,
+    /// Active non-pretty wire output format (`ndjson`, `json`, or `sarif`).
+    format: CliDiagFormat,
+    /// Canonical subcommand string (`"check"`, `"build"`, `"test"`, `"upgrade"`, or `"doc"`).
+    cmd_name: []const u8,
+    /// Destination `stdout` writer receiving pure JSON / NDJSON / SARIF bytes.
+    stdout_writer: *std.Io.Writer,
+    /// Outer `VfsSourceMap` living for the full `runCli` invocation.
+    outer_source_map: *vfs.VfsSourceMap,
+    /// Outer `StringInterner` living for the full `runCli` invocation.
+    outer_interner: *mem.StringInterner,
+    /// Monotonic start timestamp captured at `runCli` entry for `sum.ms`.
+    start_ts: std.Io.Clock.Timestamp,
+    /// Effective `--max-errors` cap governing emitted error diagnostics.
+    max_errors: u32,
+    /// `true` once the NDJSON `"k": "hdr"` line has been written to `stdout_writer`.
+    has_emitted_ndjson_header: bool = false,
+    /// Optional workspace or standalone package name (`owned`).
+    pkg_name: ?[]u8 = null,
+    /// Optional 64-bit simulation or fuzz PRNG seed (`"0x{X:0>16}"`).
+    seed: ?u64 = null,
+    /// Optional workspace root directory stripped from emitted POSIX relative paths (`owned`).
+    workspace_root: ?[]u8 = null,
+    /// Total unfixed `.err` diagnostics emitted into the stream.
+    errors_emitted: u32 = 0,
+    /// Total unfixed `.warning` diagnostics emitted into the stream.
+    warnings_emitted: u32 = 0,
+    /// Total excess `.err` diagnostics suppressed by `max_errors`.
+    truncated_errors: u32 = 0,
+    /// Cursor tracking already-emitted diagnostics in `runCli`'s outer `DiagnosticSink`.
+    outer_sink_cursor: usize = 0,
+    /// Cursor tracking already-folded `truncated_error_count` in `runCli`'s outer `DiagnosticSink`.
+    outer_sink_truncated: u32 = 0,
+    /// Total autofixes or upgrade edits applied (`sum.fixed`).
+    fixed_count: u32 = 0,
+    /// Optional count of passed test items (`corex test`).
+    passed_tests: ?u32 = null,
+    /// Optional count of failed test items (`corex test`).
+    failed_tests: ?u32 = null,
+    /// Pre-serialized JSON event objects (without trailing `\n`) accumulated for `--format=json`.
+    batch_raw_events: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Deep-cloned diagnostics (with `TextEdit.replacement_id` re-interned into `outer_interner`) for `--format=sarif`.
+    sarif_sink: DiagnosticSink,
+
+    /// Initializes a `MachineOutputCollector` starting monotonic timing via `io`.
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        format: CliDiagFormat,
+        cmd_name: []const u8,
+        stdout_writer: *std.Io.Writer,
+        outer_source_map: *vfs.VfsSourceMap,
+        outer_interner: *mem.StringInterner,
+        max_errors: u32,
+        seed: ?u64,
+    ) MachineOutputCollector {
+        return .{
+            .allocator = allocator,
+            .format = format,
+            .cmd_name = cmd_name,
+            .stdout_writer = stdout_writer,
+            .outer_source_map = outer_source_map,
+            .outer_interner = outer_interner,
+            .start_ts = std.Io.Clock.Timestamp.now(io, .awake),
+            .max_errors = max_errors,
+            .seed = seed,
+            .sarif_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32)),
+        };
+    }
+
+    /// Releases owned batch JSON strings, metadata buffers, and `sarif_sink`.
+    fn deinit(self: *MachineOutputCollector) void {
+        if (self.pkg_name) |pkg_buf| self.allocator.free(pkg_buf);
+        if (self.workspace_root) |ws_buf| self.allocator.free(ws_buf);
+        for (self.batch_raw_events.items) |raw_obj| self.allocator.free(raw_obj);
+        self.batch_raw_events.deinit(self.allocator);
+        self.sarif_sink.deinit();
+        self.* = undefined;
+    }
+
+    /// Updates `(pkg_name, workspace_root, seed)` metadata lazily prior to NDJSON/JSON header emission.
+    fn setMetadata(
+        self: *MachineOutputCollector,
+        pkg_opt: ?[]const u8,
+        workspace_root_opt: ?[]const u8,
+        seed_opt: ?u64,
+    ) !void {
+        if (pkg_opt) |pkg_str| {
+            if (pkg_str.len > 0) {
+                if (self.pkg_name) |old_pkg| self.allocator.free(old_pkg);
+                self.pkg_name = try self.allocator.dupe(u8, pkg_str);
+            }
+        }
+        if (workspace_root_opt) |ws_str| {
+            if (ws_str.len > 0) {
+                if (self.workspace_root) |old_ws| self.allocator.free(old_ws);
+                self.workspace_root = try self.allocator.dupe(u8, ws_str);
+            }
+        }
+        if (seed_opt) |seed_val| {
+            self.seed = seed_val;
+        }
+    }
+
+    /// Constructs a `JsonDiagRenderer` bound to `active_source_map` and `active_interner`.
+    fn makeRenderer(
+        self: *const MachineOutputCollector,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) JsonDiagRenderer {
+        return JsonDiagRenderer.init(
+            active_source_map orelse self.outer_source_map,
+            active_interner orelse self.outer_interner,
+            self.workspace_root,
+        );
+    }
+
+    /// Writes the NDJSON v1 `"k": "hdr"` line once on `stdout_writer`.
+    fn ensureNdjsonHeader(self: *MachineOutputCollector) !void {
+        if (self.format != .ndjson or self.has_emitted_ndjson_header) return;
+        self.has_emitted_ndjson_header = true;
+        try self.makeRenderer(null, null).writeStreamHeader(self.stdout_writer, .{
+            .cmd = self.cmd_name,
+            .pkg = self.pkg_name,
+            .seed = self.seed,
+        });
+    }
+
+    /// Clones `diag_item` into `sarif_sink`, re-interning `TextEdit.replacement_id` strings into `outer_interner`.
+    fn appendClonedSarifDiag(
+        self: *MachineOutputCollector,
+        diag_item: diag.Diagnostic,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        const before_len = self.sarif_sink.diagnostics.items.len;
+        try self.sarif_sink.emit(diag_item);
+        if (self.sarif_sink.diagnostics.items.len <= before_len) return;
+        const src_interner = active_interner orelse return;
+        if (src_interner == self.outer_interner) return;
+
+        const cloned_ptr = &self.sarif_sink.diagnostics.items[self.sarif_sink.diagnostics.items.len - 1];
+        if (cloned_ptr.suggestions.len == 0) return;
+        const arena_alloc = self.sarif_sink.arena.asAllocator();
+        const mut_fixes = try arena_alloc.alloc(diag.SuggestedFix, cloned_ptr.suggestions.len);
+        for (cloned_ptr.suggestions, 0..) |fix_item, fix_i| {
+            const mut_edits = try arena_alloc.alloc(diag.TextEdit, fix_item.edits.len);
+            for (fix_item.edits, 0..) |edit_item, edit_i| {
+                var updated_edit = edit_item;
+                if (!edit_item.replacement_id.isNone() and edit_item.replacement_id.asInt() < src_interner.countStrings()) {
+                    updated_edit.replacement_id = try self.outer_interner.intern(src_interner.get(edit_item.replacement_id));
+                } else {
+                    updated_edit.replacement_id = .empty;
+                }
+                mut_edits[edit_i] = updated_edit;
+            }
+            mut_fixes[fix_i] = .{
+                .message = fix_item.message,
+                .applicability = fix_item.applicability,
+                .priority = fix_item.priority,
+                .edits = mut_edits,
+            };
+        }
+        cloned_ptr.suggestions = mut_fixes;
+    }
+
+    /// Emits `"fixed": true` audit diagnostics using each entry's exact pass-local pre-patch source coordinates.
+    fn emitFixedAuditDiags(
+        self: *MachineOutputCollector,
+        fixed_entries: []const check_audit.FixedAuditEntry,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+        applied_fix_count: u32,
+    ) !void {
+        self.fixed_count +|= applied_fix_count;
+        if (self.format == .sarif or fixed_entries.len == 0) return;
+
+        var line_index_cache: std.AutoHashMapUnmanaged(usize, vfs.LineIndex) = .empty;
+        defer {
+            var val_it = line_index_cache.valueIterator();
+            while (val_it.next()) |cached_idx| cached_idx.deinit(self.allocator);
+            line_index_cache.deinit(self.allocator);
+        }
+
+        for (fixed_entries) |audit_entry| {
+            const fixed_item = audit_entry.diag;
+            if (fixed_item.severity != .err and fixed_item.severity != .warning) continue;
+
+            var jrend = self.makeRenderer(active_source_map, active_interner);
+            var stack_overrides: [8]json_renderer.SourceOverride = undefined;
+            var dynamic_map: std.AutoHashMapUnmanaged(u32, json_renderer.SourceOverride) = .empty;
+            defer dynamic_map.deinit(self.allocator);
+
+            if (audit_entry.pass_snapshots.len <= stack_overrides.len) {
+                for (audit_entry.pass_snapshots, 0..) |snap_item, snap_i| {
+                    const cache_key = @intFromPtr(snap_item.source.ptr);
+                    const gop = try line_index_cache.getOrPut(self.allocator, cache_key);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = try vfs.LineIndex.build(self.allocator, snap_item.source);
+                    }
+                    stack_overrides[snap_i] = .{
+                        .file_id = snap_item.file_id,
+                        .source = snap_item.source,
+                        .line_index = gop.value_ptr.*,
+                    };
+                }
+                jrend.source_overrides = stack_overrides[0..audit_entry.pass_snapshots.len];
+            } else {
+                try dynamic_map.ensureTotalCapacity(self.allocator, @intCast(audit_entry.pass_snapshots.len));
+                for (audit_entry.pass_snapshots) |snap_item| {
+                    const cache_key = @intFromPtr(snap_item.source.ptr);
+                    const gop = try line_index_cache.getOrPut(self.allocator, cache_key);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = try vfs.LineIndex.build(self.allocator, snap_item.source);
+                    }
+                    try dynamic_map.put(self.allocator, snap_item.file_id.asInt(), .{
+                        .file_id = snap_item.file_id,
+                        .source = snap_item.source,
+                        .line_index = gop.value_ptr.*,
+                    });
+                }
+                jrend.source_override_map = &dynamic_map;
+            }
+
+            if (self.format == .ndjson) {
+                try self.ensureNdjsonHeader();
+                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, fixed_item);
+            } else if (self.format == .json) {
+                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+                errdefer alloc_writer.deinit();
+                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, fixed_item)) {
+                    const owned_slice = try alloc_writer.toOwnedSlice();
+                    errdefer self.allocator.free(owned_slice);
+                    try self.batch_raw_events.append(self.allocator, owned_slice);
+                } else {
+                    alloc_writer.deinit();
+                }
+            }
+        }
+    }
+
+    /// Emits a single live `.err` or `.warning` diagnostic while enforcing `max_errors` and tracking `truncated_errors`.
+    fn emitDiagnostic(
+        self: *MachineOutputCollector,
+        diag_item: diag.Diagnostic,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        if (diag_item.severity == .err) {
+            if (self.errors_emitted >= self.max_errors) {
+                self.truncated_errors +|= 1;
+                return;
+            }
+            self.errors_emitted +|= 1;
+        } else if (diag_item.severity == .warning) {
+            self.warnings_emitted +|= 1;
+        } else {
+            return;
+        }
+
+        const jrend = self.makeRenderer(active_source_map, active_interner);
+        switch (self.format) {
+            .pretty => {},
+            .ndjson => {
+                try self.ensureNdjsonHeader();
+                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, diag_item);
+            },
+            .json => {
+                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+                errdefer alloc_writer.deinit();
+                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, diag_item)) {
+                    const owned_slice = try alloc_writer.toOwnedSlice();
+                    errdefer self.allocator.free(owned_slice);
+                    try self.batch_raw_events.append(self.allocator, owned_slice);
+                } else {
+                    alloc_writer.deinit();
+                }
+            },
+            .sarif => {
+                try self.appendClonedSarifDiag(diag_item, active_interner);
+            },
+        }
+    }
+
+    /// Emits all diagnostics in `sink_ptr` and folds `sink_ptr.truncated_error_count` into `truncated_errors`.
+    fn emitSink(
+        self: *MachineOutputCollector,
+        sink_ptr: *const DiagnosticSink,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        for (sink_ptr.asSlice()) |diag_item| {
+            try self.emitDiagnostic(diag_item, active_source_map, active_interner);
+        }
+        self.truncated_errors +|= sink_ptr.truncated_error_count;
+    }
+
+    /// Incrementally emits newly appended diagnostics from `runCli`'s outer `sink_ptr` without mutating `sink_ptr`.
+    fn emitOuterSinkIncremental(
+        self: *MachineOutputCollector,
+        sink_ptr: *const DiagnosticSink,
+        active_source_map: ?*vfs.VfsSourceMap,
+        active_interner: ?*const mem.StringInterner,
+    ) !void {
+        const all_items = sink_ptr.asSlice();
+        if (self.outer_sink_cursor < all_items.len) {
+            for (all_items[self.outer_sink_cursor..]) |diag_item| {
+                try self.emitDiagnostic(diag_item, active_source_map, active_interner);
+            }
+            self.outer_sink_cursor = all_items.len;
+        }
+        if (sink_ptr.truncated_error_count > self.outer_sink_truncated) {
+            self.truncated_errors +|= (sink_ptr.truncated_error_count - self.outer_sink_truncated);
+            self.outer_sink_truncated = sink_ptr.truncated_error_count;
+        }
+    }
+
+    /// Emits a `corex build` `"k": "artifact"` record.
+    fn recordArtifact(self: *MachineOutputCollector, file_path: []const u8, target_triple: []const u8) !void {
+        const jrend = self.makeRenderer(null, null);
+        const event: json_renderer.ArtifactEvent = .{ .file = file_path, .target = target_triple };
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeArtifactEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeArtifactEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        }
+    }
+
+    /// Emits a `corex upgrade` `"k": "upgraded"` record and increments `fixed_count`.
+    fn recordUpgrade(
+        self: *MachineOutputCollector,
+        file_path: []const u8,
+        rules_slice: []const []const u8,
+        edits_applied: u32,
+    ) !void {
+        const clamped_edits = @max(edits_applied, 1);
+        self.fixed_count +|= clamped_edits;
+        const jrend = self.makeRenderer(null, null);
+        const event: json_renderer.UpgradeEvent = .{
+            .file = file_path,
+            .rules = rules_slice,
+            .edits_applied = clamped_edits,
+        };
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeUpgradeEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeUpgradeEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        }
+    }
+
+    /// Emits a pre-normalized `cx.test` IPC JSON object (`owned_json_obj`, taking ownership in `.json` mode).
+    fn recordRawJsonEventOwned(self: *MachineOutputCollector, owned_json_obj: []u8) !void {
+        if (self.format == .ndjson) {
+            defer self.allocator.free(owned_json_obj);
+            try self.ensureNdjsonHeader();
+            try self.stdout_writer.writeAll(owned_json_obj);
+            try self.stdout_writer.writeByte('\n');
+        } else if (self.format == .json) {
+            try self.batch_raw_events.append(self.allocator, owned_json_obj);
+        } else {
+            self.allocator.free(owned_json_obj);
+        }
+    }
+
+    /// Emits a fallback `TestFailureEvent` (`"k": "test_fail"`) when a runner fails without IPC frames.
+    fn recordTestFailure(
+        self: *MachineOutputCollector,
+        event: json_renderer.TestFailureEvent,
+        active_source_map: ?*vfs.VfsSourceMap,
+    ) !void {
+        const jrend = self.makeRenderer(active_source_map, null);
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeTestFailureEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeTestFailureEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        } else if (self.format == .sarif) {
+            try self.sarif_sink.emit(.{
+                .code = .e0007_codegen_backend_failure,
+                .severity = .err,
+                .message = event.msg orelse event.test_name,
+            });
+        }
+    }
+
+    /// Emits a fallback `FuzzFailureEvent` (`"k": "fuzz_fail"`) when a fuzz runner fails without IPC frames.
+    fn recordFuzzFailure(
+        self: *MachineOutputCollector,
+        event: json_renderer.FuzzFailureEvent,
+        active_source_map: ?*vfs.VfsSourceMap,
+    ) !void {
+        const jrend = self.makeRenderer(active_source_map, null);
+        if (self.format == .ndjson) {
+            try self.ensureNdjsonHeader();
+            try jrend.writeFuzzFailureEvent(self.stdout_writer, event);
+        } else if (self.format == .json) {
+            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
+            errdefer alloc_writer.deinit();
+            try jrend.writeFuzzFailureEventObject(&alloc_writer.writer, event);
+            const owned_slice = try alloc_writer.toOwnedSlice();
+            errdefer self.allocator.free(owned_slice);
+            try self.batch_raw_events.append(self.allocator, owned_slice);
+        } else if (self.format == .sarif) {
+            try self.sarif_sink.emit(.{
+                .code = .e0007_codegen_backend_failure,
+                .severity = .err,
+                .message = event.msg orelse event.test_name,
+            });
+        }
+    }
+
+    /// Records final `(passed, failed)` counts for `corex test` summary emission.
+    fn setTestCounts(self: *MachineOutputCollector, passed_count: u32, failed_count: u32) void {
+        self.passed_tests = passed_count;
+        self.failed_tests = failed_count;
+    }
+
+    /// Finalizes the NDJSON `"k": "sum"` line, batch JSON envelope, or SARIF 2.1.0 report onto `stdout_writer`.
+    fn finish(self: *MachineOutputCollector, io: std.Io, force_fail: bool) !void {
+        const end_ts = std.Io.Clock.Timestamp.now(io, .awake);
+        const raw_ns = self.start_ts.durationTo(end_ts).raw.nanoseconds;
+        const elapsed_ns: u64 = @intCast(@max(@as(i96, 0), raw_ns));
+        const is_ok = !force_fail and self.errors_emitted == 0 and (self.failed_tests orelse 0) == 0;
+        const summary: json_renderer.StreamSummary = .{
+            .ok = is_ok,
+            .errors = self.errors_emitted,
+            .warnings = self.warnings_emitted,
+            .fixed = self.fixed_count,
+            .passed = self.passed_tests,
+            .failed = self.failed_tests,
+            .truncated = self.truncated_errors,
+            .elapsed_ns = elapsed_ns,
+        };
+        const header: json_renderer.StreamHeader = .{
+            .cmd = self.cmd_name,
+            .pkg = self.pkg_name,
+            .seed = self.seed,
+        };
+        const jrend = self.makeRenderer(null, null);
+        switch (self.format) {
+            .pretty => {},
+            .ndjson => {
+                try self.ensureNdjsonHeader();
+                try jrend.writeStreamSummary(self.stdout_writer, summary);
+            },
+            .json => {
+                const stream_events = try self.allocator.alloc(
+                    json_renderer.StreamEvent,
+                    self.batch_raw_events.items.len,
+                );
+                defer self.allocator.free(stream_events);
+                for (self.batch_raw_events.items, 0..) |raw_obj, idx| {
+                    stream_events[idx] = .{ .raw_json_object = raw_obj };
+                }
+                try jrend.writeBatchJsonEnvelope(
+                    self.stdout_writer,
+                    header,
+                    &.{},
+                    &.{},
+                    stream_events,
+                    summary,
+                );
+            },
+            .sarif => {
+                try jrend.writeSarifReport(
+                    self.stdout_writer,
+                    self.sarif_sink.asSlice(),
+                    COREX_VERSION,
+                );
+            },
+        }
+    }
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
 /// Canonical Stage 0 toolchain version string.
@@ -1565,479 +2083,101 @@ const SKIPPED_WALK_DIR_SET = std.StaticStringMap(void).initComptime(.{
     .{ "vendor", {} },
     .{ "zig-out", {} },
 });
+/// Deduplicated `[N]FlagVoidKv` array of space-separated value-taking CLI flags derived dynamically from `*_FLAGS`.
+const PRESCAN_VALUE_FLAG_PAIRS = blk: {
+    @setEvalBranchQuota(50_000);
+    var scratch: [128][]const u8 = undefined;
+    var count: usize = 0;
+    const flag_tables = .{
+        GLOBAL_FLAGS,
+        BUILD_FLAGS,
+        CHECK_FLAGS,
+        UPGRADE_FLAGS,
+        TEST_FLAGS,
+        BENCH_FLAGS,
+        TRANSLATE_C_FLAGS,
+        COMPILE_FLAGS,
+        DOC_FLAGS,
+        INIT_FLAGS,
+    };
+    for (flag_tables) |table_slice| {
+        for (table_slice) |desc| {
+            const takes_required_val = if (desc.value_suffix) |sfx|
+                (sfx.len > 0 and sfx[0] == '=')
+            else
+                false;
+            if (takes_required_val) {
+                var seen_long = false;
+                for (scratch[0..count]) |existing| {
+                    if (std.mem.eql(u8, existing, desc.long_flag)) {
+                        seen_long = true;
+                        break;
+                    }
+                }
+                if (!seen_long) {
+                    scratch[count] = desc.long_flag;
+                    count += 1;
+                }
+                if (@hasField(@TypeOf(desc), "short_flag")) {
+                    if (desc.short_flag) |short_str| {
+                        var seen_short = false;
+                        for (scratch[0..count]) |existing| {
+                            if (std.mem.eql(u8, existing, short_str)) {
+                                seen_short = true;
+                                break;
+                            }
+                        }
+                        if (!seen_short) {
+                            scratch[count] = short_str;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out: [count]FlagVoidKv = undefined;
+    for (scratch[0..count], 0..) |flag_tok, idx| {
+        out[idx] = .{ flag_tok, {} };
+    }
+    break :blk out;
+};
+
+/// $O(1)$ lookup table of required-value CLI flags derived dynamically from canonical `*_FLAGS` tables.
+const PRESCAN_VALUE_FLAG_MAP = std.StaticStringMap(void).initComptime(PRESCAN_VALUE_FLAG_PAIRS);
+
 /// Monotonic atomic counter preventing scratch-path collisions across concurrent `corex run` calls.
 var next_run_scratch_seq = std.atomic.Value(u32).init(1);
 
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Streaming NDJSON v1, Batch JSON, and SARIF 2.1.0 output state shared across CLI command stages (`ADR-28A`).
-const MachineOutputCollector = struct {
-    /// General allocator owning batch JSON event buffers and copied metadata strings.
-    allocator: std.mem.Allocator,
-    /// Active non-pretty wire output format (`ndjson`, `json`, or `sarif`).
-    format: CliDiagFormat,
-    /// Canonical subcommand string (`"check"`, `"build"`, `"test"`, `"upgrade"`, or `"cli"`).
-    cmd_name: []const u8,
-    /// Destination `stdout` writer receiving pure JSON / NDJSON / SARIF bytes.
-    stdout_writer: *std.Io.Writer,
-    /// Outer `VfsSourceMap` living for the full `runCli` invocation.
-    outer_source_map: *vfs.VfsSourceMap,
-    /// Outer `StringInterner` living for the full `runCli` invocation.
-    outer_interner: *mem.StringInterner,
-    /// Monotonic start timestamp captured at `runCli` entry for `sum.ms`.
-    start_ts: std.Io.Clock.Timestamp,
-    /// Effective `--max-errors` cap governing emitted error diagnostics.
-    max_errors: u32,
-    /// `true` once the NDJSON `"k": "hdr"` line has been written to `stdout_writer`.
-    has_emitted_ndjson_header: bool = false,
-    /// Optional workspace or standalone package name (`owned`).
-    pkg_name: ?[]u8 = null,
-    /// Optional 64-bit simulation or fuzz PRNG seed (`"0x{X:0>16}"`).
-    seed: ?u64 = null,
-    /// Optional workspace root directory stripped from emitted POSIX relative paths (`owned`).
-    workspace_root: ?[]u8 = null,
-    /// Total unfixed `.err` diagnostics emitted into the stream.
-    errors_emitted: u32 = 0,
-    /// Total unfixed `.warning` diagnostics emitted into the stream.
-    warnings_emitted: u32 = 0,
-    /// Total excess `.err` diagnostics suppressed by `max_errors`.
-    truncated_errors: u32 = 0,
-    /// Cursor tracking already-emitted diagnostics in `runCli`'s outer `DiagnosticSink`.
-    outer_sink_cursor: usize = 0,
-    /// Cursor tracking already-folded `truncated_error_count` in `runCli`'s outer `DiagnosticSink`.
-    outer_sink_truncated: u32 = 0,
-    /// Total autofixes or upgrade edits applied (`sum.fixed`).
-    fixed_count: u32 = 0,
-    /// Optional count of passed test items (`corex test`).
-    passed_tests: ?u32 = null,
-    /// Optional count of failed test items (`corex test`).
-    failed_tests: ?u32 = null,
-    /// Pre-serialized JSON event objects (without trailing `\n`) accumulated for `--format=json`.
-    batch_raw_events: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Deep-cloned diagnostics (with `TextEdit.replacement_id` re-interned into `outer_interner`) for `--format=sarif`.
-    sarif_sink: DiagnosticSink,
-
-    /// Initializes a `MachineOutputCollector` starting monotonic timing via `io`.
-    fn init(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        format: CliDiagFormat,
-        cmd_name: []const u8,
-        stdout_writer: *std.Io.Writer,
-        outer_source_map: *vfs.VfsSourceMap,
-        outer_interner: *mem.StringInterner,
-        max_errors: u32,
-        seed: ?u64,
-    ) MachineOutputCollector {
-        return .{
-            .allocator = allocator,
-            .format = format,
-            .cmd_name = cmd_name,
-            .stdout_writer = stdout_writer,
-            .outer_source_map = outer_source_map,
-            .outer_interner = outer_interner,
-            .start_ts = std.Io.Clock.Timestamp.now(io, .awake),
-            .max_errors = max_errors,
-            .seed = seed,
-            .sarif_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32)),
-        };
+/// Renders the single aggregated `.pretty` `--max-errors` truncation footer once at the end of a diagnostic pass.
+fn renderPrettyErrorCapFooter(
+    diag_renderer: DiagnosticRenderer,
+    stderr_writer: *std.Io.Writer,
+    cap_state: PrettyErrorCapState,
+    max_errors_limit: u32,
+) !void {
+    if (!cap_state.has_reached_limit and cap_state.truncated_errors == 0) return;
+    if (cap_state.rendered_diag_count > 0) {
+        try stderr_writer.writeByte('\n');
     }
-
-    /// Releases owned batch JSON strings, metadata buffers, and `sarif_sink`.
-    fn deinit(self: *MachineOutputCollector) void {
-        if (self.pkg_name) |pkg_buf| self.allocator.free(pkg_buf);
-        if (self.workspace_root) |ws_buf| self.allocator.free(ws_buf);
-        for (self.batch_raw_events.items) |raw_obj| self.allocator.free(raw_obj);
-        self.batch_raw_events.deinit(self.allocator);
-        self.sarif_sink.deinit();
-        self.* = undefined;
-    }
-
-    /// Updates `(pkg_name, workspace_root, seed)` metadata lazily prior to NDJSON/JSON header emission.
-    fn setMetadata(
-        self: *MachineOutputCollector,
-        pkg_opt: ?[]const u8,
-        workspace_root_opt: ?[]const u8,
-        seed_opt: ?u64,
-    ) !void {
-        if (pkg_opt) |pkg_str| {
-            if (pkg_str.len > 0) {
-                if (self.pkg_name) |old_pkg| self.allocator.free(old_pkg);
-                self.pkg_name = try self.allocator.dupe(u8, pkg_str);
-            }
-        }
-        if (workspace_root_opt) |ws_str| {
-            if (ws_str.len > 0) {
-                if (self.workspace_root) |old_ws| self.allocator.free(old_ws);
-                self.workspace_root = try self.allocator.dupe(u8, ws_str);
-            }
-        }
-        if (seed_opt) |seed_val| {
-            self.seed = seed_val;
-        }
-    }
-
-    /// Constructs a `JsonDiagRenderer` bound to `active_source_map` and `active_interner`.
-    fn makeRenderer(
-        self: *const MachineOutputCollector,
-        active_source_map: ?*vfs.VfsSourceMap,
-        active_interner: ?*const mem.StringInterner,
-    ) JsonDiagRenderer {
-        return JsonDiagRenderer.init(
-            active_source_map orelse self.outer_source_map,
-            active_interner orelse self.outer_interner,
-            self.workspace_root,
+    try diag_renderer.style_config.writeStyled(stderr_writer, .warning, "warning");
+    const shown_errors = if (cap_state.emitted_errors > 0) cap_state.emitted_errors else max_errors_limit;
+    if (cap_state.truncated_errors > 0) {
+        try stderr_writer.print(
+            ": aborting due to {d} previous errors ({d} additional error(s) suppressed; maximum error limit reached)\n",
+            .{ shown_errors, cap_state.truncated_errors },
+        );
+    } else {
+        try stderr_writer.print(
+            ": aborting due to {d} previous errors (maximum error limit reached)\n",
+            .{shown_errors},
         );
     }
+}
 
-    /// Writes the NDJSON v1 `"k": "hdr"` line once on `stdout_writer`.
-    fn ensureNdjsonHeader(self: *MachineOutputCollector) !void {
-        if (self.format != .ndjson or self.has_emitted_ndjson_header) return;
-        self.has_emitted_ndjson_header = true;
-        try self.makeRenderer(null, null).writeStreamHeader(self.stdout_writer, .{
-            .cmd = self.cmd_name,
-            .pkg = self.pkg_name,
-            .seed = self.seed,
-        });
-    }
-
-    /// Clones `diag_item` into `sarif_sink`, re-interning `TextEdit.replacement_id` strings into `outer_interner`.
-    fn appendClonedSarifDiag(
-        self: *MachineOutputCollector,
-        diag_item: diag.Diagnostic,
-        active_interner: ?*const mem.StringInterner,
-    ) !void {
-        const before_len = self.sarif_sink.diagnostics.items.len;
-        try self.sarif_sink.emit(diag_item);
-        if (self.sarif_sink.diagnostics.items.len <= before_len) return;
-        const src_interner = active_interner orelse return;
-        if (src_interner == self.outer_interner) return;
-
-        const cloned_ptr = &self.sarif_sink.diagnostics.items[self.sarif_sink.diagnostics.items.len - 1];
-        if (cloned_ptr.suggestions.len == 0) return;
-        const arena_alloc = self.sarif_sink.arena.asAllocator();
-        const mut_fixes = try arena_alloc.alloc(diag.SuggestedFix, cloned_ptr.suggestions.len);
-        for (cloned_ptr.suggestions, 0..) |fix_item, fix_i| {
-            const mut_edits = try arena_alloc.alloc(diag.TextEdit, fix_item.edits.len);
-            for (fix_item.edits, 0..) |edit_item, edit_i| {
-                var updated_edit = edit_item;
-                if (!edit_item.replacement_id.isNone() and edit_item.replacement_id.asInt() < src_interner.countStrings()) {
-                    updated_edit.replacement_id = try self.outer_interner.intern(src_interner.get(edit_item.replacement_id));
-                } else {
-                    updated_edit.replacement_id = .empty;
-                }
-                mut_edits[edit_i] = updated_edit;
-            }
-            mut_fixes[fix_i] = .{
-                .message = fix_item.message,
-                .applicability = fix_item.applicability,
-                .priority = fix_item.priority,
-                .edits = mut_edits,
-            };
-        }
-        cloned_ptr.suggestions = mut_fixes;
-    }
-
-    /// Emits `"fixed": true` audit diagnostics using pre-fix source coordinates ahead of live post-fix diagnostics.
-    fn emitFixedAuditDiags(
-        self: *MachineOutputCollector,
-        fixed_diags: []const diag.Diagnostic,
-        pre_fix_snapshots: []const check_audit.PreFixFileSnapshot,
-        active_source_map: ?*vfs.VfsSourceMap,
-        active_interner: ?*const mem.StringInterner,
-        applied_fix_count: u32,
-    ) !void {
-        self.fixed_count +|= applied_fix_count;
-        if (self.format == .sarif or fixed_diags.len == 0) return;
-
-        var overrides: std.ArrayListUnmanaged(json_renderer.SourceOverride) = .empty;
-        defer {
-            for (overrides.items) |*ov_item| ov_item.line_index.deinit(self.allocator);
-            overrides.deinit(self.allocator);
-        }
-        try overrides.ensureTotalCapacity(self.allocator, pre_fix_snapshots.len);
-        for (pre_fix_snapshots) |snap_item| {
-            var built_index = try vfs.LineIndex.build(self.allocator, snap_item.source);
-            errdefer built_index.deinit(self.allocator);
-            overrides.appendAssumeCapacity(.{
-                .file_id = snap_item.file_id,
-                .source = snap_item.source,
-                .line_index = built_index,
-            });
-        }
-
-        var jrend = self.makeRenderer(active_source_map, active_interner);
-        jrend.source_overrides = overrides.items;
-        for (fixed_diags) |fixed_item| {
-            if (fixed_item.severity != .err and fixed_item.severity != .warning) continue;
-            if (self.format == .ndjson) {
-                try self.ensureNdjsonHeader();
-                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, fixed_item);
-            } else if (self.format == .json) {
-                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-                errdefer alloc_writer.deinit();
-                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, fixed_item)) {
-                    const owned_slice = try alloc_writer.toOwnedSlice();
-                    errdefer self.allocator.free(owned_slice);
-                    try self.batch_raw_events.append(self.allocator, owned_slice);
-                } else {
-                    alloc_writer.deinit();
-                }
-            }
-        }
-    }
-
-    /// Emits a single live `.err` or `.warning` diagnostic while enforcing `max_errors` and tracking `truncated_errors`.
-    fn emitDiagnostic(
-        self: *MachineOutputCollector,
-        diag_item: diag.Diagnostic,
-        active_source_map: ?*vfs.VfsSourceMap,
-        active_interner: ?*const mem.StringInterner,
-    ) !void {
-        if (diag_item.severity == .err) {
-            if (self.errors_emitted >= self.max_errors) {
-                self.truncated_errors +|= 1;
-                return;
-            }
-            self.errors_emitted +|= 1;
-        } else if (diag_item.severity == .warning) {
-            self.warnings_emitted +|= 1;
-        } else {
-            return;
-        }
-
-        const jrend = self.makeRenderer(active_source_map, active_interner);
-        switch (self.format) {
-            .pretty => {},
-            .ndjson => {
-                try self.ensureNdjsonHeader();
-                _ = try jrend.writeDiagnosticEvent(self.stdout_writer, diag_item);
-            },
-            .json => {
-                var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-                errdefer alloc_writer.deinit();
-                if (try jrend.writeDiagnosticEventObject(&alloc_writer.writer, diag_item)) {
-                    const owned_slice = try alloc_writer.toOwnedSlice();
-                    errdefer self.allocator.free(owned_slice);
-                    try self.batch_raw_events.append(self.allocator, owned_slice);
-                } else {
-                    alloc_writer.deinit();
-                }
-            },
-            .sarif => {
-                try self.appendClonedSarifDiag(diag_item, active_interner);
-            },
-        }
-    }
-
-    /// Emits all diagnostics in `sink_ptr` and folds `sink_ptr.truncated_error_count` into `truncated_errors`.
-    fn emitSink(
-        self: *MachineOutputCollector,
-        sink_ptr: *const DiagnosticSink,
-        active_source_map: ?*vfs.VfsSourceMap,
-        active_interner: ?*const mem.StringInterner,
-    ) !void {
-        for (sink_ptr.asSlice()) |diag_item| {
-            try self.emitDiagnostic(diag_item, active_source_map, active_interner);
-        }
-        self.truncated_errors +|= sink_ptr.truncated_error_count;
-    }
-
-    /// Incrementally emits newly appended diagnostics from `runCli`'s outer `sink_ptr` without mutating `sink_ptr`.
-    fn emitOuterSinkIncremental(
-        self: *MachineOutputCollector,
-        sink_ptr: *const DiagnosticSink,
-        active_source_map: ?*vfs.VfsSourceMap,
-        active_interner: ?*const mem.StringInterner,
-    ) !void {
-        const all_items = sink_ptr.asSlice();
-        if (self.outer_sink_cursor < all_items.len) {
-            for (all_items[self.outer_sink_cursor..]) |diag_item| {
-                try self.emitDiagnostic(diag_item, active_source_map, active_interner);
-            }
-            self.outer_sink_cursor = all_items.len;
-        }
-        if (sink_ptr.truncated_error_count > self.outer_sink_truncated) {
-            self.truncated_errors +|= (sink_ptr.truncated_error_count - self.outer_sink_truncated);
-            self.outer_sink_truncated = sink_ptr.truncated_error_count;
-        }
-    }
-
-    /// Emits a `corex build` `"k": "artifact"` record.
-    fn recordArtifact(self: *MachineOutputCollector, file_path: []const u8, target_triple: []const u8) !void {
-        const jrend = self.makeRenderer(null, null);
-        const event: json_renderer.ArtifactEvent = .{ .file = file_path, .target = target_triple };
-        if (self.format == .ndjson) {
-            try self.ensureNdjsonHeader();
-            try jrend.writeArtifactEvent(self.stdout_writer, event);
-        } else if (self.format == .json) {
-            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-            errdefer alloc_writer.deinit();
-            try jrend.writeArtifactEventObject(&alloc_writer.writer, event);
-            const owned_slice = try alloc_writer.toOwnedSlice();
-            errdefer self.allocator.free(owned_slice);
-            try self.batch_raw_events.append(self.allocator, owned_slice);
-        }
-    }
-
-    /// Emits a `corex upgrade` `"k": "upgraded"` record and increments `fixed_count`.
-    fn recordUpgrade(
-        self: *MachineOutputCollector,
-        file_path: []const u8,
-        rules_slice: []const []const u8,
-        edits_applied: u32,
-    ) !void {
-        const clamped_edits = @max(edits_applied, 1);
-        self.fixed_count +|= clamped_edits;
-        const jrend = self.makeRenderer(null, null);
-        const event: json_renderer.UpgradeEvent = .{
-            .file = file_path,
-            .rules = rules_slice,
-            .edits_applied = clamped_edits,
-        };
-        if (self.format == .ndjson) {
-            try self.ensureNdjsonHeader();
-            try jrend.writeUpgradeEvent(self.stdout_writer, event);
-        } else if (self.format == .json) {
-            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-            errdefer alloc_writer.deinit();
-            try jrend.writeUpgradeEventObject(&alloc_writer.writer, event);
-            const owned_slice = try alloc_writer.toOwnedSlice();
-            errdefer self.allocator.free(owned_slice);
-            try self.batch_raw_events.append(self.allocator, owned_slice);
-        }
-    }
-
-    /// Emits a pre-normalized `cx.test` IPC JSON object (`owned_json_obj`, taking ownership in `.json` mode).
-    fn recordRawJsonEventOwned(self: *MachineOutputCollector, owned_json_obj: []u8) !void {
-        if (self.format == .ndjson) {
-            defer self.allocator.free(owned_json_obj);
-            try self.ensureNdjsonHeader();
-            try self.stdout_writer.writeAll(owned_json_obj);
-            try self.stdout_writer.writeByte('\n');
-        } else if (self.format == .json) {
-            try self.batch_raw_events.append(self.allocator, owned_json_obj);
-        } else {
-            self.allocator.free(owned_json_obj);
-        }
-    }
-
-    /// Emits a fallback `TestFailureEvent` (`"k": "test_fail"`) when a runner fails without IPC frames.
-    fn recordTestFailure(
-        self: *MachineOutputCollector,
-        event: json_renderer.TestFailureEvent,
-        active_source_map: ?*vfs.VfsSourceMap,
-    ) !void {
-        const jrend = self.makeRenderer(active_source_map, null);
-        if (self.format == .ndjson) {
-            try self.ensureNdjsonHeader();
-            try jrend.writeTestFailureEvent(self.stdout_writer, event);
-        } else if (self.format == .json) {
-            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-            errdefer alloc_writer.deinit();
-            try jrend.writeTestFailureEventObject(&alloc_writer.writer, event);
-            const owned_slice = try alloc_writer.toOwnedSlice();
-            errdefer self.allocator.free(owned_slice);
-            try self.batch_raw_events.append(self.allocator, owned_slice);
-        } else if (self.format == .sarif) {
-            try self.sarif_sink.emit(.{
-                .code = .e0007_codegen_backend_failure,
-                .severity = .err,
-                .message = event.msg orelse event.test_name,
-            });
-        }
-    }
-
-    /// Emits a fallback `FuzzFailureEvent` (`"k": "fuzz_fail"`) when a fuzz runner fails without IPC frames.
-    fn recordFuzzFailure(
-        self: *MachineOutputCollector,
-        event: json_renderer.FuzzFailureEvent,
-        active_source_map: ?*vfs.VfsSourceMap,
-    ) !void {
-        const jrend = self.makeRenderer(active_source_map, null);
-        if (self.format == .ndjson) {
-            try self.ensureNdjsonHeader();
-            try jrend.writeFuzzFailureEvent(self.stdout_writer, event);
-        } else if (self.format == .json) {
-            var alloc_writer = std.Io.Writer.Allocating.init(self.allocator);
-            errdefer alloc_writer.deinit();
-            try jrend.writeFuzzFailureEventObject(&alloc_writer.writer, event);
-            const owned_slice = try alloc_writer.toOwnedSlice();
-            errdefer self.allocator.free(owned_slice);
-            try self.batch_raw_events.append(self.allocator, owned_slice);
-        } else if (self.format == .sarif) {
-            try self.sarif_sink.emit(.{
-                .code = .e0007_codegen_backend_failure,
-                .severity = .err,
-                .message = event.msg orelse event.test_name,
-            });
-        }
-    }
-
-    /// Records final `(passed, failed)` counts for `corex test` summary emission.
-    fn setTestCounts(self: *MachineOutputCollector, passed_count: u32, failed_count: u32) void {
-        self.passed_tests = passed_count;
-        self.failed_tests = failed_count;
-    }
-
-    /// Finalizes the NDJSON `"k": "sum"` line, batch JSON envelope, or SARIF 2.1.0 report onto `stdout_writer`.
-    fn finish(self: *MachineOutputCollector, io: std.Io, force_fail: bool) !void {
-        const end_ts = std.Io.Clock.Timestamp.now(io, .awake);
-        const raw_ns = self.start_ts.durationTo(end_ts).raw.nanoseconds;
-        const elapsed_ns: u64 = @intCast(@max(@as(i96, 0), raw_ns));
-        const is_ok = !force_fail and self.errors_emitted == 0 and (self.failed_tests orelse 0) == 0;
-        const summary: json_renderer.StreamSummary = .{
-            .ok = is_ok,
-            .errors = self.errors_emitted,
-            .warnings = self.warnings_emitted,
-            .fixed = self.fixed_count,
-            .passed = self.passed_tests,
-            .failed = self.failed_tests,
-            .truncated = self.truncated_errors,
-            .elapsed_ns = elapsed_ns,
-        };
-        const header: json_renderer.StreamHeader = .{
-            .cmd = self.cmd_name,
-            .pkg = self.pkg_name,
-            .seed = self.seed,
-        };
-        const jrend = self.makeRenderer(null, null);
-        switch (self.format) {
-            .pretty => {},
-            .ndjson => {
-                try self.ensureNdjsonHeader();
-                try jrend.writeStreamSummary(self.stdout_writer, summary);
-            },
-            .json => {
-                const stream_events = try self.allocator.alloc(
-                    json_renderer.StreamEvent,
-                    self.batch_raw_events.items.len,
-                );
-                defer self.allocator.free(stream_events);
-                for (self.batch_raw_events.items, 0..) |raw_obj, idx| {
-                    stream_events[idx] = .{ .raw_json_object = raw_obj };
-                }
-                try jrend.writeBatchJsonEnvelope(
-                    self.stdout_writer,
-                    header,
-                    &.{},
-                    &.{},
-                    stream_events,
-                    summary,
-                );
-            },
-            .sarif => {
-                try jrend.writeSarifReport(
-                    self.stdout_writer,
-                    self.sarif_sink.asSlice(),
-                    COREX_VERSION,
-                );
-            },
-        }
-    }
-};
-
-/// Renders `sink_ptr` to `stderr_writer` (enforcing `max_errors_limit` across files) or forwards to `collector_opt`.
+/// Renders `sink_ptr` to `stderr_writer` (accumulating cross-file `max_errors_limit` truncation) or `collector_opt`.
 fn renderOrCollectSinkCapped(
     allocator: std.mem.Allocator,
     collector_opt: ?*MachineOutputCollector,
@@ -2046,56 +2186,49 @@ fn renderOrCollectSinkCapped(
     diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
     sink_ptr: *const DiagnosticSink,
-    pretty_errors_io: ?*u32,
+    pretty_cap_io: ?*PrettyErrorCapState,
     max_errors_limit: u32,
 ) !void {
-    if (sink_ptr.diagnostics.items.len == 0 and sink_ptr.truncated_error_count == 0) return;
+    _ = allocator;
+    if (sink_ptr.diagnostics.items.len == 0 and !sink_ptr.has_reached_limit and sink_ptr.truncated_error_count == 0) {
+        return;
+    }
     if (collector_opt) |collector| {
         try collector.emitSink(sink_ptr, active_source_map, active_interner);
         return;
     }
-    if (pretty_errors_io) |emitted_ptr| {
-        if ((sink_ptr.error_count > 0 and emitted_ptr.* +| sink_ptr.error_count > max_errors_limit) or
-            sink_ptr.truncated_error_count > 0)
-        {
-            const was_already_truncated = emitted_ptr.* > max_errors_limit;
-            var capped_sink = DiagnosticSink.initWithLimit(allocator, std.math.maxInt(u32));
-            defer capped_sink.deinit();
-            var local_suppressed: u32 = sink_ptr.truncated_error_count;
-            for (sink_ptr.diagnostics.items) |diag_item| {
-                if (diag_item.severity == .err) {
-                    if (emitted_ptr.* >= max_errors_limit) {
-                        emitted_ptr.* +|= 1;
-                        local_suppressed +|= 1;
-                        continue;
-                    }
-                    emitted_ptr.* +|= 1;
-                }
-                try capped_sink.emit(diag_item);
+
+    var local_cap = PrettyErrorCapState{};
+    const cap_state = pretty_cap_io orelse &local_cap;
+
+    for (sink_ptr.diagnostics.items) |diag_item| {
+        if (diag_item.severity == .err) {
+            if (cap_state.emitted_errors >= max_errors_limit) {
+                cap_state.truncated_errors +|= 1;
+                cap_state.has_reached_limit = true;
+                continue;
             }
-            if (sink_ptr.truncated_error_count > 0) {
-                emitted_ptr.* +|= sink_ptr.truncated_error_count;
+            cap_state.emitted_errors +|= 1;
+            if (cap_state.emitted_errors >= max_errors_limit) {
+                cap_state.has_reached_limit = true;
             }
-            if (!was_already_truncated and (local_suppressed > 0 or sink_ptr.has_reached_limit)) {
-                capped_sink.truncated_error_count = local_suppressed;
-                capped_sink.has_reached_limit = true;
-                capped_sink.max_errors = max_errors_limit;
-                capped_sink.error_count = max_errors_limit;
-            }
-            if (capped_sink.diagnostics.items.len > 0 or
-                capped_sink.has_reached_limit or
-                capped_sink.truncated_error_count > 0)
-            {
-                try diag_renderer.renderAll(stderr_writer, &capped_sink);
-            }
-            return;
         }
-        emitted_ptr.* +|= sink_ptr.error_count;
+        if (cap_state.rendered_diag_count > 0) {
+            try stderr_writer.writeByte('\n');
+        }
+        try diag_renderer.renderDiagnostic(stderr_writer, diag_item);
+        cap_state.rendered_diag_count +|= 1;
     }
-    if (sink_ptr.diagnostics.items.len == 0 and !sink_ptr.has_reached_limit and sink_ptr.truncated_error_count == 0) {
-        return;
+    if (sink_ptr.truncated_error_count > 0) {
+        cap_state.truncated_errors +|= sink_ptr.truncated_error_count;
+        cap_state.has_reached_limit = true;
+    } else if (sink_ptr.has_reached_limit and cap_state.emitted_errors >= max_errors_limit) {
+        cap_state.has_reached_limit = true;
     }
-    try diag_renderer.renderAll(stderr_writer, sink_ptr);
+
+    if (pretty_cap_io == null) {
+        try renderPrettyErrorCapFooter(diag_renderer, stderr_writer, local_cap, max_errors_limit);
+    }
 }
 
 /// Flushes newly emitted diagnostics in `runCli`'s outer `sink_ptr` once to `collector_opt` or `stderr_writer`.
@@ -2114,7 +2247,6 @@ fn flushOuterCliSink(
         return;
     }
     if (sink_ptr.diagnostics.items.len == 0 and sink_ptr.truncated_error_count == 0) return;
-    var pretty_errs: u32 = 0;
     try renderOrCollectSinkCapped(
         allocator,
         null,
@@ -2123,7 +2255,7 @@ fn flushOuterCliSink(
         diag_renderer,
         stderr_writer,
         sink_ptr,
-        &pretty_errs,
+        null,
         max_errors_limit,
     );
     sink_ptr.diagnostics.clearRetainingCapacity();
@@ -2155,35 +2287,29 @@ fn emitInvalidCliFormatDiagnostic(
     });
 }
 
-/// Outcome of parsing a `--fuzz-input=<hex>` counterexample payload.
-const FuzzInputHexResult = union(enum) {
-    /// Validated lowercase hexadecimal byte string (`<= MAX_FUZZ_REPLAY_HEX_CHARS`).
-    ok: []const u8,
-    /// Odd length or non-hexadecimal character encountered.
-    invalid_hex: void,
-    /// Hexadecimal byte string exceeds `MAX_FUZZ_REPLAY_HEX_CHARS` (`64 KiB`).
-    exceeds_max_bytes: void,
-};
-
 /// Returns `true` when `token` is `--format` or `--format=…` so missing-value flags never swallow format selectors.
 inline fn isFormatFlagToken(token: []const u8) bool {
     return std.mem.eql(u8, token, "--format") or std.mem.startsWith(u8, token, "--format=");
 }
 
-/// Validates and normalizes a `--fuzz-input=<hex>` argument (`<= 64 KiB`) to lowercase hexadecimal.
-fn parseAndNormalizeFuzzInputHex(arena_alloc: std.mem.Allocator, raw_input: []const u8) !FuzzInputHexResult {
-    var trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
-    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
-        trimmed = trimmed[2..];
+/// Returns the first positional token before `--` in `raw_args`, skipping values of `PRESCAN_VALUE_FLAG_MAP` flags.
+fn prescanFirstPositionalToken(raw_args: []const []const u8) ?[]const u8 {
+    var idx: usize = 0;
+    while (idx < raw_args.len) : (idx += 1) {
+        const tok = raw_args[idx];
+        if (std.mem.eql(u8, tok, "--")) return null;
+        if (std.mem.startsWith(u8, tok, "-")) {
+            if (PRESCAN_VALUE_FLAG_MAP.has(tok) and
+                idx + 1 < raw_args.len and
+                !std.mem.startsWith(u8, raw_args[idx + 1], "-"))
+            {
+                idx += 1;
+            }
+            continue;
+        }
+        return tok;
     }
-    if (trimmed.len > MAX_FUZZ_REPLAY_HEX_CHARS) return .exceeds_max_bytes;
-    if ((trimmed.len % 2) != 0) return .invalid_hex;
-    const normalized = try arena_alloc.alloc(u8, trimmed.len);
-    for (trimmed, 0..) |ch_byte, idx| {
-        if (!std.ascii.isHex(ch_byte)) return .invalid_hex;
-        normalized[idx] = std.ascii.toLower(ch_byte);
-    }
-    return .{ .ok = normalized };
+    return null;
 }
 
 /// Parses `(passed, failed)` test counts from `cx.test` `stdout`/`stderr` banners, falling back to discovered count.
@@ -2775,7 +2901,7 @@ fn renderBuildSinkFiltered(
     diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
     collector_opt: ?*MachineOutputCollector,
-    pretty_errors_io: *u32,
+    pretty_cap_io: *PrettyErrorCapState,
     max_errors_limit: u32,
     has_errors_io: *bool,
     warning_count_io: *u32,
@@ -2799,7 +2925,7 @@ fn renderBuildSinkFiltered(
                 diag_renderer,
                 stderr_writer,
                 &non_lint_sink,
-                pretty_errors_io,
+                pretty_cap_io,
                 max_errors_limit,
             );
             if (non_lint_sink.hasErrors()) has_errors_io.* = true;
@@ -2836,7 +2962,7 @@ fn renderBuildSinkFiltered(
             diag_renderer,
             stderr_writer,
             &filtered_sink,
-            pretty_errors_io,
+            pretty_cap_io,
             max_errors_limit,
         );
         if (filtered_sink.hasErrors()) has_errors_io.* = true;
@@ -2869,7 +2995,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
 
     var has_errors = false;
     var warning_count: u32 = 0;
-    var pretty_errors_emitted: u32 = 0;
+    var pretty_cap = PrettyErrorCapState{};
 
     if (is_check_only) {
         var has_std_core_root = false;
@@ -2900,7 +3026,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                         diag_renderer,
                         stderr_writer,
                         &parsed_art.diagnostics,
-                        &pretty_errors_emitted,
+                        &pretty_cap,
                         max_errors_limit,
                     );
                     has_errors = true;
@@ -2916,7 +3042,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                             diag_renderer,
                             stderr_writer,
                             sig_sink,
-                            &pretty_errors_emitted,
+                            &pretty_cap,
                             max_errors_limit,
                         );
                         has_errors = true;
@@ -2936,7 +3062,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     diag_renderer,
                     stderr_writer,
                     proj_sink,
-                    &pretty_errors_emitted,
+                    &pretty_cap,
                     max_errors_limit,
                 );
                 warning_count +|= countWarningsInSink(proj_sink);
@@ -2968,7 +3094,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                                 diag_renderer,
                                 stderr_writer,
                                 ct_sink,
-                                &pretty_errors_emitted,
+                                &pretty_cap,
                                 max_errors_limit,
                             );
                             warning_count +|= countWarningsInSink(ct_sink);
@@ -2980,6 +3106,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     }
                 }
             }
+        }
+        if (collector_opt == null) {
+            try renderPrettyErrorCapFooter(diag_renderer, stderr_writer, pretty_cap, max_errors_limit);
         }
         return .{ .has_errors = has_errors, .warning_count = warning_count };
     }
@@ -2994,7 +3123,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
             diag_renderer,
             stderr_writer,
             collector_opt,
-            &pretty_errors_emitted,
+            &pretty_cap,
             max_errors_limit,
             &has_errors,
             &warning_count,
@@ -3021,7 +3150,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     diag_renderer,
                     stderr_writer,
                     &dir_err_sink,
-                    &pretty_errors_emitted,
+                    &pretty_cap,
                     max_errors_limit,
                 );
             }
@@ -3037,7 +3166,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 diag_renderer,
                 stderr_writer,
                 collector_opt,
-                &pretty_errors_emitted,
+                &pretty_cap,
                 max_errors_limit,
                 &has_errors,
                 &warning_count,
@@ -3065,7 +3194,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 diag_renderer,
                 stderr_writer,
                 collector_opt,
-                &pretty_errors_emitted,
+                &pretty_cap,
                 max_errors_limit,
                 &has_errors,
                 &warning_count,
@@ -3084,7 +3213,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 diag_renderer,
                 stderr_writer,
                 collector_opt,
-                &pretty_errors_emitted,
+                &pretty_cap,
                 max_errors_limit,
                 &has_errors,
                 &warning_count,
@@ -3111,7 +3240,7 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                     diag_renderer,
                     stderr_writer,
                     collector_opt,
-                    &pretty_errors_emitted,
+                    &pretty_cap,
                     max_errors_limit,
                     &has_errors,
                     &warning_count,
@@ -3122,6 +3251,9 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
                 if (ct_art.has_errors) has_errors = true;
             }
         }
+    }
+    if (collector_opt == null) {
+        try renderPrettyErrorCapFooter(diag_renderer, stderr_writer, pretty_cap, max_errors_limit);
     }
     return .{ .has_errors = has_errors, .warning_count = warning_count };
 }
@@ -3775,7 +3907,6 @@ fn renderCompileFailureDiagnostics(
     }
     if (db.getOptimizedMirDiagnostics(primary_root_fid, is_release_mode)) |opt_sink| {
         if (opt_sink.diagnostics.items.len > 0 or opt_sink.truncated_error_count > 0) {
-            var opt_pretty_errs: u32 = 0;
             try renderOrCollectSinkCapped(
                 allocator,
                 collector_opt,
@@ -3784,7 +3915,7 @@ fn renderCompileFailureDiagnostics(
                 diag_renderer,
                 stderr_writer,
                 opt_sink,
-                &opt_pretty_errs,
+                null,
                 max_errors_limit,
             );
             return;
@@ -4490,6 +4621,98 @@ fn buildChildRunnerEnvironMap(
     return child_env;
 }
 
+/// Synthesizes a fallback `test_fail` or `fuzz_fail` event when a runner fails without structured IPC frames.
+fn emitFallbackRunnerFailure(
+    allocator: std.mem.Allocator,
+    collector: *MachineOutputCollector,
+    source_map: *vfs.VfsSourceMap,
+    db: *query_db.CompilerDb,
+    items: []const DiscoveredRunnerItem,
+    fallback_fid: mem.FileId,
+    stem_label: []const u8,
+    info: ExecuteSubcommandAction,
+    active_seed_opt: ?u64,
+    mode: json_renderer.TestExecMode,
+    raw_stderr: []const u8,
+    default_msg: []const u8,
+) !void {
+    const first_opt: ?DiscoveredRunnerItem = if (items.len > 0) items[0] else null;
+    const test_name = if (first_opt) |first_item| first_item.display_name else stem_label;
+    const item_fid = if (first_opt) |first_item| first_item.file_id else fallback_fid;
+    const decl_span = if (first_opt) |first_item|
+        db.symbol_table.getSymbol(first_item.sym_idx).decl_span
+    else
+        mem.Span.init(item_fid, 0, 0);
+    const span4 = json_renderer.resolveSpan4(source_map, decl_span);
+    const raw_path = if (!item_fid.isNone()) source_map.getFilePath(item_fid) else "<cli>";
+    const msg_slice = extractFallbackTestFailureMsg(raw_stderr, default_msg);
+
+    const is_fuzz_item = if (first_opt) |first_item|
+        (first_item.param_count == 1 or info.is_fuzz_enabled or info.fuzz_input_hex != null)
+    else
+        (info.is_fuzz_enabled or info.fuzz_input_hex != null);
+
+    const needs_filter_quotes = test_name.len == 0 or
+        std.mem.indexOfAny(u8, test_name, " \t\r\n\"'\\$&|;()<>?*[]`!#") != null;
+    var filter_arg_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer filter_arg_buf.deinit(allocator);
+    if (needs_filter_quotes) {
+        try filter_arg_buf.appendSlice(allocator, "--filter=\"");
+        for (test_name) |ch_byte| {
+            if (ch_byte == '"' or ch_byte == '\\') {
+                try filter_arg_buf.append(allocator, '\\');
+            }
+            try filter_arg_buf.append(allocator, ch_byte);
+        }
+        try filter_arg_buf.append(allocator, '"');
+    } else {
+        try filter_arg_buf.appendSlice(allocator, "--filter=");
+        try filter_arg_buf.appendSlice(allocator, test_name);
+    }
+
+    if (is_fuzz_item) {
+        const hex_in = info.fuzz_input_hex orelse "";
+        const replay_cmd = try std.fmt.allocPrint(
+            allocator,
+            "corex test --fuzz-input=0x{s} {s}",
+            .{ hex_in, filter_arg_buf.items },
+        );
+        defer allocator.free(replay_cmd);
+        try collector.recordFuzzFailure(.{
+            .test_name = test_name,
+            .runs = 1,
+            .shrunk = @intCast(hex_in.len / 2),
+            .seed = active_seed_opt orelse 0,
+            .file = raw_path,
+            .span = span4,
+            .input_hex = hex_in,
+            .msg = msg_slice,
+            .replay = replay_cmd,
+        }, source_map);
+    } else {
+        const replay_cmd = if (mode == .diff_backends)
+            try std.fmt.allocPrint(allocator, "corex test --diff-backends {s}", .{filter_arg_buf.items})
+        else if (active_seed_opt) |seed_val|
+            try std.fmt.allocPrint(
+                allocator,
+                "corex test --sim --seed=0x{X:0>16} {s}",
+                .{ seed_val, filter_arg_buf.items },
+            )
+        else
+            try std.fmt.allocPrint(allocator, "corex test {s}", .{filter_arg_buf.items});
+        defer allocator.free(replay_cmd);
+        try collector.recordTestFailure(.{
+            .test_name = test_name,
+            .mode = mode,
+            .seed = active_seed_opt,
+            .file = raw_path,
+            .span = span4,
+            .msg = msg_slice,
+            .replay = replay_cmd,
+        }, source_map);
+    }
+}
+
 /// Synthesizes `__corex_test_runner.cx` / `__corex_bench_runner.cx` (or runs standalone `fn main`) for `test` and `bench`.
 fn executeCxTestOrBenchSuite(
     allocator: std.mem.Allocator,
@@ -4515,7 +4738,6 @@ fn executeCxTestOrBenchSuite(
     const is_bench_sub = exec_info.subcommand == .bench;
     const sub_label = if (is_bench_sub) "bench" else "test";
     const is_machine = collector_opt != null;
-    var pretty_errs: u32 = 0;
     if (try rejectForbiddenUpdateSnapshots(sink, exec_info, environ_map, false)) {
         try flushOuterCliSink(
             allocator,
@@ -4627,100 +4849,6 @@ fn executeCxTestOrBenchSuite(
 
     var child_env = try buildChildRunnerEnvironMap(allocator, environ_map, exec_info);
     defer child_env.deinit();
-
-    // Helper for synthesizing a fallback `test_fail` or `fuzz_fail` event when a runner fails without IPC frames:
-    const emitFallbackRunnerFailure = struct {
-        fn emit(
-            alloc: std.mem.Allocator,
-            col: *MachineOutputCollector,
-            smap: *vfs.VfsSourceMap,
-            cdb: *query_db.CompilerDb,
-            items: []const DiscoveredRunnerItem,
-            fallback_fid: mem.FileId,
-            stem_label: []const u8,
-            info: ExecuteSubcommandAction,
-            active_seed_opt: ?u64,
-            mode: json_renderer.TestExecMode,
-            raw_stderr: []const u8,
-            default_msg: []const u8,
-        ) !void {
-            const first_opt: ?DiscoveredRunnerItem = if (items.len > 0) items[0] else null;
-            const test_name = if (first_opt) |it| it.display_name else stem_label;
-            const item_fid = if (first_opt) |it| it.file_id else fallback_fid;
-            const decl_span = if (first_opt) |it|
-                cdb.symbol_table.getSymbol(it.sym_idx).decl_span
-            else
-                mem.Span.init(item_fid, 0, 0);
-            const span4 = json_renderer.resolveSpan4(smap, decl_span);
-            const raw_path = if (!item_fid.isNone()) smap.getFilePath(item_fid) else "<cli>";
-            const msg_slice = extractFallbackTestFailureMsg(raw_stderr, default_msg);
-
-            const is_fuzz_item = if (first_opt) |it|
-                (it.param_count == 1 or info.is_fuzz_enabled or info.fuzz_input_hex != null)
-            else
-                (info.is_fuzz_enabled or info.fuzz_input_hex != null);
-
-            const needs_filter_quotes = test_name.len == 0 or
-                std.mem.indexOfAny(u8, test_name, " \t\r\n\"'\\$&|;()<>?*[]`!#") != null;
-            var filter_arg_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer filter_arg_buf.deinit(alloc);
-            if (needs_filter_quotes) {
-                try filter_arg_buf.appendSlice(alloc, "--filter=\"");
-                for (test_name) |ch_byte| {
-                    if (ch_byte == '"' or ch_byte == '\\') {
-                        try filter_arg_buf.append(alloc, '\\');
-                    }
-                    try filter_arg_buf.append(alloc, ch_byte);
-                }
-                try filter_arg_buf.append(alloc, '"');
-            } else {
-                try filter_arg_buf.appendSlice(alloc, "--filter=");
-                try filter_arg_buf.appendSlice(alloc, test_name);
-            }
-
-            if (is_fuzz_item) {
-                const hex_in = info.fuzz_input_hex orelse "";
-                const replay_cmd = try std.fmt.allocPrint(
-                    alloc,
-                    "corex test --fuzz-input=0x{s} {s}",
-                    .{ hex_in, filter_arg_buf.items },
-                );
-                defer alloc.free(replay_cmd);
-                try col.recordFuzzFailure(.{
-                    .test_name = test_name,
-                    .runs = 1,
-                    .shrunk = @intCast(hex_in.len / 2),
-                    .seed = active_seed_opt orelse 0,
-                    .file = raw_path,
-                    .span = span4,
-                    .input_hex = hex_in,
-                    .msg = msg_slice,
-                    .replay = replay_cmd,
-                }, smap);
-            } else {
-                const replay_cmd = if (mode == .diff_backends)
-                    try std.fmt.allocPrint(alloc, "corex test --diff-backends {s}", .{filter_arg_buf.items})
-                else if (active_seed_opt) |sd|
-                    try std.fmt.allocPrint(
-                        alloc,
-                        "corex test --sim --seed=0x{X:0>16} {s}",
-                        .{ sd, filter_arg_buf.items },
-                    )
-                else
-                    try std.fmt.allocPrint(alloc, "corex test {s}", .{filter_arg_buf.items});
-                defer alloc.free(replay_cmd);
-                try col.recordTestFailure(.{
-                    .test_name = test_name,
-                    .mode = mode,
-                    .seed = active_seed_opt,
-                    .file = raw_path,
-                    .span = span4,
-                    .msg = msg_slice,
-                    .replay = replay_cmd,
-                }, smap);
-            }
-        }
-    }.emit;
 
     // [2] Preserve standalone `fn main` verification when no `test` / `bench` items are present:
     if (discovered_items.items.len == 0 and has_standalone_main and active_filter == null) {
@@ -4836,7 +4964,7 @@ fn executeCxTestOrBenchSuite(
                                     diag_renderer,
                                     stderr_writer,
                                     &vm_trap_sink,
-                                    &pretty_errs,
+                                    null,
                                     max_errors_limit,
                                 );
                             }
@@ -4878,7 +5006,7 @@ fn executeCxTestOrBenchSuite(
                                 diag_renderer,
                                 stderr_writer,
                                 &vm_trap_sink,
-                                &pretty_errs,
+                                null,
                                 max_errors_limit,
                             );
                         }
@@ -5585,7 +5713,7 @@ fn executeCxTestOrBenchSuite(
                             diag_renderer,
                             stderr_writer,
                             &vm_trap_sink,
-                            &pretty_errs,
+                            null,
                             max_errors_limit,
                         );
                     }
@@ -5644,7 +5772,7 @@ fn executeCxTestOrBenchSuite(
                         diag_renderer,
                         stderr_writer,
                         &vm_trap_sink,
-                        &pretty_errs,
+                        null,
                         max_errors_limit,
                     );
                 }
@@ -7231,8 +7359,7 @@ fn executePackageOrScriptWorkflow(
     if (collector_opt) |collector| {
         if (check_fix_report) |fix_rep| {
             try collector.emitFixedAuditDiags(
-                fix_rep.applied_audit_diags.items,
-                fix_rep.pre_fix_snapshots,
+                fix_rep.applied_audit_entries.items,
                 source_map,
                 &db.interner,
                 fix_rep.applied_fix_count,
@@ -7336,7 +7463,6 @@ fn executePackageOrScriptWorkflow(
             .target_cap_arg = exec_info.explain_caps_cap,
         });
         if (explain_sink.diagnostics.items.len > 0 or explain_sink.truncated_error_count > 0) {
-            var exp_pretty_errs: u32 = 0;
             try renderOrCollectSinkCapped(
                 allocator,
                 collector_opt,
@@ -7345,7 +7471,7 @@ fn executePackageOrScriptWorkflow(
                 diag_renderer,
                 stderr_writer,
                 &explain_sink,
-                &exp_pretty_errs,
+                null,
                 max_errors_limit,
             );
         }
@@ -8674,6 +8800,122 @@ fn collectWorkspaceObservedPackageCaps(
     }
 }
 
+/// Forwards accumulated `UpgradedFileReport` records to `collector_opt` using $O(k)$ `@ctz` bit iteration.
+fn flushUpgradedReportsToCollector(
+    collector_opt: ?*MachineOutputCollector,
+    reports: []const upgrade_engine.UpgradedFileReport,
+) !void {
+    const collector = collector_opt orelse return;
+    var rules_buf: [upgrade_rules.UPGRADE_RULE_COUNT][]const u8 = undefined;
+    for (reports) |rep_item| {
+        var rule_len: usize = 0;
+        var remaining_mask: u64 = rep_item.rules_mask;
+        while (remaining_mask != 0) : (remaining_mask &= remaining_mask - 1) {
+            const bit_idx: usize = @ctz(remaining_mask);
+            if (bit_idx < upgrade_rules.UPGRADE_RULE_CATALOG.len and rule_len < rules_buf.len) {
+                rules_buf[rule_len] = upgrade_rules.UPGRADE_RULE_CATALOG[bit_idx].rule_code;
+                rule_len += 1;
+            }
+        }
+        if (rule_len == 0) {
+            if (rep_item.fallback_rule_label) |fallback_label| {
+                rules_buf[0] = fallback_label;
+                rule_len = 1;
+            }
+        }
+        try collector.recordUpgrade(rep_item.file_path, rules_buf[0..rule_len], rep_item.edits_applied);
+    }
+}
+
+/// Emits structured pending-migration diagnostics into `collector_opt` for `corex upgrade --check` (`ndjson`/`json`/`sarif`).
+fn flushPendingUpgradeReportsToCollector(
+    allocator: std.mem.Allocator,
+    collector_opt: ?*MachineOutputCollector,
+    source_map: *vfs.VfsSourceMap,
+    interner: *const mem.StringInterner,
+    reports: []const upgrade_engine.UpgradedFileReport,
+) !void {
+    const collector = collector_opt orelse return;
+    for (reports) |rep_item| {
+        var diag_code: diag.DiagnosticCode = .w0403_deprecated_symbol;
+        var has_primary_code = false;
+        var rule_list_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer rule_list_buf.deinit(allocator);
+
+        var remaining_mask: u64 = rep_item.rules_mask;
+        while (remaining_mask != 0) : (remaining_mask &= remaining_mask - 1) {
+            const bit_idx: usize = @ctz(remaining_mask);
+            if (bit_idx < upgrade_rules.UPGRADE_RULE_CATALOG.len) {
+                const cat_entry = upgrade_rules.UPGRADE_RULE_CATALOG[bit_idx];
+                if (!has_primary_code) {
+                    if (cat_entry.related_diagnostic) |rel_code| {
+                        diag_code = rel_code;
+                        has_primary_code = true;
+                    }
+                }
+                if (rule_list_buf.items.len > 0) {
+                    try rule_list_buf.appendSlice(allocator, ", ");
+                }
+                try rule_list_buf.appendSlice(allocator, cat_entry.rule_code);
+            }
+        }
+        if (rule_list_buf.items.len == 0) {
+            const fallback_lbl = rep_item.fallback_rule_label orelse "edition-2026";
+            try rule_list_buf.appendSlice(allocator, fallback_lbl);
+            if (std.mem.eql(u8, fallback_lbl, "accept-caps") or std.mem.endsWith(u8, rep_item.file_path, "corex.lock")) {
+                diag_code = .e0014_lockfile_drift_or_corrupt;
+            } else if (std.mem.endsWith(u8, rep_item.file_path, "corex.toml")) {
+                diag_code = .e0013_invalid_manifest_or_pkg_name;
+            }
+        }
+
+        const pending_fid: mem.FileId = blk_fid: {
+            if (source_map.interner.lookup(rep_item.file_path)) |existing_sid| {
+                if (source_map.path_to_file_id.get(existing_sid)) |existing_fid| {
+                    break :blk_fid existing_fid;
+                }
+            }
+            break :blk_fid try source_map.setOverlay(rep_item.file_path, "", .root);
+        };
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "pending CoreX 2026 migration ({d} pending edit(s): {s})",
+            .{ @max(rep_item.edits_applied, 1), rule_list_buf.items },
+        );
+        defer allocator.free(msg);
+
+        try collector.emitDiagnostic(
+            .{
+                .code = diag_code,
+                .severity = .err,
+                .primary_span = mem.Span.init(pending_fid, 0, 0),
+                .message = msg,
+                .notes = &.{"help: run `corex upgrade` to apply pending migrations"},
+            },
+            source_map,
+            interner,
+        );
+    }
+}
+
+/// Mounts `file_path` into `source_map` and resolves the byte `Span` of `package_name` inside `file_bytes`.
+fn resolveManifestOrLockPackageSpan(
+    source_map: *vfs.VfsSourceMap,
+    file_path: []const u8,
+    file_bytes: []const u8,
+    package_name: []const u8,
+) !mem.Span {
+    const file_id = try source_map.setOverlay(file_path, file_bytes, .root);
+    if (package_name.len > 0) {
+        if (std.mem.indexOf(u8, file_bytes, package_name)) |byte_pos| {
+            const start_u32: u32 = @intCast(@min(byte_pos, std.math.maxInt(u32)));
+            const end_u32: u32 = @intCast(@min(byte_pos + package_name.len, std.math.maxInt(u32)));
+            return mem.Span.init(file_id, start_u32, end_u32);
+        }
+    }
+    return mem.Span.init(file_id, 0, @intCast(@min(file_bytes.len, 1)));
+}
+
 /// Dispatches `corex upgrade` (`--list`, `--explain`, `--rule`, `--check`, `--accept-caps`, and zero-arg discovery).
 fn executeUpgradeSubcommand(
     allocator: std.mem.Allocator,
@@ -8966,32 +9208,6 @@ fn executeUpgradeSubcommand(
         upgraded_reports.deinit(allocator);
     }
 
-    const flushUpgradedReportsToCollector = struct {
-        fn flush(
-            col_opt: ?*MachineOutputCollector,
-            reports: []const upgrade_engine.UpgradedFileReport,
-        ) !void {
-            const col = col_opt orelse return;
-            var rules_buf: [upgrade_rules.UPGRADE_RULE_COUNT][]const u8 = undefined;
-            for (reports) |rep_item| {
-                var rule_len: usize = 0;
-                for (upgrade_rules.UPGRADE_RULE_CATALOG) |cat_entry| {
-                    if ((rep_item.rules_mask & cat_entry.id.bitMask()) != 0 and rule_len < rules_buf.len) {
-                        rules_buf[rule_len] = cat_entry.rule_code;
-                        rule_len += 1;
-                    }
-                }
-                if (rule_len == 0) {
-                    if (rep_item.fallback_rule_label) |fb_lbl| {
-                        rules_buf[0] = fb_lbl;
-                        rule_len = 1;
-                    }
-                }
-                try col.recordUpgrade(rep_item.file_path, rules_buf[0..rule_len], rep_item.edits_applied);
-            }
-        }
-    }.flush;
-
     var env_cfg = try resolveToolchainEnvConfig(allocator, environ_map);
     defer env_cfg.deinit(allocator);
 
@@ -9174,14 +9390,42 @@ fn executeUpgradeSubcommand(
 
                 if (accept_outcome.has_denied_cap_violation or accept_outcome.unaccepted_escalation_bits != 0) {
                     if (collector_opt != null) {
+                        const eff_viol_bits = if (accept_outcome.violating_cap_bits != 0)
+                            accept_outcome.violating_cap_bits
+                        else
+                            accept_outcome.unaccepted_escalation_bits;
+                        const cap_names_str = try upgrade_engine.formatCapabilityMaskList(allocator, eff_viol_bits);
+                        defer allocator.free(cap_names_str);
+
+                        const viol_span = if (accept_outcome.is_lockfile_violation and lock_bytes_opt != null)
+                            try resolveManifestOrLockPackageSpan(
+                                source_map,
+                                lock_path,
+                                lock_bytes_opt.?,
+                                accept_outcome.offending_package,
+                            )
+                        else
+                            try resolveManifestOrLockPackageSpan(
+                                source_map,
+                                toml_path,
+                                raw_toml,
+                                accept_outcome.offending_package,
+                            );
+
                         try sink.emit(.{
                             .code = .e0324_package_capability_violation,
                             .severity = .err,
+                            .primary_span = viol_span,
                             .message = try std.fmt.allocPrint(
                                 sink.arena.asAllocator(),
                                 "package `{s}` exceeds authorized capability policy during `corex upgrade --accept-caps`",
                                 .{accept_outcome.offending_package},
                             ),
+                            .witness = .{
+                                .contract_or_pkg = accept_outcome.offending_package,
+                                .violating_effect_or_budget = if (cap_names_str.len > 0) cap_names_str else "capability",
+                                .hops = &.{},
+                            },
                         });
                         try flushOuterCliSink(
                             allocator,
@@ -9267,7 +9511,17 @@ fn executeUpgradeSubcommand(
                     },
                 };
                 if (upg_code != 0 or exec_info.is_check_only) {
-                    try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+                    if (exec_info.is_check_only) {
+                        try flushPendingUpgradeReportsToCollector(
+                            allocator,
+                            collector_opt,
+                            source_map,
+                            interner,
+                            upgraded_reports.items,
+                        );
+                    } else {
+                        try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+                    }
                     return upg_code;
                 }
 
@@ -9399,7 +9653,17 @@ fn executeUpgradeSubcommand(
             return 1;
         },
     };
-    try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+    if (exec_info.is_check_only) {
+        try flushPendingUpgradeReportsToCollector(
+            allocator,
+            collector_opt,
+            source_map,
+            interner,
+            upgraded_reports.items,
+        );
+    } else {
+        try flushUpgradedReportsToCollector(collector_opt, upgraded_reports.items);
+    }
     return final_upg_code;
 }
 
@@ -9513,7 +9777,39 @@ fn computePosixRelativePath(file_path: []const u8, base_dir: []const u8, scratch
     return view;
 }
 
+/// Flushes any newly appended outer CLI diagnostics into `collector_opt`, finalizes machine output, and returns `exit_code`.
+fn finishWithExit(
+    collector_opt: ?*MachineOutputCollector,
+    io: std.Io,
+    outer_sink: *const DiagnosticSink,
+    source_map: *vfs.VfsSourceMap,
+    interner: *const mem.StringInterner,
+    exit_code: u8,
+) !u8 {
+    if (collector_opt) |collector| {
+        try collector.emitOuterSinkIncremental(outer_sink, source_map, interner);
+        try collector.finish(io, exit_code != 0);
+    }
+    return exit_code;
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
+
+/// Validates and normalizes a `--fuzz-input=<hex>` argument (`<= 64 KiB`) to lowercase hexadecimal.
+pub fn parseAndNormalizeFuzzInputHex(arena_alloc: std.mem.Allocator, raw_input: []const u8) !FuzzInputHexResult {
+    var trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+        trimmed = trimmed[2..];
+    }
+    if (trimmed.len > MAX_FUZZ_REPLAY_HEX_CHARS) return .exceeds_max_bytes;
+    if ((trimmed.len % 2) != 0) return .invalid_hex;
+    const normalized = try arena_alloc.alloc(u8, trimmed.len);
+    for (trimmed, 0..) |ch_byte, idx| {
+        if (!std.ascii.isHex(ch_byte)) return .invalid_hex;
+        normalized[idx] = std.ascii.toLower(ch_byte);
+    }
+    return .{ .ok = normalized };
+}
 
 /// Executes synthesized `corex test` / `corex bench` runner generation against a pre-mounted `CompilerDb` (`STD-04`).
 pub fn runSuiteOnMountedDb(
@@ -9820,48 +10116,20 @@ pub fn suggestFlagForSubcommand(unknown_flag: []const u8, subcommand: ?Subcomman
 
 /// Parses CLI arguments (excluding `argv[0]`), emitting `E0001`–`E0006`/`E0019`/`E0022` into `sink` on error.
 pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCommand {
-    // [0] Pre-scan subcommand, `--format`, and `--max-errors` so `sink.max_errors` and `diag_format` hold from byte 0:
+    // [0] Pre-scan subcommand, `--format`, and `--max-errors` in O(N) via `PRESCAN_VALUE_FLAG_MAP`:
+    const prescan_first_pos = prescanFirstPositionalToken(raw_args);
+    const prescan_sub: ?SubcommandId = if (prescan_first_pos) |first_tok| SubcommandId.fromName(first_tok) else null;
+    const has_direct_script_target = if (prescan_first_pos) |first_tok|
+        (prescan_sub == null and std.mem.endsWith(u8, first_tok, ".cx"))
+    else
+        false;
+
     var prescan_fmt: CliDiagFormat = .pretty;
     {
-        var prescan_sub: ?SubcommandId = null;
-        var has_seen_first_pos = false;
-        for (raw_args, 0..) |cand_tok, cand_i| {
-            if (std.mem.eql(u8, cand_tok, "--")) break;
-            if (std.mem.startsWith(u8, cand_tok, "-")) continue;
-            if (cand_i > 0) {
-                const prev_tok = raw_args[cand_i - 1];
-                if (std.mem.eql(u8, prev_tok, "--color") or
-                    std.mem.eql(u8, prev_tok, "--format") or
-                    std.mem.eql(u8, prev_tok, "--max-errors") or
-                    std.mem.eql(u8, prev_tok, "--explain") or
-                    std.mem.eql(u8, prev_tok, "--fix-code") or
-                    std.mem.eql(u8, prev_tok, "--manifest-path") or
-                    std.mem.eql(u8, prev_tok, "--target") or
-                    std.mem.eql(u8, prev_tok, "--ofmt") or
-                    std.mem.eql(u8, prev_tok, "--link") or
-                    std.mem.eql(u8, prev_tok, "--comptime-limit") or
-                    std.mem.eql(u8, prev_tok, "--output") or
-                    std.mem.eql(u8, prev_tok, "-o") or
-                    std.mem.eql(u8, prev_tok, "--features") or
-                    std.mem.eql(u8, prev_tok, "-F") or
-                    std.mem.eql(u8, prev_tok, "--define") or
-                    std.mem.eql(u8, prev_tok, "-D") or
-                    std.mem.eql(u8, prev_tok, "--include-dir") or
-                    std.mem.eql(u8, prev_tok, "-I") or
-                    std.mem.eql(u8, prev_tok, "--lib") or
-                    std.mem.eql(u8, prev_tok, "-l") or
-                    std.mem.eql(u8, prev_tok, "--lib-dir") or
-                    std.mem.eql(u8, prev_tok, "-L"))
-                {
-                    continue;
-                }
-            }
-            if (!has_seen_first_pos) {
-                has_seen_first_pos = true;
-                prescan_sub = SubcommandId.fromName(cand_tok);
-                break;
-            }
-        }
+        const allows_machine_diag_fmt = if (prescan_sub) |sub_id|
+            (sub_id == .build or sub_id == .check or sub_id == .@"test" or sub_id == .upgrade)
+        else
+            (prescan_first_pos == null);
 
         var prescan_max_err: ?u32 = null;
         var ps_idx: usize = 0;
@@ -9870,7 +10138,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             if (std.mem.eql(u8, ps_tok, "--")) break;
             if (!std.mem.startsWith(u8, ps_tok, "-")) continue;
 
-            if (prescan_sub != .bench and std.mem.startsWith(u8, ps_tok, "--format=")) {
+            if (std.mem.startsWith(u8, ps_tok, "--format=")) {
                 const raw_fval = ps_tok["--format=".len..];
                 if (prescan_sub == .doc) {
                     if (std.mem.eql(u8, raw_fval, "json")) {
@@ -9878,10 +10146,12 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     } else if (doc_engine.DocOutputFormat.parse(raw_fval) != null) {
                         prescan_fmt = .pretty;
                     }
-                } else if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
-                    prescan_fmt = valid_fmt;
+                } else if (allows_machine_diag_fmt) {
+                    if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
+                        prescan_fmt = valid_fmt;
+                    }
                 }
-            } else if (prescan_sub != .bench and std.mem.eql(u8, ps_tok, "--format")) {
+            } else if (std.mem.eql(u8, ps_tok, "--format")) {
                 if (ps_idx + 1 < raw_args.len and !std.mem.startsWith(u8, raw_args[ps_idx + 1], "-")) {
                     ps_idx += 1;
                     const raw_fval = raw_args[ps_idx];
@@ -9891,8 +10161,10 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         } else if (doc_engine.DocOutputFormat.parse(raw_fval) != null) {
                             prescan_fmt = .pretty;
                         }
-                    } else if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
-                        prescan_fmt = valid_fmt;
+                    } else if (allows_machine_diag_fmt) {
+                        if (CliDiagFormat.parse(raw_fval)) |valid_fmt| {
+                            prescan_fmt = valid_fmt;
+                        }
                     }
                 }
             } else if (std.mem.startsWith(u8, ps_tok, "--max-errors=")) {
@@ -9980,6 +10252,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
     var is_bench_quick = false;
     var diag_format: CliDiagFormat = prescan_fmt;
     var pre_subcommand_format_flag: ?[]const u8 = null;
+    var pre_subcommand_format_value: ?[]const u8 = null;
     var max_errors_cli: ?u32 = null;
     var explain_selector: ?[]const u8 = null;
     var has_fix_code_filter = false;
@@ -9992,14 +10265,6 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
     var is_after_double_dash = false;
     var is_direct_script_invocation = false;
     var pre_dash_count: ?usize = null;
-    const has_direct_script_target = blk_script: {
-        for (raw_args) |cand_arg| {
-            if (std.mem.eql(u8, cand_arg, "--")) break;
-            if (std.mem.startsWith(u8, cand_arg, "-")) continue;
-            break :blk_script SubcommandId.fromName(cand_arg) == null and std.mem.endsWith(u8, cand_arg, ".cx");
-        }
-        break :blk_script false;
-    };
 
     var arg_idx: usize = 0;
     while (arg_idx < raw_args.len) : (arg_idx += 1) {
@@ -10017,9 +10282,8 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             const is_compile_sub = (selected_subcommand != null and isCompileSubcommand(selected_subcommand.?)) or
                 (selected_subcommand == null and has_direct_script_target);
             const is_compile_or_translate = is_compile_sub or selected_subcommand == .translate_c;
-            const supports_cli_diag_format = selected_subcommand == .build or selected_subcommand == .check or
-                selected_subcommand == .@"test" or selected_subcommand == .upgrade or
-                (selected_subcommand == null and !has_direct_script_target);
+            const supports_post_sub_diag_format = selected_subcommand == .build or selected_subcommand == .check or
+                selected_subcommand == .@"test" or selected_subcommand == .upgrade;
             const supports_diag_explain = selected_subcommand == .build or selected_subcommand == .check or
                 selected_subcommand == .@"test";
             const is_ofmt_spelling = std.mem.eql(u8, arg_text, "-ofmt") or
@@ -10031,20 +10295,23 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             } else if (std.mem.eql(u8, arg_text, "-V") or std.mem.eql(u8, arg_text, "--version")) {
                 has_version_flag = true;
             } else if (selected_subcommand == .doc and !std.mem.startsWith(u8, arg_text, "--color")) {
-                try raw_subcommand_args_list.append(arena_alloc, arg_text);
                 if (std.mem.eql(u8, arg_text, "--llm-guide")) {
-                    // Validated switch.
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                 } else if (std.mem.eql(u8, arg_text, "--internal-core")) {
                     is_internal_core = true;
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                 } else if (std.mem.eql(u8, arg_text, "--signatures")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_idx + 1 < raw_args.len and !std.mem.startsWith(u8, raw_args[arg_idx + 1], "-") and !doc_has_query_arg) {
                         arg_idx += 1;
                         doc_has_query_arg = true;
                         try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
                     }
                 } else if (std.mem.startsWith(u8, arg_text, "--signatures=")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_text["--signatures=".len..].len > 0) doc_has_query_arg = true;
                 } else if (std.mem.eql(u8, arg_text, "--search")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_idx + 1 >= raw_args.len or
                         raw_args[arg_idx + 1].len == 0 or
                         isFormatFlagToken(raw_args[arg_idx + 1]))
@@ -10060,6 +10327,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
                     }
                 } else if (std.mem.startsWith(u8, arg_text, "--search=")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_text["--search=".len..].len == 0) {
                         try emitMissingCliArgDiagnostic(
                             sink,
@@ -10070,6 +10338,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         doc_has_query_arg = true;
                     }
                 } else if (std.mem.eql(u8, arg_text, "--format")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_idx + 1 >= raw_args.len) {
                         try emitInvalidCliFormatDiagnostic(
                             sink,
@@ -10093,6 +10362,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         }
                     }
                 } else if (std.mem.startsWith(u8, arg_text, "--format=")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     const raw_doc_fmt = arg_text["--format=".len..];
                     if (doc_engine.DocOutputFormat.parse(raw_doc_fmt)) |parsed_doc_fmt| {
                         diag_format = if (parsed_doc_fmt == .json) .json else .pretty;
@@ -10104,33 +10374,27 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                             "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
                         );
                     }
-                } else if (std.mem.eql(u8, arg_text, "--out") or std.mem.eql(u8, arg_text, "-o")) {
-                    if (arg_idx + 1 >= raw_args.len or
-                        raw_args[arg_idx + 1].len == 0 or
-                        isFormatFlagToken(raw_args[arg_idx + 1]))
-                    {
-                        try emitMissingCliArgDiagnostic(
-                            sink,
-                            "`--out` requires a destination file `<path>`",
-                            "help: pass `--out=<path>` or `-o <path>`",
-                        );
-                    } else {
-                        arg_idx += 1;
-                        output_path = try arena_alloc.dupe(u8, raw_args[arg_idx]);
-                        try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
-                    }
-                } else if (std.mem.startsWith(u8, arg_text, "--out=")) {
-                    const out_val = arg_text["--out=".len..];
-                    if (out_val.len == 0) {
-                        try emitMissingCliArgDiagnostic(
-                            sink,
-                            "`--out=` requires a non-empty file `<path>`",
-                            "help: pass `--out=<path>`",
-                        );
-                    } else {
-                        output_path = try arena_alloc.dupe(u8, out_val);
+                } else if (!is_ofmt_spelling and
+                    !std.mem.eql(u8, arg_text, "-out") and
+                    !std.mem.startsWith(u8, arg_text, "-out=") and
+                    try tryExtractStringFlagValue(
+                        raw_args,
+                        &arg_idx,
+                        "--out",
+                        "-o",
+                        "`--out` / `-o` requires a destination file `<path>`",
+                        "help: pass `--out=<path>`, `-o=<path>`, or `-o <path>`",
+                        sink,
+                        &extracted_str,
+                    ))
+                {
+                    if (extracted_str) |out_val| {
+                        output_path = out_val;
+                        try raw_subcommand_args_list.append(arena_alloc, "-o");
+                        try raw_subcommand_args_list.append(arena_alloc, out_val);
                     }
                 } else if (std.mem.eql(u8, arg_text, "--pkg")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_idx + 1 >= raw_args.len or
                         raw_args[arg_idx + 1].len == 0 or
                         isFormatFlagToken(raw_args[arg_idx + 1]))
@@ -10145,6 +10409,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         try raw_subcommand_args_list.append(arena_alloc, raw_args[arg_idx]);
                     }
                 } else if (std.mem.startsWith(u8, arg_text, "--pkg=")) {
+                    try raw_subcommand_args_list.append(arena_alloc, arg_text);
                     if (arg_text["--pkg=".len..].len == 0) {
                         try emitMissingCliArgDiagnostic(
                             sink,
@@ -10161,8 +10426,22 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 } else {
                     try emitUnknownFlagDiagnostic(sink, arg_text, .init);
                 }
-            } else if (supports_cli_diag_format and std.mem.startsWith(u8, arg_text, "--format=")) {
-                if (selected_subcommand == null) pre_subcommand_format_flag = arg_text;
+            } else if (selected_subcommand == null and !has_direct_script_target and
+                std.mem.startsWith(u8, arg_text, "--format="))
+            {
+                pre_subcommand_format_flag = arg_text;
+                pre_subcommand_format_value = arg_text["--format=".len..];
+            } else if (selected_subcommand == null and !has_direct_script_target and
+                std.mem.eql(u8, arg_text, "--format"))
+            {
+                pre_subcommand_format_flag = arg_text;
+                if (arg_idx + 1 >= raw_args.len) {
+                    pre_subcommand_format_value = "";
+                } else {
+                    arg_idx += 1;
+                    pre_subcommand_format_value = raw_args[arg_idx];
+                }
+            } else if (supports_post_sub_diag_format and std.mem.startsWith(u8, arg_text, "--format=")) {
                 const raw_dfmt = arg_text["--format=".len..];
                 if (CliDiagFormat.parse(raw_dfmt)) |parsed_dfmt| {
                     diag_format = parsed_dfmt;
@@ -10174,8 +10453,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
                     );
                 }
-            } else if (supports_cli_diag_format and std.mem.eql(u8, arg_text, "--format")) {
-                if (selected_subcommand == null) pre_subcommand_format_flag = arg_text;
+            } else if (supports_post_sub_diag_format and std.mem.eql(u8, arg_text, "--format")) {
                 if (arg_idx + 1 >= raw_args.len) {
                     try emitInvalidCliFormatDiagnostic(
                         sink,
@@ -10248,9 +10526,15 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |fix_csv| {
                     var step_bitset: std.StaticBitSet(256) = .empty;
                     if (diag.parseFixCodeFilter(fix_csv, &step_bitset)) |bad_tok| {
-                        const is_wildcard = std.mem.eql(u8, bad_tok, "*");
-                        const notes_slice: []const []const u8 = if (!is_wildcard) blk_hint: {
-                            if (explain_cards.suggestClosestExplainSelector(bad_tok)) |closest_sel| {
+                        const bad_tok_trimmed = std.mem.trim(u8, bad_tok, " \t\r\n");
+                        const is_empty_seg = bad_tok_trimmed.len == 0;
+                        const is_forbidden = !is_empty_seg and diag.isForbiddenLintSelector(bad_tok_trimmed);
+                        const notes_slice: []const []const u8 = if (is_empty_seg)
+                            &.{"help: remove empty comma-separated segments (e.g., `--fix-code=E0446,unused-import`)"}
+                        else if (is_forbidden)
+                            &.{"help: list explicit diagnostic codes (`E0446`) or lint slugs (`unused-import`)"}
+                        else blk_hint: {
+                            if (explain_cards.suggestClosestExplainSelector(bad_tok_trimmed)) |closest_sel| {
                                 const hint_arr = try arena_alloc.alloc([]const u8, 1);
                                 hint_arr[0] = try std.fmt.allocPrint(
                                     arena_alloc,
@@ -10260,21 +10544,25 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                                 break :blk_hint hint_arr;
                             }
                             break :blk_hint &.{};
-                        } else &.{"help: list explicit diagnostic codes (`E0446`) or lint slugs (`unused-import`)"};
+                        };
                         try sink.emit(.{
                             .code = .e0019_invalid_lint_rule_or_glob,
                             .severity = .err,
-                            .message = if (is_wildcard)
+                            .message = if (is_empty_seg)
+                                "empty rule selector segment in `--fix-code`"
+                            else if (std.mem.eql(u8, bad_tok_trimmed, "*"))
+                                "wildcard selector `*` is forbidden in `--fix-code`"
+                            else if (is_forbidden)
                                 try std.fmt.allocPrint(
                                     arena_alloc,
-                                    "wildcard selector `{s}` is forbidden in `--fix-code`",
-                                    .{bad_tok},
+                                    "blanket or category selector `{s}` is forbidden in `--fix-code`",
+                                    .{bad_tok_trimmed},
                                 )
                             else
                                 try std.fmt.allocPrint(
                                     arena_alloc,
                                     "unknown diagnostic code or lint rule selector `{s}` in `--fix-code`",
-                                    .{bad_tok},
+                                    .{bad_tok_trimmed},
                                 ),
                             .notes = notes_slice,
                         });
@@ -11189,34 +11477,49 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             if (SubcommandId.fromName(arg_text)) |sub_id| {
                 selected_subcommand = sub_id;
                 if (pre_subcommand_format_flag) |pre_fmt_flag| {
+                    const pre_fmt_val = pre_subcommand_format_value orelse "";
                     if (sub_id == .doc) {
-                        if (diag_format == .json) {
-                            try raw_subcommand_args_list.append(arena_alloc, "--format=json");
-                        } else if (diag_format == .pretty) {
-                            try raw_subcommand_args_list.append(arena_alloc, "--format=pretty");
+                        if (doc_engine.DocOutputFormat.parse(pre_fmt_val)) |parsed_doc_fmt| {
+                            diag_format = if (parsed_doc_fmt == .json) .json else .pretty;
+                            try raw_subcommand_args_list.append(
+                                arena_alloc,
+                                try std.fmt.allocPrint(arena_alloc, "--format={s}", .{parsed_doc_fmt.asStr()}),
+                            );
                         } else {
+                            diag_format = .pretty;
                             try emitInvalidCliFormatDiagnostic(
                                 sink,
-                                diag_format.asStr(),
+                                pre_fmt_val,
                                 "`pretty`, `md`, or `json`",
                                 "help: valid `corex doc` formats are `pretty`, `md`, and `json`",
                             );
-                            diag_format = .pretty;
                         }
                     } else if (sub_id == .bench) {
-                        if (diag_format == .json) {
-                            bench_format = .json;
-                            diag_format = .pretty;
+                        diag_format = .pretty;
+                        if (BenchReportFormat.parse(pre_fmt_val)) |parsed_bfmt| {
+                            bench_format = parsed_bfmt;
                         } else {
                             try emitInvalidCliFormatDiagnostic(
                                 sink,
-                                diag_format.asStr(),
+                                pre_fmt_val,
                                 "`table`, `json`, or `csv`",
                                 "help: pass `--format=table`, `--format=json`, or `--format=csv`",
                             );
-                            diag_format = .pretty;
                         }
-                    } else if (sub_id != .build and sub_id != .check and sub_id != .@"test" and sub_id != .upgrade) {
+                    } else if (sub_id == .build or sub_id == .check or sub_id == .@"test" or sub_id == .upgrade) {
+                        if (CliDiagFormat.parse(pre_fmt_val)) |parsed_dfmt| {
+                            diag_format = parsed_dfmt;
+                        } else {
+                            diag_format = .pretty;
+                            try emitInvalidCliFormatDiagnostic(
+                                sink,
+                                pre_fmt_val,
+                                "`pretty`, `ndjson`, `json`, or `sarif`",
+                                "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
+                            );
+                        }
+                    } else {
+                        diag_format = .pretty;
                         try emitUnknownFlagDiagnostic(sink, pre_fmt_flag, sub_id);
                     }
                 }
@@ -11225,9 +11528,11 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 is_direct_script_invocation = true;
                 try positional_list.append(arena_alloc, arg_text);
                 if (pre_subcommand_format_flag) |pre_fmt_flag| {
+                    diag_format = .pretty;
                     try emitUnknownFlagDiagnostic(sink, pre_fmt_flag, .run);
                 }
             } else {
+                diag_format = .pretty;
                 try emitUnknownSubcommandDiagnostic(sink, arg_text);
             }
         } else {
@@ -11263,6 +11568,17 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         ),
                         "help: usage: `corex init [name] [--agents]`",
                     );
+                } else if (init_scaffold.hasInvalidInitTargetDir(arg_text)) {
+                    try sink.emit(.{
+                        .code = .e0001_unknown_cli_flag,
+                        .severity = .err,
+                        .message = try std.fmt.allocPrint(
+                            arena_alloc,
+                            "invalid target directory `{s}` for `corex init`; parent `..` segments and control characters are forbidden",
+                            .{arg_text},
+                        ),
+                        .notes = &.{"help: pass a clean relative or subdirectory name (or `.` to initialize the current directory)"},
+                    });
                 }
                 try raw_subcommand_args_list.append(arena_alloc, arg_text);
             }
@@ -11270,17 +11586,26 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
         }
     }
 
-    if (pre_subcommand_format_flag != null and
-        selected_subcommand == null and
-        !has_help_flag and
-        !has_version_flag and
-        !sink.hasErrors())
-    {
-        try emitMissingCliArgDiagnostic(
-            sink,
-            "missing subcommand for `--format`",
-            "help: pass `check`, `build`, `test`, `upgrade`, or `doc`",
-        );
+    if (pre_subcommand_format_flag != null and selected_subcommand == null) {
+        const pre_fmt_val = pre_subcommand_format_value orelse "";
+        if (CliDiagFormat.parse(pre_fmt_val)) |parsed_dfmt| {
+            diag_format = parsed_dfmt;
+            if (!has_help_flag and !has_version_flag and !sink.hasErrors()) {
+                try emitMissingCliArgDiagnostic(
+                    sink,
+                    "missing subcommand for `--format`",
+                    "help: pass `check`, `build`, `test`, `upgrade`, `doc`, or `bench`",
+                );
+            }
+        } else {
+            diag_format = .pretty;
+            try emitInvalidCliFormatDiagnostic(
+                sink,
+                pre_fmt_val,
+                "`pretty`, `ndjson`, `json`, or `sarif`",
+                "help: pass `--format=pretty`, `--format=ndjson`, `--format=json`, or `--format=sarif`",
+            );
+        }
     }
 
     sink.max_errors = diag.resolveEffectiveMaxErrors(max_errors_cli, diag_format);
@@ -12283,23 +12608,6 @@ pub fn runCli(
             defer if (collector_inst) |*col_ptr| col_ptr.deinit();
             const collector_opt: ?*MachineOutputCollector = if (collector_inst != null) &collector_inst.? else null;
 
-            const finishWithExit = struct {
-                fn done(
-                    col_ptr_opt: ?*MachineOutputCollector,
-                    io_h: std.Io,
-                    outer_sink: *const DiagnosticSink,
-                    smap: *vfs.VfsSourceMap,
-                    str_int: *const mem.StringInterner,
-                    rc: u8,
-                ) !u8 {
-                    if (col_ptr_opt) |col_ptr| {
-                        try col_ptr.emitOuterSinkIncremental(outer_sink, smap, str_int);
-                        try col_ptr.finish(io_h, rc != 0);
-                    }
-                    return rc;
-                }
-            }.done;
-
             if (try rejectForbiddenUpdateSnapshots(&sink, effective_exec_info, environ_map, false)) {
                 try flushOuterCliSink(
                     allocator,
@@ -12545,8 +12853,7 @@ pub fn runCli(
                 if (collector_opt) |col_ptr| {
                     if (check_fix_report) |fix_rep| {
                         try col_ptr.emitFixedAuditDiags(
-                            fix_rep.applied_audit_diags.items,
-                            fix_rep.pre_fix_snapshots,
+                            fix_rep.applied_audit_entries.items,
                             &source_map,
                             &db.interner,
                             fix_rep.applied_fix_count,
@@ -12613,7 +12920,6 @@ pub fn runCli(
                                 },
                             );
                             if (explain_sink.diagnostics.items.len > 0 or explain_sink.truncated_error_count > 0) {
-                                var exp_pretty_errs: u32 = 0;
                                 try renderOrCollectSinkCapped(
                                     allocator,
                                     collector_opt,
@@ -12622,7 +12928,7 @@ pub fn runCli(
                                     diag_renderer,
                                     stderr_writer,
                                     &explain_sink,
-                                    &exp_pretty_errs,
+                                    null,
                                     eff_max_errors,
                                 );
                             }

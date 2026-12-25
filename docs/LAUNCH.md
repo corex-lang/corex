@@ -43,7 +43,7 @@ Immediately after `Phase 12.8` completes the 5-slice holistic codebase simplific
         -   Opt-in 18-line vendor-neutral `AGENTS.md` emitted strictly when `--agents` is passed (zero dotfile sprawl by default).
 2.  **`corex doc` Structured Documentation Generator & Agent Introspection (`[Live]` in `Phase 11.4d` / `ADR-28A`–`28C`, `SW-008`):**
     -   Pairs `< 1 ms` `<tree_blake3>.cxd` binary sidecars (`64 B` `CxdHeader` / `CxdSymbolRecord`) with `< 4 ms` `LosslessCstArena` `subtree_size` body-skipping + single-`DefId` `FnRegionSummary` SAST projection so every documented function displays its exact canonical signature, default parameters, `/` and `*` parameter zones, 1-turn inline `T!E` / `T?!E` / `Future[T!E]` error-variant expansion (up to `@from` depth `2`), `@no_alloc` / `@no_panic` / `@no_block` / `@max_stack` contracts, and inferred capabilities (`fs`, `net`, `alloc`, `ffi`) without manual repetition (`E0021` Jaro–Winkler typo suggestions on misses).
-    -   Supports `--format=json` (exporting `cx-api-docs.json` for `corex-lang/website`), `--format=md`, `--signatures`, `--search <query>`, `--pkg <pkg>`, `--out <path>`, and a `2,623 B` raw-DEFLATE `.rodata` embedded language/MVS cheat sheet (`corex doc --llm-guide`, `< 35 µs` stack-only inflation, paired with `--format=ndjson|json|sarif` diagnostics, `--fix-code`, `--max-errors`, `--explain`, and `--fuzz-input` across `check`, `build`, `test`, and `upgrade`; regenerate final `cx-api-docs.json` from the self-hosted `v0.0.1` binary here in Stage `L0`).
+    -   Supports `--format=json` (exporting `cx-api-docs.json` for `corex-lang/website`), `--format=md`, `--signatures`, `--search <query>`, `--pkg <pkg>`, `--out <path>`, and a `<= 4 KiB` raw-DEFLATE `.rodata` embedded language/MVS cheat sheet (`corex doc --llm-guide`, `< 35 µs` stack-only inflation, paired with `--format=ndjson|json|sarif` diagnostics, `--fix-code`, `--max-errors`, `--explain`, and `--fuzz-input` across `check`, `build`, `test`, and `upgrade`; regenerate final `cx-api-docs.json` from the self-hosted `v0.0.1` binary here in Stage `L0`).
 3.  **Final `v0.0.1` Benchmark & Footprint Audit:**
     -   Execute the full `bench` suite on the self-hosted `v0.0.1` binary across Linux, macOS, Windows, and `wasm32`, recording verified numbers for `benchmarks.json` and confirming the `< 1 MB` compressed toolchain distribution budget.
 
@@ -88,7 +88,7 @@ Most developers discovering a new systems language on Hacker News, Reddit, or Lo
     -   *5-Minute Quickstart* (`install` → `corex init` → `corex run` → `corex test`).
     -   *CoreX Language Tour* (structured walkthrough of types, MVS ownership, `T!E`/`T?`, generics & Type Groups, C FFI, concurrency, and `comptime`).
     -   *5-Minute Cheat Sheets* (*CoreX for Rustaceans*, *CoreX for C/Zig Programmers*, *CoreX for Go/Python Developers*).
-    -   *`cx.*` Standard Library Reference* rendered automatically from `cx-api-docs.json`, accompanied by `/llms.txt`, `/llms-full.txt`, and clean `.md` URL mirrors (`/api/cx.<mod>.md`) for zero-noise agentic browsing (`SW-008`).
+    -   *`cx.*` Standard Library Reference* rendered automatically from `cx-api-docs.json`, accompanied by `/llms.txt`, `/llms-small.txt`, `/llms-full.txt`, `Accept: text/markdown` content negotiation, and clean `.md` URL mirrors (`/api/cx.<mod>.md`) for zero-noise agentic browsing (`SW-008`).
 
 ---
 

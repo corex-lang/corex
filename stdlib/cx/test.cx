@@ -176,6 +176,8 @@ pub(super) struct SancovPcSpan {
 pub(super) struct TestHarnessSlab {
     /| Canary magic tag `TEST_SLAB_MAGIC` (`"CXTESTH1"`) at offset `0` validating initialized slab state.
     pub(super) magic: u64,
+    /| One-shot callback invoked by `core/panic` before `@panic` under structured `ndjson`/`json` test runs.
+    pub(super) on_panic_hook: (fn(FmtArgs, SourceLoc, bool))?,
     /| Cumulative `__sanitizer_cov_trace_*` comparison/switch/div/gep callback invocations.
     pub(super) cmp_events: u64,
     /| Count of unique `SanCov` edges unlocked across `sweep_sancov_counters_simd` calls in this process.
@@ -304,6 +306,14 @@ comptime {
         "TestHarnessTlsHeader must fit within @tls_alloc_state() bytes 344..352 ahead of cx.bench (376..384)",
     );
     @compile_assert(
+        @type_info[TestHarnessSlab]().as_struct().fields[0].byte_offset == 0_usize,
+        "TestHarnessSlab.magic must remain at byte offset 0",
+    );
+    @compile_assert(
+        @type_info[TestHarnessSlab]().as_struct().fields[1].byte_offset == @size_of[u64](),
+        "TestHarnessSlab.on_panic_hook must remain at byte offset 8",
+    );
+    @compile_assert(
         @size_of[TestHarnessSlab]() <= 65_536_usize,
         "TestHarnessSlab must fit within a single 64 KiB OS virtual page",
     );
@@ -347,6 +357,20 @@ pub(super) fn deref_initialized_slab(slab_ptr: *mut TestHarnessSlab, /): (&mut T
     return .Some(slab);
 }
 
+/| Borrows the active thread-local `TestHarnessSlab` without mapping new pages when uninitialized.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn active_slab_mut(): (&mut TestHarnessSlab)? {
+    let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+    if hdr_ptr.is_null() {
+        return .None;
+    }
+    return deref_initialized_slab(
+        unsafe {
+            hdr_ptr.*.slab_ptr
+        },
+    );
+}
+
 /| Lazily maps `TestHarnessSlab` (`1` x `64 KiB` page) with re-entrancy and canary protection under `--fuzz`.
 @no_fuzz_instrument
 @std_cap_boundary(clears: [env, unsafe_op, alloc, may_panic])
@@ -387,6 +411,9 @@ pub(super) fn ensure_harness_slab(): *mut TestHarnessSlab {
             unsafe {
                 @memset(mapped as *mut opaque, 0_u8, @size_of[TestHarnessSlab]());
                 mapped.*.magic = TEST_SLAB_MAGIC;
+                if init_ndjson_state == 2_u8 {
+                    mapped.*.on_panic_hook = .Some(on_prelude_panic_hook);
+                }
                 mapped.*.ndjson_format_state = init_ndjson_state;
             }
             hdr.slab_ptr = mapped;
@@ -724,6 +751,18 @@ pub(super) fn str_from_valid_utf8(bytes: &[u8], /): str? {
             @str_from_utf8_unchecked(bytes)
         },
     );
+}
+
+/| Returns the longest valid UTF-8 prefix of `bytes` as a zero-allocation `str` view.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op])
+fn str_from_valid_utf8_prefix(bytes: &[u8], /): str {
+    let valid_len: usize = longest_valid_utf8_prefix(bytes);
+    if valid_len == 0_usize or valid_len > bytes.len() {
+        return "";
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(bytes.as_ptr(), valid_len))
+    };
 }
 
 /| Returns the byte length (`0..=bytes.len()`) of the longest valid UTF-8 codepoint prefix of `bytes`.
@@ -1225,6 +1264,8 @@ fn begin_active_test_context(name: str, mode: u8, seed: u64, /) {
         slab.active_seed = seed;
         slab.active_mode = mode;
         slab.has_emitted_fail_evt = false;
+        slab.on_panic_hook = if slab.ndjson_format_state == 2_u8 => .Some(on_prelude_panic_hook)
+            else .None;
     }
 }
 
@@ -1243,6 +1284,7 @@ fn set_active_fuzz_candidate(cand_bytes: &[u8], run_count: u64, /) {
 fn has_cleared_active_test_with_prior_evt(): bool {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
         let did_emit: bool = slab.has_emitted_fail_evt;
+        slab.on_panic_hook = .None;
         slab.active_test_ptr = .null;
         slab.active_test_len = 0_usize;
         slab.active_fuzz_ptr = .null;
@@ -1341,10 +1383,10 @@ fn emit_test_fail_ipc_frame(
     frame.push(b'}');
     frame.push(0x1F_u8);
 
-    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
-        slab.has_emitted_fail_evt = true;
-    }
     if str_from_valid_utf8(frame.as_slice()) is .Some(frame_txt) {
+        if active_slab_mut() is .Some(slab) {
+            slab.has_emitted_fail_evt = true;
+        }
         eprintln(frame_txt);
     }
 }
@@ -1395,24 +1437,26 @@ fn emit_fuzz_fail_ipc_frame(
         frame.extend_from_slice(b",\"input_str\":");
         append_json_string(&mut frame, valid_utf8);
     }
-    if not file_path.is_empty() {
-        frame.extend_from_slice(b",\"file\":");
-        append_json_string(&mut frame, file_path);
-        frame.extend_from_slice(b",\"span\":[0,0,");
-        append_u64_decimal(&mut frame, if line_1b > 0_u32 => line_1b as u64 else 1_u64);
-        frame.push(b',');
-        append_u64_decimal(&mut frame, if col_1b > 0_u32 => col_1b as u64 else 1_u64);
-        frame.push(b']');
-    }
+    frame.extend_from_slice(b",\"file\":");
+    append_json_string(&mut frame, if file_path.is_empty() => "<cli>" else file_path);
+    frame.extend_from_slice(b",\"span\":[0,0,");
+    append_u64_decimal(&mut frame, if line_1b > 0_u32 => line_1b as u64 else 1_u64);
+    frame.push(b',');
+    append_u64_decimal(&mut frame, if col_1b > 0_u32 => col_1b as u64 else 1_u64);
+    frame.push(b']');
     if not msg_text.is_empty() {
         frame.extend_from_slice(b",\"msg\":");
         append_json_string(&mut frame, msg_text);
     }
 
     var replay_buf = Vec[u8].with_capacity(96_usize +% hex_bytes.len() +% test_name.len());
-    replay_buf.extend_from_slice(b"corex test --fuzz-input=0x");
-    replay_buf.extend_from_slice(hex_bytes.as_slice());
-    replay_buf.push(b' ');
+    if input_bytes.len() > MAX_IPC_FUZZ_HEX_BYTES {
+        replay_buf.extend_from_slice(b"corex test --fuzz ");
+    } else {
+        replay_buf.extend_from_slice(b"corex test --fuzz-input=0x");
+        replay_buf.extend_from_slice(hex_bytes.as_slice());
+        replay_buf.push(b' ');
+    }
     append_quoted_replay_filter_arg(&mut replay_buf, test_name);
     frame.extend_from_slice(b",\"replay\":");
     if str_from_valid_utf8(replay_buf.as_slice()) is .Some(replay_txt) {
@@ -1423,12 +1467,105 @@ fn emit_fuzz_fail_ipc_frame(
     frame.push(b'}');
     frame.push(0x1F_u8);
 
-    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
-        slab.has_emitted_fail_evt = true;
-    }
     if str_from_valid_utf8(frame.as_slice()) is .Some(frame_txt) {
+        if active_slab_mut() is .Some(slab) {
+            slab.has_emitted_fail_evt = true;
+        }
         eprintln(frame_txt);
     }
+}
+
+/| Formats and emits a structured `test_fail` or `fuzz_fail` IPC frame before a prelude `assert` or `panic` aborts.
+@no_fuzz_instrument
+@std_cap_boundary(clears: [env, fs, blocking_sync, unsafe_op, alloc, may_panic, indirect_opaque])
+fn on_prelude_panic_hook(message: FmtArgs, loc: SourceLoc, is_assert: bool, /) {
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+
+    let slab: &mut TestHarnessSlab = active_slab_mut() orelse return;
+    if slab.ndjson_format_state != 2_u8
+        or slab.has_emitted_fail_evt
+        or slab.active_test_len == 0_usize
+        or slab.active_test_ptr.is_null() {
+        return;
+    }
+    let raw_name: &[u8] = unsafe {
+        @slice_from_raw_parts(slab.active_test_ptr, slab.active_test_len)
+    };
+    let test_name: str = str_from_valid_utf8(raw_name) orelse return;
+
+    var msg_buf: [u8; 512] = [0_u8; 512];
+    var msg_cursor = SliceWriter.new(&mut msg_buf);
+    var msg_writer = Writer.over_slice(&mut msg_cursor);
+    msg_writer.print(message) catch {};
+    let raw_msg: str = str_from_valid_utf8_prefix(msg_cursor.written());
+
+    var assert_buf: [u8; 560] = [0_u8; 560];
+    var assert_cursor = SliceWriter.new(&mut assert_buf);
+    var final_msg: str = raw_msg;
+    if is_assert {
+        if raw_msg.is_empty() {
+            final_msg = "assertion failed";
+        } else {
+            var assert_writer = Writer.over_slice(&mut assert_cursor);
+            assert_writer.write_all(b"assertion failed: ") catch {};
+            assert_writer.write_all(raw_msg.as_bytes()) catch {};
+            final_msg = str_from_valid_utf8_prefix(assert_cursor.written());
+        }
+    }
+
+    if slab.active_mode == TEST_MODE_FUZZ {
+        let fuzz_runs: u64 = if slab.active_fuzz_runs > 0_u64 => slab.active_fuzz_runs else 1_u64;
+        let cand_slice: &[u8] = if not slab.active_fuzz_ptr.is_null()
+            and slab.active_fuzz_len > 0_usize {
+            unsafe {
+                @slice_from_raw_parts(slab.active_fuzz_ptr, slab.active_fuzz_len)
+            }
+        } else {
+            &[]
+        };
+        emit_fuzz_fail_ipc_frame(
+            test_name,
+            fuzz_runs,
+            cand_slice.len() as u64,
+            slab.active_seed,
+            cand_slice,
+            loc.file,
+            loc.line,
+            loc.col,
+            final_msg,
+        );
+        return;
+    }
+
+    var mode_tag: u8 = slab.active_mode;
+    var seed_val: u64 = slab.active_seed;
+    var sim_time_ns = 0_u64;
+    let world_ptr = slab.active_sim_world.cast[sim.SimWorld]();
+    if not world_ptr.is_null() {
+        if mode_tag == TEST_MODE_UNIT {
+            mode_tag = TEST_MODE_SIM;
+        }
+        let world_ref: &sim.SimWorld = unsafe {
+            &world_ptr.*
+        };
+        seed_val = world_ref.cfg.seed;
+        sim_time_ns = world_ref.monotonic_ns -| sim.SIM_INITIAL_MONO_NS;
+    }
+    emit_test_fail_ipc_frame(
+        test_name,
+        mode_tag == TEST_MODE_SIM,
+        seed_val,
+        sim_time_ns,
+        loc.file,
+        loc.line,
+        loc.col,
+        final_msg,
+        false,
+        "",
+        "",
+        "",
+    );
 }
 
 /| Emits a framed `test_fail` or `fuzz_fail` IPC event before `panic(…)` when `COREX_TEST_FORMAT=ndjson` is active.
@@ -2618,19 +2755,19 @@ pub fn assert_approx_eq[T: Float](
     }
     let actual_txt = String.fmt(f"{actual}");
     let expect_txt = String.fmt(f"{expected}");
+    let fail_hdr = String.fmt(
+        f"assertion `approx_eq` failed (abs={abs_tol}, rel={rel_tol}, ulps={max_ulps})",
+    );
     emit_assertion_ipc_event(
         loc,
-        "assertion `approx_eq` failed",
+        fail_hdr.as_str(),
         true,
         "approx_eq",
         actual_txt.as_str(),
         expect_txt.as_str(),
     );
-    let tol_summary = String.fmt(
-        f"  abs_tol={abs_tol}, rel_tol={rel_tol}, max_ulps={max_ulps}",
-    );
     panic(
-        f"assertion `approx_eq` failed\n  actual:   {actual_txt.as_str()}\n  expected: {expect_txt.as_str()}\n{tol_summary.as_str()}",
+        f"{fail_hdr.as_str()}\n  actual:  {actual_txt.as_str()}\n  expected: {expect_txt.as_str()}",
         loc: loc,
     );
 }
@@ -2705,9 +2842,8 @@ pub fn assert_snapshot(
             f"assert_snapshot: missing golden snapshot `{snap_path.as_str()}`",
         );
         emit_assertion_ipc_event(loc, missing_msg.as_str(), false, "", "", "");
-        let help_hint = "  help: re-run locally with `corex test --update-snapshots`";
         panic(
-            f"{missing_msg.as_str()}\n{help_hint}",
+            f"{missing_msg.as_str()}\n  help: re-run locally with `corex test --update-snapshots`",
             loc: loc,
         );
     };
@@ -2724,16 +2860,13 @@ pub fn assert_snapshot(
         norm_actual.as_str(),
         norm_expected.as_str(),
     );
-    let diff_txt: String = format_unified_diff_string(
+    var diff_txt: String = format_unified_diff_string(
         snap_path.as_str(),
         norm_expected.as_str(),
         norm_actual.as_str(),
     );
-    let accept_hint = "  help: review diff and run `corex test --update-snapshots` to accept";
-    panic(
-        f"{mismatch_hdr.as_str()}\n{diff_txt.as_str()}{accept_hint}",
-        loc: loc,
-    );
+    diff_txt.push_str("  help: review diff and run `corex test --update-snapshots` to accept");
+    panic(f"{mismatch_hdr.as_str()}\n{diff_txt.as_str()}", loc: loc);
 }
 
 // -------------- Locked Stage-0 CLI Runner Hooks ---------------
@@ -4571,17 +4704,45 @@ test "COREX_FUZZ_INPUT_HEX deterministic single-run decoding and JSON escaping" 
         assert(false);
     }
 
+    var saved_passed = 0_u32;
+    var saved_skipped = 0_u32;
+    let has_saved_slab: bool = if active_slab_mut() is .Some(slab_before) {
+        saved_passed = slab_before.passed_tests;
+        saved_skipped = slab_before.skipped_tests;
+        let base_addr = (&raw mut slab_before.*).addr();
+        let magic_addr = (&raw slab_before.magic).addr();
+        let hook_addr = (&raw slab_before.on_panic_hook).addr();
+        assert(magic_addr -% base_addr == 0_usize);
+        assert(hook_addr -% base_addr == @size_of[u64]());
+        true
+    } else {
+        false
+    };
+    defer {
+        unsafe {
+            cx.env.remove_var("COREX_FUZZ_INPUT_HEX") catch {};
+        }
+        if has_saved_slab and active_slab_mut() is .Some(slab_restore) {
+            slab_restore.passed_tests = saved_passed;
+            slab_restore.skipped_tests = saved_skipped;
+        }
+    }
+
     unsafe {
         cx.env.set_var("COREX_FUZZ_INPUT_HEX", "0xff00FE01") catch {};
     }
-    assert(run_fuzz_bytes("hex_replay_probe", _replay_fuzz_bytes_cb));
+    assert(run_fuzz_bytes("COREX_FUZZ_INPUT_HEX_bytes_replay_probe", _replay_fuzz_bytes_cb));
 
     unsafe {
         cx.env.set_var("COREX_FUZZ_INPUT_HEX", "") catch {};
     }
-    assert(run_fuzz_bytes_fallible[u8]("hex_empty_replay_probe", _replay_fuzz_fallible_cb));
-
-    unsafe {
-        cx.env.remove_var("COREX_FUZZ_INPUT_HEX") catch {};
+    assert(
+        run_fuzz_bytes_fallible[u8](
+            "COREX_FUZZ_INPUT_HEX_empty_replay_probe",
+            _replay_fuzz_fallible_cb,
+        ),
+    );
+    if has_saved_slab and active_slab_mut() is .Some(slab_after) {
+        assert(slab_after.passed_tests == saved_passed +% 2_u32);
     }
 }

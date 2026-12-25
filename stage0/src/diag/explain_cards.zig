@@ -327,7 +327,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0226_retired_const_raw_ptr,
         .bad_cx = "pub unsafe fn read_byte(ptr: *const u8, /): u8 => ptr.*;",
-        .good_cx = "/| Reads one byte from `ptr`.\n" ++
+        .good_cx = "/| Reads one byte from `ptr`.\n/|\n" ++
             "/| unsafe: `ptr` must be valid for a 1-byte read.\n" ++
             "pub unsafe fn read_byte(ptr: *u8, /): u8 => ptr.*;",
     },
@@ -460,7 +460,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0253_retired_use_tree_self_item,
         .bad_note = "retired `as alias.{…}` or `{self, …}` syntax",
-        .good_note = "bind module and symbols together with `& .` (`DR-33`)",
+        .good_note = "bind module and symbols together with `& .`",
         .custom_contract = "Bind both a module namespace and direct symbols with spaced `& .` " ++
             "(`use ./fs & .FsError;` or `use cx/fs as vfs & .{A, B};`).",
         .bad_cx = "use cx/fs as vfs.{BufReader, File};",
@@ -585,9 +585,10 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0308_unterminated_cstr_ffi,
         .bad_cx = "extern \"C\" { fn puts(@null_terminated text: *u8): i32; }\n" ++
-            "pub unsafe fn log(msg: str, /) { _ = puts(msg.as_ptr()); }",
+            "unsafe fn log(msg: str, /) { _ = puts(msg.as_ptr()); }",
         .good_cx = "extern \"C\" { fn puts(@null_terminated text: *u8): i32; }\n" ++
-            "pub unsafe fn log(cstr: &CStr, /) { _ = puts(cstr.as_ptr()); }",
+            "/| Writes NUL-terminated `cstr` to stdout.\n" ++
+            "pub fn log(cstr: &CStr, /) { _ = unsafe { puts(cstr.as_ptr()) }; }",
     },
     .{
         .code = .e0309_concurrent_exclusivity_or_escape,
@@ -602,9 +603,10 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0311_unchecked_nullable_ffi_ptr,
         .bad_cx = "extern \"C\" { @may_be_null fn getenv(key: *u8): *u8; }\n" ++
-            "pub unsafe fn first(key_ptr: *u8, /): u8 => getenv(key_ptr).*;",
+            "unsafe fn first(key_ptr: *u8, /): u8 => getenv(key_ptr).*;",
         .good_cx = "extern \"C\" { @may_be_null fn getenv(key: *u8): *u8; }\n" ++
-            "pub unsafe fn first(key_ptr: *u8, /): u8 {\n" ++
+            "/| Reads the first byte of environment variable `key_ptr`.\n" ++
+            "unsafe fn first(key_ptr: *u8, /): u8 {\n" ++
             "    let ptr = getenv(key_ptr);\n" ++
             "    return if ptr.is_null() => 0 else ptr.*;\n" ++
             "}",
@@ -612,9 +614,10 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0312_unproven_ffi_slice_len,
         .bad_cx = "extern \"C\" { fn c_read(@byte_len(cap) dst: *mut u8, cap: usize); }\n" ++
-            "pub unsafe fn bad(buf: &mut [u8; 8], /) { c_read(buf.as_mut_ptr(), 64); }",
+            "unsafe fn bad(buf: &mut [u8; 8], /) { c_read(buf.as_mut_ptr(), 64); }",
         .good_cx = "extern \"C\" { fn c_read(@byte_len(cap) dst: *mut u8, cap: usize); }\n" ++
-            "pub unsafe fn good(buf: &mut [u8; 8], /) { c_read(buf.as_mut_ptr(), buf.len()); }",
+            "/| Fills `buf` up to its proven 8-byte capacity.\n" ++
+            "pub fn good(buf: &mut [u8; 8], /) { unsafe { c_read(buf.as_mut_ptr(), buf.len()); } }",
     },
     .{
         .code = .e0313_double_free_or_close,
@@ -717,10 +720,10 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0401_type_mismatch,
-        .bad_note = "braced `{ … }` value function omits explicit `return` (`SW-033`) or mismatches type",
+        .bad_note = "braced `{ … }` value function omits explicit `return` or mismatches type",
         .good_note = "use `=> expr;` for 1-liners or explicit `return expr;` in `{ … }`",
         .custom_contract = "Every expression must match its expected static type, and braced `{ … }` non-`unit` " ++
-            "functions require explicit `return expr;` (`SW-033`).",
+            "functions require explicit `return expr;`.",
         .bad_cx = "pub fn compute_port(base: u16, /): u32 {\n    let widened = base as u32;\n    widened + 80_u32\n}",
         .good_cx = "pub fn compute_port(base: u16, /): u32 {\n    let widened = base as u32;\n    return widened + 80_u32;\n}",
     },
@@ -807,8 +810,8 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0418_irrefutable_is_binding,
-        .bad_cx = "pub fn test_val(opt: u32?, /): bool => if opt is anything => true else false;",
-        .good_cx = "pub fn test_val(opt: u32?, /): bool => opt is .Some(_);",
+        .bad_cx = "pub fn has_val(opt: u32?, /): bool => if opt is anything => true else false;",
+        .good_cx = "pub fn has_val(opt: u32?, /): bool => opt is .Some(_);",
     },
     .{
         .code = .e0419_invalid_call_arguments,
@@ -846,7 +849,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0425_invalid_opaque_type_usage,
         .bad_cx = "pub unsafe fn load_opaque(handle: *opaque, /): opaque => handle.*;",
-        .good_cx = "/| Casts `handle` to `*u32`.\n" ++
+        .good_cx = "/| Casts `handle` to `*u32`.\n/|\n" ++
             "/| unsafe: `handle` must point to an aligned `u32`.\n" ++
             "pub unsafe fn load_u32(handle: *opaque, /): u32 => handle.cast[u32]().*;",
     },
@@ -1008,7 +1011,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .code = .e0455_invalid_extern_global_access,
         .bad_cx = "extern \"C\" { var C_COUNTER: i32; }\npub fn read_c(): i32 => C_COUNTER;",
         .good_cx = "extern \"C\" { var C_COUNTER: i32; }\n" ++
-            "/| Reads `C_COUNTER`.\n" ++
+            "/| Reads `C_COUNTER`.\n/|\n" ++
             "/| unsafe: Caller must synchronize concurrent C mutations.\n" ++
             "pub unsafe fn read_c(): i32 => C_COUNTER;",
     },
@@ -1238,7 +1241,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0214_redundant_doc_type,
-        .bad_note = "repeating `: u16` inside `/|` `: port:` tag (`DR-27`)",
+        .bad_note = "repeating `: u16` inside `/|` `: port:` tag",
         .good_note = "keep `/|` tags type-free; types render from the AST signature",
         .bad_cx = "/| Binds `port`.\n/|\n/| : port (u16): TCP port.\npub fn bind_port(port: u16, /) {}",
         .good_cx = "/| Binds `port`.\n/|\n/| : port: TCP port.\npub fn bind_port(port: u16, /) {}",
@@ -1573,8 +1576,9 @@ fn writeCardBodyRow(
 }
 
 comptime {
-    @setEvalBranchQuota(2_500_000);
+    @setEvalBranchQuota(4_000_000);
     std.debug.assert(EXPLAIN_CARDS.len == diag.DIAGNOSTIC_CATALOG.len);
+    const banned_internal_tags = [_][]const u8{ "DR-", "SW-", "ADR-", "RDG-", "STD-", "UR-" };
     for (EXPLAIN_CARDS, 0..) |card_spec, idx| {
         std.debug.assert(card_spec.code.asInt() == idx);
         std.debug.assert(card_spec.bad_cx.len > 0);
@@ -1584,18 +1588,40 @@ comptime {
         const descriptor = diag.DIAGNOSTIC_CATALOG[idx];
         const eff_title = card_spec.custom_title orelse descriptor.title;
         const eff_contract = card_spec.custom_contract orelse descriptor.explanation;
+        const eff_bad_note = card_spec.bad_note orelse "";
+        const eff_good_note = card_spec.good_note orelse "";
 
-        std.debug.assert(!style.hasBannedEmoji(eff_title));
-        std.debug.assert(!style.hasBannedEmoji(eff_contract));
-        std.debug.assert(!style.hasBannedEmoji(card_spec.bad_cx));
-        std.debug.assert(!style.hasBannedEmoji(card_spec.good_cx));
-        std.debug.assert(std.mem.indexOf(u8, eff_title, "\xE2\x80\x94") == null);
-        std.debug.assert(std.mem.indexOf(u8, eff_contract, "\xE2\x80\x94") == null);
+        for ([_][]const u8{
+            eff_title,
+            eff_contract,
+            eff_bad_note,
+            eff_good_note,
+            card_spec.bad_cx,
+            card_spec.good_cx,
+        }) |checked_text| {
+            std.debug.assert(!style.hasBannedEmoji(checked_text));
+            std.debug.assert(std.mem.indexOf(u8, checked_text, "\xE2\x80\x94") == null);
+            std.debug.assert(std.mem.indexOf(u8, checked_text, "...") == null);
+        }
+        for ([_][]const u8{
+            card_spec.custom_title orelse "",
+            card_spec.custom_contract orelse "",
+            eff_bad_note,
+            eff_good_note,
+            card_spec.bad_cx,
+            card_spec.good_cx,
+        }) |card_owned_text| {
+            for (banned_internal_tags) |banned_tag| {
+                std.debug.assert(std.mem.indexOf(u8, card_owned_text, banned_tag) == null);
+            }
+        }
         std.debug.assert(std.mem.indexOfScalar(u8, card_spec.bad_cx, '\t') == null);
         std.debug.assert(std.mem.indexOfScalar(u8, card_spec.good_cx, '\t') == null);
 
         const total_tokens = estimateCalibratedBpeTokens(eff_title) +
             estimateCalibratedBpeTokens(eff_contract) +
+            estimateCalibratedBpeTokens(eff_bad_note) +
+            estimateCalibratedBpeTokens(eff_good_note) +
             estimateCalibratedBpeTokens(card_spec.bad_cx) +
             estimateCalibratedBpeTokens(card_spec.good_cx) + 24;
         std.debug.assert(total_tokens <= MAX_EXPLAIN_CARD_BPE_TOKENS);
@@ -1651,19 +1677,19 @@ pub fn suggestClosestExplainSelector(raw_selector: []const u8) ?[]const u8 {
     const norm_upper = upper_buf[0..trimmed.len];
     const norm_slug = slug_buf[0..query_tail.len];
 
-    var best_score: f64 = EXPLAIN_SUGGESTION_MIN_SCORE;
+    var best_score: f64 = 0.0;
     var best_match: ?[]const u8 = null;
 
     for (diag.DIAGNOSTIC_CATALOG) |descriptor| {
         const code_score = diag.jaroWinklerSimilarity(norm_upper, descriptor.code_str);
-        if (code_score >= best_score) {
+        if (code_score >= EXPLAIN_SUGGESTION_MIN_SCORE and (best_match == null or code_score > best_score)) {
             best_score = code_score;
             best_match = descriptor.code_str;
         }
     }
     for (diag.DIAGNOSTIC_LINT_CATALOG) |lint_meta| {
         const slug_score = diag.jaroWinklerSimilarity(norm_slug, lint_meta.slug);
-        if (slug_score > best_score) {
+        if (slug_score >= EXPLAIN_SUGGESTION_MIN_SCORE and (best_match == null or slug_score > best_score)) {
             best_score = slug_score;
             best_match = lint_meta.slug;
         }

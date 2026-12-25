@@ -110,6 +110,14 @@ pub const NormalizedIngestBlob = struct {
     is_crlf_normalized: bool,
 };
 
+/// Validated `.cxd` documentation sidecar buffer paired with its zero-copy `CxdView`.
+pub const VerifiedCxdSidecar = struct {
+    /// Heap-allocated 8-byte-aligned buffer backing `view`.
+    owned_bytes: []align(8) u8,
+    /// Zero-copy bounds-verified `.cxd` view over `owned_bytes`.
+    view: pkg_cxd_seam.CxdView,
+};
+
 // -------------- Dual-Bounded Metadata LRU Cache ---------------
 
 /// Logical artifact namespace partitioning `BoundedMetadataLru` entries.
@@ -210,6 +218,13 @@ pub const BoundedMetadataLru = struct {
         self.hit_count += 1;
         self.promoteSlotToMru(slot_idx);
         return self.entries.items[slot_idx].payload;
+    }
+
+    /// Removes `key` from the LRU cache if present, freeing its aligned payload buffer.
+    pub fn remove(self: *BoundedMetadataLru, key: LruCacheKey) bool {
+        const slot_idx = self.key_to_slot.get(key) orelse return false;
+        self.evictSlot(slot_idx, false);
+        return true;
     }
 
     /// Inserts or replaces `key` with an 8-byte-aligned copy of `payload`, evicting LRU tail entries until within bounds.
@@ -482,7 +497,7 @@ pub const PkgCache = struct {
         try self.metadata_lru.put(.{ .digest = cxi_blake3, .domain = .cxi_summary }, cxi_bytes);
     }
 
-    /// Atomically validates and publishes an 8-byte-aligned `.cxd` documentation sidecar under `cxi/<2-hex>/<62-hex>.cxd`.
+    /// Atomically validates and publishes (or self-heals) an 8-byte-aligned `.cxd` sidecar under `cxi/<2-hex>/<62-hex>.cxd`.
     pub fn publishCxdSidecar(
         self: *PkgCache,
         io: std.Io,
@@ -495,16 +510,82 @@ pub const PkgCache = struct {
             try emitIntegrityDiagnostic(sink, span, "staged `.cxd` documentation sidecar failed structural validation");
             return error.CacheIntegrityMismatch;
         };
-        try self.publishImmutableArtifact(
-            io,
-            "cxi",
-            ".cxd",
-            cxd_bytes,
-            key_blake3,
-            sink,
-            span,
-        );
+        try self.publishReplaceableArtifact(io, "cxi", ".cxd", cxd_bytes, key_blake3);
         try self.metadata_lru.put(.{ .digest = key_blake3, .domain = .cxd_doc }, cxd_bytes);
+    }
+
+    /// Atomically replaces a missing, stale, or corrupt on-disk `<tree_hash>.cxd` sidecar and refreshes `metadata_lru`.
+    pub fn replaceCxdSidecar(
+        self: *PkgCache,
+        io: std.Io,
+        tree_hash: [32]u8,
+        cxd_bytes: []const u8,
+    ) !void {
+        try self.publishCxdSidecar(io, cxd_bytes, tree_hash, null, Span.ZERO);
+    }
+
+    /// Loads `<tree_hash>.cxd` into a caller-owned `align(8)` buffer, verifying `expected_cxi_blake3` when non-`null`.
+    pub fn loadOptionalVerifiedCxdSidecarWithCxi(
+        self: *PkgCache,
+        io: std.Io,
+        tree_hash: [32]u8,
+        expected_cxi_blake3: ?[32]u8,
+        sink: ?*DiagnosticSink,
+        span: Span,
+    ) !?VerifiedCxdSidecar {
+        const cache_key = LruCacheKey{ .digest = tree_hash, .domain = .cxd_doc };
+        if (self.metadata_lru.get(cache_key)) |cached_slice| {
+            const cached_view = pkg_cxd_seam.CxdView.fromVerifiedAlignedBytes(cached_slice) catch {
+                _ = self.metadata_lru.remove(cache_key);
+                try emitIntegrityDiagnostic(sink, span, "in-memory `.cxd` documentation sidecar failed validation");
+                return error.CacheIntegrityMismatch;
+            };
+            if (expected_cxi_blake3) |expected_digest| {
+                if (!std.crypto.timing_safe.eql([32]u8, cached_view.header.cxi_blake3, expected_digest)) {
+                    _ = self.metadata_lru.remove(cache_key);
+                    try emitIntegrityDiagnostic(
+                        sink,
+                        span,
+                        "cached `.cxd` documentation sidecar `cxi_blake3` does not match `.cxi` digest",
+                    );
+                    return error.CacheIntegrityMismatch;
+                }
+            }
+            const owned_copy = try self.allocator.alignedAlloc(u8, .@"8", cached_slice.len);
+            errdefer self.allocator.free(owned_copy);
+            @memcpy(owned_copy, cached_slice);
+            const owned_view = pkg_cxd_seam.CxdView.fromVerifiedAlignedBytes(owned_copy) catch {
+                _ = self.metadata_lru.remove(cache_key);
+                try emitIntegrityDiagnostic(sink, span, "in-memory `.cxd` documentation sidecar failed validation");
+                return error.CacheIntegrityMismatch;
+            };
+            return .{ .owned_bytes = owned_copy, .view = owned_view };
+        }
+
+        const raw_bytes = self.readShardedArtifactAligned8(io, "cxi", ".cxd", tree_hash) catch |read_err| switch (read_err) {
+            error.FileNotFound => return null,
+            else => return read_err,
+        };
+        errdefer self.allocator.free(raw_bytes);
+
+        const parsed_view = pkg_cxd_seam.CxdView.parseAndValidate(raw_bytes) catch {
+            _ = self.metadata_lru.remove(cache_key);
+            try emitIntegrityDiagnostic(sink, span, "cached `.cxd` documentation sidecar is corrupt or tampered");
+            return error.CacheIntegrityMismatch;
+        };
+        if (expected_cxi_blake3) |expected_digest| {
+            if (!std.crypto.timing_safe.eql([32]u8, parsed_view.header.cxi_blake3, expected_digest)) {
+                _ = self.metadata_lru.remove(cache_key);
+                try emitIntegrityDiagnostic(
+                    sink,
+                    span,
+                    "cached `.cxd` documentation sidecar `cxi_blake3` does not match `.cxi` digest",
+                );
+                return error.CacheIntegrityMismatch;
+            }
+        }
+        try self.metadata_lru.put(cache_key, raw_bytes);
+        return .{ .owned_bytes = raw_bytes, .view = parsed_view };
     }
 
     /// Loads and validates `<key_blake3>.cxd` into a caller-owned `align(8)` buffer (`null` on miss, `E0015` on corruption).
@@ -514,34 +595,8 @@ pub const PkgCache = struct {
         key_blake3: [32]u8,
         sink: ?*DiagnosticSink,
         span: Span,
-    ) !?struct {
-        owned_bytes: []align(8) u8,
-        view: pkg_cxd_seam.CxdView,
-    } {
-        const cache_key = LruCacheKey{ .digest = key_blake3, .domain = .cxd_doc };
-        if (self.metadata_lru.get(cache_key)) |cached_slice| {
-            const owned_copy = try self.allocator.alignedAlloc(u8, .@"8", cached_slice.len);
-            errdefer self.allocator.free(owned_copy);
-            @memcpy(owned_copy, cached_slice);
-            const parsed_view = pkg_cxd_seam.CxdView.parseAndValidate(owned_copy) catch {
-                try emitIntegrityDiagnostic(sink, span, "in-memory `.cxd` documentation sidecar failed validation");
-                return error.CacheIntegrityMismatch;
-            };
-            return .{ .owned_bytes = owned_copy, .view = parsed_view };
-        }
-
-        const raw_bytes = self.readShardedArtifactAligned8(io, "cxi", ".cxd", key_blake3) catch |read_err| switch (read_err) {
-            error.FileNotFound => return null,
-            else => return read_err,
-        };
-        errdefer self.allocator.free(raw_bytes);
-
-        const parsed_view = pkg_cxd_seam.CxdView.parseAndValidate(raw_bytes) catch {
-            try emitIntegrityDiagnostic(sink, span, "cached `.cxd` documentation sidecar is corrupt or tampered");
-            return error.CacheIntegrityMismatch;
-        };
-        try self.metadata_lru.put(cache_key, raw_bytes);
-        return .{ .owned_bytes = raw_bytes, .view = parsed_view };
+    ) !?VerifiedCxdSidecar {
+        return self.loadOptionalVerifiedCxdSidecarWithCxi(io, key_blake3, null, sink, span);
     }
 
     /// Returns a borrowed 8-byte-aligned `.cxtree` slice from `metadata_lru` on hit (zero-alloc), or loads & caches from disk.
@@ -854,6 +909,96 @@ pub const PkgCache = struct {
                     is_staged_live = false;
                     return;
                 }
+            }
+            return rename_err;
+        }
+    }
+
+    /// Atomically stages and publishes a replaceable read-only sidecar artifact (unlinking stale/corrupt read-only targets).
+    fn publishReplaceableArtifact(
+        self: *PkgCache,
+        io: std.Io,
+        bucket: []const u8,
+        suffix_ext: []const u8,
+        payload: []const u8,
+        digest: [32]u8,
+    ) !void {
+        try self.ensureLayoutDirs(io);
+        self.ensureStagingNonce(io);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        const shard_dir = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ self.cas_root, bucket, hex[0..2] });
+        defer self.allocator.free(shard_dir);
+        try std.Io.Dir.cwd().createDirPath(io, shard_dir);
+
+        const final_path = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}/{s}{s}",
+            .{ shard_dir, hex[2..64], suffix_ext },
+        );
+        defer self.allocator.free(final_path);
+
+        if (verifyExistingDestinationBytes(io, self.allocator, final_path, payload)) {
+            return;
+        }
+
+        const stage_prefix = try std.fmt.allocPrint(self.allocator, "{s}/staging/stage-{s}", .{ self.cas_root, hex[0..16] });
+        defer self.allocator.free(stage_prefix);
+
+        const staged = try openExclusiveStagedFile(
+            io,
+            self.allocator,
+            stage_prefix,
+            self.staging_nonce,
+            &self.staging_seq,
+        );
+        defer self.allocator.free(staged.path);
+
+        var is_file_open = true;
+        var is_staged_live = true;
+        errdefer {
+            if (is_file_open) staged.file.close(io);
+            if (is_staged_live) {
+                clearWindowsReadOnlyIfPresent(io, staged.path);
+                std.Io.Dir.cwd().deleteFile(io, staged.path) catch {};
+            }
+        }
+
+        try staged.file.writeStreamingAll(io, payload);
+        try staged.file.sync(io);
+
+        if (builtin.os.tag != .windows) {
+            if (staged.file.stat(io)) |stat_info| {
+                staged.file.setPermissions(io, withReadOnlyPermission(stat_info.permissions, true)) catch {};
+            } else |_| {}
+            staged.file.close(io);
+            is_file_open = false;
+        }
+
+        clearWindowsReadOnlyIfPresent(io, final_path);
+        std.Io.Dir.cwd().deleteFile(io, final_path) catch {};
+
+        if (std.Io.Dir.rename(std.Io.Dir.cwd(), staged.path, std.Io.Dir.cwd(), final_path, io)) |_| {
+            is_staged_live = false;
+            if (builtin.os.tag == .windows) {
+                if (staged.file.stat(io)) |stat_info| {
+                    staged.file.setPermissions(io, withReadOnlyPermission(stat_info.permissions, true)) catch {};
+                } else |_| {}
+                staged.file.close(io);
+                is_file_open = false;
+            }
+            return;
+        } else |rename_err| {
+            if (is_file_open) {
+                staged.file.close(io);
+                is_file_open = false;
+            }
+            if ((rename_err == error.AccessDenied or rename_err == error.PathAlreadyExists) and
+                verifyExistingDestinationBytes(io, self.allocator, final_path, payload))
+            {
+                clearWindowsReadOnlyIfPresent(io, staged.path);
+                std.Io.Dir.cwd().deleteFile(io, staged.path) catch {};
+                is_staged_live = false;
+                return;
             }
             return rename_err;
         }

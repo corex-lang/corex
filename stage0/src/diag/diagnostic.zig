@@ -1231,7 +1231,8 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "E0022",
         .default_severity = .err,
         .title = "invalid CLI '--format' output selector",
-        .explanation = "The `--format` flag accepts only `pretty`, `ndjson`, `json`, or `sarif` (or `md`/`json` on `corex doc`).",
+        .explanation = "The `--format` flag accepts only `pretty`, `ndjson`, `json`, or `sarif` " ++
+            "(`pretty`, `md`, or `json` on `corex doc`; `table`, `json`, or `csv` on `corex bench`).",
     },
     .{
         .code = .e0023_invalid_or_missing_module_file,
@@ -4000,6 +4001,11 @@ pub fn resolveEffectiveMaxErrors(cli_opt: ?u32, format: CliDiagFormat) u32 {
     };
 }
 
+/// Returns `true` when `raw_token` (after trimming ASCII whitespace) is a forbidden blanket or category selector.
+pub fn isForbiddenLintSelector(raw_token: []const u8) bool {
+    return FORBIDDEN_SELECTOR_MAP.has(std.mem.trim(u8, raw_token, " \t\r\n"));
+}
+
 /// Resolves a single `"E0xxx"`, `"W0xxx"`, `"kebab-slug"`, or `"W0xxx/kebab-slug"` selector to `DiagnosticCode`.
 pub fn resolveDiagnosticCodeSelector(raw_selector: []const u8) ?DiagnosticCode {
     const trimmed = std.mem.trim(u8, raw_selector, " \t\r\n");
@@ -4159,18 +4165,18 @@ pub fn suggestClosestLintRule(text: []const u8) ?[]const u8 {
     const norm_slug = norm_slug_buf[0..text.len];
     const norm_code = norm_code_buf[0..text.len];
 
-    var best_score: f64 = 0.80;
+    var best_score: f64 = 0.0;
     var best_match: ?[]const u8 = null;
 
     for (DIAGNOSTIC_LINT_CATALOG) |meta| {
         const slug_score = jaroWinklerSimilarity(norm_slug, meta.slug);
-        if (slug_score >= best_score) {
+        if (slug_score >= 0.80 and (best_match == null or slug_score > best_score)) {
             best_score = slug_score;
             best_match = meta.slug;
         }
         const code_str = meta.diag_code.asCodeStr();
         const code_score = jaroWinklerSimilarity(norm_code, code_str);
-        if (code_score > best_score) {
+        if (code_score >= 0.80 and (best_match == null or code_score > best_score)) {
             best_score = code_score;
             best_match = code_str;
         }

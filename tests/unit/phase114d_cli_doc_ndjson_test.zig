@@ -101,18 +101,77 @@ const Tiny16BWriter = struct {
     }
 };
 
+// --------------------------------------- CONSTS ----------------------------------------
+
+/// Shared suite-hermetic `COREX_HOME` directory under gitignored `build/` keeping `.cxd` warm across calls.
+const SHARED_HERMETIC_COREX_HOME = "build/tmp_phase114d_shared_corex_home";
+
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Executes `router.runCli` with monochrome non-TTY output and captures `(exit_code, stdout, stderr)`.
-fn runCliCaptured(
+/// Cached absolute repository-root path captured before any temporary `setCurrentPath` calls.
+var cached_repo_root_buf: [1024]u8 = undefined;
+
+/// Byte length of `cached_repo_root_buf` (`0` until lazily initialized on first `runCliCapturedWithEnv` call).
+var cached_repo_root_len: usize = 0;
+
+/// Resolves the shared suite-hermetic `COREX_HOME` directory as an absolute path anchored to the repository root.
+fn resolveSharedHermeticCorexHomeAlloc(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    if (cached_repo_root_len == 0) {
+        const real_root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(real_root);
+        if (real_root.len > cached_repo_root_buf.len) return error.NameTooLong;
+        @memcpy(cached_repo_root_buf[0..real_root.len], real_root);
+        cached_repo_root_len = real_root.len;
+    }
+    return std.fs.path.join(
+        allocator,
+        &.{ cached_repo_root_buf[0..cached_repo_root_len], SHARED_HERMETIC_COREX_HOME },
+    );
+}
+
+/// Executes `router.runCli` with monochrome non-TTY output and a hermetic `COREX_HOME` under `build/`.
+fn runCliCapturedWithEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
+    extra_env: []const [2][]const u8,
     args: []const []const u8,
 ) !CliCapture {
     var out_alloc = std.Io.Writer.Allocating.init(allocator);
     defer out_alloc.deinit();
     var err_alloc = std.Io.Writer.Allocating.init(allocator);
     defer err_alloc.deinit();
+
+    var has_custom_corex_home = false;
+    for (extra_env) |pair| {
+        if (std.mem.eql(u8, pair[0], "COREX_HOME")) {
+            has_custom_corex_home = true;
+            break;
+        }
+    }
+
+    const abs_home = try resolveSharedHermeticCorexHomeAlloc(allocator, io);
+    defer allocator.free(abs_home);
+    try std.Io.Dir.cwd().createDirPath(io, abs_home);
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+
+    if (!has_custom_corex_home) {
+        try env_map.put("COREX_HOME", abs_home);
+    }
+    try env_map.put("HOME", abs_home);
+    try env_map.put("USERPROFILE", abs_home);
+    try env_map.put("LOCALAPPDATA", abs_home);
+    try env_map.put("APPDATA", abs_home);
+    try env_map.put("TMPDIR", abs_home);
+    try env_map.put("TEMP", abs_home);
+    try env_map.put("TMP", abs_home);
+    if (@import("builtin").os.tag == .windows) {
+        try env_map.put("SystemRoot", "C:\\Windows");
+    }
+    for (extra_env) |pair| {
+        try env_map.put(pair[0], pair[1]);
+    }
 
     var argv_with_no_color = try allocator.alloc([]const u8, args.len + 1);
     defer allocator.free(argv_with_no_color);
@@ -122,7 +181,7 @@ fn runCliCaptured(
     const exit_code = try router.runCli(
         allocator,
         io,
-        null,
+        &env_map,
         argv_with_no_color,
         &out_alloc.writer,
         &err_alloc.writer,
@@ -132,6 +191,15 @@ fn runCliCaptured(
         .stdout = try allocator.dupe(u8, out_alloc.written()),
         .stderr = try allocator.dupe(u8, err_alloc.written()),
     };
+}
+
+/// Executes `router.runCli` with monochrome non-TTY output and a per-call hermetic `COREX_HOME`.
+fn runCliCaptured(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+) !CliCapture {
+    return runCliCapturedWithEnv(allocator, io, &.{}, args);
 }
 
 /// Validates that every non-empty line in `ndjson_bytes` parses as a valid JSON object.
@@ -1624,4 +1692,694 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             try std.testing.expectEqual(@as(u8, 0), diff_cap.exit_code);
         }
     }
+}
+
+// ---------- Stage-4 Regressions & Hermetic Hardening ----------
+
+test "test_phase114d_cold_vs_warm_cxd_parity_corrupt_self_healing_and_cxi_mismatch" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = "build/tmp_phase114d_cxd_cold_warm";
+    const shared_home = tmp_root ++ "/home";
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, shared_home);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    const home_env = [_][2][]const u8{.{ "COREX_HOME", shared_home }};
+
+    // [1] Cold `.cxd` build vs. warm `.cxd` cache hit must produce byte-exact `pretty` & `json` output:
+    var cold_json = try runCliCapturedWithEnv(
+        allocator,
+        io,
+        &home_env,
+        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+    );
+    defer cold_json.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), cold_json.exit_code);
+
+    var warm_json = try runCliCapturedWithEnv(
+        allocator,
+        io,
+        &home_env,
+        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+    );
+    defer warm_json.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), warm_json.exit_code);
+    try std.testing.expectEqualStrings(cold_json.stdout, warm_json.stdout);
+
+    var warm_pretty = try runCliCapturedWithEnv(
+        allocator,
+        io,
+        &home_env,
+        &.{ "doc", "cx/fs.write_atomic" },
+    );
+    defer warm_pretty.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), warm_pretty.exit_code);
+
+    var cold_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/fs.write_atomic" });
+    defer cold_pretty.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), cold_pretty.exit_code);
+    try std.testing.expectEqualStrings(cold_pretty.stdout, warm_pretty.stdout);
+
+    // [2] Corrupt the cached on-disk `.cxd` file under `<COREX_HOME>/cache/blake3/cxi/` and verify self-healing:
+    var found_cxd_rel: ?[]u8 = null;
+    defer if (found_cxd_rel) |rel_p| allocator.free(rel_p);
+    {
+        var cxi_dir = try std.Io.Dir.cwd().openDir(
+            io,
+            shared_home ++ "/cache/blake3/cxi",
+            .{ .iterate = true },
+        );
+        defer cxi_dir.close(io);
+        var walker = try cxi_dir.walk(allocator);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".cxd")) {
+                found_cxd_rel = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}/cache/blake3/cxi/{s}",
+                    .{ shared_home, entry.path },
+                );
+                break;
+            }
+        }
+    }
+    const cxd_disk_path = found_cxd_rel orelse return error.MissingPublishedStdlibCxdSidecar;
+    if (std.Io.Dir.cwd().openFile(io, cxd_disk_path, .{})) |ro_file| {
+        defer ro_file.close(io);
+        if (ro_file.stat(io)) |ro_stat| {
+            ro_file.setPermissions(
+                io,
+                corex.pkg_cache.withReadOnlyPermission(ro_stat.permissions, false),
+            ) catch {};
+        } else |_| {}
+    } else |_| {}
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cxd_disk_path,
+        .data = "CXD1_CORRUPTED_TRUNCATED_SIDECAR_PAYLOAD_ON_DISK________________",
+    });
+
+    var healed_json = try runCliCapturedWithEnv(
+        allocator,
+        io,
+        &home_env,
+        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+    );
+    defer healed_json.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), healed_json.exit_code);
+    try std.testing.expectEqualStrings(cold_json.stdout, healed_json.stdout);
+
+    const healed_raw = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        cxd_disk_path,
+        allocator,
+        .limited(16 * 1024 * 1024),
+    );
+    defer allocator.free(healed_raw);
+    const healed_aligned = try allocator.alignedAlloc(u8, .@"8", healed_raw.len);
+    defer allocator.free(healed_aligned);
+    @memcpy(healed_aligned, healed_raw);
+    _ = try CxdView.parseAndValidate(healed_aligned);
+
+    // [3] Verify `loadOptionalVerifiedCxdSidecarWithCxi` `cxi_blake3` binding and `replaceCxdSidecar`:
+    {
+        var cache = try PkgCache.init(allocator, tmp_root ++ "/unit_cache", 4, 256 * 1024);
+        defer cache.deinit();
+
+        const cxd_v1 = try buildSampleCxdAlloc(allocator, "demo/mod", "alpha", 0x44);
+        defer allocator.free(cxd_v1);
+        const cxd_v2 = try buildSampleCxdAlloc(allocator, "demo/mod", "beta", 0x99);
+        defer allocator.free(cxd_v2);
+        const tree_key: [32]u8 = @splat(0x77);
+
+        try cache.publishCxdSidecar(io, cxd_v1, tree_key, null, Span.ZERO);
+        const hit_v1 = (try cache.loadOptionalVerifiedCxdSidecarWithCxi(
+            io,
+            tree_key,
+            @as(?[32]u8, @splat(0x44)),
+            null,
+            Span.ZERO,
+        )) orelse return error.TestUnexpectedResult;
+        defer allocator.free(hit_v1.owned_bytes);
+        try std.testing.expect(hit_v1.view.findSymbolIndex("demo/mod.alpha") != null);
+
+        try std.testing.expectError(
+            error.CacheIntegrityMismatch,
+            cache.loadOptionalVerifiedCxdSidecarWithCxi(
+                io,
+                tree_key,
+                @as(?[32]u8, @splat(0x99)),
+                null,
+                Span.ZERO,
+            ),
+        );
+
+        try cache.replaceCxdSidecar(io, tree_key, cxd_v2);
+        const hit_v2 = (try cache.loadOptionalVerifiedCxdSidecarWithCxi(
+            io,
+            tree_key,
+            @as(?[32]u8, @splat(0x99)),
+            null,
+            Span.ZERO,
+        )) orelse return error.TestUnexpectedResult;
+        defer allocator.free(hit_v2.owned_bytes);
+        try std.testing.expect(hit_v2.view.findSymbolIndex("demo/mod.beta") != null);
+    }
+}
+
+test "test_phase114d_cold_workspace_sibling_error_enum_struct_variant_and_unverified_contracts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = "build/tmp_phase114d_cold_ws_doc";
+    const ws_dir = tmp_root ++ "/cold_app";
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    var init_cap = try runCliCaptured(allocator, io, &.{ "init", ws_dir });
+    defer init_cap.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), init_cap.exit_code);
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ws_dir ++ "/src/errors.cx",
+        .data =
+        \\/# Application Error Taxonomy
+        \\/#
+        \\/# Combines unit, struct-payload, and `@from`-delegated `IoError` variants.
+        \\
+        \\use cx/io.IoError;
+        \\
+        \\/| Application domain failure variants.
+        \\@derive(Copy, Equatable, Clone, Debug, From)
+        \\pub enum AppError {
+        \\    /| Payload slice was empty.
+        \\    Empty,
+        \\    /| Malformed record field at `field`.
+        \\    BadRecord {
+        \\        /| Zero-based field index.
+        \\        field: u32,
+        \\    },
+        \\    /| Underlying I/O subsystem failure.
+        \\    @from
+        \\    Io(IoError),
+        \\}
+        ++ "\n",
+    });
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ws_dir ++ "/src/service.cx",
+        .data =
+        \\/# Cold Sibling Error Expansion Service
+        \\/#
+        \\/# Imports `./errors.AppError` on a cold workspace query.
+        \\
+        \\use ./errors.AppError;
+        \\
+        \\/| Decodes a record header from `raw`.
+        \\pub fn decode_header(raw: str, /): u32!AppError {
+        \\    if raw.is_empty() {
+        \\        return .Err(.Empty);
+        \\    }
+        \\    return .Ok(raw.len() as% u32);
+        \\}
+        ++ "\n",
+    });
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ws_dir ++ "/src/ffi_and_broken.cx",
+        .data =
+        \\/# Unverified FFI & Erroring Function Contract Fixture
+        \\/#
+        \\/# Verifies `corex doc` never claims `@no_alloc` / `@no_panic` / `@no_block` without MIR SAST proof.
+        \\
+        \\extern "C" {
+        \\    /| Opaque foreign C callback.
+        \\    pub fn ext_c_step(code: i32): i32;
+        \\}
+        \\
+        \\/| Broken function containing an unresolved symbol error.
+        \\pub fn broken_compute(seed: i32, /): i32 {
+        \\    return seed + unresolved_identifier_xyz;
+        \\}
+        ++ "\n",
+    });
+
+    const saved_cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(saved_cwd);
+    try std.process.setCurrentPath(io, ws_dir);
+    defer std.process.setCurrentPath(io, saved_cwd) catch unreachable;
+
+    // [1] Cold workspace query resolves sibling `use ./errors.AppError;`, struct `{ field: u32 }`, and `@from Io`:
+    var svc_doc = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "doc", "--format=json", "service.decode_header" },
+    );
+    defer svc_doc.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), svc_doc.exit_code);
+    var svc_json = try std.json.parseFromSlice(std.json.Value, allocator, svc_doc.stdout, .{});
+    defer svc_json.deinit();
+    const errs_arr = svc_json.value.object.get("errors").?.array.items;
+    var saw_empty = false;
+    var saw_bad_record_struct = false;
+    var saw_io_not_found = false;
+    for (errs_arr) |err_entry| {
+        const v_name = err_entry.object.get("variant").?.string;
+        if (std.mem.eql(u8, v_name, "Empty")) saw_empty = true;
+        if (std.mem.eql(u8, v_name, "BadRecord")) {
+            if (err_entry.object.get("payload")) |pay_val| {
+                if (pay_val == .string and std.mem.indexOf(u8, pay_val.string, "field: u32") != null) {
+                    saw_bad_record_struct = true;
+                }
+            }
+        }
+        if (std.mem.eql(u8, v_name, "Io.NotFound")) saw_io_not_found = true;
+    }
+    try std.testing.expect(saw_empty and saw_bad_record_struct and saw_io_not_found);
+
+    // [2] `extern "C"` and erroring functions must NOT claim bogus `✓ @no_alloc` / `✓ @no_panic` / `✓ @no_block`:
+    for ([_][]const u8{ "ffi_and_broken.ext_c_step", "ffi_and_broken.broken_compute" }) |unverified_sym| {
+        var pretty_cap = try runCliCaptured(allocator, io, &.{ "doc", unverified_sym });
+        defer pretty_cap.deinit(allocator);
+        try std.testing.expectEqual(@as(u8, 0), pretty_cap.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, pretty_cap.stdout, "✓ @no_alloc") == null);
+        try std.testing.expect(std.mem.indexOf(u8, pretty_cap.stdout, "✓ @no_panic") == null);
+        try std.testing.expect(std.mem.indexOf(u8, pretty_cap.stdout, "✓ @no_block") == null);
+
+        var json_cap = try runCliCaptured(
+            allocator,
+            io,
+            &.{ "doc", "--format=json", unverified_sym },
+        );
+        defer json_cap.deinit(allocator);
+        try std.testing.expectEqual(@as(u8, 0), json_cap.exit_code);
+        var parsed_unv = try std.json.parseFromSlice(std.json.Value, allocator, json_cap.stdout, .{});
+        defer parsed_unv.deinit();
+        const contracts = parsed_unv.value.object.get("contracts").?.object;
+        try std.testing.expect(!contracts.get("no_alloc").?.bool);
+        try std.testing.expect(!contracts.get("no_panic").?.bool);
+        try std.testing.expect(!contracts.get("no_block").?.bool);
+    }
+}
+
+test "test_phase114d_dotted_doc_query_parity_and_markdown_alloc_borrows_contracts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Dotted `cx.fs.write_atomic` === slash+dot `cx/fs.write_atomic` across `pretty` and `json`:
+    var slash_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/fs.write_atomic" });
+    defer slash_pretty.deinit(allocator);
+    var dot_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx.fs.write_atomic" });
+    defer dot_pretty.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), slash_pretty.exit_code);
+    try std.testing.expectEqual(@as(u8, 0), dot_pretty.exit_code);
+    try std.testing.expectEqualStrings(slash_pretty.stdout, dot_pretty.stdout);
+
+    var slash_json = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+    );
+    defer slash_json.deinit(allocator);
+    var dot_json = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "doc", "--format=json", "cx.fs.write_atomic" },
+    );
+    defer dot_json.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), slash_json.exit_code);
+    try std.testing.expectEqual(@as(u8, 0), dot_json.exit_code);
+    try std.testing.expectEqualStrings(slash_json.stdout, dot_json.stdout);
+
+    // [2] `--format=md` preserves `alloc` capability and `borrows: param #0` parity:
+    const tmp_root = "build/tmp_phase114d_md_parity";
+    const ws_dir = tmp_root ++ "/md_ws";
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    var init_cap = try runCliCaptured(allocator, io, &.{ "init", ws_dir });
+    defer init_cap.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), init_cap.exit_code);
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ws_dir ++ "/src/view_alloc.cx",
+        .data =
+        \\/# Markdown Borrow & Allocation Contract Parity Fixture
+        \\/#
+        \\/# Exercises return-borrow provenance (`borrows: param #0`) and heap `alloc` in `--format=md`.
+        \\
+        \\use cx/str.String;
+        \\
+        \\/| Returns `payload` as a zero-allocation borrowed subslice.
+        \\@no_alloc @no_panic
+        \\pub fn project_view(payload: &[u8], /): &[u8] => payload;
+        \\
+        \\/| Allocates a bracketed `String` around `label`.
+        \\pub fn build_label(label: str, /): String => String.fmt(f"[{label}]");
+        ++ "\n",
+    });
+
+    const saved_cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(saved_cwd);
+    try std.process.setCurrentPath(io, ws_dir);
+    defer std.process.setCurrentPath(io, saved_cwd) catch unreachable;
+
+    var borrow_md = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "doc", "--format=md", "view_alloc.project_view" },
+    );
+    defer borrow_md.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), borrow_md.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, borrow_md.stdout, "borrows: param #0") != null);
+
+    var alloc_md = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "doc", "--format=md", "view_alloc.build_label" },
+    );
+    defer alloc_md.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), alloc_md.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, alloc_md.stdout, "alloc") != null);
+}
+
+test "test_phase114d_surgical_fix_code_preserves_unrequested_w0202_and_max_errors_defaults" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(!corex.diagnostic.isForbiddenLintSelector(""));
+    try std.testing.expect(corex.diagnostic.isForbiddenLintSelector("style"));
+    try std.testing.expect(corex.diagnostic.isForbiddenLintSelector("all"));
+    try std.testing.expect(corex.diagnostic.isForbiddenLintSelector("*"));
+    try std.testing.expect(!corex.diagnostic.isForbiddenLintSelector("W0405"));
+    try std.testing.expect(!corex.diagnostic.isForbiddenLintSelector("unused-mut-binding"));
+
+    const tmp_root = "build/tmp_phase114d_surgical_and_maxerr";
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    // [1] Surgical `--fix-code=W0405` rewrites `var` -> `let` while leaving `W0202` `use cx/path.{Path};` untouched:
+    const surgical_path = tmp_root ++ "/surgical_w0405.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = surgical_path,
+        .data =
+        \\/# Surgical `--fix-code=W0405` Isolation Fixture
+        \\/#
+        \\/# Pairs an unrequested `W0202` 1-item braced `use` with a targeted `W0405` `var` binding.
+        \\
+        \\use cx/path.{Path};
+        \\
+        \\/| Returns the byte length of `target`.
+        \\@must_use
+        \\pub fn measure_path(target: Path, /): usize {
+        \\    var byte_len = (target.to_str() orelse "").len();
+        \\    return byte_len;
+        \\}
+        ++ "\n",
+    });
+
+    var blanket_fc = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "check", "--format=ndjson", "--fix-code=all", surgical_path },
+    );
+    defer blanket_fc.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), blanket_fc.exit_code);
+
+    var fix_cap = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "check", "--format=ndjson", "--fix-code=W0405", surgical_path },
+    );
+    defer fix_cap.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), fix_cap.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), fix_cap.stderr.len);
+    _ = try expectValidNdjsonLines(allocator, fix_cap.stdout);
+
+    const disk_after = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        surgical_path,
+        allocator,
+        .limited(64 * 1024),
+    );
+    defer allocator.free(disk_after);
+    try std.testing.expect(std.mem.indexOf(u8, disk_after, "let byte_len =") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_after, "use cx/path.{Path};") != null);
+
+    // [2] Default `--max-errors` (`20` on `ndjson` vs. `100` on `pretty`) and `--max-errors=0` unbounded (`105`):
+    const err105_path = tmp_root ++ "/hundred_five_errors.cx";
+    {
+        var src_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer src_buf.deinit(allocator);
+        try src_buf.appendSlice(
+            allocator,
+            "/# 105-Error Default Max-Errors Fixture\n/#\n/# Verifies 20 (ndjson), 100 (pretty), and 0 (unbounded).\n\n" ++
+                "/| Triggers 105 unresolved identifier errors.\npub fn trigger_all(): i32 {\n",
+        );
+        var idx: usize = 1;
+        while (idx <= 105) : (idx += 1) {
+            const stmt = try std.fmt.allocPrint(
+                allocator,
+                "    let val_{d:0>3} = missing_ident_{d:0>3};\n    _ = val_{d:0>3};\n",
+                .{ idx, idx, idx },
+            );
+            defer allocator.free(stmt);
+            try src_buf.appendSlice(allocator, stmt);
+        }
+        try src_buf.appendSlice(allocator, "    return 0_i32;\n}\n");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = err105_path, .data = src_buf.items });
+    }
+
+    var ndjson_def = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "check", "--internal-core", "--format=ndjson", err105_path },
+    );
+    defer ndjson_def.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), ndjson_def.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), ndjson_def.stderr.len);
+    try std.testing.expectEqual(@as(usize, 22), try expectValidNdjsonLines(allocator, ndjson_def.stdout));
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_def.stdout, "\"errors\":20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_def.stdout, "\"truncated\":85") != null);
+
+    var pretty_def = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "check", "--internal-core", err105_path },
+    );
+    defer pretty_def.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), pretty_def.exit_code);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            pretty_def.stderr,
+            "5 additional error(s) suppressed; maximum error limit reached",
+        ) != null,
+    );
+
+    var ndjson_unbounded = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "check", "--internal-core", "--format=ndjson", "--max-errors=0", err105_path },
+    );
+    defer ndjson_unbounded.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), ndjson_unbounded.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), ndjson_unbounded.stderr.len);
+    try std.testing.expectEqual(@as(usize, 107), try expectValidNdjsonLines(allocator, ndjson_unbounded.stdout));
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_unbounded.stdout, "\"errors\":105") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_unbounded.stdout, "\"truncated\":0") != null);
+}
+
+test "test_phase114d_upgrade_check_ndjson_pending_report_and_prelude_assert_panic_attribution" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = "build/tmp_phase114d_upg_and_prelude_panic";
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    // [1] `corex upgrade --check --format=ndjson` reports pending files without modifying disk:
+    const pending_upg_path = tmp_root ++ "/pending_arrow.cx";
+    const pending_upg_orig =
+        "/# Pending Upgrade Check Fixture\n" ++
+        "/#\n" ++
+        "/# Verifies `corex upgrade --check --format=ndjson` reports pending `UR-29-00` files.\n\n" ++
+        "/| Legacy thin-arrow return syntax.\n" ++
+        "pub fn legacy_double(val: i32) -> i32 {\n" ++
+        "    return val + val;\n" ++
+        "}\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = pending_upg_path, .data = pending_upg_orig });
+
+    var upg_chk = try runCliCaptured(
+        allocator,
+        io,
+        &.{ "upgrade", "--internal-core", "--check", "--format=ndjson", pending_upg_path },
+    );
+    defer upg_chk.deinit(allocator);
+    try std.testing.expect(upg_chk.exit_code != 0);
+    try std.testing.expectEqual(@as(usize, 0), upg_chk.stderr.len);
+    const upg_lines = try expectValidNdjsonLines(allocator, upg_chk.stdout);
+    try std.testing.expect(upg_lines >= 3);
+    try std.testing.expect(std.mem.indexOf(u8, upg_chk.stdout, "\"k\":\"diag\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upg_chk.stdout, "UR-29-00") != null);
+
+    const disk_unchanged = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        pending_upg_path,
+        allocator,
+        .limited(16 * 1024),
+    );
+    defer allocator.free(disk_unchanged);
+    try std.testing.expectEqualStrings(pending_upg_orig, disk_unchanged);
+
+    // [2] Prelude `assert(false, "boom")` and `panic("kaboom")` attribute exact test item (never `items[0]`):
+    const assert_test_path = tmp_root ++ "/prelude_assert_attribution.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = assert_test_path,
+        .data =
+        \\/# Prelude `assert` & `panic` NDJSON Attribution Fixture
+        \\/#
+        \\/# Places a passing test at `items[0]` ahead of failing prelude `assert` / `panic` / fuzz tests.
+        \\
+        \\test "alpha_first_item_passes" {
+        \\    assert(2_i32 + 2_i32 == 4_i32);
+        \\}
+        \\
+        \\test "beta_second_item_prelude_assert" {
+        \\    assert(false, "boom");
+        \\}
+        \\
+        \\test "gamma_third_item_prelude_panic" {
+        \\    panic("kaboom");
+        \\}
+        \\
+        \\test "delta_fuzz_item_prelude_assert" (data: &[u8]) {
+        \\    if data.len() == 1_usize and data[0_usize] == 0x7E_u8 {
+        \\        assert(false, "fuzz-boom");
+        \\    }
+        \\}
+        ++ "\n",
+    });
+
+    // Run `alpha` (`items[0]`) + `beta` (`items[1]`, `assert(false, "boom")` on line 10):
+    const two_item_assert_path = tmp_root ++ "/prelude_two_item_assert.cx";
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = two_item_assert_path,
+        .data =
+        \\/# Two-Item Prelude `assert` Attribution Fixture
+        \\/#
+        \\/# Verifies `items[0]` passes while `items[1]` (`beta_second_item_prelude_assert`) is attributed.
+        \\
+        \\test "alpha_first_item_passes" {
+        \\    assert(1_i32 + 1_i32 == 2_i32);
+        \\}
+        \\
+        \\test "beta_second_item_prelude_assert" {
+        \\    assert(false, "boom");
+        \\}
+        ++ "\n",
+    });
+    {
+        var assert_cap = try runCliCaptured(
+            allocator,
+            io,
+            &.{ "test", "--format=ndjson", two_item_assert_path },
+        );
+        defer assert_cap.deinit(allocator);
+        try std.testing.expect(assert_cap.exit_code != 0);
+        try std.testing.expectEqual(@as(usize, 0), assert_cap.stderr.len);
+
+        var saw_beta_fail = false;
+        var lines_it = std.mem.splitScalar(u8, assert_cap.stdout, '\n');
+        while (lines_it.next()) |line_s| {
+            if (line_s.len == 0) continue;
+            var parsed_ev = try std.json.parseFromSlice(std.json.Value, allocator, line_s, .{});
+            defer parsed_ev.deinit();
+            const obj = parsed_ev.value.object;
+            if (!std.mem.eql(u8, obj.get("k").?.string, "test_fail")) continue;
+            try std.testing.expectEqualStrings("beta_second_item_prelude_assert", obj.get("test").?.string);
+            try std.testing.expect(
+                std.mem.endsWith(u8, obj.get("file").?.string, "prelude_two_item_assert.cx"),
+            );
+            try std.testing.expectEqual(@as(i64, 10), obj.get("span").?.array.items[2].integer);
+            try std.testing.expectEqualStrings("assertion failed: boom", obj.get("msg").?.string);
+            saw_beta_fail = true;
+        }
+        try std.testing.expect(saw_beta_fail);
+    }
+
+    // Run `--filter=gamma_third_item_prelude_panic` (`panic("kaboom")` on line 14):
+    {
+        var panic_cap = try runCliCaptured(
+            allocator,
+            io,
+            &.{
+                "test",
+                "--format=ndjson",
+                "--filter=gamma_third_item_prelude_panic",
+                assert_test_path,
+            },
+        );
+        defer panic_cap.deinit(allocator);
+        try std.testing.expect(panic_cap.exit_code != 0);
+        try std.testing.expectEqual(@as(usize, 0), panic_cap.stderr.len);
+
+        var saw_gamma_fail = false;
+        var lines_it = std.mem.splitScalar(u8, panic_cap.stdout, '\n');
+        while (lines_it.next()) |line_s| {
+            if (line_s.len == 0) continue;
+            var parsed_ev = try std.json.parseFromSlice(std.json.Value, allocator, line_s, .{});
+            defer parsed_ev.deinit();
+            const obj = parsed_ev.value.object;
+            if (!std.mem.eql(u8, obj.get("k").?.string, "test_fail")) continue;
+            try std.testing.expectEqualStrings("gamma_third_item_prelude_panic", obj.get("test").?.string);
+            try std.testing.expect(
+                std.mem.endsWith(u8, obj.get("file").?.string, "prelude_assert_attribution.cx"),
+            );
+            try std.testing.expectEqual(@as(i64, 14), obj.get("span").?.array.items[2].integer);
+            try std.testing.expectEqualStrings("kaboom", obj.get("msg").?.string);
+            saw_gamma_fail = true;
+        }
+        try std.testing.expect(saw_gamma_fail);
+    }
+
+    // Run `--fuzz-input=0x7e --filter=delta_fuzz_item_prelude_assert` (`assert(false, "fuzz-boom")` -> `fuzz_fail`):
+    {
+        var fuzz_cap = try runCliCaptured(
+            allocator,
+            io,
+            &.{
+                "test",
+                "--format=ndjson",
+                "--fuzz-input=0x7e",
+                "--filter=delta_fuzz_item_prelude_assert",
+                assert_test_path,
+            },
+        );
+        defer fuzz_cap.deinit(allocator);
+        try std.testing.expect(fuzz_cap.exit_code != 0);
+        try std.testing.expectEqual(@as(usize, 0), fuzz_cap.stderr.len);
+
+        var saw_delta_fuzz_fail = false;
+        var lines_it = std.mem.splitScalar(u8, fuzz_cap.stdout, '\n');
+        while (lines_it.next()) |line_s| {
+            if (line_s.len == 0) continue;
+            var parsed_ev = try std.json.parseFromSlice(std.json.Value, allocator, line_s, .{});
+            defer parsed_ev.deinit();
+            const obj = parsed_ev.value.object;
+            if (!std.mem.eql(u8, obj.get("k").?.string, "fuzz_fail")) continue;
+            try std.testing.expectEqualStrings("delta_fuzz_item_prelude_assert", obj.get("test").?.string);
+            try std.testing.expectEqualStrings("7e", obj.get("input_hex").?.string);
+            try std.testing.expectEqual(@as(i64, 19), obj.get("span").?.array.items[2].integer);
+            try std.testing.expectEqualStrings("assertion failed: fuzz-boom", obj.get("msg").?.string);
+            saw_delta_fuzz_fail = true;
+        }
+        try std.testing.expect(saw_delta_fuzz_fail);
+    }
+    std.Io.Dir.cwd().deleteTree(io, SHARED_HERMETIC_COREX_HOME) catch {};
 }

@@ -399,4 +399,240 @@ test "test_diagnostic_catalog_non_legacy_explanations_forbid_retired_syntax" {
 
     const w0205_desc = DiagnosticCode.w0205_bool_predicate_naming.asDescriptor();
     try std.testing.expect(std.mem.indexOf(u8, w0205_desc.explanation, "`: bool`") != null);
+
+    const e0022_desc = DiagnosticCode.e0022_invalid_cli_output_format.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0022_desc.explanation, "`table`, `json`, or `csv` on `corex bench`") != null);
+}
+
+// --------- JSON Diagnostics, Explain & Selector Tests ---------
+
+test "test_json_renderer_invalid_utf8_sanitization_and_utf8_safe_path_truncation" {
+    const json_rend = corex.json_renderer;
+    const allocator = std.testing.allocator;
+
+    // [1] Lone continuation `0x80`, invalid lead `0xFF`, truncated `0xE2 0x82`, overlong `0xC0 0xAF`,
+    // and WTF-8 surrogate half `0xED 0xA0 0x80` must all sanitize to valid UTF-8 `U+FFFD`:
+    const malformed_cases = [_][]const u8{
+        "pre\x80post",
+        "lead\xFFend",
+        "trunc\xE2\x82!",
+        "overlong\xC0\xAFslash",
+        "surrogate\xED\xA0\x80tail",
+        "valid-αβγ-\xF4\x90\x80\x80-done",
+    };
+    for (malformed_cases) |raw_payload| {
+        var json_buf: [512]u8 = undefined;
+        var json_writer = std.Io.Writer.fixed(&json_buf);
+        try json_rend.writeJsonString(&json_writer, raw_payload);
+
+        try std.testing.expect(std.unicode.utf8ValidateSlice(json_writer.buffered()));
+        try std.testing.expect(std.mem.indexOf(u8, json_writer.buffered(), "\xEF\xBF\xBD") != null);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_writer.buffered(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .string);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.value.string));
+    }
+
+    // [2] Full `DiagnosticEvent` containing invalid UTF-8 message/label/note bytes parses cleanly as RFC 8259 JSON:
+    var diag_buf: [2048]u8 = undefined;
+    var diag_writer = std.Io.Writer.fixed(&diag_buf);
+    const renderer_inst = corex.JsonDiagRenderer.init(null, null, null);
+    try std.testing.expect(try renderer_inst.writeDiagnosticEvent(&diag_writer, .{
+        .code = .e0101_invalid_utf8_sequence,
+        .severity = .err,
+        .message = "bad byte \xFF and surrogate \xED\xA0\x80 in literal",
+        .notes = &.{"help: replace \x80 with valid UTF-8"},
+    }));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(diag_writer.buffered()));
+    var parsed_ev = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        std.mem.trimEnd(u8, diag_writer.buffered(), "\n"),
+        .{},
+    );
+    defer parsed_ev.deinit();
+    try std.testing.expectEqualStrings("E0101", parsed_ev.value.object.get("code").?.string);
+
+    // [3] Path truncation at `MAX_NORM_PATH_BYTES` never splits a trailing 3-byte UTF-8 scalar (`€` = `E2 82 AC`):
+    var long_utf8_path: [json_rend.MAX_NORM_PATH_BYTES + 8]u8 = @splat('a');
+    long_utf8_path[json_rend.MAX_NORM_PATH_BYTES - 2] = 0xE2;
+    long_utf8_path[json_rend.MAX_NORM_PATH_BYTES - 1] = 0x82;
+    long_utf8_path[json_rend.MAX_NORM_PATH_BYTES] = 0xAC;
+    var norm_buf: [json_rend.MAX_NORM_PATH_BYTES]u8 = undefined;
+    const truncated_rel = json_rend.normalizePosixRelPath(&long_utf8_path, null, &norm_buf);
+    try std.testing.expectEqual(json_rend.MAX_NORM_PATH_BYTES - 2, truncated_rel.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(truncated_rel));
+}
+
+test "test_json_renderer_win32_unc_case_insensitive_prefix_and_secondary_label_span_recovery" {
+    const json_rend = corex.json_renderer;
+    const allocator = std.testing.allocator;
+
+    // [1] Win32 `<Drive>:` and UNC `//server/share` case-insensitive workspace prefix stripping vs. POSIX case-sensitivity:
+    var norm_buf: [json_rend.MAX_NORM_PATH_BYTES]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "src/main.cx",
+        json_rend.normalizePosixRelPath("d:/github/corex/src/main.cx", "D:\\GitHub\\corex", &norm_buf),
+    );
+    try std.testing.expectEqualStrings(
+        "pkg/net/frame.cx",
+        json_rend.normalizePosixRelPath(
+            "\\\\fileserver\\BuildShare\\TeamRepo\\pkg\\net\\frame.cx",
+            "//FILESERVER/buildshare/teamrepo/",
+            &norm_buf,
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "/workspace/repo/src/main.cx",
+        json_rend.normalizePosixRelPath("/workspace/repo/src/main.cx", "/WorkSpace/Repo", &norm_buf),
+    );
+
+    // [2] Secondary-label `Span4` & SARIF `region` recovery when `primary_span == Span.ZERO`,
+    // plus inverted `TextEdit` clamping and sorted `source_overrides.len > 8` binary search:
+    var interner = try StringInterner.init(allocator);
+    defer interner.deinit();
+    var source_map = VfsSourceMap.init(allocator, &interner);
+    defer source_map.deinit(std.testing.io);
+
+    const mod_src = "/# Header\n\npub fn target_fn(): i32 => 42_i32;\n";
+    const fid = try source_map.setOverlay("D:\\GitHub\\corex\\src\\mod.cx", mod_src, .root);
+    const fn_offset: u32 = @intCast(std.mem.indexOf(u8, mod_src, "target_fn").?);
+    const secondary_span = Span.init(fid, fn_offset, fn_offset + 9);
+    const repl_id = try interner.intern("renamed_fn");
+
+    var overrides_arr: [10]corex.SourceOverride = undefined;
+    var dummy_li = try corex.vfs_sourcemap.LineIndex.build(allocator, "x\n");
+    defer dummy_li.deinit(allocator);
+    var real_li = try corex.vfs_sourcemap.LineIndex.build(allocator, mod_src);
+    defer real_li.deinit(allocator);
+    for (&overrides_arr, 0..) |*slot, idx| {
+        slot.* = .{
+            .file_id = FileId.fromInt(@intCast(200 + idx)),
+            .source = "x\n",
+            .line_index = dummy_li,
+        };
+    }
+    overrides_arr[9] = .{
+        .file_id = fid,
+        .source = mod_src,
+        .line_index = real_li,
+    };
+    corex.JsonDiagRenderer.sortSourceOverridesByFileId(&overrides_arr);
+
+    var jrend = corex.JsonDiagRenderer.init(&source_map, &interner, "d:/github/corex");
+    jrend.source_overrides = &overrides_arr;
+    jrend.are_source_overrides_sorted = true;
+
+    const zero_primary_diag = diag.Diagnostic{
+        .code = .e0408_duplicate_definition,
+        .severity = .err,
+        .primary_span = Span.ZERO,
+        .message = "symbol conflict recovered from label",
+        .labels = &.{.{ .span = secondary_span, .label = "conflicting item here", .style = .secondary }},
+        .suggestions = &.{.{
+            .message = "rename item",
+            .edits = &.{.{
+                .file_id = fid,
+                .start_byte = fn_offset + 5,
+                .end_byte = fn_offset + 2,
+                .replacement_id = repl_id,
+            }},
+        }},
+    };
+
+    var ev_buf: [2048]u8 = undefined;
+    var ev_writer = std.Io.Writer.fixed(&ev_buf);
+    try std.testing.expect(try jrend.writeDiagnosticEventObject(&ev_writer, zero_primary_diag));
+    var parsed_diag = try std.json.parseFromSlice(std.json.Value, allocator, ev_writer.buffered(), .{});
+    defer parsed_diag.deinit();
+
+    try std.testing.expectEqualStrings("src/mod.cx", parsed_diag.value.object.get("file").?.string);
+    const span_items = parsed_diag.value.object.get("span").?.array.items;
+    try std.testing.expectEqual(@as(i64, fn_offset), span_items[0].integer);
+    try std.testing.expectEqual(@as(i64, fn_offset + 9), span_items[1].integer);
+    try std.testing.expectEqual(@as(i64, 3), span_items[2].integer);
+
+    const edit_tuple = parsed_diag.value.object.get("fixes").?.array.items[0]
+        .object.get("edits").?.array.items[0].array.items;
+    try std.testing.expectEqual(@as(i64, fn_offset + 5), edit_tuple[0].integer);
+    try std.testing.expectEqual(@as(i64, fn_offset + 5), edit_tuple[1].integer);
+
+    var sarif_buf: [4096]u8 = undefined;
+    var sarif_writer = std.Io.Writer.fixed(&sarif_buf);
+    try jrend.writeSarifReport(&sarif_writer, &.{zero_primary_diag}, "0.1.0-dev");
+    var parsed_sarif = try std.json.parseFromSlice(std.json.Value, allocator, sarif_writer.buffered(), .{});
+    defer parsed_sarif.deinit();
+    const loc_obj = parsed_sarif.value.object.get("runs").?.array.items[0]
+        .object.get("results").?.array.items[0]
+        .object.get("locations").?.array.items[0]
+        .object.get("physicalLocation").?.object;
+    try std.testing.expectEqualStrings(
+        "src/mod.cx",
+        loc_obj.get("artifactLocation").?.object.get("uri").?.string,
+    );
+    try std.testing.expectEqual(@as(i64, 3), loc_obj.get("region").?.object.get("startLine").?.integer);
+    try std.testing.expectEqual(@as(i64, fn_offset), loc_obj.get("region").?.object.get("byteOffset").?.integer);
+}
+
+test "test_explain_selector_threshold_first_match_tiebreak_and_forbidden_lint_selectors" {
+    const explain = corex.explain_cards;
+
+    // [1] `"E000X"` ties across `E0001`..`E0009` at Jaro–Winkler score `0.92`; first match `E0001` must win:
+    try std.testing.expectEqualStrings("E0001", explain.suggestClosestExplainSelector("E000X").?);
+
+    // [2] Exact `>= 0.78` Jaro–Winkler boundary check (`"ABCD"` vs `"ABCDE"` = `0.8 + 0.4 * 0.2` logic;
+    // `"E0999"` vs `"E0009"` = `0.78` exact! `4/5` chars with `match_dist = 1`: `E`, `0`, `9` = `3/5` -> `0.7867`;
+    // `"W99xx"` vs `"W0001"` < `0.78` returns `null`):
+    const exact_78_pair_score = diag.jaroWinklerSimilarity("ABCXX", "E0001");
+    try std.testing.expect(exact_78_pair_score < explain.EXPLAIN_SUGGESTION_MIN_SCORE);
+    try std.testing.expect(explain.suggestClosestExplainSelector("ZZZZZ") == null);
+
+    // Synthesize a 10-char slug query `"unused-zzz"` against `"unused-binding"` / `"unused-import"`:
+    // Verify `suggestClosestExplainSelector` returns non-null iff max similarity `>= 0.78`, and picks earliest tie:
+    for ([_][]const u8{ "E000X", "W040X", "unused_mut_bindin", "single_char_iden" }) |query_str| {
+        const suggested = explain.suggestClosestExplainSelector(query_str).?;
+        var expected_best: ?[]const u8 = null;
+        var expected_score: f64 = 0.0;
+        var upper_q: [32]u8 = undefined;
+        var slug_q: [32]u8 = undefined;
+        for (query_str, 0..) |ch_byte, i| {
+            upper_q[i] = std.ascii.toUpper(ch_byte);
+            slug_q[i] = if (ch_byte == '_') '-' else std.ascii.toLower(ch_byte);
+        }
+        for (diag.DIAGNOSTIC_CATALOG) |desc| {
+            const sc = diag.jaroWinklerSimilarity(upper_q[0..query_str.len], desc.code_str);
+            if (sc >= explain.EXPLAIN_SUGGESTION_MIN_SCORE and (expected_best == null or sc > expected_score)) {
+                expected_score = sc;
+                expected_best = desc.code_str;
+            }
+        }
+        for (diag.DIAGNOSTIC_LINT_CATALOG) |meta| {
+            const sc = diag.jaroWinklerSimilarity(slug_q[0..query_str.len], meta.slug);
+            if (sc >= explain.EXPLAIN_SUGGESTION_MIN_SCORE and (expected_best == null or sc > expected_score)) {
+                expected_score = sc;
+                expected_best = meta.slug;
+            }
+        }
+        try std.testing.expectEqualStrings(expected_best.?, suggested);
+    }
+
+    // [3] Verify `diag.isForbiddenLintSelector` across all blanket and category selectors:
+    for ([_][]const u8{
+        "*",
+        "all",
+        "clarity",
+        "correctness",
+        "lints",
+        "perf",
+        "style",
+        "suspicious",
+        "warnings",
+        "  style \t",
+    }) |forbidden_tok| {
+        try std.testing.expect(diag.isForbiddenLintSelector(forbidden_tok));
+    }
+    for ([_][]const u8{ "", "W0405", "unused-mut-binding", "E0302", "unknown-rule" }) |allowed_or_other| {
+        try std.testing.expect(!diag.isForbiddenLintSelector(allowed_or_other));
+    }
 }

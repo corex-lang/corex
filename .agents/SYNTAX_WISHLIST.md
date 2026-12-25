@@ -280,7 +280,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   Allow inherent slice method lookup on `[T; N]` receivers to auto-borrow into `&[T]` (or `&mut [T]` on `var` / `&mut [T; N]` places) whenever `[T; N]` has no shadowing fixed-array method of the same name:
 
         ```cx
-        // Before (stdlib/cx/test.cx:270, 1089, 1146):
+        // Before (stdlib/cx/test.cx:272, 1144, 1204):
         let digits: &[u8] = &HEX_DIGITS_LOWER;
         let hi_hex = digits.get_copy((byte_val >> 4_u32) as usize) orelse b'0';
 
@@ -291,7 +291,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` inherent method resolution fallback coercing `[T; N]` receiver to `&[T]` / `&mut [T]`).
 -   **Real Call-Site Evidence:**
-    -   Surfaced in `stdlib/cx/test.cx:270, 1089, 1146` (`HEX_DIGITS_LOWER: [u8; 16]` hex encoder under `--sast-strict` `W0314`) and fixed-array lookup tables across `stdlib/cx/`.
+    -   Surfaced in `stdlib/cx/test.cx:272, 1144, 1204` (`HEX_DIGITS_LOWER: [u8; 16]` hex encoder under `--sast-strict` `W0314`) and fixed-array lookup tables across `stdlib/cx/`.
 
 ### `SW-042` – Explicit Scoped Early-Drop Helper `mem.drop[T](value: own T, /)` in `core/mem` & `cx/mem`
 
@@ -302,7 +302,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   Provide canonical `@inline(always) pub fn drop[T](value: own T, /) {}` in `core/mem.cx` (re-exported by `stdlib/cx/mem.cx`) for explicit, self-documenting MVS early drops:
 
         ```cx
-        // Before (stdlib/cx/test.cx:1080-1095, 1 private helper + 12 call sites):
+        // Before (stdlib/cx/test.cx:1109-1120, 1 private helper + 12 call sites):
         fn consume_exempt_fuzz_bytes_inner(buf: own Vec[u8], /) { _ = buf.len(); }
         fn drop_exempt_fuzz_bytes(buf: own Vec[u8], /) {
             enter_alloc_exempt();
@@ -319,13 +319,13 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`1` generic 1-line function in `core/mem.cx`; `@linear` types remain statically rejected from `mem.drop` unless `T` satisfies `AutoDrop`/`Copy`, preserving `@linear` non-droppability).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/test.cx:1080-1095` (`1` sink helper + `12` early-drop call sites across `run_fuzz_bytes`, `run_fuzz_bytes_fallible`, `run_prop_test`, and `run_prop_test_fallible`).
+    -   `stdlib/cx/test.cx:1109-1120` (`1` sink helper + `12` early-drop call sites across `run_fuzz_bytes`, `run_fuzz_bytes_fallible`, `run_prop_test`, and `run_prop_test_fallible`).
 
 ### `SW-043` – Parameter-Order & By-Value Scalar Symmetry Across `cx/test` `assert_eq` / `assert_str_eq` / `assert_approx_eq`
 
 -   **Category:** `Stdlib Ergonomics`
 -   **Problem & Friction:**
-    -   Live `Phase 11.4d` dogfooding of `corex doc --signatures cx/test` highlighted two minor asymmetries across `stdlib/cx/test.cx:2235-2355`:
+    -   Live `Phase 11.4d` dogfooding of `corex doc --signatures cx/test` highlighted two minor asymmetries across `stdlib/cx/test.cx:2573-2755`:
         1.  `assert_eq[T: Equatable & Debug](left: &T, right: &T, /)` requires explicit `&` borrows on both operands even for trivial `Copy` scalars (`assert_eq(&count_units[SaveError](), &1_u32);`), whereas `assert_str_eq(expected: str, actual: str)` and `assert_approx_eq[T: Float](actual: T, expected: T)` take values directly.
         2.  Parameter naming flips between `(left, right)`, `(expected, actual)` (`assert_str_eq`, `assert_bytes_eq`), and `(actual, expected)` (`assert_approx_eq`).
 -   **Candidate CoreX Design(s):**
@@ -333,7 +333,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/test.cx` signature/docstring refinement).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/test.cx:2235, 2261, 2286, 2305, 2345` and `tests/unit/phase114d_cli_doc_ndjson_test.zig:1476-1525`.
+    -   `stdlib/cx/test.cx:2573, 2619, 2653, 2673, 2741` and `tests/unit/phase114d_cli_doc_ndjson_test.zig:1476-1525`.
 
 ### `SW-044` – Canonical `@no_alloc @no_panic` Hexadecimal Byte-Slice Encoding & Decoding in `cx/str`
 
@@ -344,7 +344,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   Pair `SW-030` (`u8.decode_hex_nibble(self): u8?`) with `@no_alloc @no_panic` `cx/str.encode_hex_into(bytes: &[u8], dst: &mut [u8], /, *, upper: bool = false): str?` and `cx/str.decode_hex_into(hex_text: str, dst: &mut [u8], /): usize?`, plus allocating `cx/str.encode_hex` / `cx/str.decode_hex` convenience helpers:
 
         ```cx
-        // Before (stdlib/cx/test.cx:1004-1063, 60 LOC of manual trimming + 0x stripping + nibble decoding):
+        // Before (stdlib/cx/test.cx:1031-1090, 60 LOC of manual trimming + 0x stripping + nibble decoding):
         fn decode_hex_nibble(ch_byte: u8, /): u8? { … }
         fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? { … }
 
@@ -359,7 +359,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/str.cx` helpers, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
-    -   `11` duplicate hex codecs across `3` modules (`stdlib/cx/test.cx:269, 844, 1004, 1017, 1097, 1109, 1129`; `stdlib/cx/test/fuzz.cx:1369-1373`; `stdlib/cx/serde/json.cx:288, 620, 1567-1568`).
+    -   `11` duplicate hex codecs across `3` modules (`stdlib/cx/test.cx:272, 866, 1031, 1044, 1123, 1136, 1156`; `stdlib/cx/test/fuzz.cx:1369-1373`; `stdlib/cx/serde/json.cx:288, 620, 1567-1568`).
 
 ---
 
@@ -373,7 +373,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
 | `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery + `UR-26-03` trailing-semicolon cleanup). |
 | `SW-007` | Safe borrow-propagating `match` ergonomics on `&Enum` & `@repr(C)` tagged unions | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: transparent `match &Enum` outer deref with explicit `&x` / `&mut x` payload borrows and `E0446` diagnostics across native and `@repr(C)` tagged enums). |
-| `SW-008` | First-class AI-agent toolchain, token-minimal NDJSON/SARIF diagnostics, `< 5 ms` `corex doc` & embedded `--llm-guide` | Approved & Implemented | `DR-28` `ADR-28A`–`28D` (`Phase 11.4d`: `--format=pretty\|ndjson\|json\|sarif` across `check`/`build`/`test`/`upgrade` (`E0022`), `150–400 B` `Span4` + `DR-17` `wit` + `TransactionalPatcher` `fixes` + `"fixed": true` audit retention, `--fix-code`, `--max-errors`, `<= 250`-token `--explain`, `--fuzz-input=<hex>`, `< 1 ms` `.cxd` / `< 4 ms` CST `corex doc` (`E0021`) with 1-turn inline `T!E` variant expansion & `FnRegionSummary` contracts, `2,623 B` raw-DEFLATE `.rodata` `corex doc --llm-guide` enforced by 5 drift gates, and zero-sprawl `corex init [--agents]`). |
+| `SW-008` | First-class AI-agent toolchain, token-minimal NDJSON/SARIF diagnostics, `< 5 ms` `corex doc` & embedded `--llm-guide` | Approved & Implemented | `DR-28` `ADR-28A`–`28D` (`Phase 11.4d`: `--format=pretty\|ndjson\|json\|sarif` across `check`/`build`/`test`/`upgrade` (`E0022`), `150–400 B` `Span4` + `DR-17` `wit` + `TransactionalPatcher` `fixes` + `"fixed": true` audit retention, `--fix-code`, `--max-errors`, `<= 250`-token `--explain`, `--fuzz-input=<hex>`, `< 1 ms` `.cxd` / `< 4 ms` CST `corex doc` (`E0021`) with 1-turn inline `T!E` variant expansion & `FnRegionSummary` contracts, `<= 4 KiB` raw-DEFLATE `.rodata` `corex doc --llm-guide` enforced by 5 drift gates, and zero-sprawl `corex init [--agents]`). |
 | `SW-009` | Safe `@no_panic` inherent slice indexing (`get_copy` / `get_range`) & `&[]` empty slice coercion | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: `@no_alloc @no_panic` `[T].get`, `get_mut`, `get_copy`, `get_range`, `get_range_mut` + bidirectional `&[] → &[T]` empty slice coercion). |
 | `SW-010` | Canonical null raw-pointer constructor (`.null` / `(*T).null`) vs. `@default_init[*T]()` | Approved & Implemented | `DR-26` `ADR-26F` (`Phase 11.4b`: contextual `.null` and `(*[mut] T).null` strictly on nullable raw pointers `*T` / `*mut T`, rejecting safe references via `E0449`). |
 | `SW-011` | `@cfg(key != "value")` inequality predicate support | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `!=` inequality in `@cfg` AST/manifest evaluation + `UR-26-03` `corex upgrade` rewrite). |

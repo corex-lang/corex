@@ -156,22 +156,24 @@ comptime {
 
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Returns `true` when `rel_path` already exists on disk as either a file or a directory.
-fn doesPathExist(io: std.Io, rel_path: []const u8) bool {
+/// Returns `true` unless `rel_path` is confirmed absent (`error.FileNotFound` / `error.NotDir`), never overwriting locked files.
+fn hasExistingPath(io: std.Io, rel_path: []const u8) bool {
     if (std.Io.Dir.cwd().openFile(io, rel_path, .{ .mode = .read_only })) |opened_file| {
         opened_file.close(io);
         return true;
     } else |open_err| switch (open_err) {
-        error.IsDir, error.AccessDenied => return true,
-        else => {},
+        error.FileNotFound => {},
+        error.NotDir => return false,
+        else => return true,
     }
     if (std.Io.Dir.cwd().openDir(io, rel_path, .{})) |opened_dir_val| {
         var opened_dir = opened_dir_val;
         opened_dir.close(io);
         return true;
-    } else |_| {
-        return false;
-    }
+    } else |dir_err| return switch (dir_err) {
+        error.FileNotFound, error.NotDir => false,
+        else => true,
+    };
 }
 
 /// Joins `dir_path` and `sub_path` using forward-slash separators (`sub_path` alone when `dir_path == "."`).
@@ -194,20 +196,43 @@ fn resolveTargetBasenameAlloc(
     target_dir_arg: ?[]const u8,
 ) ![]u8 {
     if (target_dir_arg) |explicit_dir| {
-        const trimmed = std.mem.trimEnd(u8, explicit_dir, "/\\");
+        var trimmed = std.mem.trimEnd(u8, explicit_dir, "/\\");
+        while (std.mem.endsWith(u8, trimmed, "/.") or std.mem.endsWith(u8, trimmed, "\\.")) {
+            trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 2], "/\\");
+        }
         if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, ".") and !std.mem.eql(u8, trimmed, "..")) {
             const base = std.fs.path.basename(trimmed);
-            if (base.len > 0) return allocator.dupe(u8, base);
+            if (base.len > 0 and !std.mem.eql(u8, base, ".")) return allocator.dupe(u8, base);
         }
     }
     const real_cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch {
         return allocator.dupe(u8, DEFAULT_FALLBACK_PKG_NAME);
     };
     defer allocator.free(real_cwd);
-    const trimmed_real = std.mem.trimEnd(u8, real_cwd, "/\\");
-    const base_real = std.fs.path.basename(trimmed_real);
+    const base_real = std.fs.path.basename(std.mem.trimEnd(u8, real_cwd, "/\\"));
     if (base_real.len == 0) return allocator.dupe(u8, DEFAULT_FALLBACK_PKG_NAME);
     return allocator.dupe(u8, base_real);
+}
+
+/// Renders concise monochrome/ANSI usage and option help for `corex init`.
+fn renderInitHelp(writer: *std.Io.Writer, style_config: StyleConfig) std.Io.Writer.Error!void {
+    try style_config.writeStyled(writer, .bold, "Usage:");
+    try writer.writeAll(" corex init [OPTIONS] [name]\n\n");
+    try style_config.writeStyled(writer, .bold, "Init Options:");
+    try writer.writeByte('\n');
+    for (INIT_FLAGS) |flag_desc| {
+        try writer.writeAll("      ");
+        try style_config.writeStyled(writer, .note, flag_desc.long_flag);
+        if (flag_desc.value_suffix) |val_sfx| {
+            try writer.writeAll(val_sfx);
+        }
+        try writer.print("  {s}\n", .{flag_desc.summary});
+    }
+    try writer.writeAll("  ");
+    try style_config.writeStyled(writer, .note, "-h");
+    try writer.writeAll(", ");
+    try style_config.writeStyled(writer, .note, "--help");
+    try writer.writeAll("    Display this help message\n");
 }
 
 /// Emits a single-message CLI diagnostic through `DiagnosticRenderer` onto `stderr_writer`.
@@ -250,12 +275,28 @@ fn writeIfAbsentAtomic(
     file_path: []const u8,
     content: []const u8,
 ) !bool {
-    if (doesPathExist(io, file_path)) return false;
+    if (hasExistingPath(io, file_path)) return false;
     try codegen_abi.atomicWriteOutputFile(io, allocator, file_path, content);
     return true;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
+
+/// Returns `true` when `raw_target` contains ASCII control bytes (`< 0x20` or `0x7F`) or parent-climbing `..` segments.
+pub fn hasInvalidInitTargetDir(raw_target: []const u8) bool {
+    for (raw_target) |byte_val| {
+        if (byte_val < 0x20 or byte_val == 0x7F) return true;
+    }
+    var seg_start: usize = 0;
+    var cursor: usize = 0;
+    while (cursor <= raw_target.len) : (cursor += 1) {
+        if (cursor == raw_target.len or raw_target[cursor] == '/' or raw_target[cursor] == '\\') {
+            if (std.mem.eql(u8, raw_target[seg_start..cursor], "..")) return true;
+            seg_start = cursor + 1;
+        }
+    }
+    return false;
+}
 
 /// Derives a guaranteed-valid `kebab-case` CoreX package name (`pkg_manifest.isValidPackageNameKebab`) from `raw_basename`.
 pub fn deriveSanitizedKebabPackageName(
@@ -348,14 +389,16 @@ pub fn scaffoldWorkspace(
     io: std.Io,
     options: InitOptions,
 ) !InitResult {
-    const raw_target = options.target_dir_arg orelse ".";
-    const trimmed_target = std.mem.trimEnd(u8, raw_target, "/\\");
+    if (options.target_dir_arg) |target_arg| {
+        if (hasInvalidInitTargetDir(target_arg)) return error.InvalidTargetDirectory;
+    }
+    const trimmed_target = std.mem.trimEnd(u8, options.target_dir_arg orelse ".", "/\\");
     const target_dir_slice: []const u8 = if (trimmed_target.len == 0) "." else trimmed_target;
 
     // [1] Refuse cleanly before creating any directories or files if `<target_dir>/corex.toml` already exists:
     const manifest_path = try joinTargetSubpathAlloc(allocator, target_dir_slice, "corex.toml");
     defer allocator.free(manifest_path);
-    if (doesPathExist(io, manifest_path)) {
+    if (hasExistingPath(io, manifest_path)) {
         return error.ManifestAlreadyExists;
     }
 
@@ -435,6 +478,7 @@ pub fn runInitCommand(
 ) !u8 {
     var options = InitOptions{ .style_config = stdout_style };
     var saw_double_dash = false;
+    var has_help_flag = false;
 
     for (args) |arg_token| {
         if (!saw_double_dash and std.mem.eql(u8, arg_token, "--")) {
@@ -442,6 +486,10 @@ pub fn runInitCommand(
             continue;
         }
         if (!saw_double_dash and std.mem.startsWith(u8, arg_token, "-")) {
+            if (std.mem.eql(u8, arg_token, "-h") or std.mem.eql(u8, arg_token, "--help")) {
+                has_help_flag = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg_token, "--agents")) {
                 options.emit_agents_md = true;
                 continue;
@@ -494,10 +542,52 @@ pub fn runInitCommand(
             );
             return 1;
         }
+        if (hasInvalidInitTargetDir(arg_token)) {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "invalid target directory `{s}` for `corex init`; parent `..` segments and control characters are forbidden",
+                .{arg_token},
+            );
+            defer allocator.free(msg);
+            try emitInitDiagnostic(
+                allocator,
+                io,
+                stderr_writer,
+                stderr_style,
+                .e0001_unknown_cli_flag,
+                msg,
+                "help: pass a clean relative or subdirectory name (or `.` to initialize the current directory)",
+            );
+            return 1;
+        }
         options.target_dir_arg = arg_token;
     }
 
+    if (has_help_flag) {
+        try renderInitHelp(stdout_writer, stdout_style);
+        return 0;
+    }
+
     var result = scaffoldWorkspace(allocator, io, options) catch |init_err| switch (init_err) {
+        error.InvalidTargetDirectory => {
+            const target_label = options.target_dir_arg orelse ".";
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "invalid target directory `{s}` for `corex init`; parent `..` segments and control characters are forbidden",
+                .{target_label},
+            );
+            defer allocator.free(msg);
+            try emitInitDiagnostic(
+                allocator,
+                io,
+                stderr_writer,
+                stderr_style,
+                .e0001_unknown_cli_flag,
+                msg,
+                "help: pass a clean relative or subdirectory name (or `.` to initialize the current directory)",
+            );
+            return 1;
+        },
         error.ManifestAlreadyExists => {
             const target_label = options.target_dir_arg orelse ".";
             const manifest_path = try joinTargetSubpathAlloc(allocator, target_label, "corex.toml");

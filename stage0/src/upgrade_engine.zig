@@ -209,6 +209,10 @@ pub const AcceptCapsOutcome = struct {
     has_denied_cap_violation: bool = false,
     /// Bitmask of escalated capabilities that were NOT covered by `accept_caps_filter_bits` (`0` when all accepted).
     unaccepted_escalation_bits: u16 = 0,
+    /// Bitmask of violating `deny_caps` or unaccepted capabilities associated with `offending_package`.
+    violating_cap_bits: u16 = 0,
+    /// `true` when the unaccepted escalation violated `corex.lock` `max_caps` rather than `corex.toml` policy.
+    is_lockfile_violation: bool = false,
     /// Package name associated with the first denied or unaccepted capability escalation (`""` when none).
     offending_package: []u8 = &.{},
 
@@ -246,6 +250,12 @@ pub const PendingUpgradeItem = struct {
     kind: CheckTargetKind,
     /// Display path of the file requiring migration.
     path: []const u8,
+    /// Bitmask of matched `UpgradeRuleId` rules requiring migration on `path`.
+    rules_mask: u64 = 0,
+    /// Number of pending edits detected on `path` (`>= 1`).
+    pending_edits: u32 = 1,
+    /// Optional non-`UR-*` migration label (`"edition-2026"`, `"W0403"`, or `"accept-caps"`).
+    fallback_rule_label: ?[]const u8 = null,
 };
 
 // ----------------- Internal Patch & CST Types -----------------
@@ -1763,18 +1773,31 @@ fn extractAppliedRuleBitFromMessage(message: []const u8) u64 {
     return 0;
 }
 
-/// Records or merges an `UpgradedFileReport` inside `reports_out` when non-null.
+/// Records or merges an `UpgradedFileReport` inside `reports_out` in $O(1)$ amortized time.
 fn recordUpgradedFileReport(
     allocator: std.mem.Allocator,
     reports_out_opt: ?*std.ArrayListUnmanaged(UpgradedFileReport),
+    report_index_map_opt: ?*std.StringHashMapUnmanaged(usize),
     file_path: []const u8,
     rules_mask: u64,
     edits_applied: u32,
     fallback_rule_label: ?[]const u8,
 ) !void {
     const reports_out = reports_out_opt orelse return;
-    for (reports_out.items) |*existing| {
-        if (std.mem.eql(u8, existing.file_path, file_path)) {
+    if (reports_out.items.len > 0) {
+        const last_item = &reports_out.items[reports_out.items.len - 1];
+        if (std.mem.eql(u8, last_item.file_path, file_path)) {
+            last_item.rules_mask |= rules_mask;
+            last_item.edits_applied +|= edits_applied;
+            if (last_item.fallback_rule_label == null) {
+                last_item.fallback_rule_label = fallback_rule_label;
+            }
+            return;
+        }
+    }
+    if (report_index_map_opt) |index_map| {
+        if (index_map.get(file_path)) |existing_idx| {
+            const existing = &reports_out.items[existing_idx];
             existing.rules_mask |= rules_mask;
             existing.edits_applied +|= edits_applied;
             if (existing.fallback_rule_label == null) {
@@ -1782,11 +1805,72 @@ fn recordUpgradedFileReport(
             }
             return;
         }
+    } else {
+        for (reports_out.items) |*existing| {
+            if (std.mem.eql(u8, existing.file_path, file_path)) {
+                existing.rules_mask |= rules_mask;
+                existing.edits_applied +|= edits_applied;
+                if (existing.fallback_rule_label == null) {
+                    existing.fallback_rule_label = fallback_rule_label;
+                }
+                return;
+            }
+        }
     }
+    const owned_path = try allocator.dupe(u8, file_path);
+    errdefer allocator.free(owned_path);
+    const new_idx = reports_out.items.len;
     try reports_out.append(allocator, .{
-        .file_path = try allocator.dupe(u8, file_path),
+        .file_path = owned_path,
         .rules_mask = rules_mask,
         .edits_applied = @max(edits_applied, 1),
+        .fallback_rule_label = fallback_rule_label,
+    });
+    if (report_index_map_opt) |index_map| {
+        try index_map.put(allocator, owned_path, new_idx);
+    }
+}
+
+/// Records or merges a `PendingUpgradeItem` inside `pending_list` during `corex upgrade --check`.
+fn recordPendingCheckItem(
+    allocator: std.mem.Allocator,
+    pending_list: *std.ArrayListUnmanaged(PendingUpgradeItem),
+    owned_pending_paths: *std.ArrayListUnmanaged([]u8),
+    kind: CheckTargetKind,
+    raw_path: []const u8,
+    rules_mask: u64,
+    pending_edits: u32,
+    fallback_rule_label: ?[]const u8,
+) !void {
+    if (pending_list.items.len > 0) {
+        const last_item = &pending_list.items[pending_list.items.len - 1];
+        if (last_item.kind == kind and std.mem.eql(u8, last_item.path, raw_path)) {
+            last_item.rules_mask |= rules_mask;
+            last_item.pending_edits +|= pending_edits;
+            if (last_item.fallback_rule_label == null) {
+                last_item.fallback_rule_label = fallback_rule_label;
+            }
+            return;
+        }
+    }
+    for (pending_list.items) |*existing| {
+        if (existing.kind == kind and std.mem.eql(u8, existing.path, raw_path)) {
+            existing.rules_mask |= rules_mask;
+            existing.pending_edits +|= pending_edits;
+            if (existing.fallback_rule_label == null) {
+                existing.fallback_rule_label = fallback_rule_label;
+            }
+            return;
+        }
+    }
+    const duped_path = try allocator.dupe(u8, raw_path);
+    errdefer allocator.free(duped_path);
+    try owned_pending_paths.append(allocator, duped_path);
+    try pending_list.append(allocator, .{
+        .kind = kind,
+        .path = duped_path,
+        .rules_mask = rules_mask,
+        .pending_edits = @max(pending_edits, 1),
         .fallback_rule_label = fallback_rule_label,
     });
 }
@@ -18075,7 +18159,7 @@ pub fn renderUpgradeRuleExplanationJson(
         return;
     }
 
-    try writer.writeAll("{\"code\":");
+    try writer.writeAll("{\"v\":1,\"code\":");
     try json_renderer.writeJsonString(writer, descriptor.rule_code);
     try writer.writeAll(",\"tier\":");
     try json_renderer.writeJsonString(writer, descriptor.tier.asLabel());
@@ -18738,6 +18822,7 @@ pub fn evaluateAndApplyAcceptCaps(
                 .updated_toml = try allocator.dupe(u8, toml_bytes),
                 .updated_lock = if (lock_bytes_opt) |lb| try allocator.dupe(u8, lb) else null,
                 .has_denied_cap_violation = true,
+                .violating_cap_bits = actual_bits & explicit_deny_bits,
                 .offending_package = try allocator.dupe(u8, obs.package_kebab),
             };
         }
@@ -18758,10 +18843,16 @@ pub fn evaluateAndApplyAcceptCaps(
 
         const unaccepted_bits = escalated_bits & ~accept_caps_filter_bits;
         if (unaccepted_bits != 0) {
+            const manifest_allows_bits = if (explicit_allow_opt) |allow_mask|
+                (unaccepted_bits & ~allow_mask) == 0
+            else
+                true;
             return .{
                 .updated_toml = try allocator.dupe(u8, toml_bytes),
                 .updated_lock = if (lock_bytes_opt) |lb| try allocator.dupe(u8, lb) else null,
                 .unaccepted_escalation_bits = unaccepted_bits,
+                .violating_cap_bits = unaccepted_bits,
+                .is_lockfile_violation = manifest_allows_bits and (unaccepted_bits & ~locked_bits) != 0,
                 .offending_package = try allocator.dupe(u8, obs.package_kebab),
             };
         }
@@ -19000,6 +19091,7 @@ fn executeTier0WorkspaceLayoutAlloc(
     io: std.Io,
     initial_cx_paths: []const []const u8,
     options: UpgradeOptions,
+    report_index_map: *std.StringHashMapUnmanaged(usize),
     pending_list: *std.ArrayListUnmanaged(PendingUpgradeItem),
     owned_pending_paths: *std.ArrayListUnmanaged([]u8),
     upgraded_cx_count: *usize,
@@ -19015,22 +19107,7 @@ fn executeTier0WorkspaceLayoutAlloc(
     if (!isRuleEnabled(options.rule_mask, .ur_30_00_relocate_mod_and_root_files)) {
         return active_paths;
     }
-
-    const recordCheckPending = struct {
-        fn add(
-            alloc: std.mem.Allocator,
-            list: *std.ArrayListUnmanaged(PendingUpgradeItem),
-            owned: *std.ArrayListUnmanaged([]u8),
-            raw_p: []const u8,
-        ) !void {
-            for (list.items) |existing| {
-                if (existing.kind == .cx_source and std.mem.eql(u8, existing.path, raw_p)) return;
-            }
-            const dup_p = try alloc.dupe(u8, raw_p);
-            try owned.append(alloc, dup_p);
-            try list.append(alloc, .{ .kind = .cx_source, .path = dup_p });
-        }
-    }.add;
+    const ur30_bit = toRuleBit(.ur_30_00_relocate_mod_and_root_files);
 
     // [1] Relocate `root.cx` / `src/mod.cx` -> `lib.cx` and nested `<dir>/<submod>/mod.cx` -> `<dir>/<submod>.cx`:
     var claimed_targets: std.StringHashMapUnmanaged(void) = .empty;
@@ -19052,7 +19129,16 @@ fn executeTier0WorkspaceLayoutAlloc(
         }
         if (options.is_check_only) {
             defer allocator.free(target_p);
-            try recordCheckPending(allocator, pending_list, owned_pending_paths, cur_p);
+            try recordPendingCheckItem(
+                allocator,
+                pending_list,
+                owned_pending_paths,
+                .cx_source,
+                cur_p,
+                ur30_bit,
+                1,
+                null,
+            );
             continue;
         }
 
@@ -19075,8 +19161,9 @@ fn executeTier0WorkspaceLayoutAlloc(
             try recordUpgradedFileReport(
                 allocator,
                 options.upgraded_reports_out,
+                report_index_map,
                 target_p,
-                toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                ur30_bit,
                 1,
                 null,
             );
@@ -19166,15 +19253,25 @@ fn executeTier0WorkspaceLayoutAlloc(
                             if (try prependFileTopCfgDirectiveAlloc(allocator, child_bytes, cfg_expr)) |with_cfg| {
                                 defer allocator.free(with_cfg);
                                 if (options.is_check_only) {
-                                    try recordCheckPending(allocator, pending_list, owned_pending_paths, child_p);
+                                    try recordPendingCheckItem(
+                                        allocator,
+                                        pending_list,
+                                        owned_pending_paths,
+                                        .cx_source,
+                                        child_p,
+                                        ur30_bit,
+                                        1,
+                                        null,
+                                    );
                                 } else {
                                     try codegen_abi.writeArtifactAtomic(io, allocator, child_p, with_cfg);
                                     upgraded_cx_count.* += 1;
                                     try recordUpgradedFileReport(
                                         allocator,
                                         options.upgraded_reports_out,
+                                        report_index_map,
                                         child_p,
-                                        toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                                        ur30_bit,
                                         1,
                                         null,
                                     );
@@ -19277,7 +19374,16 @@ fn executeTier0WorkspaceLayoutAlloc(
 
             if (options.is_check_only) {
                 allocator.free(sub_file_path);
-                try recordCheckPending(allocator, pending_list, owned_pending_paths, parent_path);
+                try recordPendingCheckItem(
+                    allocator,
+                    pending_list,
+                    owned_pending_paths,
+                    .cx_source,
+                    parent_path,
+                    ur30_bit,
+                    1,
+                    null,
+                );
                 continue;
             }
 
@@ -19352,8 +19458,9 @@ fn executeTier0WorkspaceLayoutAlloc(
             try recordUpgradedFileReport(
                 allocator,
                 options.upgraded_reports_out,
+                report_index_map,
                 sub_file_path,
-                toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                ur30_bit,
                 1,
                 null,
             );
@@ -19390,7 +19497,16 @@ fn executeTier0WorkspaceLayoutAlloc(
 
         if (parent_collector.fixes.items.len > 0) {
             if (options.is_check_only) {
-                try recordCheckPending(allocator, pending_list, owned_pending_paths, parent_path);
+                try recordPendingCheckItem(
+                    allocator,
+                    pending_list,
+                    owned_pending_paths,
+                    .cx_source,
+                    parent_path,
+                    ur30_bit,
+                    @intCast(@max(parent_collector.fixes.items.len, 1)),
+                    null,
+                );
             } else {
                 var mut_parent = try allocator.dupe(u8, parent_bytes);
                 defer allocator.free(mut_parent);
@@ -19407,8 +19523,9 @@ fn executeTier0WorkspaceLayoutAlloc(
                     try recordUpgradedFileReport(
                         allocator,
                         options.upgraded_reports_out,
+                        report_index_map,
                         parent_path,
-                        parent_rules_mask | toRuleBit(.ur_30_00_relocate_mod_and_root_files),
+                        parent_rules_mask | ur30_bit,
                         applied_p,
                         null,
                     );
@@ -19439,6 +19556,13 @@ pub fn executeUpgradePaths(
         for (owned_pending_paths.items) |owned_p| allocator.free(owned_p);
         owned_pending_paths.deinit(allocator);
     }
+    var report_index_map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer report_index_map.deinit(allocator);
+    if (options.upgraded_reports_out) |pre_reports| {
+        for (pre_reports.items, 0..) |pre_item, pre_idx| {
+            try report_index_map.put(allocator, pre_item.file_path, pre_idx);
+        }
+    }
     var upgraded_cx_count: usize = 0;
     var upgraded_manifest_count: usize = 0;
 
@@ -19448,6 +19572,7 @@ pub fn executeUpgradePaths(
         io,
         cx_paths,
         options,
+        &report_index_map,
         &pending_list,
         &owned_pending_paths,
         &upgraded_cx_count,
@@ -19535,29 +19660,30 @@ pub fn executeUpgradePaths(
         // `source_map` and `db` are now deinitialized so Windows `SEC_COMMIT` `mmap` handles never block writes:
         for (cx_results, active_cx_paths.items) |res, path_str| {
             if (!res.is_changed) continue;
+            const eff_edits = @max(res.applied_edit_count, 1);
+            const fallback_lbl: ?[]const u8 = if (res.applied_rules_mask == 0) "W0403" else null;
             if (options.is_check_only) {
-                var already_queued = false;
-                for (pending_list.items) |existing_p| {
-                    if (existing_p.kind == .cx_source and std.mem.eql(u8, existing_p.path, path_str)) {
-                        already_queued = true;
-                        break;
-                    }
-                }
-                if (!already_queued) {
-                    const dup_p = try allocator.dupe(u8, path_str);
-                    try owned_pending_paths.append(allocator, dup_p);
-                    try pending_list.append(allocator, .{ .kind = .cx_source, .path = dup_p });
-                }
+                try recordPendingCheckItem(
+                    allocator,
+                    &pending_list,
+                    &owned_pending_paths,
+                    .cx_source,
+                    path_str,
+                    res.applied_rules_mask,
+                    eff_edits,
+                    fallback_lbl,
+                );
             } else {
                 try codegen_abi.writeArtifactAtomic(io, allocator, path_str, res.upgraded_source);
                 upgraded_cx_count += 1;
                 try recordUpgradedFileReport(
                     allocator,
                     options.upgraded_reports_out,
+                    &report_index_map,
                     path_str,
                     res.applied_rules_mask,
-                    @max(res.applied_edit_count, 1),
-                    if (res.applied_rules_mask == 0) "W0403" else null,
+                    eff_edits,
+                    fallback_lbl,
                 );
             }
         }
@@ -19578,13 +19704,23 @@ pub fn executeUpgradePaths(
 
             if (manifest_res.is_changed) {
                 if (options.is_check_only) {
-                    try pending_list.append(allocator, .{ .kind = .manifest_toml, .path = toml_path });
+                    try recordPendingCheckItem(
+                        allocator,
+                        &pending_list,
+                        &owned_pending_paths,
+                        .manifest_toml,
+                        toml_path,
+                        0,
+                        @max(manifest_res.applied_edit_count, 1),
+                        "edition-2026",
+                    );
                 } else {
                     try codegen_abi.writeArtifactAtomic(io, allocator, toml_path, manifest_res.upgraded_toml);
                     upgraded_manifest_count += 1;
                     try recordUpgradedFileReport(
                         allocator,
                         options.upgraded_reports_out,
+                        &report_index_map,
                         toml_path,
                         0,
                         @max(manifest_res.applied_edit_count, 1),
@@ -19641,18 +19777,34 @@ pub fn executeUpgradePaths(
 
     if (options.is_check_only) {
         for (options.extra_pending_items) |extra_item| {
-            var is_duplicate = false;
-            for (pending_list.items) |existing_item| {
-                if (existing_item.kind == extra_item.kind and std.mem.eql(u8, existing_item.path, extra_item.path)) {
-                    is_duplicate = true;
-                    break;
-                }
-            }
-            if (!is_duplicate) {
-                try pending_list.append(allocator, extra_item);
-            }
+            const default_extra_lbl: []const u8 = switch (extra_item.kind) {
+                .cx_source => "W0403",
+                .manifest_toml => "edition-2026",
+                .lockfile => "accept-caps",
+            };
+            try recordPendingCheckItem(
+                allocator,
+                &pending_list,
+                &owned_pending_paths,
+                extra_item.kind,
+                extra_item.path,
+                extra_item.rules_mask,
+                extra_item.pending_edits,
+                extra_item.fallback_rule_label orelse default_extra_lbl,
+            );
         }
         if (options.suppress_human_output) {
+            for (pending_list.items) |pending_item| {
+                try recordUpgradedFileReport(
+                    allocator,
+                    options.upgraded_reports_out,
+                    &report_index_map,
+                    pending_item.path,
+                    pending_item.rules_mask,
+                    pending_item.pending_edits,
+                    pending_item.fallback_rule_label,
+                );
+            }
             return if (pending_list.items.len == 0) 0 else 1;
         }
         return renderUpgradeCheckReport(

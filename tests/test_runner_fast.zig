@@ -2,7 +2,7 @@
 //!
 //! Aggregates all deterministic unit tests (`tests/unit/`), negative lint/safety tests
 //! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), and repository drift
-//! guards (`tests/drift/`) while deferring the 16 multi-million-iteration PRNG fuzz suites
+//! guards (`tests/drift/`) while deferring the 17 multi-million-iteration PRNG fuzz suites
 //! (`tests/fuzz/`) to the end-of-phase `zig build test` gate.
 //!
 //! Invoked via `zig build test-fast` in `ReleaseSafe` mode (preserving 100% of runtime bounds

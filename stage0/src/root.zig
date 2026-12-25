@@ -82,7 +82,7 @@ pub const diff_oracle = @import("diff_oracle.zig");
 pub const pkg_conflict_seam = @import("pkg_conflict_seam.zig");
 /// Phase-9 `< 35` LOC binary `.cxi` public-interface & capability digest seam (`DR-17` §4.3, `DR-20` `D-08`).
 pub const pkg_cxi_seam = @import("pkg_cxi_seam.zig");
-/// Memory-mapped binary `.cxd` documentation & contract index format (`DR-28` §2.3).
+/// Memory-mapped binary `.cxd` documentation & contract index format (`DR-28` §2.2).
 pub const pkg_cxd_seam = @import("pkg_cxd_seam.zig");
 /// `corex.toml` manifest, `.cx` script frontmatter, SemVer 2.0.0, and `corex.lock` v1 parser/patcher (`DR-11` §1).
 pub const pkg_manifest = @import("pkg_manifest.zig");
@@ -96,13 +96,13 @@ pub const doc_engine = @import("doc_engine.zig");
 pub const style = @import("cli/style.zig");
 /// Rounded Unicode card, aligned table, and 1/8th-block progress bar renderers.
 pub const box_draw = @import("cli/box_draw.zig");
-/// Deterministic `corex init` workspace scaffolder (`DR-28` `ADR-28C`).
+/// Deterministic `corex init` workspace scaffolder (`DR-28` `ADR-28D`).
 pub const init_scaffold = @import("cli/init_scaffold.zig");
 /// Dynamic CLI subcommand/flag metadata registry, Levenshtein typo hints, and command router.
 pub const router = @import("cli/router.zig");
 /// Diagnostic severity, `DiagnosticCode` catalog, `DiagnosticSink`, and `TransactionalPatcher`.
 pub const diagnostic = @import("diag/diagnostic.zig");
-/// Zero-file 247-code `--explain` card registry (`DR-28` `ADR-28A`).
+/// Zero-file `--explain` card registry (`DR-28` `ADR-28A`).
 pub const explain_cards = @import("diag/explain_cards.zig");
 /// Single-line, multi-line, and cross-file monochrome diagnostic snippet renderer.
 pub const renderer = @import("diag/renderer.zig");
@@ -848,11 +848,11 @@ pub const resolveProjectGraph = pkg_resolver.resolveProjectGraph;
 pub const CLI_SUBCOMMANDS = router.CLI_SUBCOMMANDS;
 /// Canonical CLI diagnostic and machine-readable wire output format (`pretty`, `ndjson`, `json`, `sarif`).
 pub const CliDiagFormat = diagnostic.CliDiagFormat;
-/// Static 247-code `--explain` card entry (`DR-28` `ADR-28A`).
+/// Static `--explain` card entry (`DR-28` `ADR-28A`).
 pub const ExplainCardSpec = explain_cards.ExplainCardSpec;
 /// Resolved `--explain` card view pairing catalog metadata with canonical `bad_cx` / `good_cx` examples.
 pub const ExplainCardView = explain_cards.ExplainCardView;
-/// Canonical 247-entry `--explain` card catalog indexed by `DiagnosticCode`.
+/// Canonical `--explain` card catalog indexed by `DiagnosticCode`.
 pub const EXPLAIN_CARDS = explain_cards.EXPLAIN_CARDS;
 /// Streaming NDJSON, batch JSON, SARIF 2.1.0, and `cx.test` IPC wire renderer (`DR-28` `ADR-28A`).
 pub const JsonDiagRenderer = json_renderer.JsonDiagRenderer;
@@ -880,17 +880,17 @@ pub const FuzzFailureEvent = json_renderer.FuzzFailureEvent;
 pub const StreamEvent = json_renderer.StreamEvent;
 /// Terminal summary record (`"k": "sum"`) closing an NDJSON/JSON command stream.
 pub const StreamSummary = json_renderer.StreamSummary;
-/// Fixed 64-byte `extern struct` `.cxd` sidecar header (`DR-28` §2.3).
+/// Fixed 64-byte `extern struct` `.cxd` sidecar header (`DR-28` §2.2).
 pub const CxdHeader = pkg_cxd_seam.CxdHeader;
-/// Fixed 64-byte `extern struct` `.cxd` symbol record (`DR-28` §2.3).
+/// Fixed 64-byte `extern struct` `.cxd` symbol record (`DR-28` §2.2).
 pub const CxdSymbolRecord = pkg_cxd_seam.CxdSymbolRecord;
-/// Fixed 16-byte `extern struct` `.cxd` cold symbol metadata record (`DR-28` §2.3).
+/// Fixed 16-byte `extern struct` `.cxd` cold symbol metadata record (`DR-28` §2.2).
 pub const CxdSymbolMeta = pkg_cxd_seam.CxdSymbolMeta;
-/// Fixed 16-byte `extern struct` `.cxd` parent-to-children index record (`DR-28` §2.3).
+/// Fixed 16-byte `extern struct` `.cxd` parent-to-children index record (`DR-28` §2.2).
 pub const CxdChildIndex = pkg_cxd_seam.CxdChildIndex;
-/// Fixed 16-byte `extern struct` `.cxd` structured `/|` contract entry (`DR-28` §2.3).
+/// Fixed 16-byte `extern struct` `.cxd` structured `/|` contract entry (`DR-28` §2.2).
 pub const CxdDocEntry = pkg_cxd_seam.CxdDocEntry;
-/// Fixed 40-byte `extern struct` `.cxd` error enum variant record (`DR-28` §2.3).
+/// Fixed 40-byte `extern struct` `.cxd` error enum variant record (`DR-28` §2.2).
 pub const CxdErrorVariant = pkg_cxd_seam.CxdErrorVariant;
 /// Deterministic binary `.cxd` sidecar serializer.
 pub const CxdBuilder = pkg_cxd_seam.CxdBuilder;

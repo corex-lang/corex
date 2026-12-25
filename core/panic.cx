@@ -6,7 +6,73 @@
 /# Under `COREX_ORACLE_TRACE_FILE` and `MirVm` oracle execution, both `trap` and `panic` record
 /# deterministic trap markers (`exit_code = 101`) with identical `stderr` output across all tiers.
 
+// ---------------------------------------- TYPES ----------------------------------------
+/| Prefix view of `cx/test.TestHarnessSlab` exposing the slab magic canary and test panic hook.
+@cfg(target.os != "freestanding") @repr(C)
+struct TestPanicSlabPrefix {
+    /| Canary word matching `TEST_SLAB_MAGIC` when the thread-local test slab is initialized.
+    magic: u64,
+    /| One-shot callback invoked immediately before `@panic` under structured test formats.
+    on_panic_hook: (fn(FmtArgs, SourceLoc, bool))?,
+}
+
+/| Thread-local header slot at `@tls_alloc_state() + 344` pointing to the active test slab prefix.
+@cfg(target.os != "freestanding") @repr(C)
+struct TestPanicTlsSlot {
+    /| Lazily mapped test slab prefix pointer (`null` when unmapped, `1` during initialization).
+    slab_ptr: *mut TestPanicSlabPrefix,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Fixed byte offset (`344`) of the test harness header inside `@tls_alloc_state()`.
+@cfg(target.os != "freestanding")
+const TEST_HARNESS_TLS_OFFSET: usize = 344_usize;
+
+/| Re-entrancy sentinel (`1`) stored in `TestPanicTlsSlot.slab_ptr` while mapping the test slab.
+@cfg(target.os != "freestanding")
+const SLAB_INIT_SENTINEL: usize = 1_usize;
+
+/| Canary magic tag `"CXTESTH1"` (`0x4358_5445_5354_4831`) at byte offset `0` of `TestHarnessSlab`.
+@cfg(target.os != "freestanding")
+const TEST_SLAB_MAGIC: u64 = 0x4358_5445_5354_4831_u64;
+
 // ------------------------------------- PUBLIC API --------------------------------------
+/| Dispatches and clears any armed one-shot `cx/test` panic hook before aborting via `@panic`.
+@cfg(target.os != "freestanding")
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque, blocking_sync])
+@noinline @cold @no_alloc
+pub fn notify_test_panic_hook(message: FmtArgs, loc: SourceLoc, is_assert: bool, /) {
+    let tls_addr = @tls_alloc_state().addr();
+    if tls_addr == 0_usize {
+        return;
+    }
+    let slot_ptr = (*mut TestPanicTlsSlot).from_addr(tls_addr +% TEST_HARNESS_TLS_OFFSET);
+    if slot_ptr.is_null() {
+        return;
+    }
+    let slab_ptr: *mut TestPanicSlabPrefix = unsafe {
+        slot_ptr.*.slab_ptr
+    };
+    if slab_ptr.is_null() {
+        return;
+    }
+    if slab_ptr.addr() == SLAB_INIT_SENTINEL {
+        return;
+    }
+    let prefix: &mut TestPanicSlabPrefix = unsafe {
+        &mut slab_ptr.*
+    };
+    if prefix.magic == TEST_SLAB_MAGIC and prefix.on_panic_hook is .Some(hook_fn) {
+        prefix.on_panic_hook = .None;
+        hook_fn(message, loc, is_assert);
+    }
+}
+
+/| No-op test panic hook dispatch on freestanding targets.
+@cfg(target.os == "freestanding") @inline(always) @no_alloc
+pub fn notify_test_panic_hook(_message: FmtArgs, _loc: SourceLoc, _is_assert: bool, /) {}
+
 /| Triggers an immediate hardware trap (`@trap()`) without writing diagnostic text.
 @noinline @cold @no_alloc
 pub fn trap(): never {
@@ -16,15 +82,15 @@ pub fn trap(): never {
 /| Writes `panic: <message>\n` to standard error and aborts execution (`@panic(message)`).
 @noinline @cold @no_alloc
 pub fn panic(message: FmtArgs = "", *, loc: SourceLoc = @caller_location()): never {
-    _ = loc;
+    notify_test_panic_hook(message, loc, false);
     @panic(message);
 }
 
 /| Verifies that `is_valid` holds, aborting via `@panic(message)` when `is_valid` is `false`.
 @inline @no_alloc
 pub fn assert_true(is_valid: bool, message: FmtArgs = "", *, loc: SourceLoc = @caller_location()) {
-    _ = loc;
     if not is_valid {
+        notify_test_panic_hook(message, loc, true);
         @panic(message);
     }
 }

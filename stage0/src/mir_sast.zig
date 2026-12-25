@@ -25699,13 +25699,30 @@ fn runPass3SummaryContractsAndSandbox(
                                     .e0323_trait_impl_effect_escalation,
                                     decl_span,
                                 )) {
+                                    var owned_block_eff: ?[]const u8 = null;
+                                    defer if (owned_block_eff) |eff_buf| allocator.free(eff_buf);
                                     const trait_contract_name: []const u8, const trait_eff_name: []const u8, const trait_mask: u16 =
                                         if (t_mem.contract_flags.is_no_alloc and inferred.alloc)
                                             .{ "@no_alloc", "alloc", EffectCapabilityMask.ALLOC_BIT }
                                         else if (t_mem.contract_flags.is_no_panic and inferred.may_panic)
                                             .{ "@no_panic", "may_panic", EffectCapabilityMask.MAY_PANIC_BIT }
-                                        else
-                                            .{ "@no_block", "blocking", EffectCapabilityMask.BLOCKING_BITS };
+                                        else blk_no_block: {
+                                            const hit_block_bits = inferred.asBits() & EffectCapabilityMask.BLOCKING_BITS;
+                                            if (hit_block_bits != 0) {
+                                                const formatted_eff = try formatEffectBitsList(allocator, hit_block_bits);
+                                                owned_block_eff = formatted_eff;
+                                                break :blk_no_block .{
+                                                    "@no_block",
+                                                    if (formatted_eff.len > 0) formatted_eff else "blocking",
+                                                    EffectCapabilityMask.BLOCKING_BITS,
+                                                };
+                                            }
+                                            break :blk_no_block .{
+                                                "@no_block",
+                                                "blocking",
+                                                EffectCapabilityMask.BLOCKING_BITS,
+                                            };
+                                        };
                                     const trait_steps = try store.reconstructShortestWitness(allocator, slot_idx, trait_mask);
                                     defer allocator.free(trait_steps);
                                     const trait_hops = try buildStructuredWitnessHopsAlloc(

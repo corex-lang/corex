@@ -7,6 +7,8 @@
 /# Every prelude descriptor (`Ordering`, `FmtSpec`, `FmtWriter`, `FmtArg`, `SourceLoc`) is an
 /# unboxed `Copy` value with zero pre-`main` static constructors across native and `wasm32` targets.
 
+use core/panic.notify_test_panic_hook;
+
 pub use core/atomic;
 pub use core/ffi;
 pub use core/runtime;
@@ -642,6 +644,7 @@ pub fn assert(
     loc: SourceLoc = @caller_location(),
 ) {
     if not condition {
+        notify_test_panic_hook(message, loc, true);
         panic(message, loc: loc);
     }
 }
@@ -656,6 +659,7 @@ pub fn debug_assert(
     loc: SourceLoc = @caller_location(),
 ) {
     if not condition {
+        notify_test_panic_hook(message, loc, true);
         panic(message, loc: loc);
     }
 }
@@ -677,6 +681,7 @@ pub fn debug_assert(
 /| Formats `[loc.file:loc.line:loc.col]` and `message` to standard error and terminates execution (`never`).
 @noinline @cold @no_alloc
 pub fn panic(message: FmtArgs = "", /, *, loc: SourceLoc = @caller_location()): never {
+    notify_test_panic_hook(message, loc, false);
     @panic(f"[{loc.file}:{loc.line}:{loc.col}] {message}");
 }
 

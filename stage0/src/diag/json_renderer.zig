@@ -283,6 +283,31 @@ fn findUncAuthorityEnd(norm_path: []const u8) ?usize {
     return norm_path.len;
 }
 
+/// Returns the byte length (`1..3`) of the Unicode Standard §3.9 D93b maximal ill-formed UTF-8 subpart at `tail[0]`.
+fn utf8MaximalIllFormedSubpartLen(tail: []const u8) usize {
+    if (tail.len <= 1) return tail.len;
+    const lead_byte = tail[0];
+    const second_byte = tail[1];
+    switch (lead_byte) {
+        0xE0 => return if (second_byte >= 0xA0 and second_byte <= 0xBF) 2 else 1,
+        0xE1...0xEC, 0xEE...0xEF => return if (second_byte >= 0x80 and second_byte <= 0xBF) 2 else 1,
+        0xED => return if (second_byte >= 0x80 and second_byte <= 0x9F) 2 else 1,
+        0xF0 => {
+            if (second_byte < 0x90 or second_byte > 0xBF) return 1;
+            return if (tail.len >= 3 and tail[2] >= 0x80 and tail[2] <= 0xBF) 3 else 2;
+        },
+        0xF1...0xF3 => {
+            if (second_byte < 0x80 or second_byte > 0xBF) return 1;
+            return if (tail.len >= 3 and tail[2] >= 0x80 and tail[2] <= 0xBF) 3 else 2;
+        },
+        0xF4 => {
+            if (second_byte < 0x80 or second_byte > 0x8F) return 1;
+            return if (tail.len >= 3 and tail[2] >= 0x80 and tail[2] <= 0xBF) 3 else 2;
+        },
+        else => return 1,
+    }
+}
+
 /// Strips Windows `\\?\UNC\` / `\\?\<Drive>:` verbatim prefixes and normalizes `\` to `/` into `scratch_buf`.
 fn normalizeVerbatimAndSlashes(raw_input: []const u8, scratch_buf: *[MAX_NORM_PATH_BYTES]u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw_input, " \t\r\n");
@@ -308,7 +333,21 @@ fn normalizeVerbatimAndSlashes(raw_input: []const u8, scratch_buf: *[MAX_NORM_PA
         src_tail = trimmed[4..];
     }
 
-    const copy_len = @min(src_tail.len, MAX_NORM_PATH_BYTES - write_idx);
+    var copy_len = @min(src_tail.len, MAX_NORM_PATH_BYTES - write_idx);
+    if (copy_len < src_tail.len and copy_len > 0) {
+        var lead_pos = copy_len;
+        var stepped: usize = 0;
+        while (lead_pos > 0 and stepped < 3 and (src_tail[lead_pos - 1] & 0xC0) == 0x80) : (stepped += 1) {
+            lead_pos -= 1;
+        }
+        if (lead_pos > 0 and src_tail[lead_pos - 1] >= 0x80) {
+            const lead_idx = lead_pos - 1;
+            const expected_len = std.unicode.utf8ByteSequenceLength(src_tail[lead_idx]) catch 0;
+            if (expected_len > 1 and lead_idx + expected_len > copy_len) {
+                copy_len = lead_idx;
+            }
+        }
+    }
     for (src_tail[0..copy_len], 0..) |ch_byte, idx| {
         scratch_buf[write_idx + idx] = if (ch_byte == '\\') '/' else ch_byte;
     }
@@ -320,13 +359,13 @@ fn hasNormalizedWorkspacePrefix(norm_path: []const u8, norm_ws: []const u8) bool
     if (norm_ws.len == 0 or norm_path.len < norm_ws.len) return false;
     if (hasDriveLetterPrefix(norm_path) and hasDriveLetterPrefix(norm_ws)) {
         if (std.ascii.toLower(norm_path[0]) != std.ascii.toLower(norm_ws[0])) return false;
-        return std.mem.eql(u8, norm_path[1..norm_ws.len], norm_ws[1..]);
+        return std.ascii.eqlIgnoreCase(norm_path[1..norm_ws.len], norm_ws[1..]);
     }
     if (findUncAuthorityEnd(norm_ws)) |ws_auth_end| {
         const path_auth_end = findUncAuthorityEnd(norm_path) orelse return false;
         if (path_auth_end != ws_auth_end) return false;
         if (!std.ascii.eqlIgnoreCase(norm_path[0..ws_auth_end], norm_ws[0..ws_auth_end])) return false;
-        return std.mem.eql(u8, norm_path[ws_auth_end..norm_ws.len], norm_ws[ws_auth_end..]);
+        return std.ascii.eqlIgnoreCase(norm_path[ws_auth_end..norm_ws.len], norm_ws[ws_auth_end..]);
     }
     return std.mem.eql(u8, norm_path[0..norm_ws.len], norm_ws);
 }
@@ -481,11 +520,30 @@ fn writeSarifRegionJson(writer: *std.Io.Writer, region: SarifRegion) std.Io.Writ
 
 // ------------------------------------- PUBLIC API --------------------------------------
 
-/// Writes `raw_text` as an RFC 8259 double-quoted JSON string, escaping control bytes `0x00..0x1F`, `"`, and `\`.
+/// Writes `raw_text` as an RFC 8259 UTF-8 double-quoted JSON string, escaping control bytes and replacing invalid UTF-8 with `U+FFFD`.
 pub fn writeJsonString(writer: *std.Io.Writer, raw_text: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     var chunk_start: usize = 0;
-    for (raw_text, 0..) |byte_val, i| {
+    var i: usize = 0;
+    while (i < raw_text.len) {
+        const byte_val = raw_text[i];
+        if (byte_val >= 0x80) {
+            if (std.unicode.utf8ByteSequenceLength(byte_val)) |seq_len| {
+                if (i + seq_len <= raw_text.len and
+                    (std.unicode.utf8Decode(raw_text[i .. i + seq_len]) catch null) != null)
+                {
+                    i += seq_len;
+                    continue;
+                }
+            } else |_| {}
+            if (i > chunk_start) {
+                try writer.writeAll(raw_text[chunk_start..i]);
+            }
+            try writer.writeAll("\xEF\xBF\xBD");
+            i += utf8MaximalIllFormedSubpartLen(raw_text[i..]);
+            chunk_start = i;
+            continue;
+        }
         const escape_seq: ?[]const u8 = switch (byte_val) {
             '"' => "\\\"",
             '\\' => "\\\\",
@@ -495,7 +553,10 @@ pub fn writeJsonString(writer: *std.Io.Writer, raw_text: []const u8) std.Io.Writ
             '\r' => "\\r",
             '\t' => "\\t",
             0x00...0x07, 0x0B, 0x0E...0x1F => null,
-            else => continue,
+            else => {
+                i += 1;
+                continue;
+            },
         };
         if (i > chunk_start) {
             try writer.writeAll(raw_text[chunk_start..i]);
@@ -513,7 +574,8 @@ pub fn writeJsonString(writer: *std.Io.Writer, raw_text: []const u8) std.Io.Writ
             };
             try writer.writeAll(&unicode_esc);
         }
-        chunk_start = i + 1;
+        i += 1;
+        chunk_start = i;
     }
     if (chunk_start < raw_text.len) {
         try writer.writeAll(raw_text[chunk_start..]);
@@ -570,6 +632,16 @@ pub fn resolveSpan4(source_map_opt: ?*VfsSourceMap, span: Span) Span4 {
     return resolveSpan4FromSource(source, line_index, span);
 }
 
+/// Resolves synthetic C99 `@caller_location().file` placeholders (`"file_<idx>.cx"`) back to `FileId` in `source_map`.
+fn tryResolveSyntheticCallerLocFileId(source_map: *const VfsSourceMap, raw_file: []const u8) ?FileId {
+    if (!std.mem.startsWith(u8, raw_file, "file_") or !std.mem.endsWith(u8, raw_file, ".cx")) return null;
+    const digits = raw_file["file_".len .. raw_file.len - ".cx".len];
+    if (digits.len == 0) return null;
+    const parsed_idx = std.fmt.parseUnsigned(u32, digits, 10) catch return null;
+    if (parsed_idx >= source_map.entries.items.len) return null;
+    return source_map.entries.items[parsed_idx].file_id;
+}
+
 /// Resolves a `(file_path, line_1b, col_1b_utf8)` triple from `cx.test` `SourceLoc` into a full `Span4` via `VfsSourceMap`.
 pub fn resolveLineColToSpan4(
     source_map_opt: ?*VfsSourceMap,
@@ -615,6 +687,11 @@ pub fn resolveLineColToSpan4(
                 matched_fid = file_entry.file_id;
                 break;
             }
+        }
+    }
+    if (matched_fid.isNone()) {
+        if (tryResolveSyntheticCallerLocFileId(source_map, query_rel)) |syn_fid| {
+            matched_fid = syn_fid;
         }
     }
 
@@ -666,6 +743,10 @@ pub const JsonDiagRenderer = struct {
     workspace_root: ?[]const u8 = null,
     /// Optional pre-fix `(FileId, source, LineIndex)` overrides used when serializing `"fixed": true` audit spans.
     source_overrides: []const SourceOverride = &.{},
+    /// Optional $O(1)$ map over `SourceOverride` entries keyed by `FileId.asInt()` when `source_overrides.len > 8`.
+    source_override_map: ?*const std.AutoHashMapUnmanaged(u32, SourceOverride) = null,
+    /// `true` when `source_overrides` is sorted in ascending `FileId.asInt()` order for $O(\log M)$ binary search.
+    are_source_overrides_sorted: bool = false,
 
     /// Initializes a `JsonDiagRenderer` bound to `source_map`, `interner`, and optional `workspace_root`.
     pub fn init(
@@ -680,14 +761,49 @@ pub const JsonDiagRenderer = struct {
         };
     }
 
-    /// Resolves `span` via `source_overrides` first (for pre-fix `"fixed": true` spans), falling back to `source_map`.
-    fn resolveDiagSpan4(self: JsonDiagRenderer, span: Span) Span4 {
-        if (!span.file_id.isNone()) {
-            for (self.source_overrides) |override_item| {
-                if (override_item.file_id == span.file_id) {
-                    return resolveSpan4FromSource(override_item.source, &override_item.line_index, span);
-                }
+    /// Sorts `overrides` in ascending `FileId.asInt()` order for $O(\log M)$ lookup via `setSortedSourceOverrides`.
+    pub fn sortSourceOverridesByFileId(overrides: []SourceOverride) void {
+        std.mem.sort(SourceOverride, overrides, {}, struct {
+            /// Orders `SourceOverride` entries monotonically by `FileId`.
+            fn lessThan(_: void, lhs: SourceOverride, rhs: SourceOverride) bool {
+                return lhs.file_id.asInt() < rhs.file_id.asInt();
             }
+        }.lessThan);
+    }
+
+    /// Looks up a pre-fix `SourceOverride` for `file_id` in $O(1)$ (`source_override_map`) or $O(\log M)$ (sorted slice).
+    fn lookupSourceOverride(self: *const JsonDiagRenderer, file_id: FileId) ?*const SourceOverride {
+        if (file_id.isNone()) return null;
+        if (self.source_override_map) |override_map| {
+            if (override_map.getPtr(file_id.asInt())) |found_ptr| return found_ptr;
+        }
+        if (self.source_overrides.len == 0) return null;
+        if (self.source_overrides.len <= 8 or !self.are_source_overrides_sorted) {
+            for (self.source_overrides) |*override_item| {
+                if (override_item.file_id == file_id) return override_item;
+            }
+            return null;
+        }
+        const target_raw = file_id.asInt();
+        var low: usize = 0;
+        var high: usize = self.source_overrides.len;
+        while (low < high) {
+            const mid = low + ((high - low) / 2);
+            const mid_raw = self.source_overrides[mid].file_id.asInt();
+            if (mid_raw == target_raw) return &self.source_overrides[mid];
+            if (mid_raw < target_raw) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return null;
+    }
+
+    /// Resolves `span` via `source_overrides` / `source_override_map` first, falling back to `source_map`.
+    fn resolveDiagSpan4(self: JsonDiagRenderer, span: Span) Span4 {
+        if (self.lookupSourceOverride(span.file_id)) |override_ptr| {
+            return resolveSpan4FromSource(override_ptr.source, &override_ptr.line_index, span);
         }
         return resolveSpan4(self.source_map, span);
     }
@@ -774,10 +890,12 @@ pub const JsonDiagRenderer = struct {
         };
 
         var primary_file_id = diag_item.primary_span.file_id;
+        var effective_primary_span = diag_item.primary_span;
         if (primary_file_id.isNone()) {
             for (diag_item.labels) |label_item| {
                 if (!label_item.span.file_id.isNone()) {
                     primary_file_id = label_item.span.file_id;
+                    effective_primary_span = label_item.span;
                     break;
                 }
             }
@@ -785,7 +903,7 @@ pub const JsonDiagRenderer = struct {
 
         var primary_path_buf: [MAX_NORM_PATH_BYTES]u8 = undefined;
         const primary_file_str = self.resolveNormalizedFilePath(primary_file_id, &primary_path_buf);
-        const primary_span4 = self.resolveDiagSpan4(diag_item.primary_span);
+        const primary_span4 = self.resolveDiagSpan4(effective_primary_span);
 
         // [1] Emit required `"k"`, `"sev"`, `"code"`, `"file"`, `"span"`, and `"msg"` fields:
         try writer.writeAll("{\"k\":\"diag\",\"sev\":\"");
@@ -870,7 +988,10 @@ pub const JsonDiagRenderer = struct {
                     }
                     break :blk_repl "";
                 } else "";
-                try writer.print("[{d},{d},", .{ edit_item.start_byte, edit_item.end_byte });
+                try writer.print(
+                    "[{d},{d},",
+                    .{ edit_item.start_byte, @max(edit_item.start_byte, edit_item.end_byte) },
+                );
                 try writeJsonString(writer, repl_str);
                 if (!edit_item.file_id.isNone() and edit_item.file_id != primary_file_id) {
                     var edit_path_buf: [MAX_NORM_PATH_BYTES]u8 = undefined;
@@ -1310,10 +1431,12 @@ pub const JsonDiagRenderer = struct {
             try writer.writeAll("},\"locations\":[");
 
             var primary_file_id = diag_item.primary_span.file_id;
+            var effective_primary_span = diag_item.primary_span;
             if (primary_file_id.isNone()) {
                 for (diag_item.labels) |label_item| {
                     if (!label_item.span.file_id.isNone()) {
                         primary_file_id = label_item.span.file_id;
+                        effective_primary_span = label_item.span;
                         break;
                     }
                 }
@@ -1324,7 +1447,7 @@ pub const JsonDiagRenderer = struct {
                 try writer.writeAll("{\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
                 try writeJsonString(writer, primary_uri);
                 try writer.writeAll("},\"region\":");
-                try writeSarifRegionJson(writer, self.resolveSarifRegion(diag_item.primary_span));
+                try writeSarifRegionJson(writer, self.resolveSarifRegion(effective_primary_span));
                 try writer.writeAll("}}");
             }
             try writer.writeByte(']');
@@ -1400,7 +1523,11 @@ pub const JsonDiagRenderer = struct {
                 const eff_span = if (!hop_item.span.file_id.isNone())
                     hop_item.span
                 else
-                    Span.init(primary_file_id, hop_item.span.start_byte, hop_item.span.end_byte);
+                    Span.init(
+                        primary_file_id,
+                        hop_item.span.start_byte,
+                        @max(hop_item.span.start_byte, hop_item.span.end_byte),
+                    );
                 try writer.writeAll(",\"physicalLocation\":{\"artifactLocation\":{\"uri\":");
                 try writeJsonString(writer, hop_uri);
                 try writer.writeAll("},\"region\":");
@@ -1462,13 +1589,19 @@ pub const JsonDiagRenderer = struct {
                     }
                     break :blk_repl "";
                 } else "";
-                const del_region = self.resolveSarifRegion(
-                    Span.init(edit_fid, edit_item.start_byte, edit_item.end_byte),
-                );
                 try writer.writeAll("{\"artifactLocation\":{\"uri\":");
                 try writeJsonString(writer, edit_uri);
                 try writer.writeAll("},\"replacements\":[{\"deletedRegion\":");
-                try writeSarifRegionJson(writer, del_region);
+                try writeSarifRegionJson(
+                    writer,
+                    self.resolveSarifRegion(
+                        Span.init(
+                            edit_fid,
+                            edit_item.start_byte,
+                            @max(edit_item.start_byte, edit_item.end_byte),
+                        ),
+                    ),
+                );
                 try writer.writeAll(",\"insertedContent\":{\"text\":");
                 try writeJsonString(writer, repl_str);
                 try writer.writeAll("}}]}");
@@ -1526,7 +1659,17 @@ pub const JsonDiagRenderer = struct {
         const kind_val = root_obj.get("k") orelse return null;
         if (kind_val != .string) return null;
 
-        const raw_file = if (root_obj.get("file")) |fv| (if (fv == .string) fv.string else "<cli>") else "<cli>";
+        const raw_file_in = if (root_obj.get("file")) |fv| (if (fv == .string) fv.string else "<cli>") else "<cli>";
+        const raw_file: []const u8 = blk_eff_file: {
+            if (self.source_map) |sm| {
+                if (sm.interner.lookup(raw_file_in) == null) {
+                    if (tryResolveSyntheticCallerLocFileId(sm, raw_file_in)) |syn_fid| {
+                        break :blk_eff_file sm.interner.get(sm.entries.items[syn_fid.asInt()].virtual_path);
+                    }
+                }
+            }
+            break :blk_eff_file raw_file_in;
+        };
         var line_1b: u32 = 1;
         var col_1b: u32 = 1;
         if (root_obj.get("span")) |span_val| {
@@ -1562,19 +1705,29 @@ pub const JsonDiagRenderer = struct {
                 "corex test";
 
             var diff_opt: ?TestDiffPayload = null;
-            if (root_obj.get("diff")) |dv| {
-                if (dv == .object) {
-                    const op_s = if (dv.object.get("op")) |ov| (if (ov == .string) ov.string else "==") else "==";
-                    const act_s = if (dv.object.get("actual")) |av| (if (av == .string) av.string else "") else "";
-                    const exp_s = if (dv.object.get("expect")) |ev| (if (ev == .string) ev.string else "") else "";
-                    const lhs_opt = if (dv.object.get("lhs")) |lv| (if (lv == .string) lv.string else null) else null;
-                    const rhs_opt = if (dv.object.get("rhs")) |rv2| (if (rv2 == .string) rv2.string else null) else null;
+            if (root_obj.get("diff")) |diff_val| {
+                if (diff_val == .object) {
                     diff_opt = .{
-                        .op = op_s,
-                        .lhs = lhs_opt,
-                        .rhs = rhs_opt,
-                        .actual = act_s,
-                        .expect = exp_s,
+                        .op = if (diff_val.object.get("op")) |op_val|
+                            (if (op_val == .string) op_val.string else "==")
+                        else
+                            "==",
+                        .lhs = if (diff_val.object.get("lhs")) |lhs_val|
+                            (if (lhs_val == .string) lhs_val.string else null)
+                        else
+                            null,
+                        .rhs = if (diff_val.object.get("rhs")) |rhs_val|
+                            (if (rhs_val == .string) rhs_val.string else null)
+                        else
+                            null,
+                        .actual = if (diff_val.object.get("actual")) |actual_val|
+                            (if (actual_val == .string) actual_val.string else "")
+                        else
+                            "",
+                        .expect = if (diff_val.object.get("expect")) |expect_val|
+                            (if (expect_val == .string) expect_val.string else "")
+                        else
+                            "",
                     };
                 }
             }

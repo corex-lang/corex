@@ -19,8 +19,10 @@ const Span = corex.Span;
 const StringInterner = corex.StringInterner;
 const VfsSourceMap = corex.VfsSourceMap;
 const doc_engine = corex.doc_engine;
+const diagnostic = corex.diagnostic;
 const json_renderer = corex.json_renderer;
 const pkg_cxd_seam = corex.pkg_cxd_seam;
+const router = corex.router;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
@@ -34,6 +36,12 @@ const DOC_QUERY_FUZZ_ITERATIONS: usize = 2400;
 
 /// Total adversarial UTF-8/corrupted buffers, span queries, paths, and IPC streams verified (`>= 2,000`).
 const NDJSON_SPAN_IPC_FUZZ_ITERATIONS: usize = 2200;
+
+/// Total arbitrary-byte `JsonDiagRenderer` (`diag`, batch `json`, `SARIF 2.1.0`) iterations (`>= 1,200`).
+const JSON_RENDERER_ARBITRARY_BYTES_ITERATIONS: usize = 1200;
+
+/// Total arbitrary-byte `router.parseAndNormalizeFuzzInputHex` iterations (`>= 2,400`).
+const FUZZ_INPUT_HEX_ITERATIONS: usize = 2400;
 
 /// Query fragments combined to synthesize valid and escaping `corex doc` queries.
 const DOC_QUERY_FRAGMENTS = [_][]const u8{
@@ -416,6 +424,31 @@ test "test_fuzz_phase114d_cxd_parse_and_validate_corrupted_headers_tables_and_re
     const err_off: usize = entry_off + entry_count * @sizeOf(corex.CxdDocEntry);
     const slab_off: usize = err_off + err_count * @sizeOf(corex.CxdErrorVariant);
 
+    // Deterministic reserved-bit rejection checks (`inferred_effects` byte `51 & 0xF0` and `CxdErrorVariant.flags & ~0x03`):
+    {
+        @memcpy(work_buf[0..base_cxd.len], base_cxd);
+        work_buf[sym_off + 51] |= 0x10;
+        std.mem.bytesAsValue(CxdHeader, work_buf[0..64]).body_blake3_lo64 =
+            pkg_cxd_seam.computeBodyBlake3Lo64(work_buf[64..base_cxd.len]);
+        try std.testing.expectError(
+            error.InvalidEnumTag,
+            CxdView.parseAndValidate(work_buf[0..base_cxd.len]),
+        );
+
+        @memcpy(work_buf[0..base_cxd.len], base_cxd);
+        const err_slice_mut = std.mem.bytesAsSlice(
+            corex.CxdErrorVariant,
+            work_buf[err_off..slab_off],
+        );
+        err_slice_mut[0].flags |= 0x0004;
+        std.mem.bytesAsValue(CxdHeader, work_buf[0..64]).body_blake3_lo64 =
+            pkg_cxd_seam.computeBodyBlake3Lo64(work_buf[64..base_cxd.len]);
+        try std.testing.expectError(
+            error.InvalidEnumTag,
+            CxdView.parseAndValidate(work_buf[0..base_cxd.len]),
+        );
+    }
+
     var iter: usize = 0;
     while (iter < CXD_FUZZ_ITERATIONS) : (iter += 1) {
         @memcpy(work_buf[0..base_cxd.len], base_cxd);
@@ -451,7 +484,7 @@ test "test_fuzz_phase114d_cxd_parse_and_validate_corrupted_headers_tables_and_re
         } else {
             // [2] 50% Interior table/slab/header mutations with recomputed `body_blake3_lo64` (hammering Steps [3]–[8]):
             const hdr_mut = std.mem.bytesAsValue(CxdHeader, work_buf[0..64]);
-            switch (random.uintLessThan(u8, 12)) {
+            switch (random.uintLessThan(u8, 14)) {
                 0 => {
                     // Corrupt UTF-8 string slab bytes (`InvalidUtf8StringSlab`):
                     const pos = slab_off + random.uintLessThan(usize, base_cxd.len - slab_off);
@@ -570,6 +603,33 @@ test "test_fuzz_phase114d_cxd_parse_and_validate_corrupted_headers_tables_and_re
                     // Overflow header counts (`SizeOverflow` / `LengthMismatch`):
                     hdr_mut.symbol_count = 0x4000_0000;
                     hdr_mut.entry_count = 0x4000_0000;
+                },
+                11 => {
+                    // Set reserved high bits in `inferred_effects` (`byte 51 & 0xF0`):
+                    const rec_idx = random.uintLessThan(usize, sym_count);
+                    const rec_base = sym_off + rec_idx * @sizeOf(corex.CxdSymbolRecord);
+                    work_buf[rec_base + 51] |= @as(u8, random.intRangeAtMost(u8, 1, 15)) << 4;
+                    hdr_mut.body_blake3_lo64 = pkg_cxd_seam.computeBodyBlake3Lo64(work_buf[64..base_cxd.len]);
+                    try std.testing.expectError(
+                        error.InvalidEnumTag,
+                        CxdView.parseAndValidate(work_buf[0..base_cxd.len]),
+                    );
+                    continue;
+                },
+                12 => {
+                    // Set reserved high bits in `CxdErrorVariant.flags & ~0x03`:
+                    const mut_errs = std.mem.bytesAsSlice(
+                        corex.CxdErrorVariant,
+                        work_buf[err_off..slab_off],
+                    );
+                    const target_err = &mut_errs[random.uintLessThan(usize, err_count)];
+                    target_err.flags |= @as(u16, random.intRangeAtMost(u16, 1, 0x3FFF)) << 2;
+                    hdr_mut.body_blake3_lo64 = pkg_cxd_seam.computeBodyBlake3Lo64(work_buf[64..base_cxd.len]);
+                    try std.testing.expectError(
+                        error.InvalidEnumTag,
+                        CxdView.parseAndValidate(work_buf[0..base_cxd.len]),
+                    );
+                    continue;
                 },
                 else => {
                     // Random body byte flip before rehashing:
@@ -751,6 +811,306 @@ test "test_fuzz_phase114d_ndjson_spans_paths_and_ipc_frame_extraction" {
             var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_obj_slice, .{});
             defer parsed.deinit();
             try std.testing.expect(parsed.value == .object);
+        }
+    }
+}
+
+test "test_fuzz_phase114d_json_renderer_arbitrary_bytes_and_fuzz_input_hex_normalizer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(0x114D_7504_2026_0004);
+    const random = prng.random();
+
+    const all_codes = std.enums.values(diagnostic.DiagnosticCode);
+
+    // [1] Structure-aware `JsonDiagRenderer` fuzzing with arbitrary `0x00..0xFF` bytes across all fields:
+    var iter: usize = 0;
+    while (iter < JSON_RENDERER_ARBITRARY_BYTES_ITERATIONS) : (iter += 1) {
+        var interner = try StringInterner.init(allocator);
+        defer interner.deinit();
+        var source_map = VfsSourceMap.init(allocator, &interner);
+        defer source_map.deinit(io);
+
+        var msg_buf: [48]u8 = undefined;
+        var path_tail_buf: [32]u8 = undefined;
+        var label_buf: [32]u8 = undefined;
+        var repl_buf: [32]u8 = undefined;
+        var fix_msg_buf: [28]u8 = undefined;
+        var hop_sym_buf: [24]u8 = undefined;
+        var hop_reason_buf: [20]u8 = undefined;
+        var hop_cf_buf: [28]u8 = undefined;
+        var fuzz_utf8_buf: [24]u8 = undefined;
+
+        const msg_len = random.uintLessThan(usize, msg_buf.len + 1);
+        random.bytes(msg_buf[0..msg_len]);
+        const path_tail_len = random.intRangeAtMost(usize, 1, path_tail_buf.len);
+        random.bytes(path_tail_buf[0..path_tail_len]);
+        const label_len = random.uintLessThan(usize, label_buf.len + 1);
+        random.bytes(label_buf[0..label_len]);
+        const repl_len = random.uintLessThan(usize, repl_buf.len + 1);
+        random.bytes(repl_buf[0..repl_len]);
+        const fix_msg_len = random.uintLessThan(usize, fix_msg_buf.len + 1);
+        random.bytes(fix_msg_buf[0..fix_msg_len]);
+        const hop_sym_len = random.intRangeAtMost(usize, 1, hop_sym_buf.len);
+        random.bytes(hop_sym_buf[0..hop_sym_len]);
+        const hop_reason_len = random.uintLessThan(usize, hop_reason_buf.len + 1);
+        random.bytes(hop_reason_buf[0..hop_reason_len]);
+        const hop_cf_len = random.intRangeAtMost(usize, 1, hop_cf_buf.len);
+        random.bytes(hop_cf_buf[0..hop_cf_len]);
+        const fuzz_utf8_len = random.uintLessThan(usize, fuzz_utf8_buf.len + 1);
+        random.bytes(fuzz_utf8_buf[0..fuzz_utf8_len]);
+
+        const raw_path = try std.fmt.allocPrint(
+            allocator,
+            "D:\\GitHub\\corex\\src\\{s}.cx",
+            .{path_tail_buf[0..path_tail_len]},
+        );
+        defer allocator.free(raw_path);
+
+        const src_chunk = UTF8_AND_CORRUPT_CHUNKS[random.uintLessThan(usize, UTF8_AND_CORRUPT_CHUNKS.len)];
+        const fid = try source_map.setOverlay(raw_path, src_chunk, .root);
+        const repl_id = try interner.intern(repl_buf[0..repl_len]);
+        const ws_opt = FUZZ_WORKSPACE_ROOTS[random.uintLessThan(usize, FUZZ_WORKSPACE_ROOTS.len)];
+        const rend = JsonDiagRenderer.init(&source_map, &interner, ws_opt);
+
+        const chosen_code = all_codes[random.uintLessThan(usize, all_codes.len)];
+        const max_off: u32 = @intCast(src_chunk.len + 16);
+        const p_span: Span = .{
+            .file_id = fid,
+            .start_byte = random.uintLessThan(u32, max_off + 1),
+            .end_byte = random.uintLessThan(u32, max_off + 1),
+        };
+        const s_span: Span = .{
+            .file_id = fid,
+            .start_byte = random.uintLessThan(u32, max_off + 1),
+            .end_byte = random.uintLessThan(u32, max_off + 1),
+        };
+
+        const labels = [_]diagnostic.LabeledSpan{
+            .{ .span = s_span, .label = label_buf[0..label_len], .style = .secondary },
+        };
+        const edits = [_]diagnostic.TextEdit{
+            .{
+                .file_id = fid,
+                .start_byte = p_span.start_byte,
+                .end_byte = p_span.end_byte,
+                .replacement_id = repl_id,
+            },
+        };
+        const fixes = [_]diagnostic.SuggestedFix{
+            .{
+                .message = fix_msg_buf[0..fix_msg_len],
+                .applicability = switch (random.uintLessThan(u8, 3)) {
+                    0 => .machine_applicable,
+                    1 => .maybe_incorrect,
+                    else => .has_placeholders,
+                },
+                .edits = &edits,
+            },
+        };
+        const hops = [_]diagnostic.WitnessHop{
+            .{
+                .fn_symbol = hop_sym_buf[0..hop_sym_len],
+                .span = s_span,
+                .reason = if (hop_reason_len > 0) hop_reason_buf[0..hop_reason_len] else null,
+                .cross_file = if (random.boolean()) hop_cf_buf[0..hop_cf_len] else null,
+            },
+        };
+
+        const fuzzed_diag: diagnostic.Diagnostic = .{
+            .code = chosen_code,
+            .severity = if (random.boolean()) .err else .warning,
+            .primary_span = p_span,
+            .message = msg_buf[0..msg_len],
+            .labels = &labels,
+            .suggestions = &fixes,
+            .witness = .{
+                .contract_or_pkg = "@no_panic",
+                .violating_effect_or_budget = "may_panic",
+                .hops = &hops,
+            },
+            .was_applied_by_fix = false,
+        };
+        var fixed_audit_diag = fuzzed_diag;
+        fixed_audit_diag.was_applied_by_fix = true;
+
+        // (a) `writeDiagnosticEvent` -> valid single-line JSON object:
+        {
+            var nd_alloc = std.Io.Writer.Allocating.init(allocator);
+            defer nd_alloc.deinit();
+            _ = try rend.writeDiagnosticEvent(&nd_alloc.writer, fuzzed_diag);
+            const trimmed_line = std.mem.trimEnd(u8, nd_alloc.written(), "\n");
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trimmed_line, "\n"));
+            var parsed_nd = try std.json.parseFromSlice(std.json.Value, allocator, trimmed_line, .{});
+            defer parsed_nd.deinit();
+            try std.testing.expect(parsed_nd.value == .object);
+        }
+
+        // (b) `writeBatchJsonEnvelope` (with `fixed_audit_diag`, `fuzzed_diag`, and arbitrary-byte `fuzz_fail`):
+        const fuzzed_ff: json_renderer.FuzzFailureEvent = .{
+            .test_name = hop_sym_buf[0..hop_sym_len],
+            .runs = random.intRangeAtMost(u64, 0, 500),
+            .shrunk = random.intRangeAtMost(u64, 0, 64),
+            .seed = random.int(u64),
+            .file = raw_path,
+            .span = json_renderer.resolveSpan4(&source_map, p_span),
+            .input_hex = "deadbeef",
+            .input_str = fuzz_utf8_buf[0..fuzz_utf8_len],
+            .msg = msg_buf[0..msg_len],
+            .replay = fix_msg_buf[0..fix_msg_len],
+        };
+        {
+            var batch_alloc = std.Io.Writer.Allocating.init(allocator);
+            defer batch_alloc.deinit();
+            try rend.writeBatchJsonEnvelope(
+                &batch_alloc.writer,
+                .{
+                    .cmd = "test",
+                    .pkg = hop_sym_buf[0..hop_sym_len],
+                    .seed = random.int(u64),
+                },
+                &.{fixed_audit_diag},
+                &.{fuzzed_diag},
+                &.{.{ .fuzz_fail = fuzzed_ff }},
+                .{
+                    .ok = false,
+                    .errors = 1,
+                    .warnings = 0,
+                    .fixed = 1,
+                    .passed = 2,
+                    .failed = 1,
+                    .truncated = 0,
+                    .elapsed_ns = 1_500_000,
+                },
+            );
+            var parsed_batch = try std.json.parseFromSlice(
+                std.json.Value,
+                allocator,
+                batch_alloc.written(),
+                .{},
+            );
+            defer parsed_batch.deinit();
+            try std.testing.expect(parsed_batch.value == .object);
+        }
+
+        // (c) `writeSarifReport` -> valid OASIS `SARIF 2.1.0` JSON object:
+        {
+            var sarif_alloc = std.Io.Writer.Allocating.init(allocator);
+            defer sarif_alloc.deinit();
+            try rend.writeSarifReport(&sarif_alloc.writer, &.{fuzzed_diag}, hop_sym_buf[0..hop_sym_len]);
+            var parsed_sarif = try std.json.parseFromSlice(
+                std.json.Value,
+                allocator,
+                sarif_alloc.written(),
+                .{},
+            );
+            defer parsed_sarif.deinit();
+            try std.testing.expectEqualStrings("2.1.0", parsed_sarif.value.object.get("version").?.string);
+        }
+
+        // (d) Framed `fuzz_fail` IPC extraction with arbitrary `0x00..0xFF` bytes serialized + mutated:
+        {
+            var raw_ff_alloc = std.Io.Writer.Allocating.init(allocator);
+            defer raw_ff_alloc.deinit();
+            try raw_ff_alloc.writer.writeAll(json_renderer.CX_TEST_IPC_PREFIX);
+            try rend.writeFuzzFailureEventObject(&raw_ff_alloc.writer, fuzzed_ff);
+            try raw_ff_alloc.writer.writeByte(json_renderer.CX_TEST_IPC_SUFFIX_BYTE);
+
+            const frame_copy = try allocator.dupe(u8, raw_ff_alloc.written());
+            defer allocator.free(frame_copy);
+            if (random.uintLessThan(u8, 3) == 0 and frame_copy.len > 16) {
+                const flip_pos = random.uintLessThan(usize, frame_copy.len);
+                frame_copy[flip_pos] = random.int(u8);
+            }
+
+            var out_ipc: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (out_ipc.items) |obj_b| allocator.free(obj_b);
+                out_ipc.deinit(allocator);
+            }
+            try rend.extractCxTestIpcEventObjectsAlloc(allocator, frame_copy, &out_ipc);
+            for (out_ipc.items) |norm_obj| {
+                var parsed_ipc = try std.json.parseFromSlice(std.json.Value, allocator, norm_obj, .{});
+                defer parsed_ipc.deinit();
+                try std.testing.expect(parsed_ipc.value == .object);
+            }
+        }
+    }
+
+    // [2] Fuzz `router.parseAndNormalizeFuzzInputHex` across valid, malformed, control-byte, and `> 64 KiB` inputs:
+    const hex_alphabet = "0123456789abcdefABCDEF";
+    var hex_iter: usize = 0;
+    while (hex_iter < FUZZ_INPUT_HEX_ITERATIONS) : (hex_iter += 1) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
+
+        var cand_buf: std.ArrayListUnmanaged(u8) = .empty;
+        if (hex_iter == 0) {
+            try cand_buf.appendNTimes(arena_alloc, 'F', 131_074);
+        } else {
+            switch (random.uintLessThan(u8, 5)) {
+                0 => {
+                    if (random.boolean()) try cand_buf.appendSlice(arena_alloc, "  \t");
+                    if (random.boolean()) {
+                        try cand_buf.appendSlice(arena_alloc, if (random.boolean()) "0x" else "0X");
+                    }
+                    const pair_count = random.uintLessThan(usize, 40);
+                    var pair_i: usize = 0;
+                    while (pair_i < pair_count * 2) : (pair_i += 1) {
+                        try cand_buf.append(
+                            arena_alloc,
+                            hex_alphabet[random.uintLessThan(usize, hex_alphabet.len)],
+                        );
+                    }
+                    if (random.boolean()) try cand_buf.appendSlice(arena_alloc, "\r\n ");
+                },
+                1 => {
+                    const odd_count = random.uintLessThan(usize, 32) * 2 + 1;
+                    var ch_i: usize = 0;
+                    while (ch_i < odd_count) : (ch_i += 1) {
+                        try cand_buf.append(
+                            arena_alloc,
+                            hex_alphabet[random.uintLessThan(usize, hex_alphabet.len)],
+                        );
+                    }
+                },
+                else => {
+                    const arb_len = random.uintLessThan(usize, 64);
+                    const slice = try arena_alloc.alloc(u8, arb_len);
+                    random.bytes(slice);
+                    try cand_buf.appendSlice(arena_alloc, slice);
+                },
+            }
+        }
+
+        const parsed_hex = try router.parseAndNormalizeFuzzInputHex(arena_alloc, cand_buf.items);
+        var trimmed = std.mem.trim(u8, cand_buf.items, " \t\r\n");
+        if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) {
+            trimmed = trimmed[2..];
+        }
+        switch (parsed_hex) {
+            .ok => |norm_hex| {
+                try std.testing.expect(norm_hex.len <= 131_072);
+                try std.testing.expectEqual(@as(usize, 0), norm_hex.len % 2);
+                try std.testing.expectEqual(trimmed.len, norm_hex.len);
+                for (norm_hex) |ch_b| {
+                    try std.testing.expect((ch_b >= '0' and ch_b <= '9') or (ch_b >= 'a' and ch_b <= 'f'));
+                }
+            },
+            .exceeds_max_bytes => {
+                try std.testing.expect(trimmed.len > 131_072);
+            },
+            .invalid_hex => {
+                var has_non_hex = (trimmed.len % 2) != 0;
+                for (trimmed) |ch_b| {
+                    if (!std.ascii.isHex(ch_b)) {
+                        has_non_hex = true;
+                        break;
+                    }
+                }
+                try std.testing.expect(has_non_hex);
+            },
         }
     }
 }

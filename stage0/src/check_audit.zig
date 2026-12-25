@@ -149,8 +149,16 @@ pub const CheckFixOptions = struct {
 pub const PreFixFileSnapshot = struct {
     /// Target `FileId` whose source buffer was modified during `applyCheckFixesOnDb`.
     file_id: FileId,
-    /// Original UTF-8 source bytes captured prior to Pass 0 mutations (owned by `CheckFixReport.audit_arena`).
+    /// Pre-patch UTF-8 source bytes for the pass that emitted the diagnostic (owned by `CheckFixReport.audit_arena`).
     source: []const u8,
+};
+
+/// Pass-local pre-patch source snapshot bundle paired with a recorded `"fixed": true` audit diagnostic.
+pub const FixedAuditEntry = struct {
+    /// Deep-cloned winning diagnostic (`was_applied_by_fix == true`).
+    diag: diagnostic.Diagnostic,
+    /// Pass-local pre-patch `(FileId, source)` snapshots for all files referenced by `diag` (owned by `audit_arena`).
+    pass_snapshots: []const PreFixFileSnapshot = &.{},
 };
 
 /// Execution telemetry, rollback outcome, and optional `"fixed": true` audit log returned by `applyCheckFixesOnDb`.
@@ -165,14 +173,17 @@ pub const CheckFixReport = struct {
     is_rolled_back: bool = false,
     /// Deep-cloned winning diagnostics (`was_applied_by_fix == true`) when `collect_applied_audit_diags` is set.
     applied_audit_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty,
+    /// Pass-indexed `"fixed": true` audit entries pairing each diagnostic with its exact pass-local source slice(s).
+    applied_audit_entries: std.ArrayListUnmanaged(FixedAuditEntry) = .empty,
     /// Pre-fix source buffers for modified files when `collect_applied_audit_diags` is set (owned by `audit_arena`).
     pre_fix_snapshots: []const PreFixFileSnapshot = &.{},
     /// Backing bump arena owning strings and slices inside `applied_audit_diags` (`null` when uncollected).
     audit_arena: ?mem_foundation.BumpArena = null,
 
-    /// Releases `applied_audit_diags` and its backing `audit_arena` when populated.
+    /// Releases `applied_audit_diags`, `applied_audit_entries`, and backing `audit_arena` when populated.
     pub fn deinit(self: *CheckFixReport, allocator: std.mem.Allocator) void {
         self.applied_audit_diags.deinit(allocator);
+        self.applied_audit_entries.deinit(allocator);
         self.pre_fix_snapshots = &.{};
         if (self.audit_arena) |*arena_val| {
             arena_val.deinit();
@@ -7881,12 +7892,74 @@ fn cloneDiagnosticIntoBumpArena(
     };
 }
 
-/// Appends a winning `Diagnostic` (`was_applied_by_fix = true`) into configured audit collectors.
+/// Appends `file_id` into `fids_buf[0 .. fid_count.*]` when non-none and not already present (`<= 16` cap).
+fn appendUniqueAuditFileId(fids_buf: *[16]FileId, fid_count: *usize, file_id: FileId) void {
+    if (file_id.isNone() or fid_count.* >= fids_buf.len) return;
+    for (fids_buf[0..fid_count.*]) |existing_fid| {
+        if (existing_fid == file_id) return;
+    }
+    fids_buf[fid_count.*] = file_id;
+    fid_count.* += 1;
+}
+
+/// Captures pass-local pre-patch `(FileId, source)` snapshots for all files referenced by `winning_diag`,
+/// deduplicating per-pass source copies inside `arena_val` via `pass_file_cache`.
+fn collectDiagPassSnapshotsInArena(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    arena_val: *mem_foundation.BumpArena,
+    pass_file_cache: *std.AutoHashMapUnmanaged(u32, []const u8),
+    winning_diag: diagnostic.Diagnostic,
+) ![]const PreFixFileSnapshot {
+    var unique_fids: [16]FileId = undefined;
+    var unique_count: usize = 0;
+
+    appendUniqueAuditFileId(&unique_fids, &unique_count, winning_diag.primary_span.file_id);
+    for (winning_diag.labels) |label_item| {
+        appendUniqueAuditFileId(&unique_fids, &unique_count, label_item.span.file_id);
+    }
+    if (winning_diag.witness) |witness_val| {
+        for (witness_val.hops) |hop_item| {
+            appendUniqueAuditFileId(&unique_fids, &unique_count, hop_item.span.file_id);
+        }
+    }
+    for (winning_diag.suggestions) |sug_item| {
+        for (sug_item.edits) |edit_item| {
+            appendUniqueAuditFileId(&unique_fids, &unique_count, edit_item.file_id);
+        }
+    }
+    if (unique_count == 0) return &.{};
+
+    var resolved_buf: [16]PreFixFileSnapshot = undefined;
+    var resolved_count: usize = 0;
+    for (unique_fids[0..unique_count]) |ref_fid| {
+        const arena_src: []const u8 = if (pass_file_cache.get(ref_fid.asInt())) |cached_src|
+            cached_src
+        else blk_dupe: {
+            const raw_src = db.getSourceText(ref_fid) catch continue;
+            const duped_src = try arena_val.dupe(u8, raw_src);
+            try pass_file_cache.put(allocator, ref_fid.asInt(), duped_src);
+            break :blk_dupe duped_src;
+        };
+        resolved_buf[resolved_count] = .{
+            .file_id = ref_fid,
+            .source = arena_src,
+        };
+        resolved_count += 1;
+    }
+    if (resolved_count == 0) return &.{};
+    return arena_val.dupe(PreFixFileSnapshot, resolved_buf[0..resolved_count]);
+}
+
+/// Appends a winning `Diagnostic` (`was_applied_by_fix = true`) and its pass-local source slices into audit collectors.
 fn recordWinningAuditDiagnostic(
     allocator: std.mem.Allocator,
+    db: *CompilerDb,
     options: CheckFixOptions,
     report_audit_arena: *?mem_foundation.BumpArena,
+    pass_file_cache: *std.AutoHashMapUnmanaged(u32, []const u8),
     report_audit_diags: *std.ArrayListUnmanaged(diagnostic.Diagnostic),
+    report_audit_entries: *std.ArrayListUnmanaged(FixedAuditEntry),
     winning_diag: diagnostic.Diagnostic,
 ) !void {
     var tagged_diag = winning_diag;
@@ -7896,10 +7969,19 @@ fn recordWinningAuditDiagnostic(
         try sink_ptr.emit(tagged_diag);
     }
     if (report_audit_arena.*) |*arena_val| {
-        try report_audit_diags.append(
+        const cloned_diag = try cloneDiagnosticIntoBumpArena(arena_val, tagged_diag);
+        const pass_snaps = try collectDiagPassSnapshotsInArena(
             allocator,
-            try cloneDiagnosticIntoBumpArena(arena_val, tagged_diag),
+            db,
+            arena_val,
+            pass_file_cache,
+            cloned_diag,
         );
+        try report_audit_diags.append(allocator, cloned_diag);
+        try report_audit_entries.append(allocator, .{
+            .diag = cloned_diag,
+            .pass_snapshots = pass_snaps,
+        });
     }
 }
 
@@ -8895,12 +8977,14 @@ pub fn applyCheckFixesOnDb(
     if (snapshots.items.len == 0) return .{};
 
     var report_audit_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty;
+    var report_audit_entries: std.ArrayListUnmanaged(FixedAuditEntry) = .empty;
     var report_audit_arena: ?mem_foundation.BumpArena = if (options.collect_applied_audit_diags)
         mem_foundation.BumpArena.init(allocator)
     else
         null;
     errdefer {
         report_audit_diags.deinit(allocator);
+        report_audit_entries.deinit(allocator);
         if (report_audit_arena) |*arena_val| arena_val.deinit();
         if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
     }
@@ -9054,6 +9138,17 @@ pub fn applyCheckFixesOnDb(
         }
 
         var pass_applied_fixes: u32 = 0;
+        var pass_file_cache: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        defer pass_file_cache.deinit(allocator);
+
+        const pending_patched = try pass_alloc.alloc(?[]u8, snap_count);
+        @memset(pending_patched, null);
+        defer {
+            for (pending_patched) |maybe_buf| {
+                if (maybe_buf) |owned_buf| allocator.free(owned_buf);
+            }
+        }
+
         for (snapshots.items, 0..) |*snap, idx| {
             if (per_file_fixes[idx].items.len == 0) continue;
             const candidate_mask = try pass_alloc.alloc(bool, per_file_fixes[idx].items.len);
@@ -9069,9 +9164,9 @@ pub fn applyCheckFixesOnDb(
                     .out_applied_candidate_mask = candidate_mask,
                 },
             );
-            defer allocator.free(patch_outcome.patched_source);
 
             if (patch_outcome.applied_count > 0 and !std.mem.eql(u8, patch_outcome.patched_source, current_src)) {
+                pending_patched[idx] = patch_outcome.patched_source;
                 pass_applied_fixes += patch_outcome.applied_count;
                 total_applied_fixes += patch_outcome.applied_count;
                 snap.is_modified = true;
@@ -9080,14 +9175,24 @@ pub fn applyCheckFixesOnDb(
                     if (per_file_fix_diags[idx].items[cand_i]) |winning_diag| {
                         try recordWinningAuditDiagnostic(
                             allocator,
+                            db,
                             options,
                             &report_audit_arena,
+                            &pass_file_cache,
                             &report_audit_diags,
+                            &report_audit_entries,
                             winning_diag,
                         );
                     }
                 }
-                try updateFileOverlayAndDb(db, options, snap.*, patch_outcome.patched_source);
+            } else {
+                allocator.free(patch_outcome.patched_source);
+            }
+        }
+
+        for (snapshots.items, 0..) |snap, idx| {
+            if (pending_patched[idx]) |patched_buf| {
+                try updateFileOverlayAndDb(db, options, snap, patched_buf);
             }
         }
 
@@ -9096,6 +9201,7 @@ pub fn applyCheckFixesOnDb(
 
     if (total_applied_fixes == 0) {
         report_audit_diags.deinit(allocator);
+        report_audit_entries.deinit(allocator);
         if (report_audit_arena) |*arena_val| arena_val.deinit();
         if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
         return .{
@@ -9106,154 +9212,163 @@ pub fn applyCheckFixesOnDb(
         };
     }
 
-    // [3] Canonicalize each modified file with `fmt_engine.formatSourceWithOptions`:
-    _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
-    for (snapshots.items) |snap| {
-        if (!snap.is_modified) continue;
-        var owned_pkg_name: ?[]u8 = null;
-        defer if (owned_pkg_name) |pkg_buf| allocator.free(pkg_buf);
+    // [3] Canonicalize each modified file with `fmt_engine` (skipped when `--fix-code` requests surgical rule edits):
+    if (options.fix_code_bitset == null) {
+        _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
+        for (snapshots.items) |snap| {
+            if (!snap.is_modified) continue;
+            var owned_pkg_name: ?[]u8 = null;
+            defer if (owned_pkg_name) |pkg_buf| allocator.free(pkg_buf);
 
-        const snap_pkg_id = db.symbol_table.getFilePackageId(snap.file_id);
-        if (db.package_names.get(snap_pkg_id)) |pkg_sid| {
-            if (!pkg_sid.isNone()) {
-                const raw_pkg = db.interner.get(pkg_sid);
-                if (raw_pkg.len > 0) {
-                    const norm_buf = try allocator.alloc(u8, raw_pkg.len);
-                    for (raw_pkg, 0..) |ch_byte, ch_i| {
-                        norm_buf[ch_i] = if (ch_byte == '-') '_' else std.ascii.toLower(ch_byte);
+            const snap_pkg_id = db.symbol_table.getFilePackageId(snap.file_id);
+            if (db.package_names.get(snap_pkg_id)) |pkg_sid| {
+                if (!pkg_sid.isNone()) {
+                    const raw_pkg = db.interner.get(pkg_sid);
+                    if (raw_pkg.len > 0) {
+                        const norm_buf = try allocator.alloc(u8, raw_pkg.len);
+                        for (raw_pkg, 0..) |ch_byte, ch_i| {
+                            norm_buf[ch_i] = if (ch_byte == '-') '_' else std.ascii.toLower(ch_byte);
+                        }
+                        owned_pkg_name = norm_buf;
                     }
-                    owned_pkg_name = norm_buf;
                 }
             }
-        }
-        if (owned_pkg_name == null) {
-            if (options.io) |io_val| {
-                if (snap.file_path.len > 0) {
-                    owned_pkg_name = try fmt_engine.discoverNearestOwnPkgSnakeAlloc(
-                        allocator,
-                        io_val,
-                        snap.file_path,
-                    );
-                }
-            }
-        }
-
-        const current_src = try db.getSourceText(snap.file_id);
-        if (snap.disk_script_prefix) |raw_prefix| {
-            if (raw_prefix.len > 0 and current_src.len >= raw_prefix.len) {
-                const body_slice = current_src[raw_prefix.len..];
-                var fmt_res = try fmt_engine.formatSourceWithOptions(
-                    allocator,
-                    body_slice,
-                    snap.file_id,
-                    .{ .own_pkg_name = owned_pkg_name },
-                );
-                defer fmt_res.deinit(allocator);
-                if (!fmt_res.has_syntax_errors) {
-                    const is_needing_hdr_nl = raw_prefix[raw_prefix.len - 1] != '\n';
-                    const is_needing_sep_nl = fmt_res.formatted_text.len > 0 and hasLeadingBlankLine(body_slice);
-                    const prefix_in_db = if (snap.is_prefix_masked_in_db)
-                        current_src[0..raw_prefix.len]
-                    else
-                        raw_prefix;
-                    const total_len = prefix_in_db.len +
-                        @intFromBool(is_needing_hdr_nl) +
-                        @intFromBool(is_needing_sep_nl) +
-                        fmt_res.formatted_text.len;
-                    const combined_db = try allocator.alloc(u8, total_len);
-                    defer allocator.free(combined_db);
-
-                    var cursor_off: usize = 0;
-                    @memcpy(combined_db[0..prefix_in_db.len], prefix_in_db);
-                    cursor_off += prefix_in_db.len;
-                    if (is_needing_hdr_nl) {
-                        combined_db[cursor_off] = '\n';
-                        cursor_off += 1;
-                    }
-                    if (is_needing_sep_nl) {
-                        combined_db[cursor_off] = '\n';
-                        cursor_off += 1;
-                    }
-                    if (fmt_res.formatted_text.len > 0) {
-                        @memcpy(
-                            combined_db[cursor_off .. cursor_off + fmt_res.formatted_text.len],
-                            fmt_res.formatted_text,
+            if (owned_pkg_name == null) {
+                if (options.io) |io_val| {
+                    if (snap.file_path.len > 0) {
+                        owned_pkg_name = try fmt_engine.discoverNearestOwnPkgSnakeAlloc(
+                            allocator,
+                            io_val,
+                            snap.file_path,
                         );
                     }
-                    if (!std.mem.eql(u8, combined_db, current_src)) {
-                        try updateFileOverlayAndDb(db, options, snap, combined_db);
-                    }
                 }
-                continue;
             }
-        }
-        var fmt_res = try fmt_engine.formatSourceWithOptions(
-            allocator,
-            current_src,
-            snap.file_id,
-            .{ .own_pkg_name = owned_pkg_name },
-        );
-        defer fmt_res.deinit(allocator);
-        if (!fmt_res.has_syntax_errors and fmt_res.is_changed) {
-            try updateFileOverlayAndDb(db, options, snap, fmt_res.formatted_text);
-        }
-    }
 
-    _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
-    if (isDiagCodeAllowedByFixFilter(.w0002_unused_suppression, options.fix_code_bitset)) {
-        for (snapshots.items) |snap| {
-            if (!snap.is_modified or snap.disk_script_prefix != null) continue;
-            const post_fmt_sink = try db.projectFileDiagnostics(snap.file_id);
-            if (!post_fmt_sink.hasErrors()) {
-                var w0002_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
-                defer w0002_fixes.deinit(allocator);
-                var w0002_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty;
-                defer w0002_diags.deinit(allocator);
-                var w0002_sug_arena = mem_foundation.BumpArena.init(allocator);
-                defer w0002_sug_arena.deinit();
-
-                for (post_fmt_sink.diagnostics.items) |diag_item| {
-                    if (diag_item.code != .w0002_unused_suppression) continue;
-                    if (std.mem.indexOf(u8, diag_item.message, "non-idiomatic-syntax") == null) continue;
-                    for (diag_item.suggestions) |sug_item| {
-                        if (sug_item.edits.len == 0) continue;
-                        const one_sug = try w0002_sug_arena.allocSlice(SuggestedFix, 1);
-                        one_sug[0] = sug_item;
-                        var audit_diag = diag_item;
-                        audit_diag.suggestions = one_sug;
-                        audit_diag.was_applied_by_fix = true;
-                        try w0002_fixes.append(allocator, sug_item);
-                        try w0002_diags.append(allocator, audit_diag);
-                    }
-                }
-                if (w0002_fixes.items.len > 0) {
-                    const w0002_mask = try allocator.alloc(bool, w0002_fixes.items.len);
-                    defer allocator.free(w0002_mask);
-                    const fmt_src = try db.getSourceText(snap.file_id);
-                    const pruned = try TransactionalPatcher.applyWithOptions(
+            const current_src = try db.getSourceText(snap.file_id);
+            if (snap.disk_script_prefix) |raw_prefix| {
+                if (raw_prefix.len > 0 and current_src.len >= raw_prefix.len) {
+                    const body_slice = current_src[raw_prefix.len..];
+                    var fmt_res = try fmt_engine.formatSourceWithOptions(
                         allocator,
-                        fmt_src,
+                        body_slice,
                         snap.file_id,
-                        w0002_fixes.items,
-                        &db.interner,
-                        .{
-                            .allow_unsafe_fixes = true,
-                            .out_applied_candidate_mask = w0002_mask,
-                        },
+                        .{ .own_pkg_name = owned_pkg_name },
                     );
-                    defer allocator.free(pruned.patched_source);
-                    if (pruned.applied_count > 0 and !std.mem.eql(u8, pruned.patched_source, fmt_src)) {
-                        for (w0002_mask, 0..) |did_win, cand_i| {
-                            if (!did_win or cand_i >= w0002_diags.items.len) continue;
-                            try recordWinningAuditDiagnostic(
-                                allocator,
-                                options,
-                                &report_audit_arena,
-                                &report_audit_diags,
-                                w0002_diags.items[cand_i],
+                    defer fmt_res.deinit(allocator);
+                    if (!fmt_res.has_syntax_errors) {
+                        const is_needing_hdr_nl = raw_prefix[raw_prefix.len - 1] != '\n';
+                        const is_needing_sep_nl = fmt_res.formatted_text.len > 0 and hasLeadingBlankLine(body_slice);
+                        const prefix_in_db = if (snap.is_prefix_masked_in_db)
+                            current_src[0..raw_prefix.len]
+                        else
+                            raw_prefix;
+                        const total_len = prefix_in_db.len +
+                            @intFromBool(is_needing_hdr_nl) +
+                            @intFromBool(is_needing_sep_nl) +
+                            fmt_res.formatted_text.len;
+                        const combined_db = try allocator.alloc(u8, total_len);
+                        defer allocator.free(combined_db);
+
+                        var cursor_off: usize = 0;
+                        @memcpy(combined_db[0..prefix_in_db.len], prefix_in_db);
+                        cursor_off += prefix_in_db.len;
+                        if (is_needing_hdr_nl) {
+                            combined_db[cursor_off] = '\n';
+                            cursor_off += 1;
+                        }
+                        if (is_needing_sep_nl) {
+                            combined_db[cursor_off] = '\n';
+                            cursor_off += 1;
+                        }
+                        if (fmt_res.formatted_text.len > 0) {
+                            @memcpy(
+                                combined_db[cursor_off .. cursor_off + fmt_res.formatted_text.len],
+                                fmt_res.formatted_text,
                             );
                         }
-                        try updateFileOverlayAndDb(db, options, snap, pruned.patched_source);
+                        if (!std.mem.eql(u8, combined_db, current_src)) {
+                            try updateFileOverlayAndDb(db, options, snap, combined_db);
+                        }
+                    }
+                    continue;
+                }
+            }
+            var fmt_res = try fmt_engine.formatSourceWithOptions(
+                allocator,
+                current_src,
+                snap.file_id,
+                .{ .own_pkg_name = owned_pkg_name },
+            );
+            defer fmt_res.deinit(allocator);
+            if (!fmt_res.has_syntax_errors and fmt_res.is_changed) {
+                try updateFileOverlayAndDb(db, options, snap, fmt_res.formatted_text);
+            }
+        }
+
+        _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
+        if (isDiagCodeAllowedByFixFilter(.w0002_unused_suppression, options.fix_code_bitset)) {
+            var w0002_file_cache: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+            defer w0002_file_cache.deinit(allocator);
+
+            for (snapshots.items) |snap| {
+                if (!snap.is_modified or snap.disk_script_prefix != null) continue;
+                const post_fmt_sink = try db.projectFileDiagnostics(snap.file_id);
+                if (!post_fmt_sink.hasErrors()) {
+                    var w0002_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
+                    defer w0002_fixes.deinit(allocator);
+                    var w0002_diags: std.ArrayListUnmanaged(diagnostic.Diagnostic) = .empty;
+                    defer w0002_diags.deinit(allocator);
+                    var w0002_sug_arena = mem_foundation.BumpArena.init(allocator);
+                    defer w0002_sug_arena.deinit();
+
+                    for (post_fmt_sink.diagnostics.items) |diag_item| {
+                        if (diag_item.code != .w0002_unused_suppression) continue;
+                        if (std.mem.indexOf(u8, diag_item.message, "non-idiomatic-syntax") == null) continue;
+                        for (diag_item.suggestions) |sug_item| {
+                            if (sug_item.edits.len == 0) continue;
+                            const one_sug = try w0002_sug_arena.allocSlice(SuggestedFix, 1);
+                            one_sug[0] = sug_item;
+                            var audit_diag = diag_item;
+                            audit_diag.suggestions = one_sug;
+                            audit_diag.was_applied_by_fix = true;
+                            try w0002_fixes.append(allocator, sug_item);
+                            try w0002_diags.append(allocator, audit_diag);
+                        }
+                    }
+                    if (w0002_fixes.items.len > 0) {
+                        const w0002_mask = try allocator.alloc(bool, w0002_fixes.items.len);
+                        defer allocator.free(w0002_mask);
+                        const fmt_src = try db.getSourceText(snap.file_id);
+                        const pruned = try TransactionalPatcher.applyWithOptions(
+                            allocator,
+                            fmt_src,
+                            snap.file_id,
+                            w0002_fixes.items,
+                            &db.interner,
+                            .{
+                                .allow_unsafe_fixes = true,
+                                .out_applied_candidate_mask = w0002_mask,
+                            },
+                        );
+                        defer allocator.free(pruned.patched_source);
+                        if (pruned.applied_count > 0 and !std.mem.eql(u8, pruned.patched_source, fmt_src)) {
+                            total_applied_fixes +|= pruned.applied_count;
+                            for (w0002_mask, 0..) |did_win, cand_i| {
+                                if (!did_win or cand_i >= w0002_diags.items.len) continue;
+                                try recordWinningAuditDiagnostic(
+                                    allocator,
+                                    db,
+                                    options,
+                                    &report_audit_arena,
+                                    &w0002_file_cache,
+                                    &report_audit_diags,
+                                    &report_audit_entries,
+                                    w0002_diags.items[cand_i],
+                                );
+                            }
+                            try updateFileOverlayAndDb(db, options, snap, pruned.patched_source);
+                        }
                     }
                 }
             }
@@ -9265,6 +9380,7 @@ pub fn applyCheckFixesOnDb(
     if (post_check.has_new_syntax_errors or post_check.total_errors > baseline_check.total_errors) {
         try rollbackSnapshotsInMemory(db, options, snapshots.items);
         report_audit_diags.deinit(allocator);
+        report_audit_entries.deinit(allocator);
         if (report_audit_arena) |*arena_val| arena_val.deinit();
         if (options.applied_audit_sink) |sink_ptr| sink_ptr.resetRetainingCapacity();
         return .{
@@ -9364,6 +9480,7 @@ pub fn applyCheckFixesOnDb(
         .pass_count = passes_executed,
         .is_rolled_back = false,
         .applied_audit_diags = report_audit_diags,
+        .applied_audit_entries = report_audit_entries,
         .pre_fix_snapshots = pre_fix_snapshots_slice,
         .audit_arena = report_audit_arena,
     };
