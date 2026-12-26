@@ -19,6 +19,59 @@ pub struct Win32FileTime {
     pub high_date_time: u32,
 }
 
+/| Win32 broken-down civil date/time and DST transition rule (`SYSTEMTIME`, exact `16` bytes).
+@repr(C, align: 2, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct Win32SystemTime {
+    /| Civil year (`1601..=30827`, or `0` for recurring day-in-month DST transition rules).
+    pub year: u16 = 0,
+    /| Month number (`1..=12`, or `0` when DST transitions are disabled).
+    pub month: u16 = 0,
+    /| Day of week (`0` = Sunday .. `6` = Saturday).
+    pub day_of_week: u16 = 0,
+    /| Day of month (`1..=31`, or occurrence index `1..=5` when `year == 0`).
+    pub day: u16 = 0,
+    /| Hour of day (`0..=23`).
+    pub hour: u16 = 0,
+    /| Minute of hour (`0..=59`).
+    pub minute: u16 = 0,
+    /| Second of minute (`0..=59`).
+    pub second: u16 = 0,
+    /| Millisecond within second (`0..=999`).
+    pub milliseconds: u16 = 0,
+}
+
+/| Win32 standard/daylight UTC bias and transition rules (`TIME_ZONE_INFORMATION`, exact `172` bytes).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct Win32TimeZoneInformation {
+    /| Base bias in minutes such that `UTC = local_time + bias` (`Bias`).
+    pub bias: i32 = 0,
+    /| NUL-terminated UTF-16 standard time-zone display name (`StandardName`).
+    pub standard_name: [u16; 32] = [0; 32],
+    /| Transition date/time from daylight saving time back to standard time (`StandardDate`).
+    pub standard_date: Win32SystemTime = Win32SystemTime { .. },
+    /| Additional bias in minutes applied during standard time (`StandardBias`).
+    pub standard_bias: i32 = 0,
+    /| NUL-terminated UTF-16 daylight saving time display name (`DaylightName`).
+    pub daylight_name: [u16; 32] = [0; 32],
+    /| Transition date/time from standard time into daylight saving time (`DaylightDate`).
+    pub daylight_date: Win32SystemTime = Win32SystemTime { .. },
+    /| Additional bias in minutes applied during daylight saving time (`DaylightBias`).
+    pub daylight_bias: i32 = 0,
+}
+
+/| Win32 registry-backed dynamic DST rule descriptor (`DYNAMIC_TIME_ZONE_INFORMATION`, exact `432` bytes).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct Win32DynamicTimeZoneInformation {
+    /| Active year's `TIME_ZONE_INFORMATION` header (`172` bytes).
+    pub tzi: Win32TimeZoneInformation = Win32TimeZoneInformation { .. },
+    /| NUL-terminated UTF-16 registry key name under `Time Zones` (`TimeZoneKeyName`).
+    pub time_zone_key_name: [u16; 128] = [0; 128],
+    /| Non-zero (`TRUE`) when automatic DST adjustment is disabled by the user (`DynamicDaylightTimeDisabled`).
+    pub dynamic_daylight_time_disabled: u8 = 0,
+    /| Explicit trailing C alignment padding bringing total size to `432` bytes (`offset 429..432`).
+    pub reserved_pad: [u8; 3] = [0; 3],
+}
+
 /| Win32 asynchronous/positional I/O request header (`OVERLAPPED`, `32` bytes on Win64).
 @repr(C)
 pub struct Win32Overlapped {
@@ -80,6 +133,34 @@ pub struct Win32ConsoleScreenBufferInfo {
     pub window: Win32SmallRect = Win32SmallRect { .. },
     /| Maximum window size in character cells for the current display and font (`dwMaximumWindowSize`).
     pub maximum_window_size: Win32Coord = Win32Coord { .. },
+}
+
+/| Win32 console keyboard input event payload (`KEY_EVENT_RECORD`, exact `16` bytes).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct Win32KeyEventRecord {
+    /| Non-zero (`TRUE`) on key press, `0` (`FALSE`) on key release (`bKeyDown`).
+    pub key_down: i32 = 0,
+    /| Repeat count accumulated since the previous event (`wRepeatCount`).
+    pub repeat_count: u16 = 0,
+    /| Device-independent virtual-key code (`wVirtualKeyCode`, `VK_*`).
+    pub virtual_key_code: u16 = 0,
+    /| Hardware-dependent virtual-scan code (`wVirtualScanCode`).
+    pub virtual_scan_code: u16 = 0,
+    /| Translated UTF-16 code unit (`uChar.UnicodeChar`).
+    pub uchar_utf16: u16 = 0,
+    /| Bitmask of active modifier and lock keys (`dwControlKeyState`).
+    pub control_key_state: u32 = 0,
+}
+
+/| Win32 console event union envelope (`INPUT_RECORD`, exact `20` bytes with `KEY_EVENT_RECORD` arm).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct Win32InputRecord {
+    /| Event discriminant (`EventType`; `KEY_EVENT = 0x0001`).
+    pub event_type: u16 = 0,
+    /| Explicit C alignment padding before 4-byte aligned `Event` union (`offset 2..4`).
+    pub pad0: u16 = 0,
+    /| Keyboard event payload (`Event.KeyEvent`).
+    pub key_event: Win32KeyEventRecord = Win32KeyEventRecord { .. },
 }
 
 /| Win32 `GetFileInformationByHandle` metadata record (`BY_HANDLE_FILE_INFORMATION`, `52` bytes).
@@ -930,6 +1011,174 @@ pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004_u32;
 /| Win32 console output flag disabling automatic `\r` insertion on `\n` (`0x0008`).
 pub const DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x0008_u32;
 
+/| Win32 console input flag enabling `Ctrl+C` system signal processing (`0x0001`).
+pub const ENABLE_PROCESSED_INPUT: u32 = 0x0001_u32;
+
+/| Win32 console input flag waiting for carriage-return line submission (`0x0002`).
+pub const ENABLE_LINE_INPUT: u32 = 0x0002_u32;
+
+/| Win32 console input flag echoing typed characters (`0x0004`).
+pub const ENABLE_ECHO_INPUT: u32 = 0x0004_u32;
+
+/| Win32 console input flag reporting console window buffer resize events (`0x0008`).
+pub const ENABLE_WINDOW_INPUT: u32 = 0x0008_u32;
+
+/| Win32 console input flag converting special keys into ANSI/VT sequences (`0x0200`).
+pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200_u32;
+
+/| Win32 `INPUT_RECORD.EventType` tag identifying a `KEY_EVENT_RECORD` (`0x0001`).
+pub const KEY_EVENT: u16 = 0x0001_u16;
+
+/| Win32 `dwControlKeyState` right `Alt` key held flag (`0x0001`).
+pub const RIGHT_ALT_PRESSED: u32 = 0x0001_u32;
+
+/| Win32 `dwControlKeyState` left `Alt` key held flag (`0x0002`).
+pub const LEFT_ALT_PRESSED: u32 = 0x0002_u32;
+
+/| Win32 `dwControlKeyState` right `Ctrl` key held flag (`0x0004`).
+pub const RIGHT_CTRL_PRESSED: u32 = 0x0004_u32;
+
+/| Win32 `dwControlKeyState` left `Ctrl` key held flag (`0x0008`).
+pub const LEFT_CTRL_PRESSED: u32 = 0x0008_u32;
+
+/| Win32 `dwControlKeyState` `Shift` key held flag (`0x0010`).
+pub const SHIFT_PRESSED: u32 = 0x0010_u32;
+
+/| Win32 `dwControlKeyState` extended/enhanced navigation key flag (`0x0100`).
+pub const ENHANCED_KEY: u32 = 0x0100_u32;
+
+/| Win32 virtual-key code for `Backspace` (`0x08`).
+pub const VK_BACK: u16 = 0x08_u16;
+
+/| Win32 virtual-key code for `Tab` (`0x09`).
+pub const VK_TAB: u16 = 0x09_u16;
+
+/| Win32 virtual-key code for `Enter` / `Return` (`0x0D`).
+pub const VK_RETURN: u16 = 0x0D_u16;
+
+/| Win32 virtual-key code for `Shift` (`0x10`).
+pub const VK_SHIFT: u16 = 0x10_u16;
+
+/| Win32 virtual-key code for `Ctrl` (`0x11`).
+pub const VK_CONTROL: u16 = 0x11_u16;
+
+/| Win32 virtual-key code for `Alt` / `Menu` (`0x12`).
+pub const VK_MENU: u16 = 0x12_u16;
+
+/| Win32 virtual-key code for `Escape` (`0x1B`).
+pub const VK_ESCAPE: u16 = 0x1B_u16;
+
+/| Win32 virtual-key code for `Page Up` (`0x21`).
+pub const VK_PRIOR: u16 = 0x21_u16;
+
+/| Win32 virtual-key code for `Page Down` (`0x22`).
+pub const VK_NEXT: u16 = 0x22_u16;
+
+/| Win32 virtual-key code for `End` (`0x23`).
+pub const VK_END: u16 = 0x23_u16;
+
+/| Win32 virtual-key code for `Home` (`0x24`).
+pub const VK_HOME: u16 = 0x24_u16;
+
+/| Win32 virtual-key code for `Left Arrow` (`0x25`).
+pub const VK_LEFT: u16 = 0x25_u16;
+
+/| Win32 virtual-key code for `Up Arrow` (`0x26`).
+pub const VK_UP: u16 = 0x26_u16;
+
+/| Win32 virtual-key code for `Right Arrow` (`0x27`).
+pub const VK_RIGHT: u16 = 0x27_u16;
+
+/| Win32 virtual-key code for `Down Arrow` (`0x28`).
+pub const VK_DOWN: u16 = 0x28_u16;
+
+/| Win32 virtual-key code for `Insert` (`0x2D`).
+pub const VK_INSERT: u16 = 0x2D_u16;
+
+/| Win32 virtual-key code for `Delete` (`0x2E`).
+pub const VK_DELETE: u16 = 0x2E_u16;
+
+/| Win32 virtual-key code for left `Windows` / `Super` key (`0x5B`).
+pub const VK_LWIN: u16 = 0x5B_u16;
+
+/| Win32 virtual-key code for right `Windows` / `Super` key (`0x5C`).
+pub const VK_RWIN: u16 = 0x5C_u16;
+
+/| Win32 virtual-key code for `F1` (`0x70`).
+pub const VK_F1: u16 = 0x70_u16;
+
+/| Win32 virtual-key code for `F2` (`0x71`).
+pub const VK_F2: u16 = 0x71_u16;
+
+/| Win32 virtual-key code for `F3` (`0x72`).
+pub const VK_F3: u16 = 0x72_u16;
+
+/| Win32 virtual-key code for `F4` (`0x73`).
+pub const VK_F4: u16 = 0x73_u16;
+
+/| Win32 virtual-key code for `F5` (`0x74`).
+pub const VK_F5: u16 = 0x74_u16;
+
+/| Win32 virtual-key code for `F6` (`0x75`).
+pub const VK_F6: u16 = 0x75_u16;
+
+/| Win32 virtual-key code for `F7` (`0x76`).
+pub const VK_F7: u16 = 0x76_u16;
+
+/| Win32 virtual-key code for `F8` (`0x77`).
+pub const VK_F8: u16 = 0x77_u16;
+
+/| Win32 virtual-key code for `F9` (`0x78`).
+pub const VK_F9: u16 = 0x78_u16;
+
+/| Win32 virtual-key code for `F10` (`0x79`).
+pub const VK_F10: u16 = 0x79_u16;
+
+/| Win32 virtual-key code for `F11` (`0x7A`).
+pub const VK_F11: u16 = 0x7A_u16;
+
+/| Win32 virtual-key code for `F12` (`0x7B`).
+pub const VK_F12: u16 = 0x7B_u16;
+
+/| Win32 virtual-key code for `F13` (`0x7C`).
+pub const VK_F13: u16 = 0x7C_u16;
+
+/| Win32 virtual-key code for `F14` (`0x7D`).
+pub const VK_F14: u16 = 0x7D_u16;
+
+/| Win32 virtual-key code for `F15` (`0x7E`).
+pub const VK_F15: u16 = 0x7E_u16;
+
+/| Win32 virtual-key code for `F16` (`0x7F`).
+pub const VK_F16: u16 = 0x7F_u16;
+
+/| Win32 virtual-key code for `F17` (`0x80`).
+pub const VK_F17: u16 = 0x80_u16;
+
+/| Win32 virtual-key code for `F18` (`0x81`).
+pub const VK_F18: u16 = 0x81_u16;
+
+/| Win32 virtual-key code for `F19` (`0x82`).
+pub const VK_F19: u16 = 0x82_u16;
+
+/| Win32 virtual-key code for `F20` (`0x83`).
+pub const VK_F20: u16 = 0x83_u16;
+
+/| Win32 virtual-key code for `F21` (`0x84`).
+pub const VK_F21: u16 = 0x84_u16;
+
+/| Win32 virtual-key code for `F22` (`0x85`).
+pub const VK_F22: u16 = 0x85_u16;
+
+/| Win32 virtual-key code for `F23` (`0x86`).
+pub const VK_F23: u16 = 0x86_u16;
+
+/| Win32 virtual-key code for `F24` (`0x87`).
+pub const VK_F24: u16 = 0x87_u16;
+
+/| Sentinel returned by `GetDynamicTimeZoneInformation` on failure (`TIME_ZONE_ID_INVALID = 0xFFFF_FFFF`).
+pub const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF_u32;
+
 /| CNG `BCryptGenRandom` flag selecting the OS-preferred CSPRNG (`0x0000_0002`).
 pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
@@ -1457,6 +1706,15 @@ pub extern "C" fn win32_get_console_screen_buffer_info(
     info_out: *mut Win32ConsoleScreenBufferInfo,
 ): i32;
 
+/| Win32 `ReadConsoleInputW(console_input, buffer_out, length, events_read_out)` event dequeue prototype (`kernel32`).
+@link(name: "ReadConsoleInputW")
+pub extern "C" fn win32_read_console_input_w(
+    console_input: *mut opaque,
+    buffer_out: *mut Win32InputRecord,
+    length: u32,
+    events_read_out: *mut u32,
+): i32;
+
 /| Win32 `GetFileType(handle_ptr)` descriptor kind detection prototype (`kernel32`).
 @link(name: "GetFileType")
 pub extern "C" fn win32_get_file_type(handle_ptr: *mut opaque): u32;
@@ -1472,6 +1730,20 @@ pub extern "C" fn win32_query_performance_frequency(freq_out: *mut i64): i32;
 /| Win32 `GetSystemTimePreciseAsFileTime(file_time_out)` sub-microsecond wall-clock prototype.
 @link(name: "GetSystemTimePreciseAsFileTime")
 pub extern "C" fn win32_get_system_time_precise_as_file_time(file_time_out: *mut Win32FileTime);
+
+/| Win32 `GetDynamicTimeZoneInformation(dtzi_out)` active time-zone query prototype (`kernel32`).
+@link(name: "GetDynamicTimeZoneInformation")
+pub extern "C" fn win32_get_dynamic_time_zone_information(
+    dtzi_out: *mut Win32DynamicTimeZoneInformation,
+): u32;
+
+/| Win32 `GetTimeZoneInformationForYear(utc_year, dtzi_ptr, tzi_out)` historical DST rule query prototype (`kernel32`).
+@link(name: "GetTimeZoneInformationForYear")
+pub extern "C" fn win32_get_time_zone_information_for_year(
+    utc_year: u16,
+    dtzi_ptr: *Win32DynamicTimeZoneInformation,
+    tzi_out: *mut Win32TimeZoneInformation,
+): i32;
 
 /| Win32 `Sleep(duration_ms)` thread sleep prototype (`kernel32`).
 @link(name: "Sleep")
@@ -1974,4 +2246,25 @@ pub fn write_stderr(text: str): isize {
 @noinline @cold @no_alloc
 pub fn exit_process(status_code: i32): never {
     @sys_exit(status_code);
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        @size_of[Win32KeyEventRecord]() == 16_usize and @align_of[Win32KeyEventRecord]() == 4_usize,
+    );
+    @compile_assert(
+        @size_of[Win32InputRecord]() == 20_usize and @align_of[Win32InputRecord]() == 4_usize,
+    );
+    @compile_assert(
+        @size_of[Win32SystemTime]() == 16_usize and @align_of[Win32SystemTime]() == 2_usize,
+    );
+    @compile_assert(
+        @size_of[Win32TimeZoneInformation]() == 172_usize
+            and @align_of[Win32TimeZoneInformation]() == 4_usize,
+    );
+    @compile_assert(
+        @size_of[Win32DynamicTimeZoneInformation]() == 432_usize
+            and @align_of[Win32DynamicTimeZoneInformation]() == 4_usize,
+    );
 }

@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4d`); **`[v0.0.1]`** = scheduled in `Phase 11.4e–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4e`); **`[v0.0.1]`** = scheduled in `Phase 11.4f–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -108,14 +108,15 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 ### 3.9 Built-In `< 10 ms` Language Server, Capability Auditor & Zero-Legacy Migration Suite (`[Live]`)
 
--   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`, `DR-27`, `DR-33`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, context-aware `/|` contract snippet completion, semantic-token delta (with bit-8 `documentation` + MVS parameter/link overlays and quiet `use` punctuation), bidirectional atomic `F2` rename across code, call-site `.named_arg` labels, and `/|`/`/#` docstrings, `use ./fs & .FsError;` auto-import merging, and structured hover cards combining `**Type Parameters**` / `**Parameters**` / `**Returns**` / `**Errors**` / `**None**` / `**Safety**` sections above `DR-17` inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
+-   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`, `DR-27`, `DR-33`, `STD-08`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, context-aware `/|` contract snippet completion, semantic-token delta (with bit-8 `documentation` + MVS parameter/link overlays and quiet `use` punctuation), native `textDocument/documentColor` & `textDocument/colorPresentation` inline color swatches across all 13 `cx/color` + `cx/ansi` constructors (including inside `f"…"` holes), bidirectional atomic `F2` rename across code, call-site `.named_arg` labels, and `/|`/`/#` docstrings, `use ./fs & .FsError;` auto-import merging, and structured hover cards combining `**Type Parameters**` / `**Parameters**` / `**Returns**` / `**Errors**` / `**None**` / `**Safety**` sections above `DR-17` inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
 -   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`–`DR-33`):** Evaluates 64 zero-false-positive warning-only rules (`W00xx`–`W05xx`, filling `RuleMask64` `64 / 64` and bijectively mapped to `kebab-case` names, including `10` structured `/|` contract & `[SymbolPath]` intra-doc link rules `W0213`–`W0215` and `W0415`–`W0421`) in the single shared `CompilerDb` pass with `40` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason: "…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
 -   **4-Tier Zero-Legacy `corex upgrade` Engine (`DR-14`, `UR-21-00`–`UR-32-05`, `49` rules):** Automatically relocates retired `mod.cx` / `root.cx` hubs and extracts inline `mod` blocks (`Tier 0`), upgrades lexical tokens and docstrings (`Tier 1`), rewrites lossless CST surface constructs (`Tier 2`), and modernizes `TypeId`-resolved idioms, `@deprecated` / `@fix_inline` library calls, and `corex.toml` / `corex.lock` manifests (`Tier 3`, `--accept-caps` without ever overriding `deny_caps`) while preserving 100% of comments and rolling back atomically if syntax errors increase.
--   **Zero-Dependency `< 25 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` structured `: name:` / `=>` / `! Variant:` / `?` / `unsafe:` / `[SymbolPath]` contracts, `/` + `.` + `& .` dual-axis `use` headers, `@soa`, symmetric `^label`s, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring `SnippetString` docstring & `f"…"` hole IntelliSense, `▸ Run test` / `▸ Run bench` CodeLens, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST + `*.documentation` semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
+-   **Zero-Dependency `< 25 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` structured `: name:` / `=>` / `! Variant:` / `?` / `unsafe:` / `[SymbolPath]` contracts, `/` + `.` + `& .` dual-axis `use` headers, `@soa`, symmetric `^label`s, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring `SnippetString` docstring & `f"…"` hole IntelliSense, native inline color swatches & color-picker edits (`registerColorProvider`), `▸ Run test` / `▸ Run bench` CodeLens, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST + `*.documentation` semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
 
-### 3.10 Zero-Allocation CLI, SIMD/Lossless Codecs, Deterministic `--sim` / `--fuzz` & MAD Benchmarking (`[Live]`)
+### 3.10 Perceptual Terminal UX, Zero-Allocation CLI v2, Civil Calendar, SIMD Codecs & Deterministic Verification (`[Live]`)
 
--   **Zero-Heap `@cli_command` DFA & Monochrome Unicode Renderer (`cx/cli`):** Compiles `@cli_command`, `@cli_subcommand`, `@arg`, and `@flag` schemas into `.rodata` help menus and `bash`/`zsh`/`fish`/`pwsh` completions at `comptime` (`E0510` on duplicate/unsorted flags), parses `argv` with `0` heap allocations (`195 B` stack OSA `<= 2` typo suggestions), and renders 8-lane multiline diagnostics, box tables, and `@no_alloc` Myers unified diffs (`< 4 KB` freestanding `.wasm`, `~71 KiB` native CLI).
+-   **Perceptual `4 B` `cx/color`, Compositional `16 B` `cx/ansi` & `XulbuX`-Grade `cx/cli` v2 (`STD-08`, `SW-034`):** Pairs `4 B` `@repr(C, align: 4, zero_pad: true)` `Color` (`comptime` `Color.hex`, Björn Ottosson `Oklab`/`Oklch`, asymmetric `APCA-W3` + WCAG 2.1 contrast, and `0 B`-table Redmean ANSI-256/16 quantizers) with `16 B` `Style` + `132 B` 8-frame `StyleStack` (nested `SGR 22` restore transitions without `\x1b[0m` clobbering, TrueColor → 256 → 16 → `NO_COLOR` auto-downgrade, ANSI-preserving `UAX #29` `visible_width`/`truncate_in`/`wrap_ansi_streaming`, `OSC 8` hyperlinks, and `@linear` `DECSET 2026` `SyncUpdateGuard` / `RawModeGuard`), `XulbuX`-grade `write_banner` / `write_box` (`{hr}`) / `write_log`, `40 Hz` stdout/stderr-intercepting `@linear` `ProgressBarGuard` (`▏▎▍▌▋▊▉█`) & `ThrobberGuard`, cross-OS `read_key` & interactive prompts (`confirm`, `prompt_input`, `prompt_parsed`, `password`, `select`, `multi_select`), zero-heap `@cli_command` v2 (`comptime` `{cmd}` auto-colored help, counted `-vvv`, `--color[=WHEN]` `default_missing`, `choices`, cluster-collision-checked `-nt` `short_alias`, `195 B` OSA typo hints, 8-lane diagnostics, Myers diffs, and `< 10 KB` freestanding `.wasm`), and zero-alloc `cx/str.plural`.
+-   **Sub-Nanosecond Neri–Schneider EAF Civil Calendar & Zero-`libc` Timezones (`cx/time`, `STD-08`, `SW-005`):** Implements Cassio Neri & Lorenz Schneider Euclidean Affine Functions (`EAF`) $O(1)$ division-minimized proleptic Gregorian conversions (`CivilDate` `4 B`, `CivilTime` `8 B`, `UtcOffset` `4 B`, `DateTime` `16 B`, `Weekday` `1 B`) across all `7,304,484` days in `-9999-01-01..=9999-12-31`, zero-`libc` POSIX `TZif` (`v1`–`v4`) + Win32 `GetDynamicTimeZoneInformation` local offsets (`UtcOffset.UTC` deterministic under `--sim`), and zero-allocation RFC 3339 / RFC 9557 (`[TimeZone]` / `[u-ca=…]`) parsing & formatting unified directly with `cx/serde/toml`.
 -   **`simdjson`-Class 64-Byte Tape JSON, Lossless `@soa` TOML v1.1 & `@secret`-Safe `@derive` (`cx/serde`):** Unifies zero-copy `8 B` `TapeWord` JSON (`4 x Simd[u8, 16]` + borrow-free SWAR, `Schubfach` / `Eisel–Lemire` floats, bounded LSP `Content-Length` framing), lossless `@soa` `8 B` `TomlToken` + `16 B` `TomlCstNode` TOML v1.1 (`TomlEditor` surgical edits preserving every `#` comment), and OOM-DoS-capped LEB128/ZigZag binary wire encoding – while rejecting `@secret` serialization at compile time (`E0402`).
 -   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx/test`, `cx/bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), graybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
 
@@ -680,5 +681,33 @@ pub fn step_and_scan(particles: &mut @soa [Particle], batches: own Vec[&[u8]], /
         }
     }
     return matched_crc;
+}
+```
+
+### Showcase 16: Perceptual `cx/color`, Nested `cx/ansi` `StyleStack`, `plural` & EAF Civil `cx/time` (`[Live]`)
+
+```cx
+/# Perceptual `cx/color`, Nested `cx/ansi` `StyleStack`, `plural`, and Civil `cx/time` (`STD-08`)
+
+use cx/ansi.{S, TermCaps, format_string};
+use cx/color.Color;
+use cx/str.{String, plural};
+use cx/time.{DateTime, TimeParseError};
+
+/| Formats an `APCA-W3` contrast-safe status line with nested `SGR 22` styles and EAF civil date.
+/|
+/| : raw_ts: RFC 3339 / RFC 9557 timestamp (`[TimeZone]` and `[u-ca=…]` suffixes validated).
+/| : errors: Diagnostic count pluralized inline with zero intermediate heap allocations.
+/| : caps: Target terminal color depth and capability descriptor.
+/| => Styled status line downsampled to `caps` (`TrueColor` -> `256` -> `16` -> `NO_COLOR`).
+pub fn render_status_line(raw_ts: str, errors: usize, caps: TermCaps, /): String!TimeParseError {
+    let badge = S.BG.color(Color.hex("#6352FF").lighten(0.04_f32)).with_auto_fg().bold();
+    let stamp = DateTime.parse_rfc3339(raw_ts)?;
+    return .Ok(
+        format_string(
+            f"{badge("CX")} {(S.BOLD | S.CYAN)(f"{stamp.date} {S.DIM(plural(errors, "error"))}")}",
+            caps: caps,
+        ),
+    );
 }
 ```

@@ -370,10 +370,11 @@ const FUZZ_CLI_PROBE_SRC =
     \\        var sw = SliceWriter.new(&mut err_scratch);
     \\        var writer: Writer = sw.as_writer();
     \\        let plain_caps = TermCaps {
-    \\            color_enabled: (case_idx & 1_usize) == 0_usize,
+    \\            color_depth: if (case_idx & 1_usize) == 0_usize => .Ansi16 else .None,
     \\            is_tty: false,
     \\            sync_output_2026: false,
     \\            width_cols: 80,
+    \\            ..
     \\        };
     \\
     \\        enable_alloc_telemetry();
@@ -567,10 +568,11 @@ const FUZZ_CLI_PROBE_SRC =
     \\            help: if (idx & 2_usize) == 0_usize => .Some("check span bounds") else .None,
     \\        };
     \\        let caps = TermCaps {
-    \\            color_enabled: (idx & 1_usize) != 0_usize,
+    \\            color_depth: if (idx & 1_usize) != 0_usize => .Ansi16 else .None,
     \\            is_tty: false,
     \\            sync_output_2026: false,
     \\            width_cols: 80,
+    \\            ..
     \\        };
     \\
     \\        var diag_sw = SliceWriter.new(&mut render_buf);

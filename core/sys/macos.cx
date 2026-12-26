@@ -52,6 +52,27 @@ pub struct PosixWinsize {
     pub ws_ypixel: u16 = 0,
 }
 
+/| Darwin 64-bit terminal line-discipline descriptor (`struct termios`, exact `72` bytes on LP64 macOS).
+@repr(C, align: 8, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct DarwinTermios {
+    /| Input mode flags (`tcflag_t` = `u64` on 64-bit Darwin).
+    pub c_iflag: u64 = 0,
+    /| Output mode flags (`tcflag_t` = `u64`).
+    pub c_oflag: u64 = 0,
+    /| Control mode flags (`tcflag_t` = `u64`).
+    pub c_cflag: u64 = 0,
+    /| Local mode flags (`tcflag_t` = `u64`).
+    pub c_lflag: u64 = 0,
+    /| Control character array (`NCCS = 20`; `VMIN = 16`, `VTIME = 17`).
+    pub c_cc: [u8; 20] = [0; 20],
+    /| Explicit LP64 alignment padding before 8-byte `c_ispeed` (`offset 52..56`).
+    pub pad0: [u8; 4] = [0; 4],
+    /| Input baud rate (`speed_t` = `u64`).
+    pub c_ispeed: u64 = 0,
+    /| Output baud rate (`speed_t` = `u64`).
+    pub c_ospeed: u64 = 0,
+}
+
 /| Darwin 64-bit inode metadata record (`struct stat` / `struct stat64`, exact `144` bytes).
 @repr(C, align: 8)
 pub struct DarwinStat64 {
@@ -520,6 +541,75 @@ pub const SIGTERM: i32 = 15;
 /| Darwin `TIOCGWINSZ` `ioctl` request code querying `PosixWinsize` terminal dimensions (`0x4008_7468`).
 pub const TIOCGWINSZ: u64 = 0x4008_7468_u64;
 
+/| `tcsetattr` apply terminal attributes immediately (`0`).
+pub const TCSANOW: i32 = 0;
+
+/| `tcsetattr` apply terminal attributes after draining queued output (`1`).
+pub const TCSADRAIN: i32 = 1;
+
+/| `tcsetattr` drain output and discard pending unread input before applying (`2`).
+pub const TCSAFLUSH: i32 = 2;
+
+/| `DarwinTermios.c_cc` index for non-canonical minimum byte count (`16`).
+pub const VMIN: usize = 16;
+
+/| `DarwinTermios.c_cc` index for non-canonical read timeout in deciseconds (`17`).
+pub const VTIME: usize = 17;
+
+/| Darwin `termios` ignore `BREAK` condition on input (`0x0000_0001`).
+pub const IGNBRK: u64 = 0x0000_0001_u64;
+
+/| Darwin `termios` generate `SIGINT` on `BREAK` condition (`0x0000_0002`).
+pub const BRKINT: u64 = 0x0000_0002_u64;
+
+/| Darwin `termios` mark parity and framing errors (`0x0000_0008`).
+pub const PARMRK: u64 = 0x0000_0008_u64;
+
+/| Darwin `termios` enable input parity checking (`0x0000_0010`).
+pub const INPCK: u64 = 0x0000_0010_u64;
+
+/| Darwin `termios` strip eighth bit off input bytes (`0x0000_0020`).
+pub const ISTRIP: u64 = 0x0000_0020_u64;
+
+/| Darwin `termios` translate `NL` to `CR` on input (`0x0000_0040`).
+pub const INLCR: u64 = 0x0000_0040_u64;
+
+/| Darwin `termios` ignore carriage return on input (`0x0000_0080`).
+pub const IGNCR: u64 = 0x0000_0080_u64;
+
+/| Darwin `termios` translate carriage return to newline on input (`0x0000_0100`).
+pub const ICRNL: u64 = 0x0000_0100_u64;
+
+/| Darwin `termios` enable `XON`/`XOFF` flow control on output (`0x0000_0200`).
+pub const IXON: u64 = 0x0000_0200_u64;
+
+/| Darwin `termios` enable implementation-defined output post-processing (`0x0000_0001`).
+pub const OPOST: u64 = 0x0000_0001_u64;
+
+/| Darwin `termios` character-size bitmask in `c_cflag` (`0x0000_0300`).
+pub const CSIZE: u64 = 0x0000_0300_u64;
+
+/| Darwin `termios` 8-bit character size selector in `c_cflag` (`0x0000_0300`).
+pub const CS8: u64 = 0x0000_0300_u64;
+
+/| Darwin `termios` enable parity generation and detection (`0x0000_1000`).
+pub const PARENB: u64 = 0x0000_1000_u64;
+
+/| Darwin `termios` echo input characters back to terminal (`0x0000_0008`).
+pub const ECHO: u64 = 0x0000_0008_u64;
+
+/| Darwin `termios` echo `NL` even when `ECHO` is clear (`0x0000_0010`).
+pub const ECHONL: u64 = 0x0000_0010_u64;
+
+/| Darwin `termios` generate `SIGINT`/`SIGQUIT`/`SIGTSTP` on signal characters (`0x0000_0080`).
+pub const ISIG: u64 = 0x0000_0080_u64;
+
+/| Darwin `termios` enable line-buffered canonical input mode (`0x0000_0100`).
+pub const ICANON: u64 = 0x0000_0100_u64;
+
+/| Darwin `termios` enable implementation-defined input processing (`0x0000_0400`).
+pub const IEXTEN: u64 = 0x0000_0400_u64;
+
 /| Darwin `EPERM` operation not permitted (`1`).
 pub const EPERM: i32 = 1;
 
@@ -979,6 +1069,18 @@ pub extern "C" fn darwin_poll(fds_ptr: *mut PosixPollFd, nfds_count: u32, timeou
 @link(name: "isatty")
 pub extern "C" fn darwin_isatty(file_desc: i32): i32;
 
+/| Darwin `libSystem` `tcgetattr(file_desc, termios_out)` terminal attribute query prototype.
+@link(name: "tcgetattr")
+pub extern "C" fn darwin_tcgetattr(file_desc: i32, termios_out: *mut DarwinTermios): i32;
+
+/| Darwin `libSystem` `tcsetattr(file_desc, optional_actions, termios_ptr)` terminal attribute update prototype.
+@link(name: "tcsetattr")
+pub extern "C" fn darwin_tcsetattr(
+    file_desc: i32,
+    optional_actions: i32,
+    termios_ptr: *DarwinTermios,
+): i32;
+
 /| Darwin `x86_64` `stat$INODE64(path_ptr, stat_out)` `144`-byte metadata prototype.
 @cfg(target.arch == "x86_64") @link(name: "stat$INODE64")
 pub extern "C" fn darwin_stat(path_ptr: *u8, stat_out: *mut DarwinStat64): i32;
@@ -1329,4 +1431,11 @@ pub fn write_stderr(text: str): isize {
 @noinline @cold @no_alloc
 pub fn exit_process(status_code: i32): never {
     @sys_exit(status_code);
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        @size_of[DarwinTermios]() == 72_usize and @align_of[DarwinTermios]() == 8_usize,
+    );
 }

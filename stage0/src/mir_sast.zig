@@ -2303,10 +2303,12 @@ fn resolveMutableInterner(config: SastConfig) ?*StringInterner {
 const RAW_HOST_NONDETERMINISTIC_FFI_SET = std.StaticStringMap(void).initComptime(.{
     .{ "BCryptGenRandom", {} },
     .{ "CreateThread", {} },
+    .{ "GetDynamicTimeZoneInformation", {} },
     .{ "GetSystemTimeAsFileTime", {} },
     .{ "GetSystemTimePreciseAsFileTime", {} },
     .{ "GetTickCount", {} },
     .{ "GetTickCount64", {} },
+    .{ "GetTimeZoneInformationForYear", {} },
     .{ "QueryPerformanceCounter", {} },
     .{ "RtlGenRandom", {} },
     .{ "SystemFunction036", {} },
@@ -25007,8 +25009,8 @@ fn runPass3SummaryContractsAndSandbox(
                                     .edge_kind = .forwarded_cb_arg,
                                     .forwarded_arg_ordinal = @intCast(arg_i),
                                     .edge_effects_bits = ext_cb_sum.inferred_effects_bits,
-                                    .is_reify_only_non_fs =
-                                        ((ext_cb_sum.inferred_effects_bits & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0) and
+                                    .is_reify_only_non_fs = ((ext_cb_sum.inferred_effects_bits &
+                                        FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) != 0) and
                                         ((ext_cb_exec & FnRegionSummary.NON_FS_COMPTIME_FORBIDDEN_BITS) == 0),
                                     .is_reify_only_fs = ((ext_cb_sum.inferred_effects_bits & symbol_resolver.CapabilityBits.FS) != 0) and
                                         ((ext_cb_exec & symbol_resolver.CapabilityBits.FS) == 0),

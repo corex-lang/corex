@@ -198,6 +198,19 @@ struct StringSink {
     target: *mut String,
 }
 
+/| Zero-allocation `Display` adapter formatting singular or plural English nouns (`"1 byte"`, `"5 bytes"`).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct PluralDisplay {
+    /| Cardinality determining singular (`1`) vs. plural (`!= 1`) inflection.
+    pub count: usize,
+    /| Singular base noun written verbatim when `count == 1`.
+    pub singular: str,
+    /| Optional irregular plural override (`""` selects automatic regular inflection).
+    pub plural_form: str = "",
+    /| Emits `"<count> "` ahead of the inflected noun when `true`.
+    pub include_count: bool = true,
+}
+
 /| Zero-sized 128-bit SIMD string/UTF-8 dispatch marker (`x86_64` and `aarch64`).
 @cfg(target.arch == "x86_64" or target.arch == "aarch64") @derive(Copy)
 struct SimdStrOps {}
@@ -1316,7 +1329,7 @@ fn is_char_in_trim_set(set_text: str, target: char, /): bool {
 }
 
 // --------------- SIMD & Scalar Substring Search ---------------
-/| Returns `true` if `haystack[pos .. pos + needle.len()] == needle`.
+/| Returns `true` if `haystack[pos .. pos + needle_len] == needle`.
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
 fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usize, /): bool {
     var i: usize = 0;
@@ -1332,6 +1345,120 @@ fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usiz
         i +%= 1;
     }
     return true;
+}
+
+/| Folds ASCII uppercase `A..=Z` to lowercase `a..=z`, leaving all other UTF-8 bytes unchanged.
+fn fold_ascii_lower_byte(byte_val: u8, /): u8 =>
+    if byte_val >= b'A' and byte_val <= b'Z' => byte_val | 0x20_u8 else byte_val;
+
+/| Returns `true` if `haystack[pos .. pos + needle_len]` equals `needle` ignoring ASCII letter case.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn is_bytes_eq_ascii_case_at(
+    hay_ptr: *u8,
+    pos: usize,
+    needle_ptr: *u8,
+    needle_len: usize,
+    /,
+): bool {
+    var i = 0_usize;
+    while i < needle_len {
+        let lb: u8 = unsafe {
+            hay_ptr.add(pos +% i).read()
+        };
+        let rb: u8 = unsafe {
+            needle_ptr.add(i).read()
+        };
+        if lb != rb and fold_ascii_lower_byte(lb) != fold_ascii_lower_byte(rb) {
+            return false;
+        }
+        i +%= 1_usize;
+    }
+    return true;
+}
+
+/| Counts UTF-8 scalar codepoints (non-continuation lead bytes) inside `text`.
+fn count_utf8_scalars(text: str, /): usize {
+    var total = 0_usize;
+    for byte_val in text.as_bytes() {
+        if (byte_val & 0xC0_u8) != 0x80_u8 {
+            total +%= 1_usize;
+        }
+    }
+    return total;
+}
+
+/| Streams `fill_slice` repeated `repeat_count` times into `out`.
+fn write_plural_fill(
+    out: &mut FmtWriter,
+    fill_slice: &[u8],
+    repeat_count: usize,
+    /,
+): unit!FmtError {
+    var i = 0_usize;
+    while i < repeat_count {
+        out.write_bytes(fill_slice)?;
+        i += 1_usize;
+    }
+    return .Ok(());
+}
+
+/| Resolves `(noun_stem, noun_suffix)` for [PluralDisplay] with zero heap allocations.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn resolve_plural_stem_and_suffix(
+    count: usize,
+    singular: str,
+    plural_form: str,
+    /,
+): (str, str) {
+    if count == 1_usize {
+        return (singular, "");
+    }
+    if not plural_form.is_empty() {
+        return (plural_form, "");
+    }
+    let bytes: &[u8] = singular.as_bytes();
+    let n: usize = bytes.len();
+    if n == 0_usize {
+        return ("", "");
+    }
+    let last_lo: u8 = fold_ascii_lower_byte(bytes[n -% 1_usize]);
+    if last_lo == b'z'
+        and n >= 3_usize
+        and fold_ascii_lower_byte(bytes[n -% 2_usize]) == b'i'
+        and fold_ascii_lower_byte(bytes[n -% 3_usize]) == b'u' {
+        return (singular, "zes");
+    }
+    if last_lo == b's'
+        or last_lo == b'x'
+        or last_lo == b'z'
+        or (
+            n >= 2_usize
+                and last_lo == b'h'
+                and (
+                    fold_ascii_lower_byte(bytes[n -% 2_usize]) == b'c'
+                        or fold_ascii_lower_byte(bytes[n -% 2_usize]) == b's'
+                )
+        ) {
+        return (singular, "es");
+    }
+    if last_lo == b'y' and n >= 2_usize {
+        let prev_lo: u8 = fold_ascii_lower_byte(bytes[n -% 2_usize]);
+        let is_plain_vowel_y: bool = prev_lo == b'a'
+            or prev_lo == b'e'
+            or prev_lo == b'i'
+            or prev_lo == b'o'
+            or (
+                prev_lo == b'u'
+                    and not (n >= 3_usize and fold_ascii_lower_byte(bytes[n -% 3_usize]) == b'q')
+            );
+        if not is_plain_vowel_y {
+            let trimmed: str = unsafe {
+                @str_from_utf8_unchecked(@slice_from_raw_parts(singular.as_ptr(), n -% 1_usize))
+            };
+            return (trimmed, "ies");
+        }
+    }
+    return (singular, "s");
 }
 
 @cfg(target.arch == "x86_64" or target.arch == "aarch64")
@@ -3633,6 +3760,46 @@ impl String {
             ByteVec.from_raw_parts(heap.ptr, heap.len as usize, cap, heap.alloc)
         };
     }
+
+    /| Compares `self` and `other` for equality, optionally folding ASCII letter case (`A..=Z` == `a..=z`).
+    @no_alloc @no_panic @must_use
+    pub fn equals(&self, other: str, /, *, ignore_ascii_case: bool = false): bool =>
+        self.as_str().equals(other, ignore_ascii_case: ignore_ascii_case);
+
+    /| Returns `true` if `self` begins with `prefix`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn starts_with(&self, prefix: str, /, *, ignore_ascii_case: bool = false): bool =>
+        self.as_str().starts_with(prefix, ignore_ascii_case: ignore_ascii_case);
+
+    /| Returns `true` if `self` ends with `suffix`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn ends_with(&self, suffix: str, /, *, ignore_ascii_case: bool = false): bool =>
+        self.as_str().ends_with(suffix, ignore_ascii_case: ignore_ascii_case);
+
+    /| Strips `prefix` from the start of `self`, returning `.Some(rest)` or `.None`.
+    @no_alloc @no_panic @must_use
+    pub fn strip_prefix(&self, prefix: str, /, *, ignore_ascii_case: bool = false): str? =>
+        self.as_str().strip_prefix(prefix, ignore_ascii_case: ignore_ascii_case);
+
+    /| Strips `suffix` from the end of `self`, returning `.Some(head)` or `.None`.
+    @no_alloc @no_panic @must_use
+    pub fn strip_suffix(&self, suffix: str, /, *, ignore_ascii_case: bool = false): str? =>
+        self.as_str().strip_suffix(suffix, ignore_ascii_case: ignore_ascii_case);
+
+    /| Returns the first byte index of `needle` inside `self`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn find(&self, needle: str, /, *, ignore_ascii_case: bool = false): usize? =>
+        self.as_str().find(needle, ignore_ascii_case: ignore_ascii_case);
+
+    /| Returns `true` if `needle` occurs anywhere inside `self`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn contains(&self, needle: str, /, *, ignore_ascii_case: bool = false): bool =>
+        self.as_str().contains(needle, ignore_ascii_case: ignore_ascii_case);
+
+    /| Returns the last byte index of `needle` inside `self`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn rfind(&self, needle: str, /, *, ignore_ascii_case: bool = false): usize? =>
+        self.as_str().rfind(needle, ignore_ascii_case: ignore_ascii_case);
 }
 
 impl AutoDrop for String {
@@ -3814,32 +3981,52 @@ impl Debug for CowStr {
 
 // ------------------- Inherent str Slice API -------------------
 impl str {
+    /| Compares `self` and `other` for equality, optionally folding ASCII letter case (`A..=Z` == `a..=z`).
+    @no_alloc @no_panic @must_use
+    pub fn equals(self, other: str, /, *, ignore_ascii_case: bool = false): bool {
+        if not ignore_ascii_case {
+            return self == other;
+        }
+        let len: usize = self.len();
+        if len != other.len() {
+            return false;
+        }
+        return is_bytes_eq_ascii_case_at(self.as_ptr(), 0_usize, other.as_ptr(), len);
+    }
+
     /| Returns `true` if `self` begins with `prefix` (`self` passed by value as 16B `Copy` slice).
-    @inline @no_alloc @no_panic
-    pub fn starts_with(self, prefix: str, /): bool {
+    @no_alloc @no_panic @must_use
+    pub fn starts_with(self, prefix: str, /, *, ignore_ascii_case: bool = false): bool {
         let hay: &[u8] = self.as_bytes();
         let pre: &[u8] = prefix.as_bytes();
         if pre.len() > hay.len() {
             return false;
         }
-        return is_bytes_equal_at(hay.as_ptr(), 0, pre.as_ptr(), pre.len());
+        if not ignore_ascii_case {
+            return is_bytes_equal_at(hay.as_ptr(), 0_usize, pre.as_ptr(), pre.len());
+        }
+        return is_bytes_eq_ascii_case_at(hay.as_ptr(), 0_usize, pre.as_ptr(), pre.len());
     }
 
-    /| Returns `true` if `self` ends with `suffix`.
-    @inline @no_alloc @no_panic
-    pub fn ends_with(self, suffix: str, /): bool {
+    /| Returns `true` if `self` ends with `suffix`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn ends_with(self, suffix: str, /, *, ignore_ascii_case: bool = false): bool {
         let hay: &[u8] = self.as_bytes();
         let suf: &[u8] = suffix.as_bytes();
         if suf.len() > hay.len() {
             return false;
         }
-        return is_bytes_equal_at(hay.as_ptr(), hay.len() -% suf.len(), suf.as_ptr(), suf.len());
+        let off: usize = hay.len() -% suf.len();
+        if not ignore_ascii_case {
+            return is_bytes_equal_at(hay.as_ptr(), off, suf.as_ptr(), suf.len());
+        }
+        return is_bytes_eq_ascii_case_at(hay.as_ptr(), off, suf.as_ptr(), suf.len());
     }
 
     /| Strips `prefix` from the start of `self`, returning `.Some(rest)` or `.None`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn strip_prefix(self, prefix: str, /): str? {
-        if not self.starts_with(prefix) {
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn strip_prefix(self, prefix: str, /, *, ignore_ascii_case: bool = false): str? {
+        if not self.starts_with(prefix, ignore_ascii_case: ignore_ascii_case) {
             return .None;
         }
         let p_len: usize = prefix.len();
@@ -3854,9 +4041,9 @@ impl str {
     }
 
     /| Strips `suffix` from the end of `self`, returning `.Some(head)` or `.None`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn strip_suffix(self, suffix: str, /): str? {
-        if not self.ends_with(suffix) {
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn strip_suffix(self, suffix: str, /, *, ignore_ascii_case: bool = false): str? {
+        if not self.ends_with(suffix, ignore_ascii_case: ignore_ascii_case) {
             return .None;
         }
         let keep_len: usize = self.len() -% suffix.len();
@@ -3868,25 +4055,69 @@ impl str {
     }
 
     /| Returns the first byte index of `needle` inside `self` (16-byte SIMD filter + scalar tail), or `.None`.
-    @no_alloc @no_panic
-    pub fn find(self, needle: str, /): usize? {
-        return (ActiveStrOps {}).find_bytes(self.as_bytes(), needle.as_bytes());
-    }
-
-    /| Returns `true` if `needle` occurs anywhere inside `self`.
-    @inline @no_alloc @no_panic
-    pub fn contains(self, needle: str, /): bool {
-        return self.find(needle) is .Some(_);
-    }
-
-    /| Returns the last byte index of `needle` inside `self`, or `.None`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn rfind(self, needle: str, /): usize? {
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn find(self, needle: str, /, *, ignore_ascii_case: bool = false): usize? {
+        if not ignore_ascii_case {
+            return (ActiveStrOps {}).find_bytes(self.as_bytes(), needle.as_bytes());
+        }
         let hay: &[u8] = self.as_bytes();
         let ndl: &[u8] = needle.as_bytes();
         let n_len: usize = ndl.len();
         let h_len: usize = hay.len();
-        if n_len == 0 {
+        if n_len == 0_usize {
+            return .Some(0_usize);
+        }
+        if n_len > h_len {
+            return .None;
+        }
+        let hay_ptr: *u8 = hay.as_ptr();
+        let ndl_ptr: *u8 = ndl.as_ptr();
+        let first_lo: u8 = fold_ascii_lower_byte(ndl[0_usize]);
+        let last_off: usize = n_len -% 1_usize;
+        let last_lo: u8 = fold_ascii_lower_byte(ndl[last_off]);
+        let limit: usize = h_len -% n_len;
+        var pos = 0_usize;
+        while pos <= limit {
+            let cur_first: u8 = unsafe {
+                hay_ptr.add(pos).read()
+            };
+            let cur_last: u8 = unsafe {
+                hay_ptr.add(pos +% last_off).read()
+            };
+            if fold_ascii_lower_byte(cur_first) == first_lo
+                and fold_ascii_lower_byte(cur_last) == last_lo
+                and (
+                    n_len <= 2_usize
+                        or is_bytes_eq_ascii_case_at(
+                            hay_ptr,
+                            pos +% 1_usize,
+                            unsafe {
+                                ndl_ptr.add(1_usize)
+                            },
+                            n_len -% 2_usize,
+                        )
+                ) {
+                return .Some(pos);
+            }
+            pos +%= 1_usize;
+        }
+        return .None;
+    }
+
+    /| Returns `true` if `needle` occurs anywhere inside `self`, optionally ignoring ASCII letter case.
+    @no_alloc @no_panic @must_use
+    pub fn contains(self, needle: str, /, *, ignore_ascii_case: bool = false): bool {
+        return self.find(needle, ignore_ascii_case: ignore_ascii_case) is .Some(_);
+    }
+
+    /| Returns the last byte index of `needle` inside `self`, or `.None`.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn rfind(self, needle: str, /, *, ignore_ascii_case: bool = false): usize? {
+        let hay: &[u8] = self.as_bytes();
+        let ndl: &[u8] = needle.as_bytes();
+        let n_len: usize = ndl.len();
+        let h_len: usize = hay.len();
+        if n_len == 0_usize {
             return .Some(h_len);
         }
         if n_len > h_len {
@@ -3894,64 +4125,67 @@ impl str {
         }
         let hay_ptr: *u8 = hay.as_ptr();
         let ndl_ptr: *u8 = ndl.as_ptr();
-        let first_b: u8 = ndl[0];
-        let last_off: usize = n_len -% 1;
-        let last_b: u8 = ndl[last_off];
-        var pos: usize = h_len -% n_len +% 1;
-        while pos > 0 {
-            pos -%= 1;
-            if unsafe {
-                hay_ptr.add(pos).read()
-            }
-                == first_b
-                and unsafe {
-                    hay_ptr.add(pos +% last_off).read()
+        if not ignore_ascii_case {
+            let first_b: u8 = ndl[0];
+            let last_off: usize = n_len -% 1;
+            let last_b: u8 = ndl[last_off];
+            var pos: usize = h_len -% n_len +% 1;
+            while pos > 0 {
+                pos -%= 1;
+                if unsafe {
+                    hay_ptr.add(pos).read()
                 }
-                    == last_b
+                    == first_b
+                    and unsafe {
+                        hay_ptr.add(pos +% last_off).read()
+                    }
+                        == last_b
+                    and (
+                        n_len <= 2
+                            or is_bytes_equal_at(
+                                hay_ptr,
+                                pos +% 1,
+                                unsafe {
+                                    ndl_ptr.add(1_usize)
+                                },
+                                n_len -% 2,
+                            )
+                    ) {
+                    return .Some(pos);
+                }
+            }
+            return .None;
+        }
+
+        let first_lo: u8 = fold_ascii_lower_byte(ndl[0_usize]);
+        let last_off: usize = n_len -% 1_usize;
+        let last_lo: u8 = fold_ascii_lower_byte(ndl[last_off]);
+        var pos: usize = h_len -% n_len +% 1_usize;
+        while pos > 0_usize {
+            pos -%= 1_usize;
+            let cur_first: u8 = unsafe {
+                hay_ptr.add(pos).read()
+            };
+            let cur_last: u8 = unsafe {
+                hay_ptr.add(pos +% last_off).read()
+            };
+            if fold_ascii_lower_byte(cur_first) == first_lo
+                and fold_ascii_lower_byte(cur_last) == last_lo
                 and (
-                    n_len <= 2
-                        or is_bytes_equal_at(
+                    n_len <= 2_usize
+                        or is_bytes_eq_ascii_case_at(
                             hay_ptr,
-                            pos +% 1,
+                            pos +% 1_usize,
                             unsafe {
                                 ndl_ptr.add(1_usize)
                             },
-                            n_len -% 2,
+                            n_len -% 2_usize,
                         )
                 ) {
                 return .Some(pos);
             }
         }
         return .None;
-    }
-
-    /| Compares `self` and `other` for ASCII case-insensitive equality (`A..Z` == `a..z`).
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn eq_ascii_ignore_case(self, other: str, /): bool {
-        let len: usize = self.len();
-        if len != other.len() {
-            return false;
-        }
-        let lhs_ptr: *u8 = self.as_ptr();
-        let rhs_ptr: *u8 = other.as_ptr();
-        var i: usize = 0;
-        while i < len {
-            let lb: u8 = unsafe {
-                lhs_ptr.add(i).read()
-            };
-            let rb: u8 = unsafe {
-                rhs_ptr.add(i).read()
-            };
-            if lb != rb {
-                let lb_lo: u8 = if lb >= b'A' and lb <= b'Z' => lb | 0x20_u8 else lb;
-                let rb_lo: u8 = if rb >= b'A' and rb <= b'Z' => rb | 0x20_u8 else rb;
-                if lb_lo != rb_lo {
-                    return false;
-                }
-            }
-            i +%= 1;
-        }
-        return true;
     }
 
     /| Returns `true` if every byte in `self` is `< 0x80` (`8`-byte `u64` `0x8080…` SWAR scan).
@@ -4946,4 +5180,186 @@ pub fn format_into(buf: &mut [u8], args: FmtArgs, /): str!FmtError {
             @str_from_utf8_unchecked(written)
         },
     );
+}
+
+/| Constructs a zero-allocation [PluralDisplay] formatting `singular` in singular (`count == 1`) or plural (`count != 1`).
+@no_alloc @no_panic @must_use
+pub fn plural(
+    count: usize,
+    singular: str,
+    /,
+    plural_form: str = "",
+    *,
+    include_count: bool = true,
+): PluralDisplay => PluralDisplay {
+    count,
+    singular,
+    plural_form,
+    include_count,
+};
+
+impl Display for PluralDisplay {
+    /| Formats `[<count> ]<inflected_noun>` with zero heap allocations, applying `spec` alignment across the full output.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let (stem_str, suffix_str) = resolve_plural_stem_and_suffix(
+            self.count,
+            self.singular,
+            self.plural_form,
+        );
+        let has_noun: bool = not stem_str.is_empty() or not suffix_str.is_empty();
+        var num_buf: [u8; 24] = [0_u8; 24];
+        var num_str = "";
+        var sep_str = "";
+        if self.include_count {
+            num_str = format_int(&mut num_buf, self.count)?;
+            if has_noun {
+                sep_str = " ";
+            }
+        }
+
+        let min_width: usize = match spec.width() {
+            .Some(width_u16) => width_u16 as usize,
+            .None => {
+                if not num_str.is_empty() {
+                    out.write_str(num_str)?;
+                    out.write_str(sep_str)?;
+                }
+                if not stem_str.is_empty() {
+                    out.write_str(stem_str)?;
+                }
+                if not suffix_str.is_empty() {
+                    out.write_str(suffix_str)?;
+                }
+                return .Ok(());
+            },
+        };
+
+        let cp_total: usize = num_str.len()
+            +| sep_str.len()
+            +| count_utf8_scalars(stem_str)
+            +| suffix_str.len();
+        if cp_total >= min_width {
+            if not num_str.is_empty() {
+                out.write_str(num_str)?;
+                out.write_str(sep_str)?;
+            }
+            if not stem_str.is_empty() {
+                out.write_str(stem_str)?;
+            }
+            if not suffix_str.is_empty() {
+                out.write_str(suffix_str)?;
+            }
+            return .Ok(());
+        }
+
+        let pad_total: usize = min_width -% cp_total;
+        var fill_buf: [u8; 4] = [0_u8; 4];
+        let fill_len: usize = encode_utf8_char(spec.fill_char(), &mut fill_buf);
+        let fill_slice: &[u8] = fill_buf.get_range(0_usize, fill_len) orelse b"";
+
+        return match spec.align_mode() {
+            .Left => {
+                if not num_str.is_empty() {
+                    out.write_str(num_str)?;
+                    out.write_str(sep_str)?;
+                }
+                if not stem_str.is_empty() {
+                    out.write_str(stem_str)?;
+                }
+                if not suffix_str.is_empty() {
+                    out.write_str(suffix_str)?;
+                }
+                write_plural_fill(out, fill_slice, pad_total)
+            },
+            .Center => {
+                let left_pad: usize = pad_total / 2_usize;
+                write_plural_fill(out, fill_slice, left_pad)?;
+                if not num_str.is_empty() {
+                    out.write_str(num_str)?;
+                    out.write_str(sep_str)?;
+                }
+                if not stem_str.is_empty() {
+                    out.write_str(stem_str)?;
+                }
+                if not suffix_str.is_empty() {
+                    out.write_str(suffix_str)?;
+                }
+                write_plural_fill(out, fill_slice, pad_total -% left_pad)
+            },
+            _ => {
+                write_plural_fill(out, fill_slice, pad_total)?;
+                if not num_str.is_empty() {
+                    out.write_str(num_str)?;
+                    out.write_str(sep_str)?;
+                }
+                if not stem_str.is_empty() {
+                    out.write_str(stem_str)?;
+                }
+                if not suffix_str.is_empty() {
+                    out.write_str(suffix_str)?;
+                }
+                .Ok(())
+            },
+        };
+    }
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+test "str.plural morphology, irregular override, include_count, and whole-output FmtSpec alignment" {
+    var scratch: [u8; 96] = [0_u8; 96];
+    cx.mem.enable_alloc_telemetry();
+    cx.mem.reset_alloc_telemetry();
+
+    assert((format_into(&mut scratch, f"{plural(1, "byte")}") catch "") == "1 byte");
+    assert((format_into(&mut scratch, f"{plural(0, "byte")}") catch "") == "0 bytes");
+    assert((format_into(&mut scratch, f"{plural(5, "byte")}") catch "") == "5 bytes");
+    assert((format_into(&mut scratch, f"{plural(2, "quiz")}") catch "") == "2 quizzes");
+    assert((format_into(&mut scratch, f"{plural(3, "buzz")}") catch "") == "3 buzzes");
+    assert((format_into(&mut scratch, f"{plural(4, "pass")}") catch "") == "4 passes");
+    assert((format_into(&mut scratch, f"{plural(2, "match")}") catch "") == "2 matches");
+    assert((format_into(&mut scratch, f"{plural(2, "entry")}") catch "") == "2 entries");
+    assert((format_into(&mut scratch, f"{plural(2, "query")}") catch "") == "2 queries");
+    assert((format_into(&mut scratch, f"{plural(2, "soliloquy")}") catch "") == "2 soliloquies");
+    assert((format_into(&mut scratch, f"{plural(2, "day")}") catch "") == "2 days");
+    assert((format_into(&mut scratch, f"{plural(2, "child", "children")}") catch "") == "2 children");
+    assert(
+        (format_into(&mut scratch, f"{plural(2, "entry", include_count: false)}") catch "")
+            == "entries",
+    );
+    assert((format_into(&mut scratch, f"{plural(5, "byte"):>10}") catch "") == "   5 bytes");
+    assert((format_into(&mut scratch, f"{plural(5, "byte"):<10}") catch "") == "5 bytes   ");
+    assert((format_into(&mut scratch, f"{plural(5, "byte"):^11}") catch "") == "  5 bytes  ");
+    assert((format_into(&mut scratch, f"{plural(0, "")}") catch "") == "0");
+    assert((format_into(&mut scratch, f"{plural(1, "")}") catch "") == "1");
+
+    let snap = cx.mem.snapshot_alloc_telemetry();
+    cx.mem.disable_alloc_telemetry();
+    assert(snap.alloc_seq == 0_u64);
+}
+
+test "str and String ignore_ascii_case consolidation across all 8 comparison and search methods" {
+    let sample = "CoreX-λ-Engine-corex";
+    assert(sample.equals("corex-λ-engine-COREX", ignore_ascii_case: true));
+    assert(not sample.equals("corex-λ-engine-COREX"));
+    assert(sample.starts_with("corEX-λ", ignore_ascii_case: true));
+    assert(not sample.starts_with("corEX-λ"));
+    assert(sample.ends_with("-COREX", ignore_ascii_case: true));
+    assert(not sample.ends_with("-COREX"));
+    assert(sample.strip_prefix("COREX-λ-", ignore_ascii_case: true) == .Some("Engine-corex"));
+    assert(sample.strip_suffix("-COREX", ignore_ascii_case: true) == .Some("CoreX-λ-Engine"));
+    assert(sample.contains("engine", ignore_ascii_case: true));
+    assert(not sample.contains("engine"));
+    assert(sample.find("COREX", ignore_ascii_case: true) == .Some(0_usize));
+    assert(sample.rfind("COREX", ignore_ascii_case: true) == .Some(16_usize));
+
+    let owned = String.from_str(sample);
+    assert(owned.equals("COREX-λ-ENGINE-COREX", ignore_ascii_case: true));
+    assert(owned.starts_with("corex", ignore_ascii_case: true));
+    assert(owned.ends_with("COREX", ignore_ascii_case: true));
+    assert(owned.strip_prefix("corex-λ-", ignore_ascii_case: true) == .Some("Engine-corex"));
+    assert(owned.strip_suffix("-COREX", ignore_ascii_case: true) == .Some("CoreX-λ-Engine"));
+    assert(owned.contains("ENGINE", ignore_ascii_case: true));
+    assert(owned.find("engine", ignore_ascii_case: true) == .Some(9_usize));
+    assert(owned.rfind("COREX", ignore_ascii_case: true) == .Some(16_usize));
 }

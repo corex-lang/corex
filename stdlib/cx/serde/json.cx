@@ -2274,7 +2274,7 @@ fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
 
 // ----------------- LSP Header Parsing Helpers -----------------
 /| Case-insensitive ASCII slice equality (`used for Content-Length header matching`).
-fn eq_ascii_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
+fn is_ascii_bytes_case_equal(lhs: &[u8], rhs: &[u8], /): bool {
     if lhs.len() != rhs.len() {
         return false;
     }
@@ -2401,7 +2401,7 @@ fn make_json_de_vtable(): DeserializerVTable {
     };
 }
 
-/| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, `to_string`, `to_string_pretty`).
+/| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, and `to_string`).
 @std_cap_boundary(clears: [unsafe_op])
 fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeError {
     var vec_buf = Vec[u8].with_capacity(128_usize);
@@ -2979,19 +2979,31 @@ pub fn to_writer[T: Serialize](
     return .Ok(());
 }
 
-/| Serializes `val` (`&T`) as compact JSON bytes inside `arena`.
-pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /): (&[u8])!SerdeError {
-    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, false)?;
+/| Serializes `val` (`&T`) as compact or 2-space pretty-printed JSON bytes inside `arena`.
+pub fn to_slice[T: Serialize](
+    arena: &mut Arena,
+    val: &T,
+    /,
+    *,
+    pretty: bool = false,
+): (&[u8])!SerdeError {
+    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, pretty)?;
     if vec_buf.is_empty() {
         return .Ok(b"");
     }
     return .Ok(arena.dupe[u8](vec_buf.as_slice()));
 }
 
-/| Serializes `val` (`&T`) as a compact UTF-8 JSON `str` inside `arena`.
+/| Serializes `val` (`&T`) as a compact or 2-space pretty-printed UTF-8 JSON `str` inside `arena`.
 @std_cap_boundary(clears: [unsafe_op])
-pub fn to_str[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
-    let bytes: &[u8] = to_slice[T](arena, val)?;
+pub fn to_str[T: Serialize](
+    arena: &mut Arena,
+    val: &T,
+    /,
+    *,
+    pretty: bool = false,
+): str!SerdeError {
+    let bytes: &[u8] = to_slice[T](arena, val, pretty: pretty)?;
     return .Ok(
         unsafe {
             @str_from_utf8_unchecked(bytes)
@@ -2999,18 +3011,9 @@ pub fn to_str[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
     );
 }
 
-/| Serializes `val` (`&T`) into an owned compact JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
-pub fn to_string[T: Serialize](val: &T, /): String!SerdeError {
-    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, false)?;
-    let out_str: String = String.from_utf8(own vec_buf) catch {
-        return .Err(SerdeError { kind: .InvalidUtf8, .. });
-    };
-    return .Ok(own out_str);
-}
-
-/| Serializes `val` (`&T`) into an owned 2-space pretty-printed JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
-pub fn to_string_pretty[T: Serialize](val: &T, /): String!SerdeError {
-    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, true)?;
+/| Serializes `val` (`&T`) into an owned JSON `String` (`pretty: true` enables 2-space indentation; `O(1)` buffer transfer when `> 23` bytes).
+pub fn to_string[T: Serialize](val: &T, /, *, pretty: bool = false): String!SerdeError {
+    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, pretty)?;
     let out_str: String = String.from_utf8(own vec_buf) catch {
         return .Err(SerdeError { kind: .InvalidUtf8, .. });
     };
@@ -3102,7 +3105,7 @@ pub fn read_lsp_frame(
         };
         let val_trimmed: &[u8] = trim_ascii_hws(val_raw);
 
-        if eq_ascii_ignore_case(name_bytes, b"Content-Length") {
+        if is_ascii_bytes_case_equal(name_bytes, b"Content-Length") {
             if val_trimmed.is_empty() or content_length is .Some(_) {
                 return .Err(.MalformedHeader);
             }

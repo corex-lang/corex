@@ -1,0 +1,1479 @@
+/# Perceptual Color Science, APCA/WCAG Contrast, and Palette Quantization (`cx.color`)
+/#
+/# Provides 4-byte wire-safe sRGB `Color` (`FromBytes` and `IntoBytes`), cylindrical `Hsla`,
+/# Björn Ottosson's perceptual `Oklab` and `Oklch` spaces, multi-stop gradient sampling,
+/# APCA (`0.0.98G-4g`) and WCAG 2.1 contrast psychophysics, and `0 B`-LUT Redmean quantization.
+/#
+/# Tier-1 `PURE` standard library module (`use ./math;` only) with zero heap allocations,
+/# zero panics across runtime APIs, and deterministic 4-tier floating-point parity (`STD-08`).
+
+use ./math;
+
+// ---------------------------------------- TYPES ----------------------------------------
+// ------------------- Color Spaces & Errors --------------------
+/| Named 4-bit ANSI-16 terminal palette indices (`0..=7` standard, `8..=15` bright).
+@derive(Copy, Equatable, Comparable, Hash, Clone, Debug)
+pub enum Ansi16: u8 {
+    /| Standard ANSI black (`0`, `SGR 30` / `40`).
+    Black = 0,
+    /| Standard ANSI red (`1`, `SGR 31` / `41`).
+    Red = 1,
+    /| Standard ANSI green (`2`, `SGR 32` / `42`).
+    Green = 2,
+    /| Standard ANSI yellow (`3`, `SGR 33` / `43`).
+    Yellow = 3,
+    /| Standard ANSI blue (`4`, `SGR 34` / `44`).
+    Blue = 4,
+    /| Standard ANSI magenta (`5`, `SGR 35` / `45`).
+    Magenta = 5,
+    /| Standard ANSI cyan (`6`, `SGR 36` / `46`).
+    Cyan = 6,
+    /| Standard ANSI white / light gray (`7`, `SGR 37` / `47`).
+    White = 7,
+    /| Bright ANSI black / dark gray (`8`, `SGR 90` / `100`).
+    BrightBlack = 8,
+    /| Bright ANSI red (`9`, `SGR 91` / `101`).
+    BrightRed = 9,
+    /| Bright ANSI green (`10`, `SGR 92` / `102`).
+    BrightGreen = 10,
+    /| Bright ANSI yellow (`11`, `SGR 93` / `103`).
+    BrightYellow = 11,
+    /| Bright ANSI blue (`12`, `SGR 94` / `104`).
+    BrightBlue = 12,
+    /| Bright ANSI magenta (`13`, `SGR 95` / `105`).
+    BrightMagenta = 13,
+    /| Bright ANSI cyan (`14`, `SGR 96` / `106`).
+    BrightCyan = 14,
+    /| Bright ANSI white (`15`, `SGR 97` / `107`).
+    BrightWhite = 15,
+}
+
+/| Exact 4-byte (`align 4`) 8-bit-per-channel sRGB + straight-alpha color (`FromBytes` and `IntoBytes`).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug)
+pub struct Color {
+    /| Red channel in `0..=255`.
+    pub red: u8,
+    /| Green channel in `0..=255`.
+    pub green: u8,
+    /| Blue channel in `0..=255`.
+    pub blue: u8,
+    /| Straight alpha channel in `0..=255` (`255` = fully opaque).
+    pub alpha: u8 = 255_u8,
+}
+
+/| 16-byte cylindrical HSL + straight-alpha color (`hue` in `[0.0, 360.0)`, `sat`/`light`/`alpha` in `[0.0, 1.0]`).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct Hsla {
+    /| Hue angle in degrees (`[0.0, 360.0)`).
+    pub hue: f32,
+    /| Cylindrical saturation fraction (`[0.0, 1.0]`).
+    pub sat: f32,
+    /| Cylindrical lightness fraction (`[0.0, 1.0]`).
+    pub light: f32,
+    /| Straight alpha fraction (`[0.0, 1.0]`).
+    pub alpha: f32 = 1.0_f32,
+}
+
+/| 16-byte Björn Ottosson Cartesian Oklab perceptual opponent color (`D65` standard whitepoint).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct Oklab {
+    /| Perceived lightness (`0.0` pure black to `1.0` reference white).
+    pub lightness: f32,
+    /| Green (`< 0.0`) to red (`> 0.0`) opponent axis (typically `-0.4..=0.4`).
+    pub lab_a: f32,
+    /| Blue (`< 0.0`) to yellow (`> 0.0`) opponent axis (typically `-0.4..=0.4`).
+    pub lab_b: f32,
+    /| Straight alpha fraction (`[0.0, 1.0]`).
+    pub alpha: f32 = 1.0_f32,
+}
+
+/| 16-byte polar Oklch perceptual color (`lightness`, `chroma`, `hue` degrees, `alpha`).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct Oklch {
+    /| Perceived lightness (`[0.0, 1.0]`).
+    pub lightness: f32,
+    /| Chromatic intensity (`>= 0.0`, typically `0.0..=0.37` inside sRGB gamut).
+    pub chroma: f32,
+    /| Perceptual hue angle in degrees (`[0.0, 360.0)`).
+    pub hue: f32,
+    /| Straight alpha fraction (`[0.0, 1.0]`).
+    pub alpha: f32 = 1.0_f32,
+}
+
+/| Interpolation coordinate space for [Color.blend] and [sample_gradient].
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum ColorSpace: u8 {
+    /| Perceptually uniform Cartesian Oklab (default; linear perceived lightness).
+    Oklab = 0,
+    /| Polar Oklch shortest-arc hue traversal (preserves vibrant midpoint chroma).
+    Oklch = 1,
+    /| Polar Oklch longest-arc hue traversal (chromatic endpoints only).
+    OklchLong = 2,
+    /| Gamma-expanded physical linear-light sRGB.
+    LinearRgb = 3,
+    /| Direct gamma-encoded 8-bit sRGB channel interpolation.
+    Srgb = 4,
+    /| Cylindrical HSL shortest-arc hue traversal.
+    Hsl = 5,
+    /| Cylindrical HSL longest-arc hue traversal (chromatic endpoints only).
+    HslLong = 6,
+}
+
+/| Psychophysical text contrast model for [Color.readable_text_on] and [Color.ensure_contrast].
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum ContrastMethod: u8 {
+    /| Accessible Perceptual Contrast Algorithm (`apca-w3` `0.0.98G-4g`, polarity-aware signed `Lc`).
+    Apca = 0,
+    /| W3C WCAG 2.1 symmetric relative-luminance ratio (`1.0..=21.0`).
+    Wcag21 = 1,
+}
+
+/| Normalized 8-byte color stop pairing a [Color] with a `[0.0, 1.0]` gradient coordinate.
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct GradientStop {
+    /| Stop color sampled at `position`.
+    pub color: Color,
+    /| Normalized stop coordinate in `[0.0, 1.0]`.
+    pub position: f32,
+}
+
+/| Failure reason returned when parsing an untrusted CSS or CLI hex color string via [Color.parse_hex].
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum HexColorError: u8 {
+    /| Trimmed hex payload length after optional `#` or `0x`/`0X` was not `3`, `4`, `6`, or `8` bytes (`1`).
+    InvalidLength = 1,
+    /| Payload contained a byte outside `0..=9`, `a..=f`, `A..=F` (`2`).
+    InvalidHexDigit = 2,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+// ------------------ Lookup Tables & Palettes ------------------
+/| Precomputed IEC 61966-2-1 gamma-expansion table mapping 8-bit sRGB (`0..=255`) to linear `[0.0, 1.0]`.
+const SRGB_TO_LINEAR_LUT: [f32; 256] = comptime build_srgb_linear_lut();
+
+/| Modern reference sRGB triples for the 16 named 4-bit ANSI colors (`48 B` `.rodata`).
+const ANSI16_RGB_PALETTE: [(u8, u8, u8); 16] = [
+    (0_u8, 0_u8, 0_u8),
+    (205_u8, 49_u8, 49_u8),
+    (13_u8, 188_u8, 121_u8),
+    (229_u8, 229_u8, 16_u8),
+    (36_u8, 114_u8, 200_u8),
+    (188_u8, 63_u8, 188_u8),
+    (17_u8, 168_u8, 205_u8),
+    (229_u8, 229_u8, 229_u8),
+    (102_u8, 102_u8, 102_u8),
+    (241_u8, 76_u8, 76_u8),
+    (35_u8, 209_u8, 139_u8),
+    (245_u8, 245_u8, 67_u8),
+    (59_u8, 142_u8, 234_u8),
+    (214_u8, 112_u8, 214_u8),
+    (41_u8, 184_u8, 219_u8),
+    (255_u8, 255_u8, 255_u8),
+];
+
+/| Channel intensity steps of the `6x6x6` `xterm-256` color cube (`16..=231`, `6 B` `.rodata`).
+const XTERM_CUBE_STEPS: [u8; 6] = [0_u8, 95_u8, 135_u8, 175_u8, 215_u8, 255_u8];
+
+/| Uppercase hexadecimal ASCII digit table used by [Color] `Display` formatting (`16 B` `.rodata`).
+const UPPER_HEX_DIGITS: [u8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+    b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+];
+
+/| Threshold below which Oklch chroma or HSL saturation is treated as achromatic (`1.0e-5`).
+const ACHROMATIC_EPSILON: f32 = 1.0e-5_f32;
+
+// -------------------------------------- INTERNALS --------------------------------------
+// --------------- Gamma, Hue & Contrast Helpers ----------------
+/| Builds the 256-entry IEC 61966-2-1 sRGB-to-linear `f32` lookup table at compile time.
+comptime fn build_srgb_linear_lut(): [f32; 256] {
+    var table: [f32; 256] = [0.0_f32; 256];
+    var idx = 0_usize;
+    while idx < 256_usize {
+        let norm: f64 = (idx as% f64) / 255.0;
+        let lin64: f64 = if norm <= 0.04045 => norm / 12.92
+            else math.powf((norm + 0.055) / 1.055, 2.4);
+        table[idx] = lin64 as% f32;
+        idx += 1_usize;
+    }
+    return table;
+}
+
+/| Looks up the linear-light `f32` intensity for an 8-bit sRGB channel byte.
+fn srgb_u8_to_linear(channel: u8, /): f32 =>
+    SRGB_TO_LINEAR_LUT[(channel as usize) & 0xFF_usize];
+
+/| Compresses a linear-light sRGB channel in `[0.0, 1.0]` to an 8-bit sRGB byte, guarding `NaN` and gamut undershoot.
+fn linear_to_srgb_u8(lin_val: f32, /): u8 {
+    if not (lin_val > 0.0_f32) {
+        return 0_u8;
+    } else if lin_val >= 1.0_f32 {
+        return 255_u8;
+    }
+    let encoded: f32 = if lin_val <= 0.0031308_f32 => lin_val * 12.92_f32
+        else 1.055_f32 * math.powf(lin_val, 1.0_f32 / 2.4_f32) - 0.055_f32;
+    return math.clamp(encoded * 255.0_f32 + 0.5_f32, 0.0_f32, 255.0_f32) as| u8;
+}
+
+/| Quantizes a normalized `[0.0, 1.0]` floating-point channel to `0..=255` (`NaN` maps to `0`).
+fn unit_f32_to_u8(val: f32, /): u8 {
+    if not (val > 0.0_f32) {
+        return 0_u8;
+    } else if val >= 1.0_f32 {
+        return 255_u8;
+    }
+    return math.clamp(val * 255.0_f32 + 0.5_f32, 0.0_f32, 255.0_f32) as| u8;
+}
+
+/| Clamps `ratio` into `[0.0, 1.0]`, mapping `NaN` deterministically to `0.0`.
+fn clamp_unit_f32(ratio: f32, /): f32 {
+    if not (ratio > 0.0_f32) {
+        return 0.0_f32;
+    } else if ratio >= 1.0_f32 {
+        return 1.0_f32;
+    }
+    return ratio;
+}
+
+/| Normalizes any finite hue angle in degrees into `[0.0, 360.0)` (`0.0` for non-finite inputs).
+fn wrap_hue_360(degrees: f32, /): f32 {
+    if not math.is_finite(degrees) {
+        return 0.0_f32;
+    }
+    let wrapped: f32 = degrees - math.floor(degrees / 360.0_f32) * 360.0_f32;
+    if not (wrapped > 0.0_f32) or wrapped >= 360.0_f32 {
+        return 0.0_f32;
+    }
+    return wrapped;
+}
+
+/| Computes shortest-arc or longest-arc hue delta in degrees, suppressing 360-degree spins on achromatic endpoints.
+fn polar_hue_delta(h1: f32, h2: f32, both_chromatic: bool, long_arc: bool, /): f32 {
+    if not both_chromatic {
+        return 0.0_f32;
+    }
+    var delta_h: f32 = h2 - h1;
+    if not long_arc {
+        if delta_h > 180.0_f32 {
+            delta_h -= 360.0_f32;
+        } else if delta_h < -180.0_f32 {
+            delta_h += 360.0_f32;
+        }
+    } else if delta_h > 0.0_f32 and delta_h < 180.0_f32 {
+        delta_h -= 360.0_f32;
+    } else if delta_h > -180.0_f32 and delta_h <= 0.0_f32 {
+        delta_h += 360.0_f32;
+    }
+    return delta_h;
+}
+
+/| Decodes a single ASCII hexadecimal nibble (`0..=15`), or returns `.None` on invalid bytes.
+fn decode_hex_nibble(byte_val: u8, /): u8? {
+    if byte_val >= b'0' and byte_val <= b'9' {
+        return .Some(byte_val -% b'0');
+    } else if byte_val >= b'a' and byte_val <= b'f' {
+        return .Some((byte_val -% b'a') +% 10_u8);
+    } else if byte_val >= b'A' and byte_val <= b'F' {
+        return .Some((byte_val -% b'A') +% 10_u8);
+    }
+    return .None;
+}
+
+/| Maps an 8-bit sRGB channel to its nearest `6x6x6` `xterm-256` cube step index (`0..=5`).
+fn cube_step_index(channel: u8, /): usize {
+    if channel < 48_u8 {
+        return 0_usize;
+    } else if channel < 115_u8 {
+        return 1_usize;
+    } else if channel < 155_u8 {
+        return 2_usize;
+    } else if channel < 195_u8 {
+        return 3_usize;
+    } else if channel < 235_u8 {
+        return 4_usize;
+    }
+    return 5_usize;
+}
+
+/| Computes integer Redmean perceptual squared distance between two 24-bit sRGB colors (`max = 584,970 << u32.MAX`).
+fn redmean_dist_sq(
+    red1: u8,
+    green1: u8,
+    blue1: u8,
+    red2: u8,
+    green2: u8,
+    blue2: u8,
+    /,
+): u32 {
+    let r_mean: i32 = ((red1 as i32) +% (red2 as i32)) >> 1_i32;
+    let delta_r: i32 = (red1 as i32) -% (red2 as i32);
+    let delta_g: i32 = (green1 as i32) -% (green2 as i32);
+    let delta_b: i32 = (blue1 as i32) -% (blue2 as i32);
+    let term_r: i32 = ((512_i32 +% r_mean) *% delta_r *% delta_r) >> 8_i32;
+    let term_g: i32 = 4_i32 *% delta_g *% delta_g;
+    let term_b: i32 = ((767_i32 -% r_mean) *% delta_b *% delta_b) >> 8_i32;
+    return (term_r +% term_g +% term_b) as% u32;
+}
+
+/| Computes APCA `0.0.98G-4g` screen luminance `Y` using piecewise `2.4` power-law expansion (`apca-w3`).
+fn apca_screen_luminance(color: Color, /): f64 {
+    let red_lin: f64 = math.powf((color.red as f64) / 255.0, 2.4);
+    let green_lin: f64 = math.powf((color.green as f64) / 255.0, 2.4);
+    let blue_lin: f64 = math.powf((color.blue as f64) / 255.0, 2.4);
+    return 0.2126729 * red_lin + 0.7151522 * green_lin + 0.0721750 * blue_lin;
+}
+
+/| Returns `true` when `candidate` satisfies the requested APCA `|Lc|` or WCAG 2.1 contrast threshold over `background`.
+fn is_contrast_target_met(
+    candidate: Color,
+    background: Color,
+    min_apca_lc: f32,
+    min_wcag_ratio: f32,
+    method: ContrastMethod,
+    /,
+): bool {
+    return match method {
+        .Apca => math.abs(candidate.contrast_apca(background)) >= min_apca_lc,
+        .Wcag21 => candidate.contrast_wcag(background) >= min_wcag_ratio,
+    };
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+// -------------- Color Constructors & Conversions --------------
+impl TrivialDrop for Ansi16 {}
+
+impl TrivialDrop for Color {}
+
+impl TrivialDrop for Hsla {}
+
+impl TrivialDrop for Oklab {}
+
+impl TrivialDrop for Oklch {}
+
+impl TrivialDrop for ColorSpace {}
+
+impl TrivialDrop for ContrastMethod {}
+
+impl TrivialDrop for GradientStop {}
+
+impl TrivialDrop for HexColorError {}
+
+impl Default for Color {
+    /| Returns opaque pure black ([Color.BLACK]).
+    @no_alloc @no_panic
+    pub fn default(): Self => Self.BLACK;
+}
+
+impl Ansi16 {
+    /| Resolves this 4-bit ANSI palette index to its canonical reference sRGB [Color].
+    @no_alloc @no_panic @must_use
+    pub fn to_color(self): Color {
+        let (red, green, blue) = ANSI16_RGB_PALETTE[(self as u8 as usize) & 15_usize];
+        return Color { red, green, blue, alpha: 255_u8 };
+    }
+}
+
+impl Color {
+    /| Opaque pure black (`#000000FF`).
+    pub const BLACK: Color = Color { red: 0_u8, green: 0_u8, blue: 0_u8, alpha: 255_u8 };
+
+    /| Opaque pure white (`#FFFFFFFF`).
+    pub const WHITE: Color = Color { red: 255_u8, green: 255_u8, blue: 255_u8, alpha: 255_u8 };
+
+    /| Fully transparent black (`#00000000`).
+    pub const TRANSPARENT: Color = Color { red: 0_u8, green: 0_u8, blue: 0_u8, alpha: 0_u8 };
+
+    /| Constructs an opaque sRGB [Color] (`alpha = 255`) from 8-bit channels.
+    @no_alloc @no_panic @must_use
+    pub fn rgb(red: u8, green: u8, blue: u8, /): Self =>
+        Self { red, green, blue, alpha: 255_u8 };
+
+    /| Constructs an sRGB + straight-alpha [Color] from 8-bit channels.
+    @no_alloc @no_panic @must_use
+    pub fn rgba(red: u8, green: u8, blue: u8, alpha: u8, /): Self =>
+        Self { red, green, blue, alpha };
+
+    /| Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (`#` or `0x`/`0X` optional) from a compile-time literal,
+    /| halting compilation with `E0510` on malformed lengths or non-hexadecimal digits.
+    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    pub fn hex(comptime literal: str, /): Self {
+        comptime {
+            @compile_assert(
+                Self.parse_hex(literal) is .Ok(_),
+                "invalid hex color literal: expected `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`",
+            );
+        }
+        return comptime (Self.parse_hex(literal) catch Self.BLACK);
+    }
+
+    /| Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (`#` or `0x`/`0X` optional) at runtime.
+    /|
+    /| : raw: Untrusted hex color slice.
+    /| => Decoded 4-byte sRGB + alpha [Color].
+    /| ! InvalidLength: Payload length after optional prefix is not `3`, `4`, `6`, or `8` bytes.
+    /| ! InvalidHexDigit: Encountered a byte outside `0..=9`, `a..=f`, `A..=F`.
+    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    pub fn parse_hex(raw: str, /): Self!HexColorError {
+        let bytes: &[u8] = raw.as_bytes();
+        let start: usize = if bytes.len() >= 1_usize and bytes[0] == b'#' {
+            1_usize
+        } else if bytes.len() >= 2_usize
+            and bytes[0] == b'0'
+            and (bytes[1] == b'x' or bytes[1] == b'X') {
+            2_usize
+        } else {
+            0_usize
+        };
+        let rem_len: usize = bytes.len() -% start;
+        return match rem_len {
+            3_usize | 4_usize => {
+                let r_nib: u8 = decode_hex_nibble(bytes[start])
+                    orelse return .Err(.InvalidHexDigit);
+                let g_nib: u8 = decode_hex_nibble(bytes[start +% 1_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let b_nib: u8 = decode_hex_nibble(bytes[start +% 2_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let alpha_u8: u8 = if rem_len == 4_usize {
+                    let a_nib: u8 = decode_hex_nibble(bytes[start +% 3_usize])
+                        orelse return .Err(.InvalidHexDigit);
+                    (a_nib << 4_u8) | a_nib
+                } else {
+                    255_u8
+                };
+                .Ok(
+                    Self {
+                        red: (r_nib << 4_u8) | r_nib,
+                        green: (g_nib << 4_u8) | g_nib,
+                        blue: (b_nib << 4_u8) | b_nib,
+                        alpha: alpha_u8,
+                    },
+                )
+            },
+            6_usize | 8_usize => {
+                let r_hi: u8 = decode_hex_nibble(bytes[start])
+                    orelse return .Err(.InvalidHexDigit);
+                let r_lo: u8 = decode_hex_nibble(bytes[start +% 1_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let g_hi: u8 = decode_hex_nibble(bytes[start +% 2_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let g_lo: u8 = decode_hex_nibble(bytes[start +% 3_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let b_hi: u8 = decode_hex_nibble(bytes[start +% 4_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let b_lo: u8 = decode_hex_nibble(bytes[start +% 5_usize])
+                    orelse return .Err(.InvalidHexDigit);
+                let alpha_u8: u8 = if rem_len == 8_usize {
+                    let a_hi: u8 = decode_hex_nibble(bytes[start +% 6_usize])
+                        orelse return .Err(.InvalidHexDigit);
+                    let a_lo: u8 = decode_hex_nibble(bytes[start +% 7_usize])
+                        orelse return .Err(.InvalidHexDigit);
+                    (a_hi << 4_u8) | a_lo
+                } else {
+                    255_u8
+                };
+                .Ok(
+                    Self {
+                        red: (r_hi << 4_u8) | r_lo,
+                        green: (g_hi << 4_u8) | g_lo,
+                        blue: (b_hi << 4_u8) | b_lo,
+                        alpha: alpha_u8,
+                    },
+                )
+            },
+            _ => .Err(.InvalidLength),
+        };
+    }
+
+    /| Unpacks a 24-bit `0x00RRGGBB` integer into an opaque [Color] (`alpha = 255`).
+    @no_alloc @no_panic @must_use
+    pub fn from_u24(rgb_u24: u32, /): Self => Self {
+        red: ((rgb_u24 >> 16_u32) & 0xFF_u32) as% u8,
+        green: ((rgb_u24 >> 8_u32) & 0xFF_u32) as% u8,
+        blue: (rgb_u24 & 0xFF_u32) as% u8,
+        alpha: 255_u8,
+    };
+
+    /| Packs `red`, `green`, and `blue` into a 24-bit `0x00RRGGBB` integer (ignoring `alpha`).
+    @no_alloc @no_panic @must_use
+    pub fn to_u24(self): u32 =>
+        ((self.red as u32) << 16_u32) | ((self.green as u32) << 8_u32) | (self.blue as u32);
+
+    /| Returns a copy of `self` with `alpha` replaced.
+    @no_alloc @no_panic @must_use
+    pub fn with_alpha(self, alpha: u8, /): Self => Self { alpha, ..self };
+
+    /| Converts this sRGB [Color] into cylindrical [Hsla].
+    @no_alloc @no_panic @must_use
+    pub fn to_hsla(self): Hsla {
+        let red_f: f32 = (self.red as f32) / 255.0_f32;
+        let green_f: f32 = (self.green as f32) / 255.0_f32;
+        let blue_f: f32 = (self.blue as f32) / 255.0_f32;
+        let alpha_f: f32 = (self.alpha as f32) / 255.0_f32;
+
+        let max_ch: f32 = math.max(red_f, math.max(green_f, blue_f));
+        let min_ch: f32 = math.min(red_f, math.min(green_f, blue_f));
+        let delta: f32 = max_ch - min_ch;
+        let light: f32 = 0.5_f32 * (max_ch + min_ch);
+
+        if delta < 1.0e-6_f32 {
+            return Hsla {
+                hue: 0.0_f32,
+                sat: 0.0_f32,
+                light,
+                alpha: alpha_f,
+            };
+        }
+
+        let denom: f32 = 1.0_f32 - math.abs(2.0_f32 * light - 1.0_f32);
+        let sat: f32 = if denom <= 1.0e-6_f32 => 0.0_f32 else clamp_unit_f32(delta / denom);
+        let sector: f32 = if max_ch == red_f => (green_f - blue_f) / delta
+            else if max_ch == green_f => ((blue_f - red_f) / delta) + 2.0_f32
+            else ((red_f - green_f) / delta) + 4.0_f32;
+        return Hsla {
+            hue: wrap_hue_360(sector * 60.0_f32),
+            sat,
+            light,
+            alpha: alpha_f,
+        };
+    }
+
+    /| Converts this sRGB [Color] into Björn Ottosson's Cartesian [Oklab] perceptual color space.
+    @no_alloc @no_panic @must_use
+    pub fn to_oklab(self): Oklab {
+        let lin_r: f32 = srgb_u8_to_linear(self.red);
+        let lin_g: f32 = srgb_u8_to_linear(self.green);
+        let lin_b: f32 = srgb_u8_to_linear(self.blue);
+
+        let lms_l: f32 = 0.4122214708_f32 * lin_r
+            + 0.5363325363_f32 * lin_g
+            + 0.0514459929_f32 * lin_b;
+        let lms_m: f32 = 0.2119034982_f32 * lin_r
+            + 0.6806995451_f32 * lin_g
+            + 0.1073969566_f32 * lin_b;
+        let lms_s: f32 = 0.0883024619_f32 * lin_r
+            + 0.2817188376_f32 * lin_g
+            + 0.6299787005_f32 * lin_b;
+
+        let root_l: f32 = math.cbrt(lms_l);
+        let root_m: f32 = math.cbrt(lms_m);
+        let root_s: f32 = math.cbrt(lms_s);
+
+        return Oklab {
+            lightness: 0.2104542553_f32 * root_l + 0.7936177850_f32 * root_m
+                - 0.0040720468_f32 * root_s,
+            lab_a: 1.9779984951_f32 * root_l - 2.4285922050_f32 * root_m + 0.4505937099_f32 * root_s,
+            lab_b: 0.0259040371_f32 * root_l + 0.7827717662_f32 * root_m - 0.8086757660_f32 * root_s,
+            alpha: (self.alpha as f32) / 255.0_f32,
+        };
+    }
+
+    /| Converts this sRGB [Color] into polar perceptual [Oklch].
+    @no_alloc @no_panic @must_use
+    pub fn to_oklch(self): Oklch => self.to_oklab().to_oklch();
+
+    /| Linearly mixes `self` (`ratio = 0.0`) toward `other` (`ratio = 1.0`) in Cartesian [Oklab].
+    @no_alloc @no_panic @must_use
+    pub fn mix_oklab(self, other: Self, ratio: f32 = 0.5_f32, /): Self {
+        let clamped_t: f32 = clamp_unit_f32(ratio);
+        let out_alpha: u8 = unit_f32_to_u8(
+            ((self.alpha as f32) * (1.0_f32 - clamped_t) + (other.alpha as f32) * clamped_t)
+                / 255.0_f32,
+        );
+        return self.to_oklab().lerp(other.to_oklab(), clamped_t).to_color().with_alpha(out_alpha);
+    }
+
+    /| Blends `self` (`ratio = 0.0`) toward `other` (`ratio = 1.0`) in `space` (default `.Oklab`).
+    @no_alloc @no_panic @must_use
+    pub fn blend(
+        self,
+        other: Self,
+        /,
+        ratio: f32 = 0.5_f32,
+        *,
+        space: ColorSpace = .Oklab,
+    ): Self {
+        let clamped_t: f32 = clamp_unit_f32(ratio);
+        let inv_t: f32 = 1.0_f32 - clamped_t;
+        let out_alpha = math.clamp(
+            (self.alpha as f32) * inv_t + (other.alpha as f32) * clamped_t + 0.5_f32,
+            0.0_f32,
+            255.0_f32,
+        ) as| u8;
+
+        return match space {
+            .Oklab => self
+                .to_oklab()
+                .lerp(other.to_oklab(), clamped_t)
+                .to_color()
+                .with_alpha(out_alpha),
+            .Oklch | .OklchLong => {
+                let lch1: Oklch = self.to_oklch();
+                let lch2: Oklch = other.to_oklch();
+                let chr1_active: bool = lch1.chroma >= ACHROMATIC_EPSILON;
+                let chr2_active: bool = lch2.chroma >= ACHROMATIC_EPSILON;
+                let hue1: f32 = if chr1_active => lch1.hue
+                    else if chr2_active => lch2.hue
+                    else 0.0_f32;
+                let hue2: f32 = if chr2_active => lch2.hue else hue1;
+                let delta_h: f32 = polar_hue_delta(
+                    hue1,
+                    hue2,
+                    chr1_active and chr2_active,
+                    space == .OklchLong,
+                );
+                Oklch {
+                    lightness: lch1.lightness * inv_t + lch2.lightness * clamped_t,
+                    chroma: lch1.chroma * inv_t + lch2.chroma * clamped_t,
+                    hue: wrap_hue_360(hue1 + delta_h * clamped_t),
+                    alpha: (out_alpha as f32) / 255.0_f32,
+                }
+                    .to_color()
+                    .with_alpha(out_alpha)
+            },
+            .LinearRgb => Self {
+                red: linear_to_srgb_u8(
+                    srgb_u8_to_linear(self.red) * inv_t + srgb_u8_to_linear(other.red) * clamped_t,
+                ),
+                green: linear_to_srgb_u8(
+                    srgb_u8_to_linear(self.green) * inv_t
+                        + srgb_u8_to_linear(other.green) * clamped_t,
+                ),
+                blue: linear_to_srgb_u8(
+                    srgb_u8_to_linear(self.blue) * inv_t + srgb_u8_to_linear(other.blue) * clamped_t,
+                ),
+                alpha: out_alpha,
+            },
+            .Srgb => Self {
+                red: math.clamp(
+                    (self.red as f32) * inv_t + (other.red as f32) * clamped_t + 0.5_f32,
+                    0.0_f32,
+                    255.0_f32,
+                ) as| u8,
+                green: math.clamp(
+                    (self.green as f32) * inv_t + (other.green as f32) * clamped_t + 0.5_f32,
+                    0.0_f32,
+                    255.0_f32,
+                ) as| u8,
+                blue: math.clamp(
+                    (self.blue as f32) * inv_t + (other.blue as f32) * clamped_t + 0.5_f32,
+                    0.0_f32,
+                    255.0_f32,
+                ) as| u8,
+                alpha: out_alpha,
+            },
+            .Hsl | .HslLong => {
+                let hsl1: Hsla = self.to_hsla();
+                let hsl2: Hsla = other.to_hsla();
+                let pole1: bool = hsl1.light <= ACHROMATIC_EPSILON
+                    or hsl1.light >= (1.0_f32 - ACHROMATIC_EPSILON);
+                let pole2: bool = hsl2.light <= ACHROMATIC_EPSILON
+                    or hsl2.light >= (1.0_f32 - ACHROMATIC_EPSILON);
+                let chr1_active: bool = not pole1 and hsl1.sat >= ACHROMATIC_EPSILON;
+                let chr2_active: bool = not pole2 and hsl2.sat >= ACHROMATIC_EPSILON;
+                let hue1: f32 = if chr1_active => hsl1.hue
+                    else if chr2_active => hsl2.hue
+                    else 0.0_f32;
+                let hue2: f32 = if chr2_active => hsl2.hue else hue1;
+                let sat1: f32 = if pole1 and not pole2 => hsl2.sat else hsl1.sat;
+                let sat2: f32 = if pole2 and not pole1 => sat1 else hsl2.sat;
+                let delta_h: f32 = polar_hue_delta(
+                    hue1,
+                    hue2,
+                    chr1_active and chr2_active,
+                    space == .HslLong,
+                );
+                Hsla {
+                    hue: wrap_hue_360(hue1 + delta_h * clamped_t),
+                    sat: sat1 * inv_t + sat2 * clamped_t,
+                    light: hsl1.light * inv_t + hsl2.light * clamped_t,
+                    alpha: (out_alpha as f32) / 255.0_f32,
+                }
+                    .to_color()
+                    .with_alpha(out_alpha)
+            },
+        };
+    }
+
+    /| Lightens `self` toward perceptual white along [Oklch.lightness] (`amount` clamped to `[0.0, 1.0]`).
+    @no_alloc @no_panic @must_use
+    pub fn lighten(self, amount: f32, /): Self {
+        let amt: f32 = clamp_unit_f32(amount);
+        var lch: Oklch = self.to_oklch();
+        lch.lightness = clamp_unit_f32(lch.lightness + (1.0_f32 - lch.lightness) * amt);
+        return lch.to_color().with_alpha(self.alpha);
+    }
+
+    /| Darkens `self` toward perceptual black along [Oklch.lightness] (`amount` clamped to `[0.0, 1.0]`).
+    @no_alloc @no_panic @must_use
+    pub fn darken(self, amount: f32, /): Self {
+        let amt: f32 = clamp_unit_f32(amount);
+        var lch: Oklch = self.to_oklch();
+        lch.lightness = clamp_unit_f32(lch.lightness * (1.0_f32 - amt));
+        return lch.to_color().with_alpha(self.alpha);
+    }
+
+    /| Increases perceptual chroma in [Oklch] (`amount` clamped to `[0.0, 1.0]`).
+    @no_alloc @no_panic @must_use
+    pub fn saturate(self, amount: f32, /): Self {
+        let amt: f32 = clamp_unit_f32(amount);
+        var lch: Oklch = self.to_oklch();
+        lch.chroma = math.clamp(lch.chroma + (0.37_f32 - lch.chroma) * amt, 0.0_f32, 0.40_f32);
+        return lch.to_color().with_alpha(self.alpha);
+    }
+
+    /| Decreases perceptual chroma toward neutral gray in [Oklch] (`amount` clamped to `[0.0, 1.0]`).
+    @no_alloc @no_panic @must_use
+    pub fn desaturate(self, amount: f32, /): Self {
+        let amt: f32 = clamp_unit_f32(amount);
+        var lch: Oklch = self.to_oklch();
+        lch.chroma = math.max(0.0_f32, lch.chroma * (1.0_f32 - amt));
+        return lch.to_color().with_alpha(self.alpha);
+    }
+
+    /| Rotates perceptual hue by `degrees` in [Oklch] while preserving lightness, chroma, and alpha.
+    @no_alloc @no_panic @must_use
+    pub fn rotate_hue(self, degrees: f32, /): Self {
+        var lch: Oklch = self.to_oklch();
+        if lch.chroma < ACHROMATIC_EPSILON {
+            return self;
+        }
+        lch.hue = wrap_hue_360(lch.hue + degrees);
+        return lch.to_color().with_alpha(self.alpha);
+    }
+
+    /| Returns the 180-degree perceptual complement of `self` in [Oklch].
+    @no_alloc @no_panic @must_use
+    pub fn complementary(self): Self => self.rotate_hue(180.0_f32);
+
+    /| Inverts sRGB channels (`255 - channel`), preserving `alpha` unless `invert_alpha` is `true`.
+    @no_alloc @no_panic @must_use
+    pub fn invert(self, *, invert_alpha: bool = false): Self => Self {
+        red: 255_u8 -% self.red,
+        green: 255_u8 -% self.green,
+        blue: 255_u8 -% self.blue,
+        alpha: if invert_alpha => 255_u8 -% self.alpha else self.alpha,
+    };
+
+    /| Projects `self` onto an achromatic neutral gray preserving exact [Oklab.lightness] and `alpha`.
+    @no_alloc @no_panic @must_use
+    pub fn to_grayscale(self): Self {
+        let lab: Oklab = self.to_oklab();
+        return Oklab {
+            lightness: lab.lightness,
+            lab_a: 0.0_f32,
+            lab_b: 0.0_f32,
+            alpha: lab.alpha,
+        }
+            .to_color()
+            .with_alpha(self.alpha);
+    }
+
+    /| Computes IEC 61966-2-1 WCAG 2.1 relative luminance `Y` in `[0.0, 1.0]`.
+    @no_alloc @no_panic @must_use
+    pub fn luminance_wcag(self): f32 =>
+        0.2126_f32 * srgb_u8_to_linear(self.red)
+            + 0.7152_f32 * srgb_u8_to_linear(self.green)
+            + 0.0722_f32 * srgb_u8_to_linear(self.blue);
+
+    /| Computes symmetric WCAG 2.1 contrast ratio in `[1.0, 21.0]` between `self` and `background`.
+    @no_alloc @no_panic @must_use
+    pub fn contrast_wcag(self, background: Self, /): f32 {
+        let lum1: f32 = self.luminance_wcag();
+        let lum2: f32 = background.luminance_wcag();
+        let (lighter, darker): (f32, f32) = if lum1 >= lum2 => (lum1, lum2) else (lum2, lum1);
+        return (lighter + 0.05_f32) / (darker + 0.05_f32);
+    }
+
+    /| Computes signed APCA-W3 (`0.0.98G-4g`) perceptual contrast `Lc` (`~ -108..+106`) for
+    /| foreground text `self` rendered over `background` (`> 0.0` dark-on-light, `< 0.0` light-on-dark).
+    @no_alloc @no_panic @must_use
+    pub fn contrast_apca(self, background: Self, /): f32 {
+        var txt_y: f64 = apca_screen_luminance(self);
+        var bg_y: f64 = apca_screen_luminance(background);
+
+        if txt_y <= 0.022 {
+            txt_y += math.powf(math.max(0.0, 0.022 - txt_y), 1.414);
+        }
+        if bg_y <= 0.022 {
+            bg_y += math.powf(math.max(0.0, 0.022 - bg_y), 1.414);
+        }
+        if math.abs(bg_y - txt_y) < 0.0005 {
+            return 0.0_f32;
+        }
+
+        let scaled: f64 = if bg_y > txt_y {
+            let sapc: f64 = (math.powf(bg_y, 0.56) - math.powf(txt_y, 0.57)) * 1.14;
+            if sapc < 0.1 => 0.0 else sapc - 0.027
+        } else {
+            let sapc: f64 = (math.powf(bg_y, 0.65) - math.powf(txt_y, 0.62)) * 1.14;
+            if sapc > -0.1 => 0.0 else sapc + 0.027
+        };
+        return (scaled * 100.0) as% f32;
+    }
+
+    /| Selects [Color.BLACK] or [Color.WHITE] maximizing legibility against `background` (default `.Apca`).
+    @no_alloc @no_panic @must_use
+    pub fn readable_text_on(background: Self, /, *, method: ContrastMethod = .Apca): Self {
+        return match method {
+            .Apca => {
+                let lc_black: f32 = math.abs(Self.BLACK.contrast_apca(background));
+                let lc_white: f32 = math.abs(Self.WHITE.contrast_apca(background));
+                if lc_white > lc_black => Self.WHITE else Self.BLACK
+            },
+            .Wcag21 => {
+                let cr_black: f32 = Self.BLACK.contrast_wcag(background);
+                let cr_white: f32 = Self.WHITE.contrast_wcag(background);
+                if cr_white >= cr_black => Self.WHITE else Self.BLACK
+            },
+        };
+    }
+
+    /| Perceptually nudges foreground `self` along [Oklch.lightness] (with quadratic chroma tapering) via
+    /| 16-step binary search to meet `min_apca_lc` or `min_wcag_ratio` against `background`.
+    @no_alloc @no_panic @must_use
+    pub fn ensure_contrast(
+        self,
+        background: Self,
+        /,
+        *,
+        min_apca_lc: f32 = 60.0_f32,
+        min_wcag_ratio: f32 = 4.5_f32,
+        method: ContrastMethod = .Apca,
+    ): Self {
+        if is_contrast_target_met(self, background, min_apca_lc, min_wcag_ratio, method) {
+            return self;
+        }
+        let black_ok: bool = is_contrast_target_met(
+            Self.BLACK,
+            background,
+            min_apca_lc,
+            min_wcag_ratio,
+            method,
+        );
+        let white_ok: bool = is_contrast_target_met(
+            Self.WHITE,
+            background,
+            min_apca_lc,
+            min_wcag_ratio,
+            method,
+        );
+        if not black_ok and not white_ok {
+            return Self.readable_text_on(background, method: method).with_alpha(self.alpha);
+        }
+
+        let orig_lch: Oklch = self.to_oklch();
+        let bg_light: f32 = background.to_oklab().lightness;
+        let pole_light: f32 = if orig_lch.lightness <= bg_light {
+            if black_ok => 0.0_f32 else 1.0_f32
+        } else {
+            if white_ok => 1.0_f32 else 0.0_f32
+        };
+
+        var lo = 0.0_f32;
+        var hi = 1.0_f32;
+        var best: Self = (if pole_light < 0.5_f32 => Self.BLACK else Self.WHITE).with_alpha(
+            self.alpha,
+        );
+        var step = 0_usize;
+        while step < 16_usize {
+            let mid: f32 = 0.5_f32 * (lo + hi);
+            let cand_light: f32 = orig_lch.lightness + (pole_light - orig_lch.lightness) * mid;
+            let cand_chroma: f32 = orig_lch.chroma * (1.0_f32 - mid * mid);
+            let cand: Self = Oklch {
+                lightness: cand_light,
+                chroma: cand_chroma,
+                hue: orig_lch.hue,
+                alpha: orig_lch.alpha,
+            }
+                .to_color()
+                .with_alpha(self.alpha);
+            if is_contrast_target_met(cand, background, min_apca_lc, min_wcag_ratio, method) {
+                best = cand;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+            step += 1_usize;
+        }
+        return best;
+    }
+
+    /| Quantizes 24-bit sRGB to `xterm-256` (`16..=255`) via `0 B`-LUT integer Redmean cube-plus-gray comparison.
+    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    pub fn to_ansi256(self): u8 {
+        let ir: usize = cube_step_index(self.red);
+        let ig: usize = cube_step_index(self.green);
+        let ib: usize = cube_step_index(self.blue);
+        var best_idx = (16_usize +% 36_usize *% ir +% 6_usize *% ig +% ib) as% u8;
+        let cube_dist: u32 = redmean_dist_sq(
+            self.red,
+            self.green,
+            self.blue,
+            XTERM_CUBE_STEPS[ir],
+            XTERM_CUBE_STEPS[ig],
+            XTERM_CUBE_STEPS[ib],
+        );
+
+        let luma: i32 = (
+            54_i32 *% (self.red as i32)
+                +% 183_i32 *% (self.green as i32)
+                +% 19_i32 *% (self.blue as i32)
+                +% 128_i32
+        )
+            >> 8_i32;
+        let gray_step: i32 = if luma <= 3_i32 => 0_i32 else (luma -% 3_i32) / 10_i32;
+        let gray_i = math.clamp(gray_step, 0_i32, 23_i32) as% u8;
+        let gray_val: u8 = 8_u8 +% gray_i *% 10_u8;
+        let gray_dist: u32 = redmean_dist_sq(
+            self.red,
+            self.green,
+            self.blue,
+            gray_val,
+            gray_val,
+            gray_val,
+        );
+        if gray_dist < cube_dist {
+            best_idx = 232_u8 +% gray_i;
+        }
+        return best_idx;
+    }
+
+    /| Quantizes 24-bit sRGB to the closest 4-bit [Ansi16] palette entry via integer Redmean distance.
+    @no_alloc @no_panic @must_use
+    pub fn to_ansi16(self): Ansi16 {
+        var best_idx = 0_u8;
+        var best_dist = u32.MAX;
+        var idx = 0_usize;
+        while idx < 16_usize {
+            let (pal_r, pal_g, pal_b) = ANSI16_RGB_PALETTE[idx & 15_usize];
+            let dist: u32 = redmean_dist_sq(
+                self.red,
+                self.green,
+                self.blue,
+                pal_r,
+                pal_g,
+                pal_b,
+            );
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx as% u8;
+            }
+            idx += 1_usize;
+        }
+        return (best_idx as? Ansi16) orelse .Black;
+    }
+}
+
+// --------------- Perceptual Spaces & Formatting ---------------
+impl Hsla {
+    /| Converts cylindrical [Hsla] back into 8-bit sRGB + straight-alpha [Color].
+    @no_alloc @no_panic @must_use
+    pub fn to_color(self): Color {
+        let light: f32 = clamp_unit_f32(self.light);
+        let sat: f32 = clamp_unit_f32(self.sat);
+        let alpha_u8: u8 = unit_f32_to_u8(self.alpha);
+        if sat < 1.0e-6_f32 {
+            let gray: u8 = unit_f32_to_u8(light);
+            return Color { red: gray, green: gray, blue: gray, alpha: alpha_u8 };
+        }
+
+        let hue_deg: f32 = wrap_hue_360(self.hue);
+        let chroma: f32 = (1.0_f32 - math.abs(2.0_f32 * light - 1.0_f32)) * sat;
+        let sector: f32 = hue_deg / 60.0_f32;
+        let mod_two: f32 = sector - math.floor(sector * 0.5_f32) * 2.0_f32;
+        let second_x: f32 = chroma * (1.0_f32 - math.abs(mod_two - 1.0_f32));
+        let match_m: f32 = light - 0.5_f32 * chroma;
+
+        let (r_prime, g_prime, b_prime): (f32, f32, f32) = if sector < 1.0_f32 {
+            (chroma, second_x, 0.0_f32)
+        } else if sector < 2.0_f32 {
+            (second_x, chroma, 0.0_f32)
+        } else if sector < 3.0_f32 {
+            (0.0_f32, chroma, second_x)
+        } else if sector < 4.0_f32 {
+            (0.0_f32, second_x, chroma)
+        } else if sector < 5.0_f32 {
+            (second_x, 0.0_f32, chroma)
+        } else {
+            (chroma, 0.0_f32, second_x)
+        };
+
+        return Color {
+            red: unit_f32_to_u8(r_prime + match_m),
+            green: unit_f32_to_u8(g_prime + match_m),
+            blue: unit_f32_to_u8(b_prime + match_m),
+            alpha: alpha_u8,
+        };
+    }
+}
+
+impl Oklab {
+    /| Linearly interpolates `self` (`ratio = 0.0`) toward `other` (`ratio = 1.0`) in Cartesian [Oklab].
+    @no_alloc @no_panic @must_use
+    pub fn lerp(self, other: Self, ratio: f32, /): Self {
+        let clamped_t: f32 = clamp_unit_f32(ratio);
+        let inv_t: f32 = 1.0_f32 - clamped_t;
+        return Self {
+            lightness: self.lightness * inv_t + other.lightness * clamped_t,
+            lab_a: self.lab_a * inv_t + other.lab_a * clamped_t,
+            lab_b: self.lab_b * inv_t + other.lab_b * clamped_t,
+            alpha: self.alpha * inv_t + other.alpha * clamped_t,
+        };
+    }
+
+    /| Projects Cartesian [Oklab] onto polar [Oklch], clamping near-zero achromatic chroma hues to `0.0`.
+    @no_alloc @no_panic @must_use
+    pub fn to_oklch(self): Oklch {
+        let raw_chroma: f32 = math.hypot(self.lab_a, self.lab_b);
+        let chroma_val: f32 = if not (raw_chroma >= 1.0e-6_f32) => 0.0_f32 else raw_chroma;
+        let hue_val: f32 = if chroma_val >= ACHROMATIC_EPSILON {
+            wrap_hue_360(math.radians_to_degrees(math.atan2(self.lab_b, self.lab_a)))
+        } else {
+            0.0_f32
+        };
+        return Oklch {
+            lightness: self.lightness,
+            chroma: chroma_val,
+            hue: hue_val,
+            alpha: self.alpha,
+        };
+    }
+
+    /| Converts Cartesian [Oklab] into 8-bit sRGB + straight-alpha [Color] with `NaN`-safe gamut clamping.
+    @no_alloc @no_panic @must_use
+    pub fn to_color(self): Color {
+        let root_l: f32 = self.lightness
+            + 0.3963377774_f32 * self.lab_a
+            + 0.2158037573_f32 * self.lab_b;
+        let root_m: f32 = self.lightness
+            - 0.1055613458_f32 * self.lab_a
+            - 0.0638541728_f32 * self.lab_b;
+        let root_s: f32 = self.lightness
+            - 0.0894841775_f32 * self.lab_a
+            - 1.2914855480_f32 * self.lab_b;
+
+        let lms_l: f32 = root_l * root_l * root_l;
+        let lms_m: f32 = root_m * root_m * root_m;
+        let lms_s: f32 = root_s * root_s * root_s;
+
+        let lin_r: f32 = 4.0767416621_f32 * lms_l - 3.3077115913_f32 * lms_m
+            + 0.2309699292_f32 * lms_s;
+        let lin_g: f32 = -1.2684380046_f32 * lms_l + 2.6097574011_f32 * lms_m
+            - 0.3413193965_f32 * lms_s;
+        let lin_b: f32 = -0.0041960863_f32 * lms_l - 0.7034186147_f32 * lms_m
+            + 1.7076147010_f32 * lms_s;
+
+        return Color {
+            red: linear_to_srgb_u8(lin_r),
+            green: linear_to_srgb_u8(lin_g),
+            blue: linear_to_srgb_u8(lin_b),
+            alpha: unit_f32_to_u8(self.alpha),
+        };
+    }
+}
+
+impl Oklch {
+    /| Projects polar [Oklch] onto Cartesian [Oklab].
+    @no_alloc @no_panic @must_use
+    pub fn to_oklab(self): Oklab {
+        let safe_chroma: f32 = if self.chroma > 0.0_f32 => self.chroma else 0.0_f32;
+        let hue_rad: f32 = math.degrees_to_radians(wrap_hue_360(self.hue));
+        let (sin_h, cos_h) = math.sin_cos(hue_rad);
+        return Oklab {
+            lightness: self.lightness,
+            lab_a: safe_chroma * cos_h,
+            lab_b: safe_chroma * sin_h,
+            alpha: self.alpha,
+        };
+    }
+
+    /| Converts polar [Oklch] directly into 8-bit sRGB + straight-alpha [Color].
+    @no_alloc @no_panic @must_use
+    pub fn to_color(self): Color => self.to_oklab().to_color();
+}
+
+/| Evaluates an `xterm-256` palette index (`0..=255`) into sRGB [Color] (`0..=15` ANSI-16, `16..=231` `6x6x6` cube, `232..=255` gray ramp).
+@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+pub fn ansi256_to_color(code: u8, /): Color {
+    if code < 16_u8 {
+        let (red, green, blue) = ANSI16_RGB_PALETTE[(code as usize) & 15_usize];
+        return Color { red, green, blue, alpha: 255_u8 };
+    } else if code >= 232_u8 {
+        let gray: u8 = 8_u8 +% (code -% 232_u8) *% 10_u8;
+        return Color { red: gray, green: gray, blue: gray, alpha: 255_u8 };
+    }
+    let rel: u8 = code -% 16_u8;
+    let r_step: u8 = rel / 36_u8;
+    let g_step: u8 = (rel % 36_u8) / 6_u8;
+    let b_step: u8 = rel % 6_u8;
+    return Color {
+        red: if r_step == 0_u8 => 0_u8 else 55_u8 +% r_step *% 40_u8,
+        green: if g_step == 0_u8 => 0_u8 else 55_u8 +% g_step *% 40_u8,
+        blue: if b_step == 0_u8 => 0_u8 else 55_u8 +% b_step *% 40_u8,
+        alpha: 255_u8,
+    };
+}
+
+/| Samples an ordered slice of [GradientStop] entries at normalized `position` in `[0.0, 1.0]` ([Color.TRANSPARENT] when empty).
+@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+pub fn sample_gradient(
+    stops: &[GradientStop],
+    position: f32,
+    /,
+    *,
+    space: ColorSpace = .Oklab,
+): Color {
+    let count: usize = stops.len();
+    if count == 0_usize {
+        return Color.TRANSPARENT;
+    } else if count == 1_usize {
+        return stops[0].color;
+    }
+    let clamped_pos: f32 = clamp_unit_f32(position);
+    if clamped_pos <= stops[0].position {
+        return stops[0].color;
+    }
+    var idx = 0_usize;
+    while idx +% 1_usize < count {
+        let left_stop: GradientStop = stops[idx];
+        let right_stop: GradientStop = stops[idx +% 1_usize];
+        if clamped_pos <= right_stop.position {
+            let span: f32 = right_stop.position - left_stop.position;
+            if not (span > 1.0e-7_f32) {
+                return right_stop.color;
+            }
+            let local_t: f32 = (clamped_pos - left_stop.position) / span;
+            return left_stop.color.blend(right_stop.color, local_t, space: space);
+        }
+        idx += 1_usize;
+    }
+    return stops[count -% 1_usize].color;
+}
+
+impl Display for Color {
+    /| Formats `self` as uppercase `#RRGGBB` when opaque (`alpha == 255`), or `#RRGGBBAA` when translucent.
+    @std_cap_boundary(clears: [may_panic]) @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let col: Color = self.*;
+        var buf: [u8; 9] = [0_u8; 9];
+        buf[0] = b'#';
+        buf[1] = UPPER_HEX_DIGITS[((col.red >> 4_u8) & 0x0F_u8) as usize];
+        buf[2] = UPPER_HEX_DIGITS[(col.red & 0x0F_u8) as usize];
+        buf[3] = UPPER_HEX_DIGITS[((col.green >> 4_u8) & 0x0F_u8) as usize];
+        buf[4] = UPPER_HEX_DIGITS[(col.green & 0x0F_u8) as usize];
+        buf[5] = UPPER_HEX_DIGITS[((col.blue >> 4_u8) & 0x0F_u8) as usize];
+        buf[6] = UPPER_HEX_DIGITS[(col.blue & 0x0F_u8) as usize];
+        if col.alpha == 255_u8 {
+            return out.write_padded(buf[0..7], spec);
+        }
+        buf[7] = UPPER_HEX_DIGITS[((col.alpha >> 4_u8) & 0x0F_u8) as usize];
+        buf[8] = UPPER_HEX_DIGITS[(col.alpha & 0x0F_u8) as usize];
+        return out.write_padded(&buf, spec);
+    }
+}
+
+impl Display for Ansi16 {
+    /| Formats `self` as its canonical `lower-kebab-case` palette name (`"black"` .. `"bright-white"`).
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let label: str = match self.* {
+            .Black => "black",
+            .Red => "red",
+            .Green => "green",
+            .Yellow => "yellow",
+            .Blue => "blue",
+            .Magenta => "magenta",
+            .Cyan => "cyan",
+            .White => "white",
+            .BrightBlack => "bright-black",
+            .BrightRed => "bright-red",
+            .BrightGreen => "bright-green",
+            .BrightYellow => "bright-yellow",
+            .BrightBlue => "bright-blue",
+            .BrightMagenta => "bright-magenta",
+            .BrightCyan => "bright-cyan",
+            .BrightWhite => "bright-white",
+        };
+        return out.write_padded(label.as_bytes(), spec);
+    }
+}
+
+impl Display for Hsla {
+    /| Formats `self` in functional `hsla(hue, sat, light, alpha)` notation.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        _ = spec;
+        let val: Hsla = self.*;
+        return @fmt_write(
+            out,
+            f"hsla({val.hue:.2f}, {val.sat:.4f}, {val.light:.4f}, {val.alpha:.4f})",
+        );
+    }
+}
+
+impl Display for Oklab {
+    /| Formats `self` in functional `oklab(lightness, lab_a, lab_b, alpha)` notation.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        _ = spec;
+        let val: Oklab = self.*;
+        return @fmt_write(
+            out,
+            f"oklab({val.lightness:.4f}, {val.lab_a:.4f}, {val.lab_b:.4f}, {val.alpha:.4f})",
+        );
+    }
+}
+
+impl Display for Oklch {
+    /| Formats `self` in functional `oklch(lightness, chroma, hue, alpha)` notation.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        _ = spec;
+        let val: Oklch = self.*;
+        return @fmt_write(
+            out,
+            f"oklch({val.lightness:.4f}, {val.chroma:.4f}, {val.hue:.2f}, {val.alpha:.4f})",
+        );
+    }
+}
+
+impl Display for HexColorError {
+    /| Formats a concise human-readable diagnostic describing the hex parsing failure.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let msg: str = match self.* {
+            .InvalidLength => "hex color literal must contain 3, 4, 6, or 8 hexadecimal digits",
+            .InvalidHexDigit => "hex color literal contains a non-hexadecimal character",
+        };
+        return out.write_padded(msg.as_bytes(), spec);
+    }
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(@size_of[Ansi16]() == 1_usize and @align_of[Ansi16]() == 1_usize);
+    @compile_assert(@size_of[Color]() == 4_usize and @align_of[Color]() == 4_usize);
+    @compile_assert(@implements[Color, FromBytes]() and @implements[Color, IntoBytes]());
+    @compile_assert(@size_of[Hsla]() == 16_usize and @align_of[Hsla]() == 4_usize);
+    @compile_assert(@implements[Hsla, FromBytes]() and @implements[Hsla, IntoBytes]());
+    @compile_assert(@size_of[Oklab]() == 16_usize and @align_of[Oklab]() == 4_usize);
+    @compile_assert(@implements[Oklab, FromBytes]() and @implements[Oklab, IntoBytes]());
+    @compile_assert(@size_of[Oklch]() == 16_usize and @align_of[Oklch]() == 4_usize);
+    @compile_assert(@implements[Oklch, FromBytes]() and @implements[Oklch, IntoBytes]());
+    @compile_assert(@size_of[GradientStop]() == 8_usize and @align_of[GradientStop]() == 4_usize);
+    @compile_assert(
+        @implements[GradientStop, FromBytes]() and @implements[GradientStop, IntoBytes](),
+    );
+    @compile_assert(@size_of[HexColorError]() == 1_usize);
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+/| Fixed 16-byte stack sink verifying `Color` `Display` output without Tier-2 `String` imports.
+@cfg(test)
+struct ColorFmtScratch {
+    /| Inline UTF-8 byte storage.
+    buf: [u8; 16],
+    /| Number of bytes written so far.
+    len: usize,
+}
+
+/| Appends formatted bytes into a `ColorFmtScratch` test buffer.
+@cfg(test) @std_cap_boundary(clears: [unsafe_op, may_panic])
+fn color_fmt_scratch_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
+    let sink_ptr = ctx.cast[ColorFmtScratch]();
+    if sink_ptr.is_null() {
+        return .Err(.BufferFull);
+    }
+    let sink: &mut ColorFmtScratch = unsafe {
+        &mut sink_ptr.*
+    };
+    if sink.len +| chunk.len() > 16_usize {
+        return .Err(.BufferFull);
+    }
+    var idx = 0_usize;
+    while idx < chunk.len() {
+        if chunk.get_copy(idx) is .Some(src_b) and sink.buf.get_mut(sink.len +% idx) is .Some(dst) {
+            dst.* = src_b;
+        }
+        idx += 1_usize;
+    }
+    sink.len +%= chunk.len();
+    return .Ok(());
+}
+
+/| Asserts that `Display` formatting of `color` produces `expected` (`#RRGGBB` or `#RRGGBBAA`).
+@cfg(test) @std_cap_boundary(clears: [unsafe_op, may_panic])
+fn assert_color_display(color: Color, expected: str, /) {
+    var scratch = ColorFmtScratch {
+        buf: [0_u8; 16],
+        len: 0_usize,
+    };
+    var writer = FmtWriter {
+        ctx: (&raw mut scratch) as *mut opaque,
+        write_fn: color_fmt_scratch_cb,
+    };
+    @fmt_write(&mut writer, f"{color}") catch {
+        panic("Color Display formatting overflowed 16 B scratch");
+    };
+    assert((scratch.buf.get_range(0_usize, scratch.len) orelse b"") == expected.as_bytes());
+}
+
+test "color hex parsing u24 roundtrip and display formatting" {
+    /| Compile-time `#RGB` hex fixture verifying `MirVm` evaluation.
+    const PURPLE: Color = Color.hex("#67F");
+    assert(PURPLE == Color.rgb(0x66_u8, 0x77_u8, 0xFF_u8));
+    assert(Color.hex("0x6677FF80") == Color.rgba(0x66_u8, 0x77_u8, 0xFF_u8, 0x80_u8));
+    assert(Color.hex("#abcd") == Color.rgba(0xAA_u8, 0xBB_u8, 0xCC_u8, 0xDD_u8));
+    assert(Color.from_u24(0x0066_77FF_u32).to_u24() == 0x0066_77FF_u32);
+
+    assert(Color.parse_hex("FF6600") == .Ok(Color.rgb(255_u8, 102_u8, 0_u8)));
+    assert(Color.parse_hex("0X123") == .Ok(Color.rgb(0x11_u8, 0x22_u8, 0x33_u8)));
+    assert(Color.parse_hex("#12") == .Err(.InvalidLength));
+    assert(Color.parse_hex("#12345") == .Err(.InvalidLength));
+    assert(Color.parse_hex("0x") == .Err(.InvalidLength));
+    assert(Color.parse_hex("#GG0000") == .Err(.InvalidHexDigit));
+
+    assert_color_display(PURPLE, "#6677FF");
+    assert_color_display(PURPLE.with_alpha(0x80_u8), "#6677FF80");
+}
+
+test "color oklab oklch hsla roundtrip and perceptual lightness linearity" {
+    // Verify sRGB -> Oklab -> Color and sRGB -> Hsla -> Color round-trip within +-1 LSB:
+    let samples: [Color; 8] = [
+        Color.BLACK,
+        Color.WHITE,
+        Color.hex("#FF0040"),
+        Color.hex("#00E5FF"),
+        Color.hex("#0055FF"),
+        Color.hex("#FFDD00"),
+        Color.hex("#6677FF"),
+        Color.hex("#808080"),
+    ];
+    for sample in samples {
+        let rt_oklab: Color = sample.to_oklab().to_color();
+        assert(math.abs((rt_oklab.red as i32) - (sample.red as i32)) <= 1);
+        assert(math.abs((rt_oklab.green as i32) - (sample.green as i32)) <= 1);
+        assert(math.abs((rt_oklab.blue as i32) - (sample.blue as i32)) <= 1);
+
+        let rt_hsla: Color = sample.to_hsla().to_color();
+        assert(math.abs((rt_hsla.red as i32) - (sample.red as i32)) <= 1);
+        assert(math.abs((rt_hsla.green as i32) - (sample.green as i32)) <= 1);
+        assert(math.abs((rt_hsla.blue as i32) - (sample.blue as i32)) <= 1);
+    }
+
+    // Verify achromatic hue clamping (`chroma < 1.0e-5 => hue == 0.0`) and no `.OklchLong`/`.HslLong` rainbow on white:
+    assert(Color.WHITE.to_oklch().hue == 0.0_f32);
+    assert(Color.BLACK.to_oklch().hue == 0.0_f32);
+    let white_to_red_long: Color = Color.WHITE.blend(
+        Color.hex("#FF0000"),
+        0.5_f32,
+        space: .OklchLong,
+    );
+    assert(white_to_red_long.red > white_to_red_long.green);
+    assert(white_to_red_long.red > white_to_red_long.blue);
+    let white_to_red_hsl_long: Color = Color.WHITE.blend(
+        Color.hex("#FF0000"),
+        0.5_f32,
+        space: .HslLong,
+    );
+    assert(white_to_red_hsl_long.red > white_to_red_hsl_long.green);
+
+    // Verify Oklab gradient lightness linearity (`max |delta L_ok| <= 0.01` after 8-bit quantization):
+    let start_col = Color.hex("#0055FF");
+    let end_col = Color.hex("#FFDD00");
+    let l0: f32 = start_col.to_oklab().lightness;
+    let l1: f32 = end_col.to_oklab().lightness;
+    var step = 0_usize;
+    while step <= 20_usize {
+        let ratio: f32 = (step as% f32) / 20.0_f32;
+        let expected_l: f32 = l0 + (l1 - l0) * ratio;
+        let actual_l: f32 = start_col.blend(end_col, ratio, space: .Oklab).to_oklab().lightness;
+        assert(math.abs(actual_l - expected_l) <= 0.01_f32);
+        step += 1_usize;
+    }
+
+    // Verify gamut-undershoot NaN safety on high-chroma `Oklch`:
+    let hyper: Color = Oklch {
+        lightness: 0.5_f32,
+        chroma: 0.85_f32,
+        hue: 145.0_f32,
+        alpha: 1.0_f32,
+    }.to_color();
+    assert(hyper.alpha == 255_u8);
+
+    // Verify `Oklab.to_oklch` NaN chroma guard, `[0.0, 360.0)` upper-bound safety, and canonical `+0.0` hue:
+    let nan_lch = Oklab {
+        lightness: 0.5_f32,
+        lab_a: f32.NAN,
+        lab_b: 0.0_f32,
+        alpha: 1.0_f32,
+    }.to_oklch();
+    assert(nan_lch.chroma == 0.0_f32 and nan_lch.hue == 0.0_f32);
+
+    let tiny_neg_lch = Oklab {
+        lightness: 0.5_f32,
+        lab_a: 0.2_f32,
+        lab_b: -1.0e-12_f32,
+        alpha: 1.0_f32,
+    }.to_oklch();
+    assert(tiny_neg_lch.hue >= 0.0_f32 and tiny_neg_lch.hue < 360.0_f32);
+
+    let neg_zero_lch = Oklab {
+        lightness: 0.5_f32,
+        lab_a: 0.2_f32,
+        lab_b: -0.0_f32,
+        alpha: 1.0_f32,
+    }.to_oklch();
+    assert(@bit_cast[u32](neg_zero_lch.hue) == 0_u32);
+}
+
+test "color apca 0_0_98g_4g vectors wcag21 auto_fg ensure_contrast and redmean ansi256" {
+    // Exact APCA-W3 `0.0.98G-4g` reference vectors (`#888/#FFF -> +63.0565`, `#def/#123 -> -93.0677`):
+    let lc_pos: f32 = Color.hex("#888888").contrast_apca(Color.WHITE);
+    assert(math.approx_eq_abs(lc_pos, 63.0565_f32, tol: 0.02_f32));
+    let lc_neg: f32 = Color.hex("#DDEEFF").contrast_apca(Color.hex("#112233"));
+    assert(math.approx_eq_abs(lc_neg, -93.0677_f32, tol: 0.02_f32));
+
+    // WCAG 2.1 exact extremes (`21.0:1` black/white, `1.0:1` identical):
+    assert(math.approx_eq_abs(Color.BLACK.contrast_wcag(Color.WHITE), 21.0_f32, tol: 0.01_f32));
+    assert(math.approx_eq_abs(Color.WHITE.contrast_wcag(Color.WHITE), 1.0_f32, tol: 0.001_f32));
+
+    // APCA selects crisp white text on saturated brand badges where WCAG 2.1 picks dark text:
+    assert(Color.readable_text_on(Color.hex("#FF6600")) == Color.WHITE);
+    assert(Color.readable_text_on(Color.hex("#007BFF")) == Color.WHITE);
+    assert(Color.readable_text_on(Color.hex("#6677FF")) == Color.WHITE);
+    assert(Color.readable_text_on(Color.hex("#F14C4C")) == Color.WHITE);
+    assert(Color.readable_text_on(Color.hex("#0DBC79")) == Color.BLACK);
+
+    // `ensure_contrast` reaches target APCA Lc >= 60 and WCAG >= 4.5 while preserving alpha:
+    let low_fg = Color.hex("#5566AA80");
+    let dark_bg = Color.hex("#1A1B26");
+    let nudged_apca: Color = low_fg.ensure_contrast(dark_bg, min_apca_lc: 60.0_f32, method: .Apca);
+    assert(nudged_apca.alpha == 0x80_u8);
+    assert(math.abs(nudged_apca.contrast_apca(dark_bg)) >= 60.0_f32);
+
+    let nudged_wcag: Color = low_fg.ensure_contrast(
+        dark_bg,
+        min_wcag_ratio: 7.0_f32,
+        method: .Wcag21,
+    );
+    assert(nudged_wcag.alpha == 0x80_u8);
+    assert(nudged_wcag.contrast_wcag(dark_bg) >= 7.0_f32);
+
+    // Near-gray green-tinting regression (`RGB(114, 116, 114)` -> gray ramp `243`, NOT green cube `65`):
+    assert(Color.rgb(114_u8, 116_u8, 114_u8).to_ansi256() == 243_u8);
+    assert(ansi256_to_color(243_u8) == Color.rgb(118_u8, 118_u8, 118_u8));
+    assert(Color.rgb(241_u8, 76_u8, 76_u8).to_ansi16() == .BrightRed);
+    assert(Ansi16.BrightRed.to_color() == Color.rgb(241_u8, 76_u8, 76_u8));
+
+    // Multi-stop gradient boundary & midpoint checks:
+    let stops: [GradientStop; 3] = [
+        GradientStop { color: Color.hex("#FF0040"), position: 0.0_f32 },
+        GradientStop { color: Color.hex("#6677FF"), position: 0.5_f32 },
+        GradientStop { color: Color.hex("#00FFAA"), position: 1.0_f32 },
+    ];
+    assert(sample_gradient(&[], 0.5_f32) == Color.TRANSPARENT);
+    assert(sample_gradient(&stops, -1.0_f32) == Color.hex("#FF0040"));
+    assert(sample_gradient(&stops, 0.5_f32) == Color.hex("#6677FF"));
+    assert(sample_gradient(&stops, 2.0_f32) == Color.hex("#00FFAA"));
+}

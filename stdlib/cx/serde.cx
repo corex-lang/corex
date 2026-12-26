@@ -27,7 +27,7 @@ use ./mem.Arena;
 
 use ./path.PathBuf;
 use ./str.{CowStr, String};
-use ./time.Duration;
+use ./time.{CivilDate, CivilTime, DateTime, Duration, UtcOffset};
 
 pub use ./serde/bin;
 pub use ./serde/json;
@@ -2255,6 +2255,121 @@ impl Deserialize for Duration {
     }
 }
 
+impl Serialize for CivilDate {
+    /| Serializes `self` as an ISO-8601 `YYYY-MM-DD` (or signed `±YYYYY-MM-DD`) string without intermediate heap allocation.
+    pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
+        var buf: [u8; 12] = [0_u8; 12];
+        return ser.write_str(self.*.format_iso_into(&mut buf));
+    }
+}
+
+impl Deserialize for CivilDate {
+    /| Deserializes a [CivilDate] from an ISO-8601 calendar string via [CivilDate.parse_iso].
+    pub fn deserialize(de: &mut Deserializer, /): CivilDate!SerdeError {
+        let raw: str = de.read_str()?;
+        return match CivilDate.parse_iso(raw) {
+            .Ok(date_val) => .Ok(date_val),
+            .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
+        };
+    }
+}
+
+impl Serialize for CivilTime {
+    /| Serializes `self` as an ISO-8601 `HH:MM:SS[.nanos]` string without intermediate heap allocation.
+    pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
+        var buf: [u8; 18] = [0_u8; 18];
+        return ser.write_str(self.*.format_iso_into(&mut buf));
+    }
+}
+
+impl Deserialize for CivilTime {
+    /| Deserializes a [CivilTime] from an ISO-8601 wall-clock string via [CivilTime.parse_iso].
+    pub fn deserialize(de: &mut Deserializer, /): CivilTime!SerdeError {
+        let raw: str = de.read_str()?;
+        return match CivilTime.parse_iso(raw) {
+            .Ok(time_val) => .Ok(time_val),
+            .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
+        };
+    }
+}
+
+impl Serialize for UtcOffset {
+    /| Serializes `self` as an RFC 3339 / ISO-8601 UTC offset (`"Z"` or `"±HH:MM[:SS]"`).
+    pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
+        var buf: [u8; 9] = [0_u8; 9];
+        return ser.write_str(self.*.format_into(&mut buf));
+    }
+}
+
+impl Deserialize for UtcOffset {
+    /| Deserializes a [UtcOffset] from `"Z"`/`"z"` or `"±HH:MM[:SS]"`.
+    pub fn deserialize(de: &mut Deserializer, /): UtcOffset!SerdeError {
+        let raw: str = de.read_str()?;
+        let bytes: &[u8] = raw.as_bytes();
+        let b0: u8 = bytes.get_copy(0_usize) orelse {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        };
+        if bytes.len() == 1_usize and (b0 == b'Z' or b0 == b'z') {
+            return .Ok(UtcOffset.UTC);
+        }
+        if (bytes.len() != 6_usize and bytes.len() != 9_usize)
+            or (b0 != b'+' and b0 != b'-')
+            or (bytes.get_copy(3_usize) orelse 0_u8) != b':' {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        let sign: i8 = if b0 == b'-' => -1_i8 else 1_i8;
+        let b1: u8 = bytes.get_copy(1_usize) orelse 0_u8;
+        let b2: u8 = bytes.get_copy(2_usize) orelse 0_u8;
+        let b4: u8 = bytes.get_copy(4_usize) orelse 0_u8;
+        let b5: u8 = bytes.get_copy(5_usize) orelse 0_u8;
+        if b1 < b'0'
+            or b1 > b'9'
+            or b2 < b'0'
+            or b2 > b'9'
+            or b4 < b'0'
+            or b4 > b'9'
+            or b5 < b'0'
+            or b5 > b'9' {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        let hours: u8 = (b1 -% b'0') *% 10_u8 +% (b2 -% b'0');
+        let mins: u8 = (b4 -% b'0') *% 10_u8 +% (b5 -% b'0');
+        var secs = 0_u8;
+        if bytes.len() == 9_usize {
+            let b6: u8 = bytes.get_copy(6_usize) orelse 0_u8;
+            let b7: u8 = bytes.get_copy(7_usize) orelse 0_u8;
+            let b8: u8 = bytes.get_copy(8_usize) orelse 0_u8;
+            if b6 != b':' or b7 < b'0' or b7 > b'9' or b8 < b'0' or b8 > b'9' {
+                return .Err(SerdeError { kind: .InvalidNumber, .. });
+            }
+            secs = (b7 -% b'0') *% 10_u8 +% (b8 -% b'0');
+        }
+        return match UtcOffset.from_hms(sign, hours, mins, secs) {
+            .Ok(off_val) => .Ok(off_val),
+            .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
+        };
+    }
+}
+
+impl Serialize for DateTime {
+    /| Serializes `self` as an RFC 3339 timestamp string without intermediate heap allocation.
+    pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
+        var buf: [u8; 40] = [0_u8; 40];
+        return ser.write_str(self.*.format_rfc3339_into(&mut buf));
+    }
+}
+
+impl Deserialize for DateTime {
+    /| Deserializes a [DateTime] from an RFC 3339 / RFC 9557 timestamp string.
+    pub fn deserialize(de: &mut Deserializer, /): DateTime!SerdeError {
+        let raw: str = de.read_str()?;
+        return match DateTime.parse_rfc3339(raw) {
+            .Ok(dt_val) => .Ok(dt_val),
+            .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
+        };
+    }
+}
+
 impl[T: Serialize] Serialize for Vec[T] {
     /| Serializes `self.as_slice()` as a sequence of `self.len()` elements.
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
@@ -3377,12 +3492,16 @@ test "json stage1 SIMD vs SWAR differential parity, UTF-16 surrogates, Eisel-Lem
 
     // Pretty printing + arena `to_str` / `to_slice`:
     let rec = TestOpenRecord { id: 7, enabled: false };
-    let pretty_s: String = json.to_string_pretty(&rec) catch unreachable;
+    let pretty_s: String = json.to_string(&rec, pretty: true) catch unreachable;
     assert(pretty_s.as_str().contains("\n  \"id\": 7"));
     let arena_s: str = json.to_str(&mut misc_arena, &rec) catch unreachable;
     assert(arena_s == "{\"id\":7,\"enabled\":false}");
+    let arena_pretty_s: str = json.to_str(&mut misc_arena, &rec, pretty: true) catch unreachable;
+    assert(arena_pretty_s.contains("\n  \"id\": 7"));
     let arena_b: &[u8] = json.to_slice(&mut misc_arena, &rec) catch unreachable;
     assert(arena_b == "{\"id\":7,\"enabled\":false}".as_bytes());
+    let arena_pretty_b: &[u8] = json.to_slice(&mut misc_arena, &rec, pretty: true) catch unreachable;
+    assert(arena_pretty_b == pretty_s.as_str().as_bytes());
 }
 
 test "json LSP Content-Length framing read_lsp_frame and write_lsp_frame" {

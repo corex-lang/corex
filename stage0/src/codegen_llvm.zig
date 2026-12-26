@@ -557,7 +557,7 @@ const LlvmModuleEmitter = struct {
     dyn_shim_bodies: std.ArrayListUnmanaged(u32) = .empty,
     /// `true` when `@tls_scratch_ptr()` is referenced (`64 B` zero-initialized TLS).
     has_tls_scratch: bool = false,
-    /// `true` when `@tls_alloc_state()` is referenced (`384 B` zero-initialized TLS).
+    /// `true` when `@tls_alloc_state()` is referenced (`1024 B` zero-initialized TLS).
     has_tls_alloc: bool = false,
     /// `true` when `@sys_mmap` / `@sys_munmap` virtual memory helpers are referenced.
     has_sys_mmap: bool = false,
@@ -3603,7 +3603,7 @@ fn emitRodataAndRuntimeHelpers(
     }
     if (emitter.has_tls_alloc) {
         const tls_kw = if (emitter.cfg.target.isWasm()) "internal global" else "internal thread_local global";
-        try emitter.print("@_cx_tls_alloc_buf = {s} [48 x i64] zeroinitializer, align 16\n", .{tls_kw});
+        try emitter.print("@_cx_tls_alloc_buf = {s} [128 x i64] zeroinitializer, align 16\n", .{tls_kw});
     }
     if (emitter.has_sys_mmap) {
         try emitSysMmapHelpersLlvm(emitter);
@@ -20232,7 +20232,19 @@ fn lookupCustomFmtBodyIndexLlvm(emitter: *const LlvmModuleEmitter, ty: TypeId, i
         if (is_debug and cand_b.is_derived) continue;
         if (cand_b.param_count != 3 or cand_b.locals.items.len < 4) continue;
         const fn_name = emitter.input.interner.get(cand_b.name);
-        if (!std.mem.eql(u8, fn_name, target_method) and !std.mem.endsWith(u8, fn_name, dot_suffix)) continue;
+        const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_i|
+            fn_name[0..dollar_i]
+        else
+            fn_name;
+        const owner_matches = !cand_b.sast_owner_symbol.isNone() and
+            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len and
+            std.mem.eql(u8, emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text, target_method);
+        if (!owner_matches and
+            !std.mem.eql(u8, base_fn_name, target_method) and
+            !std.mem.endsWith(u8, base_fn_name, dot_suffix))
+        {
+            continue;
+        }
         const p1_ty = emitter.input.pool.unwrapUnderlyingType(cand_b.locals.items[1].type_id);
         const p1_node = emitter.input.pool.getNode(p1_ty);
         const recv_ty = if (p1_node.tag == .ref_ty or p1_node.tag == .mut_ref_ty or p1_node.tag == .raw_ptr_ty)
@@ -20594,8 +20606,12 @@ fn emitFmtWriteOpLlvm(
         if (try emitter.resolver.getFieldByDeclOrdinal(writer_ty, 1)) |wfn_fld| {
             const wfn_off: u64 = wfn_fld.byte_offset;
             const write_fn_ty = wfn_fld.field_ty;
-            const idx_slot = try state.allocEntryBytes(ptr_bytes, ptr_bytes);
-            defer emitter.allocator.free(idx_slot);
+            const fstk_slot = try state.allocEntryBytes(8 * 4 * ptr_bytes, ptr_bytes);
+            defer emitter.allocator.free(fstk_slot);
+            const pstk_slot = try state.allocEntryBytes(8 * ptr_bytes, ptr_bytes);
+            defer emitter.allocator.free(pstk_slot);
+            const dep_slot = try state.allocEntryBytes(4, 4);
+            defer emitter.allocator.free(dep_slot);
             const tmp_id = state.nextTmp();
             const done_lbl = try std.fmt.allocPrint(emitter.allocator, "_fwo_done_{d}", .{tmp_id});
             defer emitter.allocator.free(done_lbl);
@@ -20607,43 +20623,69 @@ fn emitFmtWriteOpLlvm(
             defer emitter.allocator.free(wfn_ssa);
 
             try state.print(
-                "  store {s} 0, ptr {s}, align {d}\n" ++
+                "  store {{ ptr, {s}, ptr, {s} }} %_v_{d}, ptr {s}, align {d}\n" ++
+                    "  store {s} 0, ptr {s}, align {d}\n" ++
+                    "  store i32 0, ptr {s}, align 4\n" ++
                     "  %_fwo_ctxp_{d} = getelementptr inbounds i8, ptr %_v_{d}, {s} {d}\n" ++
                     "  %_fwo_ctx_{d} = load ptr, ptr %_fwo_ctxp_{d}, align {d}\n" ++
                     "  %_fwo_wfnp_{d} = getelementptr inbounds i8, ptr %_v_{d}, {s} {d}\n" ++
                     "  %_fwo_wfn_{d} = load ptr, ptr %_fwo_wfnp_{d}, align {d}\n" ++
-                    "  %_fwo_pp_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_v_{d}, 0\n" ++
-                    "  %_fwo_pl_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_v_{d}, 1\n" ++
-                    "  %_fwo_ap_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_v_{d}, 2\n",
+                    "  br label %_fwo_lp_{d}\n" ++
+                    "_fwo_lp_{d}:\n",
                 .{
-                    ptr_int,   idx_slot,  ptr_bytes,
-                    tmp_id,    args[0],   ptr_int,
-                    ctx_off,   tmp_id,    tmp_id,
-                    ptr_bytes, tmp_id,    args[0],
-                    ptr_int,   wfn_off,   tmp_id,
-                    tmp_id,    ptr_bytes, tmp_id,
-                    ptr_int,   ptr_int,   args[1],
-                    tmp_id,    ptr_int,   ptr_int,
-                    args[1],   tmp_id,    ptr_int,
-                    ptr_int,   args[1],
+                    ptr_int, ptr_int,   args[1],   fstk_slot, ptr_bytes,
+                    ptr_int, pstk_slot, ptr_bytes, dep_slot,  tmp_id,
+                    args[0], ptr_int,   ctx_off,   tmp_id,    tmp_id,
+                    ptr_bytes, tmp_id,  args[0],   ptr_int,   wfn_off,
+                    tmp_id,  tmp_id,    ptr_bytes, tmp_id,    tmp_id,
                 },
             );
             try state.print(
-                "  %_fwo_al_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_v_{d}, 3\n" ++
-                    "  br label %_fwo_lp_{d}\n" ++
-                    "_fwo_lp_{d}:\n" ++
-                    "  %_fwo_i_{d} = load {s}, ptr {s}, align {d}\n" ++
+                "  %_fwo_dep_{d} = load i32, ptr {s}, align 4\n" ++
+                    "  %_fwo_fep_{d} = getelementptr inbounds {{ ptr, {s}, ptr, {s} }}, ptr {s}, i32 %_fwo_dep_{d}\n" ++
+                    "  %_fwo_fr_{d} = load {{ ptr, {s}, ptr, {s} }}, ptr %_fwo_fep_{d}, align {d}\n" ++
+                    "  %_fwo_pp_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 0\n" ++
+                    "  %_fwo_pl_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 1\n" ++
+                    "  %_fwo_ap_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 2\n" ++
+                    "  %_fwo_al_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 3\n",
+                .{
+                    tmp_id,  dep_slot,  tmp_id,  ptr_int, ptr_int, fstk_slot,
+                    tmp_id,  tmp_id,    ptr_int, ptr_int, tmp_id,  ptr_bytes,
+                    tmp_id,  ptr_int,   ptr_int, tmp_id,  tmp_id,  ptr_int,
+                    ptr_int, tmp_id,    tmp_id,  ptr_int, ptr_int, tmp_id,
+                    tmp_id,  ptr_int,   ptr_int, tmp_id,
+                },
+            );
+            try state.print(
+                "  %_fwo_iep_{d} = getelementptr inbounds {s}, ptr {s}, i32 %_fwo_dep_{d}\n" ++
+                    "  %_fwo_i_{d} = load {s}, ptr %_fwo_iep_{d}, align {d}\n" ++
                     "  %_fwo_lt_{d} = icmp ult {s} %_fwo_i_{d}, %_fwo_pl_{d}\n" ++
-                    "  br i1 %_fwo_lt_{d}, label %_fwo_bd_{d}, label %{s}\n" ++
+                    "  br i1 %_fwo_lt_{d}, label %_fwo_bd_{d}, label %_fwo_pop_{d}\n" ++
+                    "_fwo_pop_{d}:\n" ++
+                    "  %_fwo_dz_{d} = icmp eq i32 %_fwo_dep_{d}, 0\n" ++
+                    "  br i1 %_fwo_dz_{d}, label %{s}, label %_fwo_pdec_{d}\n",
+                .{
+                    tmp_id, ptr_int,   pstk_slot, tmp_id,   tmp_id,
+                    ptr_int, tmp_id,   ptr_bytes, tmp_id,   ptr_int,
+                    tmp_id, tmp_id,    tmp_id,    tmp_id,   tmp_id,
+                    tmp_id, tmp_id,    tmp_id,    tmp_id,   done_lbl,
+                    tmp_id,
+                },
+            );
+            try state.print(
+                "_fwo_pdec_{d}:\n" ++
+                    "  %_fwo_ndep_{d} = sub i32 %_fwo_dep_{d}, 1\n" ++
+                    "  store i32 %_fwo_ndep_{d}, ptr {s}, align 4\n" ++
+                    "  br label %_fwo_lp_{d}\n" ++
                     "_fwo_bd_{d}:\n" ++
+                    "  %_fwo_ni_{d} = add {s} %_fwo_i_{d}, 1\n" ++
+                    "  store {s} %_fwo_ni_{d}, ptr %_fwo_iep_{d}, align {d}\n" ++
                     "  %_fwo_pep_{d} = getelementptr inbounds {{ ptr, {s} }}, ptr %_fwo_pp_{d}, {s} %_fwo_i_{d}\n",
                 .{
-                    tmp_id,   ptr_int,   ptr_int, args[1],
-                    tmp_id,   tmp_id,    tmp_id,  ptr_int,
-                    idx_slot, ptr_bytes, tmp_id,  ptr_int,
-                    tmp_id,   tmp_id,    tmp_id,  tmp_id,
-                    done_lbl, tmp_id,    tmp_id,  ptr_int,
-                    tmp_id,   ptr_int,   tmp_id,
+                    tmp_id,  tmp_id,  tmp_id,  tmp_id,    dep_slot,
+                    tmp_id,  tmp_id,  tmp_id,  ptr_int,   tmp_id,
+                    ptr_int, tmp_id,  tmp_id,  ptr_bytes, tmp_id,
+                    ptr_int, tmp_id,  ptr_int, tmp_id,
                 },
             );
             try state.print(
@@ -20728,6 +20770,45 @@ fn emitFmtWriteOpLlvm(
             defer emitter.allocator.free(asv_ssa);
 
             if (!emitter.cfg.target.isFreestanding()) {
+                if (std.mem.indexOfScalar(TypeId, emitter.fmt_type_list.items, .fmt_args_ty) != null) {
+                    try state.print(
+                        "  %_fwo_mfa_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
+                            "  %_fwo_nwd_{d} = icmp eq i16 %_fwo_sw_{d}, -1\n" ++
+                            "  %_fwo_dlt_{d} = icmp ult i32 %_fwo_dep_{d}, 7\n" ++
+                            "  %_fwo_fc1_{d} = and i1 %_fwo_mfa_{d}, %_fwo_nwd_{d}\n" ++
+                            "  %_fwo_fok_{d} = and i1 %_fwo_fc1_{d}, %_fwo_dlt_{d}\n" ++
+                            "  br i1 %_fwo_fok_{d}, label %_fwo_fpu_{d}, label %_fwo_fnx_{d}\n" ++
+                            "_fwo_fpu_{d}:\n",
+                        .{
+                            tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(),
+                            tmp_id, tmp_id, tmp_id,
+                            tmp_id, tmp_id, tmp_id,
+                            tmp_id, tmp_id, tmp_id,
+                            tmp_id, tmp_id, tmp_id,
+                            tmp_id, tmp_id,
+                        },
+                    );
+                    try state.print(
+                        "  %_fwo_pdep_{d} = add i32 %_fwo_dep_{d}, 1\n" ++
+                            "  %_fwo_pfep_{d} = getelementptr inbounds {{ ptr, {s}, ptr, {s} }}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
+                            "  %_fwo_nfa_{d} = load {{ ptr, {s}, ptr, {s} }}, ptr %_fwo_ad_{d}, align 1\n" ++
+                            "  store {{ ptr, {s}, ptr, {s} }} %_fwo_nfa_{d}, ptr %_fwo_pfep_{d}, align {d}\n" ++
+                            "  %_fwo_piep_{d} = getelementptr inbounds {s}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
+                            "  store {s} 0, ptr %_fwo_piep_{d}, align {d}\n" ++
+                            "  store i32 %_fwo_pdep_{d}, ptr {s}, align 4\n" ++
+                            "  br label %_fwo_lp_{d}\n" ++
+                            "_fwo_fnx_{d}:\n",
+                        .{
+                            tmp_id,    tmp_id,    tmp_id,  ptr_int,   ptr_int,
+                            fstk_slot, tmp_id,    tmp_id,  ptr_int,   ptr_int,
+                            tmp_id,    ptr_int,   ptr_int, tmp_id,    tmp_id,
+                            ptr_bytes, tmp_id,    ptr_int, pstk_slot, tmp_id,
+                            ptr_int,   tmp_id,    ptr_bytes, tmp_id,  dep_slot,
+                            tmp_id,    tmp_id,
+                        },
+                    );
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_fnx_{d}", .{tmp_id}));
+                }
                 for (emitter.fmt_type_list.items) |raw_cand_ty| {
                     const cand_ty = try unwrapTransparentType(emitter, raw_cand_ty);
                     const disp_b = lookupCustomFmtBodyIndexLlvm(emitter, cand_ty, false);
@@ -20738,7 +20819,7 @@ fn emitFmtWriteOpLlvm(
                         const ct_id = state.nextTmp();
                         try state.print(
                             "  %_fwo_mfn_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
-                                "  %_fwo_v0_{d} = icmp eq i32 %_fwo_vb_{d}, 0\n" ++
+                                "  %_fwo_v0_{d} = icmp ne i32 %_fwo_vb_{d}, 1\n" ++
                                 "  %_fwo_d0_{d} = icmp eq i32 %_fwo_de_{d}, 0\n" ++
                                 "  %_fwo_c1_{d} = and i1 %_fwo_mfn_{d}, %_fwo_v0_{d}\n" ++
                                 "  %_fwo_cd_{d} = and i1 %_fwo_c1_{d}, %_fwo_d0_{d}\n" ++
@@ -20890,11 +20971,9 @@ fn emitFmtWriteOpLlvm(
 
             try state.print(
                 "{s}:\n" ++
-                    "  %_fwo_ni_{d} = add {s} %_fwo_i_{d}, 1\n" ++
-                    "  store {s} %_fwo_ni_{d}, ptr {s}, align {d}\n" ++
                     "  br label %_fwo_lp_{d}\n" ++
                     "{s}:\n",
-                .{ next_lbl, tmp_id, ptr_int, tmp_id, ptr_int, tmp_id, idx_slot, ptr_bytes, tmp_id, done_lbl },
+                .{ next_lbl, tmp_id, done_lbl },
             );
             state.setLabelOwned(try emitter.allocator.dupe(u8, done_lbl));
         }
@@ -22875,11 +22954,11 @@ fn emitStd01IntrinsicOpLlvm(
                         "  %_peq_por_{d} = select i1 %_peq_lz_{d}, i1 true, i1 %_peq_peq_{d}\n" ++
                         "  %_v_{d} = select i1 %_peq_leq_{d}, i1 %_peq_por_{d}, i1 false\n",
                     .{
-                        t_id,    lhs_sl_ty, args[0], t_id,    lhs_sl_ty, args[0],
-                        t_id,    rhs_sl_ty, args[1], t_id,    rhs_sl_ty, args[1],
-                        t_id,    ptr_int,   t_id,    t_id,    t_id,      ptr_int,
-                        t_id,    t_id,      t_id,    t_id,    t_id,      t_id,
-                        t_id,    dst_raw,   t_id,    t_id,
+                        t_id, lhs_sl_ty, args[0], t_id, lhs_sl_ty, args[0],
+                        t_id, rhs_sl_ty, args[1], t_id, rhs_sl_ty, args[1],
+                        t_id, ptr_int,   t_id,    t_id, t_id,      ptr_int,
+                        t_id, t_id,      t_id,    t_id, t_id,      t_id,
+                        t_id, dst_raw,   t_id,    t_id,
                     },
                 );
             } else if (lhs_is_dyn and rhs_is_dyn) {
@@ -22892,9 +22971,9 @@ fn emitStd01IntrinsicOpLlvm(
                         "  %_peq_veq_{d} = icmp eq ptr %_peq_lv_{d}, %_peq_rv_{d}\n" ++
                         "  %_v_{d} = select i1 %_peq_deq_{d}, i1 %_peq_veq_{d}, i1 false\n",
                     .{
-                        t_id,    args[0], t_id, args[0], t_id, args[1], t_id, args[1],
-                        t_id,    t_id,    t_id, t_id,    t_id, t_id,    dst_raw,
-                        t_id,    t_id,
+                        t_id, args[0], t_id, args[0], t_id, args[1], t_id,    args[1],
+                        t_id, t_id,    t_id, t_id,    t_id, t_id,    dst_raw, t_id,
+                        t_id,
                     },
                 );
             } else {
@@ -23942,6 +24021,7 @@ fn resolveSourceTokenCoords(
 /// Initializes `!DICompileUnit` (`emissionKind: LineTablesOnly`, DWARF v5) when `vfs_source_map` is set.
 fn ensureDwarfCompileUnit(emitter: *LlvmModuleEmitter) !void {
     if (emitter.di_cu_md != 0 or emitter.input.vfs_source_map == null) return;
+    if (emitter.cfg.is_release_mode and emitter.cfg.target.isFreestanding()) return;
     if (emitter.di_empty_tuple_md == 0) {
         emitter.di_empty_tuple_md = try emitter.addMetadataNode("!{}");
     }

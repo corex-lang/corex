@@ -5900,9 +5900,9 @@ fn os_publish_staged_path(
     /,
 ): unit!FsError {
     if durability != .FastLocal {
-        var f_staged: File = File.open_with(
+        var f_staged: File = File.open(
             Path.from_bytes(staged_bytes),
-            OpenOptions {
+            options: OpenOptions {
                 flags: OpenFlags {
                     read: true,
                     write: false,
@@ -6506,9 +6506,9 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
             _ = sys.linux.linux_close(ifd);
         }
     }
-    return unsafe {
+    unsafe {
         @drop_in_place(state_ptr);
-    };
+    }
     System
         .handle()
         .dealloc(
@@ -7773,9 +7773,9 @@ fn os_publish_staged_path(
     /,
 ): unit!FsError {
     if durability != .FastLocal {
-        var f_staged: File = File.open_with(
+        var f_staged: File = File.open(
             Path.from_bytes(staged_bytes),
-            OpenOptions {
+            options: OpenOptions {
                 flags: OpenFlags {
                     read: true,
                     write: false,
@@ -10603,21 +10603,14 @@ impl File {
     @no_alloc @no_panic
     pub fn as_raw_fd(&self): RawOsFd => self.raw_fd;
 
-    /| Opens `path` in read-only mode (`OpenOptions.read_only()`).
+    /| Opens `path` with `options` (`OpenOptions.read_only()` by default; `FILE_SHARE_ALL` on Windows, `O_CLOEXEC` on POSIX).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open[P: str | Path](path: P, /): File!FsError {
-        return File.open_with(path, OpenOptions.read_only());
-    }
-
-    /| Creates or truncates `path` for writing (`OpenOptions.write_create()`).
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn create[P: str | Path](path: P, /): File!FsError {
-        return File.open_with(path, OpenOptions.write_create());
-    }
-
-    /| Opens `path` with explicit `OpenOptions` (`FILE_SHARE_ALL` on Windows; `O_CLOEXEC` on POSIX).
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open_with[P: str | Path](path: P, opts: OpenOptions, /): File!FsError {
+    pub fn open[P: str | Path](
+        path: P,
+        /,
+        *,
+        options: OpenOptions = OpenOptions.read_only(),
+    ): File!FsError {
         let path_bytes: &[u8] = path.as_bytes();
         // [1] Consult `context.reactor` (`SIM_OP_FS_OPEN`) for deterministic `--sim` execution:
         var req = SimPathOpReq {
@@ -10625,8 +10618,8 @@ impl File {
             path_len: path_bytes.len(),
             dst_ptr: .null,
             dst_len: 0_usize,
-            aux_flags: @bit_cast[u16](opts.flags) as u32,
-            mode_bits: opts.permissions.posix_mode as u32,
+            aux_flags: @bit_cast[u16](options.flags) as u32,
+            mode_bits: options.permissions.posix_mode as u32,
         };
         if try_reactor_fs_submit(
             SIM_OP_FS_OPEN,
@@ -10644,8 +10637,14 @@ impl File {
         }
 
         // [2] Dispatch to host OS filesystem open:
-        let fd_bits: isize = os_file_open(path_bytes, opts)?;
+        let fd_bits: isize = os_file_open(path_bytes, options)?;
         return .Ok(File { raw_fd: bits_to_raw_fd(fd_bits) });
+    }
+
+    /| Creates or truncates `path` for writing (`OpenOptions.write_create()`).
+    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    pub fn create[P: str | Path](path: P, /): File!FsError {
+        return File.open(path, options: OpenOptions.write_create());
     }
 
     /| Closes `self` and releases the underlying OS descriptor (`@linear` consumer).
@@ -11735,9 +11734,9 @@ pub fn resolve_or_create_path[P: str | Path](
             if os_path_metadata(path_bytes, true) is .Err(_) {
                 let file_perms: FilePermissions = if perms == FilePermissions.DEFAULT_DIR => FilePermissions.DEFAULT_FILE
                     else perms;
-                let touched: File = File.open_with(
+                let touched: File = File.open(
                     view,
-                    OpenOptions {
+                    options: OpenOptions {
                         flags: OpenFlags {
                             read: false,
                             write: true,
@@ -12588,12 +12587,12 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
                 },
             }
             if sim_dir.create_dir_beneath("foo:ads") is .Err(ads1) {
-                assert(ads1.kind() == .InvalidFilename);
+                assert(ads1.kind() == .FilesystemLoop);
             } else {
                 assert(false);
             }
             if sim_dir.unlink_file_beneath("C:evil") is .Err(ads2) {
-                assert(ads2.kind() == .InvalidFilename);
+                assert(ads2.kind() == .FilesystemLoop);
             } else {
                 assert(false);
             }

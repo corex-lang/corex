@@ -90,10 +90,13 @@ const ShimOp = enum(u16) {
     win_get_console_mode,
     win_set_console_mode,
     win_get_console_screen_buffer_info,
+    win_read_console_input_w,
     win_get_file_type,
     win_query_performance_counter,
     win_query_performance_frequency,
     win_get_system_time_precise,
+    win_get_dynamic_time_zone_information,
+    win_get_time_zone_information_for_year,
     win_sleep,
     win_get_command_line_w,
     win_get_environment_strings_w,
@@ -186,6 +189,8 @@ const ShimOp = enum(u16) {
     posix_kevent64,
     posix_poll,
     posix_isatty,
+    posix_tcgetattr,
+    posix_tcsetattr,
     posix_stat,
     posix_fstat,
     posix_lstat,
@@ -977,6 +982,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "GetConsoleScreenBufferInfo", .win_get_console_screen_buffer_info },
     .{ "GetCurrentDirectoryW", .win_get_current_directory_w },
     .{ "GetCurrentProcessId", .win_get_current_process_id },
+    .{ "GetDynamicTimeZoneInformation", .win_get_dynamic_time_zone_information },
     .{ "GetEnvironmentStringsW", .win_get_environment_strings_w },
     .{ "GetEnvironmentVariableW", .win_get_environment_variable_w },
     .{ "GetExitCodeProcess", .win_get_exit_code_process },
@@ -998,6 +1004,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "GetSystemInfo", .win_get_system_info },
     .{ "GetSystemTimePreciseAsFileTime", .win_get_system_time_precise },
     .{ "GetTempPathW", .win_get_temp_path_w },
+    .{ "GetTimeZoneInformationForYear", .win_get_time_zone_information_for_year },
     .{ "InitializeProcThreadAttributeList", .win_init_proc_thread_attr_list },
     .{ "LockFileEx", .win_lock_file_ex },
     .{ "MapViewOfFile", .win_map_view_of_file },
@@ -1006,6 +1013,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "PostQueuedCompletionStatus", .win_post_queued_completion_status },
     .{ "QueryPerformanceCounter", .win_query_performance_counter },
     .{ "QueryPerformanceFrequency", .win_query_performance_frequency },
+    .{ "ReadConsoleInputW", .win_read_console_input_w },
     .{ "ReadDirectoryChangesW", .win_read_directory_changes_w },
     .{ "ReadFile", .win_read_file },
     .{ "RegCloseKey", .win_reg_close_key },
@@ -1154,6 +1162,8 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "symlinkat", .posix_symlinkat },
     .{ "syscall", .posix_syscall },
     .{ "sysconf", .posix_sysconf },
+    .{ "tcgetattr", .posix_tcgetattr },
+    .{ "tcsetattr", .posix_tcsetattr },
     .{ "timerfd_create", .posix_timerfd_create },
     .{ "timerfd_settime", .posix_timerfd_settime },
     .{ "unlinkat", .posix_unlinkat },
@@ -2547,6 +2557,14 @@ fn evalWindowsHostOp(
             }
             return try retSigned(vm, ret_ty, ok);
         },
+        .win_read_console_input_w => {
+            if (call_site.args_len >= 4) {
+                const events_read_out = argPtr(vm, frame_idx, call_site, 3);
+                if (!events_read_out.alloc_id.isNullOrNone()) try writeVmU32(vm, events_read_out, 0);
+            }
+            sys_st.win_last_error = 6;
+            return try retSigned(vm, ret_ty, 0);
+        },
         .win_get_file_type => {
             const h_ptr = argPtr(vm, frame_idx, call_site, 0);
             if (h_ptr.alloc_id == vm.dangling_empty_alloc and
@@ -2577,6 +2595,26 @@ fn evalWindowsHostOp(
             std.mem.writeInt(u32, buf[4..8], ft[1], .little);
             try vm.writeScalarBytes(argPtr(vm, frame_idx, call_site, 0), 0, &buf);
             return .{ .scalar_u64 = 0 };
+        },
+        .win_get_dynamic_time_zone_information => {
+            const dtzi_out = argPtr(vm, frame_idx, call_site, 0);
+            if (!dtzi_out.alloc_id.isNullOrNone()) {
+                var zero_dtzi: [432]u8 = @splat(0);
+                try vm.writeScalarBytes(dtzi_out, 0, &zero_dtzi);
+            }
+            sys_st.win_last_error = 0;
+            return try retUnsigned(vm, ret_ty, 0);
+        },
+        .win_get_time_zone_information_for_year => {
+            if (call_site.args_len >= 3) {
+                const tzi_out = argPtr(vm, frame_idx, call_site, 2);
+                if (!tzi_out.alloc_id.isNullOrNone()) {
+                    var zero_tzi: [172]u8 = @splat(0);
+                    try vm.writeScalarBytes(tzi_out, 0, &zero_tzi);
+                }
+            }
+            sys_st.win_last_error = 0;
+            return try retSigned(vm, ret_ty, 1);
         },
         .win_sleep => {
             const ms: u32 = @truncate(try argU64(vm, frame_idx, call_site, 0));
@@ -4890,6 +4928,10 @@ fn evalPosixHostOp(
         },
         .posix_isatty => {
             return try retSigned(vm, ret_ty, 0);
+        },
+        .posix_tcgetattr, .posix_tcsetattr => {
+            _ = try setVmErrno(vm, 25, span);
+            return try retSigned(vm, ret_ty, -1);
         },
         .posix_clock_gettime => {
             const clk_id: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));

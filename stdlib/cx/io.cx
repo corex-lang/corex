@@ -416,7 +416,28 @@ pub struct SliceWriter {
 }
 
 // ------------------ Locked Standard Streams -------------------
-/| Lazily mapped `24 KiB` standard-stream buffer slab (`0` pre-`main` constructors, `0` cost when unused).
+/| Pure-byte live terminal indicator state owned by `StdioSlab` (`520 B`, `0` `cx.cli` dependencies).
+@repr(C, align: 8, zero_pad: true)
+struct LiveIndicatorSlot {
+    /| Atomic spinlock guarding `rendered_buf` (`0` = unlocked, `1` = locked).
+    pub slot_lock: u8,
+    /| `1` while an interactive `ProgressBarGuard` or `ThrobberGuard` owns the cursor line, `0` otherwise.
+    pub active: u8,
+    /| `1` when `DECSET 2026` synchronized output (`\x1B[?2026h`…`\x1B[?2026l`) is supported.
+    pub sync_2026: u8,
+    /| Descriptor hosting the live bar (`2` = `stderr`, `1` = `stdout`).
+    pub target_fd: u8,
+    /| Valid byte count in `rendered_buf` (`0..=512`).
+    pub rendered_len: u16,
+    /| `1` when the last intercepted write omitted a trailing `\n` (mid-line `print`/`eprint`).
+    pub mid_line: u8,
+    /| Explicit zero padding byte aligning `rendered_buf` to offset `8`.
+    pub pad0: u8 = 0_u8,
+    /| Latest rendered ANSI/UTF-8 status bar line (without leading `\r` or trailing `\n`).
+    pub rendered_buf: [u8; 512],
+}
+
+/| Lazily mapped `33.1 KiB` standard-stream and live-indicator buffer slab (`0` pre-`main` constructors, `0` cost when unused).
 @repr(C, align: 16)
 struct StdioSlab {
     /| `8 KiB` buffered `stdin` window preserved across `StdinLock` acquisitions.
@@ -433,6 +454,10 @@ struct StdioSlab {
     stderr_buf: [u8; 8_192],
     /| Saved `stderr` buffered byte count in `0..=8192`.
     stderr_filled: u32,
+    /| Thread-local `DECSET 2026` live progress/throbber line slot (`520 B`).
+    live_slot: LiveIndicatorSlot,
+    /| Scratch coalescing buffer (`8,192 B` flush + `512 B` live frame + `64 B` ANSI control framing).
+    live_coalesce_buf: [u8; LIVE_COALESCE_BUF_CAP],
 }
 
 /| `24 B` zero-initialized control block residing in `@tls_alloc_state()` bytes `224..248` (`0` pre-`main` init).
@@ -446,7 +471,7 @@ struct StdioTlsHeader {
     stdout_lock: u8,
     /| Atomic reentrancy/spin lock byte for `stderr` (`0` = unlocked, `1` = locked).
     stderr_lock: u8,
-    /| Cached TTY probe state (`0` = unprobed, `1` = pipe/file block-buffered, `3` = TTY line-buffered).
+    /| Cached TTY probe bitmask (`bit 0/1`: `stdout` probed/TTY; `bit 2/3`: `stderr` probed/TTY).
     tty_state: u8,
     /| Emergency `8 B` inline buffer used if `System.alloc_pages` fails under simulated OOM.
     emergency_buf: [u8; 8],
@@ -501,11 +526,35 @@ const BUF_WRITER_LINE_BUF_FLAG: u32 = 0x8000_0000_u32;
 /| Alignment (`16 B`) used for `System`-owned `BufReader` / `BufWriter` buffers.
 const OWNED_IO_BUF_ALIGN: usize = 16;
 
-/| Byte offset (`224`) inside the `384 B` `@tls_alloc_state()` block reserved for `StdioTlsHeader`.
+/| Byte offset (`224`) inside the `1024 B` `@tls_alloc_state()` block reserved for `StdioTlsHeader`.
 const STDIO_TLS_OFFSET: usize = 224;
+
+/| Byte offset (`392`) inside `@tls_alloc_state()` holding active stdio `FmtWriter.ctx` (`*mut opaque`).
+const ACTIVE_STDIO_FMT_CTX_OFFSET: usize = 392;
+
+/| Fixed byte offset (`400`) inside `@tls_alloc_state()` holding active stdio descriptor (`1` = `stdout`, `2` = `stderr`).
+const ACTIVE_STDIO_FMT_FD_OFFSET: usize = 400;
+
+/| Maximum byte length of a pre-rendered live progress/throbber terminal line (`512 B`).
+const LIVE_INDICATOR_BUF_CAP: usize = 512_usize;
+
+/| Capacity of `StdioSlab.live_coalesce_buf` (`8,768 B`).
+const LIVE_COALESCE_BUF_CAP: usize = 8_768_usize;
 
 /| Low-bit tag on `StdoutLock.lock_token` distinguishing `stderr` (`1`) from `stdout` (`0`).
 const STDIO_TOKEN_STDERR_BIT: usize = 1;
+
+/| `StdioTlsHeader.tty_state` bit `0` marking `stdout` (`fd = 1`) TTY detection complete.
+const STDIO_TTY_STDOUT_PROBED_BIT: u8 = 0x01_u8;
+
+/| `StdioTlsHeader.tty_state` bit `1` recording `stdout` (`fd = 1`) as an interactive TTY.
+const STDIO_TTY_STDOUT_IS_TTY_BIT: u8 = 0x02_u8;
+
+/| `StdioTlsHeader.tty_state` bit `2` marking `stderr` (`fd = 2`) TTY detection complete.
+const STDIO_TTY_STDERR_PROBED_BIT: u8 = 0x04_u8;
+
+/| `StdioTlsHeader.tty_state` bit `3` recording `stderr` (`fd = 2`) as an interactive TTY.
+const STDIO_TTY_STDERR_IS_TTY_BIT: u8 = 0x08_u8;
 
 /| SWAR `0x01` broadcast multiplier for 8-byte parallel byte search on `wasm32` and tails.
 const SWAR_ONES_U64: u64 = 0x0101_0101_0101_0101_u64;
@@ -1293,6 +1342,18 @@ fn acquire_stdio_lock(lock_ptr: *mut u8, /) {
     }
 }
 
+/| Attempts a single non-blocking atomic `u8` lock acquisition (`0 → 1`, Acquire) for re-entrant-safe TLS slots.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn try_acquire_stdio_lock(lock_ptr: *mut u8, /): bool {
+    if lock_ptr.is_null() {
+        return false;
+    }
+    let (_, is_acquired) = unsafe {
+        @atomic_cmpxchg(lock_ptr, 0_u8, 1_u8, .Acquire, .Relaxed, false)
+    };
+    return is_acquired;
+}
+
 /| Releases an atomic `u8` lock (`1 → 0`, Release).
 @std_cap_boundary(clears: [unsafe_op])
 fn release_stdio_lock(lock_ptr: *mut u8, /) {
@@ -1319,24 +1380,55 @@ fn ensure_stdio_slab(hdr: &mut StdioTlsHeader, /): *mut StdioSlab {
     return .null;
 }
 
+/| Returns `true` when `fd_num` (`1` = `stdout`, `2` = `stderr`) is attached to an interactive TTY (cached in `hdr.tty_state`).
+@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+fn is_stdio_fd_tty_cached(hdr: &mut StdioTlsHeader, fd_num: i32, /): bool {
+    if not context.reactor.vtable.is_null() {
+        if hdr.slab_ptr.is_null() {
+            return false;
+        }
+        let active_flag: u8 = unsafe {
+            @atomic_load(&raw hdr.slab_ptr.*.live_slot.active, .Acquire)
+        };
+        return active_flag != 0_u8;
+    }
+    if fd_num != 1 and fd_num != 2 {
+        return false;
+    }
+    let (probed_bit, tty_bit) = if fd_num == 2 {
+        (STDIO_TTY_STDERR_PROBED_BIT, STDIO_TTY_STDERR_IS_TTY_BIT)
+    } else {
+        (STDIO_TTY_STDOUT_PROBED_BIT, STDIO_TTY_STDOUT_IS_TTY_BIT)
+    };
+    let cur_state: u8 = unsafe {
+        @atomic_load(&raw hdr.tty_state, .Acquire)
+    };
+    if (cur_state & probed_bit) != 0_u8 {
+        return (cur_state & tty_bit) != 0_u8;
+    }
+    let is_tty: bool = if fd_num == 2 => is_host_stderr_tty() else is_host_stdout_tty();
+    let set_mask: u8 = probed_bit | (if is_tty => tty_bit else 0_u8);
+    var observed: u8 = cur_state;
+    loop {
+        let desired: u8 = (observed & ~(probed_bit | tty_bit)) | set_mask;
+        let (actual, updated) = unsafe {
+            @atomic_cmpxchg(&raw mut hdr.tty_state, observed, desired, .Release, .Relaxed, false)
+        };
+        if updated {
+            break;
+        }
+        observed = actual;
+    }
+    return is_tty;
+}
+
 /| Returns `true` when `stdout` (`fd = 1`) is attached to an interactive terminal (cached after first probe).
 @std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
 fn is_stdout_tty_cached(hdr: &mut StdioTlsHeader, /): bool {
     if not context.reactor.vtable.is_null() {
         return false;
     }
-    let cur_state: u8 = unsafe {
-        @atomic_load(&raw hdr.tty_state, .Acquire)
-    };
-    if cur_state != 0_u8 {
-        return (cur_state & 2_u8) != 0_u8;
-    }
-    let is_tty: bool = is_host_stdout_tty();
-    let next_state: u8 = if is_tty => 3_u8 else 1_u8;
-    unsafe {
-        @atomic_store(&raw mut hdr.tty_state, next_state, .Release);
-    }
-    return is_tty;
+    return is_stdio_fd_tty_cached(hdr, 1);
 }
 
 /| Submits `SIM_OP_STDIO_RW` to `context.reactor.vtable.submit_io` when attached (`flags`: `0` = read, `1` = write).
@@ -1412,6 +1504,25 @@ fn raw_stdio_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
         return .Ok(0_usize);
     }
     let fd_num = ctx.addr() as% i32;
+    let hdr_ptr: *mut StdioTlsHeader = stdio_tls_header();
+    let (slot_ptr, slab_ptr) = resolve_existing_live_slot_and_slab();
+    if not slot_ptr.is_null() {
+        let active_flag: u8 = unsafe {
+            @atomic_load(&raw slot_ptr.*.active, .Acquire)
+        };
+        if active_flag != 0_u8 {
+            return write_intercepted_live_stdio(fd_num, data, hdr_ptr, slot_ptr, slab_ptr);
+        }
+    }
+    return raw_stdio_write_once_unhooked(fd_num, data);
+}
+
+/| Performs a single unintercepted `stdout`/`stderr` write step via `context.reactor` or host OS.
+@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+fn raw_stdio_write_once_unhooked(fd_num: i32, data: &[u8], /): usize!IoError {
+    if data.is_empty() {
+        return .Ok(0_usize);
+    }
     let raw_data_ptr: *mut u8 = unsafe {
         data.as_ptr().cast_mut()
     };
@@ -1421,11 +1532,516 @@ fn raw_stdio_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
     return host_stdio_write(fd_num, data);
 }
 
+/| Writes all `bytes` to `fd_num` without re-entering `LiveIndicatorSlot` interception (retrying `.Interrupted`).
+@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque, may_panic])
+fn raw_stdio_write_all_unhooked(fd_num: i32, bytes: &[u8], /): unit!IoError {
+    var cursor = 0_usize;
+    let total: usize = bytes.len();
+    while cursor < total {
+        let tail: &[u8] = unsafe {
+            @slice_from_raw_parts(bytes.as_ptr().add(cursor), total -% cursor)
+        };
+        let wrote: usize = raw_stdio_write_once_unhooked(fd_num, tail) catch |err| {
+            if err.is_interrupted() {
+                continue;
+            }
+            return .Err(err);
+        };
+        if wrote == 0_usize {
+            return .Err(IoError.from_kind(.WriteZero, op: .Write));
+        }
+        cursor +|= wrote;
+    }
+    return .Ok(());
+}
+
+/| Appends `src` into `dst[pos..]` when sufficient capacity remains and returns the updated cursor.
+@std_cap_boundary(clears: [unsafe_op])
+fn append_raw_bytes(dst: &mut [u8], pos: usize, src: &[u8], /): usize {
+    let n: usize = src.len();
+    if n == 0_usize or pos > dst.len() or n > dst.len() -% pos {
+        return pos;
+    }
+    unsafe {
+        @memcpy(dst.as_mut_ptr().add(pos) as *mut opaque, src.as_ptr() as *opaque, n);
+    }
+    return pos +% n;
+}
+
+/| Returns `(active_live_slot_ptr, slab_ptr)` without allocating when `StdioSlab` is already mapped.
+@std_cap_boundary(clears: [unsafe_op])
+fn resolve_existing_live_slot_and_slab(): (*mut LiveIndicatorSlot, *mut StdioSlab) {
+    let hdr_ptr: *mut StdioTlsHeader = stdio_tls_header();
+    if hdr_ptr.is_null() {
+        return (.null, .null);
+    }
+    let slab_ptr: *mut StdioSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    if slab_ptr.is_null() {
+        return (.null, .null);
+    }
+    let slot_ptr: *mut LiveIndicatorSlot = unsafe {
+        &raw mut slab_ptr.*.live_slot
+    };
+    return (slot_ptr, slab_ptr);
+}
+
+/| Coalesces `DECSET 2026` erase + `data` + redrawn live bar frame (`mid_line`-aware) and returns `.Ok(data.len())`.
+@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque, may_panic])
+fn write_intercepted_live_stdio(
+    fd_num: i32,
+    data: &[u8],
+    hdr_ptr: *mut StdioTlsHeader,
+    slot_ptr: *mut LiveIndicatorSlot,
+    slab_ptr: *mut StdioSlab,
+    /,
+): usize!IoError {
+    if data.is_empty() {
+        return .Ok(0_usize);
+    }
+    if slot_ptr.is_null() {
+        return raw_stdio_write_once_unhooked(fd_num, data);
+    }
+    if hdr_ptr.is_null() {
+        return raw_stdio_write_once_unhooked(fd_num, data);
+    }
+    let lock_ptr: *mut u8 = unsafe {
+        &raw mut slot_ptr.*.slot_lock
+    };
+    if not try_acquire_stdio_lock(lock_ptr) {
+        return raw_stdio_write_once_unhooked(fd_num, data);
+    }
+    defer release_stdio_lock(lock_ptr);
+
+    let slot: &mut LiveIndicatorSlot = unsafe {
+        &mut slot_ptr.*
+    };
+    if slot.active == 0_u8 {
+        return raw_stdio_write_once_unhooked(fd_num, data);
+    }
+
+    let bar_fd: i32 = if slot.target_fd == 1_u8 => 1 else 2;
+    if fd_num != bar_fd {
+        let hdr_ref: &mut StdioTlsHeader = unsafe {
+            &mut hdr_ptr.*
+        };
+        if not is_stdio_fd_tty_cached(hdr_ref, fd_num) {
+            return raw_stdio_write_once_unhooked(fd_num, data);
+        }
+    }
+
+    let use_sync: bool = slot.sync_2026 != 0_u8;
+    let bar_len: usize = if (slot.rendered_len as usize) > LIVE_INDICATOR_BUF_CAP {
+        LIVE_INDICATOR_BUF_CAP
+    } else {
+        slot.rendered_len as usize
+    };
+    let bar_slice: &[u8] = unsafe {
+        @slice_from_raw_parts(&raw slot.rendered_buf[0], bar_len)
+    };
+    let was_mid_line: bool = slot.mid_line != 0_u8;
+    let needs_newline: bool = (data.get_copy(data.len() -% 1_usize) orelse b'\n') != b'\n';
+    let coalesce_slab: *mut StdioSlab = if fd_num == bar_fd and data.len() <= DEFAULT_IO_BUF_SIZE => slab_ptr
+        else .null;
+
+    // [1] Case B – Partial line (`needs_newline == true`): never inject `\n`; defer bar redraw until `\n`:
+    if needs_newline {
+        slot.mid_line = 1_u8;
+        if was_mid_line {
+            raw_stdio_write_all_unhooked(fd_num, data)?;
+            return .Ok(data.len());
+        }
+        if not coalesce_slab.is_null() {
+            let coalesce_buf: &mut [u8] = unsafe {
+                &mut coalesce_slab.*.live_coalesce_buf
+            };
+            var pos = 0_usize;
+            if use_sync {
+                pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026h");
+            }
+            pos = append_raw_bytes(coalesce_buf, pos, b"\r\x1B[2K");
+            pos = append_raw_bytes(coalesce_buf, pos, data);
+            if use_sync {
+                pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026l");
+            }
+            let coalesced: &[u8] = unsafe {
+                @slice_from_raw_parts(coalesce_buf.as_ptr(), pos)
+            };
+            raw_stdio_write_all_unhooked(fd_num, coalesced)?;
+            return .Ok(data.len());
+        }
+        if use_sync {
+            raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?2026h\r\x1B[2K\x1B[?2026l")?;
+        } else {
+            raw_stdio_write_all_unhooked(bar_fd, b"\r\x1B[2K")?;
+        }
+        raw_stdio_write_all_unhooked(fd_num, data)?;
+        return .Ok(data.len());
+    }
+
+    // [2] Case C – Completing an earlier partial line (`was_mid_line == true` and trailing `\n`):
+    slot.mid_line = 0_u8;
+    if was_mid_line {
+        if not coalesce_slab.is_null() {
+            let coalesce_buf: &mut [u8] = unsafe {
+                &mut coalesce_slab.*.live_coalesce_buf
+            };
+            var pos = 0_usize;
+            if use_sync {
+                pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026h");
+            }
+            pos = append_raw_bytes(coalesce_buf, pos, data);
+            pos = append_raw_bytes(coalesce_buf, pos, bar_slice);
+            if use_sync {
+                pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026l");
+            }
+            let coalesced: &[u8] = unsafe {
+                @slice_from_raw_parts(coalesce_buf.as_ptr(), pos)
+            };
+            raw_stdio_write_all_unhooked(fd_num, coalesced)?;
+            return .Ok(data.len());
+        }
+        raw_stdio_write_all_unhooked(fd_num, data)?;
+        if bar_len > 0_usize {
+            var redraw_buf: [u8; 544] = [0_u8; 544];
+            var r_pos = 0_usize;
+            if use_sync {
+                r_pos = append_raw_bytes(&mut redraw_buf, r_pos, b"\x1B[?2026h");
+            }
+            r_pos = append_raw_bytes(&mut redraw_buf, r_pos, bar_slice);
+            if use_sync {
+                r_pos = append_raw_bytes(&mut redraw_buf, r_pos, b"\x1B[?2026l");
+            }
+            let redraw_slice: &[u8] = unsafe {
+                @slice_from_raw_parts(&raw redraw_buf[0], r_pos)
+            };
+            raw_stdio_write_all_unhooked(bar_fd, redraw_slice)?;
+        }
+        return .Ok(data.len());
+    }
+
+    // [3] Case A – Full newline-terminated write (`was_mid_line == false` and trailing `\n`):
+    if not coalesce_slab.is_null() {
+        let coalesce_buf: &mut [u8] = unsafe {
+            &mut coalesce_slab.*.live_coalesce_buf
+        };
+        var pos = 0_usize;
+        if use_sync {
+            pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026h");
+        }
+        pos = append_raw_bytes(coalesce_buf, pos, b"\r\x1B[2K");
+        pos = append_raw_bytes(coalesce_buf, pos, data);
+        pos = append_raw_bytes(coalesce_buf, pos, bar_slice);
+        if use_sync {
+            pos = append_raw_bytes(coalesce_buf, pos, b"\x1B[?2026l");
+        }
+        let coalesced: &[u8] = unsafe {
+            @slice_from_raw_parts(coalesce_buf.as_ptr(), pos)
+        };
+        raw_stdio_write_all_unhooked(fd_num, coalesced)?;
+        return .Ok(data.len());
+    }
+
+    // Cross-FD (`stdout` vs `stderr` TTY) or oversized write with guaranteed `DECSET 2026` close on error:
+    if use_sync {
+        raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?2026h\r\x1B[2K")?;
+    } else {
+        raw_stdio_write_all_unhooked(bar_fd, b"\r\x1B[2K")?;
+    }
+    if raw_stdio_write_all_unhooked(fd_num, data) is .Err(write_err) {
+        if use_sync {
+            raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?2026l") catch {};
+        }
+        return .Err(write_err);
+    }
+    if bar_len > 0_usize and raw_stdio_write_all_unhooked(bar_fd, bar_slice) is .Err(bar_err) {
+        if use_sync {
+            raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?2026l") catch {};
+        }
+        return .Err(bar_err);
+    }
+    if use_sync {
+        raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?2026l")?;
+    }
+    return .Ok(data.len());
+}
+
+/| Lazily maps `StdioSlab` and returns the active thread's `LiveIndicatorSlot` pointer (`null` on OOM).
+@std_cap_boundary(clears: [unsafe_op, alloc])
+fn stdio_active_live_slot_ptr(): *mut LiveIndicatorSlot {
+    let hdr_ptr: *mut StdioTlsHeader = stdio_tls_header();
+    if hdr_ptr.is_null() {
+        return .null;
+    }
+    let hdr: &mut StdioTlsHeader = unsafe {
+        &mut hdr_ptr.*
+    };
+    let slab_ptr: *mut StdioSlab = ensure_stdio_slab(hdr);
+    if slab_ptr.is_null() {
+        return .null;
+    }
+    return unsafe {
+        &raw mut slab_ptr.*.live_slot
+    };
+}
+
+/| Updates `LiveIndicatorSlot` and emits one coalesced `DECSET 2026` frame (`\r\x1B[2K<frame>`) to `target_fd`.
+@std_cap_boundary(emits: [fs, blocking_sync], clears: [
+    ffi,
+    unsafe_op,
+    alloc,
+    may_panic,
+    indirect_opaque,
+])
+pub(pkg) fn stdio_update_live_frame(
+    target_fd: u8,
+    sync_2026: bool,
+    hide_cursor: bool,
+    frame: &[u8],
+    /,
+): unit!IoError {
+    let slot_ptr: *mut LiveIndicatorSlot = stdio_active_live_slot_ptr();
+    if slot_ptr.is_null() {
+        return .Ok(());
+    }
+    let lock_ptr: *mut u8 = unsafe {
+        &raw mut slot_ptr.*.slot_lock
+    };
+    if not try_acquire_stdio_lock(lock_ptr) {
+        return .Ok(());
+    }
+
+    let eff_fd: u8 = if target_fd == 1_u8 => 1_u8 else 2_u8;
+    let clamped_len: usize = if frame.len() > LIVE_INDICATOR_BUF_CAP => LIVE_INDICATOR_BUF_CAP
+        else frame.len();
+    var stack_frame: [u8; 568] = [0_u8; 568];
+    var pos = 0_usize;
+    {
+        let slot: &mut LiveIndicatorSlot = unsafe {
+            &mut slot_ptr.*
+        };
+        let was_mid_line: bool = slot.mid_line != 0_u8;
+        slot.mid_line = 0_u8;
+        if clamped_len > 0_usize {
+            unsafe {
+                @memcpy(
+                    (&raw mut slot.rendered_buf[0]) as *mut opaque,
+                    frame.as_ptr() as *opaque,
+                    clamped_len,
+                );
+            }
+        }
+        slot.target_fd = eff_fd;
+        slot.sync_2026 = if sync_2026 => 1_u8 else 0_u8;
+        slot.rendered_len = clamped_len as% u16;
+        unsafe {
+            @atomic_store(&raw mut slot.active, 1_u8, .Release);
+        }
+
+        if sync_2026 {
+            pos = append_raw_bytes(&mut stack_frame, pos, b"\x1B[?2026h");
+        }
+        if hide_cursor {
+            pos = append_raw_bytes(&mut stack_frame, pos, b"\x1B[?25l");
+        }
+        if was_mid_line {
+            pos = append_raw_bytes(&mut stack_frame, pos, b"\n");
+        }
+        pos = append_raw_bytes(&mut stack_frame, pos, b"\r\x1B[2K");
+        let clamped_slice: &[u8] = unsafe {
+            @slice_from_raw_parts(frame.as_ptr(), clamped_len)
+        };
+        pos = append_raw_bytes(&mut stack_frame, pos, clamped_slice);
+        if sync_2026 {
+            pos = append_raw_bytes(&mut stack_frame, pos, b"\x1B[?2026l");
+        }
+    }
+    release_stdio_lock(lock_ptr);
+
+    let out_slice: &[u8] = unsafe {
+        @slice_from_raw_parts(&raw stack_frame[0], pos)
+    };
+    return raw_stdio_write_all_unhooked(eff_fd as i32, out_slice);
+}
+
+/| Deactivates `LiveIndicatorSlot`, clears the live line, writes optional `final_line`, and restores cursor visibility.
+@std_cap_boundary(emits: [fs, blocking_sync], clears: [
+    ffi,
+    unsafe_op,
+    alloc,
+    may_panic,
+    indirect_opaque,
+])
+pub(pkg) fn stdio_clear_live_frame(final_line: &[u8], /): unit!IoError {
+    let (slot_ptr, _) = resolve_existing_live_slot_and_slab();
+    if slot_ptr.is_null() {
+        return .Ok(());
+    }
+    let lock_ptr: *mut u8 = unsafe {
+        &raw mut slot_ptr.*.slot_lock
+    };
+    if not try_acquire_stdio_lock(lock_ptr) {
+        return .Ok(());
+    }
+
+    var bar_fd: i32 = 2;
+    var use_sync = false;
+    var was_mid_line = false;
+    {
+        let slot: &mut LiveIndicatorSlot = unsafe {
+            &mut slot_ptr.*
+        };
+        if slot.active == 0_u8 {
+            release_stdio_lock(lock_ptr);
+            return .Ok(());
+        }
+        bar_fd = if slot.target_fd == 1_u8 => 1 else 2;
+        use_sync = slot.sync_2026 != 0_u8;
+        was_mid_line = slot.mid_line != 0_u8;
+        unsafe {
+            @atomic_store(&raw mut slot.active, 0_u8, .Release);
+        }
+        slot.rendered_len = 0_u16;
+        slot.mid_line = 0_u8;
+    }
+    release_stdio_lock(lock_ptr);
+
+    if final_line.len() <= 576_usize {
+        var stack_clear: [u8; 648] = [0_u8; 648];
+        var pos = 0_usize;
+        if use_sync {
+            pos = append_raw_bytes(&mut stack_clear, pos, b"\x1B[?2026h");
+        }
+        if was_mid_line {
+            pos = append_raw_bytes(&mut stack_clear, pos, b"\n");
+        }
+        pos = append_raw_bytes(&mut stack_clear, pos, b"\r\x1B[2K");
+        pos = append_raw_bytes(&mut stack_clear, pos, final_line);
+        pos = append_raw_bytes(&mut stack_clear, pos, b"\x1B[?25h");
+        if use_sync {
+            pos = append_raw_bytes(&mut stack_clear, pos, b"\x1B[?2026l");
+        }
+        let out_slice: &[u8] = unsafe {
+            @slice_from_raw_parts(&raw stack_clear[0], pos)
+        };
+        return raw_stdio_write_all_unhooked(bar_fd, out_slice);
+    }
+
+    if use_sync {
+        let open_seq: &[u8] = if was_mid_line => b"\x1B[?2026h\n\r\x1B[2K"
+            else b"\x1B[?2026h\r\x1B[2K";
+        raw_stdio_write_all_unhooked(bar_fd, open_seq)?;
+    } else {
+        let open_seq: &[u8] = if was_mid_line => b"\n\r\x1B[2K" else b"\r\x1B[2K";
+        raw_stdio_write_all_unhooked(bar_fd, open_seq)?;
+    }
+    if raw_stdio_write_all_unhooked(bar_fd, final_line) is .Err(write_err) {
+        if use_sync {
+            raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?25h\x1B[?2026l") catch {};
+        } else {
+            raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?25h") catch {};
+        }
+        return .Err(write_err);
+    }
+    if use_sync {
+        return raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?25h\x1B[?2026l");
+    }
+    return raw_stdio_write_all_unhooked(bar_fd, b"\x1B[?25h");
+}
+
+/| Resets any residual thread-local `LiveIndicatorSlot` state without I/O during `SimWorld` teardown (`--sim`).
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub(pkg) fn stdio_reset_live_frame_for_sim() {
+    let hdr_ptr: *mut StdioTlsHeader = stdio_tls_header();
+    if hdr_ptr.is_null() {
+        return;
+    }
+    let slab_ptr: *mut StdioSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    if slab_ptr.is_null() {
+        return;
+    }
+    let slab: &mut StdioSlab = unsafe {
+        &mut slab_ptr.*
+    };
+    slab.live_slot.active = 0_u8;
+    slab.live_slot.rendered_len = 0_u16;
+    slab.live_slot.mid_line = 0_u8;
+    slab.live_slot.slot_lock = 0_u8;
+}
+
+/| Resolves `1` (`stdout`), `2` (`stderr`), or `0` (non-stdio) for `writer` (unwrapping `WRITER_SENTINEL_BUF`).
+@std_cap_boundary(clears: [unsafe_op])
+fn resolve_stdio_stream_fd(writer: &Writer, /): u8 {
+    var cur: Writer = writer.*;
+    var depth = 0_u8;
+    while depth < 4_u8 {
+        let vt_addr: usize = cur.vtable.addr();
+        if vt_addr == WRITER_SENTINEL_STDIO {
+            let fd_addr: usize = cur.ctx.addr();
+            return if fd_addr == 1_usize => 1_u8
+                else if fd_addr == 2_usize => 2_u8
+                else 0_u8;
+        }
+        if vt_addr == WRITER_SENTINEL_BUF {
+            let bw_ptr = cur.ctx.cast[BufWriter]();
+            if bw_ptr.is_null() {
+                return 0_u8;
+            }
+            cur = unsafe {
+                bw_ptr.*.downstream
+            };
+            depth +%= 1_u8;
+            continue;
+        }
+        return 0_u8;
+    }
+    return 0_u8;
+}
+
+/| Swaps `(ACTIVE_STDIO_FMT_CTX_OFFSET, ACTIVE_STDIO_FMT_FD_OFFSET)` in `@tls_alloc_state()`, returning previous values.
+@std_cap_boundary(clears: [unsafe_op])
+fn swap_active_stdio_fmt_tls(new_ctx: *mut opaque, new_fd: u8, /): (*mut opaque, u8) {
+    let raw_tls = @tls_alloc_state().cast[u8]();
+    if raw_tls.is_null() {
+        return (.null, 0_u8);
+    }
+    let ctx_slot = unsafe {
+        raw_tls.add(ACTIVE_STDIO_FMT_CTX_OFFSET).cast[*mut opaque]()
+    };
+    let fd_slot: *mut u8 = unsafe {
+        raw_tls.add(ACTIVE_STDIO_FMT_FD_OFFSET)
+    };
+    if ctx_slot.is_null() {
+        return (.null, 0_u8);
+    }
+    if fd_slot.is_null() {
+        return (.null, 0_u8);
+    }
+    return unsafe {
+        let prev_ctx: *mut opaque = ctx_slot.*;
+        let prev_fd: u8 = fd_slot.*;
+        ctx_slot.* = new_ctx;
+        fd_slot.* = new_fd;
+        (prev_ctx, prev_fd)
+    };
+}
+
 /| Linux host `isatty(STDOUT_FILENO)` predicate.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn is_host_stdout_tty(): bool {
     return unsafe {
         sys.linux.linux_isatty(sys.linux.STDOUT_FILENO) != 0
+    };
+}
+
+/| Linux host `isatty(STDERR_FILENO)` predicate.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_host_stderr_tty(): bool {
+    return unsafe {
+        sys.linux.linux_isatty(sys.linux.STDERR_FILENO) != 0
     };
 }
 
@@ -1481,6 +2097,14 @@ fn is_host_stdout_tty(): bool {
     };
 }
 
+/| macOS Darwin host `isatty(STDERR_FILENO)` predicate.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_host_stderr_tty(): bool {
+    return unsafe {
+        sys.macos.darwin_isatty(sys.macos.STDERR_FILENO) != 0
+    };
+}
+
 /| macOS Darwin host `read(STDIN_FILENO, dst_ptr, cap)` wrapper.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
@@ -1530,6 +2154,21 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
 fn is_host_stdout_tty(): bool {
     let handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(sys.windows.STD_OUTPUT_HANDLE)
+    };
+    if handle.is_null() or (handle.addr() as% isize) == sys.windows.INVALID_HANDLE_BITS {
+        return false;
+    }
+    var mode_out = 0_u32;
+    return unsafe {
+        sys.windows.win32_get_console_mode(handle, &raw mut mode_out) != 0
+    };
+}
+
+/| Windows host `GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE))` TTY predicate.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_host_stderr_tty(): bool {
+    let handle: *mut opaque = unsafe {
+        sys.windows.win32_get_std_handle(sys.windows.STD_ERROR_HANDLE)
     };
     if handle.is_null() or (handle.addr() as% isize) == sys.windows.INVALID_HANDLE_BITS {
         return false;
@@ -1614,6 +2253,16 @@ fn is_host_stdout_tty(): bool {
     return rc == 0_u16 and stat_out.fs_filetype == sys.wasi.WASI_FILETYPE_CHARACTER_DEVICE;
 }
 
+/| WASI Preview 1 `fd_fdstat_get(2)` TTY predicate (`WASI_FILETYPE_CHARACTER_DEVICE`).
+@cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_host_stderr_tty(): bool {
+    var stat_out = @default_init[sys.wasi.WasiFdstat]();
+    let rc: u16 = unsafe {
+        sys.wasi.wasi_fd_fdstat_get(sys.wasi.WASI_STDERR_FD, &raw mut stat_out)
+    };
+    return rc == 0_u16 and stat_out.fs_filetype == sys.wasi.WASI_FILETYPE_CHARACTER_DEVICE;
+}
+
 /| WASI Preview 1 `fd_read(0)` wrapper.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
@@ -1653,6 +2302,12 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
 ))
 fn is_host_stdout_tty(): bool => false;
+
+/| Freestanding target `stderr` TTY stub (`wasm32-unknown-freestanding`) keeping zero host imports.
+@cfg(not (
+    target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
+))
+fn is_host_stderr_tty(): bool => false;
 
 /| Freestanding target `stdin` stub returning immediate EOF (`0`).
 @cfg(not (
@@ -3021,6 +3676,7 @@ impl Writer {
     /| Streams `args` (`SE-12` `FmtArgs`) via a `512 B` stack coalescing bridge with `0` heap allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
     pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
+        let stdio_fd: u8 = resolve_stdio_stream_fd(&self.*);
         var bridge = WriterFmtBridge {
             target: &raw mut self.*,
             scratch: [0_u8; 512],
@@ -3031,6 +3687,18 @@ impl Writer {
             ctx: (&raw mut bridge) as *mut opaque,
             write_fn: writer_fmt_bridge_cb,
         };
+        var prev_ctx: *mut opaque = .null;
+        var prev_fd = 0_u8;
+        if stdio_fd != 0_u8 {
+            let (old_ctx, old_fd) = swap_active_stdio_fmt_tls(fmt_sink.ctx, stdio_fd);
+            prev_ctx = old_ctx;
+            prev_fd = old_fd;
+        }
+        defer {
+            if stdio_fd != 0_u8 {
+                _ = swap_active_stdio_fmt_tls(prev_ctx, prev_fd);
+            }
+        }
         @fmt_write(&mut fmt_sink, args) catch {
             return .Err(bridge.sticky_err orelse IoError.from_kind(.Other, op: .Write));
         };
@@ -3801,6 +4469,7 @@ impl BufWriter {
     /| Streams `args` (`FmtArgs`) directly into `self.buf_ptr` with `0` heap allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
     pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
+        let stdio_fd: u8 = resolve_stdio_stream_fd(&self.downstream);
         var bridge = BufWriterFmtBridge {
             target: &raw mut self.*,
             sticky_err: .None,
@@ -3809,6 +4478,18 @@ impl BufWriter {
             ctx: (&raw mut bridge) as *mut opaque,
             write_fn: buf_writer_fmt_bridge_cb,
         };
+        var prev_ctx: *mut opaque = .null;
+        var prev_fd = 0_u8;
+        if stdio_fd != 0_u8 {
+            let (old_ctx, old_fd) = swap_active_stdio_fmt_tls(fmt_sink.ctx, stdio_fd);
+            prev_ctx = old_ctx;
+            prev_fd = old_fd;
+        }
+        defer {
+            if stdio_fd != 0_u8 {
+                _ = swap_active_stdio_fmt_tls(prev_ctx, prev_fd);
+            }
+        }
         @fmt_write(&mut fmt_sink, args) catch {
             return .Err(bridge.sticky_err orelse IoError.from_kind(.Other, op: .Write));
         };
@@ -4328,6 +5009,22 @@ pub fn eprintln(args: FmtArgs = "", /) {
     err_out.release();
 }
 
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        @size_of[LiveIndicatorSlot]() == 520_usize,
+        "LiveIndicatorSlot must be exact 520 bytes",
+    );
+    @compile_assert(
+        @size_of[StdioSlab]() <= 65_536_usize,
+        "StdioSlab must fit inside a single 64 KiB OS virtual page",
+    );
+    @compile_assert(
+        ACTIVE_STDIO_FMT_FD_OFFSET + 1_usize <= 408_usize,
+        "Active stdio format TLS slots (392..408) must not overlap AnsiFmtTlsState at 408",
+    );
+}
+
 // ---------------------------------------- TESTS ----------------------------------------
 /| Stateful mock writer recording `write_count`, `flush_count`, and optional failure triggers for unit tests.
 struct FailingTestSink {
@@ -4397,11 +5094,11 @@ struct MockSimStdio {
     /| Current read cursor in `stdin_src`.
     stdin_pos: usize,
     /| Captured `stdout` (`fd = 1`) bytes.
-    stdout_cap: [u8; 64],
+    stdout_cap: [u8; 256],
     /| Captured `stdout` byte count.
     stdout_len: usize,
     /| Captured `stderr` (`fd = 2`) bytes.
-    stderr_cap: [u8; 64],
+    stderr_cap: [u8; 256],
     /| Captured `stderr` byte count.
     stderr_len: usize,
 }
@@ -4450,7 +5147,7 @@ extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission): i64 
     }
     if rw_flags == 1_u8 and (fd_num == 1 or fd_num == 2) {
         if fd_num == 1 {
-            let avail_out: usize = 64_usize -| state.stdout_len;
+            let avail_out: usize = 256_usize -| state.stdout_len;
             let copy_out: usize = if req_len < avail_out => req_len else avail_out;
             if copy_out > 0_usize and not buf_ptr.is_null() {
                 unsafe {
@@ -4463,7 +5160,7 @@ extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission): i64 
                 state.stdout_len +%= copy_out;
             }
         } else {
-            let avail_err: usize = 64_usize -| state.stderr_len;
+            let avail_err: usize = 256_usize -| state.stderr_len;
             let copy_err: usize = if req_len < avail_err => req_len else avail_err;
             if copy_err > 0_usize and not buf_ptr.is_null() {
                 unsafe {
@@ -4621,8 +5318,8 @@ test "BufWriter vectored coalescing, FmtArgs print, and close on flush error" {
     let vec_n: usize = bw.write_vectored(&parts) catch unreachable;
     assert(vec_n == 9_usize);
     bw.print(f"ok={true}") catch unreachable;
-    assert(sw.position() == 0_u64);
-    bw.close() catch unreachable;
+    assert(bw.buffered_len() == 16_usize);
+    (own bw).close() catch unreachable;
     assert(sw.written() == "item=42; ok=true".as_bytes());
 
     // Verify `BufWriter.close` frees `System` buffer and propagates `.Err` when downstream flush fails:
@@ -4725,9 +5422,9 @@ test "Reactor-routed stdin_locked, stdout_locked, stderr_locked, println, and ep
         stdin_src: [0_u8; 32],
         stdin_len: 11_usize,
         stdin_pos: 0_usize,
-        stdout_cap: [0_u8; 64],
+        stdout_cap: [0_u8; 256],
         stdout_len: 0_usize,
-        stderr_cap: [0_u8; 64],
+        stderr_cap: [0_u8; 256],
         stderr_len: 0_usize,
     };
     let fixture = b"line1\nline2";
@@ -4766,5 +5463,55 @@ test "Reactor-routed stdin_locked, stdout_locked, stderr_locked, println, and ep
     let err_cap_ref: &[u8] = &sim_state.stderr_cap;
     if err_len <= err_cap_ref.len() {
         assert(err_cap_ref[0..err_len] == "warn=7\n".as_bytes());
+    }
+}
+
+test "LiveIndicatorSlot DECSET 2026 atomic coalescing and cross-fd coordination" {
+    var sim_state = MockSimStdio {
+        stdin_src: [0_u8; 32],
+        stdin_len: 0_usize,
+        stdin_pos: 0_usize,
+        stdout_cap: [0_u8; 256],
+        stdout_len: 0_usize,
+        stderr_cap: [0_u8; 256],
+        stderr_len: 0_usize,
+    };
+    let vtable = ReactorVTable { submit_io: .Some(mock_sim_submit_io), .. };
+
+    with context.reactor = &raw vtable {
+        with context.reactor_ctx = (&raw mut sim_state) as *mut opaque {
+            stdio_update_live_frame(2_u8, true, true, b"[====>   ] 50%") catch unreachable;
+            eprintln("step-err");
+            println("step-out");
+            print("part1-");
+            {
+                let out_lock: StdoutLock = stdout_locked();
+                (own out_lock).flush_and_release() catch unreachable;
+            }
+            print("part2\n");
+            {
+                let out_lock2: StdoutLock = stdout_locked();
+                (own out_lock2).flush_and_release() catch unreachable;
+            }
+            stdio_clear_live_frame(b"done\n") catch unreachable;
+        }
+    }
+
+    let live_out_len: usize = sim_state.stdout_len;
+    let live_out_cap: &[u8] = &sim_state.stdout_cap;
+    if live_out_len <= live_out_cap.len() {
+        assert(live_out_cap[0..live_out_len] == "step-out\npart1-part2\n".as_bytes());
+    } else {
+        assert(false);
+    }
+    let live_err_len: usize = sim_state.stderr_len;
+    let live_err_cap: &[u8] = &sim_state.stderr_cap;
+    if live_err_len <= live_err_cap.len() {
+        let err_str: str = cx.str.from_utf8(live_err_cap[0..live_err_len]) catch "";
+        assert(err_str.contains("\x1B[?2026h\x1B[?25l\r\x1B[2K[====>   ] 50%\x1B[?2026l"));
+        assert(err_str.contains("\x1B[?2026h\r\x1B[2Kstep-err\n[====>   ] 50%\x1B[?2026l"));
+        assert(err_str.contains("\r\x1B[2Kdone\n\x1B[?25h\x1B[?2026l"));
+    } else {
+        assert(false);
     }
 }

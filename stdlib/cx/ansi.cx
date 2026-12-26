@@ -1,0 +1,4930 @@
+/# Scoped ANSI SGR Styling, UAX #29 Layout, and Terminal Control (`cx.ansi`)
+/#
+/# Implements 16-byte `Copy` `Style` (`IntoBytes`, shared 1-to-1 with `cx.tui.Cell`), the typed
+/# operator-composable (`|`) and fluent `S` namespace, an 8-frame `132 B` inline `StyleStack` with
+/# targeted outer-attribute restoration (`SGR 22`/`39`/`49`/`59`), `TermCaps` detection,
+/# `UAX #29` grapheme-cluster-safe ANSI measurement/slicing/truncation/wrapping, 2D perceptual
+/# gradients, `OSC 2/7/8/52`, and `@linear` `Term` restoration guards (`STD-08`).
+/#
+/# Pure in-memory sinks (`String.fmt`, `Arena.fmt`, `SliceWriter.print`, `S.const_str`) resolve
+/# deterministically to `TermCaps.FULL` with zero OS syscalls, while standard streams lazily
+/# honor `NO_COLOR`, `FORCE_COLOR`, `$TMUX >= 3.7`, and automatic color-depth downsampling.
+
+use core/async.Reactor;
+use core/sys;
+use cx/meta.ComptimeStrBuilder;
+
+use ./color.{
+    Ansi16,
+    Color,
+    ColorSpace,
+    ContrastMethod,
+    GradientStop,
+    ansi256_to_color,
+    sample_gradient,
+};
+use ./env;
+use ./io.{IoError, SliceWriter, Writer};
+use ./math;
+use ./mem.Arena;
+use ./path.Path;
+use ./str;
+
+// ---------------------------------------- TYPES ----------------------------------------
+// --------------- Capabilities, Colors & Styles ----------------
+/| Policy controlling ANSI escape-sequence emission (`Auto`, `Always`, or `Never`).
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum ColorChoice: u8 {
+    /| Enables ANSI output iff target stream is a VT-capable TTY and `NO_COLOR` is unset/empty (`0`).
+    Auto = 0,
+    /| Forces ANSI output regardless of stream redirection (`1`).
+    Always = 1,
+    /| Suppresses all ANSI SGR and `OSC 8` escape sequences (`2`).
+    Never = 2,
+}
+
+/| Supported terminal color-depth tiers for automatic palette downsampling.
+@derive(Copy, Equatable, Comparable, Hash, Clone, Debug)
+pub enum ColorDepth: u8 {
+    /| Disable all ANSI color and SGR emission (`0`).
+    None = 0,
+    /| 4-bit 16-color standard and bright ANSI SGR (`30..37`, `90..97`, `40..47`, `100..107`, `1`).
+    Ansi16 = 1,
+    /| 8-bit `xterm-256` indexed SGR (`38;5;n`, `48;5;n`, `58;5;n`, `2`).
+    Ansi256 = 2,
+    /| 24-bit TrueColor RGB SGR (`38;2;r;g;b`, `48;2;r;g;b`, `58;2;r;g;b`, `3`).
+    TrueColor = 3,
+}
+
+/| Discriminant tag for 4-byte [TermColor] slots inside [Style].
+@derive(Copy, Equatable, Comparable, Hash, Clone, Debug)
+pub enum TermColorKind: u8 {
+    /| Inherit the terminal emulator's active default foreground, background, or underline color (`0`).
+    Default = 0,
+    /| 4-bit [Ansi16] palette index stored in `c0` (`0..=15`, `1`).
+    Ansi16 = 1,
+    /| 8-bit `xterm-256` palette index stored in `c0` (`0..=255`, `2`).
+    Ansi256 = 2,
+    /| Direct 24-bit sRGB channels stored in `(c0, c1, c2)` (`3`).
+    Rgb = 3,
+}
+
+/| Exact 4-byte (`align 4`) terminal color slot (`IntoBytes`) supporting default, indexed, and TrueColor modes.
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
+pub struct TermColor {
+    /| Color encoding family (`Default`, `Ansi16`, `Ansi256`, or `Rgb`).
+    pub kind: TermColorKind = .Default,
+    /| Red channel (`Rgb`), palette index (`Ansi16` / `Ansi256`), or `0` (`Default`).
+    pub c0: u8 = 0_u8,
+    /| Green channel (`Rgb`) or `0`.
+    pub c1: u8 = 0_u8,
+    /| Blue channel (`Rgb`) or `0`.
+    pub c2: u8 = 0_u8,
+}
+
+/| Underline decoration geometry (`SGR 4` and Kitty/ECMA sub-parameters `4:2`..`4:5`).
+@derive(Copy, Equatable, Comparable, Hash, Clone, Debug)
+pub enum UnderlineKind: u8 {
+    /| No underline decoration (`0`, reset `SGR 24`).
+    None = 0,
+    /| Standard single straight underline (`1`, `SGR 4`).
+    Single = 1,
+    /| Double straight underline (`2`, `SGR 4:2`, avoiding ECMA-48 `SGR 21` bold-reset collisions).
+    Double = 2,
+    /| Wavy / diagnostic undercurl (`3`, `SGR 4:3`).
+    Curly = 3,
+    /| Dotted underline (`4`, `SGR 4:4`).
+    Dotted = 4,
+    /| Dashed underline (`5`, `SGR 4:5`).
+    Dashed = 5,
+}
+
+/| Packed 16-bit SGR typographic attribute mask (`2 B`, shared 1-to-1 with `cx.tui.Cell`).
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub bit_field AttrMask: u16 {
+    /| Bold / increased intensity (`SGR 1`, reset `22`).
+    pub bold: bool,
+    /| Dim / faint intensity (`SGR 2`, reset `22`).
+    pub dim: bool,
+    /| Italicized glyph posture (`SGR 3`, reset `23`).
+    pub italic: bool,
+    /| Underline geometry code (`0 = None`, `1..=5 = Single..Dashed`, reset `24`).
+    pub underline: u8[3],
+    /| Slow blink (`SGR 5`, reset `25`).
+    pub blink: bool,
+    /| Reverse video foreground/background swap (`SGR 7`, reset `27`).
+    pub inverse: bool,
+    /| Concealed / hidden text (`SGR 8`, reset `28`).
+    pub hidden: bool,
+    /| Crossed-out / strikethrough (`SGR 9`, reset `29`).
+    pub strike: bool,
+    /| Top overline (`SGR 53`, reset `55`).
+    pub overline: bool,
+    _: 5 = 0,
+}
+
+/| Packed 16-bit explicit SGR group-reset directives (`2 B`, backing `S.RESET` and `S.RESET_*`).
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub bit_field ResetMask: u16 {
+    /| Reset all SGR attributes and colors (`SGR 0`).
+    pub all: bool,
+    /| Reset bold and dim intensity (`SGR 22`).
+    pub intensity: bool,
+    /| Reset italic posture (`SGR 23`).
+    pub italic: bool,
+    /| Reset underline decoration (`SGR 24`).
+    pub underline: bool,
+    /| Reset slow blink (`SGR 5` -> `25`).
+    pub blink: bool,
+    /| Reset reverse video (`SGR 27`).
+    pub inverse: bool,
+    /| Reset concealed / hidden mode (`SGR 28`).
+    pub hidden: bool,
+    /| Reset strikethrough (`SGR 29`).
+    pub strike: bool,
+    /| Reset top overline (`SGR 55`).
+    pub overline: bool,
+    /| Reset foreground color (`SGR 39`).
+    pub fg: bool,
+    /| Reset background color (`SGR 49`).
+    pub bg: bool,
+    /| Reset underline color (`SGR 59`).
+    pub ul_color: bool,
+    _: 4 = 0,
+}
+
+/| Exact 16-byte (`align 4`) `Copy` terminal style (`IntoBytes`, `2 x u64` registers).
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
+pub struct Style {
+    /| Foreground text color (`4 B`).
+    pub fg: TermColor = TermColor.DEFAULT,
+    /| Background cell color (`4 B`).
+    pub bg: TermColor = TermColor.DEFAULT,
+    /| Independent underline color (`SGR 58`, `4 B`; `.Default` tracks `fg`).
+    pub ul_color: TermColor = TermColor.DEFAULT,
+    /| Packed typographic modifiers and underline geometry (`2 B`).
+    pub attrs: AttrMask = AttrMask.NONE,
+    /| Explicit SGR reset directives (`2 B`).
+    pub resets: ResetMask = ResetMask.NONE,
+}
+
+/| Fixed 132-byte (`8 * 16 B` frames + `4 B` depth/overflow state) inline stack tracking nested SGR scopes.
+@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+pub struct StyleStack {
+    /| Inline stack of merged active [Style] frames (`0..MAX_STYLE_STACK_DEPTH`).
+    pub frames: [Style; 8] = [Style.PLAIN; 8],
+    /| Active in-array frame count (`0..=8`).
+    pub depth: u8 = 0_u8,
+    /| Explicit alignment padding keeping `sizeof(StyleStack) == 132` bytes.
+    pub pad0: u8 = 0_u8,
+    /| Saturating overflow counter balancing `push`/`pop` pairs above depth `8` without premature outer pops.
+    pub overflow_depth: u16 = 0_u16,
+}
+
+/| Exact 12-byte (`align 2`, `zero_pad`) detected terminal capability snapshot (`W0413` value-passed).
+@repr(C, align: 2, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct TermCaps {
+    /| Maximum active color-depth tier (`.None` when `NO_COLOR`, `TERM=dumb`, or `--color=never`).
+    pub color_depth: ColorDepth = .None,
+    /| `true` when the target stream refers to an interactive console or TTY.
+    pub is_tty: bool = false,
+    /| `true` when `DECSET 2026` (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized updates are supported.
+    pub sync_output_2026: bool = false,
+    /| `true` when `SGR 4:2..5` styled underlines and `SGR 58` underline colors are supported.
+    pub styled_underlines: bool = false,
+    /| `true` when `OSC 8` clickable hyperlinks are supported.
+    pub osc8_hyperlinks: bool = false,
+    /| `true` when `OSC 52` clipboard writes are supported.
+    pub osc52_clipboard: bool = false,
+    /| `true` when Kitty progressive keyboard disambiguation (`CSI > 1 u`) is supported.
+    pub kitty_keyboard: bool = false,
+    /| Detected terminal width in character columns (`80` fallback when redirected or unknown).
+    pub width_cols: u16 = 80_u16,
+    /| Detected terminal height in character rows (`24` fallback when redirected or unknown).
+    pub height_rows: u16 = 24_u16,
+}
+
+// ------------------ Format Adapters & Guards ------------------
+/| Zero-allocation stack `Display` and `Debug` wrapper applying [Style] around `value` with `FmtSpec` forwarding.
+@derive(Copy, Equatable, Clone, Debug)
+pub struct Styled[T] {
+    /| Wrapped payload formatted with outer alignment/numeric `FmtSpec`.
+    pub value: T,
+    /| Scoped SGR [Style] pushed before `value` and popped cleanly on exit.
+    pub style: Style,
+}
+
+/| Zero-allocation stack `Display` and `Debug` wrapper emitting an `OSC 8` clickable hyperlink around `value`.
+@derive(Copy, Equatable, Clone, Debug)
+pub struct Hyperlink[T] {
+    /| Target hyperlink URI (`OSC 8` sequence omitted when empty or `not caps.osc8_hyperlinks`).
+    pub uri: str,
+    /| Wrapped visible label value formatted with outer `FmtSpec`.
+    pub value: T,
+    /| Optional scoped SGR [Style] applied to the link label.
+    pub style: Style = Style.PLAIN,
+}
+
+/| Granularity unit for 1D and 2D terminal text gradients in [write_gradient].
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum GradientUnit: u8 {
+    /| Sample gradient color per `UAX #29` extended grapheme cluster (`0`).
+    Char = 0,
+    /| Sample gradient color uniformly across each contiguous non-whitespace word (`1`).
+    Word = 1,
+    /| Sample gradient color uniformly per line along the 2D projection vector (`2`).
+    Line = 2,
+}
+
+/| Zero-allocation multi-stop 1D/2D perceptual gradient descriptor for [write_gradient].
+@derive(Copy, Clone, Debug)
+pub struct GradientSpec {
+    /| Ordered color stops in `[0.0, 1.0]`.
+    pub stops: &[GradientStop],
+    /| Gradient direction angle in degrees (`0.0` = left-to-right, `90.0` = top-to-bottom).
+    pub angle_deg: f32 = 0.0_f32,
+    /| Interpolation color space (`.Oklab` by default).
+    pub space: ColorSpace = .Oklab,
+    /| Coloring granularity (`.Char`, `.Word`, or `.Line`).
+    pub granularity: GradientUnit = .Char,
+    /| Terminal character cell height-to-width aspect ratio (`2.0` default for 2D angles).
+    pub cell_aspect: f32 = 2.0_f32,
+    /| When `true`, applies sampled colors to background (`bg`) instead of foreground (`fg`).
+    pub is_bg: bool = false,
+    /| When `true` and `not is_bg`, skips re-coloring ASCII whitespace clusters (`' '`, `'\t'`).
+    pub skip_whitespace: bool = true,
+    /| Base typographic attributes (`S.BOLD`, `S.UNDERLINE`, etc.) merged onto each colored cluster.
+    pub base_style: Style = Style.PLAIN,
+}
+
+/| Hardware cursor shape selector for `DECSCUSR` (`CSI Ps SP q`).
+@derive(Copy, Equatable, Hash, Clone, Debug)
+pub enum CursorShape: u8 {
+    /| Restore user-configured terminal default cursor (`0`).
+    DefaultUser = 0,
+    /| Blinking block cursor (`1`).
+    BlinkingBlock = 1,
+    /| Steady non-blinking block cursor (`2`).
+    SteadyBlock = 2,
+    /| Blinking underline cursor (`3`).
+    BlinkingUnderline = 3,
+    /| Steady non-blinking underline cursor (`4`).
+    SteadyUnderline = 4,
+    /| Blinking vertical bar / beam cursor (`5`).
+    BlinkingBar = 5,
+    /| Steady non-blinking vertical bar / beam cursor (`6`).
+    SteadyBar = 6,
+}
+
+/| Failure reason returned when streaming an `OSC 52` clipboard write via [Term.copy_clipboard_osc52].
+@derive(From, Copy, Equatable, Clone, Debug)
+pub enum Osc52Error {
+    /| Raw UTF-8 payload length exceeded [Term.MAX_OSC52_RAW_BYTES] (`74,994` bytes = `100,000` base64 bytes).
+    PayloadTooLarge {
+        /| Actual byte length of the rejected payload.
+        pub byte_len: usize,
+        /| Maximum permitted raw UTF-8 byte length (`74,994`).
+        pub max_bytes: usize,
+    },
+    /| Underlying terminal [Writer] failed while streaming or flushing the escape sequence.
+    @from
+    Io(IoError),
+}
+
+/| Zero-sized bright foreground style namespace (`S.BR.RED`, `S.BR.BLUE`, etc.).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct BrStyles {}
+
+/| Zero-sized bright background style namespace (`S.BG.BR.RED`, `S.BG.BR.BLUE`, etc.).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct BgBrStyles {}
+
+/| Zero-sized background style namespace (`S.BG.RED`, `S.BG.BR.BLUE`, `S.BG.hex("#67F")`, etc.).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct BgStyles {}
+
+/| Zero-sized terse static terminal style namespace (`(S.BOLD | S.BR.BLUE)(val)`, `S.hex("#67F")(val)`).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct S {}
+
+/| Zero-sized terminal control, cursor, `OSC 2/7/52`, and `@linear` mode-guard namespace.
+@derive(Copy, Equatable, Clone, Debug)
+pub struct Term {}
+
+/| `@linear` guard guaranteeing cursor restoration (`\x1b[?25h`) via `.restore()` or `.discard_on_err()`.
+@linear
+pub struct CursorHideGuard {
+    /| Value-copied `16 B` `Writer` handle (avoiding `&mut Writer` exclusivity conflicts while live).
+    out: Writer,
+    /| `true` when `\x1b[?25l` was emitted on an interactive TTY.
+    active: bool,
+}
+
+/| `@linear` guard guaranteeing alternate-screen exit (`\x1b[?1049l`) via `.restore()` or `.discard_on_err()`.
+@linear
+pub struct AltScreenGuard {
+    /| Value-copied `16 B` `Writer` handle.
+    out: Writer,
+    /| `true` when `\x1b[?1049h` was emitted on an interactive TTY.
+    active: bool,
+}
+
+/| `@linear` guard bracketing a tear-free `DECSET 2026` synchronized frame (`\x1b[?2026l`) via `.end_frame()`.
+@linear
+pub struct SyncUpdateGuard {
+    /| Value-copied `16 B` `Writer` handle.
+    out: Writer,
+    /| `true` when `\x1b[?2026h` was emitted on a `DECSET 2026`-capable TTY.
+    active: bool,
+}
+
+/| `@linear` guard restoring POSIX `termios` (`60 B` Linux / `72 B` Darwin) or Win32 Console modes on `.restore()`.
+@repr(C, align: 8) @linear
+pub struct RawModeGuard {
+    /| POSIX file descriptor (`0`) or raw Win32 input `HANDLE` address.
+    fd_or_handle: usize,
+    /| `72`-byte (`9 x u64`, `align 8`) storage holding `LinuxTermios` (`60 B`), `DarwinTermios` (`72 B`), or Win32 mode.
+    saved_words: [u64; 9],
+    /| Saved Win32 `STD_OUTPUT_HANDLE` console mode when `0x0004` was enabled on entry.
+    out_mode_saved: u32,
+    /| `true` when `out_mode_saved` must be restored on Win32 `STD_OUTPUT_HANDLE`.
+    has_out_mode: bool,
+    /| `true` when Kitty keyboard protocol (`\x1b[>1u`) was pushed and must be popped (`\x1b[<u`).
+    kitty_pushed: bool,
+    /| `true` when OS terminal mode was modified and must be restored.
+    active: bool,
+}
+
+// -------------------- SGR & TLS Sink State --------------------
+/| Internal OS console probe snapshot returned by platform-specific `probe_os_console`.
+@derive(Copy)
+struct OsConsoleProbe {
+    /| `true` when the target stream is an interactive console or TTY.
+    is_tty: bool = false,
+    /| `true` when ANSI/VT escape processing is active on the target stream.
+    vt_enabled: bool = false,
+    /| Detected terminal width in columns (`0` when unavailable).
+    width_cols: u16 = 0_u16,
+    /| Detected terminal height in rows (`0` when unavailable).
+    height_rows: u16 = 0_u16,
+}
+
+/| Per-sink scoped formatting state inside thread-local `AnsiFmtTlsState` (`176 B` on 64-bit, `160 B` on `wasm32`).
+@repr(C, align: 8) @derive(Copy, Clone)
+struct AnsiSinkSlot {
+    /| Stack or heap address of the active `FmtWriter` identifying this sink (`0` when free).
+    sink_addr: usize,
+    /| Raw UTF-8 pointer of the outer `OSC 8` URI preserved across nested [Hyperlink] spans (`.null` when inactive).
+    outer_uri_ptr: *u8,
+    /| Byte length of `outer_uri_ptr` (`0` when inactive).
+    outer_uri_len: usize,
+    /| Active [TermCaps] governing color downsampling and `OSC 8` emission on this sink.
+    caps: TermCaps,
+    /| `true` while this slot is actively bound to a formatting sink.
+    in_use: bool,
+    /| `true` when explicitly pre-bound by [write_fmt], [format_string], or [format_in].
+    pinned_by_caller: bool,
+    /| Saturating `OSC 8` nesting counter (`0` = no open hyperlink).
+    osc8_depth: u16,
+    /| Inline 8-frame `132 B` [StyleStack] (`0` heap allocations).
+    stack: StyleStack,
+}
+
+/| Zero-initialized thread-local ANSI formatting state anchored at `@tls_alloc_state() + 408` (`384 B` on 64-bit).
+@repr(C, align: 8)
+struct AnsiFmtTlsState {
+    /| Two re-entrant formatting slots supporting nested `String.fmt` inside `Writer.print`.
+    slots: [AnsiSinkSlot; 2],
+    /| Lazily probed [TermCaps] cache for `stdout` (`index 0`, `fd = 1`) and `stderr` (`index 1`, `fd = 2`).
+    stdio_caps: [TermCaps; 2],
+    /| Bitmask of probed standard streams (`bit 0` = stdout probed, `bit 1` = stderr probed).
+    stdio_probed_mask: u8,
+    /| Explicit trailing alignment padding to `8` bytes.
+    pad0: [u8; 7],
+}
+
+/| Stack `FmtWriter` coalescing bridge streaming formatted ANSI output into a `&mut Writer`.
+struct AnsiWriterBridge {
+    /| Destination `Writer` pointer.
+    target: *mut Writer,
+    /| `512`-byte stack coalescing scratch buffer.
+    scratch: [u8; 512],
+    /| Number of buffered bytes currently in `scratch`.
+    filled: usize,
+    /| First encountered `IoError` when `target.write_all` fails.
+    sticky_err: IoError?,
+}
+
+/| Stack `FmtWriter` bridge appending capability-bound ANSI output into a `str.String`.
+struct AnsiStringBridge {
+    /| Destination `str.String` pointer (heap-backed or `Arena`-backed).
+    target: *mut str.String,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Maximum inline SGR nesting depth tracked by [StyleStack] before overflow-balanced elision (`8`).
+pub const MAX_STYLE_STACK_DEPTH: usize = 8_usize;
+
+/| Fixed byte offset (`392`) inside `1024 B` `@tls_alloc_state()` holding `io.cx`'s active stdio `FmtWriter.ctx`.
+const ACTIVE_STDIO_FMT_CTX_OFFSET: usize = 392_usize;
+
+/| Fixed byte offset (`400`) inside `1024 B` `@tls_alloc_state()` holding `io.cx`'s active stdio descriptor (`1` or `2`).
+const ACTIVE_STDIO_FMT_FD_OFFSET: usize = 400_usize;
+
+/| Fixed byte offset (`408`) inside `1024 B` `@tls_alloc_state()` reserved for `AnsiFmtTlsState`.
+const ANSI_FMT_TLS_OFFSET: usize = 408_usize;
+
+/| RFC 4648 standard Base64 alphabet table used by `OSC 52` streaming chunks (`64 B` `.rodata`).
+const BASE64_ALPHABET: [u8; 64] = [
+    b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
+    b'I', b'J', b'K', b'L', b'M', b'N', b'O', b'P',
+    b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X',
+    b'Y', b'Z', b'a', b'b', b'c', b'd', b'e', b'f',
+    b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n',
+    b'o', b'p', b'q', b'r', b's', b't', b'u', b'v',
+    b'w', b'x', b'y', b'z', b'0', b'1', b'2', b'3',
+    b'4', b'5', b'6', b'7', b'8', b'9', b'+', b'/',
+];
+
+/| Uppercase hexadecimal digit table used by `OSC 7` URI percent-encoding (`16 B` `.rodata`).
+const HEX_UPPER: [u8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+    b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+];
+
+// -------------------------------------- INTERNALS --------------------------------------
+// -------------------- SGR & TLS Sink State --------------------
+/| Reads `buf[idx]` (`0` when out of bounds) without emitting runtime bounds-check traps.
+fn read_b(buf: &[u8], idx: usize, /): u8 => buf.get_copy(idx) orelse 0_u8;
+
+/| Writes `val` into `buf[idx]` when `idx < buf.len()` without emitting runtime bounds-check traps.
+fn write_b(buf: &mut [u8], idx: usize, val: u8, /) {
+    if buf.get_mut(idx) is .Some(slot) {
+        slot.* = val;
+    }
+}
+
+/| Slices `buf[start..end]` (`b""` when out of bounds) without emitting runtime bounds-check traps.
+fn slice_b(buf: &[u8], start: usize, end: usize, /): &[u8] =>
+    buf.get_range(start, end) orelse b"";
+
+/| Compares `lhs` and `rhs` for ASCII case-insensitive equality (`@no_alloc @no_panic`).
+fn is_ascii_eq_ignore_case(lhs: str, rhs: str, /): bool =>
+    lhs.equals(rhs, ignore_ascii_case: true);
+
+/| Returns `true` when `haystack` contains `needle` (ASCII case-insensitive).
+fn has_ascii_ignore_case(haystack: str, needle: str, /): bool =>
+    haystack.contains(needle, ignore_ascii_case: true);
+
+/| Parses leading `"<major>.<minor>"` version numbers from `$TERM_PROGRAM_VERSION` (e.g., `"3.7a"` -> `(3, 7)`).
+fn parse_major_minor_version(ver_text: str, /): (u16, u16) {
+    let bytes: &[u8] = ver_text.as_bytes();
+    var idx = 0_usize;
+    while idx < bytes.len() and (bytes[idx] < b'0' or bytes[idx] > b'9') {
+        idx += 1_usize;
+    }
+    var major = 0_u16;
+    var saw_major = false;
+    while idx < bytes.len() and bytes[idx] >= b'0' and bytes[idx] <= b'9' {
+        saw_major = true;
+        major = major *| 10_u16 +| ((bytes[idx] -% b'0') as u16);
+        idx += 1_usize;
+    }
+    if not saw_major or idx >= bytes.len() or bytes[idx] != b'.' {
+        return (major, 0_u16);
+    }
+    idx += 1_usize;
+    var minor = 0_u16;
+    while idx < bytes.len() and bytes[idx] >= b'0' and bytes[idx] <= b'9' {
+        minor = minor *| 10_u16 +| ((bytes[idx] -% b'0') as u16);
+        idx += 1_usize;
+    }
+    return (major, minor);
+}
+
+/| Appends `val` (`0..=255`) as decimal ASCII digits into `buf[len..]`.
+fn append_u8_dec_sgr(buf: &mut [u8; 96], len: &mut usize, val: u8, /) {
+    let pos: usize = len.*;
+    if pos +% 3_usize > 96_usize {
+        return;
+    }
+    if val >= 100_u8 {
+        write_b(&mut buf.*, pos, b'0' +% (val / 100_u8));
+        write_b(&mut buf.*, pos +% 1_usize, b'0' +% ((val / 10_u8) % 10_u8));
+        write_b(&mut buf.*, pos +% 2_usize, b'0' +% (val % 10_u8));
+        len.* = pos +% 3_usize;
+    } else if val >= 10_u8 {
+        write_b(&mut buf.*, pos, b'0' +% (val / 10_u8));
+        write_b(&mut buf.*, pos +% 1_usize, b'0' +% (val % 10_u8));
+        len.* = pos +% 2_usize;
+    } else {
+        write_b(&mut buf.*, pos, b'0' +% val);
+        len.* = pos +% 1_usize;
+    }
+}
+
+/| Appends `;` (when not `first`) followed by decimal SGR parameter `code` into `buf[len..]`.
+fn append_sgr_code(buf: &mut [u8; 96], len: &mut usize, first: &mut bool, code: u8, /) {
+    if not first.* {
+        let pos: usize = len.*;
+        if pos < 96_usize {
+            write_b(&mut buf.*, pos, b';');
+            len.* = pos +% 1_usize;
+        }
+    }
+    first.* = false;
+    append_u8_dec_sgr(buf, len, code);
+}
+
+/| Appends downsampled foreground (`role = 0`), background (`role = 1`), or underline (`role = 2`) SGR parameters.
+fn append_downsampled_color_sgr(
+    buf: &mut [u8; 96],
+    len: &mut usize,
+    first: &mut bool,
+    role: u8,
+    color: TermColor,
+    /,
+) {
+    match color.kind {
+        .Default => {
+            let reset_code: u8 = if role == 0_u8 => 39_u8
+                else if role == 1_u8 => 49_u8
+                else 59_u8;
+            append_sgr_code(buf, len, first, reset_code);
+        },
+        .Ansi16 => {
+            let idx: u8 = color.c0 & 15_u8;
+            if role == 2_u8 {
+                append_sgr_code(buf, len, first, 58_u8);
+                append_sgr_code(buf, len, first, 5_u8);
+                append_sgr_code(buf, len, first, idx);
+            } else {
+                let sgr_base: u8 = if idx < 8_u8 => (if role == 0_u8 => 30_u8 else 40_u8) +% idx
+                    else (if role == 0_u8 => 90_u8 else 100_u8) +% (idx -% 8_u8);
+                append_sgr_code(buf, len, first, sgr_base);
+            }
+        },
+        .Ansi256 => {
+            let ext_code: u8 = if role == 0_u8 => 38_u8
+                else if role == 1_u8 => 48_u8
+                else 58_u8;
+            append_sgr_code(buf, len, first, ext_code);
+            append_sgr_code(buf, len, first, 5_u8);
+            append_sgr_code(buf, len, first, color.c0);
+        },
+        .Rgb => {
+            let ext_code: u8 = if role == 0_u8 => 38_u8
+                else if role == 1_u8 => 48_u8
+                else 58_u8;
+            append_sgr_code(buf, len, first, ext_code);
+            append_sgr_code(buf, len, first, 2_u8);
+            append_sgr_code(buf, len, first, color.c0);
+            append_sgr_code(buf, len, first, color.c1);
+            append_sgr_code(buf, len, first, color.c2);
+        },
+    }
+}
+
+/| Encodes the minimal single-CSI SGR delta transitioning from `prev` to `next` into `buf` (`<= 79 B`), returning byte length.
+fn emit_sgr_transition_buf(
+    buf: &mut [u8; 96],
+    prev: Style,
+    next: Style,
+    caps: TermCaps,
+    /,
+): usize {
+    if caps.color_depth == .None {
+        return 0_usize;
+    }
+    if not next.resets.all and next.resets == ResetMask.NONE and prev == next {
+        return 0_usize;
+    }
+
+    buf[0] = 0x1B_u8;
+    buf[1] = b'[';
+    var len = 2_usize;
+    var first = true;
+
+    var eff_prev: Style = prev;
+    var eff_resets: ResetMask = next.resets;
+    if next.resets.all {
+        append_sgr_code(buf, &mut len, &mut first, 0_u8);
+        eff_prev = Style.PLAIN;
+        eff_resets = ResetMask.NONE;
+    }
+
+    // [1] Shared intensity group (`SGR 1` bold + `SGR 2` dim share ECMA-48 reset `SGR 22`):
+    let lost_bold: bool = eff_prev.attrs.bold and not next.attrs.bold;
+    let lost_dim: bool = eff_prev.attrs.dim and not next.attrs.dim;
+    if lost_bold or lost_dim or eff_resets.intensity {
+        append_sgr_code(buf, &mut len, &mut first, 22_u8);
+        if next.attrs.bold {
+            append_sgr_code(buf, &mut len, &mut first, 1_u8);
+        }
+        if next.attrs.dim {
+            append_sgr_code(buf, &mut len, &mut first, 2_u8);
+        }
+    } else {
+        if not eff_prev.attrs.bold and next.attrs.bold {
+            append_sgr_code(buf, &mut len, &mut first, 1_u8);
+        }
+        if not eff_prev.attrs.dim and next.attrs.dim {
+            append_sgr_code(buf, &mut len, &mut first, 2_u8);
+        }
+    }
+
+    // [2] Independent boolean SGR modifiers (`23`, `25`, `27`, `28`, `29`, `55`):
+    if next.attrs.italic {
+        if not eff_prev.attrs.italic {
+            append_sgr_code(buf, &mut len, &mut first, 3_u8);
+        }
+    } else if eff_prev.attrs.italic or eff_resets.italic {
+        append_sgr_code(buf, &mut len, &mut first, 23_u8);
+    }
+
+    if next.attrs.blink {
+        if not eff_prev.attrs.blink {
+            append_sgr_code(buf, &mut len, &mut first, 5_u8);
+        }
+    } else if eff_prev.attrs.blink or eff_resets.blink {
+        append_sgr_code(buf, &mut len, &mut first, 25_u8);
+    }
+
+    if next.attrs.inverse {
+        if not eff_prev.attrs.inverse {
+            append_sgr_code(buf, &mut len, &mut first, 7_u8);
+        }
+    } else if eff_prev.attrs.inverse or eff_resets.inverse {
+        append_sgr_code(buf, &mut len, &mut first, 27_u8);
+    }
+
+    if next.attrs.hidden {
+        if not eff_prev.attrs.hidden {
+            append_sgr_code(buf, &mut len, &mut first, 8_u8);
+        }
+    } else if eff_prev.attrs.hidden or eff_resets.hidden {
+        append_sgr_code(buf, &mut len, &mut first, 28_u8);
+    }
+
+    if next.attrs.strike {
+        if not eff_prev.attrs.strike {
+            append_sgr_code(buf, &mut len, &mut first, 9_u8);
+        }
+    } else if eff_prev.attrs.strike or eff_resets.strike {
+        append_sgr_code(buf, &mut len, &mut first, 29_u8);
+    }
+
+    if next.attrs.overline {
+        if not eff_prev.attrs.overline {
+            append_sgr_code(buf, &mut len, &mut first, 53_u8);
+        }
+    } else if eff_prev.attrs.overline or eff_resets.overline {
+        append_sgr_code(buf, &mut len, &mut first, 55_u8);
+    }
+
+    // [3] Underline geometry (`0 = SGR 24`, `1 = SGR 4`, `2..=5 = SGR 4:k` or degraded `SGR 4`):
+    let prev_ul: u8 = if eff_prev.attrs.underline == 0_u8 => 0_u8
+        else if caps.styled_underlines and eff_prev.attrs.underline <= 5_u8 => eff_prev.attrs.underline
+        else 1_u8;
+    let next_ul: u8 = if next.attrs.underline == 0_u8 => 0_u8
+        else if caps.styled_underlines and next.attrs.underline <= 5_u8 => next.attrs.underline
+        else 1_u8;
+    if next_ul == 0_u8 {
+        if prev_ul != 0_u8 or eff_resets.underline {
+            append_sgr_code(buf, &mut len, &mut first, 24_u8);
+        }
+    } else if prev_ul != next_ul {
+        if next_ul == 1_u8 {
+            append_sgr_code(buf, &mut len, &mut first, 4_u8);
+        } else {
+            if not first and len < 96_usize {
+                write_b(&mut buf.*, len, b';');
+                len +%= 1_usize;
+            }
+            first = false;
+            if len +% 3_usize <= 96_usize {
+                write_b(&mut buf.*, len, b'4');
+                write_b(&mut buf.*, len +% 1_usize, b':');
+                write_b(&mut buf.*, len +% 2_usize, b'0' +% next_ul);
+                len +%= 3_usize;
+            }
+        }
+    }
+
+    // [4] Downsampled Foreground (`38`/`39`), Background (`48`/`49`), and Underline Color (`58`/`59`):
+    let prev_fg: TermColor = eff_prev.fg.downsample(caps.color_depth);
+    let next_fg: TermColor = next.fg.downsample(caps.color_depth);
+    if prev_fg != next_fg or (next_fg.kind == .Default and eff_resets.fg) {
+        append_downsampled_color_sgr(buf, &mut len, &mut first, 0_u8, next_fg);
+    }
+
+    let prev_bg: TermColor = eff_prev.bg.downsample(caps.color_depth);
+    let next_bg: TermColor = next.bg.downsample(caps.color_depth);
+    if prev_bg != next_bg or (next_bg.kind == .Default and eff_resets.bg) {
+        append_downsampled_color_sgr(buf, &mut len, &mut first, 1_u8, next_bg);
+    }
+
+    if caps.styled_underlines {
+        let prev_ulc: TermColor = eff_prev.ul_color.downsample(caps.color_depth);
+        let next_ulc: TermColor = next.ul_color.downsample(caps.color_depth);
+        if prev_ulc != next_ulc or (next_ulc.kind == .Default and eff_resets.ul_color) {
+            append_downsampled_color_sgr(buf, &mut len, &mut first, 2_u8, next_ulc);
+        }
+    }
+
+    if first or len >= 96_usize {
+        return 0_usize;
+    }
+    write_b(&mut buf.*, len, b'm');
+    return len +% 1_usize;
+}
+
+/| Writes the minimal SGR transition from `prev` to `next` directly into a `FmtWriter`.
+@std_cap_boundary(clears: [may_panic])
+fn emit_sgr_to_fmt_writer(
+    out: &mut FmtWriter,
+    prev: Style,
+    next: Style,
+    caps: TermCaps,
+    /,
+): unit!FmtError {
+    var buf: [u8; 96] = [0_u8; 96];
+    let len: usize = emit_sgr_transition_buf(&mut buf, prev, next, caps);
+    if len == 0_usize {
+        return .Ok(());
+    }
+    return out.write_bytes(slice_b(&buf, 0_usize, len));
+}
+
+/| Returns a mutable pointer to thread-local `AnsiFmtTlsState` at `@tls_alloc_state() + 408` (`.null` if unavailable).
+@std_cap_boundary(clears: [unsafe_op])
+fn ansi_fmt_tls_ptr(): *mut AnsiFmtTlsState {
+    let base_raw: *mut u8 = @tls_alloc_state().cast[u8]();
+    if base_raw.is_null() {
+        return .null;
+    }
+    return unsafe {
+        base_raw.add(ANSI_FMT_TLS_OFFSET).cast[AnsiFmtTlsState]()
+    };
+}
+
+/| Reads `(active_stdio_fmt_ctx, active_stdio_fd)` published by `io.cx` at `@tls_alloc_state() + 392..401`.
+@std_cap_boundary(clears: [unsafe_op])
+fn read_active_stdio_fmt_tls(): (*mut opaque, u8) {
+    let base_raw: *mut u8 = @tls_alloc_state().cast[u8]();
+    if base_raw.is_null() {
+        return (.null, 0_u8);
+    }
+    let ctx_ptr: *mut opaque = unsafe {
+        base_raw.add(ACTIVE_STDIO_FMT_CTX_OFFSET).cast[*mut opaque]().read()
+    };
+    let fd_byte: u8 = unsafe {
+        base_raw.add(ACTIVE_STDIO_FMT_FD_OFFSET).read()
+    };
+    return (ctx_ptr, fd_byte);
+}
+
+/| Resolves the 3-tier [TermCaps] for `(sink_addr, sink_ctx_addr)` without mutating or claiming a formatting slot.
+@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+fn resolve_unpinned_caps_for_ctx(
+    tls: &mut AnsiFmtTlsState,
+    sink_addr: usize,
+    sink_ctx_addr: usize,
+    /,
+): TermCaps {
+    let (stdio_ctx, stdio_fd) = read_active_stdio_fmt_tls();
+    let stdio_addr: usize = stdio_ctx.addr();
+    let matches_stdio: bool = not stdio_ctx.is_null()
+        and (
+            (sink_ctx_addr != 0_usize and stdio_addr == sink_ctx_addr)
+                or (sink_addr != 0_usize and stdio_addr == sink_addr)
+        );
+    if matches_stdio and (stdio_fd == 1_u8 or stdio_fd == 2_u8) {
+        let idx = (stdio_fd -% 1_u8) as usize;
+        let bit: u8 = 1_u8 << (stdio_fd -% 1_u8);
+        if (tls.stdio_probed_mask & bit) == 0_u8 {
+            tls.stdio_caps[idx & 1_usize] = TermCaps.detect(stdio_fd as i32);
+            tls.stdio_probed_mask |= bit;
+        }
+        return tls.stdio_caps[idx & 1_usize];
+    }
+    return TermCaps.FULL;
+}
+
+/| Finds an existing `AnsiSinkSlot` matching `sink_addr`, or claims a free slot (`2` = exhausted).
+@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+fn acquire_fmt_sink_slot(
+    tls: &mut AnsiFmtTlsState,
+    sink_addr: usize,
+    sink_ctx_addr: usize,
+    /,
+): (usize, TermCaps) {
+    var i = 0_usize;
+    while i < 2_usize {
+        if tls.slots[i].in_use and tls.slots[i].sink_addr == sink_addr {
+            return (i, tls.slots[i].caps);
+        }
+        i += 1_usize;
+    }
+    let resolved_caps: TermCaps = resolve_unpinned_caps_for_ctx(tls, sink_addr, sink_ctx_addr);
+    var free_i = 0_usize;
+    while free_i < 2_usize {
+        if not tls.slots[free_i].in_use {
+            tls.slots[free_i] = AnsiSinkSlot {
+                sink_addr,
+                outer_uri_ptr: .null,
+                outer_uri_len: 0_usize,
+                caps: resolved_caps,
+                in_use: true,
+                pinned_by_caller: false,
+                osc8_depth: 0_u16,
+                stack: StyleStack.new(),
+            };
+            return (free_i, resolved_caps);
+        }
+        free_i += 1_usize;
+    }
+    return (2_usize, resolved_caps);
+}
+
+/| Reconstructs the active outer `OSC 8` URI stored inside `slot` (valid strictly while `osc8_depth >= 1`).
+@std_cap_boundary(clears: [unsafe_op])
+fn slot_outer_uri(slot: &AnsiSinkSlot, /): str {
+    if slot.outer_uri_ptr.is_null() or slot.outer_uri_len == 0_usize {
+        return "";
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(slot.outer_uri_ptr, slot.outer_uri_len))
+    };
+}
+
+/| Releases `tls.slots[slot_idx]` when unpinned and all nested SGR and `OSC 8` scopes have unwound to `0`.
+fn release_fmt_sink_slot_if_idle(tls: &mut AnsiFmtTlsState, slot_idx: usize, /) {
+    if slot_idx >= 2_usize {
+        return;
+    }
+    if not tls.slots[slot_idx].pinned_by_caller
+        and tls.slots[slot_idx].stack.depth == 0_u8
+        and tls.slots[slot_idx].stack.overflow_depth == 0_u16
+        and tls.slots[slot_idx].osc8_depth == 0_u16 {
+        tls.slots[slot_idx].in_use = false;
+        tls.slots[slot_idx].sink_addr = 0_usize;
+        tls.slots[slot_idx].outer_uri_ptr = .null;
+        tls.slots[slot_idx].outer_uri_len = 0_usize;
+    }
+}
+
+/| Emits the opening SGR delta into `out` first, then commits `merged` onto `slot.stack` so writer errors never leak slots.
+fn push_slot_style_fmt(
+    slot: &mut AnsiSinkSlot,
+    out: &mut FmtWriter,
+    delta: Style,
+    caps: TermCaps,
+    /,
+): unit!FmtError {
+    if (slot.stack.depth as usize) >= MAX_STYLE_STACK_DEPTH {
+        slot.stack.overflow_depth +|= 1_u16;
+        return .Ok(());
+    }
+    let prev: Style = slot.stack.current();
+    let merged: Style = prev.merge(delta);
+    emit_sgr_to_fmt_writer(out, prev, merged, caps)?;
+    slot.stack.frames[(slot.stack.depth as usize) & 7_usize] = Style {
+        resets: ResetMask.NONE,
+        ..merged
+    };
+    slot.stack.depth +%= 1_u8;
+    return .Ok(());
+}
+
+/| Pops one frame from `slot.stack` and streams the restoring SGR delta into `out`.
+fn pop_slot_style_fmt(
+    slot: &mut AnsiSinkSlot,
+    out: &mut FmtWriter,
+    caps: TermCaps,
+    /,
+): unit!FmtError {
+    if slot.stack.overflow_depth > 0_u16 {
+        slot.stack.overflow_depth -%= 1_u16;
+        return .Ok(());
+    }
+    if slot.stack.depth == 0_u8 {
+        return .Ok(());
+    }
+    let leaving: Style = slot.stack.frames[((slot.stack.depth -% 1_u8) as usize) & 7_usize];
+    slot.stack.depth -%= 1_u8;
+    let restored: Style = slot.stack.current();
+    return emit_sgr_to_fmt_writer(out, leaving, restored, caps);
+}
+
+/| Classifies the next UTF-8 scalar at `bytes[idx..]`, returning `(byte_step, is_osc_safe)` while stripping
+/| C0 (`< 0x20`, `0x7F`), 2-byte UTF-8 C1 (`U+0080..=U+009F` = `0xC2 0x80..0x9F`), and malformed UTF-8 bytes.
+fn osc_safe_scalar_step(bytes: &[u8], idx: usize, /): (usize, bool) {
+    let total: usize = bytes.len();
+    let b0: u8 = read_b(bytes, idx);
+    if b0 < 0x80_u8 {
+        return (1_usize, b0 >= 0x20_u8 and b0 != 0x7F_u8);
+    }
+    if b0 >= 0xC2_u8 and b0 <= 0xDF_u8 {
+        if idx +% 1_usize >= total {
+            return (1_usize, false);
+        }
+        let b1: u8 = read_b(bytes, idx +% 1_usize);
+        if (b1 & 0xC0_u8) != 0x80_u8 {
+            return (1_usize, false);
+        }
+        if b0 == 0xC2_u8 and b1 <= 0x9F_u8 {
+            return (2_usize, false);
+        }
+        return (2_usize, true);
+    }
+    if b0 >= 0xE0_u8 and b0 <= 0xEF_u8 {
+        if idx +% 2_usize >= total {
+            return (1_usize, false);
+        }
+        let b1: u8 = read_b(bytes, idx +% 1_usize);
+        let b2: u8 = read_b(bytes, idx +% 2_usize);
+        let valid_cont: bool = (b1 & 0xC0_u8) == 0x80_u8 and (b2 & 0xC0_u8) == 0x80_u8;
+        let not_overlong: bool = not (b0 == 0xE0_u8 and b1 < 0xA0_u8);
+        let not_surrogate: bool = not (b0 == 0xED_u8 and b1 >= 0xA0_u8);
+        if valid_cont and not_overlong and not_surrogate {
+            return (3_usize, true);
+        }
+        return (1_usize, false);
+    }
+    if b0 >= 0xF0_u8 and b0 <= 0xF4_u8 {
+        if idx +% 3_usize >= total {
+            return (1_usize, false);
+        }
+        let b1: u8 = read_b(bytes, idx +% 1_usize);
+        let b2: u8 = read_b(bytes, idx +% 2_usize);
+        let b3: u8 = read_b(bytes, idx +% 3_usize);
+        let valid_cont: bool = (b1 & 0xC0_u8) == 0x80_u8
+            and (b2 & 0xC0_u8) == 0x80_u8
+            and (b3 & 0xC0_u8) == 0x80_u8;
+        let in_range: bool = not (b0 == 0xF0_u8 and b1 < 0x90_u8)
+            and not (b0 == 0xF4_u8 and b1 >= 0x90_u8);
+        if valid_cont and in_range {
+            return (4_usize, true);
+        }
+        return (1_usize, false);
+    }
+    return (1_usize, false);
+}
+
+/| Streams sanitized `OSC 8` hyperlink open/restore sequence `\x1b]8;;<uri>\x1b\\` into `out` (stripping C0, C1, and bad UTF-8).
+@std_cap_boundary(clears: [may_panic])
+fn write_osc8_uri_fmt(out: &mut FmtWriter, uri: str, /): unit!FmtError {
+    out.write_str("\x1b]8;;")?;
+    let bytes: &[u8] = uri.as_bytes();
+    var seg_start = 0_usize;
+    var idx = 0_usize;
+    while idx < bytes.len() {
+        let (step, keep) = osc_safe_scalar_step(bytes, idx);
+        if not keep {
+            if idx > seg_start {
+                out.write_bytes(slice_b(bytes, seg_start, idx))?;
+            }
+            seg_start = idx +% step;
+        }
+        idx +%= step;
+    }
+    if seg_start < bytes.len() {
+        out.write_bytes(slice_b(bytes, seg_start, bytes.len()))?;
+    }
+    return out.write_str("\x1b\\");
+}
+
+/| Computes a stable sink identity key across copied [FmtWriter] stack frames (`out.ctx` when non-null).
+fn canonical_fmt_sink_key(out: &FmtWriter, /): usize {
+    let ctx_addr: usize = out.ctx.addr();
+    return if ctx_addr != 0_usize => ctx_addr else (&raw out.*).addr();
+}
+
+/| Opens a scoped `OSC 8` + SGR `StyleStack` frame on `out` before formatting an inner `Styled` or `Hyperlink` payload.
+@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+fn enter_ansi_fmt_scope(
+    uri: str,
+    style: Style,
+    out: &mut FmtWriter,
+    /,
+): (usize, TermCaps, bool, bool, bool)!FmtError {
+    let tls_ptr: *mut AnsiFmtTlsState = ansi_fmt_tls_ptr();
+    if tls_ptr.is_null() {
+        let emit_link: bool = not uri.is_empty();
+        let emit_style: bool = not style.is_plain();
+        if emit_link {
+            write_osc8_uri_fmt(&mut out.*, uri)?;
+        }
+        if emit_style {
+            emit_sgr_to_fmt_writer(&mut out.*, Style.PLAIN, style, TermCaps.FULL)?;
+        }
+        return .Ok((2_usize, TermCaps.FULL, false, emit_link, emit_style));
+    }
+
+    let tls: &mut AnsiFmtTlsState = unsafe {
+        &mut tls_ptr.*
+    };
+    let sink_addr: usize = canonical_fmt_sink_key(&out.*);
+    let (slot_idx, caps) = acquire_fmt_sink_slot(tls, sink_addr, out.ctx.addr());
+    let emit_link: bool = caps.osc8_hyperlinks and not uri.is_empty();
+    let emit_style: bool = caps.color_depth != .None and not style.is_plain();
+
+    if not emit_link and not emit_style {
+        return .Ok((slot_idx, caps, true, false, false));
+    }
+    if slot_idx >= 2_usize {
+        if emit_link {
+            write_osc8_uri_fmt(&mut out.*, uri)?;
+        }
+        if emit_style {
+            emit_sgr_to_fmt_writer(&mut out.*, Style.PLAIN, style, caps)?;
+        }
+        return .Ok((2_usize, caps, true, emit_link, emit_style));
+    }
+
+    if emit_link {
+        let cur_depth: u16 = tls.slots[slot_idx].osc8_depth;
+        if cur_depth == 0_u16 {
+            tls.slots[slot_idx].outer_uri_ptr = uri.as_bytes().as_ptr();
+            tls.slots[slot_idx].outer_uri_len = uri.len();
+            tls.slots[slot_idx].osc8_depth = 1_u16;
+            if write_osc8_uri_fmt(&mut out.*, uri) is .Err(open_err) {
+                tls.slots[slot_idx].osc8_depth = 0_u16;
+                tls.slots[slot_idx].outer_uri_ptr = .null;
+                tls.slots[slot_idx].outer_uri_len = 0_usize;
+                release_fmt_sink_slot_if_idle(tls, slot_idx);
+                return .Err(open_err);
+            }
+        } else if cur_depth == 1_u16 {
+            tls.slots[slot_idx].osc8_depth = 2_u16;
+            if write_osc8_uri_fmt(&mut out.*, uri) is .Err(open_err) {
+                tls.slots[slot_idx].osc8_depth = 1_u16;
+                release_fmt_sink_slot_if_idle(tls, slot_idx);
+                return .Err(open_err);
+            }
+        } else {
+            tls.slots[slot_idx].osc8_depth = cur_depth +| 1_u16;
+        }
+    }
+
+    if emit_style
+        and push_slot_style_fmt(&mut tls.slots[slot_idx], &mut out.*, style, caps) is .Err(sgr_err) {
+        if emit_link {
+            let cur_osc_depth: u16 = tls.slots[slot_idx].osc8_depth;
+            if cur_osc_depth > 2_u16 {
+                tls.slots[slot_idx].osc8_depth = cur_osc_depth -% 1_u16;
+            } else if cur_osc_depth == 2_u16 {
+                tls.slots[slot_idx].osc8_depth = 1_u16;
+                let restored_uri: str = slot_outer_uri(&tls.slots[slot_idx]);
+                write_osc8_uri_fmt(&mut out.*, restored_uri) catch {};
+            } else if cur_osc_depth == 1_u16 {
+                tls.slots[slot_idx].osc8_depth = 0_u16;
+                tls.slots[slot_idx].outer_uri_ptr = .null;
+                tls.slots[slot_idx].outer_uri_len = 0_usize;
+                out.write_str("\x1b]8;;\x1b\\") catch {};
+            }
+        }
+        release_fmt_sink_slot_if_idle(tls, slot_idx);
+        return .Err(sgr_err);
+    }
+    return .Ok((slot_idx, caps, true, emit_link, emit_style));
+}
+
+/| Pops a scoped `OSC 8` + SGR `StyleStack` frame opened by `enter_ansi_fmt_scope` and propagates formatting errors.
+@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+fn leave_ansi_fmt_scope(
+    slot_idx: usize,
+    caps: TermCaps,
+    has_tls: bool,
+    emit_link: bool,
+    emit_style: bool,
+    style: Style,
+    out: &mut FmtWriter,
+    inner_res: unit!FmtError,
+    /,
+): unit!FmtError {
+    if not has_tls or slot_idx >= 2_usize {
+        let fb_sgr: unit!FmtError = if emit_style {
+            emit_sgr_to_fmt_writer(&mut out.*, style, Style.PLAIN, caps)
+        } else {
+            .Ok(())
+        };
+        let fb_link: unit!FmtError = if emit_link => out.write_str("\x1b]8;;\x1b\\") else .Ok(());
+        inner_res?;
+        fb_sgr?;
+        return fb_link;
+    }
+
+    let tls_ptr: *mut AnsiFmtTlsState = ansi_fmt_tls_ptr();
+    if tls_ptr.is_null() {
+        return inner_res;
+    }
+    let tls: &mut AnsiFmtTlsState = unsafe {
+        &mut tls_ptr.*
+    };
+    let pop_sgr_res: unit!FmtError = if emit_style {
+        pop_slot_style_fmt(&mut tls.slots[slot_idx], &mut out.*, caps)
+    } else {
+        .Ok(())
+    };
+    var pop_link_res: unit!FmtError = .Ok(());
+    if emit_link {
+        let leave_depth: u16 = tls.slots[slot_idx].osc8_depth;
+        if leave_depth > 2_u16 {
+            tls.slots[slot_idx].osc8_depth = leave_depth -% 1_u16;
+        } else if leave_depth == 2_u16 {
+            tls.slots[slot_idx].osc8_depth = 1_u16;
+            let restored_uri: str = slot_outer_uri(&tls.slots[slot_idx]);
+            pop_link_res = write_osc8_uri_fmt(&mut out.*, restored_uri);
+        } else if leave_depth == 1_u16 {
+            tls.slots[slot_idx].osc8_depth = 0_u16;
+            tls.slots[slot_idx].outer_uri_ptr = .null;
+            tls.slots[slot_idx].outer_uri_len = 0_usize;
+            pop_link_res = out.write_str("\x1b]8;;\x1b\\");
+        }
+    }
+    release_fmt_sink_slot_if_idle(tls, slot_idx);
+    inner_res?;
+    pop_sgr_res?;
+    return pop_link_res;
+}
+
+/| Coalescing `FmtWriter` callback flushing `512 B` stack chunks into `AnsiWriterBridge.target`.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn ansi_writer_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
+    if chunk.is_empty() or ctx.is_null() {
+        return .Ok(());
+    }
+    let bridge_ptr: *mut AnsiWriterBridge = ctx.cast[AnsiWriterBridge]();
+    if bridge_ptr.is_null() {
+        return .Ok(());
+    }
+    let bridge: &mut AnsiWriterBridge = unsafe {
+        &mut bridge_ptr.*
+    };
+    let target_ptr: *mut Writer = bridge.target;
+    if target_ptr.is_null() {
+        return .Ok(());
+    }
+    let out_writer: &mut Writer = unsafe {
+        &mut target_ptr.*
+    };
+    if chunk.len() > 512_usize -| bridge.filled {
+        if bridge.filled > 0_usize {
+            let buffered: &[u8] = slice_b(&bridge.scratch, 0_usize, bridge.filled);
+            bridge.filled = 0_usize;
+            out_writer.write_all(buffered) catch |err| {
+                bridge.sticky_err = .Some(err);
+                return .Err(.IoFailure);
+            };
+        }
+        if chunk.len() >= 512_usize {
+            out_writer.write_all(chunk) catch |err| {
+                bridge.sticky_err = .Some(err);
+                return .Err(.IoFailure);
+            };
+            return .Ok(());
+        }
+    }
+    unsafe {
+        @memcpy(
+            (&raw mut bridge.scratch[0]).add(bridge.filled) as *mut opaque,
+            chunk.as_ptr() as *opaque,
+            chunk.len(),
+        );
+    }
+    bridge.filled +%= chunk.len();
+    return .Ok(());
+}
+
+/| `FmtWriter` callback appending validated UTF-8/ANSI bytes into `AnsiStringBridge.target`.
+@std_cap_boundary(clears: [unsafe_op])
+fn ansi_string_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
+    if chunk.is_empty() or ctx.is_null() {
+        return .Ok(());
+    }
+    if not str.is_valid_utf8(chunk) {
+        return .Err(.IoFailure);
+    }
+    let bridge_ptr: *mut AnsiStringBridge = ctx.cast[AnsiStringBridge]();
+    if bridge_ptr.is_null() {
+        return .Ok(());
+    }
+    let bridge: &mut AnsiStringBridge = unsafe {
+        &mut bridge_ptr.*
+    };
+    let target_ptr: *mut str.String = bridge.target;
+    if target_ptr.is_null() {
+        return .Ok(());
+    }
+    let target_str: &mut str.String = unsafe {
+        &mut target_ptr.*
+    };
+    let chunk_str: str = unsafe {
+        @str_from_utf8_unchecked(chunk)
+    };
+    target_str.try_push_str(chunk_str) catch {
+        return .Err(.BufferFull);
+    };
+    return .Ok(());
+}
+
+/| Pins `caps` onto a thread-local `AnsiSinkSlot` keyed by `fmt_sink` address (evicting and restoring `slots[1]` at depth `>= 3`).
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn run_pinned_fmt_write(
+    fmt_sink: &mut FmtWriter,
+    args: FmtArgs,
+    caps: TermCaps,
+    /,
+): unit!FmtError {
+    let tls_ptr: *mut AnsiFmtTlsState = ansi_fmt_tls_ptr();
+    if tls_ptr.is_null() {
+        return @fmt_write(fmt_sink, args);
+    }
+    let tls: &mut AnsiFmtTlsState = unsafe {
+        &mut tls_ptr.*
+    };
+    let sink_addr: usize = canonical_fmt_sink_key(&fmt_sink.*);
+    let fresh_slot = AnsiSinkSlot {
+        sink_addr,
+        outer_uri_ptr: .null,
+        outer_uri_len: 0_usize,
+        caps,
+        in_use: true,
+        pinned_by_caller: true,
+        osc8_depth: 0_u16,
+        stack: StyleStack.new(),
+    };
+
+    var slot_idx = 1_usize;
+    var has_evicted = false;
+    var evicted_slot = AnsiSinkSlot {
+        sink_addr: 0_usize,
+        outer_uri_ptr: .null,
+        outer_uri_len: 0_usize,
+        caps: TermCaps.NONE,
+        in_use: false,
+        pinned_by_caller: false,
+        osc8_depth: 0_u16,
+        stack: StyleStack.new(),
+    };
+    if not tls.slots[0].in_use {
+        tls.slots[0] = fresh_slot;
+        slot_idx = 0_usize;
+    } else if not tls.slots[1].in_use {
+        tls.slots[1] = fresh_slot;
+        slot_idx = 1_usize;
+    } else {
+        evicted_slot = tls.slots[1];
+        has_evicted = true;
+        tls.slots[1] = fresh_slot;
+        slot_idx = 1_usize;
+    }
+
+    let res: unit!FmtError = @fmt_write(&mut fmt_sink.*, args);
+    let bounded_idx: usize = slot_idx & 1_usize;
+    let active_style: Style = tls.slots[bounded_idx].stack.current();
+    let active_osc8: u16 = tls.slots[bounded_idx].osc8_depth;
+    if has_evicted {
+        tls.slots[1] = evicted_slot;
+    } else {
+        tls.slots[bounded_idx] = evicted_slot;
+    }
+    if res is .Ok(_) {
+        if active_osc8 > 0_u16 and caps.osc8_hyperlinks {
+            fmt_sink.write_str("\x1b]8;;\x1b\\") catch {};
+        }
+        if not active_style.is_plain() {
+            emit_sgr_to_fmt_writer(&mut fmt_sink.*, active_style, Style.PLAIN, caps) catch {};
+        }
+    }
+    return res;
+}
+
+// --------------- OS Console & Raw Mode Helpers ----------------
+/| Probes `isatty(fd)` and `ioctl(fd, TIOCGWINSZ)` on Linux.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn probe_os_console(fd: i32, /): OsConsoleProbe {
+    if fd < 0 {
+        return OsConsoleProbe { .. };
+    }
+    let tty_rc: i32 = unsafe {
+        sys.linux.linux_isatty(fd)
+    };
+    if tty_rc != 1 {
+        return OsConsoleProbe { .. };
+    }
+    var winsize = sys.linux.PosixWinsize.default();
+    let ioctl_rc: i32 = unsafe {
+        sys.linux.linux_ioctl_ptr(fd, sys.linux.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
+    };
+    let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
+    let rows: u16 = if ioctl_rc == 0 and winsize.ws_row > 0_u16 => winsize.ws_row else 0_u16;
+    return OsConsoleProbe {
+        is_tty: true,
+        vt_enabled: true,
+        width_cols: cols,
+        height_rows: rows,
+    };
+}
+
+/| Probes `isatty(fd)` and `ioctl(fd, TIOCGWINSZ)` on macOS.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn probe_os_console(fd: i32, /): OsConsoleProbe {
+    if fd < 0 {
+        return OsConsoleProbe { .. };
+    }
+    let tty_rc: i32 = unsafe {
+        sys.macos.darwin_isatty(fd)
+    };
+    if tty_rc != 1 {
+        return OsConsoleProbe { .. };
+    }
+    var winsize = sys.macos.PosixWinsize.default();
+    let ioctl_rc: i32 = unsafe {
+        sys.macos.darwin_ioctl_ptr(fd, sys.macos.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
+    };
+    let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
+    let rows: u16 = if ioctl_rc == 0 and winsize.ws_row > 0_u16 => winsize.ws_row else 0_u16;
+    return OsConsoleProbe {
+        is_tty: true,
+        vt_enabled: true,
+        width_cols: cols,
+        height_rows: rows,
+    };
+}
+
+/| Probes Win32 console mode, idempotently enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`), and reads viewport size.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn probe_os_console(fd: i32, /): OsConsoleProbe {
+    let std_id: u32 = match fd {
+        0 => sys.windows.STD_INPUT_HANDLE,
+        1 => sys.windows.STD_OUTPUT_HANDLE,
+        2 => sys.windows.STD_ERROR_HANDLE,
+        _ => return OsConsoleProbe { .. },
+    };
+    let handle: *mut opaque = unsafe {
+        sys.windows.win32_get_std_handle(std_id)
+    };
+    if handle.is_null() or (handle.addr() as% isize) == sys.windows.INVALID_HANDLE_BITS {
+        return OsConsoleProbe { .. };
+    }
+    var mode = 0_u32;
+    let mode_ok: i32 = unsafe {
+        sys.windows.win32_get_console_mode(handle, &raw mut mode)
+    };
+    if mode_ok == 0 {
+        return OsConsoleProbe { .. };
+    }
+    var vt_ok: bool = if fd == 0 => true
+        else (mode & sys.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0_u32;
+    if not vt_ok and (fd == 1 or fd == 2) {
+        let set_ok: i32 = unsafe {
+            sys.windows.win32_set_console_mode(
+                handle,
+                mode | sys.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            )
+        };
+        vt_ok = set_ok != 0;
+    }
+    var csbi = sys.windows.Win32ConsoleScreenBufferInfo.default();
+    let csbi_ok: i32 = unsafe {
+        sys.windows.win32_get_console_screen_buffer_info(handle, &raw mut csbi)
+    };
+    var cols = 0_u16;
+    var rows = 0_u16;
+    if csbi_ok != 0 {
+        let span_cols: i32 = (csbi.window.right as i32) -% (csbi.window.left as i32) +% 1_i32;
+        let span_rows: i32 = (csbi.window.bottom as i32) -% (csbi.window.top as i32) +% 1_i32;
+        if span_cols > 0_i32 and span_cols <= 65_535_i32 {
+            cols = span_cols as% u16;
+        }
+        if span_rows > 0_i32 and span_rows <= 65_535_i32 {
+            rows = span_rows as% u16;
+        }
+    }
+    return OsConsoleProbe {
+        is_tty: true,
+        vt_enabled: vt_ok,
+        width_cols: cols,
+        height_rows: rows,
+    };
+}
+
+/| Non-TTY fallback probe on WASI and freestanding WebAssembly targets.
+@cfg(not (target.os == "linux" or target.os == "macos" or target.os == "windows"))
+fn probe_os_console(fd: i32, /): OsConsoleProbe {
+    _ = fd;
+    return OsConsoleProbe { .. };
+}
+
+/| Enters unbuffered raw `termios` mode on Linux, leaving `OPOST` output newline translation intact.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
+    if stdin_fd < 0 {
+        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+    }
+    var orig = sys.linux.LinuxTermios { .. };
+    let get_rc: i32 = unsafe {
+        sys.linux.linux_tcgetattr(stdin_fd, &raw mut orig)
+    };
+    if get_rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.linux.linux_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    var saved_words: [u64; 9] = [0_u64; 9];
+    unsafe {
+        @memcpy(
+            (&raw mut saved_words[0]) as *mut opaque,
+            (&raw orig) as *opaque,
+            @size_of[sys.linux.LinuxTermios](),
+        );
+    }
+    var raw: sys.linux.LinuxTermios = orig;
+    raw.c_iflag &= ~(
+        sys.linux.IGNBRK
+            | sys.linux.BRKINT
+            | sys.linux.PARMRK
+            | sys.linux.INPCK
+            | sys.linux.ISTRIP
+            | sys.linux.INLCR
+            | sys.linux.IGNCR
+            | sys.linux.ICRNL
+            | sys.linux.IXON
+    );
+    raw.c_cflag = (raw.c_cflag & ~(sys.linux.CSIZE | sys.linux.PARENB)) | sys.linux.CS8;
+    raw.c_lflag &= ~(
+        sys.linux.ECHO | sys.linux.ECHONL | sys.linux.ICANON | sys.linux.ISIG | sys.linux.IEXTEN
+    );
+    raw.c_cc[sys.linux.VMIN] = 1_u8;
+    raw.c_cc[sys.linux.VTIME] = 0_u8;
+
+    let set_rc: i32 = unsafe {
+        sys.linux.linux_tcsetattr(stdin_fd, sys.linux.TCSAFLUSH, &raw raw)
+    };
+    if set_rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.linux.linux_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    var kitty_pushed = false;
+    if vt_input and caps.kitty_keyboard {
+        _ = @sys_write(1, "\x1b[>1u");
+        kitty_pushed = true;
+    }
+    return .Ok(
+        RawModeGuard {
+            fd_or_handle: stdin_fd as| usize,
+            saved_words,
+            out_mode_saved: 0_u32,
+            has_out_mode: false,
+            kitty_pushed,
+            active: true,
+        },
+    );
+}
+
+/| Restores saved `LinuxTermios` and pops Kitty keyboard state on Linux.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_restore_raw_mode(
+    fd_or_handle: usize,
+    saved_words: &[u64; 9],
+    out_mode_saved: u32,
+    has_out_mode: bool,
+    kitty_pushed: bool,
+    /,
+): unit!IoError {
+    _ = out_mode_saved;
+    _ = has_out_mode;
+    if kitty_pushed {
+        _ = @sys_write(1, "\x1b[<u");
+    }
+    var orig = sys.linux.LinuxTermios { .. };
+    unsafe {
+        @memcpy(
+            (&raw mut orig) as *mut opaque,
+            (&raw saved_words[0]) as *opaque,
+            @size_of[sys.linux.LinuxTermios](),
+        );
+    }
+    let rc: i32 = unsafe {
+        sys.linux.linux_tcsetattr(fd_or_handle as% i32, sys.linux.TCSAFLUSH, &raw orig)
+    };
+    if rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.linux.linux_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    return .Ok(());
+}
+
+/| Enters unbuffered raw `DarwinTermios` (`72 B`) mode on macOS, leaving `OPOST` intact.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
+    if stdin_fd < 0 {
+        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+    }
+    var orig = sys.macos.DarwinTermios { .. };
+    let get_rc: i32 = unsafe {
+        sys.macos.darwin_tcgetattr(stdin_fd, &raw mut orig)
+    };
+    if get_rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.macos.darwin_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    var saved_words: [u64; 9] = [0_u64; 9];
+    unsafe {
+        @memcpy(
+            (&raw mut saved_words[0]) as *mut opaque,
+            (&raw orig) as *opaque,
+            @size_of[sys.macos.DarwinTermios](),
+        );
+    }
+    var raw: sys.macos.DarwinTermios = orig;
+    raw.c_iflag &= ~(
+        sys.macos.IGNBRK
+            | sys.macos.BRKINT
+            | sys.macos.PARMRK
+            | sys.macos.INPCK
+            | sys.macos.ISTRIP
+            | sys.macos.INLCR
+            | sys.macos.IGNCR
+            | sys.macos.ICRNL
+            | sys.macos.IXON
+    );
+    raw.c_cflag = (raw.c_cflag & ~(sys.macos.CSIZE | sys.macos.PARENB)) | sys.macos.CS8;
+    raw.c_lflag &= ~(
+        sys.macos.ECHO | sys.macos.ECHONL | sys.macos.ICANON | sys.macos.ISIG | sys.macos.IEXTEN
+    );
+    raw.c_cc[sys.macos.VMIN] = 1_u8;
+    raw.c_cc[sys.macos.VTIME] = 0_u8;
+
+    let set_rc: i32 = unsafe {
+        sys.macos.darwin_tcsetattr(stdin_fd, sys.macos.TCSAFLUSH, &raw raw)
+    };
+    if set_rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.macos.darwin_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    var kitty_pushed = false;
+    if vt_input and caps.kitty_keyboard {
+        _ = @sys_write(1, "\x1b[>1u");
+        kitty_pushed = true;
+    }
+    return .Ok(
+        RawModeGuard {
+            fd_or_handle: stdin_fd as| usize,
+            saved_words,
+            out_mode_saved: 0_u32,
+            has_out_mode: false,
+            kitty_pushed,
+            active: true,
+        },
+    );
+}
+
+/| Restores saved `DarwinTermios` (`72 B`) and pops Kitty keyboard state on macOS.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_restore_raw_mode(
+    fd_or_handle: usize,
+    saved_words: &[u64; 9],
+    out_mode_saved: u32,
+    has_out_mode: bool,
+    kitty_pushed: bool,
+    /,
+): unit!IoError {
+    _ = out_mode_saved;
+    _ = has_out_mode;
+    if kitty_pushed {
+        _ = @sys_write(1, "\x1b[<u");
+    }
+    var orig = sys.macos.DarwinTermios { .. };
+    unsafe {
+        @memcpy(
+            (&raw mut orig) as *mut opaque,
+            (&raw saved_words[0]) as *opaque,
+            @size_of[sys.macos.DarwinTermios](),
+        );
+    }
+    let rc: i32 = unsafe {
+        sys.macos.darwin_tcsetattr(fd_or_handle as% i32, sys.macos.TCSAFLUSH, &raw orig)
+    };
+    if rc != 0 {
+        let err_no: i32 = unsafe {
+            sys.macos.darwin_errno_location().read()
+        };
+        return .Err(IoError.from_raw_os(err_no, domain: .PosixErrno, op: .Stat));
+    }
+    return .Ok(());
+}
+
+/| Enters Win32 raw console input mode (clearing `0x0200` `ENABLE_VIRTUAL_TERMINAL_INPUT` unless `vt_input` is `true`
+/| so `ReadConsoleInputW` delivers intact `VK_*` virtual-key events).
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
+    _ = caps;
+    let std_id: u32 = match stdin_fd {
+        0 => sys.windows.STD_INPUT_HANDLE,
+        1 => sys.windows.STD_OUTPUT_HANDLE,
+        2 => sys.windows.STD_ERROR_HANDLE,
+        _ => return .Err(IoError.from_kind(.InvalidInput, op: .Stat)),
+    };
+    let in_handle: *mut opaque = unsafe {
+        sys.windows.win32_get_std_handle(std_id)
+    };
+    if in_handle.is_null() or (in_handle.addr() as% isize) == sys.windows.INVALID_HANDLE_BITS {
+        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+    }
+    var orig_in_mode = 0_u32;
+    let mode_ok: i32 = unsafe {
+        sys.windows.win32_get_console_mode(in_handle, &raw mut orig_in_mode)
+    };
+    if mode_ok == 0 {
+        let last_err: u32 = unsafe {
+            sys.windows.win32_get_last_error()
+        };
+        return .Err(
+            IoError.from_raw_os(@bit_cast[i32](last_err), domain: .Win32Error, op: .Stat),
+        );
+    }
+
+    var raw_in_mode: u32 = orig_in_mode
+        & ~(
+            sys.windows.ENABLE_PROCESSED_INPUT
+                | sys.windows.ENABLE_LINE_INPUT
+                | sys.windows.ENABLE_ECHO_INPUT
+                | sys.windows.ENABLE_VIRTUAL_TERMINAL_INPUT
+        );
+    if vt_input {
+        raw_in_mode |= sys.windows.ENABLE_VIRTUAL_TERMINAL_INPUT;
+    }
+    let set_in_ok: i32 = unsafe {
+        sys.windows.win32_set_console_mode(in_handle, raw_in_mode)
+    };
+    if set_in_ok == 0 {
+        let last_err: u32 = unsafe {
+            sys.windows.win32_get_last_error()
+        };
+        return .Err(
+            IoError.from_raw_os(@bit_cast[i32](last_err), domain: .Win32Error, op: .Stat),
+        );
+    }
+
+    var out_mode_saved = 0_u32;
+    var has_out_mode = false;
+    let out_handle: *mut opaque = unsafe {
+        sys.windows.win32_get_std_handle(sys.windows.STD_OUTPUT_HANDLE)
+    };
+    if not out_handle.is_null() and (out_handle.addr() as% isize) != sys.windows.INVALID_HANDLE_BITS {
+        var cur_out_mode = 0_u32;
+        let out_ok: i32 = unsafe {
+            sys.windows.win32_get_console_mode(out_handle, &raw mut cur_out_mode)
+        };
+        if out_ok != 0 and (cur_out_mode & sys.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0_u32 {
+            let set_out_ok: i32 = unsafe {
+                sys.windows.win32_set_console_mode(
+                    out_handle,
+                    cur_out_mode | sys.windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                )
+            };
+            if set_out_ok != 0 {
+                out_mode_saved = cur_out_mode;
+                has_out_mode = true;
+            }
+        }
+    }
+
+    var saved_words: [u64; 9] = [0_u64; 9];
+    saved_words[0] = orig_in_mode as u64;
+    return .Ok(
+        RawModeGuard {
+            fd_or_handle: in_handle.addr(),
+            saved_words,
+            out_mode_saved,
+            has_out_mode,
+            kitty_pushed: false,
+            active: true,
+        },
+    );
+}
+
+/| Restores saved Win32 input/output console modes on Windows.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+fn os_restore_raw_mode(
+    fd_or_handle: usize,
+    saved_words: &[u64; 9],
+    out_mode_saved: u32,
+    has_out_mode: bool,
+    kitty_pushed: bool,
+    /,
+): unit!IoError {
+    _ = kitty_pushed;
+    if has_out_mode {
+        let out_handle: *mut opaque = unsafe {
+            sys.windows.win32_get_std_handle(sys.windows.STD_OUTPUT_HANDLE)
+        };
+        if not out_handle.is_null() {
+            _ = unsafe {
+                sys.windows.win32_set_console_mode(out_handle, out_mode_saved)
+            };
+        }
+    }
+    let in_handle = (*mut opaque).from_addr(fd_or_handle);
+    let rc: i32 = unsafe {
+        sys.windows.win32_set_console_mode(in_handle, saved_words[0] as% u32)
+    };
+    if rc == 0 {
+        let last_err: u32 = unsafe {
+            sys.windows.win32_get_last_error()
+        };
+        return .Err(
+            IoError.from_raw_os(@bit_cast[i32](last_err), domain: .Win32Error, op: .Stat),
+        );
+    }
+    return .Ok(());
+}
+
+/| Returns `.Unsupported` for `enter_raw_mode` on WASI and freestanding WebAssembly targets.
+@cfg(not (target.os == "linux" or target.os == "macos" or target.os == "windows"))
+fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
+    _ = stdin_fd;
+    _ = caps;
+    _ = vt_input;
+    return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+}
+
+/| No-op raw-mode restore stub on WASI and freestanding WebAssembly targets.
+@cfg(not (target.os == "linux" or target.os == "macos" or target.os == "windows"))
+fn os_restore_raw_mode(
+    fd_or_handle: usize,
+    saved_words: &[u64; 9],
+    out_mode_saved: u32,
+    has_out_mode: bool,
+    kitty_pushed: bool,
+    /,
+): unit!IoError {
+    _ = fd_or_handle;
+    _ = saved_words;
+    _ = out_mode_saved;
+    _ = has_out_mode;
+    _ = kitty_pushed;
+    return .Ok(());
+}
+
+// ---------------- ANSI Escape & Layout Helpers ----------------
+/| Slices `text[start..end_idx]`, advancing/clamping to valid UTF-8 scalar boundaries.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn subslice_utf8_safe(text: str, var start: usize, var end_idx: usize, /): str {
+    let bytes: &[u8] = text.as_bytes();
+    let total: usize = bytes.len();
+    if start > total {
+        start = total;
+    }
+    if end_idx > total {
+        end_idx = total;
+    }
+    while start < total and (bytes[start] & 0xC0_u8) == 0x80_u8 {
+        start += 1_usize;
+    }
+    while end_idx > start and end_idx < total and (bytes[end_idx] & 0xC0_u8) == 0x80_u8 {
+        end_idx -= 1_usize;
+    }
+    if start >= end_idx {
+        return "";
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(bytes.as_ptr().add(start), end_idx -% start))
+    };
+}
+
+/| Non-backtracking ECMA-48 escape sequence length scanner (`CSI`, `OSC`/`DCS`/`APC` `BEL` or `ST`, `nF` `\x1b(B`, `Fp`/`Fe`).
+@std_cap_boundary(clears: [may_panic])
+fn scan_ansi_escape_len(bytes: &[u8], start: usize, /): usize {
+    let total: usize = bytes.len();
+    if start >= total or bytes[start] != 0x1B_u8 {
+        return 0_usize;
+    }
+    if start +% 1_usize >= total {
+        return 1_usize;
+    }
+    let second: u8 = read_b(bytes, start +% 1_usize);
+    if second == b'[' {
+        var cursor: usize = start +% 2_usize;
+        while cursor < total {
+            let byte_val: u8 = bytes[cursor];
+            if byte_val >= 0x40_u8 and byte_val <= 0x7E_u8 {
+                return (cursor +% 1_usize) -% start;
+            }
+            if byte_val < 0x20_u8 or byte_val >= 0x7F_u8 {
+                return cursor -% start;
+            }
+            cursor += 1_usize;
+        }
+        return total -% start;
+    } else if second == b']' or second == b'P' or second == b'X' or second == b'^' or second == b'_' {
+        var cursor: usize = start +% 2_usize;
+        while cursor < total {
+            let byte_val: u8 = bytes[cursor];
+            if byte_val == 0x07_u8 {
+                return (cursor +% 1_usize) -% start;
+            }
+            if byte_val == 0x1B_u8
+                and cursor +% 1_usize < total
+                and read_b(bytes, cursor +% 1_usize) == b'\\' {
+                return (cursor +% 2_usize) -% start;
+            }
+            cursor += 1_usize;
+        }
+        return total -% start;
+    } else if second >= 0x20_u8 and second <= 0x2F_u8 {
+        var cursor: usize = start +% 2_usize;
+        while cursor < total and bytes[cursor] >= 0x20_u8 and bytes[cursor] <= 0x2F_u8 {
+            cursor += 1_usize;
+        }
+        if cursor < total and bytes[cursor] >= 0x30_u8 and bytes[cursor] <= 0x7E_u8 {
+            cursor += 1_usize;
+        }
+        return cursor -% start;
+    } else if second >= 0x30_u8 and second <= 0x7E_u8 {
+        return 2_usize;
+    }
+    return 1_usize;
+}
+
+/| Classifies an ANSI escape slice for active SGR (`\x1b[…m`) and properly terminated `OSC 8` hyperlink open/close tracking.
+@std_cap_boundary(clears: [may_panic])
+fn update_active_escape_flags(
+    seq: &[u8],
+    has_sgr: &mut bool,
+    has_osc8: &mut bool,
+    /,
+): bool {
+    let seq_len: usize = seq.len();
+    if seq_len >= 3_usize
+        and read_b(seq, 0_usize) == 0x1B_u8
+        and read_b(seq, 1_usize) == b'['
+        and read_b(seq, seq_len -% 1_usize) == b'm' {
+        if seq_len > 3_usize {
+            let p0: u8 = read_b(seq, 2_usize);
+            if p0 >= b'<' and p0 <= b'?' {
+                return false;
+            }
+        }
+        let is_full_reset: bool = (seq_len == 3_usize)
+            or (seq_len == 4_usize and read_b(seq, 2_usize) == b'0')
+            or (seq_len == 5_usize and read_b(seq, 2_usize) == b'0' and read_b(seq, 3_usize) == b'0');
+        has_sgr.* = not is_full_reset;
+        return true;
+    }
+    if seq_len >= 5_usize
+        and read_b(seq, 0_usize) == 0x1B_u8
+        and read_b(seq, 1_usize) == b']'
+        and read_b(seq, 2_usize) == b'8'
+        and read_b(seq, 3_usize) == b';' {
+        let term_len: usize = if read_b(seq, seq_len -% 1_usize) == 0x07_u8 {
+            1_usize
+        } else if seq_len >= 2_usize
+            and read_b(seq, seq_len -% 2_usize) == 0x1B_u8
+            and read_b(seq, seq_len -% 1_usize) == b'\\' {
+            2_usize
+        } else {
+            return false;
+        };
+        let payload_end: usize = seq_len -| term_len;
+        var semi2 = 4_usize;
+        while semi2 < payload_end and read_b(seq, semi2) != b';' {
+            semi2 += 1_usize;
+        }
+        if semi2 < payload_end and read_b(seq, semi2) == b';' {
+            let uri_len: usize = payload_end -| (semi2 +% 1_usize);
+            has_osc8.* = uri_len > 0_usize;
+            return true;
+        }
+    }
+    return false;
+}
+
+/| Parses one `;`-delimited ECMA-48 SGR parameter group (and up to `8` `:`-delimited ITU T.416 subparameters) from `seq`.
+fn parse_sgr_group(
+    seq: &[u8],
+    cursor: &mut usize,
+    end: usize,
+    more: &mut bool,
+    subs: &mut [u16; 8],
+    /,
+): usize {
+    subs.* = [0_u16; 8];
+    var sub_count = 1_usize;
+    var pos: usize = cursor.*;
+    while pos < end {
+        let ch: u8 = read_b(seq, pos);
+        if ch == b';' {
+            cursor.* = pos +% 1_usize;
+            more.* = true;
+            return sub_count;
+        } else if ch == b':' {
+            if sub_count < 8_usize {
+                sub_count +%= 1_usize;
+            }
+        } else if ch >= b'0' and ch <= b'9' {
+            let slot_idx: usize = (sub_count -% 1_usize) & 7_usize;
+            subs[slot_idx] = subs[slot_idx] *| 10_u16 +| ((ch -% b'0') as u16);
+        }
+        pos += 1_usize;
+    }
+    cursor.* = end;
+    more.* = false;
+    return sub_count;
+}
+
+/| Decodes an extended `38`/`48`/`58` SGR color from `:` subparameters or subsequent `;` parameters.
+fn parse_extended_sgr_color(
+    seq: &[u8],
+    cursor: &mut usize,
+    end: usize,
+    more: &mut bool,
+    first_subs: &[u16; 8],
+    sub_count: usize,
+    /,
+): TermColor? {
+    if sub_count >= 2_usize {
+        let mode: u16 = first_subs[1];
+        if mode == 5_u16 and sub_count >= 3_usize {
+            return .Some(TermColor.ansi256(math.min(first_subs[2], 255_u16) as% u8));
+        } else if mode == 2_u16 and sub_count >= 5_usize {
+            let base_idx: usize = if sub_count >= 6_usize => 3_usize else 2_usize;
+            let red = math.min(first_subs[base_idx & 7_usize], 255_u16) as% u8;
+            let green = math.min(first_subs[(base_idx +% 1_usize) & 7_usize], 255_u16) as% u8;
+            let blue = math.min(first_subs[(base_idx +% 2_usize) & 7_usize], 255_u16) as% u8;
+            return .Some(TermColor.rgb(red, green, blue));
+        }
+        return .None;
+    }
+    if not more.* {
+        return .None;
+    }
+    var mode_subs: [u16; 8] = [0_u16; 8];
+    _ = parse_sgr_group(seq, cursor, end, more, &mut mode_subs);
+    let mode_val: u16 = mode_subs[0];
+    if mode_val == 5_u16 {
+        if not more.* {
+            return .None;
+        }
+        var idx_subs: [u16; 8] = [0_u16; 8];
+        _ = parse_sgr_group(seq, cursor, end, more, &mut idx_subs);
+        return .Some(TermColor.ansi256(math.min(idx_subs[0], 255_u16) as% u8));
+    } else if mode_val == 2_u16 {
+        if not more.* {
+            return .None;
+        }
+        var r_subs: [u16; 8] = [0_u16; 8];
+        _ = parse_sgr_group(seq, cursor, end, more, &mut r_subs);
+        if not more.* {
+            return .None;
+        }
+        var g_subs: [u16; 8] = [0_u16; 8];
+        _ = parse_sgr_group(seq, cursor, end, more, &mut g_subs);
+        if not more.* {
+            return .None;
+        }
+        var b_subs: [u16; 8] = [0_u16; 8];
+        _ = parse_sgr_group(seq, cursor, end, more, &mut b_subs);
+        return .Some(
+            TermColor.rgb(
+                math.min(r_subs[0], 255_u16) as% u8,
+                math.min(g_subs[0], 255_u16) as% u8,
+                math.min(b_subs[0], 255_u16) as% u8,
+            ),
+        );
+    }
+    return .None;
+}
+
+/| Applies a raw ECMA-48 / ITU T.416 CSI SGR sequence (`\x1b[…m`) onto a `16 B` ground-rooted `Style`.
+fn apply_sgr_seq_to_style(style: &mut Style, seq: &[u8], /) {
+    let seq_len: usize = seq.len();
+    if seq_len < 3_usize
+        or read_b(seq, 0_usize) != 0x1B_u8
+        or read_b(seq, 1_usize) != b'['
+        or read_b(seq, seq_len -% 1_usize) != b'm' {
+        return;
+    }
+    if seq_len == 3_usize {
+        style.* = Style.PLAIN;
+        return;
+    }
+    let first_b: u8 = read_b(seq, 2_usize);
+    if first_b >= b'<' and first_b <= b'?' {
+        return;
+    }
+
+    let end: usize = seq_len -% 1_usize;
+    var cursor = 2_usize;
+    var more = true;
+    var subs: [u16; 8] = [0_u16; 8];
+
+    while more {
+        let sub_count: usize = parse_sgr_group(seq, &mut cursor, end, &mut more, &mut subs);
+        let code: u16 = subs[0];
+        if code == 0_u16 {
+            style.* = Style.PLAIN;
+        } else if code == 1_u16 {
+            style.attrs.bold = true;
+        } else if code == 2_u16 {
+            style.attrs.dim = true;
+        } else if code == 3_u16 {
+            style.attrs.italic = true;
+        } else if code == 4_u16 {
+            if sub_count >= 2_usize {
+                let ul_sub: u16 = subs[1];
+                style.attrs.underline = if ul_sub == 0_u16 => 0_u8
+                    else if ul_sub <= 5_u16 => ul_sub as% u8
+                    else 1_u8;
+            } else {
+                style.attrs.underline = 1_u8;
+            }
+        } else if code == 5_u16 or code == 6_u16 {
+            style.attrs.blink = true;
+        } else if code == 7_u16 {
+            style.attrs.inverse = true;
+        } else if code == 8_u16 {
+            style.attrs.hidden = true;
+        } else if code == 9_u16 {
+            style.attrs.strike = true;
+        } else if code == 21_u16 {
+            style.attrs.underline = 2_u8;
+        } else if code == 22_u16 {
+            style.attrs.bold = false;
+            style.attrs.dim = false;
+        } else if code == 23_u16 {
+            style.attrs.italic = false;
+        } else if code == 24_u16 {
+            style.attrs.underline = 0_u8;
+        } else if code == 25_u16 {
+            style.attrs.blink = false;
+        } else if code == 27_u16 {
+            style.attrs.inverse = false;
+        } else if code == 28_u16 {
+            style.attrs.hidden = false;
+        } else if code == 29_u16 {
+            style.attrs.strike = false;
+        } else if code >= 30_u16 and code <= 37_u16 {
+            style.fg = TermColor { kind: .Ansi16, c0: (code -% 30_u16) as% u8, .. };
+        } else if code == 38_u16 {
+            if parse_extended_sgr_color(seq, &mut cursor, end, &mut more, &subs, sub_count) is .Some(
+                col,
+            ) {
+                style.fg = col;
+            }
+        } else if code == 39_u16 {
+            style.fg = TermColor.DEFAULT;
+        } else if code >= 40_u16 and code <= 47_u16 {
+            style.bg = TermColor { kind: .Ansi16, c0: (code -% 40_u16) as% u8, .. };
+        } else if code == 48_u16 {
+            if parse_extended_sgr_color(seq, &mut cursor, end, &mut more, &subs, sub_count) is .Some(
+                col,
+            ) {
+                style.bg = col;
+            }
+        } else if code == 49_u16 {
+            style.bg = TermColor.DEFAULT;
+        } else if code == 53_u16 {
+            style.attrs.overline = true;
+        } else if code == 55_u16 {
+            style.attrs.overline = false;
+        } else if code == 58_u16 {
+            if parse_extended_sgr_color(seq, &mut cursor, end, &mut more, &subs, sub_count) is .Some(
+                col,
+            ) {
+                style.ul_color = col;
+            }
+        } else if code == 59_u16 {
+            style.ul_color = TermColor.DEFAULT;
+        } else if code >= 90_u16 and code <= 97_u16 {
+            style.fg = TermColor { kind: .Ansi16, c0: ((code -% 90_u16) +% 8_u16) as% u8, .. };
+        } else if code >= 100_u16 and code <= 107_u16 {
+            style.bg = TermColor { kind: .Ansi16, c0: ((code -% 100_u16) +% 8_u16) as% u8, .. };
+        }
+    }
+    style.resets = ResetMask.NONE;
+}
+
+/| Flushes deferred valid SGR / `OSC 8` escapes in `bytes[start..end]` once a visible grapheme fits within budget.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+fn flush_pending_ansi_escapes(
+    out: &mut Writer,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    emitted_sgr: &mut bool,
+    emitted_osc8: &mut bool,
+    /,
+): unit!IoError {
+    var cursor: usize = start;
+    while cursor < end and cursor < bytes.len() {
+        if read_b(bytes, cursor) == 0x1B_u8 {
+            let esc_len: usize = scan_ansi_escape_len(bytes, cursor);
+            let step: usize = if esc_len > 0_usize => esc_len else 1_usize;
+            let seq: &[u8] = slice_b(bytes, cursor, cursor +% step);
+            if update_active_escape_flags(seq, emitted_sgr, emitted_osc8) {
+                out.write_all(seq)?;
+            }
+            cursor +%= step;
+        } else {
+            cursor += 1_usize;
+        }
+    }
+    return .Ok(());
+}
+
+/| Encodes `ch` (`1..=4` UTF-8 bytes) into `out_buf`, returning the encoded byte length.
+fn encode_utf8_scalar(ch: char, out_buf: &mut [u8; 4], /): usize {
+    let cp = ch as u32;
+    if cp < 0x80_u32 {
+        out_buf[0] = cp as% u8;
+        return 1_usize;
+    } else if cp < 0x800_u32 {
+        out_buf[0] = (0xC0_u32 | (cp >> 6_u32)) as% u8;
+        out_buf[1] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
+        return 2_usize;
+    } else if cp < 0x1_0000_u32 {
+        out_buf[0] = (0xE0_u32 | (cp >> 12_u32)) as% u8;
+        out_buf[1] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8;
+        out_buf[2] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
+        return 3_usize;
+    }
+    out_buf[0] = (0xF0_u32 | (cp >> 18_u32)) as% u8;
+    out_buf[1] = (0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as% u8;
+    out_buf[2] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as% u8;
+    out_buf[3] = (0x80_u32 | (cp & 0x3F_u32)) as% u8;
+    return 4_usize;
+}
+
+/| Streams `pad_cols` terminal columns of `fill` (guarding `char_width <= 0` and odd remainders on `2`-col fills).
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+fn write_pad_columns(out: &mut Writer, pad_cols: usize, fill: char, /): unit!IoError {
+    if pad_cols == 0_usize {
+        return .Ok(());
+    }
+    let raw_w: i8 = str.char_width(fill);
+    let (eff_fill, fill_w): (char, usize) = if raw_w <= 0_i8 => (' ', 1_usize)
+        else (fill, raw_w as| usize);
+    if eff_fill == ' ' {
+        return out.write_splat(b' ', pad_cols);
+    }
+    var utf8_buf: [u8; 4] = [0_u8; 4];
+    let enc_len: usize = encode_utf8_scalar(eff_fill, &mut utf8_buf);
+    let repeat_count: usize = pad_cols / fill_w;
+    var i = 0_usize;
+    while i < repeat_count {
+        out.write_all(slice_b(&utf8_buf, 0_usize, enc_len))?;
+        i += 1_usize;
+    }
+    if (pad_cols % fill_w) != 0_usize {
+        out.write_all(b" ")?;
+    }
+    return .Ok(());
+}
+
+/| Returns `true` when `cluster` is an ASCII space or horizontal tab grapheme.
+fn is_whitespace_cluster(cluster: str, /): bool =>
+    cluster == " " or cluster == "\t";
+
+/| Appends `val` (`1..=65535`) as decimal ASCII digits into `buf[pos..]`, returning the updated offset.
+fn append_u16_dec(buf: &mut [u8; 24], var pos: usize, val: u16, /): usize {
+    var digits: [u8; 5] = [0_u8; 5];
+    var count = 0_usize;
+    var rem: u16 = val;
+    if rem == 0_u16 {
+        write_b(&mut digits, 0_usize, b'0');
+        count = 1_usize;
+    } else {
+        while rem > 0_u16 and count < 5_usize {
+            write_b(&mut digits, count, b'0' +% ((rem % 10_u16) as% u8));
+            rem /= 10_u16;
+            count += 1_usize;
+        }
+    }
+    while count > 0_usize {
+        count -%= 1_usize;
+        if pos < 24_usize {
+            write_b(&mut buf.*, pos, read_b(&digits, count));
+            pos +%= 1_usize;
+        }
+    }
+    return pos;
+}
+
+/| Encodes `src` (`len == 57`, `19` 3-byte triples) into `76` unpadded RFC 4648 Base64 bytes.
+@std_cap_boundary(clears: [may_panic])
+fn encode_base64_chunk57(src: &[u8], dst: &mut [u8; 76], /) {
+    var s_idx = 0_usize;
+    var d_idx = 0_usize;
+    while s_idx +% 3_usize <= 57_usize and s_idx +% 3_usize <= src.len() {
+        let b0 = read_b(src, s_idx) as u32;
+        let b1 = read_b(src, s_idx +% 1_usize) as u32;
+        let b2 = read_b(src, s_idx +% 2_usize) as u32;
+        let triple: u32 = (b0 << 16_u32) | (b1 << 8_u32) | b2;
+        write_b(
+            &mut dst.*,
+            d_idx,
+            read_b(&BASE64_ALPHABET, ((triple >> 18_u32) & 0x3F_u32) as usize),
+        );
+        write_b(
+            &mut dst.*,
+            d_idx +% 1_usize,
+            read_b(&BASE64_ALPHABET, ((triple >> 12_u32) & 0x3F_u32) as usize),
+        );
+        write_b(
+            &mut dst.*,
+            d_idx +% 2_usize,
+            read_b(&BASE64_ALPHABET, ((triple >> 6_u32) & 0x3F_u32) as usize),
+        );
+        write_b(&mut dst.*, d_idx +% 3_usize, read_b(&BASE64_ALPHABET, (triple & 0x3F_u32) as usize));
+        s_idx +%= 3_usize;
+        d_idx +%= 4_usize;
+    }
+}
+
+/| Encodes `tail` (`1..=56` bytes) into RFC 4648 Base64 with `=`/`==` padding on the final partial triple, returning length.
+@std_cap_boundary(clears: [may_panic])
+fn encode_base64_tail(tail: &[u8], dst: &mut [u8; 76], /): usize {
+    let total: usize = tail.len();
+    var s_idx = 0_usize;
+    var d_idx = 0_usize;
+    while s_idx +% 3_usize <= total and d_idx +% 4_usize <= 76_usize {
+        let b0 = read_b(tail, s_idx) as u32;
+        let b1 = read_b(tail, s_idx +% 1_usize) as u32;
+        let b2 = read_b(tail, s_idx +% 2_usize) as u32;
+        let triple: u32 = (b0 << 16_u32) | (b1 << 8_u32) | b2;
+        write_b(
+            &mut dst.*,
+            d_idx,
+            read_b(&BASE64_ALPHABET, ((triple >> 18_u32) & 0x3F_u32) as usize),
+        );
+        write_b(
+            &mut dst.*,
+            d_idx +% 1_usize,
+            read_b(&BASE64_ALPHABET, ((triple >> 12_u32) & 0x3F_u32) as usize),
+        );
+        write_b(
+            &mut dst.*,
+            d_idx +% 2_usize,
+            read_b(&BASE64_ALPHABET, ((triple >> 6_u32) & 0x3F_u32) as usize),
+        );
+        write_b(&mut dst.*, d_idx +% 3_usize, read_b(&BASE64_ALPHABET, (triple & 0x3F_u32) as usize));
+        s_idx +%= 3_usize;
+        d_idx +%= 4_usize;
+    }
+    let rem: usize = total -% s_idx;
+    if rem == 1_usize and d_idx +% 4_usize <= 76_usize {
+        let b0 = read_b(tail, s_idx) as u32;
+        write_b(&mut dst.*, d_idx, read_b(&BASE64_ALPHABET, ((b0 >> 2_u32) & 0x3F_u32) as usize));
+        write_b(
+            &mut dst.*,
+            d_idx +% 1_usize,
+            read_b(&BASE64_ALPHABET, ((b0 << 4_u32) & 0x3F_u32) as usize),
+        );
+        write_b(&mut dst.*, d_idx +% 2_usize, b'=');
+        write_b(&mut dst.*, d_idx +% 3_usize, b'=');
+        d_idx +%= 4_usize;
+    } else if rem == 2_usize and d_idx +% 4_usize <= 76_usize {
+        let b0 = read_b(tail, s_idx) as u32;
+        let b1 = read_b(tail, s_idx +% 1_usize) as u32;
+        let pair: u32 = (b0 << 8_u32) | b1;
+        write_b(&mut dst.*, d_idx, read_b(&BASE64_ALPHABET, ((pair >> 10_u32) & 0x3F_u32) as usize));
+        write_b(
+            &mut dst.*,
+            d_idx +% 1_usize,
+            read_b(&BASE64_ALPHABET, ((pair >> 4_u32) & 0x3F_u32) as usize),
+        );
+        write_b(
+            &mut dst.*,
+            d_idx +% 2_usize,
+            read_b(&BASE64_ALPHABET, ((pair << 2_u32) & 0x3F_u32) as usize),
+        );
+        write_b(&mut dst.*, d_idx +% 3_usize, b'=');
+        d_idx +%= 4_usize;
+    }
+    return d_idx;
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+// ----------------- Style & Capability Methods -----------------
+impl TrivialDrop for ColorChoice {}
+
+impl TrivialDrop for ColorDepth {}
+
+impl TrivialDrop for TermColorKind {}
+
+impl TrivialDrop for TermColor {}
+
+impl TrivialDrop for UnderlineKind {}
+
+impl TrivialDrop for AttrMask {}
+
+impl TrivialDrop for ResetMask {}
+
+impl TrivialDrop for Style {}
+
+impl TrivialDrop for StyleStack {}
+
+impl TrivialDrop for TermCaps {}
+
+impl TrivialDrop for GradientUnit {}
+
+impl TrivialDrop for GradientSpec {}
+
+impl TrivialDrop for CursorShape {}
+
+impl TrivialDrop for Osc52Error {}
+
+impl TrivialDrop for BrStyles {}
+
+impl TrivialDrop for BgBrStyles {}
+
+impl TrivialDrop for BgStyles {}
+
+impl TrivialDrop for S {}
+
+impl TrivialDrop for Term {}
+
+impl ColorChoice {
+    /| Parses `"auto"`, `"always"`/`"true"`/`"1"`/`"yes"`, or `"never"`/`"false"`/`"0"`/`"no"` (ASCII case-insensitive).
+    @no_alloc @no_panic @must_use
+    pub fn parse(raw: str, /): Self? {
+        if is_ascii_eq_ignore_case(raw, "auto") {
+            return .Some(.Auto);
+        } else if is_ascii_eq_ignore_case(raw, "always")
+            or is_ascii_eq_ignore_case(raw, "true")
+            or raw == "1"
+            or is_ascii_eq_ignore_case(raw, "yes")
+            or is_ascii_eq_ignore_case(raw, "on") {
+            return .Some(.Always);
+        } else if is_ascii_eq_ignore_case(raw, "never")
+            or is_ascii_eq_ignore_case(raw, "false")
+            or raw == "0"
+            or is_ascii_eq_ignore_case(raw, "no")
+            or is_ascii_eq_ignore_case(raw, "off") {
+            return .Some(.Never);
+        }
+        return .None;
+    }
+
+    /| Returns the canonical lowercase CLI token (`"auto"`, `"always"`, or `"never"`).
+    @no_alloc @no_panic @must_use
+    pub fn as_str(self): str {
+        return match self {
+            .Auto => "auto",
+            .Always => "always",
+            .Never => "never",
+        };
+    }
+}
+
+impl Display for ColorChoice {
+    /| Formats `self` as `"auto"`, `"always"`, or `"never"`.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError =>
+        out.write_padded(self.*.as_str().as_bytes(), spec);
+}
+
+impl Display for Osc52Error {
+    /| Formats an `OSC 52` payload-overflow or underlying stream failure diagnostic.
+    @no_alloc
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        _ = spec;
+        return match self.* {
+            .PayloadTooLarge { byte_len, max_bytes } => @fmt_write(
+                out,
+                f"OSC 52 clipboard payload length ({byte_len} B) exceeds terminal limit ({max_bytes} B)",
+            ),
+            .Io(io_err) => io_err.fmt(out, FmtSpec.DEFAULT),
+        };
+    }
+}
+
+impl TermColor {
+    /| Canonical terminal default color (`SGR 39` / `49` / `59`).
+    pub const DEFAULT: TermColor = TermColor {
+        kind: .Default,
+        c0: 0_u8,
+        c1: 0_u8,
+        c2: 0_u8,
+    };
+
+    /| Constructs a 4-bit indexed [TermColor] from an [Ansi16] palette entry.
+    @no_alloc @no_panic @must_use
+    pub fn ansi16(idx: Ansi16, /): Self =>
+        Self { kind: .Ansi16, c0: idx as u8, c1: 0_u8, c2: 0_u8 };
+
+    /| Constructs an 8-bit `xterm-256` indexed [TermColor] (`0..=255`).
+    @no_alloc @no_panic @must_use
+    pub fn ansi256(code: u8, /): Self =>
+        Self { kind: .Ansi256, c0: code, c1: 0_u8, c2: 0_u8 };
+
+    /| Constructs a 24-bit TrueColor RGB [TermColor].
+    @no_alloc @no_panic @must_use
+    pub fn rgb(red: u8, green: u8, blue: u8, /): Self =>
+        Self { kind: .Rgb, c0: red, c1: green, c2: blue };
+
+    /| Converts an sRGB [Color] into a 24-bit TrueColor [TermColor] (ignoring `alpha`).
+    @no_alloc @no_panic @must_use
+    pub fn from_color(color: Color, /): Self =>
+        Self { kind: .Rgb, c0: color.red, c1: color.green, c2: color.blue };
+
+    /| Parses a compile-time hex color literal (`#RGB`, `#RRGGBB`, etc.) into a 24-bit [TermColor].
+    @no_alloc @no_panic @must_use
+    pub fn hex(comptime literal: str, /): Self =>
+        Self.from_color(Color.hex(literal));
+
+    /| Resolves this [TermColor] to an approximate 24-bit sRGB [Color] ([Color.BLACK] for `.Default`).
+    @no_alloc @no_panic @must_use
+    pub fn to_color(self): Color {
+        return match self.kind {
+            .Default => Color.BLACK,
+            .Ansi16 => (((self.c0 & 15_u8) as? Ansi16) orelse .Black).to_color(),
+            .Ansi256 => ansi256_to_color(self.c0),
+            .Rgb => Color.rgb(self.c0, self.c1, self.c2),
+        };
+    }
+
+    /| Selects opaque pure black or white maximizing legibility against `background` (default `.Apca`).
+    @no_alloc @no_panic @must_use
+    pub fn readable_text_on(background: Self, /, *, method: ContrastMethod = .Apca): Self =>
+        Self.from_color(Color.readable_text_on(background.to_color(), method: method));
+
+    /| Downsamples `self` to at most `depth` (`TrueColor -> Ansi256 -> Ansi16 -> Default`) via integer Redmean quantization.
+    @no_alloc @no_panic @must_use
+    pub fn downsample(self, depth: ColorDepth, /): Self {
+        return match depth {
+            .None => Self.DEFAULT,
+            .TrueColor => self,
+            .Ansi256 => match self.kind {
+                .Default | .Ansi16 | .Ansi256 => self,
+                .Rgb => Self.ansi256(Color.rgb(self.c0, self.c1, self.c2).to_ansi256()),
+            },
+            .Ansi16 => match self.kind {
+                .Default | .Ansi16 => self,
+                .Ansi256 => Self.ansi16(ansi256_to_color(self.c0).to_ansi16()),
+                .Rgb => Self.ansi16(Color.rgb(self.c0, self.c1, self.c2).to_ansi16()),
+            },
+        };
+    }
+}
+
+impl AttrMask {
+    /| Empty attribute mask with all typographic modifiers cleared.
+    pub const NONE: AttrMask = AttrMask {
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: 0_u8,
+        blink: false,
+        inverse: false,
+        hidden: false,
+        strike: false,
+        overline: false,
+    };
+
+    /| Decodes `self.underline` (`0..=5`) into [UnderlineKind] (mapping out-of-range values to `.Single`).
+    @no_alloc @no_panic @must_use
+    pub fn underline_kind(self): UnderlineKind {
+        return match self.underline {
+            0_u8 => .None,
+            1_u8 => .Single,
+            2_u8 => .Double,
+            3_u8 => .Curly,
+            4_u8 => .Dotted,
+            5_u8 => .Dashed,
+            _ => .Single,
+        };
+    }
+}
+
+impl ResetMask {
+    /| Empty reset mask with no explicit reset directives set.
+    pub const NONE: ResetMask = ResetMask {
+        all: false,
+        intensity: false,
+        italic: false,
+        underline: false,
+        blink: false,
+        inverse: false,
+        hidden: false,
+        strike: false,
+        overline: false,
+        fg: false,
+        bg: false,
+        ul_color: false,
+    };
+}
+
+impl TermCaps {
+    /| Disabled monochrome terminal capability set (`80x24`, `.None`).
+    pub const NONE: TermCaps = TermCaps { .. };
+
+    /| Full modern TrueColor terminal capability set (`80x24`, `.TrueColor`) used for in-memory formatting.
+    pub const FULL: TermCaps = TermCaps {
+        color_depth: .TrueColor,
+        is_tty: true,
+        sync_output_2026: true,
+        styled_underlines: true,
+        osc8_hyperlinks: true,
+        osc52_clipboard: true,
+        kitty_keyboard: true,
+        width_cols: 80_u16,
+        height_rows: 24_u16,
+    };
+
+    /| Returns `true` when ANSI color emission is enabled (`self.color_depth != .None`).
+    @no_alloc @no_panic @must_use
+    pub fn has_color(self): bool => self.color_depth != .None;
+
+    /| Detects terminal capabilities for `stream_fd` (`0` = stdin, `1` = stdout, `2` = stderr),
+    /| enabling Win32 VT output mode (`0x0004`) idempotently, honoring `NO_COLOR`, `FORCE_COLOR`,
+    /| `COLORTERM`, `TERM`, `TERM_PROGRAM`, `$TMUX` (`>= 3.7` gate for `DECSET 2026`),
+    /| `FORCE_HYPERLINK`, `COLUMNS`, and `LINES`, and returning deterministic values under `--sim`.
+    @std_cap_boundary(emits: [env], clears: [ffi, unsafe_op, indirect_opaque, alloc, may_panic])
+    @no_alloc @no_panic @must_use
+    pub fn detect(stream_fd: i32 = 1_i32, /, *, choice: ColorChoice = .Auto): Self {
+        let reactor_handle: Reactor = context.reactor;
+        if not reactor_handle.vtable.is_null() {
+            return if choice == .Always {
+                Self { color_depth: .TrueColor, styled_underlines: true, ..Self.NONE }
+            } else {
+                Self.NONE
+            };
+        }
+
+        let probe: OsConsoleProbe = probe_os_console(stream_fd);
+        var width_cols: u16 = if probe.width_cols > 0_u16 => probe.width_cols else 80_u16;
+        var height_rows: u16 = if probe.height_rows > 0_u16 => probe.height_rows else 24_u16;
+
+        var env_buf: [u8; 128] = [0_u8; 128];
+        if env.get_var_buf("COLUMNS", &mut env_buf) is .Ok(cols_raw)
+            and not cols_raw.is_empty()
+            and str.parse_int[u16](cols_raw) is .Ok(parsed_cols)
+            and parsed_cols > 0_u16 {
+            width_cols = parsed_cols;
+        }
+        if env.get_var_buf("LINES", &mut env_buf) is .Ok(rows_raw)
+            and not rows_raw.is_empty()
+            and str.parse_int[u16](rows_raw) is .Ok(parsed_rows)
+            and parsed_rows > 0_u16 {
+            height_rows = parsed_rows;
+        }
+
+        let has_no_color: bool = if env.get_var_buf("NO_COLOR", &mut env_buf) is .Ok(nc_val) {
+            not nc_val.is_empty()
+        } else {
+            false
+        };
+
+        var force_color_off = false;
+        var forced_depth: ColorDepth? = .None;
+        if env.get_var_buf("FORCE_COLOR", &mut env_buf) is .Ok(fc_val) {
+            if fc_val == "0" or is_ascii_eq_ignore_case(fc_val, "false") {
+                force_color_off = true;
+            } else if fc_val == "1" {
+                forced_depth = .Some(.Ansi16);
+            } else if fc_val == "2" {
+                forced_depth = .Some(.Ansi256);
+            } else if not fc_val.is_empty() {
+                forced_depth = .Some(.TrueColor);
+            }
+        }
+
+        var has_truecolor_env = false;
+        if env.get_var_buf("COLORTERM", &mut env_buf) is .Ok(ct_val)
+            and (
+                has_ascii_ignore_case(ct_val, "truecolor") or has_ascii_ignore_case(ct_val, "24bit")
+            ) {
+            has_truecolor_env = true;
+        }
+
+        var is_dumb_term = false;
+        var has_256_term = false;
+        var is_kitty = false;
+        var is_modern_term = false;
+        var is_xterm_family = false;
+        if env.get_var_buf("TERM", &mut env_buf) is .Ok(term_val) {
+            is_dumb_term = is_ascii_eq_ignore_case(term_val, "dumb");
+            has_256_term = has_ascii_ignore_case(term_val, "256color");
+            is_kitty = has_ascii_ignore_case(term_val, "kitty");
+            is_xterm_family = has_ascii_ignore_case(term_val, "xterm");
+            if is_kitty
+                or has_ascii_ignore_case(term_val, "ghostty")
+                or has_ascii_ignore_case(term_val, "wezterm")
+                or has_ascii_ignore_case(term_val, "alacritty")
+                or has_ascii_ignore_case(term_val, "foot")
+                or has_ascii_ignore_case(term_val, "rio")
+                or has_ascii_ignore_case(term_val, "contour") {
+                is_modern_term = true;
+            }
+        }
+
+        var is_apple_terminal = false;
+        var is_iterm_or_vscode = false;
+        var is_tmux_prog = false;
+        if env.get_var_buf("TERM_PROGRAM", &mut env_buf) is .Ok(prog_val) {
+            if is_ascii_eq_ignore_case(prog_val, "Apple_Terminal") {
+                is_apple_terminal = true;
+            } else if is_ascii_eq_ignore_case(prog_val, "tmux") {
+                is_tmux_prog = true;
+            } else if has_ascii_ignore_case(prog_val, "ghostty")
+                or has_ascii_ignore_case(prog_val, "WezTerm")
+                or has_ascii_ignore_case(prog_val, "Alacritty")
+                or has_ascii_ignore_case(prog_val, "rio") {
+                is_modern_term = true;
+            } else if has_ascii_ignore_case(prog_val, "iTerm")
+                or has_ascii_ignore_case(prog_val, "vscode")
+                or has_ascii_ignore_case(prog_val, "Hyper") {
+                is_iterm_or_vscode = true;
+            }
+        }
+
+        let in_wt: bool = if env.get_var_buf("WT_SESSION", &mut env_buf) is .Ok(wt_val) {
+            not wt_val.is_empty()
+        } else {
+            false
+        };
+        let in_tmux: bool = is_tmux_prog
+            or (
+                if env.get_var_buf("TMUX", &mut env_buf) is .Ok(tmux_val) => not tmux_val.is_empty()
+                    else false
+            );
+
+        var tmux_3_7_or_newer = false;
+        if in_tmux and env.get_var_buf("TERM_PROGRAM_VERSION", &mut env_buf) is .Ok(ver_val) {
+            let (maj, min_v) = parse_major_minor_version(ver_val);
+            tmux_3_7_or_newer = maj > 3_u16 or (maj == 3_u16 and min_v >= 7_u16);
+        }
+        let force_sync_2026: bool = if env.get_var_buf("COREX_FORCE_SYNC_OUTPUT", &mut env_buf) is .Ok(
+            fs_val,
+        ) {
+            fs_val == "1" or is_ascii_eq_ignore_case(fs_val, "true")
+        } else {
+            false
+        };
+
+        var force_link: bool? = .None;
+        if env.get_var_buf("FORCE_HYPERLINK", &mut env_buf) is .Ok(fl_val) {
+            if fl_val == "0" or is_ascii_eq_ignore_case(fl_val, "false") {
+                force_link = .Some(false);
+            } else if not fl_val.is_empty() {
+                force_link = .Some(true);
+            }
+        }
+
+        let is_ci: bool = if env.get_var_buf("CI", &mut env_buf) is .Ok(ci_val) {
+            not ci_val.is_empty() and ci_val != "0" and not is_ascii_eq_ignore_case(ci_val, "false")
+        } else {
+            false
+        };
+
+        let natural_max_depth: ColorDepth = if is_apple_terminal => .Ansi256
+            else if has_truecolor_env or is_modern_term or is_iterm_or_vscode or in_wt => .TrueColor
+            else if has_256_term or in_tmux or is_xterm_family => .Ansi256
+            else .Ansi16;
+
+        let color_depth: ColorDepth = match choice {
+            .Never => .None,
+            .Always => if forced_depth is .Some(fd_tier) => fd_tier
+                else if is_apple_terminal => .Ansi256
+                else .TrueColor,
+            .Auto => {
+                if has_no_color or force_color_off or is_dumb_term => .None
+                    else if forced_depth is .Some(fd_tier) => fd_tier
+                    else if probe.is_tty and probe.vt_enabled => natural_max_depth
+                    else .None
+            },
+        };
+
+        let interactive_vt: bool = probe.is_tty and probe.vt_enabled and not is_dumb_term;
+        let sync_output_2026: bool = force_sync_2026
+            or (
+                interactive_vt
+                    and not is_ci
+                    and (
+                        if in_tmux {
+                            tmux_3_7_or_newer
+                        } else {
+                            is_modern_term
+                                or is_iterm_or_vscode
+                                or in_wt
+                                or has_truecolor_env
+                                or is_xterm_family
+                        }
+                    )
+            );
+        let styled_underlines: bool = color_depth != .None
+            and not is_apple_terminal
+            and (
+                is_modern_term
+                    or is_iterm_or_vscode
+                    or in_wt
+                    or in_tmux
+                    or has_truecolor_env
+                    or choice == .Always
+            );
+        let osc8_hyperlinks: bool = if force_link is .Some(explicit_link) {
+            explicit_link and color_depth != .None
+        } else {
+            interactive_vt
+                and color_depth != .None
+                and not in_tmux
+                and (is_modern_term or is_iterm_or_vscode or in_wt or has_truecolor_env)
+        };
+        let osc52_clipboard: bool = interactive_vt
+            and not is_ci
+            and (is_modern_term or in_wt or in_tmux or is_xterm_family);
+        let kitty_keyboard: bool = interactive_vt
+            and not is_ci
+            and not in_tmux
+            and (is_kitty or is_modern_term);
+
+        return Self {
+            color_depth,
+            is_tty: probe.is_tty,
+            sync_output_2026,
+            styled_underlines,
+            osc8_hyperlinks,
+            osc52_clipboard,
+            kitty_keyboard,
+            width_cols,
+            height_rows,
+        };
+    }
+}
+
+impl Style {
+    /| Neutral default terminal style with all colors and attributes unset.
+    pub const PLAIN: Style = Style { .. };
+
+    /| Returns `true` when `self` carries no active colors, modifiers, or explicit reset directives.
+    @no_alloc @no_panic @must_use
+    pub fn is_plain(self): bool => self == Self.PLAIN;
+
+    /| Merges `rhs` over `self` (`self | rhs` and `self |= rhs` via nominal `.pipe` -> `merge`).
+    @no_alloc @no_panic @must_use
+    pub fn merge(self, rhs: Self, /): Self {
+        var acc: Self = if rhs.resets.all {
+            Self { resets: ResetMask { all: true, ..rhs.resets }, ..Self.PLAIN }
+        } else {
+            var base: Self = self;
+            if rhs.resets.intensity {
+                base.attrs.bold = false;
+                base.attrs.dim = false;
+                base.resets.intensity = true;
+            }
+            if rhs.resets.italic {
+                base.attrs.italic = false;
+                base.resets.italic = true;
+            }
+            if rhs.resets.underline {
+                base.attrs.underline = 0_u8;
+                base.resets.underline = true;
+            }
+            if rhs.resets.blink {
+                base.attrs.blink = false;
+                base.resets.blink = true;
+            }
+            if rhs.resets.inverse {
+                base.attrs.inverse = false;
+                base.resets.inverse = true;
+            }
+            if rhs.resets.hidden {
+                base.attrs.hidden = false;
+                base.resets.hidden = true;
+            }
+            if rhs.resets.strike {
+                base.attrs.strike = false;
+                base.resets.strike = true;
+            }
+            if rhs.resets.overline {
+                base.attrs.overline = false;
+                base.resets.overline = true;
+            }
+            if rhs.resets.fg {
+                base.fg = TermColor.DEFAULT;
+                base.resets.fg = true;
+            }
+            if rhs.resets.bg {
+                base.bg = TermColor.DEFAULT;
+                base.resets.bg = true;
+            }
+            if rhs.resets.ul_color {
+                base.ul_color = TermColor.DEFAULT;
+                base.resets.ul_color = true;
+            }
+            base
+        };
+
+        if rhs.attrs.bold and not rhs.attrs.dim {
+            acc.attrs.bold = true;
+            acc.attrs.dim = false;
+            acc.resets.intensity = false;
+        } else if rhs.attrs.dim and not rhs.attrs.bold {
+            acc.attrs.dim = true;
+            acc.attrs.bold = false;
+            acc.resets.intensity = false;
+        } else if rhs.attrs.bold and rhs.attrs.dim {
+            acc.attrs.bold = true;
+            acc.attrs.dim = true;
+            acc.resets.intensity = false;
+        }
+
+        if rhs.attrs.italic {
+            acc.attrs.italic = true;
+            acc.resets.italic = false;
+        }
+        if rhs.attrs.underline != 0_u8 {
+            acc.attrs.underline = rhs.attrs.underline;
+            acc.resets.underline = false;
+        }
+        if rhs.attrs.blink {
+            acc.attrs.blink = true;
+            acc.resets.blink = false;
+        }
+        if rhs.attrs.inverse {
+            acc.attrs.inverse = true;
+            acc.resets.inverse = false;
+        }
+        if rhs.attrs.hidden {
+            acc.attrs.hidden = true;
+            acc.resets.hidden = false;
+        }
+        if rhs.attrs.strike {
+            acc.attrs.strike = true;
+            acc.resets.strike = false;
+        }
+        if rhs.attrs.overline {
+            acc.attrs.overline = true;
+            acc.resets.overline = false;
+        }
+        if rhs.fg.kind != .Default {
+            acc.fg = rhs.fg;
+            acc.resets.fg = false;
+        }
+        if rhs.bg.kind != .Default {
+            acc.bg = rhs.bg;
+            acc.resets.bg = false;
+        }
+        if rhs.ul_color.kind != .Default {
+            acc.ul_color = rhs.ul_color;
+            acc.resets.ul_color = false;
+        }
+        return acc;
+    }
+
+    /| Wraps `text` in a zero-allocation [Styled] adapter (`style("…")`).
+    @overload @no_alloc @no_panic @must_use
+    pub fn call(self, text: str, /): Styled[str] => Styled { value: text, style: self };
+
+    /| Wraps `args` in a zero-allocation lazy [Styled] adapter (`style(f"…")`).
+    @overload @no_alloc @no_panic @must_use
+    pub fn call(self, args: FmtArgs, /): Styled[FmtArgs] => Styled { value: args, style: self };
+
+    /| Wraps `value` in a zero-allocation [Styled] adapter (`style(value)` via nominal `call`).
+    @overload @no_alloc @no_panic @must_use
+    pub fn call[T](self, value: T, /): Styled[T] => Styled { value, style: self };
+
+    /| Enables bold intensity (`SGR 1`, clearing mutually exclusive `dim`).
+    @no_alloc @no_panic @must_use
+    pub fn bold(self): Self =>
+        Self { attrs: AttrMask { bold: true, dim: false, ..self.attrs }, ..self };
+
+    /| Enables dim / faint intensity (`SGR 2`, clearing mutually exclusive `bold`).
+    @no_alloc @no_panic @must_use
+    pub fn dim(self): Self =>
+        Self { attrs: AttrMask { bold: false, dim: true, ..self.attrs }, ..self };
+
+    /| Enables italic glyph posture (`SGR 3`).
+    @no_alloc @no_panic @must_use
+    pub fn italic(self): Self =>
+        Self { attrs: AttrMask { italic: true, ..self.attrs }, ..self };
+
+    /| Enables single straight underline (`SGR 4`).
+    @no_alloc @no_panic @must_use
+    pub fn underline(self): Self =>
+        Self { attrs: AttrMask { underline: 1_u8, ..self.attrs }, ..self };
+
+    /| Enables double straight underline (`SGR 4:2`).
+    @no_alloc @no_panic @must_use
+    pub fn double_underline(self): Self =>
+        Self { attrs: AttrMask { underline: 2_u8, ..self.attrs }, ..self };
+
+    /| Enables wavy / diagnostic undercurl (`SGR 4:3`).
+    @no_alloc @no_panic @must_use
+    pub fn curly(self): Self =>
+        Self { attrs: AttrMask { underline: 3_u8, ..self.attrs }, ..self };
+
+    /| Enables dotted underline (`SGR 4:4`).
+    @no_alloc @no_panic @must_use
+    pub fn dotted(self): Self =>
+        Self { attrs: AttrMask { underline: 4_u8, ..self.attrs }, ..self };
+
+    /| Enables dashed underline (`SGR 4:5`).
+    @no_alloc @no_panic @must_use
+    pub fn dashed(self): Self =>
+        Self { attrs: AttrMask { underline: 5_u8, ..self.attrs }, ..self };
+
+    /| Enables slow blink (`SGR 5`).
+    @no_alloc @no_panic @must_use
+    pub fn blink(self): Self =>
+        Self { attrs: AttrMask { blink: true, ..self.attrs }, ..self };
+
+    /| Enables reverse video foreground/background swap (`SGR 7`).
+    @no_alloc @no_panic @must_use
+    pub fn inverse(self): Self =>
+        Self { attrs: AttrMask { inverse: true, ..self.attrs }, ..self };
+
+    /| Enables concealed / hidden text (`SGR 8`).
+    @no_alloc @no_panic @must_use
+    pub fn hidden(self): Self =>
+        Self { attrs: AttrMask { hidden: true, ..self.attrs }, ..self };
+
+    /| Enables crossed-out / strikethrough (`SGR 9`).
+    @no_alloc @no_panic @must_use
+    pub fn strike(self): Self =>
+        Self { attrs: AttrMask { strike: true, ..self.attrs }, ..self };
+
+    /| Enables top overline (`SGR 53`).
+    @no_alloc @no_panic @must_use
+    pub fn overline(self): Self =>
+        Self { attrs: AttrMask { overline: true, ..self.attrs }, ..self };
+
+    /| Sets foreground color to `color`.
+    @no_alloc @no_panic @must_use
+    pub fn fg_color(self, color: TermColor, /): Self => Self { fg: color, ..self };
+
+    /| Sets background color to `color`.
+    @no_alloc @no_panic @must_use
+    pub fn bg_color(self, color: TermColor, /): Self => Self { bg: color, ..self };
+
+    /| Sets underline color (`SGR 58`) to `color`.
+    @no_alloc @no_panic @must_use
+    pub fn ul_color_val(self, color: TermColor, /): Self => Self { ul_color: color, ..self };
+
+    /| Sets 24-bit TrueColor underline color (`SGR 58;2;r;g;b`).
+    @no_alloc @no_panic @must_use
+    pub fn ul_rgb(self, red: u8, green: u8, blue: u8, /): Self =>
+        Self { ul_color: TermColor.rgb(red, green, blue), ..self };
+
+    /| Sets underline color (`SGR 58`) from a compile-time hex color literal (`#RGB`, `#RRGGBB`, etc.).
+    @no_alloc @no_panic @must_use
+    pub fn ul_hex(self, comptime literal: str, /): Self =>
+        Self { ul_color: TermColor.hex(literal), ..self };
+
+    /| Projects an active `bg` color onto `fg` (clearing `bg` to `.Default`) when `bg` is active.
+    @no_alloc @no_panic @must_use
+    pub fn as_fg(self): Self {
+        if self.bg.kind != .Default {
+            return Self { fg: self.bg, bg: TermColor.DEFAULT, ..self };
+        }
+        return self;
+    }
+
+    /| Projects an active `fg` color onto `bg` (clearing `fg` to `.Default`) when `fg` is active.
+    @no_alloc @no_panic @must_use
+    pub fn as_bg(self): Self {
+        if self.fg.kind != .Default {
+            return Self { fg: TermColor.DEFAULT, bg: self.fg, ..self };
+        }
+        return self;
+    }
+
+    /| Populates `fg` with optimal black/white contrast against `self.bg` (default `.Apca`).
+    @no_alloc @no_panic @must_use
+    pub fn with_auto_fg(self, *, method: ContrastMethod = .Apca): Self =>
+        Self { fg: TermColor.readable_text_on(self.bg, method: method), ..self };
+
+    /| Populates `bg` with optimal black/white contrast behind `self.fg` (default `.Apca`).
+    @no_alloc @no_panic @must_use
+    pub fn with_auto_bg(self, *, method: ContrastMethod = .Apca): Self =>
+        Self { bg: TermColor.readable_text_on(self.fg, method: method), ..self };
+
+    /| Streams `self`'s opening SGR transition from [Style.PLAIN] into `out` downsampled to `caps`.
+    @no_alloc
+    pub fn write_prefix(&self, out: &mut Writer, /, caps: TermCaps = TermCaps.NONE): unit!IoError =>
+        emit_sgr_transition(out, Self.PLAIN, self.*, caps);
+
+    /| Streams `self`'s targeted closing SGR transition back to [Style.PLAIN] into `out`.
+    @no_alloc
+    pub fn write_reset(&self, out: &mut Writer, /, caps: TermCaps = TermCaps.NONE): unit!IoError =>
+        emit_sgr_transition(out, self.*, Self.PLAIN, caps);
+
+    /| Streams `text` bracketed by `self.write_prefix` and `self.write_reset` into `out`.
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn write_styled(
+        &self,
+        out: &mut Writer,
+        text: str,
+        /,
+        caps: TermCaps = TermCaps.NONE,
+    ): unit!IoError {
+        if text.is_empty() {
+            return .Ok(());
+        }
+        if caps.color_depth == .None or self.*.is_plain() {
+            return out.write_all(text.as_bytes());
+        }
+        emit_sgr_transition(&mut out.*, Self.PLAIN, self.*, caps)?;
+        out.write_all(text.as_bytes())?;
+        return emit_sgr_transition(&mut out.*, self.*, Self.PLAIN, caps);
+    }
+}
+
+impl StyleStack {
+    /| Constructs an empty `132 B` inline [StyleStack] at depth `0`.
+    @no_alloc @no_panic @must_use
+    pub fn new(): Self => Self { .. };
+
+    /| Returns the active merged [Style] at the top of `self` ([Style.PLAIN] when `depth == 0`).
+    @no_alloc @no_panic @must_use
+    pub fn current(&self): Style =>
+        if self.depth == 0_u8 => Style.PLAIN
+        else self.frames[((self.depth -% 1_u8) as usize) & 7_usize];
+
+    /| Merges `delta` onto `self`, emits the opening SGR delta first, and pushes the ground-rooted frame onto `self`.
+    @no_alloc
+    pub fn push(&mut self, out: &mut Writer, delta: Style, caps: TermCaps, /): unit!IoError {
+        if (self.depth as usize) >= MAX_STYLE_STACK_DEPTH {
+            self.overflow_depth +|= 1_u16;
+            return .Ok(());
+        }
+        let prev: Style = self.current();
+        let merged: Style = prev.merge(delta);
+        emit_sgr_transition(out, prev, merged, caps)?;
+        self.frames[(self.depth as usize) & 7_usize] = Style { resets: ResetMask.NONE, ..merged };
+        self.depth +%= 1_u8;
+        return .Ok(());
+    }
+
+    /| Pops the innermost frame from `self` and emits targeted SGR restoration back to the enclosing frame.
+    @no_alloc
+    pub fn pop(&mut self, out: &mut Writer, caps: TermCaps, /): unit!IoError {
+        if self.overflow_depth > 0_u16 {
+            self.overflow_depth -%= 1_u16;
+            return .Ok(());
+        }
+        if self.depth == 0_u8 {
+            return .Ok(());
+        }
+        let leaving: Style = self.frames[((self.depth -% 1_u8) as usize) & 7_usize];
+        self.depth -%= 1_u8;
+        let restored: Style = self.current();
+        return emit_sgr_transition(out, leaving, restored, caps);
+    }
+
+    /| Unwinds all active frames on `self` back to depth `0` and restores [Style.PLAIN] on `out`.
+    @no_alloc
+    pub fn reset_all(&mut self, out: &mut Writer, caps: TermCaps, /): unit!IoError {
+        let active: Style = self.current();
+        self.depth = 0_u8;
+        self.overflow_depth = 0_u16;
+        return emit_sgr_transition(out, active, Style.PLAIN, caps);
+    }
+}
+
+impl[T: Display] Display for Styled[T] {
+    /| Pushes `self.style` onto `out`'s thread-local [StyleStack], forwards `spec` to `self.value`, and restores outer SGR state.
+    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
+            "",
+            self.style,
+            &mut out.*,
+        )?;
+        let inner_res: unit!FmtError = self.value.fmt(&mut out.*, spec);
+        return leave_ansi_fmt_scope(
+            slot_idx,
+            caps,
+            has_tls,
+            emit_link,
+            emit_style,
+            self.style,
+            &mut out.*,
+            inner_res,
+        );
+    }
+}
+
+impl[T: Debug] Debug for Styled[T] {
+    /| Pushes `self.style` onto `out`'s thread-local [StyleStack], forwards `spec` to `self.value.fmt_debug`, and restores outer SGR state.
+    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
+            "",
+            self.style,
+            &mut out.*,
+        )?;
+        let inner_res: unit!FmtError = self.value.fmt_debug(&mut out.*, spec);
+        return leave_ansi_fmt_scope(
+            slot_idx,
+            caps,
+            has_tls,
+            emit_link,
+            emit_style,
+            self.style,
+            &mut out.*,
+            inner_res,
+        );
+    }
+}
+
+impl[T: Display] Display for Hyperlink[T] {
+    /| Brackets `self.value` in an `OSC 8` clickable hyperlink and optional [Style], preserving outer `OSC 8` URIs across nesting.
+    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
+            self.uri,
+            self.style,
+            &mut out.*,
+        )?;
+        let inner_res: unit!FmtError = self.value.fmt(&mut out.*, spec);
+        return leave_ansi_fmt_scope(
+            slot_idx,
+            caps,
+            has_tls,
+            emit_link,
+            emit_style,
+            self.style,
+            &mut out.*,
+            inner_res,
+        );
+    }
+}
+
+impl[T: Debug] Debug for Hyperlink[T] {
+    /| Brackets `self.value.fmt_debug` in an `OSC 8` clickable hyperlink and optional [Style].
+    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
+        let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
+            self.uri,
+            self.style,
+            &mut out.*,
+        )?;
+        let inner_res: unit!FmtError = self.value.fmt_debug(&mut out.*, spec);
+        return leave_ansi_fmt_scope(
+            slot_idx,
+            caps,
+            has_tls,
+            emit_link,
+            emit_style,
+            self.style,
+            &mut out.*,
+            inner_res,
+        );
+    }
+}
+
+// ------------------ Static Style Namespaces -------------------
+impl BrStyles {
+    /| Bright foreground black / dark gray (`SGR 90`).
+    pub const BLACK: Style = Style { fg: TermColor { kind: .Ansi16, c0: 8_u8, .. }, .. };
+    /| Bright foreground red (`SGR 91`).
+    pub const RED: Style = Style { fg: TermColor { kind: .Ansi16, c0: 9_u8, .. }, .. };
+    /| Bright foreground green (`SGR 92`).
+    pub const GREEN: Style = Style { fg: TermColor { kind: .Ansi16, c0: 10_u8, .. }, .. };
+    /| Bright foreground yellow (`SGR 93`).
+    pub const YELLOW: Style = Style { fg: TermColor { kind: .Ansi16, c0: 11_u8, .. }, .. };
+    /| Bright foreground blue (`SGR 94`).
+    pub const BLUE: Style = Style { fg: TermColor { kind: .Ansi16, c0: 12_u8, .. }, .. };
+    /| Bright foreground magenta (`SGR 95`).
+    pub const MAGENTA: Style = Style { fg: TermColor { kind: .Ansi16, c0: 13_u8, .. }, .. };
+    /| Bright foreground cyan (`SGR 96`).
+    pub const CYAN: Style = Style { fg: TermColor { kind: .Ansi16, c0: 14_u8, .. }, .. };
+    /| Bright foreground white (`SGR 97`).
+    pub const WHITE: Style = Style { fg: TermColor { kind: .Ansi16, c0: 15_u8, .. }, .. };
+}
+
+impl BgBrStyles {
+    /| Bright background black / dark gray (`SGR 100`).
+    pub const BLACK: Style = Style { bg: TermColor { kind: .Ansi16, c0: 8_u8, .. }, .. };
+    /| Bright background red (`SGR 101`).
+    pub const RED: Style = Style { bg: TermColor { kind: .Ansi16, c0: 9_u8, .. }, .. };
+    /| Bright background green (`SGR 102`).
+    pub const GREEN: Style = Style { bg: TermColor { kind: .Ansi16, c0: 10_u8, .. }, .. };
+    /| Bright background yellow (`SGR 103`).
+    pub const YELLOW: Style = Style { bg: TermColor { kind: .Ansi16, c0: 11_u8, .. }, .. };
+    /| Bright background blue (`SGR 104`).
+    pub const BLUE: Style = Style { bg: TermColor { kind: .Ansi16, c0: 12_u8, .. }, .. };
+    /| Bright background magenta (`SGR 105`).
+    pub const MAGENTA: Style = Style { bg: TermColor { kind: .Ansi16, c0: 13_u8, .. }, .. };
+    /| Bright background cyan (`SGR 106`).
+    pub const CYAN: Style = Style { bg: TermColor { kind: .Ansi16, c0: 14_u8, .. }, .. };
+    /| Bright background white (`SGR 107`).
+    pub const WHITE: Style = Style { bg: TermColor { kind: .Ansi16, c0: 15_u8, .. }, .. };
+}
+
+impl BgStyles {
+    /| Bright 4-bit background style sub-namespace (`S.BG.BR.*`).
+    pub const BR: BgBrStyles = BgBrStyles {};
+
+    /| Standard background black (`SGR 40`).
+    pub const BLACK: Style = Style { bg: TermColor { kind: .Ansi16, c0: 0_u8, .. }, .. };
+    /| Standard background red (`SGR 41`).
+    pub const RED: Style = Style { bg: TermColor { kind: .Ansi16, c0: 1_u8, .. }, .. };
+    /| Standard background green (`SGR 42`).
+    pub const GREEN: Style = Style { bg: TermColor { kind: .Ansi16, c0: 2_u8, .. }, .. };
+    /| Standard background yellow (`SGR 43`).
+    pub const YELLOW: Style = Style { bg: TermColor { kind: .Ansi16, c0: 3_u8, .. }, .. };
+    /| Standard background blue (`SGR 44`).
+    pub const BLUE: Style = Style { bg: TermColor { kind: .Ansi16, c0: 4_u8, .. }, .. };
+    /| Standard background magenta (`SGR 45`).
+    pub const MAGENTA: Style = Style { bg: TermColor { kind: .Ansi16, c0: 5_u8, .. }, .. };
+    /| Standard background cyan (`SGR 46`).
+    pub const CYAN: Style = Style { bg: TermColor { kind: .Ansi16, c0: 6_u8, .. }, .. };
+    /| Standard background white / light gray (`SGR 47`).
+    pub const WHITE: Style = Style { bg: TermColor { kind: .Ansi16, c0: 7_u8, .. }, .. };
+
+    /| Constructs a 24-bit TrueColor background [Style] (`SGR 48;2;r;g;b`).
+    @no_alloc @no_panic @must_use
+    pub fn rgb(self, red: u8, green: u8, blue: u8, /): Style {
+        _ = self;
+        return Style.PLAIN.bg_color(TermColor.rgb(red, green, blue));
+    }
+
+    /| Constructs a 24-bit TrueColor background [Style] from an sRGB [Color].
+    @no_alloc @no_panic @must_use
+    pub fn color(self, col: Color, /): Style {
+        _ = self;
+        return Style.PLAIN.bg_color(TermColor.from_color(col));
+    }
+
+    /| Constructs a 24-bit TrueColor background [Style] from a compile-time hex literal (`#RGB`, `#RRGGBB`, etc.).
+    @no_alloc @no_panic @must_use
+    pub fn hex(self, comptime literal: str, /): Style {
+        _ = self;
+        return Style.PLAIN.bg_color(TermColor.hex(literal));
+    }
+
+    /| Constructs an 8-bit `xterm-256` indexed background [Style] (`SGR 48;5;code`).
+    @no_alloc @no_panic @must_use
+    pub fn color256(self, code: u8, /): Style {
+        _ = self;
+        return Style.PLAIN.bg_color(TermColor.ansi256(code));
+    }
+}
+
+impl S {
+    /| Bright 4-bit foreground style sub-namespace (`S.BR.*`).
+    pub const BR: BrStyles = BrStyles {};
+    /| Background style sub-namespace (`S.BG.*`, `S.BG.BR.*`, `S.BG.hex(…)`).
+    pub const BG: BgStyles = BgStyles {};
+
+    /| Explicit full SGR reset directive (`SGR 0`).
+    pub const RESET: Style = Style { resets: ResetMask { all: true, ..ResetMask.NONE }, .. };
+
+    /| Explicit bold/dim intensity reset directive (`SGR 22`).
+    pub const RESET_INTENSITY: Style = Style {
+        resets: ResetMask { intensity: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit italic posture reset directive (`SGR 23`).
+    pub const RESET_ITALIC: Style = Style {
+        resets: ResetMask { italic: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit underline decoration reset directive (`SGR 24`).
+    pub const RESET_UNDERLINE: Style = Style {
+        resets: ResetMask { underline: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit blink reset directive (`SGR 25`).
+    pub const RESET_BLINK: Style = Style { resets: ResetMask { blink: true, ..ResetMask.NONE }, .. };
+
+    /| Explicit reverse-video reset directive (`SGR 27`).
+    pub const RESET_INVERSE: Style = Style {
+        resets: ResetMask { inverse: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit hidden-text reset directive (`SGR 28`).
+    pub const RESET_HIDDEN: Style = Style {
+        resets: ResetMask { hidden: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit strikethrough reset directive (`SGR 29`).
+    pub const RESET_STRIKE: Style = Style {
+        resets: ResetMask { strike: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit overline reset directive (`SGR 55`).
+    pub const RESET_OVERLINE: Style = Style {
+        resets: ResetMask { overline: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Explicit foreground color reset directive (`SGR 39`).
+    pub const RESET_FG: Style = Style { resets: ResetMask { fg: true, ..ResetMask.NONE }, .. };
+    /| Explicit background color reset directive (`SGR 49`).
+    pub const RESET_BG: Style = Style { resets: ResetMask { bg: true, ..ResetMask.NONE }, .. };
+
+    /| Explicit underline color reset directive (`SGR 59`).
+    pub const RESET_UL_COLOR: Style = Style {
+        resets: ResetMask { ul_color: true, ..ResetMask.NONE },
+        ..
+    };
+
+    /| Bold intensity (`SGR 1`).
+    pub const BOLD: Style = Style { attrs: AttrMask { bold: true, ..AttrMask.NONE }, .. };
+    /| Dim / faint intensity (`SGR 2`).
+    pub const DIM: Style = Style { attrs: AttrMask { dim: true, ..AttrMask.NONE }, .. };
+    /| Italicized glyph posture (`SGR 3`).
+    pub const ITALIC: Style = Style { attrs: AttrMask { italic: true, ..AttrMask.NONE }, .. };
+
+    /| Single straight underline (`SGR 4`).
+    pub const UNDERLINE: Style = Style { attrs: AttrMask { underline: 1_u8, ..AttrMask.NONE }, .. };
+
+    /| Double straight underline (`SGR 4:2`).
+    pub const DOUBLE_UNDERLINE: Style = Style {
+        attrs: AttrMask { underline: 2_u8, ..AttrMask.NONE },
+        ..
+    };
+
+    /| Wavy / diagnostic undercurl (`SGR 4:3`).
+    pub const CURLY_UNDERLINE: Style = Style {
+        attrs: AttrMask { underline: 3_u8, ..AttrMask.NONE },
+        ..
+    };
+
+    /| Dotted underline (`SGR 4:4`).
+    pub const DOTTED_UNDERLINE: Style = Style {
+        attrs: AttrMask { underline: 4_u8, ..AttrMask.NONE },
+        ..
+    };
+
+    /| Dashed underline (`SGR 4:5`).
+    pub const DASHED_UNDERLINE: Style = Style {
+        attrs: AttrMask { underline: 5_u8, ..AttrMask.NONE },
+        ..
+    };
+
+    /| Slow blink (`SGR 5`).
+    pub const BLINK: Style = Style { attrs: AttrMask { blink: true, ..AttrMask.NONE }, .. };
+    /| Reverse video foreground/background swap (`SGR 7`).
+    pub const INVERSE: Style = Style { attrs: AttrMask { inverse: true, ..AttrMask.NONE }, .. };
+    /| Concealed / hidden text (`SGR 8`).
+    pub const HIDDEN: Style = Style { attrs: AttrMask { hidden: true, ..AttrMask.NONE }, .. };
+    /| Crossed-out / strikethrough (`SGR 9`).
+    pub const STRIKE: Style = Style { attrs: AttrMask { strike: true, ..AttrMask.NONE }, .. };
+    /| Top overline (`SGR 53`).
+    pub const OVERLINE: Style = Style { attrs: AttrMask { overline: true, ..AttrMask.NONE }, .. };
+
+    /| Standard foreground black (`SGR 30`).
+    pub const BLACK: Style = Style { fg: TermColor { kind: .Ansi16, c0: 0_u8, .. }, .. };
+    /| Standard foreground red (`SGR 31`).
+    pub const RED: Style = Style { fg: TermColor { kind: .Ansi16, c0: 1_u8, .. }, .. };
+    /| Standard foreground green (`SGR 32`).
+    pub const GREEN: Style = Style { fg: TermColor { kind: .Ansi16, c0: 2_u8, .. }, .. };
+    /| Standard foreground yellow (`SGR 33`).
+    pub const YELLOW: Style = Style { fg: TermColor { kind: .Ansi16, c0: 3_u8, .. }, .. };
+    /| Standard foreground blue (`SGR 34`).
+    pub const BLUE: Style = Style { fg: TermColor { kind: .Ansi16, c0: 4_u8, .. }, .. };
+    /| Standard foreground magenta (`SGR 35`).
+    pub const MAGENTA: Style = Style { fg: TermColor { kind: .Ansi16, c0: 5_u8, .. }, .. };
+    /| Standard foreground cyan (`SGR 36`).
+    pub const CYAN: Style = Style { fg: TermColor { kind: .Ansi16, c0: 6_u8, .. }, .. };
+    /| Standard foreground white / light gray (`SGR 37`).
+    pub const WHITE: Style = Style { fg: TermColor { kind: .Ansi16, c0: 7_u8, .. }, .. };
+
+    /| Constructs a 24-bit TrueColor foreground [Style] (`SGR 38;2;r;g;b`).
+    @no_alloc @no_panic @must_use
+    pub fn rgb(red: u8, green: u8, blue: u8, /): Style =>
+        Style.PLAIN.fg_color(TermColor.rgb(red, green, blue));
+
+    /| Constructs a 24-bit TrueColor foreground [Style] from an sRGB [Color].
+    @no_alloc @no_panic @must_use
+    pub fn color(col: Color, /): Style =>
+        Style.PLAIN.fg_color(TermColor.from_color(col));
+
+    /| Constructs a 24-bit TrueColor foreground [Style] from a compile-time hex literal (`#RGB`, `#RRGGBB`, etc.).
+    @no_alloc @no_panic @must_use
+    pub fn hex(comptime literal: str, /): Style =>
+        Style.PLAIN.fg_color(TermColor.hex(literal));
+
+    /| Constructs an 8-bit `xterm-256` indexed foreground [Style] (`SGR 38;5;code`).
+    @no_alloc @no_panic @must_use
+    pub fn color256(code: u8, /): Style =>
+        Style.PLAIN.fg_color(TermColor.ansi256(code));
+
+    /| Wraps `text` in a zero-allocation `OSC 8` clickable [Hyperlink] with optional `style`.
+    @overload @no_alloc @no_panic @must_use
+    pub fn link(uri: str, text: str, /, *, style: Style = Style.PLAIN): Hyperlink[str] =>
+        Hyperlink { uri, value: text, style };
+
+    /| Wraps `args` in a zero-allocation lazy `OSC 8` clickable [Hyperlink] with optional `style`.
+    @overload @no_alloc @no_panic @must_use
+    pub fn link(uri: str, args: FmtArgs, /, *, style: Style = Style.PLAIN): Hyperlink[FmtArgs] =>
+        Hyperlink { uri, value: args, style };
+
+    /| Wraps `value` in an `OSC 8` clickable [Hyperlink] with optional `style`.
+    @overload @no_alloc @no_panic @must_use
+    pub fn link[T](uri: str, value: T, /, *, style: Style = Style.PLAIN): Hyperlink[T] =>
+        Hyperlink { uri, value, style };
+
+    /| Folds a static [Style] and compile-time `text` directly into an interned `.rodata` ANSI string inside `MirVm`.
+    @must_use
+    pub comptime fn const_str(style: Style, text: str, /): str {
+        if style.is_plain() or text.is_empty() {
+            return text;
+        }
+        var open_buf: [u8; 96] = [0_u8; 96];
+        let open_len: usize = emit_sgr_transition_buf(
+            &mut open_buf,
+            Style.PLAIN,
+            style,
+            TermCaps.FULL,
+        );
+        var close_buf: [u8; 96] = [0_u8; 96];
+        let close_len: usize = emit_sgr_transition_buf(
+            &mut close_buf,
+            style,
+            Style.PLAIN,
+            TermCaps.FULL,
+        );
+        var builder = ComptimeStrBuilder.with_capacity(open_len +% text.len() +% close_len);
+        var open_idx = 0_usize;
+        while open_idx < open_len {
+            builder.push_char(read_b(&open_buf, open_idx) as char);
+            open_idx += 1_usize;
+        }
+        builder.push_str(text);
+        var close_idx = 0_usize;
+        while close_idx < close_len {
+            builder.push_char(read_b(&close_buf, close_idx) as char);
+            close_idx += 1_usize;
+        }
+        return builder.finish();
+    }
+}
+
+// ---------------- Streaming Layout & Gradients ----------------
+/| Emits the minimal single-CSI SGR delta transitioning from `prev` to `next` into `out`, downsampled to `caps`.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn emit_sgr_transition(
+    out: &mut Writer,
+    prev: Style,
+    next: Style,
+    caps: TermCaps,
+    /,
+): unit!IoError {
+    var buf: [u8; 96] = [0_u8; 96];
+    let len: usize = emit_sgr_transition_buf(&mut buf, prev, next, caps);
+    if len == 0_usize {
+        return .Ok(());
+    }
+    return out.write_all(slice_b(&buf, 0_usize, len));
+}
+
+/| Streams `args` into `out` bound explicitly to `caps` (`0` heap allocations, `512 B` stack coalescing).
+@std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+pub fn write_fmt(
+    out: &mut Writer,
+    args: FmtArgs,
+    /,
+    *,
+    caps: TermCaps = TermCaps.FULL,
+): unit!IoError {
+    var bridge = AnsiWriterBridge {
+        target: &raw mut out.*,
+        scratch: [0_u8; 512],
+        filled: 0_usize,
+        sticky_err: .None,
+    };
+    var fmt_sink = FmtWriter {
+        ctx: (&raw mut bridge) as *mut opaque,
+        write_fn: ansi_writer_bridge_cb,
+    };
+    run_pinned_fmt_write(&mut fmt_sink, args, caps) catch {
+        return .Err(bridge.sticky_err orelse IoError.from_kind(.Other, op: .Write));
+    };
+    if bridge.filled > 0_usize {
+        out.write_all(slice_b(&bridge.scratch, 0_usize, bridge.filled))?;
+    }
+    return .Ok(());
+}
+
+/| Formats `args` into an owned `str.String` bound explicitly to `caps` (staying SSO-inline when `<= 23` bytes).
+@std_cap_boundary(clears: [unsafe_op]) @must_use
+pub fn format_string(args: FmtArgs, /, *, caps: TermCaps = TermCaps.FULL): str.String {
+    var out_str = str.String.new();
+    var bridge = AnsiStringBridge { target: &raw mut out_str };
+    var fmt_sink = FmtWriter {
+        ctx: (&raw mut bridge) as *mut opaque,
+        write_fn: ansi_string_bridge_cb,
+    };
+    run_pinned_fmt_write(&mut fmt_sink, args, caps) catch {
+        panic("cx.ansi.format_string: out of memory");
+    };
+    return out_str;
+}
+
+/| Formats `args` directly inside `arena` bound explicitly to `caps`, returning an arena-backed slice.
+@must_use
+pub fn format_in(arena: &mut Arena, args: FmtArgs, /, *, caps: TermCaps = TermCaps.FULL): str {
+    let rendered: str.String = format_string(args, caps: caps);
+    if rendered.is_empty() {
+        return "";
+    }
+    return arena.dupe_str(rendered.as_str());
+}
+
+/| Computes visible terminal display columns (`UAX #29` / `VS15` / `VS16` / ZWJ / RI aware), skipping all ANSI escapes.
+@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+pub fn visible_width(ansi_text: str, /): usize {
+    let bytes: &[u8] = ansi_text.as_bytes();
+    var cols = 0_usize;
+    var span_start = 0_usize;
+    var pos = 0_usize;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1B_u8 {
+            if pos > span_start {
+                cols +%= subslice_utf8_safe(ansi_text, span_start, pos).display_width();
+            }
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            pos +%= if esc_len > 0_usize => esc_len else 1_usize;
+            span_start = pos;
+        } else {
+            pos += 1_usize;
+        }
+    }
+    if span_start < bytes.len() {
+        cols +%= subslice_utf8_safe(ansi_text, span_start, bytes.len()).display_width();
+    }
+    return cols;
+}
+
+/| Strips all ANSI CSI, OSC, DCS, and ECMA-48 escape sequences from `ansi_text` into `out` (`0` heap allocations).
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn write_stripped_ansi(out: &mut Writer, ansi_text: str, /): unit!IoError {
+    let bytes: &[u8] = ansi_text.as_bytes();
+    var span_start = 0_usize;
+    var pos = 0_usize;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1B_u8 {
+            if pos > span_start {
+                out.write_all(bytes[span_start..pos])?;
+            }
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            pos +%= if esc_len > 0_usize => esc_len else 1_usize;
+            span_start = pos;
+        } else {
+            pos += 1_usize;
+        }
+    }
+    if span_start < bytes.len() {
+        out.write_all(bytes[span_start..bytes.len()])?;
+    }
+    return .Ok(());
+}
+
+/| Strips all ANSI escape sequences from `ansi_text` into a single exact-sized allocation in `arena`.
+@std_cap_boundary(clears: [unsafe_op, may_panic]) @must_use
+pub fn strip_ansi_in(arena: &mut Arena, ansi_text: str, /): str {
+    let bytes: &[u8] = ansi_text.as_bytes();
+    if bytes.is_empty() {
+        return "";
+    }
+    var clean_len = 0_usize;
+    var span_start = 0_usize;
+    var pos = 0_usize;
+    var saw_esc = false;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1B_u8 {
+            saw_esc = true;
+            if pos > span_start {
+                clean_len +%= pos -% span_start;
+            }
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            pos +%= if esc_len > 0_usize => esc_len else 1_usize;
+            span_start = pos;
+        } else {
+            pos += 1_usize;
+        }
+    }
+    if not saw_esc {
+        return arena.dupe_str(ansi_text);
+    }
+    if span_start < bytes.len() {
+        clean_len +%= bytes.len() -% span_start;
+    }
+    if clean_len == 0_usize {
+        return "";
+    }
+    let dst: &mut [u8] = arena.alloc_slice[u8](clean_len, zeroed: false);
+    var write_off = 0_usize;
+    span_start = 0_usize;
+    pos = 0_usize;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1B_u8 {
+            if pos > span_start {
+                let seg_len: usize = pos -% span_start;
+                unsafe {
+                    @memcpy(
+                        dst.as_mut_ptr().add(write_off) as *mut opaque,
+                        bytes.as_ptr().add(span_start) as *opaque,
+                        seg_len,
+                    );
+                }
+                write_off +%= seg_len;
+            }
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            pos +%= if esc_len > 0_usize => esc_len else 1_usize;
+            span_start = pos;
+        } else {
+            pos += 1_usize;
+        }
+    }
+    if span_start < bytes.len() {
+        let tail_len: usize = bytes.len() -% span_start;
+        unsafe {
+            @memcpy(
+                dst.as_mut_ptr().add(write_off) as *mut opaque,
+                bytes.as_ptr().add(span_start) as *opaque,
+                tail_len,
+            );
+        }
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(dst)
+    };
+}
+
+/| Streams the visible column sub-range `[start_col .. end_col)` of `ansi_text` into `out`,
+/| stepping by `UAX #29` grapheme clusters, padding clipped 2-column glyphs, and closing active SGR/`OSC 8` state.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn write_visible_slice(
+    out: &mut Writer,
+    ansi_text: str,
+    start_col: usize,
+    end_col: usize,
+    /,
+): unit!IoError {
+    if start_col >= end_col or ansi_text.is_empty() {
+        return .Ok(());
+    }
+    let bytes: &[u8] = ansi_text.as_bytes();
+    var pos = 0_usize;
+    var cols = 0_usize;
+    var has_sgr = false;
+    var has_osc8 = false;
+    var done = false;
+
+    while pos < bytes.len() and not done {
+        if bytes[pos] == 0x1B_u8 {
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            let step: usize = if esc_len > 0_usize => esc_len else 1_usize;
+            let seq: &[u8] = slice_b(bytes, pos, pos +% step);
+            if cols < end_col and update_active_escape_flags(seq, &mut has_sgr, &mut has_osc8) {
+                out.write_all(seq)?;
+            }
+            pos +%= step;
+            continue;
+        }
+        var span_end: usize = pos;
+        while span_end < bytes.len() and bytes[span_end] != 0x1B_u8 {
+            span_end += 1_usize;
+        }
+        let span: str = subslice_utf8_safe(ansi_text, pos, span_end);
+        for cluster in span.graphemes() {
+            let width: usize = cluster.display_width();
+            if width == 0_usize {
+                if cols > start_col and cols < end_col {
+                    out.write_all(cluster.as_bytes())?;
+                }
+                continue;
+            }
+            if cols +% width > end_col {
+                if cols >= start_col and cols < end_col {
+                    out.write_splat(b' ', end_col -% cols)?;
+                }
+                done = true;
+                break;
+            }
+            if cols < start_col {
+                if cols +% width > start_col {
+                    out.write_splat(b' ', (cols +% width) -% start_col)?;
+                }
+            } else {
+                out.write_all(cluster.as_bytes())?;
+            }
+            cols +%= width;
+        }
+        pos = span_end;
+    }
+
+    if has_osc8 {
+        out.write_all(b"\x1b]8;;\x1b\\")?;
+    }
+    if has_sgr {
+        out.write_all(b"\x1b[0m")?;
+    }
+    return .Ok(());
+}
+
+/| Truncates `ansi_text` to `max_cols` visible columns along `UAX #29` grapheme boundaries,
+/| appending `ellipsis` (`"…"`) and closing active SGR/`OSC 8` sequences without bleeding post-budget opens.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn write_truncated(
+    out: &mut Writer,
+    ansi_text: str,
+    max_cols: usize,
+    /,
+    *,
+    ellipsis: str = "…",
+): unit!IoError {
+    if visible_width(ansi_text) <= max_cols {
+        return out.write_all(ansi_text.as_bytes());
+    }
+    if max_cols == 0_usize {
+        return .Ok(());
+    }
+    let ell_cols: usize = visible_width(ellipsis);
+    if max_cols <= ell_cols {
+        return write_visible_slice(out, ellipsis, 0_usize, max_cols);
+    }
+
+    let budget: usize = max_cols -% ell_cols;
+    let bytes: &[u8] = ansi_text.as_bytes();
+    var pos = 0_usize;
+    var cols = 0_usize;
+    var emitted_sgr = false;
+    var emitted_osc8 = false;
+    var has_pending = false;
+    var pending_start = 0_usize;
+    var pending_end = 0_usize;
+    var sim_sgr = false;
+    var sim_osc8 = false;
+    var pending_closed_sgr = false;
+    var pending_closed_osc8 = false;
+    var done = false;
+
+    while pos < bytes.len() and not done {
+        if bytes[pos] == 0x1B_u8 {
+            let esc_len: usize = scan_ansi_escape_len(bytes, pos);
+            let step: usize = if esc_len > 0_usize => esc_len else 1_usize;
+            let seq: &[u8] = slice_b(bytes, pos, pos +% step);
+            if not has_pending {
+                pending_start = pos;
+                sim_sgr = emitted_sgr;
+                sim_osc8 = emitted_osc8;
+                pending_closed_sgr = false;
+                pending_closed_osc8 = false;
+                has_pending = true;
+            }
+            pending_end = pos +% step;
+            if update_active_escape_flags(seq, &mut sim_sgr, &mut sim_osc8) {
+                if emitted_sgr and not sim_sgr {
+                    pending_closed_sgr = true;
+                }
+                if emitted_osc8 and not sim_osc8 {
+                    pending_closed_osc8 = true;
+                }
+            }
+            pos +%= step;
+            continue;
+        }
+        var span_end: usize = pos;
+        while span_end < bytes.len() and bytes[span_end] != 0x1B_u8 {
+            span_end += 1_usize;
+        }
+        let span: str = subslice_utf8_safe(ansi_text, pos, span_end);
+        for cluster in span.graphemes() {
+            let width: usize = cluster.display_width();
+            if cols +% width > budget or (width == 0_usize and cols == budget and has_pending) {
+                done = true;
+                break;
+            }
+            if has_pending {
+                flush_pending_ansi_escapes(
+                    &mut out.*,
+                    bytes,
+                    pending_start,
+                    pending_end,
+                    &mut emitted_sgr,
+                    &mut emitted_osc8,
+                )?;
+                has_pending = false;
+            }
+            out.write_all(cluster.as_bytes())?;
+            cols +%= width;
+        }
+        pos = span_end;
+    }
+
+    if has_pending {
+        if emitted_osc8 and pending_closed_osc8 {
+            out.write_all(b"\x1b]8;;\x1b\\")?;
+            emitted_osc8 = false;
+        }
+        if emitted_sgr and pending_closed_sgr {
+            out.write_all(b"\x1b[0m")?;
+            emitted_sgr = false;
+        }
+    }
+
+    out.write_all(ellipsis.as_bytes())?;
+    if emitted_osc8 {
+        out.write_all(b"\x1b]8;;\x1b\\")?;
+    }
+    if emitted_sgr {
+        out.write_all(b"\x1b[0m")?;
+    }
+    return .Ok(());
+}
+
+/| Truncates `ansi_text` to `max_cols` visible columns inside `arena`, returning an arena-backed slice.
+@std_cap_boundary(clears: [unsafe_op, may_panic]) @must_use
+pub fn truncate_in(
+    arena: &mut Arena,
+    ansi_text: str,
+    max_cols: usize,
+    /,
+    *,
+    ellipsis: str = "…",
+): str {
+    if visible_width(ansi_text) <= max_cols {
+        return arena.dupe_str(ansi_text);
+    }
+    let cap_bytes: usize = ansi_text.len() +% ellipsis.len() +% 24_usize;
+    let buf: &mut [u8] = arena.alloc_slice[u8](cap_bytes, zeroed: false);
+    let buf_ptr: *u8 = buf.as_ptr();
+    let written_len: usize = {
+        var sw = SliceWriter.new(buf);
+        var writer: Writer = sw.as_writer();
+        write_truncated(&mut writer, ansi_text, max_cols, ellipsis: ellipsis) catch {};
+        sw.written().len()
+    };
+    if written_len == 0_usize {
+        return "";
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(buf_ptr, written_len))
+    };
+}
+
+/| Word-wraps `ansi_text` to `max_cols` visible columns along `UAX #29` grapheme boundaries,
+/| carrying active `16 B` [Style] and `OSC 8` state cleanly across line breaks with `0` heap allocations.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn wrap_ansi_streaming(
+    out: &mut Writer,
+    ansi_text: str,
+    max_cols: usize,
+    line_prefix: str = "",
+    line_suffix: str = "",
+    /,
+): unit!IoError {
+    let eff_max: usize = if max_cols == 0_usize => 1_usize else max_cols;
+    var active_style = Style.PLAIN;
+    var active_osc_buf: [u8; 256] = [0_u8; 256];
+    var active_osc_len = 0_usize;
+
+    let raw_bytes: &[u8] = ansi_text.as_bytes();
+    var line_start = 0_usize;
+    var line_idx = 0_usize;
+
+    while line_start <= raw_bytes.len() {
+        var line_end: usize = line_start;
+        while line_end < raw_bytes.len() and raw_bytes[line_end] != b'\n' {
+            line_end += 1_usize;
+        }
+        var trimmed_end: usize = line_end;
+        if trimmed_end > line_start and read_b(raw_bytes, trimmed_end -% 1_usize) == b'\r' {
+            trimmed_end -%= 1_usize;
+        }
+        let raw_line: str = subslice_utf8_safe(ansi_text, line_start, trimmed_end);
+
+        if line_idx > 0_usize {
+            out.write_all(b"\n")?;
+        }
+        out.write_all(line_prefix.as_bytes())?;
+        if active_osc_len > 0_usize {
+            out.write_all(slice_b(&active_osc_buf, 0_usize, active_osc_len))?;
+        }
+        if not active_style.is_plain() {
+            emit_sgr_transition(&mut out.*, Style.PLAIN, active_style, TermCaps.FULL)?;
+        }
+
+        if not raw_line.is_empty() {
+            let line_b: &[u8] = raw_line.as_bytes();
+            var pos = 0_usize;
+            var cur_cols = 0_usize;
+            var pending_ws_cols = 0_usize;
+
+            while pos < line_b.len() {
+                if line_b[pos] == 0x1B_u8 {
+                    let esc_len: usize = scan_ansi_escape_len(line_b, pos);
+                    let step: usize = if esc_len > 0_usize => esc_len else 1_usize;
+                    let seq: &[u8] = slice_b(line_b, pos, pos +% step);
+                    var is_sgr = false;
+                    var is_osc = false;
+                    if update_active_escape_flags(seq, &mut is_sgr, &mut is_osc) {
+                        if seq.len() >= 3_usize and read_b(seq, 1_usize) == b'[' {
+                            apply_sgr_seq_to_style(&mut active_style, seq);
+                        } else if seq.len() >= 5_usize and read_b(seq, 1_usize) == b']' {
+                            if not is_osc {
+                                active_osc_len = 0_usize;
+                            } else if seq.len() <= 256_usize {
+                                var copy_i = 0_usize;
+                                while copy_i < seq.len() {
+                                    write_b(&mut active_osc_buf, copy_i, read_b(seq, copy_i));
+                                    copy_i += 1_usize;
+                                }
+                                active_osc_len = seq.len();
+                            }
+                        }
+                        if pending_ws_cols > 0_usize {
+                            out.write_splat(b' ', pending_ws_cols)?;
+                            cur_cols +%= pending_ws_cols;
+                            pending_ws_cols = 0_usize;
+                        }
+                        out.write_all(seq)?;
+                    }
+                    pos +%= step;
+                    continue;
+                }
+
+                // Check whether the next grapheme is ASCII whitespace or starts a word run:
+                if line_b[pos] == b' ' or line_b[pos] == b'\t' {
+                    if cur_cols > 0_usize {
+                        pending_ws_cols +%= 1_usize;
+                    } else if 1_usize <= eff_max {
+                        out.write_all(b" ")?;
+                        cur_cols +%= 1_usize;
+                    }
+                    pos += 1_usize;
+                    continue;
+                }
+
+                // Measure visible width of the upcoming contiguous non-whitespace word (skipping escapes):
+                var word_cols = 0_usize;
+                var scan_pos: usize = pos;
+                while scan_pos < line_b.len()
+                    and line_b[scan_pos] != b' '
+                    and line_b[scan_pos] != b'\t' {
+                    if line_b[scan_pos] == 0x1B_u8 {
+                        let esc_len: usize = scan_ansi_escape_len(line_b, scan_pos);
+                        scan_pos +%= if esc_len > 0_usize => esc_len else 1_usize;
+                    } else {
+                        var sub_end: usize = scan_pos;
+                        while sub_end < line_b.len()
+                            and line_b[sub_end] != 0x1B_u8
+                            and line_b[sub_end] != b' '
+                            and line_b[sub_end] != b'\t' {
+                            sub_end += 1_usize;
+                        }
+                        word_cols +%= subslice_utf8_safe(raw_line, scan_pos, sub_end).display_width();
+                        scan_pos = sub_end;
+                    }
+                }
+
+                if cur_cols > 0_usize and cur_cols +% pending_ws_cols +% word_cols > eff_max {
+                    pending_ws_cols = 0_usize;
+                    if active_osc_len > 0_usize {
+                        out.write_all(b"\x1b]8;;\x1b\\")?;
+                    }
+                    if not active_style.is_plain() {
+                        out.write_all(b"\x1b[0m")?;
+                    }
+                    out.write_all(line_suffix.as_bytes())?;
+                    out.write_all(b"\n")?;
+                    out.write_all(line_prefix.as_bytes())?;
+                    if active_osc_len > 0_usize {
+                        out.write_all(slice_b(&active_osc_buf, 0_usize, active_osc_len))?;
+                    }
+                    if not active_style.is_plain() {
+                        emit_sgr_transition(&mut out.*, Style.PLAIN, active_style, TermCaps.FULL)?;
+                    }
+                    cur_cols = 0_usize;
+                } else if pending_ws_cols > 0_usize {
+                    out.write_splat(b' ', pending_ws_cols)?;
+                    cur_cols +%= pending_ws_cols;
+                    pending_ws_cols = 0_usize;
+                }
+
+                // Stream the word cluster-by-cluster (hard-wrapping only when `word_cols > eff_max`):
+                while pos < scan_pos {
+                    if read_b(line_b, pos) == 0x1B_u8 {
+                        let esc_len: usize = scan_ansi_escape_len(line_b, pos);
+                        let step: usize = if esc_len > 0_usize => esc_len else 1_usize;
+                        let seq: &[u8] = slice_b(line_b, pos, pos +% step);
+                        var is_sgr = false;
+                        var is_osc = false;
+                        if update_active_escape_flags(seq, &mut is_sgr, &mut is_osc) {
+                            if seq.len() >= 3_usize and read_b(seq, 1_usize) == b'[' {
+                                apply_sgr_seq_to_style(&mut active_style, seq);
+                            } else if seq.len() >= 5_usize and read_b(seq, 1_usize) == b']' {
+                                if not is_osc {
+                                    active_osc_len = 0_usize;
+                                } else if seq.len() <= 256_usize {
+                                    var copy_j = 0_usize;
+                                    while copy_j < seq.len() {
+                                        write_b(&mut active_osc_buf, copy_j, read_b(seq, copy_j));
+                                        copy_j += 1_usize;
+                                    }
+                                    active_osc_len = seq.len();
+                                }
+                            }
+                            out.write_all(seq)?;
+                        }
+                        pos +%= step;
+                    } else {
+                        var sub_end: usize = pos;
+                        while sub_end < scan_pos and read_b(line_b, sub_end) != 0x1B_u8 {
+                            sub_end += 1_usize;
+                        }
+                        let sub_span: str = subslice_utf8_safe(raw_line, pos, sub_end);
+                        for cluster in sub_span.graphemes() {
+                            let cw: usize = cluster.display_width();
+                            if cur_cols > 0_usize and cur_cols +% cw > eff_max {
+                                if active_osc_len > 0_usize {
+                                    out.write_all(b"\x1b]8;;\x1b\\")?;
+                                }
+                                if not active_style.is_plain() {
+                                    out.write_all(b"\x1b[0m")?;
+                                }
+                                out.write_all(line_suffix.as_bytes())?;
+                                out.write_all(b"\n")?;
+                                out.write_all(line_prefix.as_bytes())?;
+                                if active_osc_len > 0_usize {
+                                    out.write_all(slice_b(&active_osc_buf, 0_usize, active_osc_len))?;
+                                }
+                                if not active_style.is_plain() {
+                                    emit_sgr_transition(
+                                        &mut out.*,
+                                        Style.PLAIN,
+                                        active_style,
+                                        TermCaps.FULL,
+                                    )?;
+                                }
+                                cur_cols = 0_usize;
+                            }
+                            out.write_all(cluster.as_bytes())?;
+                            cur_cols +%= cw;
+                        }
+                        pos = sub_end;
+                    }
+                }
+            }
+        }
+
+        if active_osc_len > 0_usize {
+            out.write_all(b"\x1b]8;;\x1b\\")?;
+        }
+        if not active_style.is_plain() {
+            out.write_all(b"\x1b[0m")?;
+        }
+        out.write_all(line_suffix.as_bytes())?;
+
+        if line_end >= raw_bytes.len() {
+            break;
+        }
+        line_start = line_end +% 1_usize;
+        line_idx += 1_usize;
+    }
+    return .Ok(());
+}
+
+/| Pads `ansi_text` on the right (left-aligned) up to `target_cols` visible columns using `fill`.
+@std_cap_boundary(clears: [alloc]) @no_alloc
+pub fn write_padded_right(
+    out: &mut Writer,
+    ansi_text: str,
+    target_cols: usize,
+    /,
+    *,
+    fill: char = ' ',
+): unit!IoError {
+    let vis_w: usize = visible_width(ansi_text);
+    out.write_all(ansi_text.as_bytes())?;
+    if vis_w < target_cols {
+        write_pad_columns(&mut out.*, target_cols -% vis_w, fill)?;
+    }
+    return .Ok(());
+}
+
+/| Pads `ansi_text` on the left (right-aligned) up to `target_cols` visible columns using `fill`.
+@std_cap_boundary(clears: [alloc]) @no_alloc
+pub fn write_padded_left(
+    out: &mut Writer,
+    ansi_text: str,
+    target_cols: usize,
+    /,
+    *,
+    fill: char = ' ',
+): unit!IoError {
+    let vis_w: usize = visible_width(ansi_text);
+    if vis_w < target_cols {
+        write_pad_columns(&mut out.*, target_cols -% vis_w, fill)?;
+    }
+    return out.write_all(ansi_text.as_bytes());
+}
+
+/| Centers `ansi_text` within `target_cols` visible columns using `fill` (`left <= right` on odd remainders).
+@std_cap_boundary(clears: [alloc]) @no_alloc
+pub fn write_padded_center(
+    out: &mut Writer,
+    ansi_text: str,
+    target_cols: usize,
+    /,
+    *,
+    fill: char = ' ',
+): unit!IoError {
+    let vis_w: usize = visible_width(ansi_text);
+    if vis_w >= target_cols {
+        return out.write_all(ansi_text.as_bytes());
+    }
+    let rem_cols: usize = target_cols -% vis_w;
+    let left_cols: usize = rem_cols / 2_usize;
+    let right_cols: usize = rem_cols -% left_cols;
+    write_pad_columns(&mut out.*, left_cols, fill)?;
+    out.write_all(ansi_text.as_bytes())?;
+    return write_pad_columns(&mut out.*, right_cols, fill);
+}
+
+/| Streams `text` colored across `spec` (1D/2D `.Oklab`/`.Oklch` gradient) along `UAX #29` grapheme boundaries.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+pub fn write_gradient(
+    out: &mut Writer,
+    text: str,
+    spec: &GradientSpec,
+    /,
+    *,
+    caps: TermCaps = TermCaps.FULL,
+): unit!IoError {
+    if text.is_empty() {
+        return .Ok(());
+    }
+    if caps.color_depth == .None or spec.stops.is_empty() {
+        if caps.color_depth != .None and not spec.base_style.is_plain() {
+            return spec.base_style.write_styled(out, text, caps);
+        }
+        return out.write_all(text.as_bytes());
+    }
+
+    // [1] First pass: measure bounding-box `(max_cols, line_count)` across lines (`0` allocations):
+    let raw_bytes: &[u8] = text.as_bytes();
+    var max_cols = 0_usize;
+    var line_count = 0_usize;
+    var scan_start = 0_usize;
+    while scan_start <= raw_bytes.len() {
+        var scan_end: usize = scan_start;
+        while scan_end < raw_bytes.len() and raw_bytes[scan_end] != b'\n' {
+            scan_end += 1_usize;
+        }
+        var trim_end: usize = scan_end;
+        if trim_end > scan_start and read_b(raw_bytes, trim_end -% 1_usize) == b'\r' {
+            trim_end -%= 1_usize;
+        }
+        let lw: usize = subslice_utf8_safe(text, scan_start, trim_end).display_width();
+        if lw > max_cols {
+            max_cols = lw;
+        }
+        line_count += 1_usize;
+        if scan_end >= raw_bytes.len() {
+            break;
+        }
+        scan_start = scan_end +% 1_usize;
+    }
+
+    let aspect: f32 = if spec.cell_aspect > 0.0_f32 => spec.cell_aspect else 1.0_f32;
+    let rad: f32 = math.degrees_to_radians(spec.angle_deg);
+    let (dir_y, dir_x) = math.sin_cos(rad);
+    let max_x: f32 = if max_cols > 1_usize => (max_cols -% 1_usize) as% f32 else 0.0_f32;
+    let max_y: f32 = if line_count > 1_usize => ((line_count -% 1_usize) as% f32) * aspect
+        else 0.0_f32;
+
+    let p00 = 0.0_f32;
+    let p10: f32 = max_x * dir_x;
+    let p01: f32 = max_y * dir_y;
+    let p11: f32 = p10 + p01;
+    let proj_min: f32 = math.min(math.min(p00, p10), math.min(p01, p11));
+    let proj_max: f32 = math.max(math.max(p00, p10), math.max(p01, p11));
+    let proj_span: f32 = proj_max - proj_min;
+
+    // [2] Second pass: stream lines and `UAX #29` grapheme clusters with coalesced SGR deltas:
+    var row_idx = 0_usize;
+    var line_start = 0_usize;
+    while line_start <= raw_bytes.len() {
+        var line_end: usize = line_start;
+        while line_end < raw_bytes.len() and raw_bytes[line_end] != b'\n' {
+            line_end += 1_usize;
+        }
+        let has_cr: bool = line_end > line_start and read_b(raw_bytes, line_end -% 1_usize) == b'\r';
+        let trim_end: usize = if has_cr => line_end -% 1_usize else line_end;
+        let line_str: str = subslice_utf8_safe(text, line_start, trim_end);
+
+        var cur_style = Style.PLAIN;
+        var col_x = 0_usize;
+        var in_word = false;
+        var word_style = Style.PLAIN;
+
+        let row_y: f32 = (row_idx as% f32) * aspect;
+        let line_t: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
+            else ((0.5_f32 * max_x * dir_x + row_y * dir_y) - proj_min) / proj_span;
+        let line_sampled = TermColor.from_color(
+            sample_gradient(spec.stops, line_t, space: spec.space),
+        );
+        let line_style: Style = if spec.is_bg => spec.base_style.bg_color(line_sampled)
+            else spec.base_style.fg_color(line_sampled);
+
+        for cluster in line_str.graphemes() {
+            let cw: usize = cluster.display_width();
+            let is_ws: bool = is_whitespace_cluster(cluster);
+            if is_ws {
+                in_word = false;
+            }
+            if is_ws and spec.skip_whitespace and not spec.is_bg {
+                out.write_all(cluster.as_bytes())?;
+                col_x +%= cw;
+                continue;
+            }
+
+            let target_style: Style = match spec.granularity {
+                .Line => line_style,
+                .Word => {
+                    if not in_word {
+                        let wt: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
+                            else (((col_x as% f32) * dir_x + row_y * dir_y) - proj_min) / proj_span;
+                        let wc = TermColor.from_color(
+                            sample_gradient(spec.stops, wt, space: spec.space),
+                        );
+                        word_style = if spec.is_bg => spec.base_style.bg_color(wc)
+                            else spec.base_style.fg_color(wc);
+                        if not is_ws {
+                            in_word = true;
+                        }
+                    }
+                    word_style
+                },
+                .Char => {
+                    let ct: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
+                        else (((col_x as% f32) * dir_x + row_y * dir_y) - proj_min) / proj_span;
+                    let cc = TermColor.from_color(
+                        sample_gradient(spec.stops, ct, space: spec.space),
+                    );
+                    if spec.is_bg => spec.base_style.bg_color(cc) else spec.base_style.fg_color(cc)
+                },
+            };
+
+            emit_sgr_transition(&mut out.*, cur_style, target_style, caps)?;
+            cur_style = target_style;
+            out.write_all(cluster.as_bytes())?;
+            col_x +%= cw;
+        }
+
+        if not cur_style.is_plain() {
+            emit_sgr_transition(&mut out.*, cur_style, Style.PLAIN, caps)?;
+        }
+        if has_cr {
+            out.write_all(b"\r")?;
+        }
+        if line_end >= raw_bytes.len() {
+            break;
+        }
+        out.write_all(b"\n")?;
+        line_start = line_end +% 1_usize;
+        row_idx += 1_usize;
+    }
+    return .Ok(());
+}
+
+// -------------- Terminal Control & Linear Guards --------------
+impl Term {
+    /| Maximum raw UTF-8 byte count permitted in an `OSC 52` clipboard write (`74,994 B` = `100,000` base64 bytes).
+    pub const MAX_OSC52_RAW_BYTES: usize = 74_994_usize;
+
+    /| Terminal audible/visual bell (`BEL`, `\x07`).
+    pub const BELL: str = "\x07";
+    /| Erase entire current line without moving cursor (`CSI 2 K`).
+    pub const CLEAR_LINE: str = "\x1b[2K";
+    /| Erase from cursor to end of current line (`CSI 0 K`).
+    pub const CLEAR_LINE_TO_END: str = "\x1b[0K";
+    /| Erase from start of current line through cursor (`CSI 1 K`).
+    pub const CLEAR_LINE_TO_START: str = "\x1b[1K";
+    /| Erase entire visible viewport (`CSI 2 J`).
+    pub const CLEAR_SCREEN: str = "\x1b[2J";
+    /| Erase scrollback history buffer (`CSI 3 J`).
+    pub const CLEAR_SCROLLBACK: str = "\x1b[3J";
+    /| Hide hardware cursor (`DECRST 25`).
+    pub const CUR_HIDE: str = "\x1b[?25l";
+    /| Show hardware cursor (`DECSET 25`).
+    pub const CUR_SHOW: str = "\x1b[?25h";
+    /| Move cursor to top-left origin `(1, 1)` (`CSI H`).
+    pub const CUR_HOME: str = "\x1b[H";
+    /| Save cursor position and SGR state (`DECSC`, `ESC 7`).
+    pub const CUR_SAVE_DEC: str = "\x1b7";
+    /| Restore saved cursor position and SGR state (`DECRC`, `ESC 8`).
+    pub const CUR_RESTORE_DEC: str = "\x1b8";
+    /| Enter alternate screen buffer saving cursor (`DECSET 1049`).
+    pub const ALT_SCREEN_ENTER: str = "\x1b[?1049h";
+    /| Exit alternate screen buffer restoring cursor (`DECRST 1049`).
+    pub const ALT_SCREEN_EXIT: str = "\x1b[?1049l";
+    /| Begin tear-free synchronized frame update (`DECSET 2026`).
+    pub const SYNC_BEGIN: str = "\x1b[?2026h";
+    /| End tear-free synchronized frame update (`DECRST 2026`).
+    pub const SYNC_END: str = "\x1b[?2026l";
+    /| Enable bracketed paste delimiters (`DECSET 2004`).
+    pub const BRACKETED_PASTE_ON: str = "\x1b[?2004h";
+    /| Disable bracketed paste delimiters (`DECRST 2004`).
+    pub const BRACKETED_PASTE_OFF: str = "\x1b[?2004l";
+
+    /| Moves cursor up by `rows` lines (`CSI <rows> A`; no-op when `rows == 0`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_up(out: &mut Writer, rows: u16 = 1_u16, /): unit!IoError {
+        if rows == 0_u16 {
+            return .Ok(());
+        }
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        let pos: usize = append_u16_dec(&mut buf, 2_usize, rows);
+        write_b(&mut buf, pos, b'A');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Moves cursor down by `rows` lines (`CSI <rows> B`; no-op when `rows == 0`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_down(out: &mut Writer, rows: u16 = 1_u16, /): unit!IoError {
+        if rows == 0_u16 {
+            return .Ok(());
+        }
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        let pos: usize = append_u16_dec(&mut buf, 2_usize, rows);
+        write_b(&mut buf, pos, b'B');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Moves cursor right by `cols` columns (`CSI <cols> C`; no-op when `cols == 0`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_right(out: &mut Writer, cols: u16 = 1_u16, /): unit!IoError {
+        if cols == 0_u16 {
+            return .Ok(());
+        }
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        let pos: usize = append_u16_dec(&mut buf, 2_usize, cols);
+        write_b(&mut buf, pos, b'C');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Moves cursor left by `cols` columns (`CSI <cols> D`; no-op when `cols == 0`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_left(out: &mut Writer, cols: u16 = 1_u16, /): unit!IoError {
+        if cols == 0_u16 {
+            return .Ok(());
+        }
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        let pos: usize = append_u16_dec(&mut buf, 2_usize, cols);
+        write_b(&mut buf, pos, b'D');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Moves cursor to 1-based `(row_1based, col_1based)` (`CSI <row>;<col> H`; `0` clamped to `1`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_to(out: &mut Writer, row_1based: u16, col_1based: u16, /): unit!IoError {
+        let row: u16 = if row_1based == 0_u16 => 1_u16 else row_1based;
+        let col: u16 = if col_1based == 0_u16 => 1_u16 else col_1based;
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        var pos: usize = append_u16_dec(&mut buf, 2_usize, row);
+        write_b(&mut buf, pos, b';');
+        pos = append_u16_dec(&mut buf, pos +% 1_usize, col);
+        write_b(&mut buf, pos, b'H');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Moves cursor horizontally to 1-based `col_1based` (`CSI <col> G`; `0` clamped to `1`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn move_to_col(out: &mut Writer, col_1based: u16, /): unit!IoError {
+        let col: u16 = if col_1based == 0_u16 => 1_u16 else col_1based;
+        var buf: [u8; 24] = [0_u8; 24];
+        buf[0] = 0x1B_u8;
+        buf[1] = b'[';
+        let pos: usize = append_u16_dec(&mut buf, 2_usize, col);
+        write_b(&mut buf, pos, b'G');
+        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+    }
+
+    /| Updates hardware cursor appearance via `DECSCUSR` (`CSI <shape> SP q`).
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn set_cursor_shape(out: &mut Writer, shape: CursorShape, /): unit!IoError {
+        let seq: [u8; 5] = [0x1B_u8, b'[', b'0' +% (shape as u8), b' ', b'q'];
+        return out.write_all(&seq);
+    }
+
+    /| Sets terminal window/tab title via `OSC 2` (`\x1b]2;<title>\x1b\\`), stripping C0, C1 (`U+0080..=U+009F`), and bad UTF-8.
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn set_title_osc2(out: &mut Writer, title: str, /): unit!IoError {
+        out.write_all(b"\x1b]2;")?;
+        let bytes: &[u8] = title.as_bytes();
+        var seg_start = 0_usize;
+        var idx = 0_usize;
+        while idx < bytes.len() {
+            let (step, keep) = osc_safe_scalar_step(bytes, idx);
+            if not keep {
+                if idx > seg_start {
+                    out.write_all(slice_b(bytes, seg_start, idx))?;
+                }
+                seg_start = idx +% step;
+            }
+            idx +%= step;
+        }
+        if seg_start < bytes.len() {
+            out.write_all(slice_b(bytes, seg_start, bytes.len()))?;
+        }
+        return out.write_all(b"\x1b\\");
+    }
+
+    /| Notifies the terminal emulator of the active working directory via `OSC 7` (`file://<host>/<percent-encoded-path>`).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn notify_cwd_osc7(out: &mut Writer, host: str, abs_path: Path, /): unit!IoError {
+        out.write_all(b"\x1b]7;file://")?;
+        let host_b: &[u8] = host.as_bytes();
+        var h_idx = 0_usize;
+        while h_idx < host_b.len() {
+            let hb: u8 = host_b[h_idx];
+            if hb >= 0x21_u8 and hb <= 0x7E_u8 and hb != b'/' and hb != b'\\' {
+                out.write_all(slice_b(host_b, h_idx, h_idx +% 1_usize))?;
+            }
+            h_idx += 1_usize;
+        }
+
+        let path_b: &[u8] = abs_path.as_bytes();
+        if not path_b.is_empty() and path_b[0] != b'/' and path_b[0] != b'\\' {
+            out.write_all(b"/")?;
+        }
+        var chunk_buf: [u8; 64] = [0_u8; 64];
+        var chunk_len = 0_usize;
+        var p_idx = 0_usize;
+        while p_idx < path_b.len() {
+            let raw_b: u8 = path_b[p_idx];
+            let norm_b: u8 = if raw_b == b'\\' => b'/' else raw_b;
+            let is_safe_uri: bool = (norm_b >= b'A' and norm_b <= b'Z')
+                or (norm_b >= b'a' and norm_b <= b'z')
+                or (norm_b >= b'0' and norm_b <= b'9')
+                or norm_b == b'/'
+                or norm_b == b'-'
+                or norm_b == b'.'
+                or norm_b == b'_'
+                or norm_b == b'~'
+                or norm_b == b':';
+            if is_safe_uri {
+                if chunk_len +% 1_usize > 64_usize {
+                    out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
+                    chunk_len = 0_usize;
+                }
+                write_b(&mut chunk_buf, chunk_len, norm_b);
+                chunk_len +%= 1_usize;
+            } else {
+                if chunk_len +% 3_usize > 64_usize {
+                    out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
+                    chunk_len = 0_usize;
+                }
+                write_b(&mut chunk_buf, chunk_len, b'%');
+                write_b(
+                    &mut chunk_buf,
+                    chunk_len +% 1_usize,
+                    read_b(&HEX_UPPER, ((norm_b >> 4_u8) & 0x0F_u8) as usize),
+                );
+                write_b(
+                    &mut chunk_buf,
+                    chunk_len +% 2_usize,
+                    read_b(&HEX_UPPER, (norm_b & 0x0F_u8) as usize),
+                );
+                chunk_len +%= 3_usize;
+            }
+            p_idx += 1_usize;
+        }
+        if chunk_len > 0_usize {
+            out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
+        }
+        return out.write_all(b"\x1b\\");
+    }
+
+    /| Streams base64-encoded `text` into the system clipboard via `OSC 52` in 57-byte unpadded stack chunks (`0` heap allocs).
+    /|
+    /| : out: Target terminal output sink.
+    /| : text: UTF-8 payload to copy (`<= 74,994` bytes; empty `""` is an intentional no-op avoiding Ghostty `#8018` warnings).
+    /| ! PayloadTooLarge: `text.len()` exceeds [Term.MAX_OSC52_RAW_BYTES] (`74,994` bytes).
+    /| ! Io: Underlying write or flush failed.
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    pub fn copy_clipboard_osc52(out: &mut Writer, text: str, /): unit!Osc52Error {
+        if text.is_empty() {
+            return .Ok(());
+        }
+        let bytes: &[u8] = text.as_bytes();
+        if bytes.len() > Self.MAX_OSC52_RAW_BYTES {
+            return .Err(
+                .PayloadTooLarge {
+                    byte_len: bytes.len(),
+                    max_bytes: Self.MAX_OSC52_RAW_BYTES,
+                },
+            );
+        }
+        out.write_all(b"\x1b]52;c;")?;
+        var b64_buf: [u8; 76] = [0_u8; 76];
+        var offset = 0_usize;
+        while offset +% 57_usize <= bytes.len() {
+            encode_base64_chunk57(slice_b(bytes, offset, offset +% 57_usize), &mut b64_buf);
+            out.write_all(&b64_buf)?;
+            offset +%= 57_usize;
+        }
+        if offset < bytes.len() {
+            let tail_len: usize = encode_base64_tail(bytes[offset..bytes.len()], &mut b64_buf);
+            if tail_len > 0_usize {
+                out.write_all(slice_b(&b64_buf, 0_usize, tail_len))?;
+            }
+        }
+        out.write_all(b"\x1b\\")?;
+        out.flush()?;
+        return .Ok(());
+    }
+
+    /| Hides the hardware cursor when `caps.is_tty` and returns a `@linear` [CursorHideGuard].
+    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    pub fn hide_cursor(
+        var out: Writer,
+        /,
+        *,
+        caps: TermCaps = TermCaps.FULL,
+    ): CursorHideGuard!IoError {
+        let active: bool = caps.is_tty;
+        if active {
+            out.write_all(Self.CUR_HIDE.as_bytes())?;
+        }
+        return .Ok(CursorHideGuard { out, active });
+    }
+
+    /| Enters the alternate screen buffer (`1049h`) when `caps.is_tty` and returns a `@linear` [AltScreenGuard].
+    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    pub fn enter_alt_screen(
+        var out: Writer,
+        /,
+        *,
+        caps: TermCaps = TermCaps.FULL,
+    ): AltScreenGuard!IoError {
+        let active: bool = caps.is_tty;
+        if active {
+            out.write_all(Self.ALT_SCREEN_ENTER.as_bytes())?;
+        }
+        return .Ok(AltScreenGuard { out, active });
+    }
+
+    /| Begins a tear-free `DECSET 2026` synchronized frame (`2026h`) when `caps.is_tty and caps.sync_output_2026`.
+    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    pub fn begin_sync_update(
+        var out: Writer,
+        /,
+        *,
+        caps: TermCaps = TermCaps.FULL,
+    ): SyncUpdateGuard!IoError {
+        let active: bool = caps.is_tty and caps.sync_output_2026;
+        if active {
+            out.write_all(Self.SYNC_BEGIN.as_bytes())?;
+        }
+        return .Ok(SyncUpdateGuard { out, active });
+    }
+
+    /| Enters unbuffered raw input mode (`termios` / Win32 Console, clearing `0x0200` on Win32 unless `vt_input` is `true`).
+    @no_alloc @must_use
+    pub fn enter_raw_mode(
+        stdin_fd: i32 = 0_i32,
+        /,
+        *,
+        caps: TermCaps = TermCaps.FULL,
+        vt_input: bool = false,
+    ): RawModeGuard!IoError {
+        let reactor_handle: Reactor = context.reactor;
+        if not reactor_handle.vtable.is_null() {
+            return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+        }
+        return os_enter_raw_mode(stdin_fd, caps, vt_input);
+    }
+}
+
+impl CursorHideGuard {
+    /| Borrows the underlying output [Writer] exclusively while this guard remains active.
+    @no_alloc @no_panic
+    pub fn writer(&mut self): &mut Writer => &mut self.out;
+
+    /| Emits `\x1b[?25h` and flushes `self.out` when active, consuming `self`.
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn restore(own self): unit!IoError {
+        let CursorHideGuard { var out, active } = self;
+        if active {
+            out.write_all(Term.CUR_SHOW.as_bytes())?;
+            return out.flush();
+        }
+        return .Ok(());
+    }
+
+    /| Consumes `self` on an aborting error path without performing further I/O.
+    @no_alloc @no_panic
+    pub fn discard_on_err(own self) {
+        let CursorHideGuard { active, .. } = self;
+        _ = active;
+    }
+}
+
+impl AltScreenGuard {
+    /| Borrows the underlying output [Writer] exclusively while this guard remains active.
+    @no_alloc @no_panic
+    pub fn writer(&mut self): &mut Writer => &mut self.out;
+
+    /| Emits `\x1b[?1049l` and flushes `self.out` when active, consuming `self`.
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn restore(own self): unit!IoError {
+        let AltScreenGuard { var out, active } = self;
+        if active {
+            out.write_all(Term.ALT_SCREEN_EXIT.as_bytes())?;
+            return out.flush();
+        }
+        return .Ok(());
+    }
+
+    /| Consumes `self` on an aborting error path without performing further I/O.
+    @no_alloc @no_panic
+    pub fn discard_on_err(own self) {
+        let AltScreenGuard { active, .. } = self;
+        _ = active;
+    }
+}
+
+impl SyncUpdateGuard {
+    /| Borrows the underlying output [Writer] exclusively while this guard remains active.
+    @no_alloc @no_panic
+    pub fn writer(&mut self): &mut Writer => &mut self.out;
+
+    /| Emits `\x1b[?2026l` and flushes `self.out` when active, consuming `self`.
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn end_frame(own self): unit!IoError {
+        let SyncUpdateGuard { var out, active } = self;
+        if active {
+            out.write_all(Term.SYNC_END.as_bytes())?;
+            return out.flush();
+        }
+        return .Ok(());
+    }
+
+    /| Consumes `self` on an aborting error path without performing further I/O.
+    @no_alloc @no_panic
+    pub fn discard_on_err(own self) {
+        let SyncUpdateGuard { active, .. } = self;
+        _ = active;
+    }
+}
+
+impl RawModeGuard {
+    /| Restores saved OS `termios` / Win32 Console attributes (and pops Kitty keyboard mode if active), consuming `self`.
+    @no_alloc
+    pub fn restore(own self): unit!IoError {
+        let RawModeGuard {
+            fd_or_handle,
+            saved_words,
+            out_mode_saved,
+            has_out_mode,
+            kitty_pushed,
+            active,
+        } = self;
+        if not active {
+            return .Ok(());
+        }
+        return os_restore_raw_mode(
+            fd_or_handle,
+            &saved_words,
+            out_mode_saved,
+            has_out_mode,
+            kitty_pushed,
+        );
+    }
+
+    /| Consumes `self` without throwing I/O errors during panic/abort cleanup.
+    @no_alloc @no_panic
+    pub fn discard_on_err(own self) {
+        let RawModeGuard { active, .. } = self;
+        _ = active;
+    }
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(@size_of[ColorChoice]() == 1_usize and @align_of[ColorChoice]() == 1_usize);
+    @compile_assert(@size_of[ColorDepth]() == 1_usize and @align_of[ColorDepth]() == 1_usize);
+    @compile_assert(@size_of[TermColorKind]() == 1_usize and @align_of[TermColorKind]() == 1_usize);
+    @compile_assert(@size_of[TermColor]() == 4_usize and @align_of[TermColor]() == 4_usize);
+    @compile_assert(@implements[TermColor, IntoBytes]());
+    @compile_assert(@size_of[AttrMask]() == 2_usize and @align_of[AttrMask]() == 2_usize);
+    @compile_assert(@implements[AttrMask, IntoBytes]());
+    @compile_assert(@size_of[ResetMask]() == 2_usize and @align_of[ResetMask]() == 2_usize);
+    @compile_assert(@implements[ResetMask, IntoBytes]());
+    @compile_assert(@size_of[Style]() == 16_usize and @align_of[Style]() == 4_usize);
+    @compile_assert(@implements[Style, IntoBytes]());
+    @compile_assert(@size_of[StyleStack]() == 132_usize and @align_of[StyleStack]() == 4_usize);
+    @compile_assert(@size_of[TermCaps]() == 12_usize and @align_of[TermCaps]() == 2_usize);
+    @compile_assert(@implements[TermCaps, IntoBytes]());
+    @compile_assert(@size_of[[u64; 9]]() == 72_usize);
+    @compile_assert(ANSI_FMT_TLS_OFFSET + @size_of[AnsiFmtTlsState]() <= 1024_usize);
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+test "ansi style algebra nested sgr 22 restoration fmtspec forwarding and const_str" {
+    // [1] Exact nested shared-reset (`SGR 22`) trace (`\x1b[1;36ma \x1b[22;2mb\x1b[22;1m c\x1b[22;39m`):
+    let nested = format_string(f"{(S.BOLD | S.CYAN)(f"a {S.DIM("b")} c")}", caps: TermCaps.FULL);
+    assert(nested.as_str() == "\x1b[1;36ma \x1b[22;2mb\x1b[22;1m c\x1b[22;39m");
+
+    // [2] Outer numeric `:08.2f` `FmtSpec` forwarding + dynamic theme style:
+    let accent: Style = S.BR.BLUE | S.BOLD;
+    let elapsed_ms = 12.5_f64;
+    let formatted_num = format_string(f"{accent(elapsed_ms):08.2f} ms", caps: TermCaps.FULL);
+    assert(formatted_num.as_str() == "\x1b[1;94m00012.50\x1b[22;39m ms");
+
+    // [3] Comptime `.rodata` folding via `S.const_str` and hex badge with APCA `with_auto_fg`:
+    /| Compile-time folded ANSI string fixture verifying `MirVm` `S.const_str`.
+    const STATIC_OK: str = comptime S.const_str(S.GREEN.bold(), "OK");
+    assert(STATIC_OK == "\x1b[1;32mOK\x1b[22;39m");
+
+    let warn_badge = format_string(
+        f"{S.BG.hex("#67F").with_auto_fg().bold()(" WARN ")}",
+        caps: TermCaps.FULL,
+    );
+    assert(
+        warn_badge
+            .as_str()
+            .contains("\x1b[1;38;2;255;255;255;48;2;102;119;255m WARN \x1b[22;39;49m"),
+    );
+
+    // [4] Downsampling tiers (`TrueColor` -> `Ansi256` -> `Ansi16` -> `None`) via `format_string`:
+    let rgb_span = S.rgb(114_u8, 116_u8, 114_u8)("gray");
+    let c256_caps = TermCaps { color_depth: .Ansi256, ..TermCaps.NONE };
+    let c16_caps = TermCaps { color_depth: .Ansi16, ..TermCaps.NONE };
+    assert(format_string(f"{rgb_span}", caps: c256_caps).as_str() == "\x1b[38;5;243mgray\x1b[39m");
+    assert(format_string(f"{rgb_span}", caps: c16_caps).as_str() == "\x1b[90mgray\x1b[39m");
+    assert(format_string(f"{rgb_span}", caps: TermCaps.NONE).as_str() == "gray");
+
+    // [5] `StyleStack` depth > 8 overflow/underflow balance regression (`overflow_depth`):
+    var scratch: [u8; 512] = [0_u8; 512];
+    var sw = SliceWriter.new(&mut scratch);
+    var out: Writer = sw.as_writer();
+    var stack = StyleStack.new();
+    var push_i = 0_usize;
+    while push_i < 11_usize {
+        assert(stack.push(&mut out, S.BOLD, TermCaps.FULL) is .Ok(_));
+        push_i += 1_usize;
+    }
+    assert(stack.depth == 8_u8 and stack.overflow_depth == 3_u16);
+    var pop_i = 0_usize;
+    while pop_i < 10_usize {
+        assert(stack.pop(&mut out, TermCaps.FULL) is .Ok(_));
+        pop_i += 1_usize;
+    }
+    assert(stack.depth == 1_u8 and stack.overflow_depth == 0_u16);
+    assert(stack.current() == S.BOLD);
+    assert(stack.pop(&mut out, TermCaps.FULL) is .Ok(_));
+    assert(stack.depth == 0_u8);
+    let stack_bytes: str = str.from_utf8(sw.written()) catch "";
+    assert(stack_bytes == "\x1b[1m\x1b[22m");
+
+    // [6] `Style.merge` monoid associativity with `S.RESET` / group resets & standalone `write_prefix`:
+    assert(((S.BOLD | S.RESET) | S.RED) == (S.BOLD | (S.RESET | S.RED)));
+    assert(((S.BLUE | S.RESET_FG) | S.ITALIC) == (S.BLUE | (S.RESET_FG | S.ITALIC)));
+    var reset_buf: [u8; 64] = [0_u8; 64];
+    var reset_sw = SliceWriter.new(&mut reset_buf);
+    var reset_w: Writer = reset_sw.as_writer();
+    assert(S.RESET_FG.write_prefix(&mut reset_w, TermCaps.FULL) is .Ok(_));
+    assert(S.RESET_ITALIC.write_prefix(&mut reset_w, TermCaps.FULL) is .Ok(_));
+    assert(((S.BOLD | S.RESET) | S.RED).write_prefix(&mut reset_w, TermCaps.FULL) is .Ok(_));
+    assert((str.from_utf8(reset_sw.written()) catch "") == "\x1b[39m\x1b[23m\x1b[0;31m");
+}
+
+test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear guards" {
+    var arena: Arena = Arena.with_capacity(8_192) catch Arena.new();
+    var strip_arena: Arena = Arena.with_capacity(4_096) catch Arena.new();
+
+    // [1] `visible_width` across `VS15` (`⚠\u{FE0E}` == 1), CJK (`你好` == 4), combining (`e\u{0301}` == 1), and `OSC 8`:
+    let linked = format_in(
+        &mut arena,
+        f"{S.link("https://corex.dev", S.BR.BLUE.curly().ul_hex("#F55")("src.cx:42"))}",
+        caps: TermCaps.FULL,
+    );
+    assert(linked.contains("\x1b]8;;https://corex.dev\x1b\\"));
+    assert(linked.contains("4:3;94;58;2;255;85;85m"));
+    assert(visible_width(linked) == 9_usize);
+    assert(strip_ansi_in(&mut strip_arena, linked) == "src.cx:42");
+    assert(visible_width("\x1b(B⚠\u{FE0E}") == 1_usize);
+    assert(
+        visible_width(format_string(f"{S.RED("你好e\u{0301}")}", caps: TermCaps.FULL).as_str())
+            == 5_usize,
+    );
+
+    // [2] `write_truncated` and `write_visible_slice` with CJK 2-col boundary & SGR close:
+    let cjk_styled = format_string(f"{S.GREEN("你好世界")}", caps: TermCaps.FULL);
+    let trunc_cjk = truncate_in(&mut arena, cjk_styled.as_str(), 5_usize);
+    assert(visible_width(trunc_cjk) == 5_usize);
+    assert(strip_ansi_in(&mut strip_arena, trunc_cjk) == "你好…");
+    assert(trunc_cjk.ends_with("\x1b[0m"));
+
+    var slice_buf: [u8; 256] = [0_u8; 256];
+    var slice_sw = SliceWriter.new(&mut slice_buf);
+    var slice_w: Writer = slice_sw.as_writer();
+    assert(write_visible_slice(&mut slice_w, cjk_styled.as_str(), 1_usize, 5_usize) is .Ok(_));
+    let sliced_str: str = str.from_utf8(slice_sw.written()) catch "";
+    assert(visible_width(sliced_str) == 4_usize);
+    assert(strip_ansi_in(&mut arena, sliced_str) == " 好 ");
+
+    // [3] `wrap_ansi_streaming`, `write_padded_*`, and `write_gradient`:
+    var wrap_buf: [u8; 256] = [0_u8; 256];
+    var wrap_sw = SliceWriter.new(&mut wrap_buf);
+    var wrap_w: Writer = wrap_sw.as_writer();
+    let wrap_in = format_string(f"{S.CYAN("alpha beta gamma")}", caps: TermCaps.FULL);
+    assert(wrap_ansi_streaming(&mut wrap_w, wrap_in.as_str(), 10_usize, "│ ", " │") is .Ok(_));
+    let wrapped_str: str = str.from_utf8(wrap_sw.written()) catch "";
+    assert(strip_ansi_in(&mut arena, wrapped_str) == "│ alpha beta │\n│ gamma │");
+
+    var pad_buf: [u8; 128] = [0_u8; 128];
+    var pad_sw = SliceWriter.new(&mut pad_buf);
+    var pad_w: Writer = pad_sw.as_writer();
+    assert(write_padded_center(&mut pad_w, "hi", 6_usize, fill: '\0') is .Ok(_));
+    assert((str.from_utf8(pad_sw.written()) catch "") == "  hi  ");
+
+    let stops: [GradientStop; 2] = [
+        GradientStop { color: Color.hex("#FF0040"), position: 0.0_f32 },
+        GradientStop { color: Color.hex("#00E5FF"), position: 1.0_f32 },
+    ];
+    let gspec = GradientSpec { stops: &stops, .. };
+    var grad_buf: [u8; 256] = [0_u8; 256];
+    var grad_sw = SliceWriter.new(&mut grad_buf);
+    var grad_w: Writer = grad_sw.as_writer();
+    assert(write_gradient(&mut grad_w, "CoreX", &gspec, caps: TermCaps.FULL) is .Ok(_));
+    let grad_str: str = str.from_utf8(grad_sw.written()) catch "";
+    assert(visible_width(grad_str) == 5_usize);
+    assert(strip_ansi_in(&mut arena, grad_str) == "CoreX");
+
+    // [4] `OSC 52` 57-byte chunking + empty no-op + `@linear` guards (`out: Writer` by value):
+    var osc_buf: [u8; 256] = [0_u8; 256];
+    var osc_sw = SliceWriter.new(&mut osc_buf);
+    {
+        var osc_w: Writer = osc_sw.as_writer();
+        assert(Term.copy_clipboard_osc52(&mut osc_w, "") is .Ok(_));
+    }
+    assert(osc_sw.written().is_empty());
+    let payload_60 = "012345678901234567890123456789012345678901234567890123456789";
+    {
+        var osc_w: Writer = osc_sw.as_writer();
+        assert(Term.copy_clipboard_osc52(&mut osc_w, payload_60) is .Ok(_));
+    }
+    let osc_str: str = str.from_utf8(osc_sw.written()) catch "";
+    assert(
+        osc_str
+            == "\x1b]52;c;MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5\x1b\\",
+    );
+
+    var guard_buf: [u8; 128] = [0_u8; 128];
+    var guard_sw = SliceWriter.new(&mut guard_buf);
+    {
+        if Term.begin_sync_update(guard_sw.as_writer(), caps: TermCaps.FULL) is .Ok(var sync_guard) {
+            assert(sync_guard.writer().write_all(b"frame") is .Ok(_));
+            assert((own sync_guard).end_frame() is .Ok(_));
+        } else {
+            assert(false);
+        }
+    }
+    assert((str.from_utf8(guard_sw.written()) catch "") == "\x1b[?2026hframe\x1b[?2026l");
+
+    // [5] Red-Team regressions: C1 `OSC 2`/`8` sanitization, post-budget truncation bleed, & unterminated OSC:
+    var title_buf: [u8; 64] = [0_u8; 64];
+    var title_sw = SliceWriter.new(&mut title_buf);
+    var title_w: Writer = title_sw.as_writer();
+    assert(Term.set_title_osc2(&mut title_w, "CoreX…\u{009C}\x1b[31mOK") is .Ok(_));
+    assert((str.from_utf8(title_sw.written()) catch "") == "\x1b]2;CoreX…[31mOK\x1b\\");
+
+    assert(truncate_in(&mut arena, "ab\x1b[31m你好\x1b[0m", 4_usize) == "ab…");
+    assert(truncate_in(&mut arena, "abcd\x1b]8;;https://evil.dev", 3_usize) == "ab…");
+
+    (own strip_arena).release();
+    (own arena).release();
+}

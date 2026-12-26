@@ -184,6 +184,10 @@ const LspMethod = enum(u8) {
     references,
     /// `textDocument/documentHighlight` intra-file read/write highlight request.
     document_highlight,
+    /// `textDocument/documentColor` inline RGBA/hex color swatch request (`STD-08`).
+    document_color,
+    /// `textDocument/colorPresentation` color-picker `TextEdit` generation request (`STD-08`).
+    color_presentation,
     /// `textDocument/documentSymbol` hierarchical outline symbols request.
     document_symbol,
     /// `workspace/symbol` fuzzy workspace symbol search request.
@@ -287,6 +291,16 @@ const JsonValue = union(enum) {
     pub fn getBoolField(self: JsonValue, field_name: []const u8) ?bool {
         const val = self.getField(field_name) orelse return null;
         return if (val == .bool_val) val.bool_val else null;
+    }
+
+    /// Extracts a finite numeric (`float_val` or `int_val`) field named `field_name` as `f64`.
+    pub fn getNumberField(self: JsonValue, field_name: []const u8) ?f64 {
+        const val = self.getField(field_name) orelse return null;
+        return switch (val) {
+            .float_val => |flt_val| if (std.math.isFinite(flt_val)) flt_val else null,
+            .int_val => |int_val| @floatFromInt(int_val),
+            else => null,
+        };
     }
 };
 
@@ -1372,6 +1386,8 @@ pub const MAX_WORKSPACE_SYMBOLS: usize = 256;
 pub const MAX_REFERENCES: usize = 1024;
 /// Maximum number of `InlayHint`s returned by `textDocument/inlayHint` (`1024`).
 pub const MAX_INLAY_HINTS: usize = 1024;
+/// Maximum number of `ColorInformation` swatches returned by `textDocument/documentColor` (`1024`).
+pub const MAX_DOCUMENT_COLORS: usize = 1024;
 /// Maximum number of `CodeAction`s returned by `textDocument/codeAction` (`64`).
 pub const MAX_CODE_ACTIONS: usize = 64;
 /// Capacity of the `$/cancelRequest` ID ring buffer (`256`).
@@ -1532,6 +1548,7 @@ const LSP_METHOD_MAP = std.StaticStringMap(LspMethod).initComptime(.{
     .{ "shutdown", .shutdown },
     .{ "textDocument/codeAction", .code_action },
     .{ "textDocument/codeLens", .code_lens },
+    .{ "textDocument/colorPresentation", .color_presentation },
     .{ "textDocument/completion", .completion },
     .{ "textDocument/definition", .definition },
     .{ "textDocument/diagnostic", .document_diagnostic },
@@ -1539,6 +1556,7 @@ const LSP_METHOD_MAP = std.StaticStringMap(LspMethod).initComptime(.{
     .{ "textDocument/didClose", .did_close },
     .{ "textDocument/didOpen", .did_open },
     .{ "textDocument/didSave", .did_save },
+    .{ "textDocument/documentColor", .document_color },
     .{ "textDocument/documentHighlight", .document_highlight },
     .{ "textDocument/documentSymbol", .document_symbol },
     .{ "textDocument/formatting", .formatting },
@@ -3106,7 +3124,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "tls_alloc_state",
         HoverDocSpec{
             .signature = "@tls_alloc_state(): *mut opaque",
-            .summary = "Returns the zero-initialized 384-byte thread-local `System` allocator bin state pointer.",
+            .summary = "Returns the zero-initialized 1024-byte thread-local `System` allocator bin state pointer.",
         },
     },
     .{
@@ -5031,7 +5049,7 @@ fn handleInitializeRequest(
         ",\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\":\",\"/\",\"^\",\"=\",\"!\",\"?\",\"[\"],\"resolveProvider\":false}",
     );
     try body_writer.writeAll(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\",\"[\"],\"retriggerCharacters\":[\",\"]}");
-    try body_writer.writeAll(",\"inlayHintProvider\":true");
+    try body_writer.writeAll(",\"inlayHintProvider\":true,\"colorProvider\":true");
     try body_writer.writeAll(
         ",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll\",\"source.fixAll.corex\"]}",
     );
@@ -14145,6 +14163,9 @@ fn writeFormattedFnSignature(
                     },
                 }
             } else {
+                if (p_idx < 64 and (sym.is_comptime_param_mask & (@as(u64, 1) << @intCast(p_idx))) != 0) {
+                    try param_writer.writeAll("comptime ");
+                }
                 if (p_spec.is_local_var) try param_writer.writeAll("var ");
                 if (p_spec.name_text.len > 0) {
                     try param_writer.print("{s}: ", .{p_spec.name_text});
@@ -27035,6 +27056,1285 @@ fn handleWillRenameFilesRequest(
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
 
+// ------- Document Color Swatches & Color Presentations --------
+
+/// Constructor family recognized by `textDocument/documentColor` (`STD-08` §4.1).
+const ColorCtorFamily = enum(u8) {
+    /// Hex string constructor (`Color.hex`, `Color.parse_hex`, `TermColor.hex`, `S.hex`, `BgStyles.hex`, `Style.ul_hex`).
+    hex_str,
+    /// 3-channel `0..=255` integer constructor (`Color.rgb`, `TermColor.rgb`, `S.rgb`, `BgStyles.rgb`, `Style.ul_rgb`).
+    rgb_u8,
+    /// 4-channel `0..=255` integer constructor (`Color.rgba`).
+    rgba_u8,
+    /// Packed 24-bit integer constructor (`Color.from_u24`).
+    from_u24,
+};
+
+/// Resolved `cx/color` or `cx/ansi` color constructor metadata for an AST call node.
+const ResolvedColorCtor = struct {
+    /// Constructor argument decoding family.
+    family: ColorCtorFamily,
+    /// `true` when the nominal owner is `cx/color.Color` (supports 8-bit alpha channel).
+    is_color_owner: bool,
+};
+
+/// Resolved `(callee_sym_idx, ResolvedColorCtor)` pair for AST and `f"…"` interpolation hole color constructors.
+const ResolvedSymbolColorCtor = struct {
+    /// Unwrapped callee `SymbolIndex` inside `cx/color` or `cx/ansi`.
+    sym_idx: SymbolIndex,
+    /// Decoded constructor family and owner kind.
+    ctor: ResolvedColorCtor,
+};
+
+/// Returns `true` when `vfs_path` points to canonical `cx/color.cx` or `cx/ansi.cx`.
+fn isCanonicalColorOrAnsiFilePath(vfs_path: []const u8) bool {
+    const suffixes = [_][]const u8{
+        "stdlib/cx/color.cx",
+        "/cx/color.cx",
+        "\\cx\\color.cx",
+        "stdlib/cx/ansi.cx",
+        "/cx/ansi.cx",
+        "\\cx\\ansi.cx",
+    };
+    for (suffixes) |suf| {
+        if (std.mem.endsWith(u8, vfs_path, suf)) return true;
+    }
+    return std.mem.eql(u8, vfs_path, "cx/color.cx") or std.mem.eql(u8, vfs_path, "cx/ansi.cx");
+}
+
+/// Classifies `(owner_name, fn_name)` into one of the `13` canonical `STD-08` color constructors (`null` otherwise).
+fn classifyColorConstructorPair(owner_name: []const u8, fn_name: []const u8) ?ResolvedColorCtor {
+    if (std.mem.eql(u8, owner_name, "Color")) {
+        if (std.mem.eql(u8, fn_name, "hex") or std.mem.eql(u8, fn_name, "parse_hex")) {
+            return .{ .family = .hex_str, .is_color_owner = true };
+        }
+        if (std.mem.eql(u8, fn_name, "rgb")) {
+            return .{ .family = .rgb_u8, .is_color_owner = true };
+        }
+        if (std.mem.eql(u8, fn_name, "rgba")) {
+            return .{ .family = .rgba_u8, .is_color_owner = true };
+        }
+        if (std.mem.eql(u8, fn_name, "from_u24")) {
+            return .{ .family = .from_u24, .is_color_owner = true };
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, owner_name, "TermColor") or
+        std.mem.eql(u8, owner_name, "S") or
+        std.mem.eql(u8, owner_name, "BgStyles"))
+    {
+        if (std.mem.eql(u8, fn_name, "hex")) {
+            return .{ .family = .hex_str, .is_color_owner = false };
+        }
+        if (std.mem.eql(u8, fn_name, "rgb")) {
+            return .{ .family = .rgb_u8, .is_color_owner = false };
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, owner_name, "Style")) {
+        if (std.mem.eql(u8, fn_name, "ul_hex")) {
+            return .{ .family = .hex_str, .is_color_owner = false };
+        }
+        if (std.mem.eql(u8, fn_name, "ul_rgb")) {
+            return .{ .family = .rgb_u8, .is_color_owner = false };
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Resolves the `SymbolIndex` recorded on `target_ast` in `side_tables` (probing `impl_target_tables` on multi-target `impl`).
+fn lookupSideTableNodeSymbolWithImplFallback(
+    side_tables: *const BodySemanticSideTables,
+    target_ast: NodeIndex,
+) SymbolIndex {
+    const direct_sym = side_tables.getNodeSymbol(target_ast);
+    if (!direct_sym.isNone()) return direct_sym;
+    if (side_tables.impl_target_tables.count() > 0) {
+        var sub_it = side_tables.impl_target_tables.valueIterator();
+        while (sub_it.next()) |sub_ptr| {
+            const sub_sym = sub_ptr.*.getNodeSymbol(target_ast);
+            if (!sub_sym.isNone()) return sub_sym;
+        }
+    }
+    return .none;
+}
+
+/// Classifies `raw_sym` into `ResolvedSymbolColorCtor` iff it targets `cx/color` or `cx/ansi`.
+fn resolveSymbolColorConstructor(
+    session: *const LspSession,
+    raw_sym: SymbolIndex,
+) ?ResolvedSymbolColorCtor {
+    if (raw_sym.isNone()) return null;
+    const callee_idx = session.db.symbol_table.unwrapAliasSymbolIdx(raw_sym);
+    if (callee_idx.isNone() or callee_idx.asInt() >= session.db.symbol_table.countSymbols()) return null;
+    const fn_sym = session.db.symbol_table.getSymbol(callee_idx).*;
+    if (fn_sym.kind != .fn_sym or fn_sym.decl_span.file_id.isNone()) return null;
+
+    const decl_path = session.vfs.getFilePath(fn_sym.decl_span.file_id);
+    if (!isCanonicalColorOrAnsiFilePath(decl_path)) return null;
+
+    const mod_scope = session.db.symbol_table.file_module_scopes.get(fn_sym.decl_span.file_id.asInt()) orelse
+        return null;
+    var owner_name: []const u8 = "";
+    for (session.db.symbol_table.getScopeMembers(mod_scope)) |mem_idx| {
+        const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+        if (mem_sym.kind == .struct_sym and mem_sym.target_scope == fn_sym.scope_id) {
+            owner_name = mem_sym.name_text;
+            break;
+        }
+    }
+    if (owner_name.len == 0) return null;
+    const ctor = classifyColorConstructorPair(owner_name, fn_sym.name_text) orelse return null;
+    return .{ .sym_idx = callee_idx, .ctor = ctor };
+}
+
+/// Resolves the `StringInterpMeta` recorded on `target_ast` in `side_tables` (probing `impl_target_tables` on multi-target `impl`).
+fn lookupSideTableStringInterpWithImplFallback(
+    side_tables: *const BodySemanticSideTables,
+    target_ast: NodeIndex,
+) ?type_system.StringInterpMeta {
+    const raw_ast = target_ast.asInt();
+    if (raw_ast >= side_tables.ast_start and raw_ast < side_tables.ast_end) {
+        if (side_tables.string_interps.get(raw_ast - side_tables.ast_start)) |direct_meta| {
+            return direct_meta;
+        }
+    }
+    if (side_tables.impl_target_tables.count() > 0) {
+        var sub_it = side_tables.impl_target_tables.valueIterator();
+        while (sub_it.next()) |sub_ptr| {
+            const sub_st = sub_ptr.*;
+            if (raw_ast >= sub_st.ast_start and raw_ast < sub_st.ast_end) {
+                if (sub_st.string_interps.get(raw_ast - sub_st.ast_start)) |sub_meta| {
+                    return sub_meta;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves an AST call node to `ResolvedSymbolColorCtor` iff it targets `cx/color` or `cx/ansi`.
+fn resolveAstCallColorConstructor(
+    session: *const LspSession,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    side_tables: *const BodySemanticSideTables,
+    ast_id: NodeIndex,
+) ?ResolvedSymbolColorCtor {
+    const ast_node = parsed_art.ast_arena.getNode(ast_id);
+    switch (ast_node.tag) {
+        .call_expr, .generic_call, .method_call, .incomplete_call => {},
+        else => return null,
+    }
+    if (ast_node.tag == .incomplete_call and ast_node.lhs.tag == .token) return null;
+
+    var raw_sym = lookupSideTableNodeSymbolWithImplFallback(side_tables, ast_id);
+    if (raw_sym.isNone() and ast_node.tag != .method_call and ast_node.lhs.tag == .node) {
+        raw_sym = lookupSideTableNodeSymbolWithImplFallback(
+            side_tables,
+            NodeIndex.fromInt(ast_node.lhs.payload),
+        );
+    }
+    return resolveSymbolColorConstructor(session, raw_sym);
+}
+
+/// Extracted outer quote delimiters and inner body of a single-line plain (`"…"`) or raw (`r"…"`, `r#"…"#`) string literal.
+const StrippedStringLiteral = struct {
+    /// Exact opening delimiter slice (`"`, `r"`, `r#"`, …).
+    open_delim: []const u8,
+    /// Inner string content between opening and closing delimiters.
+    inner_body: []const u8,
+    /// Exact closing delimiter slice (`"`, `"#`, …).
+    close_delim: []const u8,
+    /// `true` when the literal uses `r` / `r#…` raw string delimiters.
+    is_raw: bool,
+};
+
+/// Strips single-line `"…"`, `r"…"`, or `r#"…"#` delimiters (`null` for multiline `"""…"""`, `f"…"`, or unclosed tokens).
+fn stripSingleLineStringDelimiters(lexeme: []const u8) ?StrippedStringLiteral {
+    if (std.mem.indexOfScalar(u8, lexeme, '\n') != null or
+        std.mem.indexOfScalar(u8, lexeme, '\r') != null or
+        std.mem.indexOf(u8, lexeme, "\"\"\"") != null)
+    {
+        return null;
+    }
+    if (lexeme.len >= 3 and lexeme[0] == 'r') {
+        var hashes: usize = 0;
+        while (1 + hashes < lexeme.len and lexeme[1 + hashes] == '#') : (hashes += 1) {}
+        const open_len = 2 + hashes;
+        const close_len = 1 + hashes;
+        if (open_len + close_len <= lexeme.len and
+            lexeme[1 + hashes] == '"' and
+            lexeme[lexeme.len - close_len] == '"')
+        {
+            var is_valid_tail = true;
+            for (lexeme[lexeme.len - hashes ..]) |tail_ch| {
+                if (tail_ch != '#') {
+                    is_valid_tail = false;
+                    break;
+                }
+            }
+            if (is_valid_tail) {
+                return .{
+                    .open_delim = lexeme[0..open_len],
+                    .inner_body = lexeme[open_len .. lexeme.len - close_len],
+                    .close_delim = lexeme[lexeme.len - close_len ..],
+                    .is_raw = true,
+                };
+            }
+        }
+        return null;
+    }
+    if (lexeme.len >= 2 and lexeme[0] == '"' and lexeme[lexeme.len - 1] == '"') {
+        return .{
+            .open_delim = lexeme[0..1],
+            .inner_body = lexeme[1 .. lexeme.len - 1],
+            .close_delim = lexeme[lexeme.len - 1 ..],
+            .is_raw = false,
+        };
+    }
+    return null;
+}
+
+/// Converts a single ASCII hex digit byte (`0..9`, `a..f`, `A..F`) into `0..15` (`null` otherwise).
+fn decodeAsciiHexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Decodes a `3`-, `4`-, `6`-, or `8`-digit (`#` / `0x` / `0X` / bare) hex color body into `[4]u8` RGBA (`null` if invalid).
+fn decodeHexColorPayload(payload: []const u8, supports_alpha: bool) ?[4]u8 {
+    const digits: []const u8 = if (std.mem.startsWith(u8, payload, "#"))
+        payload[1..]
+    else if (std.mem.startsWith(u8, payload, "0x") or std.mem.startsWith(u8, payload, "0X"))
+        payload[2..]
+    else
+        payload;
+
+    switch (digits.len) {
+        3, 4 => {
+            const r_nib = decodeAsciiHexNibble(digits[0]) orelse return null;
+            const g_nib = decodeAsciiHexNibble(digits[1]) orelse return null;
+            const b_nib = decodeAsciiHexNibble(digits[2]) orelse return null;
+            const a_u8: u8 = if (digits.len == 4) blk_a4: {
+                const a_nib = decodeAsciiHexNibble(digits[3]) orelse return null;
+                break :blk_a4 if (supports_alpha) a_nib * 17 else 255;
+            } else 255;
+            return .{ r_nib * 17, g_nib * 17, b_nib * 17, a_u8 };
+        },
+        6, 8 => {
+            const r_hi = decodeAsciiHexNibble(digits[0]) orelse return null;
+            const r_lo = decodeAsciiHexNibble(digits[1]) orelse return null;
+            const g_hi = decodeAsciiHexNibble(digits[2]) orelse return null;
+            const g_lo = decodeAsciiHexNibble(digits[3]) orelse return null;
+            const b_hi = decodeAsciiHexNibble(digits[4]) orelse return null;
+            const b_lo = decodeAsciiHexNibble(digits[5]) orelse return null;
+            const a_u8: u8 = if (digits.len == 8) blk_a8: {
+                const a_hi = decodeAsciiHexNibble(digits[6]) orelse return null;
+                const a_lo = decodeAsciiHexNibble(digits[7]) orelse return null;
+                break :blk_a8 if (supports_alpha) ((a_hi << 4) | a_lo) else 255;
+            } else 255;
+            return .{ (r_hi << 4) | r_lo, (g_hi << 4) | g_lo, (b_hi << 4) | b_lo, a_u8 };
+        },
+        else => return null,
+    }
+}
+
+/// Parses a non-negative CoreX integer literal `lexeme` (`10`/`0x`/`0b`/`0o`, `_` separators, integer suffixes) up to `max_val`.
+fn parseUnsignedIntLiteralBounded(lexeme: []const u8, max_val: u32) ?u32 {
+    const parsed_suf = lexer.extractNumericSuffix(lexeme) catch return null;
+    if (parsed_suf.suffix_type == .f32_ty or parsed_suf.suffix_type == .f64_ty) return null;
+    var digits = parsed_suf.digits_slice;
+    if (digits.len == 0) return null;
+
+    var radix: u32 = 10;
+    if (digits.len >= 2 and digits[0] == '0') {
+        switch (digits[1]) {
+            'x', 'X' => {
+                radix = 16;
+                digits = digits[2..];
+            },
+            'b', 'B' => {
+                radix = 2;
+                digits = digits[2..];
+            },
+            'o', 'O' => {
+                radix = 8;
+                digits = digits[2..];
+            },
+            else => {},
+        }
+    }
+
+    var acc: u64 = 0;
+    var has_digit = false;
+    for (digits) |ch| {
+        if (ch == '_') continue;
+        const digit_val: u32 = switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'f' => ch - 'a' + 10,
+            'A'...'F' => ch - 'A' + 10,
+            else => return null,
+        };
+        if (digit_val >= radix) return null;
+        has_digit = true;
+        acc = acc * radix + digit_val;
+        if (acc > max_val) return null;
+    }
+    return if (has_digit) @intCast(acc) else null;
+}
+
+/// Extracts `(callee_ident_tok, raw_arg_slice)` for a `.call_expr`, `.generic_call`, `.method_call`, or `.incomplete_call`.
+fn extractCallCalleeTokenAndArgs(
+    session: *const LspSession,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    extra_ends: []const u32,
+    ast_id: NodeIndex,
+    callee_sym_idx: SymbolIndex,
+) ?struct { callee_tok: TokenIndex, arg_nodes: []const u32 } {
+    const ast_node = parsed_art.ast_arena.getNode(ast_id);
+    if (ast_node.rhs.tag != .extra or ast_id.asInt() >= extra_ends.len) return null;
+    const ex_start: usize = ast_node.rhs.payload;
+    const ex_end: usize = extra_ends[ast_id.asInt()];
+    if (ex_end > parsed_art.ast_arena.extra_data.items.len or ex_start > ex_end) return null;
+
+    const is_dot_method = ast_node.tag == .method_call or
+        (ast_node.tag == .incomplete_call and ast_node.lhs.tag == .node and
+            !ast_node.main_token.isNone() and
+            ast_node.main_token.asInt() < parsed_art.token_buffer.countTokens() and
+            parsed_art.token_buffer.getToken(ast_node.main_token).kind == .dot);
+
+    var callee_tok: TokenIndex = .none;
+    var arg_offset: usize = ex_start;
+    if (is_dot_method) {
+        if (ex_start >= ex_end) return null;
+        callee_tok = TokenIndex.fromInt(parsed_art.ast_arena.extra_data.items[ex_start]);
+        arg_offset += 1;
+    } else if (ast_node.lhs.tag == .node) {
+        const callee_ast_id = NodeIndex.fromInt(ast_node.lhs.payload);
+        if (!callee_ast_id.isNone() and callee_ast_id.asInt() < parsed_art.ast_arena.countNodes()) {
+            const callee_ast = parsed_art.ast_arena.getNode(callee_ast_id);
+            if (callee_ast.tag == .field_access and callee_ast.rhs.tag == .token) {
+                callee_tok = TokenIndex.fromInt(callee_ast.rhs.payload);
+            } else if (callee_ast.tag == .path_expr and callee_ast.lhs.tag == .extra and
+                callee_ast_id.asInt() < extra_ends.len)
+            {
+                const p_start: usize = callee_ast.lhs.payload;
+                const p_end: usize = @min(
+                    @as(usize, extra_ends[callee_ast_id.asInt()]),
+                    parsed_art.ast_arena.extra_data.items.len,
+                );
+                if (p_end > p_start) {
+                    callee_tok = TokenIndex.fromInt(parsed_art.ast_arena.extra_data.items[p_end - 1]);
+                }
+            } else {
+                callee_tok = callee_ast.main_token;
+            }
+        }
+        if (ast_node.tag == .generic_call) {
+            arg_offset += session.db.symbol_table.getGenericParamSpecs(callee_sym_idx).len;
+        }
+    }
+    if (arg_offset > ex_end) return null;
+
+    var arg_slice = parsed_art.ast_arena.extra_data.items[arg_offset..ex_end];
+    if (ast_node.tag == .incomplete_call) {
+        while (arg_slice.len > 0) {
+            const tail_id = NodeIndex.fromInt(arg_slice[arg_slice.len - 1]);
+            if (!tail_id.isNone() and tail_id.asInt() < parsed_art.ast_arena.countNodes() and
+                parsed_art.ast_arena.getNode(tail_id).tag == .expr_hole)
+            {
+                arg_slice = arg_slice[0 .. arg_slice.len - 1];
+            } else break;
+        }
+    }
+    return .{ .callee_tok = callee_tok, .arg_nodes = arg_slice };
+}
+
+/// Resolved color swatch metadata for a color constructor call inside an `f"…"` interpolation hole.
+const ResolvedHoleColorSwatch = struct {
+    /// Classified `(family, is_color_owner)` color constructor metadata.
+    ctor: ResolvedColorCtor,
+    /// `true` when the callee identifier inside the hole is immediately preceded by `.`.
+    is_dot_qualified: bool,
+    /// Enclosing call byte span in `file_id` (from receiver/callee start through `)` or last argument).
+    call_span: Span,
+    /// Editable literal or `rgb(…)` / `rgba(…)` / `ul_rgb(…)` call-tail byte span in `file_id`.
+    swatch_span: Span,
+    /// Decoded `[R, G, B, A]` channel values (`0..255`).
+    rgba: [4]u8,
+};
+
+/// Scans `hole.tokens` (and `hole.sub_tables` nested `string_interps` if un-rebased) for `cx/color` & `cx/ansi` swatches.
+fn scanInterpHoleColorSwatches(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    src: []const u8,
+    fmt_tok_base: u32,
+    hole: type_system.InterpHoleSpec,
+    out_swatches: *std.ArrayListUnmanaged(ResolvedHoleColorSwatch),
+) !void {
+    var callee_tok_i: usize = 0;
+    while (callee_tok_i + 1 < hole.tokens.len) : (callee_tok_i += 1) {
+        const htok = hole.tokens[callee_tok_i];
+        if (htok.kind != .ident or htok.byte_len == 0) continue;
+        if (hole.tokens[callee_tok_i + 1].kind != .lparen) continue;
+
+        const callee_start = fmt_tok_base +| htok.rel_byte;
+        const callee_end = callee_start +| @as(u32, htok.byte_len);
+        if (callee_start >= callee_end or callee_end > src.len) continue;
+
+        const is_dot_qualified = callee_tok_i > 0 and hole.tokens[callee_tok_i - 1].kind == .dot;
+        var resolved_opt = resolveSymbolColorConstructor(session, htok.symbol_index);
+        if (resolved_opt == null and is_dot_qualified and callee_tok_i >= 2) {
+            const recv_tok = hole.tokens[callee_tok_i - 2];
+            if (session.db.interner.lookup(src[callee_start..callee_end])) |fn_name_id| {
+                var nom_sym_idx: SymbolIndex = if (!recv_tok.type_id.isError())
+                    unwrapTypeToNominalSymbol(
+                        &session.db.type_pool,
+                        &session.db.symbol_table,
+                        recv_tok.type_id,
+                    )
+                else
+                    .none;
+                if (nom_sym_idx.isNone() and !recv_tok.symbol_index.isNone()) {
+                    const r_unw = session.db.symbol_table.unwrapAliasSymbolIdx(recv_tok.symbol_index);
+                    if (!r_unw.isNone() and r_unw.asInt() < session.db.symbol_table.countSymbols()) {
+                        const r_sym = session.db.symbol_table.getSymbol(r_unw).*;
+                        nom_sym_idx = if (r_sym.kind == .struct_sym)
+                            r_unw
+                        else
+                            unwrapTypeToNominalSymbol(
+                                &session.db.type_pool,
+                                &session.db.symbol_table,
+                                r_sym.type_id,
+                            );
+                    }
+                }
+                if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < session.db.symbol_table.countSymbols()) {
+                    const nom_scope = session.db.symbol_table.getSymbol(nom_sym_idx).target_scope;
+                    if (!nom_scope.isNone()) {
+                        const cand_fn_sym = session.db.symbol_table.lookupInScopeDirect(
+                            nom_scope,
+                            fn_name_id,
+                            NamespaceMask.VALUE_ONLY,
+                        );
+                        resolved_opt = resolveSymbolColorConstructor(session, cand_fn_sym);
+                    }
+                }
+            }
+        }
+        const resolved = resolved_opt orelse continue;
+
+        var arg_ranges: [5][2]usize = undefined;
+        var arg_count: usize = 0;
+        var has_too_many_args = false;
+        var cur_arg_start: usize = callee_tok_i + 2;
+        var paren_depth: u32 = 0;
+        var bracket_depth: u32 = 0;
+        var brace_depth: u32 = 0;
+        var close_paren_idx: ?usize = null;
+        var scan_i: usize = callee_tok_i + 2;
+        while (scan_i < hole.tokens.len) : (scan_i += 1) {
+            const tk = hole.tokens[scan_i].kind;
+            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (tk == .rparen) {
+                    close_paren_idx = scan_i;
+                    if (scan_i > cur_arg_start) {
+                        if (arg_count < arg_ranges.len) {
+                            arg_ranges[arg_count] = .{ cur_arg_start, scan_i };
+                            arg_count += 1;
+                        } else {
+                            has_too_many_args = true;
+                        }
+                    }
+                    break;
+                }
+                if (tk == .comma) {
+                    if (arg_count < arg_ranges.len) {
+                        arg_ranges[arg_count] = .{ cur_arg_start, scan_i };
+                        arg_count += 1;
+                    } else {
+                        has_too_many_args = true;
+                    }
+                    cur_arg_start = scan_i + 1;
+                    continue;
+                }
+            }
+            switch (tk) {
+                .lparen => paren_depth += 1,
+                .rparen => paren_depth -|= 1,
+                .lbracket => bracket_depth += 1,
+                .rbracket => bracket_depth -|= 1,
+                .lbrace => brace_depth += 1,
+                .rbrace => brace_depth -|= 1,
+                else => {},
+            }
+        }
+        if (close_paren_idx == null and hole.tokens.len > cur_arg_start) {
+            if (arg_count < arg_ranges.len) {
+                arg_ranges[arg_count] = .{ cur_arg_start, hole.tokens.len };
+                arg_count += 1;
+            } else {
+                has_too_many_args = true;
+            }
+        }
+        if (has_too_many_args or arg_count == 0) continue;
+
+        const call_end: u32 = if (close_paren_idx) |rp_i| blk_rp: {
+            const rp_tok = hole.tokens[rp_i];
+            break :blk_rp fmt_tok_base +| rp_tok.rel_byte +| @as(u32, rp_tok.byte_len);
+        } else blk_open: {
+            const last_range = arg_ranges[arg_count - 1];
+            if (last_range[1] <= last_range[0]) continue;
+            const tail_tok = hole.tokens[last_range[1] - 1];
+            break :blk_open fmt_tok_base +| tail_tok.rel_byte +| @as(u32, tail_tok.byte_len);
+        };
+        if (callee_start >= call_end or call_end > src.len) continue;
+        const full_call_start: u32 = if (is_dot_qualified and callee_tok_i >= 2)
+            fmt_tok_base +| hole.tokens[callee_tok_i - 2].rel_byte
+        else
+            callee_start;
+
+        var swatch_span: ?Span = null;
+        var rgba: [4]u8 = .{ 0, 0, 0, 255 };
+
+        switch (resolved.ctor.family) {
+            .hex_str => {
+                if (arg_count != 1) continue;
+                const toks = hole.tokens[arg_ranges[0][0]..arg_ranges[0][1]];
+                const is_plain_str = toks.len == 1 and toks[0].kind == .string_lit;
+                const is_named_str = toks.len == 3 and isUserIdentifierToken(toks[0].kind) and
+                    toks[1].kind == .colon and toks[2].kind == .string_lit;
+                if (!is_plain_str and !is_named_str) continue;
+                const str_tok = toks[toks.len - 1];
+                const tok_start = fmt_tok_base +| str_tok.rel_byte;
+                const tok_end = tok_start +| @as(u32, str_tok.byte_len);
+                if (tok_start >= tok_end or tok_end > src.len) continue;
+                const stripped = stripSingleLineStringDelimiters(src[tok_start..tok_end]) orelse continue;
+                const decoded_body: []const u8 = if (!stripped.is_raw and
+                    std.mem.indexOfScalar(u8, stripped.inner_body, '\\') != null)
+                    (type_system.decodeStandardStringSegment(arena_alloc, stripped.inner_body) catch continue)
+                else
+                    stripped.inner_body;
+                rgba = decodeHexColorPayload(decoded_body, resolved.ctor.is_color_owner) orelse continue;
+                swatch_span = Span.init(fid, tok_start, tok_end);
+            },
+            .rgb_u8, .rgba_u8 => {
+                const expected_arity: usize = if (resolved.ctor.family == .rgba_u8) 4 else 3;
+                if (close_paren_idx == null or arg_count != expected_arity) continue;
+                if (src[call_end - 1] != ')') continue;
+
+                var channels: [4]?u8 = .{ null, null, null, null };
+                var is_valid_args = true;
+                for (arg_ranges[0..expected_arity], 0..) |rng_pair, pos_i| {
+                    const toks = hole.tokens[rng_pair[0]..rng_pair[1]];
+                    var chan_slot: usize = pos_i;
+                    var val_tok: type_system.InterpHoleTokenInfo = undefined;
+                    if (toks.len == 1) {
+                        val_tok = toks[0];
+                    } else if (toks.len == 3 and isUserIdentifierToken(toks[0].kind) and toks[1].kind == .colon) {
+                        const lbl_s = fmt_tok_base +| toks[0].rel_byte;
+                        const lbl_e = lbl_s +| @as(u32, toks[0].byte_len);
+                        if (lbl_s >= lbl_e or lbl_e > src.len) {
+                            is_valid_args = false;
+                            break;
+                        }
+                        const lbl = src[lbl_s..lbl_e];
+                        if (std.mem.eql(u8, lbl, "red")) {
+                            chan_slot = 0;
+                        } else if (std.mem.eql(u8, lbl, "green")) {
+                            chan_slot = 1;
+                        } else if (std.mem.eql(u8, lbl, "blue")) {
+                            chan_slot = 2;
+                        } else if (expected_arity == 4 and std.mem.eql(u8, lbl, "alpha")) {
+                            chan_slot = 3;
+                        } else {
+                            is_valid_args = false;
+                            break;
+                        }
+                        val_tok = toks[2];
+                    } else {
+                        is_valid_args = false;
+                        break;
+                    }
+                    if (chan_slot >= expected_arity or channels[chan_slot] != null or val_tok.kind != .int_lit) {
+                        is_valid_args = false;
+                        break;
+                    }
+                    const int_s = fmt_tok_base +| val_tok.rel_byte;
+                    const int_e = int_s +| @as(u32, val_tok.byte_len);
+                    if (int_s >= int_e or int_e > src.len) {
+                        is_valid_args = false;
+                        break;
+                    }
+                    const parsed_ch = parseUnsignedIntLiteralBounded(src[int_s..int_e], 255) orelse {
+                        is_valid_args = false;
+                        break;
+                    };
+                    channels[chan_slot] = @intCast(parsed_ch);
+                }
+                if (!is_valid_args) continue;
+                rgba = .{
+                    channels[0] orelse continue,
+                    channels[1] orelse continue,
+                    channels[2] orelse continue,
+                    if (expected_arity == 4) (channels[3] orelse continue) else 255,
+                };
+                swatch_span = Span.init(fid, callee_start, call_end);
+            },
+            .from_u24 => {
+                if (arg_count != 1) continue;
+                const toks = hole.tokens[arg_ranges[0][0]..arg_ranges[0][1]];
+                const is_plain_int = toks.len == 1 and toks[0].kind == .int_lit;
+                const is_named_int = toks.len == 3 and isUserIdentifierToken(toks[0].kind) and
+                    toks[1].kind == .colon and toks[2].kind == .int_lit;
+                if (!is_plain_int and !is_named_int) continue;
+                const int_tok = toks[toks.len - 1];
+                const tok_start = fmt_tok_base +| int_tok.rel_byte;
+                const tok_end = tok_start +| @as(u32, int_tok.byte_len);
+                if (tok_start >= tok_end or tok_end > src.len) continue;
+                const packed_val = parseUnsignedIntLiteralBounded(
+                    src[tok_start..tok_end],
+                    0xFF_FFFF,
+                ) orelse continue;
+                rgba = .{
+                    @intCast((packed_val >> 16) & 0xFF),
+                    @intCast((packed_val >> 8) & 0xFF),
+                    @intCast(packed_val & 0xFF),
+                    255,
+                };
+                swatch_span = Span.init(fid, tok_start, tok_end);
+            },
+        }
+
+        try out_swatches.append(arena_alloc, .{
+            .ctor = resolved.ctor,
+            .is_dot_qualified = is_dot_qualified,
+            .call_span = Span.init(fid, full_call_start, call_end),
+            .swatch_span = swatch_span orelse continue,
+            .rgba = rgba,
+        });
+    }
+}
+
+/// Appends one deduplicated `ColorInformation` JSON entry to `body_writer` if `emitted_colors.* < MAX_DOCUMENT_COLORS`.
+fn emitColorInformationSwatchJson(
+    arena_alloc: std.mem.Allocator,
+    body_writer: *std.Io.Writer,
+    src: []const u8,
+    line_idx: *const LineIndex,
+    encoding: PositionEncoding,
+    seen_ranges: *std.AutoHashMapUnmanaged(u64, void),
+    emitted_colors: *usize,
+    swatch_span: Span,
+    rgba: [4]u8,
+) !void {
+    if (emitted_colors.* >= MAX_DOCUMENT_COLORS) return;
+    const span_key = (@as(u64, swatch_span.start_byte) << 32) | @as(u64, swatch_span.end_byte);
+    const gop = try seen_ranges.getOrPut(arena_alloc, span_key);
+    if (gop.found_existing) return;
+
+    const lsp_range = spanToLspRangeFast(src, line_idx, encoding, swatch_span);
+    if (emitted_colors.* > 0) try body_writer.writeByte(',');
+    try body_writer.writeAll("{\"range\":");
+    try writeLspRangeJson(body_writer, lsp_range);
+    try body_writer.print(
+        ",\"color\":{{\"red\":{d:.6},\"green\":{d:.6},\"blue\":{d:.6},\"alpha\":{d:.6}}}}}",
+        .{
+            @as(f64, @floatFromInt(rgba[0])) / 255.0,
+            @as(f64, @floatFromInt(rgba[1])) / 255.0,
+            @as(f64, @floatFromInt(rgba[2])) / 255.0,
+            @as(f64, @floatFromInt(rgba[3])) / 255.0,
+        },
+    );
+    emitted_colors.* += 1;
+}
+
+/// Handles `textDocument/documentColor`: emits up to `1024` `ColorInformation` swatches for `cx/color` & `cx/ansi` literals.
+fn handleDocumentColorRequest(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    params: JsonValue,
+    out_writer: *std.Io.Writer,
+    rpc_id: JsonRpcId,
+) !void {
+    const raw_uri = (try extractValidatedRequestUri(session, params, out_writer, rpc_id)) orelse return;
+    const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
+    if (fid.isNone()) return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+
+    const src = getLiveDocumentSource(session, fid) orelse
+        return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+    const line_idx = session.vfs.getLineIndex(fid) catch
+        return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+
+    _ = try session.db.parseCst(fid);
+    _ = try session.db.resolveSignatures(fid);
+    const entries = try arena_alloc.dupe(
+        query_db.ItemTreeEntry,
+        (try session.db.extractItemTree(fid)).entries,
+    );
+    var parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
+        return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+    var extra_ends = try syntax_arenas.computeAstNodeExtraEnds(arena_alloc, &parsed_art.ast_arena);
+
+    session.outbound_buf.clearRetainingCapacity();
+    const body_writer = &session.outbound_buf.writer;
+    try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeJsonRpcId(body_writer, rpc_id);
+    try body_writer.writeAll(",\"result\":[");
+
+    var emitted_colors: usize = 0;
+    var seen_ranges: std.AutoHashMapUnmanaged(u64, void) = .empty;
+
+    for (entries) |entry| {
+        if (emitted_colors >= MAX_DOCUMENT_COLORS) break;
+        try session.db.unwindIfCanceled();
+        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+
+        const side_tables = (session.db.getDefSideTables(entry.def_id) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        }) orelse continue;
+        parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
+        if (extra_ends.len != parsed_art.ast_arena.countNodes()) {
+            extra_ends = try syntax_arenas.computeAstNodeExtraEnds(arena_alloc, &parsed_art.ast_arena);
+        }
+
+        var ast_raw = side_tables.ast_start;
+        const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
+        while (ast_raw < ast_limit and emitted_colors < MAX_DOCUMENT_COLORS) : (ast_raw += 1) {
+            const ast_id = NodeIndex.fromInt(ast_raw);
+            if (lookupSideTableStringInterpWithImplFallback(side_tables, ast_id)) |interp_meta| {
+                const fmt_main_tok = parsed_art.ast_arena.getNode(ast_id).main_token;
+                if (!fmt_main_tok.isNone() and fmt_main_tok.asInt() < parsed_art.token_buffer.countTokens()) {
+                    const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
+                    var hole_swatches: std.ArrayListUnmanaged(ResolvedHoleColorSwatch) = .empty;
+                    for (interp_meta.holes) |hole| {
+                        try scanInterpHoleColorSwatches(
+                            session,
+                            arena_alloc,
+                            fid,
+                            src,
+                            fmt_tok_base,
+                            hole,
+                            &hole_swatches,
+                        );
+                    }
+                    for (hole_swatches.items) |h_sw| {
+                        try emitColorInformationSwatchJson(
+                            arena_alloc,
+                            body_writer,
+                            src,
+                            line_idx,
+                            session.position_encoding,
+                            &seen_ranges,
+                            &emitted_colors,
+                            h_sw.swatch_span,
+                            h_sw.rgba,
+                        );
+                        if (emitted_colors >= MAX_DOCUMENT_COLORS) break;
+                    }
+                }
+            }
+            const resolved = resolveAstCallColorConstructor(session, parsed_art, side_tables, ast_id) orelse continue;
+            const call_parts = extractCallCalleeTokenAndArgs(
+                session,
+                parsed_art,
+                extra_ends,
+                ast_id,
+                resolved.sym_idx,
+            ) orelse continue;
+
+            var swatch_span: ?Span = null;
+            var rgba: [4]u8 = .{ 0, 0, 0, 255 };
+
+            switch (resolved.ctor.family) {
+                .hex_str => {
+                    if (call_parts.arg_nodes.len != 1) continue;
+                    var arg_id = NodeIndex.fromInt(call_parts.arg_nodes[0]);
+                    if (arg_id.isNone() or arg_id.asInt() >= parsed_art.ast_arena.countNodes()) continue;
+                    var arg_rec = parsed_art.ast_arena.getNode(arg_id);
+                    if (arg_rec.tag == .named_arg and arg_rec.lhs.tag == .node) {
+                        arg_id = NodeIndex.fromInt(arg_rec.lhs.payload);
+                        if (arg_id.isNone() or arg_id.asInt() >= parsed_art.ast_arena.countNodes()) continue;
+                        arg_rec = parsed_art.ast_arena.getNode(arg_id);
+                    }
+                    if (arg_rec.tag != .string_lit or arg_rec.main_token.isNone() or
+                        arg_rec.main_token.asInt() >= parsed_art.token_buffer.countTokens())
+                    {
+                        continue;
+                    }
+                    const tok_sp = parsed_art.token_buffer.getTokenSpan(fid, arg_rec.main_token);
+                    if (tok_sp.start_byte >= tok_sp.end_byte or tok_sp.end_byte > src.len) continue;
+                    const lex = src[tok_sp.start_byte..tok_sp.end_byte];
+                    const stripped = stripSingleLineStringDelimiters(lex) orelse continue;
+                    const decoded_body: []const u8 = if (!stripped.is_raw and
+                        std.mem.indexOfScalar(u8, stripped.inner_body, '\\') != null)
+                        (type_system.decodeStandardStringSegment(arena_alloc, stripped.inner_body) catch continue)
+                    else
+                        stripped.inner_body;
+                    rgba = decodeHexColorPayload(decoded_body, resolved.ctor.is_color_owner) orelse continue;
+                    swatch_span = tok_sp;
+                },
+                .rgb_u8, .rgba_u8 => {
+                    const expected_arity: usize = if (resolved.ctor.family == .rgba_u8) 4 else 3;
+                    if (call_parts.arg_nodes.len != expected_arity) continue;
+                    if (call_parts.callee_tok.isNone() or
+                        call_parts.callee_tok.asInt() >= parsed_art.token_buffer.countTokens())
+                    {
+                        continue;
+                    }
+                    const callee_sp = parsed_art.token_buffer.getTokenSpan(fid, call_parts.callee_tok);
+                    const call_cst = parsed_art.ast_arena.getCstOrigin(ast_id);
+                    const call_sp = computeCstSubtreeByteSpan(
+                        fid,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        call_cst,
+                    ) orelse continue;
+                    if (callee_sp.start_byte >= call_sp.end_byte or call_sp.end_byte > src.len) continue;
+                    if (src[call_sp.end_byte - 1] != ')') continue;
+
+                    var channels: [4]?u8 = .{ null, null, null, null };
+                    var is_valid_args = true;
+                    for (call_parts.arg_nodes, 0..) |raw_arg, pos_i| {
+                        var val_id = NodeIndex.fromInt(raw_arg);
+                        if (val_id.isNone() or val_id.asInt() >= parsed_art.ast_arena.countNodes()) {
+                            is_valid_args = false;
+                            break;
+                        }
+                        var val_rec = parsed_art.ast_arena.getNode(val_id);
+                        var chan_slot: usize = pos_i;
+                        if (val_rec.tag == .named_arg) {
+                            if (val_rec.main_token.isNone() or
+                                val_rec.main_token.asInt() >= parsed_art.token_buffer.countTokens() or
+                                val_rec.lhs.tag != .node)
+                            {
+                                is_valid_args = false;
+                                break;
+                            }
+                            const lbl = symbol_resolver.extractTokenSlice(
+                                src,
+                                &parsed_art.token_buffer,
+                                val_rec.main_token,
+                            );
+                            if (std.mem.eql(u8, lbl, "red")) {
+                                chan_slot = 0;
+                            } else if (std.mem.eql(u8, lbl, "green")) {
+                                chan_slot = 1;
+                            } else if (std.mem.eql(u8, lbl, "blue")) {
+                                chan_slot = 2;
+                            } else if (expected_arity == 4 and std.mem.eql(u8, lbl, "alpha")) {
+                                chan_slot = 3;
+                            } else {
+                                is_valid_args = false;
+                                break;
+                            }
+                            val_id = NodeIndex.fromInt(val_rec.lhs.payload);
+                            if (val_id.isNone() or val_id.asInt() >= parsed_art.ast_arena.countNodes()) {
+                                is_valid_args = false;
+                                break;
+                            }
+                            val_rec = parsed_art.ast_arena.getNode(val_id);
+                        }
+                        if (chan_slot >= expected_arity or channels[chan_slot] != null or
+                            val_rec.tag != .int_lit or val_rec.main_token.isNone() or
+                            val_rec.main_token.asInt() >= parsed_art.token_buffer.countTokens())
+                        {
+                            is_valid_args = false;
+                            break;
+                        }
+                        const int_lex = symbol_resolver.extractTokenSlice(
+                            src,
+                            &parsed_art.token_buffer,
+                            val_rec.main_token,
+                        );
+                        const parsed_ch = parseUnsignedIntLiteralBounded(int_lex, 255) orelse {
+                            is_valid_args = false;
+                            break;
+                        };
+                        channels[chan_slot] = @intCast(parsed_ch);
+                    }
+                    if (!is_valid_args) continue;
+                    rgba = .{
+                        channels[0] orelse continue,
+                        channels[1] orelse continue,
+                        channels[2] orelse continue,
+                        if (expected_arity == 4) (channels[3] orelse continue) else 255,
+                    };
+                    swatch_span = Span.init(fid, callee_sp.start_byte, call_sp.end_byte);
+                },
+                .from_u24 => {
+                    if (call_parts.arg_nodes.len != 1) continue;
+                    var arg_id = NodeIndex.fromInt(call_parts.arg_nodes[0]);
+                    if (arg_id.isNone() or arg_id.asInt() >= parsed_art.ast_arena.countNodes()) continue;
+                    var arg_rec = parsed_art.ast_arena.getNode(arg_id);
+                    if (arg_rec.tag == .named_arg and arg_rec.lhs.tag == .node) {
+                        arg_id = NodeIndex.fromInt(arg_rec.lhs.payload);
+                        if (arg_id.isNone() or arg_id.asInt() >= parsed_art.ast_arena.countNodes()) continue;
+                        arg_rec = parsed_art.ast_arena.getNode(arg_id);
+                    }
+                    if (arg_rec.tag != .int_lit or arg_rec.main_token.isNone() or
+                        arg_rec.main_token.asInt() >= parsed_art.token_buffer.countTokens())
+                    {
+                        continue;
+                    }
+                    const tok_sp = parsed_art.token_buffer.getTokenSpan(fid, arg_rec.main_token);
+                    if (tok_sp.start_byte >= tok_sp.end_byte or tok_sp.end_byte > src.len) continue;
+                    const packed_val = parseUnsignedIntLiteralBounded(
+                        src[tok_sp.start_byte..tok_sp.end_byte],
+                        0xFF_FFFF,
+                    ) orelse continue;
+                    rgba = .{
+                        @intCast((packed_val >> 16) & 0xFF),
+                        @intCast((packed_val >> 8) & 0xFF),
+                        @intCast(packed_val & 0xFF),
+                        255,
+                    };
+                    swatch_span = tok_sp;
+                },
+            }
+
+            try emitColorInformationSwatchJson(
+                arena_alloc,
+                body_writer,
+                src,
+                line_idx,
+                session.position_encoding,
+                &seen_ranges,
+                &emitted_colors,
+                swatch_span orelse continue,
+                rgba,
+            );
+        }
+    }
+
+    try body_writer.writeAll("]}");
+    try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+}
+
+/// Appends a single `ColorPresentation` JSON entry `{"label":…,"textEdit":{"range":…,"newText":…}}` to `body_writer`.
+fn appendColorPresentationJson(
+    body_writer: *std.Io.Writer,
+    edit_range: LspRange,
+    replacement: []const u8,
+    emitted_count: *usize,
+) !void {
+    if (emitted_count.* > 0) try body_writer.writeByte(',');
+    try body_writer.writeAll("{\"label\":");
+    try writeJsonString(body_writer, replacement);
+    try body_writer.writeAll(",\"textEdit\":{\"range\":");
+    try writeLspRangeJson(body_writer, edit_range);
+    try body_writer.writeAll(",\"newText\":");
+    try writeJsonString(body_writer, replacement);
+    try body_writer.writeAll("}}");
+    emitted_count.* += 1;
+}
+
+/// Handles `textDocument/colorPresentation`: produces lint-clean (`W0122`/`W0123`) CoreX literal replacements.
+fn handleColorPresentationRequest(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    params: JsonValue,
+    out_writer: *std.Io.Writer,
+    rpc_id: JsonRpcId,
+) !void {
+    const raw_uri = (try extractValidatedRequestUri(session, params, out_writer, rpc_id)) orelse return;
+    const req_range = extractJsonRange(params.getField("range") orelse JsonValue{ .null_val = {} }) orelse {
+        return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "missing range");
+    };
+    const color_obj = params.getField("color") orelse {
+        return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "missing color");
+    };
+    const red_f = std.math.clamp(
+        color_obj.getNumberField("red") orelse
+            return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "invalid red"),
+        0.0,
+        1.0,
+    );
+    const green_f = std.math.clamp(
+        color_obj.getNumberField("green") orelse
+            return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "invalid green"),
+        0.0,
+        1.0,
+    );
+    const blue_f = std.math.clamp(
+        color_obj.getNumberField("blue") orelse
+            return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "invalid blue"),
+        0.0,
+        1.0,
+    );
+    const alpha_f = std.math.clamp(
+        color_obj.getNumberField("alpha") orelse
+            return sendJsonRpcError(session, out_writer, rpc_id, JSONRPC_INVALID_PARAMS, "invalid alpha"),
+        0.0,
+        1.0,
+    );
+
+    const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
+    if (fid.isNone()) return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+    const src = getLiveDocumentSource(session, fid) orelse
+        return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+
+    const start_byte = lspPositionToByteOffset(session, fid, req_range.start);
+    const end_byte = @max(start_byte, lspPositionToByteOffset(session, fid, req_range.end));
+    if (start_byte >= end_byte or end_byte > src.len) {
+        return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
+    }
+
+    const slice = src[start_byte..end_byte];
+    const edit_range = spanToLspRange(session, fid, Span.init(fid, start_byte, end_byte));
+
+    // Resolve enclosing AST call context via cached `getDefSideTables` (`is_color_owner` & `is_dot_qualified`):
+    var is_color_owner = std.mem.startsWith(u8, slice, "rgba(");
+    var is_dot_qualified = false;
+    var has_resolved_owner = false;
+
+    _ = session.db.parseCst(fid) catch {};
+    _ = session.db.resolveSignatures(fid) catch {};
+    if (session.db.extractItemTree(fid) catch null) |item_tree| {
+        const entries = try arena_alloc.dupe(query_db.ItemTreeEntry, item_tree.entries);
+        if (session.db.parsed_artifacts.getPtr(fid.asInt())) |init_art| {
+            var parsed_art = init_art;
+            // Check whether the physical token immediately preceding `start_byte` is `.`:
+            if (findExactTokenAtByteOffset(&parsed_art.token_buffer, start_byte)) |tok_at_start| {
+                if (tok_at_start.asInt() > 0) {
+                    const prev_tok = TokenIndex.fromInt(tok_at_start.asInt() - 1);
+                    is_dot_qualified = parsed_art.token_buffer.getToken(prev_tok).kind == .dot;
+                }
+            } else {
+                var trim_pos: usize = start_byte;
+                while (trim_pos > 0 and std.ascii.isWhitespace(src[trim_pos - 1])) : (trim_pos -= 1) {}
+                is_dot_qualified = trim_pos > 0 and src[trim_pos - 1] == '.';
+            }
+
+            var best_span_len: u32 = std.math.maxInt(u32);
+            for (entries) |entry| {
+                try session.db.unwindIfCanceled();
+                if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) {
+                    continue;
+                }
+                parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
+                const entry_sp = computeCstSubtreeByteSpan(
+                    fid,
+                    &parsed_art.token_buffer,
+                    &parsed_art.cst_arena,
+                    entry.cst_node,
+                ) orelse continue;
+                if (end_byte < entry_sp.start_byte or start_byte > entry_sp.end_byte) continue;
+
+                const side_tables = (session.db.getDefSideTables(entry.def_id) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => continue,
+                }) orelse continue;
+                parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
+
+                var ast_raw = side_tables.ast_start;
+                const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
+                while (ast_raw < ast_limit) : (ast_raw += 1) {
+                    const ast_id = NodeIndex.fromInt(ast_raw);
+                    if (lookupSideTableStringInterpWithImplFallback(side_tables, ast_id)) |interp_meta| {
+                        const fmt_main_tok = parsed_art.ast_arena.getNode(ast_id).main_token;
+                        if (!fmt_main_tok.isNone() and
+                            fmt_main_tok.asInt() < parsed_art.token_buffer.countTokens())
+                        {
+                            const fmt_rec = parsed_art.token_buffer.getToken(fmt_main_tok);
+                            const fmt_end = fmt_rec.byte_offset +| fmt_rec.byte_len;
+                            if (start_byte >= fmt_rec.byte_offset and end_byte <= fmt_end) {
+                                var hole_swatches: std.ArrayListUnmanaged(ResolvedHoleColorSwatch) = .empty;
+                                for (interp_meta.holes) |hole| {
+                                    try scanInterpHoleColorSwatches(
+                                        session,
+                                        arena_alloc,
+                                        fid,
+                                        src,
+                                        fmt_rec.byte_offset,
+                                        hole,
+                                        &hole_swatches,
+                                    );
+                                }
+                                for (hole_swatches.items) |h_sw| {
+                                    if (start_byte >= h_sw.call_span.start_byte and
+                                        end_byte <= h_sw.call_span.end_byte)
+                                    {
+                                        const cur_len = h_sw.call_span.end_byte - h_sw.call_span.start_byte;
+                                        if (cur_len <= best_span_len) {
+                                            best_span_len = cur_len;
+                                            is_color_owner = h_sw.ctor.is_color_owner;
+                                            is_dot_qualified = h_sw.is_dot_qualified;
+                                            has_resolved_owner = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const resolved = resolveAstCallColorConstructor(
+                        session,
+                        parsed_art,
+                        side_tables,
+                        ast_id,
+                    ) orelse continue;
+                    const call_sp = computeCstSubtreeByteSpan(
+                        fid,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        parsed_art.ast_arena.getCstOrigin(ast_id),
+                    ) orelse continue;
+                    if (start_byte >= call_sp.start_byte and end_byte <= call_sp.end_byte) {
+                        const cur_len = call_sp.end_byte - call_sp.start_byte;
+                        if (cur_len <= best_span_len) {
+                            best_span_len = cur_len;
+                            is_color_owner = resolved.ctor.is_color_owner;
+                            has_resolved_owner = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!has_resolved_owner) {
+        const prefix_trim = std.mem.trimEnd(u8, src[0..start_byte], " \t\r\n");
+        if (std.mem.endsWith(u8, prefix_trim, "Color.") or std.mem.endsWith(u8, prefix_trim, "Self.")) {
+            is_color_owner = true;
+            is_dot_qualified = true;
+        }
+    }
+
+    const r_u8: u8 = @intFromFloat(@round(red_f * 255.0));
+    const g_u8: u8 = @intFromFloat(@round(green_f * 255.0));
+    const b_u8: u8 = @intFromFloat(@round(blue_f * 255.0));
+    const a_u8: u8 = @intFromFloat(@round(alpha_f * 255.0));
+
+    session.outbound_buf.clearRetainingCapacity();
+    const body_writer = &session.outbound_buf.writer;
+    try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeJsonRpcId(body_writer, rpc_id);
+    try body_writer.writeAll(",\"result\":[");
+    var emitted_count: usize = 0;
+
+    // Case A: String literal (`"#RRGGBB"`, `"0xRRGGBB"`, `r"#RRGGBB"`, `r#"#RRGGBB"#`):
+    if (stripSingleLineStringDelimiters(slice)) |stripped| {
+        const inner = stripped.inner_body;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, inner, "0x"))
+            "0x"
+        else if (std.mem.startsWith(u8, inner, "0X"))
+            "0X"
+        else if (std.mem.startsWith(u8, inner, "#"))
+            "#"
+        else blk_bare: {
+            var is_all_hex = inner.len > 0;
+            for (inner) |ch| {
+                if (decodeAsciiHexNibble(ch) == null) {
+                    is_all_hex = false;
+                    break;
+                }
+            }
+            break :blk_bare if (is_all_hex) "" else "#";
+        };
+        const emit_alpha = is_color_owner and a_u8 < 255;
+        const primary_str = if (emit_alpha)
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "{s}{s}{X:0>2}{X:0>2}{X:0>2}{X:0>2}{s}",
+                .{ stripped.open_delim, prefix, r_u8, g_u8, b_u8, a_u8, stripped.close_delim },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "{s}{s}{X:0>2}{X:0>2}{X:0>2}{s}",
+                .{ stripped.open_delim, prefix, r_u8, g_u8, b_u8, stripped.close_delim },
+            );
+        try appendColorPresentationJson(body_writer, edit_range, primary_str, &emitted_count);
+
+        const can_shorthand = (r_u8 >> 4) == (r_u8 & 0xF) and
+            (g_u8 >> 4) == (g_u8 & 0xF) and
+            (b_u8 >> 4) == (b_u8 & 0xF) and
+            (!emit_alpha or (a_u8 >> 4) == (a_u8 & 0xF));
+        if (can_shorthand) {
+            const short_str = if (emit_alpha)
+                try std.fmt.allocPrint(
+                    arena_alloc,
+                    "{s}{s}{X}{X}{X}{X}{s}",
+                    .{ stripped.open_delim, prefix, r_u8 & 0xF, g_u8 & 0xF, b_u8 & 0xF, a_u8 & 0xF, stripped.close_delim },
+                )
+            else
+                try std.fmt.allocPrint(
+                    arena_alloc,
+                    "{s}{s}{X}{X}{X}{s}",
+                    .{ stripped.open_delim, prefix, r_u8 & 0xF, g_u8 & 0xF, b_u8 & 0xF, stripped.close_delim },
+                );
+            try appendColorPresentationJson(body_writer, edit_range, short_str, &emitted_count);
+        }
+    } else if (std.mem.startsWith(u8, slice, "ul_rgb(") or
+        std.mem.startsWith(u8, slice, "rgba(") or
+        std.mem.startsWith(u8, slice, "rgb("))
+    {
+        // Case B: Call tail (`rgb(R, G, B)`, `rgba(R, G, B, A)`, `ul_rgb(R, G, B)`):
+        const is_ul_rgb = std.mem.startsWith(u8, slice, "ul_rgb(");
+        const is_rgba = std.mem.startsWith(u8, slice, "rgba(") or
+            (!is_ul_rgb and is_color_owner and is_dot_qualified and a_u8 < 255);
+        const primary_call = if (is_ul_rgb)
+            try std.fmt.allocPrint(arena_alloc, "ul_rgb({d}, {d}, {d})", .{ r_u8, g_u8, b_u8 })
+        else if (is_rgba)
+            try std.fmt.allocPrint(arena_alloc, "rgba({d}, {d}, {d}, {d})", .{ r_u8, g_u8, b_u8, a_u8 })
+        else
+            try std.fmt.allocPrint(arena_alloc, "rgb({d}, {d}, {d})", .{ r_u8, g_u8, b_u8 });
+        try appendColorPresentationJson(body_writer, edit_range, primary_call, &emitted_count);
+
+        if (is_dot_qualified) {
+            const secondary_hex = if (is_ul_rgb)
+                try std.fmt.allocPrint(arena_alloc, "ul_hex(\"#{X:0>2}{X:0>2}{X:0>2}\")", .{ r_u8, g_u8, b_u8 })
+            else if (is_color_owner and a_u8 < 255)
+                try std.fmt.allocPrint(
+                    arena_alloc,
+                    "hex(\"#{X:0>2}{X:0>2}{X:0>2}{X:0>2}\")",
+                    .{ r_u8, g_u8, b_u8, a_u8 },
+                )
+            else
+                try std.fmt.allocPrint(arena_alloc, "hex(\"#{X:0>2}{X:0>2}{X:0>2}\")", .{ r_u8, g_u8, b_u8 });
+            try appendColorPresentationJson(body_writer, edit_range, secondary_hex, &emitted_count);
+        }
+    } else {
+        // Case C: `Color.from_u24` packed integer literal (`W0122` & `W0123` clean `0xRR_GG_BB[_u32]`):
+        var suffix_slice: []const u8 = "";
+        var is_word_grouped = false;
+        if (lexer.extractNumericSuffix(slice)) |parsed_suf| {
+            suffix_slice = slice[parsed_suf.digits_slice.len..];
+            const d_slice = parsed_suf.digits_slice;
+            if (d_slice.len == 9 and
+                (std.mem.startsWith(u8, d_slice, "0x") or std.mem.startsWith(u8, d_slice, "0X")) and
+                d_slice[4] == '_' and
+                std.mem.indexOfScalarPos(u8, d_slice, 5, '_') == null)
+            {
+                is_word_grouped = true;
+            }
+        } else |_| {}
+        const int_pres = if (is_word_grouped)
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "0x{X:0>2}_{X:0>2}{X:0>2}{s}",
+                .{ r_u8, g_u8, b_u8, suffix_slice },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "0x{X:0>2}_{X:0>2}_{X:0>2}{s}",
+                .{ r_u8, g_u8, b_u8, suffix_slice },
+            );
+        try appendColorPresentationJson(body_writer, edit_range, int_pres, &emitted_count);
+    }
+
+    try body_writer.writeAll("]}");
+    try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+}
+
 // ---------- Batch Pre-Drain & JSON-RPC Dispatch Loop ----------
 
 /// Parsed batch slot used by `drainAndDispatchBatch` to pre-register `$/cancelRequest` and coalesce `didChange`.
@@ -27218,6 +28518,8 @@ fn dispatchSingleJsonMessage(
         .definition => handleDefinitionOrTypeDefinition(session, arena_alloc, params, false, out_writer, rpc_id),
         .type_definition => handleDefinitionOrTypeDefinition(session, arena_alloc, params, true, out_writer, rpc_id),
         .document_highlight => handleDocumentHighlightRequest(session, arena_alloc, params, out_writer, rpc_id),
+        .document_color => handleDocumentColorRequest(session, arena_alloc, params, out_writer, rpc_id),
+        .color_presentation => handleColorPresentationRequest(session, arena_alloc, params, out_writer, rpc_id),
         .references => handleReferencesRequest(session, arena_alloc, params, out_writer, rpc_id),
         .document_symbol => handleDocumentSymbolRequest(session, arena_alloc, params, out_writer, rpc_id),
         .workspace_symbol => handleWorkspaceSymbolRequest(session, arena_alloc, params, out_writer, rpc_id),

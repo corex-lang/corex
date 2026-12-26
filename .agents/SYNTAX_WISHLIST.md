@@ -24,18 +24,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 
 ## 2. Open Wishlist Proposals
 
-### `SW-005` – Civil Calendar, Timezone & Zero-Allocation Date/Time Formatting in `cx.time`
-
--   **Category:** `Stdlib Ergonomics` (User-Requested)
--   **Problem & Friction:**
-    -   `STD-02` (`Phase 11.2a` `stdlib/cx/time.cx`) specifies monotonic `Instant`, `Duration`, and raw UTC epoch `SystemTime` required to self-host `compiler/*.cx`, but does not yet include civil calendar types (`Date`, `Time`, `DateTime`, `UtcOffset`) or human-readable ISO-8601 / RFC 3339 / pattern formatting and parsing (`Display`, `f"{dt}"`).
--   **Candidate CoreX Design(s):**
-    -   Extend `cx.time` (either alongside `Phase 11.2a` if compact and `libc`-free, or in an early `0.x` `cx.time` wave) with Hinnant civil-from-days `Date` / `Time` / `DateTime` / `UtcOffset` value types (`Copy`, zero heap allocation), RFC 3339 / ISO-8601 `parse` & `Display` formatting, and `FmtSpec` integration (`f"{now:%Y-%m-%d %H:%M:%S}"` or canonical specifiers).
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/time.cx` types and traits; unused calendar helpers tree-shake to `0` bytes).
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/serde.cx:8891-9016` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
-
 ### `SW-028` – `W0404` Unused-Import Tracking Across Inline `test` / `bench` Items When `is_including_tests == false`
 
 -   **Category:** `Syntax Refinement` / `Docstring & IDE UX`
@@ -361,6 +349,59 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `11` duplicate hex codecs across `3` modules (`stdlib/cx/test.cx:272, 866, 1031, 1044, 1123, 1136, 1156`; `stdlib/cx/test/fuzz.cx:1369-1373`; `stdlib/cx/serde/json.cx:288, 620, 1567-1568`).
 
+### `SW-045` – Inherent `@no_alloc @no_panic` UTF-8 Boundary Inspection & Checked Sub-Slicing on `str`
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `[T]` already exposes `@no_alloc @no_panic` `.get_range(start, end): &[T]?` (`SW-009`), whereas `str` lacks an inherent boundary-checked `.get_range(start, end): str?` or `.is_char_boundary(idx)` / `.floor_char_boundary(idx)` API. Terminal width/truncation engines, diagnostic span renderers, and RFC 3339 / RFC 9557 parsers must define private `@std_cap_boundary(clears: [unsafe_op])` wrappers calling `@str_from_utf8_unchecked` and hand-rolled `(bytes[idx] & 0xC0_u8) != 0x80_u8` loops.
+-   **Candidate CoreX Design(s):**
+    -   Expose `@no_alloc @no_panic` inherent methods `is_char_boundary(&self, idx: usize, /): bool`, `floor_char_boundary(&self, idx: usize, /): usize`, `ceil_char_boundary(&self, idx: usize, /): usize`, and `get_range(&self, start: usize, end: usize, /): str?` directly on `str`:
+
+        ```cx
+        // Before (stdlib/cx/cli.cx:760-769, 1084-1092; stdlib/cx/time.cx:590-600):
+        @std_cap_boundary(clears: [unsafe_op])
+        fn subslice_str(text: str, start: usize, end_idx: usize, /): str {
+            let sub: &[u8] = subslice_bytes(text.as_bytes(), start, end_idx);
+            if sub.is_empty() {
+                return "";
+            }
+            return unsafe { @str_from_utf8_unchecked(sub) };
+        }
+
+        // After (zero `unsafe`, `@no_alloc @no_panic` UTF-8 boundary check):
+        let sub_text: str = text.get_range(start, end_idx) orelse "";
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (pure inherent `str` methods checking `start <= end <= self.len()` and `(byte as i8) >= -0x40_i8` UTF-8 lead/ASCII boundaries in $O(1)$, tree-shaken when unused).
+-   **Real Call-Site Evidence:**
+    -   `3` private `@str_from_utf8_unchecked` sub-slice helpers + `55` call sites across `stdlib/cx/cli.cx:760-769, 1084-1092`, `stdlib/cx/time.cx:590-600`, and `stdlib/cx/ansi.cx` (`UAX #29` truncation/wrapping).
+
+### `SW-046` – `ComptimeStrBuilder.push_utf8(bytes: &[u8], /): bool` for Stack Byte-Buffer → `.rodata` `str` Assembly
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `cx/meta.ComptimeStrBuilder` (`SW-027`) supports `.push_str(s)` and `.push_char(c)`, but when `comptime` code formats ASCII/UTF-8 bytes into a stack `[u8; N]` buffer (such as SGR escape transitions in `cx/ansi.S.const_str` or sanitized shell identifiers in `cx/cli`), authors must copy bytes one scalar at a time via `while idx < len { builder.push_char(buf[idx] as char); idx += 1; }` (which also widens `0x80..=0xFF` bytes as Latin-1 codepoints instead of validating UTF-8).
+-   **Candidate CoreX Design(s):**
+    -   Add `pub comptime fn push_utf8(&mut self, bytes: &[u8], /): bool` (appending validated UTF-8 bytes in bulk and returning `false` on malformed UTF-8) and `pub comptime fn push_ascii_repeat(&mut self, ascii_byte: u8, count: usize, /)` to `ComptimeStrBuilder`:
+
+        ```cx
+        // Before (stdlib/cx/ansi.cx:3462-3473; stdlib/cx/cli.cx:1533-1542, 1600-1610):
+        var open_idx = 0_usize;
+        while open_idx < open_len {
+            builder.push_char(read_b(&open_buf, open_idx) as char);
+            open_idx += 1_usize;
+        }
+
+        // After:
+        _ = builder.push_utf8(open_buf.get_range(0_usize, open_len) orelse b"");
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`2` `comptime` helper methods on `ComptimeStrBuilder` in `stdlib/cx/meta.cx`).
+-   **Real Call-Site Evidence:**
+    -   `4` byte-by-byte `push_char` loops across `stdlib/cx/ansi.cx:3462-3473` (`S.const_str` prefix & reset SGR buffers) and `stdlib/cx/cli.cx:1533-1542, 1600-1610` (`ct_spaces`, `ct_ident_sanitized`).
+
 ---
 
 ## 3. Decided & Rejected Ledger
@@ -371,6 +412,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-002` | Structured `/\|` return (`=>`), `T!E` error-variant (`! Variant:` / `! Outer.Inner:`), `T?` (`?`) & `unsafe:` contract docstrings with error-set validation | Approved & Implemented | `DR-27` `ADR-27A`–`27D` + `DR-29` `ADR-29C` (`Phase 11.4c`: `/\| =>` return semantics with `/\| ->` recovery, inductive `@from` / `@derive(From)` `! Variant:` verification & sorting (`W0418`, `W0419`), `?` `.None` & `unsafe:` contracts, `RuleMask64` at `64 / 64` rules (`RuleId 47..56`), plus `DR-33` `use ./fs & .FsError;` & universal single-symbol `{…}` unwrapping). |
 | `SW-003` | Multi-target `impl` blocks over closed `\|` type unions (`impl [Trait for] T1 \| T2 \| …`) | Approved & Implemented | `DR-26` `ADR-26B` (`ADR-26B.1`, `Phase 11.4a`: `AstArena.getImplDeclView`, per-target coherence & HIR/MIR expansion, `E0442`–`E0443`, `UR-26-01` `corex upgrade` merge, `corex fmt` & `corex lsp` multi-target navigation/rename). |
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
+| `SW-005` | Civil calendar, timezone & zero-allocation date/time formatting in `cx/time` | Approved & Implemented | `STD-08` `ADR-STD08-E` (`Phase 11.4e`: Neri–Schneider EAF $O(1)$ `CivilDate` (`4 B`), `CivilTime` (`8 B`), `UtcOffset` (`4 B`), `DateTime` (`16 B`), and `Weekday` (`1 B`) across `-9999-01-01..=9999-12-31`, zero-`libc` POSIX `TZif` v1–v4 + Win32 `GetDynamicTimeZoneInformation` returning `UtcOffset.UTC` under `--sim`, and unified zero-alloc RFC 3339 / RFC 9557 codecs shared with `cx/serde/toml`). |
 | `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery + `UR-26-03` trailing-semicolon cleanup). |
 | `SW-007` | Safe borrow-propagating `match` ergonomics on `&Enum` & `@repr(C)` tagged unions | Approved & Implemented | `DR-26` `ADR-26E` (`Phase 11.4b`: transparent `match &Enum` outer deref with explicit `&x` / `&mut x` payload borrows and `E0446` diagnostics across native and `@repr(C)` tagged enums). |
 | `SW-008` | First-class AI-agent toolchain, token-minimal NDJSON/SARIF diagnostics, `< 5 ms` `corex doc` & embedded `--llm-guide` | Approved & Implemented | `DR-28` `ADR-28A`–`28D` (`Phase 11.4d`: `--format=pretty\|ndjson\|json\|sarif` across `check`/`build`/`test`/`upgrade` (`E0022`), `150–400 B` `Span4` + `DR-17` `wit` + `TransactionalPatcher` `fixes` + `"fixed": true` audit retention, `--fix-code`, `--max-errors`, `<= 250`-token `--explain`, `--fuzz-input=<hex>`, `< 1 ms` `.cxd` / `< 4 ms` CST `corex doc` (`E0021`) with 1-turn inline `T!E` variant expansion & `FnRegionSummary` contracts, `<= 4 KiB` raw-DEFLATE `.rodata` `corex doc --llm-guide` enforced by 5 drift gates, and zero-sprawl `corex init [--agents]`). |
@@ -394,5 +436,5 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-026` | Wrapping & saturating compound assignment operators (`+%=`, `-%=`, `*%=`, `+\|=`, `-\|=`, `*\|=`) | Approved & Implemented | `DR-26` `ADR-26B` (`ADR-26B.2`, `Phase 11.4a`: `TokenKind` `115..120`, 14-tier Pratt lowering, `UR-26-02` `corex upgrade` rewrite). |
 | `SW-027` | `comptime` string accumulation & `f"…"` `: str` target-type propagation | Approved & Implemented | `DR-26` `ADR-26D` (`Phase 11.4b`: `comptime` `lhs = f"…"` `: str` expected-type propagation, `E0445`, and `cx.meta.ComptimeStrBuilder`). |
 | `SW-033` | Require explicit `return expr;` in all braced `{ … }` non-`unit` `fn`/method bodies (banning implicit tail returns) | Approved & Implemented | `Phase 11.4b`: 1-liner functions use `fn sig: T => expr;`; braced `{ … }` value functions require explicit `return expr;` (`MachineApplicable` `return …;` quick-fix, retiring `W0209` Case B while keeping value blocks in `if`/`else`, `match` arms, and `let x = { … };`). |
-| `SW-034` | `cx.str.plural(count, singular, /, plural_form = "")` & stdlib default/keyword-parameter consolidations | Approved (Queued `Phase 11.4e`) | Zero-alloc `PluralDisplay` (`y`→`ies`, `s`/`x`/`z`/`ch`/`sh`→`es`, optional override) + consolidating `json.to_string(*, pretty = false)`, `File.open(*, options = …)`, `sim.run(*, config = …)`, and `cx.str` `*, ignore_ascii_case = false`. |
+| `SW-034` | `cx/str.plural(count, singular, /, plural_form = "", *, include_count = true)` & stdlib default/keyword-parameter consolidations | Approved & Implemented | `STD-08` `ADR-STD08-C`–`D` (`Phase 11.4e`: zero-alloc `PluralDisplay` (`y`→`ies`, `s`/`x`/`z`/`ch`/`sh`→`es`, optional irregular override, `include_count`) + consolidating `json.{to_string,to_slice,to_str}(*, pretty = false)`, `File.open(*, options = …)`, `sim.run(*, config = …)`, and `str`/`String` `*, ignore_ascii_case = false`). |
 | `SW-035` | Unified strict left-to-right bounded `:=` scoping across `f"…"`, positive `and` chains, `match` headers, and call/initializer lists | Approved & Implemented | `Phase 11.4b`: bare `{[var] x [: T] := expr[:spec]}` in top-level `f"…"` holes + parenthesized `([var] x [: T] := expr)` across `f"…"`, standalone positive `and` chains, `match (x := expr) { … }`, and call/struct/tuple/array lists; strictly left-to-right, zero outer-scope leakage, reverse-LIFO `AutoDrop`, and `W0402` + `unusedRanges`. |

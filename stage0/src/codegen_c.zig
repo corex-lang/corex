@@ -278,7 +278,7 @@ const CModuleEmitter = struct {
     is_in_c_abi_body: bool = false,
     /// `true` when `@tls_scratch_ptr()` is referenced (`64 B` zero-initialized TLS).
     has_tls_scratch: bool = false,
-    /// `true` when `@tls_alloc_state()` is referenced (`384 B` zero-initialized TLS).
+    /// `true` when `@tls_alloc_state()` is referenced (`1024 B` zero-initialized TLS).
     has_tls_alloc: bool = false,
     /// `true` when `@sys_mmap` / `@sys_munmap` virtual memory helpers are referenced.
     has_sys_mmap: bool = false,
@@ -3786,7 +3786,7 @@ fn emitRodataAndDevSeam(emitter: *CModuleEmitter, dev_seam_out: *?[]u8) !void {
     }
     if (emitter.has_tls_alloc) {
         try emitter.writeAll(
-            "static CX_THREAD_LOCAL uint64_t __attribute__((aligned(16))) _cx_tls_alloc_buf[48] = {0};\n",
+            "static CX_THREAD_LOCAL uint64_t __attribute__((aligned(16))) _cx_tls_alloc_buf[128] = {0};\n",
         );
     }
     if (emitter.has_sys_mmap) {
@@ -12814,7 +12814,19 @@ fn lookupCustomFmtBodyIndexC(emitter: *const CModuleEmitter, ty: TypeId, is_debu
         if (is_debug and cand_b.is_derived) continue;
         if (cand_b.param_count != 3 or cand_b.locals.items.len < 4) continue;
         const fn_name = emitter.input.interner.get(cand_b.name);
-        if (!std.mem.eql(u8, fn_name, target_method) and !std.mem.endsWith(u8, fn_name, dot_suffix)) continue;
+        const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_i|
+            fn_name[0..dollar_i]
+        else
+            fn_name;
+        const owner_matches = !cand_b.sast_owner_symbol.isNone() and
+            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len and
+            std.mem.eql(u8, emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text, target_method);
+        if (!owner_matches and
+            !std.mem.eql(u8, base_fn_name, target_method) and
+            !std.mem.endsWith(u8, base_fn_name, dot_suffix))
+        {
+            continue;
+        }
         const p1_ty = emitter.input.pool.unwrapUnderlyingType(cand_b.locals.items[1].type_id);
         const p1_node = emitter.input.pool.getNode(p1_ty);
         const recv_ty = if (p1_node.tag == .ref_ty or p1_node.tag == .mut_ref_ty or p1_node.tag == .raw_ptr_ty)
@@ -12861,31 +12873,66 @@ fn emitFmtWriteOpC(
     const tmp_id = emitter.nextTempId();
     try emitter.print(
         "    {{\n" ++
-            "        uintptr_t _pi_{d} = 0u;\n" ++
-            "        while (_pi_{d} < _v_{d}.pieces_len) {{\n" ++
-            "            cx_str_t _pc_{d} = _v_{d}.pieces_ptr[_pi_{d}];\n" ++
-            "            if (_pc_{d}.len > 0u) {{\n" ++
+            "        cx_fmt_args_t _fstk_{d}[8];\n" ++
+            "        uintptr_t _pstk_{d}[8];\n" ++
+            "        uint32_t _fdep_{d} = 0u;\n" ++
+            "        _fstk_{d}[0] = _v_{d};\n" ++
+            "        _pstk_{d}[0] = 0u;\n" ++
+            "        for (;;) {{\n" ++
+            "            if (_pstk_{d}[_fdep_{d}] >= _fstk_{d}[_fdep_{d}].pieces_len) {{\n" ++
+            "                if (_fdep_{d} == 0u) break;\n" ++
+            "                _fdep_{d} -= 1u;\n" ++
+            "                continue;\n" ++
+            "            }}\n" ++
+            "            uintptr_t _pi_{d} = _pstk_{d}[_fdep_{d}];\n" ++
+            "            _pstk_{d}[_fdep_{d}] = _pi_{d} + 1u;\n" ++
+            "            cx_str_t _pc_{d} = _fstk_{d}[_fdep_{d}].pieces_ptr[_pi_{d}];\n",
+        .{
+            tmp_id, tmp_id, tmp_id, tmp_id, args[1],
+            tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
+            tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
+            tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
+            tmp_id, tmp_id,
+        },
+    );
+    try emitter.print(
+        "            if (_pc_{d}.len > 0u) {{\n" ++
             "                {s} _fws_{d}; _fws_{d}.ptr = _pc_{d}.ptr; _fws_{d}.len = _pc_{d}.len;\n" ++
             "                _v_{d} = _v_{d}->_f1(_v_{d}->_f0, {s}_fws_{d});\n" ++
             "                if (({s}) != 0u) goto _fw_done_{d};\n" ++
             "            }}\n" ++
-            "            if (_pi_{d} < _v_{d}.args_len) {{\n" ++
-            "                cx_fmt_arg_t _fa_{d} = _v_{d}.args_ptr[_pi_{d}];\n" ++
+            "            if (_pi_{d} < _fstk_{d}[_fdep_{d}].args_len) {{\n" ++
+            "                cx_fmt_arg_t _fa_{d} = _fstk_{d}[_fdep_{d}].args_ptr[_pi_{d}];\n" ++
             "                uint32_t _vb_{d} = (_fa_{d}.spec.flags_and_fill >> 27u) & 0xFu;\n" ++
             "                uint32_t _de_{d} = (_fa_{d}.spec.flags_and_fill >> 31u) & 1u;\n" ++
             "                int _handled_{d} = 0;\n" ++
             "                (void)_vb_{d}; (void)_de_{d};\n",
         .{
-            tmp_id,     tmp_id,     args[1], tmp_id,  args[1],        tmp_id,
             tmp_id,     u8_slice_c, tmp_id,  tmp_id,  tmp_id,         tmp_id,
             tmp_id,     dst_raw,    args[0], args[0], chunk_pass_pfx, tmp_id,
-            discr_expr, tmp_id,     tmp_id,  args[1], tmp_id,         args[1],
+            discr_expr, tmp_id,     tmp_id,  tmp_id,  tmp_id,         tmp_id,
             tmp_id,     tmp_id,     tmp_id,  tmp_id,  tmp_id,         tmp_id,
-            tmp_id,     tmp_id,
+            tmp_id,     tmp_id,     tmp_id,  tmp_id,
         },
     );
 
     if (!emitter.cfg.target.isFreestanding()) {
+        if (std.mem.indexOfScalar(TypeId, emitter.ordered_fmt_types.items, .fmt_args_ty) != null) {
+            try emitter.print(
+                "                if (!_handled_{d} && (_fa_{d}.spec.width_or_none == 0xFFFFu) && " ++
+                    "(_fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) && (_fdep_{d} + 1u < 8u)) {{\n" ++
+                    "                    _fdep_{d} += 1u;\n" ++
+                    "                    memcpy(&_fstk_{d}[_fdep_{d}], _fa_{d}.data, sizeof(cx_fmt_args_t));\n" ++
+                    "                    _pstk_{d}[_fdep_{d}] = 0u;\n" ++
+                    "                    continue;\n" ++
+                    "                }}\n",
+                .{
+                    tmp_id, tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(), tmp_id,
+                    tmp_id, tmp_id, tmp_id, tmp_id,                     tmp_id,
+                    tmp_id,
+                },
+            );
+        }
         for (emitter.ordered_fmt_types.items) |cand_ty| {
             const disp_b = lookupCustomFmtBodyIndexC(emitter, cand_ty, false);
             const dbg_b = lookupCustomFmtBodyIndexC(emitter, cand_ty, true);
@@ -12913,7 +12960,7 @@ fn emitFmtWriteOpC(
                     "";
                 const cand_c = try formatCType(emitter, cand_ty);
                 defer emitter.allocator.free(cand_c);
-                try emitter.print("                    if (_vb_{d} == 0u && _de_{d} == 0u) {{\n", .{ tmp_id, tmp_id });
+                try emitter.print("                    if (_vb_{d} != 1u && _de_{d} == 0u) {{\n", .{ tmp_id, tmp_id });
                 if (is_ptr_self) {
                     try emitter.print(
                         "                        _v_{d} = {s}(({s} *)_fa_{d}.data, {s}_v_{d}, _fa_{d}.spec);\n",
@@ -12999,11 +13046,10 @@ fn emitFmtWriteOpC(
 
     try emitter.print(
         "            }}\n" ++
-            "            _pi_{d} += 1u;\n" ++
             "        }}\n" ++
             "    _fw_done_{d}: ;\n" ++
             "    }}\n",
-        .{ tmp_id, tmp_id },
+        .{tmp_id},
     );
 }
 

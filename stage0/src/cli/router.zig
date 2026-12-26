@@ -7688,7 +7688,7 @@ fn executePackageOrScriptWorkflow(
                     .source_text
                 else if (exec_info.is_emit_obj)
                     .object_file
-                else if (has_main)
+                else if (has_main or active_target.isFreestandingWasm())
                     .executable
                 else
                     .object_file;
@@ -12832,6 +12832,14 @@ pub fn runCli(
                     try db.collectExplicitModSubtreeFiles(cx_file_ids.items, &explicit_lint_files);
                 }
                 try db.setExplicitLintTargetFiles(explicit_lint_files.items);
+                if (explicit_lint_files.items.len > cx_file_ids.items.len) {
+                    try db.discoverAndMountReachableUseGraph(explicit_lint_files.items, .{
+                        .io = io,
+                        .vfs_map = &source_map,
+                        .stdlib_repo_prefix = stdlib_repo_prefix,
+                        .default_durability = .low,
+                    });
+                }
 
                 var check_fix_report: ?check_audit.CheckFixReport =
                     if (effective_exec_info.subcommand == .check and effective_exec_info.is_fix_mode)
@@ -12979,7 +12987,7 @@ pub fn runCli(
                                 .source_text
                             else if (exec_info.is_emit_obj)
                                 .object_file
-                            else if (has_main)
+                            else if (has_main or active_target.isFreestandingWasm())
                                 .executable
                             else
                                 .object_file;

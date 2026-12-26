@@ -2,7 +2,7 @@
 /#
 /# Defines CoreX's implicitly imported comparison, hashing, lifecycle, and zero-allocation
 /# formatting traits alongside `FmtWriter`, `FmtArg`, `Context`, `assert`, `panic`, and `dbg`,
-/# while mounting `cx.{async, bench, cli, col, crypto, env, fs, http, io, math, mem, net, path, process, serde, str, sync, test, time}`.
+/# while mounting `cx.{ansi, async, bench, cli, col, color, crypto, env, fs, http, io, math, mem, net, path, process, serde, str, sync, test, time}`.
 /#
 /# Every prelude descriptor (`Ordering`, `FmtSpec`, `FmtWriter`, `FmtArg`, `SourceLoc`) is an
 /# unboxed `Copy` value with zero pre-`main` static constructors across native and `wasm32` targets.
@@ -15,10 +15,12 @@ pub use core/runtime;
 pub use core/simd;
 pub use core/sys;
 
+pub use ./ansi;
 pub use ./async;
 pub use ./bench;
 pub use ./cli;
 pub use ./col & .{Map, Set, Vec};
+pub use ./color;
 pub use ./crypto;
 pub use ./env;
 pub use ./fs;

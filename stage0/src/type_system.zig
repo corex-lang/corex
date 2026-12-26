@@ -1065,8 +1065,41 @@ pub const AttrArgValue = union(enum) {
     str_val: SymbolId,
     /// Enum variant ordinal tag (`0..N-1`).
     enum_tag: u32,
+    /// Slice (`&[T]`), array (`[T; N]`), or tuple (`(T0, T1, …)`) element list owned by the side-table allocator.
+    aggregate_vals: []const AttrArgValue,
     /// Omitted or `.None` optional value.
     none_opt: void,
+
+    /// Recursively frees any heap-allocated `aggregate_vals` slices owned by `self`.
+    pub fn deinit(self: AttrArgValue, allocator: std.mem.Allocator) void {
+        if (self == .aggregate_vals) {
+            for (self.aggregate_vals) |child_val| {
+                child_val.deinit(allocator);
+            }
+            if (self.aggregate_vals.len > 0) allocator.free(self.aggregate_vals);
+        }
+    }
+
+    /// Deep-clones `self` (duplicating any nested `aggregate_vals` slices) onto `allocator`.
+    pub fn cloneAlloc(self: AttrArgValue, allocator: std.mem.Allocator) std.mem.Allocator.Error!AttrArgValue {
+        return switch (self) {
+            .aggregate_vals => |src_elems| blk: {
+                if (src_elems.len == 0) break :blk .{ .aggregate_vals = &.{} };
+                const out_elems = try allocator.alloc(AttrArgValue, src_elems.len);
+                var cloned_count: usize = 0;
+                errdefer {
+                    for (out_elems[0..cloned_count]) |item| item.deinit(allocator);
+                    allocator.free(out_elems);
+                }
+                for (src_elems, 0..) |elem, i| {
+                    out_elems[i] = try elem.cloneAlloc(allocator);
+                    cloned_count = i + 1;
+                }
+                break :blk .{ .aggregate_vals = out_elems };
+            },
+            else => self,
+        };
+    }
 };
 
 /// Single validated field argument on an `@attribute_schema` attribute application.
@@ -1078,6 +1111,37 @@ pub const AttrFieldInit = struct {
     /// Evaluated compile-time constant argument value.
     value: AttrArgValue,
 };
+
+/// Frees all nested `AttrArgValue` slices inside `fields` and then frees `fields` itself.
+pub fn freeAttrFieldInits(allocator: std.mem.Allocator, fields: []const AttrFieldInit) void {
+    for (fields) |fld| {
+        fld.value.deinit(allocator);
+    }
+    if (fields.len > 0) allocator.free(fields);
+}
+
+/// Deep-clones a slice of `AttrFieldInit` (including nested `aggregate_vals`) onto `allocator`.
+pub fn cloneAttrFieldInitsAlloc(
+    allocator: std.mem.Allocator,
+    fields: []const AttrFieldInit,
+) std.mem.Allocator.Error![]AttrFieldInit {
+    if (fields.len == 0) return &.{};
+    const out = try allocator.alloc(AttrFieldInit, fields.len);
+    var cloned_count: usize = 0;
+    errdefer {
+        for (out[0..cloned_count]) |item| item.value.deinit(allocator);
+        allocator.free(out);
+    }
+    for (fields, 0..) |src_fld, i| {
+        out[i] = .{
+            .field_name = src_fld.field_name,
+            .field_ordinal = src_fld.field_ordinal,
+            .value = try src_fld.value.cloneAlloc(allocator),
+        };
+        cloned_count = i + 1;
+    }
+    return out;
+}
 
 /// Validated user-defined `@attribute_schema` instance attached to a declaration, field, or variant.
 pub const AttrInstance = struct {
@@ -1562,7 +1626,7 @@ pub const BodySemanticSideTables = struct {
         self.fix_inline_nodes.deinit(self.allocator);
         if (self.allowed_spans.len > 0) self.allocator.free(self.allowed_spans);
         for (self.attr_instances) |attr_inst| {
-            if (attr_inst.fields.len > 0) self.allocator.free(attr_inst.fields);
+            freeAttrFieldInits(self.allocator, attr_inst.fields);
         }
         if (self.attr_instances.len > 0) self.allocator.free(self.attr_instances);
         var target_st_iter = self.impl_target_tables.valueIterator();
@@ -1649,6 +1713,25 @@ pub const BodySemanticSideTables = struct {
         }
         if (self.binder_tokens.len > 0) {
             out_ptr.binder_tokens = try allocator.dupe(BinderTokenBinding, self.binder_tokens);
+        }
+        if (self.attr_instances.len > 0) {
+            const cloned_attrs = try allocator.alloc(AttrInstance, self.attr_instances.len);
+            var attr_cloned: usize = 0;
+            errdefer {
+                for (cloned_attrs[0..attr_cloned]) |item| freeAttrFieldInits(allocator, item.fields);
+                allocator.free(cloned_attrs);
+            }
+            for (self.attr_instances, 0..) |src_attr, i| {
+                cloned_attrs[i] = .{
+                    .schema_type_id = src_attr.schema_type_id,
+                    .target_symbol = src_attr.target_symbol,
+                    .owner_def_id = src_attr.owner_def_id,
+                    .attr_span = src_attr.attr_span,
+                    .fields = try cloneAttrFieldInitsAlloc(allocator, src_attr.fields),
+                };
+                attr_cloned = i + 1;
+            }
+            out_ptr.attr_instances = cloned_attrs;
         }
         var target_st_iter = self.impl_target_tables.iterator();
         while (target_st_iter.next()) |entry| {
@@ -2002,7 +2085,7 @@ pub const IntrinsicKind = enum(u8) {
     sys_munmap = 66,
     /// `@sys_write(fd: i32, buf) -> isize` (`67`).
     sys_write = 67,
-    /// `@tls_alloc_state() -> *mut opaque` (`68`, 384-byte zeroed TLS allocator & harness state).
+    /// `@tls_alloc_state() -> *mut opaque` (`68`, 1024-byte zeroed TLS allocator & harness state).
     tls_alloc_state = 68,
     /// `@tls_scratch_ptr() -> *mut opaque` (`69`, 64-byte zeroed TLS `[Arena; 2]` scratch backing).
     tls_scratch_ptr = 69,
@@ -12343,7 +12426,7 @@ pub const TypeChecker = struct {
         self.stmt_var_sym_set.deinit(self.allocator);
         self.emitted_w0205_syms.deinit(self.allocator);
         for (self.attr_instances.items) |attr_inst| {
-            if (attr_inst.fields.len > 0) self.allocator.free(attr_inst.fields);
+            freeAttrFieldInits(self.allocator, attr_inst.fields);
         }
         self.attr_instances.deinit(self.allocator);
         self.active_bind_once_vars.deinit(self.allocator);
@@ -13323,14 +13406,14 @@ pub const TypeChecker = struct {
         var matching_attrs: std.ArrayListUnmanaged(AttrInstance) = .empty;
         errdefer {
             for (matching_attrs.items) |attr_item| {
-                if (attr_item.fields.len > 0) allocator.free(attr_item.fields);
+                freeAttrFieldInits(allocator, attr_item.fields);
             }
             matching_attrs.deinit(allocator);
         }
         for (self.attr_instances.items) |attr_inst| {
             if (def_id.isNone() or attr_inst.owner_def_id == def_id) {
-                const duped_fields = try allocator.dupe(AttrFieldInit, attr_inst.fields);
-                errdefer if (duped_fields.len > 0) allocator.free(duped_fields);
+                const duped_fields = try cloneAttrFieldInitsAlloc(allocator, attr_inst.fields);
+                errdefer freeAttrFieldInits(allocator, duped_fields);
                 try matching_attrs.append(allocator, .{
                     .schema_type_id = attr_inst.schema_type_id,
                     .target_symbol = attr_inst.target_symbol,
@@ -16740,7 +16823,7 @@ pub const TypeChecker = struct {
                     }
                     break :blk true;
                 },
-                .struct_ty, .enum_ty => blk: {
+                .struct_ty, .enum_ty, .bit_field_ty, .union_ty => blk: {
                     const nom_sym_idx = SymbolIndex.fromInt(target_node.rhs);
                     if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < self.sym_table.symbols.items.len) {
                         if (self.sym_table.getSymbol(nom_sym_idx).derive_mask.has_default) break :blk true;
@@ -17052,7 +17135,12 @@ pub const TypeChecker = struct {
         const schema_field_count = schema_fields.items.len;
 
         const supplied_values = try self.allocator.alloc(?AttrArgValue, schema_field_count);
-        defer if (supplied_values.len > 0) self.allocator.free(supplied_values);
+        defer {
+            for (supplied_values) |opt_val| {
+                if (opt_val) |val| val.deinit(self.allocator);
+            }
+            if (supplied_values.len > 0) self.allocator.free(supplied_values);
+        }
         @memset(supplied_values, null);
         var arg_cursor = name_leaf_pos + 1;
         var positional_idx: usize = 0;
@@ -17114,11 +17202,21 @@ pub const TypeChecker = struct {
         }
 
         var resolved_fields = try self.allocator.alloc(AttrFieldInit, schema_field_count);
-        errdefer if (resolved_fields.len > 0) self.allocator.free(resolved_fields);
+        var populated_fields: usize = 0;
+        errdefer {
+            for (resolved_fields[0..populated_fields]) |item| item.value.deinit(self.allocator);
+            if (resolved_fields.len > 0) self.allocator.free(resolved_fields);
+        }
 
         for (schema_fields.items, 0..) |field_sym_idx, i| {
             const field_sym = self.sym_table.getSymbol(field_sym_idx).*;
-            const val_opt = supplied_values[i] orelse try self.extractFieldDefaultAttrValue(field_sym);
+            var val_opt: ?AttrArgValue = null;
+            if (supplied_values[i]) |sup_val| {
+                val_opt = sup_val;
+                supplied_values[i] = null;
+            } else {
+                val_opt = try self.extractFieldDefaultAttrValue(field_sym);
+            }
             if (val_opt) |attr_val| {
                 resolved_fields[i] = .{
                     .field_name = field_sym.name,
@@ -17144,6 +17242,7 @@ pub const TypeChecker = struct {
                     .value = .none_opt,
                 };
             }
+            populated_fields = i + 1;
         }
 
         try self.attr_instances.append(self.allocator, .{
@@ -20211,7 +20310,9 @@ pub const TypeChecker = struct {
             } else {
                 _ = try self.checkExpr(expr_ast_id, expected_ty);
             }
-            supplied_values[slot_i] = try self.evalAttrArgValue(expr_ast_id, expected_ty);
+            const new_attr_val = try self.evalAttrArgValue(expr_ast_id, expected_ty);
+            if (supplied_values[slot_i]) |prev_val| prev_val.deinit(self.allocator);
+            supplied_values[slot_i] = new_attr_val;
         } else {
             _ = try self.synthExpr(expr_ast_id);
         }
@@ -20331,7 +20432,7 @@ pub const TypeChecker = struct {
         return try self.evalAttrArgValue(default_ast, field_sym.type_id);
     }
 
-    /// Evaluates a typechecked attribute argument AST node into a scalar `AttrArgValue`.
+    /// Evaluates a typechecked attribute argument AST node into a scalar or aggregate `AttrArgValue`.
     fn evalAttrArgValue(self: *TypeChecker, expr_id: NodeIndex, expected_ty: TypeId) !AttrArgValue {
         if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return .none_opt;
         const expr_node = self.ast_arena.getNode(expr_id);
@@ -20430,14 +20531,102 @@ pub const TypeChecker = struct {
                 }
                 return .none_opt;
             },
+            .array_lit => {
+                const elem_nodes = self.getNodeExtraSlice(expr_id, false);
+                var container_ty = self.pool.unwrapUnderlyingType(expected_ty);
+                var container_node = self.pool.getNode(container_ty);
+                if (container_node.tag == .ref_ty or container_node.tag == .mut_ref_ty) {
+                    container_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(container_node.lhs));
+                    container_node = self.pool.getNode(container_ty);
+                }
+                const elem_ty: TypeId = switch (container_node.tag) {
+                    .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty => TypeId.fromInt(container_node.lhs),
+                    else => .err_ty,
+                };
+                if (elem_nodes.len == 2 and hasShallowSemicolonInArrayCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(expr_id),
+                )) {
+                    const count_i128 = (try self.evalConstIntExpr(NodeIndex.fromInt(elem_nodes[1]), false)) orelse 0;
+                    const rep_len: usize = if (count_i128 > 0 and count_i128 <= 4096) @intCast(count_i128) else 0;
+                    if (rep_len == 0) return .{ .aggregate_vals = &.{} };
+                    const single_val = try self.evalAttrArgValue(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
+                    defer single_val.deinit(self.allocator);
+                    const out_vals = try self.allocator.alloc(AttrArgValue, rep_len);
+                    var built_n: usize = 0;
+                    errdefer {
+                        for (out_vals[0..built_n]) |item| item.deinit(self.allocator);
+                        self.allocator.free(out_vals);
+                    }
+                    for (0..rep_len) |idx| {
+                        out_vals[idx] = try single_val.cloneAlloc(self.allocator);
+                        built_n = idx + 1;
+                    }
+                    return .{ .aggregate_vals = out_vals };
+                }
+                if (elem_nodes.len == 0) return .{ .aggregate_vals = &.{} };
+                const out_vals = try self.allocator.alloc(AttrArgValue, elem_nodes.len);
+                var built_n: usize = 0;
+                errdefer {
+                    for (out_vals[0..built_n]) |item| item.deinit(self.allocator);
+                    self.allocator.free(out_vals);
+                }
+                for (elem_nodes, 0..) |raw_elem, idx| {
+                    out_vals[idx] = try self.evalAttrArgValue(NodeIndex.fromInt(raw_elem), elem_ty);
+                    built_n = idx + 1;
+                }
+                return .{ .aggregate_vals = out_vals };
+            },
+            .tuple_lit => {
+                const elem_nodes = self.getNodeExtraSlice(expr_id, false);
+                if (elem_nodes.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(expr_id),
+                )) {
+                    return self.evalAttrArgValue(NodeIndex.fromInt(elem_nodes[0]), expected_ty);
+                }
+                if (elem_nodes.len == 0) return .{ .aggregate_vals = &.{} };
+                const unwrapped_exp = self.pool.unwrapUnderlyingType(expected_ty);
+                const tup_elems: []const u32 = if (self.pool.getTag(unwrapped_exp) == .tuple_ty)
+                    self.pool.getTupleElements(unwrapped_exp)
+                else
+                    &.{};
+                const out_vals = try self.allocator.alloc(AttrArgValue, elem_nodes.len);
+                var built_n: usize = 0;
+                errdefer {
+                    for (out_vals[0..built_n]) |item| item.deinit(self.allocator);
+                    self.allocator.free(out_vals);
+                }
+                for (elem_nodes, 0..) |raw_elem, idx| {
+                    const sub_ty = if (idx < tup_elems.len) TypeId.fromInt(tup_elems[idx]) else .err_ty;
+                    out_vals[idx] = try self.evalAttrArgValue(NodeIndex.fromInt(raw_elem), sub_ty);
+                    built_n = idx + 1;
+                }
+                return .{ .aggregate_vals = out_vals };
+            },
             .unary_expr => {
-                if (!expr_node.main_token.isNone() and
-                    self.token_buffer.getToken(expr_node.main_token).kind == .minus and
-                    expr_node.lhs.tag == .node)
-                {
-                    const inner_val = try self.evalAttrArgValue(NodeIndex.fromInt(expr_node.lhs.payload), expected_ty);
-                    if (inner_val == .float_val) {
-                        return .{ .float_val = -inner_val.float_val };
+                if (!expr_node.main_token.isNone() and expr_node.lhs.tag == .node) {
+                    const op_kind = self.token_buffer.getToken(expr_node.main_token).kind;
+                    if (op_kind == .amp) {
+                        const unwrapped_exp = self.pool.unwrapUnderlyingType(expected_ty);
+                        const exp_node = self.pool.getNode(unwrapped_exp);
+                        const inner_exp_ty = if (exp_node.tag == .ref_ty or exp_node.tag == .mut_ref_ty)
+                            TypeId.fromInt(exp_node.lhs)
+                        else
+                            expected_ty;
+                        return self.evalAttrArgValue(NodeIndex.fromInt(expr_node.lhs.payload), inner_exp_ty);
+                    }
+                    if (op_kind == .kw_comptime) {
+                        return self.evalAttrArgValue(NodeIndex.fromInt(expr_node.lhs.payload), expected_ty);
+                    }
+                    if (op_kind == .minus) {
+                        const inner_val = try self.evalAttrArgValue(NodeIndex.fromInt(expr_node.lhs.payload), expected_ty);
+                        if (inner_val == .float_val) {
+                            return .{ .float_val = -inner_val.float_val };
+                        }
+                        inner_val.deinit(self.allocator);
                     }
                 }
                 if (try self.evalConstIntExpr(expr_id, false)) |int_val| {
@@ -40582,6 +40771,39 @@ pub const TypeChecker = struct {
         }
     }
 
+    /// Unwraps `cx/ansi.Styled[T]` and `cx/ansi.Hyperlink[T]` formatting wrappers (plus `&`/`&mut` when `verb != .pointer`).
+    fn unwrapTransparentFmtSpecWrapper(self: *const TypeChecker, start_ty: TypeId, allow_peel_ref: bool) TypeId {
+        var cur_ty = self.pool.unwrapRefinementBase(start_ty);
+        var hops: u8 = 0;
+        while (hops < 8 and !cur_ty.isError() and !cur_ty.isPrimitiveOrSentinel()) : (hops += 1) {
+            const node = self.pool.getNode(cur_ty);
+            if (allow_peel_ref and (node.tag == .ref_ty or node.tag == .mut_ref_ty) and
+                !self.pool.isSliceRefType(cur_ty) and !self.pool.isDynTraitPointee(cur_ty))
+            {
+                cur_ty = self.pool.unwrapRefinementBase(TypeId.fromInt(node.lhs));
+                continue;
+            }
+            if (node.tag == .struct_ty) {
+                const sym_idx = SymbolIndex.fromInt(node.rhs);
+                if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const st_sym = self.sym_table.getSymbol(sym_idx).*;
+                    if (self.sym_table.getFilePackageId(st_sym.decl_span.file_id) == .std_core and
+                        (std.mem.eql(u8, st_sym.name_text, "Styled") or
+                            std.mem.eql(u8, st_sym.name_text, "Hyperlink")))
+                    {
+                        const targs = self.pool.getGenericTypeArgs(cur_ty);
+                        if (targs.len == 1) {
+                            cur_ty = self.pool.unwrapRefinementBase(TypeId.fromInt(targs[0]));
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        return cur_ty;
+    }
+
     /// Validates `fmt_spec` presentation verb and flags against `hole_ty` (`SE-12`, `E0431`).
     fn validateFormatSpecAgainstType(
         self: *TypeChecker,
@@ -40590,9 +40812,11 @@ pub const TypeChecker = struct {
         fmt_spec: lexer.FmtSpec,
     ) !void {
         const verb = fmt_spec.extractTypeCode();
+        const inner_fmt_ty = self.unwrapTransparentFmtSpecWrapper(hole_ty, verb != .pointer);
+        const secret_check_ty = if (self.pool.getFlags(hole_ty).is_secret) hole_ty else inner_fmt_ty;
 
         // [1] `@secret` values cannot be formatted with `Display` or raw numeric verbs (`E0431`):
-        if (self.pool.getFlags(hole_ty).is_secret) {
+        if (self.pool.getFlags(secret_check_ty).is_secret) {
             if (verb != .debug) {
                 try self.emitDiagnosticSimple(
                     .e0431_invalid_format_specifier,
@@ -40605,7 +40829,7 @@ pub const TypeChecker = struct {
             const debug_idx = try self.lookupAndEnsureTraitByName("Debug");
             if (!debug_idx.isNone()) {
                 const debug_ty = self.sym_table.getSymbol(debug_idx).type_id;
-                if (!(try self.hasTraitImplementation(hole_ty, debug_ty, 0))) {
+                if (!(try self.hasTraitImplementation(secret_check_ty, debug_ty, 0))) {
                     try self.emitDiagnosticSimple(
                         .e0431_invalid_format_specifier,
                         hole_span,
@@ -40617,7 +40841,7 @@ pub const TypeChecker = struct {
             }
         }
 
-        const base_ty = self.pool.unwrapRefinementBase(hole_ty);
+        const base_ty = inner_fmt_ty;
         const base_node = self.pool.getNode(base_ty);
         switch (verb) {
             .lower_hex, .upper_hex, .binary, .octal => {
@@ -46014,6 +46238,39 @@ pub const TypeChecker = struct {
                         return .err_ty;
                     },
                     .not_found => {
+                        if (self.isStaticConstReceiverAst(recv_id)) {
+                            switch (self.sym_table.lookupInTargetScope(
+                                type_sym.target_scope,
+                                self.current_scope,
+                                member_sym_id,
+                                NamespaceMask.CONST_ONLY,
+                            )) {
+                                .found => |c_idx| {
+                                    self.sym_table.markTargetScopeSymbolUsed(self.current_scope, c_idx);
+                                    self.recordNodeSymbol(expr_id, c_idx);
+                                    try self.checkComptimeSymbolAccess(expr_id, c_idx);
+                                    const c_target = self.unwrapAliasSymbolIdx(c_idx);
+                                    if (self.sym_table.getSymbol(c_target).type_id.isError()) {
+                                        try self.ensureConstSymbolResolved(c_idx);
+                                    }
+                                    return self.substituteNominalMemberType(
+                                        recv_ty,
+                                        self.sym_table.getSymbol(c_target).type_id,
+                                    );
+                                },
+                                .private_error => |priv_idx| {
+                                    if (self.diagnostic_sink) |sink| {
+                                        try symbol_resolver.emitPrivateAccessDiagnostic(
+                                            sink,
+                                            self.sym_table.getSymbol(priv_idx),
+                                            member_span,
+                                        );
+                                    }
+                                    return .err_ty;
+                                },
+                                .not_found => {},
+                            }
+                        }
                         if (isContextType(self.pool, self.sym_table, recv_ty)) {
                             if (try self.resolveContextSeamFieldType(member_lexeme)) |ctx_field_ty| {
                                 return ctx_field_ty;
@@ -46023,7 +46280,7 @@ pub const TypeChecker = struct {
                             const suggestion = self.sym_table.suggestClosestInScope(
                                 type_sym.target_scope,
                                 member_lexeme,
-                                NamespaceMask.VALUE_ONLY,
+                                NamespaceMask.VALUE_OR_CONST,
                             );
                             try symbol_resolver.emitUnresolvedSymbolDiagnostic(
                                 sink,
@@ -46050,6 +46307,14 @@ pub const TypeChecker = struct {
             }
         }
         return .err_ty;
+    }
+
+    /// Returns `true` when `node_id` denotes a resolved `const` value expression (e.g., `S.BR`, `S.BG.BR`).
+    fn isStaticConstReceiverAst(self: *const TypeChecker, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.node_symbols.len) return false;
+        const sym_idx = self.unwrapAliasSymbolIdx(self.node_symbols[node_id.asInt()]);
+        if (sym_idx.isNone() or sym_idx.asInt() >= self.sym_table.countSymbols()) return false;
+        return self.sym_table.getSymbol(sym_idx).kind == .const_sym;
     }
 
     /// Returns `true` if `raw_fn_sym_idx` declares an explicit leading `self` parameter.
@@ -47296,7 +47561,10 @@ pub const TypeChecker = struct {
                     )) {
                         .found => |raw_call_idx| {
                             const call_idx = self.unwrapAliasSymbolIdx(raw_call_idx);
-                            if (!call_idx.isNone() and self.sym_table.getSymbol(call_idx).kind == .fn_sym) {
+                            if (!call_idx.isNone() and
+                                (self.sym_table.getSymbol(call_idx).kind == .fn_sym or
+                                    self.sym_table.getSymbol(call_idx).flags.is_overload))
+                            {
                                 self.sym_table.markTargetScopeSymbolUsed(self.current_scope, raw_call_idx);
                                 self.recordNodeSymbol(expr_id, call_idx);
                                 try self.checkComptimeSymbolAccess(expr_id, call_idx);
@@ -53156,6 +53424,77 @@ pub const TypeChecker = struct {
             )) {
                 .found => |m_idx| {
                     const m_sym_v = self.sym_table.getSymbol(m_idx).*;
+                    if (m_sym_v.kind == .field_sym) {
+                        const field_ty = try self.substituteNominalMemberType(eff_unwrapped_recv, m_sym_v.type_id);
+                        const field_base = self.pool.unwrapUnderlyingType(
+                            self.unwrapRefType(self.pool.unwrapUnderlyingType(field_ty)),
+                        );
+                        const field_base_node = self.pool.getNode(field_base);
+                        if (field_base_node.tag == .struct_ty or field_base_node.tag == .enum_ty or
+                            field_base_node.tag == .bit_field_ty)
+                        {
+                            const field_nom = self.sym_table.getSymbol(SymbolIndex.fromInt(field_base_node.rhs)).*;
+                            if (!field_nom.target_scope.isNone()) {
+                                if (self.interner.lookup("call")) |call_method_id| {
+                                    switch (self.sym_table.lookupInTargetScope(
+                                        field_nom.target_scope,
+                                        self.current_scope,
+                                        call_method_id,
+                                        NamespaceMask.VALUE_ONLY,
+                                    )) {
+                                        .found => |raw_call_idx| {
+                                            const call_idx = self.unwrapAliasSymbolIdx(raw_call_idx);
+                                            if (!call_idx.isNone() and
+                                                (self.sym_table.getSymbol(call_idx).kind == .fn_sym or
+                                                    self.sym_table.getSymbol(call_idx).flags.is_overload))
+                                            {
+                                                self.sym_table.markTargetScopeSymbolUsed(self.current_scope, m_idx);
+                                                self.sym_table.markTargetScopeSymbolUsed(self.current_scope, raw_call_idx);
+                                                self.recordNodeSymbol(expr_id, call_idx);
+                                                try self.checkComptimeSymbolAccess(expr_id, call_idx);
+                                                const call_sym = self.sym_table.getSymbol(call_idx).*;
+                                                if (call_sym.flags.is_overload) {
+                                                    if (self.sym_table.getOverloadSet(
+                                                        field_nom.target_scope,
+                                                        call_method_id,
+                                                    )) |ov_set| {
+                                                        if (ov_set.members.items.len > 0) {
+                                                            return self.resolveAndCheckMemberOverloadCall(
+                                                                expr_id,
+                                                                field_base,
+                                                                recv_id,
+                                                                ov_set.members.items,
+                                                                explicit_type_args,
+                                                                args,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                try self.resolveFnSignatureSymbol(call_idx);
+                                                const subst_call_ty = try self.substituteNominalMemberType(
+                                                    field_base,
+                                                    self.sym_table.getSymbol(call_idx).type_id,
+                                                );
+                                                const saved_supp_nom = self.is_suppressing_nominal_owner_tps;
+                                                self.is_suppressing_nominal_owner_tps =
+                                                    self.pool.getGenericTypeArgs(field_base).len > 0;
+                                                defer self.is_suppressing_nominal_owner_tps = saved_supp_nom;
+                                                return self.checkCallArgumentsAgainstFn(
+                                                    expr_id,
+                                                    subst_call_ty,
+                                                    call_idx,
+                                                    if (self.hasExplicitSelfParam(call_idx)) recv_id else null,
+                                                    explicit_type_args,
+                                                    args,
+                                                );
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (m_sym_v.flags.is_overload) {
                         if (self.sym_table.getOverloadSet(lookup_owner_scope, method_sym_id)) |ov_set| {
                             if (ov_set.members.items.len > 0) {

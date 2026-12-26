@@ -41,6 +41,7 @@ use ../async.{SimCqe, SimReactor};
 use ../col.Vec;
 use ../env.{SimEnvKvPair, SimEnvPayload, SimEnvSlice, SimEnvSubOp};
 use ../fs.Metadata;
+use ../io.stdio_reset_live_frame_for_sim;
 use ../mem.{
     AllocStats,
     configure_sim_fault_allocator,
@@ -84,11 +85,11 @@ pub enum OomMode: u8 {
     Off = 2,
 }
 
-/| Seeded configuration controlling `sim.run_with_seed` (`STD-04` §3.5).
-@derive(Copy, Equatable, Clone, Debug)
+/| Seeded configuration controlling `sim.run` (`STD-04` §3.5).
+@derive(Copy, Equatable, Clone, Debug, Default)
 pub struct SimConfig {
     /| Master 64-bit seed expanded via `SplitMix64` into `SimPrng` (`Xoshiro256**`).
-    pub seed: u64,
+    pub seed: u64 = 0x9E37_79B9_7F4A_7C15_u64,
     /| Task scheduling discipline (`Pct` by default).
     pub schedule_mode: ScheduleMode = .Pct,
     /| Bug-depth parameter `d` (`1..=4`) for Burckhardt PCT (`2` by default).
@@ -110,7 +111,7 @@ pub struct SimPrng {
     pub draw_count: u64 = 0,
 }
 
-/| Structured invariant failure surfaced by `sim.run_with_seed` (`STD-04` §3.5).
+/| Structured invariant failure surfaced by `sim.run` (`STD-04` §3.5).
 @derive(Equatable, Clone, Debug)
 pub enum SimViolation {
     /| User assertion or panic triggered during simulation.
@@ -402,7 +403,7 @@ fn rotl64(val: u64, shift: u32, /): u64 {
     return (val << lo_s) | (val >> hi_s);
 }
 
-/| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `run_with_seed`).
+/| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `sim.run`).
 @std_cap_boundary(clears: [unsafe_op])
 fn active_sim_world_ptr(): *mut SimWorld {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
@@ -705,6 +706,7 @@ fn execute_single_sim_pass(
         on_alloc_event: .Some(sim_alloc_event_cb),
     );
     let sim_rng_seed: u64 = if cfg.seed == 0_u64 => 0x9E37_79B9_7F4A_7C15_u64 else cfg.seed;
+    defer stdio_reset_live_frame_for_sim();
     with context.rng_seed = sim_rng_seed {
         with context.reactor = world.as_reactor() {
             with context.reactor_ctx = world.as_reactor_ctx() {
@@ -2256,7 +2258,7 @@ pub fn partition_net_oneway(from_port: u16, to_port: u16, blocked: bool, /) {
     );
 }
 
-/| Borrows the currently active `SimWorld` mutably when called inside `sim.run_with_seed`.
+/| Borrows the currently active `SimWorld` mutably when called inside `sim.run`.
 @std_cap_boundary(clears: [unsafe_op])
 pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
@@ -2270,19 +2272,19 @@ pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
 }
 
 /| Runs `body` inside `SimWorld` with determinism replay and `0..N_alloc` countdown OOM verification.
-pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation {
-    let sentinel_no_prob: u64 = if cfg.oom_mode == .SwarmProbabilistic => u64.MAX
+pub fn run(body: ||, /, *, config: SimConfig = SimConfig { .. }): u64!SimViolation {
+    let sentinel_no_prob: u64 = if config.oom_mode == .SwarmProbabilistic => u64.MAX
         else u64.MAX -% 1_u64;
     let (cal_digest, total_allocs, cal_prefixes) = execute_single_sim_pass(
-        cfg,
+        config,
         sentinel_no_prob,
         &[],
         body,
     )?;
 
-    if cfg.check_determinism and cfg.oom_mode != .SwarmProbabilistic {
+    if config.check_determinism and config.oom_mode != .SwarmProbabilistic {
         let (replay_digest, _, _) = execute_single_sim_pass(
-            cfg,
+            config,
             sentinel_no_prob,
             cal_prefixes.as_slice(),
             body,
@@ -2298,11 +2300,11 @@ pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation {
         }
     }
 
-    if cfg.oom_mode == .ExhaustiveCountdown {
+    if config.oom_mode == .ExhaustiveCountdown {
         let max_sweep: u64 = if total_allocs > 2_048_u64 => 2_048_u64 else total_allocs;
         var fail_i: u64 = 0;
         while fail_i < max_sweep {
-            _ = execute_single_sim_pass(cfg, fail_i, cal_prefixes.as_slice(), body)?;
+            _ = execute_single_sim_pass(config, fail_i, cal_prefixes.as_slice(), body)?;
             fail_i += 1_u64;
         }
     }

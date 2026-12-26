@@ -1477,7 +1477,7 @@ const COREX_DOC_FENCE_LANG_SET = std.StaticStringMap(void).initComptime(.{
     .{ "cx", {} },
 });
 
-/// Canonical 53-file `core/` + `stdlib/cx/` disk relative paths for `Phase 11.4a` (`1 File == 1 Module`).
+/// Canonical 55-file `core/` + `stdlib/cx/` disk relative paths for `Phase 11.4e` (`1 File == 1 Module`).
 const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
     "core/lib.cx",
     "core/async.cx",
@@ -1494,11 +1494,13 @@ const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
     "core/sys/wasi.cx",
     "core/sys/windows.cx",
     "stdlib/cx/lib.cx",
+    "stdlib/cx/ansi.cx",
     "stdlib/cx/async.cx",
     "stdlib/cx/bench.cx",
     "stdlib/cx/cli.cx",
     "stdlib/cx/cli/glyphs.cx",
     "stdlib/cx/col.cx",
+    "stdlib/cx/color.cx",
     "stdlib/cx/crypto.cx",
     "stdlib/cx/crypto/aes128_gcm.cx",
     "stdlib/cx/crypto/blake3.cx",
@@ -1551,12 +1553,14 @@ const STD_CORE_MODULE_PATH_SET = std.StaticStringMap(void).initComptime(.{
     .{ "core/sys/wasi", {} },
     .{ "core/sys/windows", {} },
     .{ "cx", {} },
+    .{ "cx/ansi", {} },
     .{ "cx/async", {} },
     .{ "cx/bench", {} },
     .{ "cx/cli", {} },
     .{ "cx/cli/glyphs", {} },
     .{ "cx/col", {} },
     .{ "cx/collections", {} },
+    .{ "cx/color", {} },
     .{ "cx/crypto", {} },
     .{ "cx/crypto/aes128_gcm", {} },
     .{ "cx/crypto/blake3", {} },

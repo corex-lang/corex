@@ -7,7 +7,8 @@
 /# Statistical evaluation (`compute_mad_stats`), sparkline rendering (`format_sparkline`), and
 /# steady-state batch loops execute with zero heap allocations (`@no_alloc @no_panic`).
 
-use ./cli.{ColumnSpec, TermCaps, render_box_table};
+use ./ansi.TermCaps;
+use ./cli.{ColumnSpec, render_box_table};
 use ./cli/glyphs;
 use ./col.{Vec, sort_unstable_by};
 use ./env.get_var_buf;
@@ -191,7 +192,7 @@ struct SuiteRecord {
     stats: BenchStats = BenchStats { .. },
 }
 
-/| Lazily mapped `64 KiB` suite accumulator page pointed to by `@tls_alloc_state()` word `47`.
+/| Lazily mapped `64 KiB` suite accumulator page pointed to by `@tls_alloc_state()` word `48`.
 @repr(C, align: 16)
 struct BenchSuiteSlab {
     /| Canary magic tag `BENCH_SLAB_MAGIC` validating active suite state.
@@ -294,8 +295,8 @@ const IGNORED_DIR_GITIGNORE_TEXT: str = "# Automatically created by CoreX.\n*\n"
 /| Standard Bryan Ford `CACHEDIR.TAG` marker written into CoreX-created `target/` and `.corex/` roots.
 const CACHEDIR_TAG_TEXT: str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by CoreX.\n";
 
-/| Byte offset (`376`, word `47`) at the tail of `384 B` `@tls_alloc_state()` holding `*mut BenchSuiteSlab`.
-const BENCH_TLS_SLAB_PTR_OFFSET: usize = 376;
+/| Byte offset (`384`, word `48`) inside `1024 B` `@tls_alloc_state()` holding `*mut BenchSuiteSlab`.
+const BENCH_TLS_SLAB_PTR_OFFSET: usize = 384;
 
 /| `64 KiB` virtual page allocation size for `BenchSuiteSlab`.
 const BENCH_SUITE_PAGE_BYTES: usize = 65_536;
@@ -1586,7 +1587,7 @@ pub fn save_baseline_atomic(
     let dst_path: str = build_baseline_file_path(dir, baseline.name.as_str(), &mut dst_buf)?;
     create_dir_all(dir)?;
     ensure_ignored_baseline_root(dir);
-    let pretty_json: String = json.to_string_pretty(baseline)?;
+    let pretty_json: String = json.to_string(baseline, pretty: true)?;
     write_atomic(dst_path, pretty_json.as_str().as_bytes())?;
     return .Ok(());
 }
@@ -1628,7 +1629,7 @@ pub fn render_bench_summary(
     results: &[(str, BenchStats)],
     /,
     *,
-    caps: TermCaps = TermCaps.default(),
+    caps: TermCaps = TermCaps { .. },
     sparklines: &[str] = EMPTY_SPARKLINES,
     baseline: (&BenchBaseline)? = .None,
 ): unit!IoError {
@@ -1941,11 +1942,11 @@ comptime {
     );
     @compile_assert(
         352_usize <= BENCH_TLS_SLAB_PTR_OFFSET,
-        "cx.test TLS slot (344..352) must not overlap cx.bench TLS word 47 (offset 376..384)",
+        "cx.test TLS slot (344..352) must not overlap cx.bench TLS word 48 (offset 384..392)",
     );
     @compile_assert(
-        BENCH_TLS_SLAB_PTR_OFFSET + @size_of[*mut BenchSuiteSlab]() <= 384_usize,
-        "cx.bench TLS pointer slot must fit within 384-byte @tls_alloc_state()",
+        BENCH_TLS_SLAB_PTR_OFFSET + @size_of[*mut BenchSuiteSlab]() <= 1_024_usize,
+        "cx.bench TLS pointer slot must fit within 1024-byte @tls_alloc_state()",
     );
     @compile_assert(
         @size_of[BenchSuiteSlab]() <= BENCH_SUITE_PAGE_BYTES,

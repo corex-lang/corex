@@ -4676,7 +4676,155 @@ fn enqueueDropGlueGenericWorkItems(
     }
 }
 
-/// Enqueues all reachable generic `.call`, `async_future_make`, and `AutoDrop` sites inside `body` onto `worklist`.
+/// Recursively enqueues generic `Display.fmt` and `Debug.fmt_debug` templates reachable from `raw_fmt_ty` onto `worklist`.
+fn enqueueFmtGlueGenericWorkItems(
+    allocator: std.mem.Allocator,
+    raw_fmt_ty: TypeId,
+    caller_idx: usize,
+    depth: u32,
+    type_depth: u32,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    tmpl_map: *const BodyDefMap,
+    seen_fmt_types: ?*std.AutoHashMapUnmanaged(u32, void),
+    worklist: *std.ArrayListUnmanaged(MonoWorkItem),
+) anyerror!void {
+    if (type_depth >= 16) return;
+    const ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    if (ty.isError() or ty.isPrimitiveOrSentinel() or hasGenericVarsInType(pool, ty)) return;
+    if (seen_fmt_types) |seen_map| {
+        const gop = try seen_map.getOrPut(allocator, ty.toU32());
+        if (gop.found_existing) return;
+    }
+    const node = pool.getNode(ty);
+    switch (node.tag) {
+        .ref_ty,
+        .mut_ref_ty,
+        .raw_ptr_ty,
+        .slice_ty,
+        .array_ty,
+        .soa_array_ty,
+        .soa_vec_ty,
+        .optional_ty,
+        => {
+            try enqueueFmtGlueGenericWorkItems(
+                allocator,
+                TypeId.fromInt(node.lhs),
+                caller_idx,
+                depth,
+                type_depth + 1,
+                pool,
+                sym_table,
+                tmpl_map,
+                seen_fmt_types,
+                worklist,
+            );
+        },
+        .result_ty => {
+            try enqueueFmtGlueGenericWorkItems(
+                allocator,
+                TypeId.fromInt(node.lhs),
+                caller_idx,
+                depth,
+                type_depth + 1,
+                pool,
+                sym_table,
+                tmpl_map,
+                seen_fmt_types,
+                worklist,
+            );
+            try enqueueFmtGlueGenericWorkItems(
+                allocator,
+                TypeId.fromInt(node.rhs),
+                caller_idx,
+                depth,
+                type_depth + 1,
+                pool,
+                sym_table,
+                tmpl_map,
+                seen_fmt_types,
+                worklist,
+            );
+        },
+        .tuple_ty => {
+            for (pool.getTupleElements(ty)) |elem_raw| {
+                try enqueueFmtGlueGenericWorkItems(
+                    allocator,
+                    TypeId.fromInt(elem_raw),
+                    caller_idx,
+                    depth,
+                    type_depth + 1,
+                    pool,
+                    sym_table,
+                    tmpl_map,
+                    seen_fmt_types,
+                    worklist,
+                );
+            }
+        },
+        .struct_ty, .enum_ty, .union_ty => {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return;
+            const nom_sym = sym_table.getSymbol(sym_idx).*;
+            if (nom_sym.target_scope.isNone()) return;
+            if (pool.getGenericTypeArgs(ty).len > 0) {
+                for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind == .fn_sym and
+                        (std.mem.eql(u8, mem_sym.name_text, "fmt") or
+                            (std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived)))
+                    {
+                        if (tmpl_map.lookup(mem_sym.def_id, mem_idx, sym_table)) |tmpl_idx| {
+                            try worklist.append(allocator, .{
+                                .caller_idx = caller_idx,
+                                .call_idx = tmpl_idx,
+                                .depth = depth,
+                                .is_drop_glue = true,
+                                .drop_ty = ty,
+                            });
+                        }
+                    }
+                }
+            }
+            const subst = type_system.NominalTypeSubst.init(pool, sym_table, ty);
+            for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if ((node.tag == .struct_ty or node.tag == .union_ty) and mem_sym.kind == .field_sym) {
+                    try enqueueFmtGlueGenericWorkItems(
+                        allocator,
+                        subst.lookupExisting(pool, mem_sym.type_id),
+                        caller_idx,
+                        depth,
+                        type_depth + 1,
+                        pool,
+                        sym_table,
+                        tmpl_map,
+                        seen_fmt_types,
+                        worklist,
+                    );
+                } else if (node.tag == .enum_ty and mem_sym.kind == .enum_variant_sym and
+                    !mem_sym.type_id.isNone() and mem_sym.type_id != .unit_ty)
+                {
+                    try enqueueFmtGlueGenericWorkItems(
+                        allocator,
+                        subst.lookupExisting(pool, mem_sym.type_id),
+                        caller_idx,
+                        depth,
+                        type_depth + 1,
+                        pool,
+                        sym_table,
+                        tmpl_map,
+                        seen_fmt_types,
+                        worklist,
+                    );
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+/// Enqueues all reachable generic `.call`, `async_future_make`, `fmt_args_make`, and `AutoDrop` sites inside `body`.
 fn enqueueBodyGenericWorkItems(
     allocator: std.mem.Allocator,
     body: *const MirBody,
@@ -4686,6 +4834,7 @@ fn enqueueBodyGenericWorkItems(
     tmpl_map: *const BodyDefMap,
     sym_table: *const SymbolTable,
     seen_drop_types: ?*std.AutoHashMapUnmanaged(u32, void),
+    seen_fmt_types: ?*std.AutoHashMapUnmanaged(u32, void),
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
 ) !void {
     for (body.blocks.items, 0..) |bb_rec, bb_i| {
@@ -4700,6 +4849,40 @@ fn enqueueBodyGenericWorkItems(
                 continue;
             }
             const inst = body.getInst(inst_vid);
+            if (inst.op == .aggregate_make) {
+                const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
+                if (agg_kind == .fmt_args_make and
+                    inst.operands.rhs >= 1 and
+                    inst.operands.lhs + inst.operands.rhs <= body.extra_args.items.len)
+                {
+                    const words = body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+                    const plen_inst = body.getInst(MirValueId.fromInt(words[0]));
+                    if (plen_inst.op == .const_scalar and plen_inst.operands.lhs < body.consts.items.len) {
+                        if (constToI128(body.consts.items[plen_inst.operands.lhs])) |raw_plen| {
+                            if (raw_plen >= 0 and raw_plen <= words.len - 1) {
+                                const piece_count: usize = @intCast(raw_plen);
+                                const hole_count: usize = (words.len - 1 - piece_count) / 3;
+                                for (0..hole_count) |hole_j| {
+                                    const hole_ref_vid = MirValueId.fromInt(words[1 + piece_count + hole_j * 3]);
+                                    try enqueueFmtGlueGenericWorkItems(
+                                        allocator,
+                                        body.getInst(hole_ref_vid).type_id,
+                                        caller_idx,
+                                        depth,
+                                        0,
+                                        pool,
+                                        sym_table,
+                                        tmpl_map,
+                                        seen_fmt_types,
+                                        worklist,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if (inst.op != .intrinsic_op) continue;
             const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
             if (ikind == .drop_in_place or ikind == .drop_if_live) {
@@ -5398,6 +5581,7 @@ fn specializeClosureTemplateRecursive(
     concrete_map: *BodyDefMap,
     dedup_entries: *std.ArrayListUnmanaged(MonoDedupEntry),
     seen_drop_types: *std.AutoHashMapUnmanaged(u32, void),
+    seen_fmt_types: *std.AutoHashMapUnmanaged(u32, void),
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
     subst: *const std.AutoHashMapUnmanaged(u32, TypeId),
     ordered_vars: []const u32,
@@ -5478,6 +5662,7 @@ fn specializeClosureTemplateRecursive(
                         concrete_map,
                         dedup_entries,
                         seen_drop_types,
+                        seen_fmt_types,
                         worklist,
                         subst,
                         ordered_vars,
@@ -5663,6 +5848,7 @@ fn specializeClosureTemplateRecursive(
             config,
             sink,
             seen_drop_types,
+            seen_fmt_types,
             worklist,
             depth + 1,
         );
@@ -5740,6 +5926,7 @@ fn specializeClosureTemplateRecursive(
         tmpl_map,
         sym_table,
         seen_drop_types,
+        seen_fmt_types,
         worklist,
     );
     return spec_def;
@@ -5797,6 +5984,163 @@ fn collectCanonicalTemplateTypeArgs(
     }
 }
 
+/// Pulls cross-definition `Display.fmt` and `Debug.fmt_debug` generic templates reachable from `raw_fmt_ty` into `templates`.
+fn ensureCrossDefFmtTemplatesLoadedForType(
+    allocator: std.mem.Allocator,
+    db: *query_db.CompilerDb,
+    raw_fmt_ty: TypeId,
+    type_depth: u32,
+    templates: *std.ArrayListUnmanaged(MirBody),
+    tmpl_map: *BodyDefMap,
+    concrete_map: *const BodyDefMap,
+    pool: *InternPool,
+    sym_table: *const SymbolTable,
+    config: MirOptConfig,
+) !void {
+    if (type_depth >= 16) return;
+    const ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    if (ty.isError() or ty.isPrimitiveOrSentinel() or hasGenericVarsInType(pool, ty)) return;
+    const node = pool.getNode(ty);
+    switch (node.tag) {
+        .ref_ty,
+        .mut_ref_ty,
+        .raw_ptr_ty,
+        .slice_ty,
+        .array_ty,
+        .soa_array_ty,
+        .soa_vec_ty,
+        .optional_ty,
+        => {
+            try ensureCrossDefFmtTemplatesLoadedForType(
+                allocator,
+                db,
+                TypeId.fromInt(node.lhs),
+                type_depth + 1,
+                templates,
+                tmpl_map,
+                concrete_map,
+                pool,
+                sym_table,
+                config,
+            );
+        },
+        .result_ty => {
+            try ensureCrossDefFmtTemplatesLoadedForType(
+                allocator,
+                db,
+                TypeId.fromInt(node.lhs),
+                type_depth + 1,
+                templates,
+                tmpl_map,
+                concrete_map,
+                pool,
+                sym_table,
+                config,
+            );
+            try ensureCrossDefFmtTemplatesLoadedForType(
+                allocator,
+                db,
+                TypeId.fromInt(node.rhs),
+                type_depth + 1,
+                templates,
+                tmpl_map,
+                concrete_map,
+                pool,
+                sym_table,
+                config,
+            );
+        },
+        .tuple_ty => {
+            for (pool.getTupleElements(ty)) |elem_raw| {
+                try ensureCrossDefFmtTemplatesLoadedForType(
+                    allocator,
+                    db,
+                    TypeId.fromInt(elem_raw),
+                    type_depth + 1,
+                    templates,
+                    tmpl_map,
+                    concrete_map,
+                    pool,
+                    sym_table,
+                    config,
+                );
+            }
+        },
+        .struct_ty, .enum_ty, .union_ty => {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return;
+            const nom_sym = sym_table.getSymbol(sym_idx).*;
+            if (nom_sym.target_scope.isNone()) return;
+            if (pool.getGenericTypeArgs(ty).len > 0) {
+                for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .fn_sym) continue;
+                    if (!std.mem.eql(u8, mem_sym.name_text, "fmt") and
+                        !(std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived))
+                    {
+                        continue;
+                    }
+                    if (tmpl_map.lookup(mem_sym.def_id, mem_idx, sym_table) != null) continue;
+                    if (concrete_map.lookup(mem_sym.def_id, mem_idx, sym_table) != null) continue;
+                    const owner_def = if (!mem_sym.owner_def_id.isNone()) mem_sym.owner_def_id else mem_sym.def_id;
+                    if (owner_def.isNone()) continue;
+                    const elab_bodies = db.getComptimeElaboratedMirBodies(owner_def) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Canceled => return error.Canceled,
+                        else => continue,
+                    };
+                    for (elab_bodies) |*src_b| {
+                        if (isComptimeOnlyBody(src_b, sym_table, config)) continue;
+                        if (tmpl_map.lookup(src_b.def_id, src_b.symbol_index, sym_table) != null) continue;
+                        if (concrete_map.lookup(src_b.def_id, src_b.symbol_index, sym_table) != null) continue;
+                        if (isGenericTemplateBody(src_b, pool, sym_table)) {
+                            var cloned_t = try src_b.clone(allocator);
+                            errdefer cloned_t.deinit();
+                            const t_idx = templates.items.len;
+                            try templates.append(allocator, cloned_t);
+                            try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx);
+                        }
+                    }
+                }
+            }
+            const subst = type_system.NominalTypeSubst.init(pool, sym_table, ty);
+            for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if ((node.tag == .struct_ty or node.tag == .union_ty) and mem_sym.kind == .field_sym) {
+                    try ensureCrossDefFmtTemplatesLoadedForType(
+                        allocator,
+                        db,
+                        subst.lookupExisting(pool, mem_sym.type_id),
+                        type_depth + 1,
+                        templates,
+                        tmpl_map,
+                        concrete_map,
+                        pool,
+                        sym_table,
+                        config,
+                    );
+                } else if (node.tag == .enum_ty and mem_sym.kind == .enum_variant_sym and
+                    !mem_sym.type_id.isNone() and mem_sym.type_id != .unit_ty)
+                {
+                    try ensureCrossDefFmtTemplatesLoadedForType(
+                        allocator,
+                        db,
+                        subst.lookupExisting(pool, mem_sym.type_id),
+                        type_depth + 1,
+                        templates,
+                        tmpl_map,
+                        concrete_map,
+                        pool,
+                        sym_table,
+                        config,
+                    );
+                }
+            }
+        },
+        else => {},
+    }
+}
+
 /// Pulls cross-definition generic templates (and concrete callees of reflective specializations) from `CompilerDb`
 /// into `templates` / `concrete_bodies` on demand during Pass `D5` (`STD-04`).
 fn ensureCrossDefCalleesLoadedInD5(
@@ -5813,9 +6157,43 @@ fn ensureCrossDefCalleesLoadedInD5(
     config: MirOptConfig,
     sink: ?*DiagnosticSink,
     seen_drop_types: *std.AutoHashMapUnmanaged(u32, void),
+    seen_fmt_types: *std.AutoHashMapUnmanaged(u32, void),
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
     depth: u32,
 ) !void {
+    for (0..caller_body.insts.len) |inst_i| {
+        const inst = caller_body.insts.get(inst_i);
+        if (inst.op != .aggregate_make) continue;
+        const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
+        if (agg_kind != .fmt_args_make or
+            inst.operands.rhs < 1 or
+            inst.operands.lhs + inst.operands.rhs > caller_body.extra_args.items.len)
+        {
+            continue;
+        }
+        const words = caller_body.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+        const plen_inst = caller_body.getInst(MirValueId.fromInt(words[0]));
+        if (plen_inst.op != .const_scalar or plen_inst.operands.lhs >= caller_body.consts.items.len) continue;
+        const raw_plen = constToI128(caller_body.consts.items[plen_inst.operands.lhs]) orelse continue;
+        if (raw_plen < 0 or raw_plen > words.len - 1) continue;
+        const piece_count: usize = @intCast(raw_plen);
+        const hole_count: usize = (words.len - 1 - piece_count) / 3;
+        for (0..hole_count) |hole_j| {
+            const hole_ref_vid = MirValueId.fromInt(words[1 + piece_count + hole_j * 3]);
+            try ensureCrossDefFmtTemplatesLoadedForType(
+                allocator,
+                db,
+                caller_body.getInst(hole_ref_vid).type_id,
+                0,
+                templates,
+                tmpl_map,
+                concrete_map,
+                pool,
+                sym_table,
+                config,
+            );
+        }
+    }
     for (caller_body.calls.items) |cs| {
         if (tmpl_map.lookup(cs.direct_def_id, cs.direct_symbol, sym_table) != null) continue;
         if (concrete_map.lookup(cs.direct_def_id, cs.direct_symbol, sym_table) != null) continue;
@@ -5879,6 +6257,7 @@ fn ensureCrossDefCalleesLoadedInD5(
                         config,
                         sink,
                         seen_drop_types,
+                        seen_fmt_types,
                         worklist,
                         depth + 1,
                     );
@@ -5892,6 +6271,7 @@ fn ensureCrossDefCalleesLoadedInD5(
                     tmpl_map,
                     sym_table,
                     seen_drop_types,
+                    seen_fmt_types,
                     worklist,
                 );
             }
@@ -5957,6 +6337,8 @@ fn runPassD5MonomorphizeAndPromote(
 
         var seen_drop_types: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_drop_types.deinit(allocator);
+        var seen_fmt_types: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen_fmt_types.deinit(allocator);
 
         if (config.compiler_db) |db| {
             const initial_conc_len = concrete_bodies.items.len;
@@ -5975,13 +6357,14 @@ fn runPassD5MonomorphizeAndPromote(
                     config,
                     sink,
                     &seen_drop_types,
+                    &seen_fmt_types,
                     &worklist,
                     1,
                 );
             }
         }
 
-        // Seed worklist with all generic `.call`, `async_future_make`, and `AutoDrop` sites from concrete root bodies:
+        // Seed worklist with all generic `.call`, `async_future_make`, `fmt_args_make`, and `AutoDrop` sites:
         for (concrete_bodies.items, 0..) |*cb_ptr, c_idx| {
             try enqueueBodyGenericWorkItems(
                 allocator,
@@ -5992,6 +6375,7 @@ fn runPassD5MonomorphizeAndPromote(
                 &tmpl_map,
                 sym_table,
                 &seen_drop_types,
+                &seen_fmt_types,
                 &worklist,
             );
         }
@@ -6402,6 +6786,7 @@ fn runPassD5MonomorphizeAndPromote(
                                     config,
                                     sink,
                                     &seen_drop_types,
+                                    &seen_fmt_types,
                                     &worklist,
                                     item.depth + 1,
                                 );
@@ -6434,6 +6819,7 @@ fn runPassD5MonomorphizeAndPromote(
                                     &tmpl_map,
                                     sym_table,
                                     &seen_drop_types,
+                                    &seen_fmt_types,
                                     &worklist,
                                 );
                             }
@@ -6505,6 +6891,7 @@ fn runPassD5MonomorphizeAndPromote(
                                 &concrete_map,
                                 &dedup_entries,
                                 &seen_drop_types,
+                                &seen_fmt_types,
                                 &worklist,
                                 &subst,
                                 ordered_vars.items,
@@ -6698,6 +7085,7 @@ fn runPassD5MonomorphizeAndPromote(
                     config,
                     sink,
                     &seen_drop_types,
+                    &seen_fmt_types,
                     &worklist,
                     item.depth + 1,
                 );
@@ -6905,7 +7293,7 @@ fn runPassD5MonomorphizeAndPromote(
                 redirectDirectCallSite(&concrete_bodies.items[item.caller_idx], item.call_idx, spec_def);
             }
 
-            // Enqueue any nested generic `.call`, `async_future_make`, or `AutoDrop` sites inside the specialized body:
+            // Enqueue any nested generic `.call`, `async_future_make`, `fmt_args_make`, or `AutoDrop` sites:
             try enqueueBodyGenericWorkItems(
                 allocator,
                 &concrete_bodies.items[new_body_idx],
@@ -6915,6 +7303,7 @@ fn runPassD5MonomorphizeAndPromote(
                 &tmpl_map,
                 sym_table,
                 &seen_drop_types,
+                &seen_fmt_types,
                 &worklist,
             );
         }

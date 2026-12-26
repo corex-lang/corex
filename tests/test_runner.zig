@@ -102,6 +102,8 @@ pub const phase114b_compile_fail_test = @import("compile_fail/phase114b_compile_
 pub const phase114c_doc_ast_check_use_test = @import("unit/phase114c_doc_ast_check_use_test.zig");
 /// Comprehensive Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`) NDJSON/SARIF, `--explain`, `.cxd`, `corex doc`, & `corex init` suite.
 pub const phase114d_cli_doc_ndjson_test = @import("unit/phase114d_cli_doc_ndjson_test.zig");
+/// Comprehensive Phase 11.4e (`STD-08`, `SW-034`, `SW-005`) `color`, `ansi`, `cli` v2, LSP swatches, `plural`, & `time` suite.
+pub const phase114e_std08_test = @import("unit/phase114e_std08_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -144,6 +146,8 @@ pub const phase11_std03_fuzz = @import("fuzz/phase11_std03_fuzz.zig");
 pub const phase11_std04_fuzz = @import("fuzz/phase11_std04_fuzz.zig");
 /// Phase 11.4d (`DR-28`) deterministic PRNG fuzzing suite (`.cxd` binary validation, `corex doc` query jail, & NDJSON/SARIF/IPC spans).
 pub const phase114d_cxd_ndjson_doc_fuzz = @import("fuzz/phase114d_cxd_ndjson_doc_fuzz.zig");
+/// Phase 11.4e (`STD-08`) deterministic PRNG fuzzing suite (`Color.parse_hex`, `ansi` UAX #29/CSI/OSC, `cli` v2, & EAF `time`).
+pub const phase114e_std08_fuzz = @import("fuzz/phase114e_std08_fuzz.zig");
 /// Repository-wide drift guards (zero colored emojis, CLI parity, diagnostic catalog, `< 150` col format).
 pub const drift_guard_test = @import("drift/drift_guard_test.zig");
 
@@ -192,6 +196,7 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase114b_compile_fail_test;
     _ = phase114c_doc_ast_check_use_test;
     _ = phase114d_cli_doc_ndjson_test;
+    _ = phase114e_std08_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;
@@ -213,5 +218,6 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase11_std03_fuzz;
     _ = phase11_std04_fuzz;
     _ = phase114d_cxd_ndjson_doc_fuzz;
+    _ = phase114e_std08_fuzz;
     _ = drift_guard_test;
 }

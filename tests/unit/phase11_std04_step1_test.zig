@@ -1072,7 +1072,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             cg_input,
         );
         defer host_c.deinit(allocator);
-        try std.testing.expect(std.mem.indexOf(u8, host_c.emitted_text, "_cx_tls_alloc_buf[48]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, host_c.emitted_text, "_cx_tls_alloc_buf[128]") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_c.emitted_text, "disable_sanitizer_instrumentation") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_c.emitted_text, "\"+r\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_c.emitted_text, "\"memory\"") != null);
@@ -1083,7 +1083,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             cg_input,
         );
         defer host_ll.deinit(allocator);
-        try std.testing.expect(std.mem.indexOf(u8, host_ll.emitted_text, "[48 x i64] zeroinitializer, align 16") != null);
+        try std.testing.expect(std.mem.indexOf(u8, host_ll.emitted_text, "[128 x i64] zeroinitializer, align 16") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_ll.emitted_text, "disable_sanitizer_instrumentation") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_ll.emitted_text, "\"=r,0\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_ll.emitted_text, "\"=r,0,~{memory}\"") != null);
@@ -1158,7 +1158,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         }));
     }
 
-    // [4] Verify `corex lsp` hover cards for `@no_fuzz_instrument`, `@black_box`, `@type_info_id`, & `384-byte` `@tls_alloc_state`:
+    // [4] Verify `corex lsp` hover cards for `@no_fuzz_instrument`, `@black_box`, `@type_info_id`, & `1024-byte` `@tls_alloc_state`:
     {
         var inbound: std.ArrayListUnmanaged(u8) = .empty;
         defer inbound.deinit(allocator);
@@ -1225,7 +1225,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         try std.testing.expectEqual(@as(u8, 0), exit_code);
         const all_out = out_alloc.written();
         try std.testing.expect(std.mem.indexOf(u8, all_out, "@no_fuzz_instrument") != null);
-        try std.testing.expect(std.mem.indexOf(u8, all_out, "384-byte") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all_out, "1024-byte") != null);
         try std.testing.expect(std.mem.indexOf(u8, all_out, "@black_box[T](val: own T): T") != null);
     }
 }

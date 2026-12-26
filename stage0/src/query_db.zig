@@ -1601,6 +1601,8 @@ const FilePass1State = struct {
     has_consumed_pass2: bool = false,
     /// `true` once `resolveFileUseImports` has already populated `mod_scope` (pre-resolved for `cx_stdlib_root_fid`).
     has_resolved_uses: bool = false,
+    /// Whether `@cfg(test)` and `test`/`bench` items were active when `mod_scope` was collected.
+    is_including_tests: bool = true,
     /// `ItemTree.tree_fingerprint` from which `mod_scope` was collected.
     tree_fingerprint: Fingerprint128 = Fingerprint128.ZERO,
 };
@@ -2143,8 +2145,8 @@ const INJECTED_ERROR_LEAF_MARKER: u8 = 0xEE;
 /// Maximum number of mounted `.cx` files visited during `discoverAndMountReachableUseGraph` (`AGENTS.md` §2).
 pub const MAX_MOUNTED_MODULE_FILES: usize = 65_536;
 
-/// Canonical `53`-file `Phase 11.4a` bijective `core/` + `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
-pub const STD_CORE_CANONICAL_MODULES = [53][]const u8{
+/// Canonical `55`-file `Phase 11.4e` bijective `core/` + `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
+pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
     "core/lib.cx",
     "core/primitives.cx",
     "core/mem.cx",
@@ -2160,10 +2162,12 @@ pub const STD_CORE_CANONICAL_MODULES = [53][]const u8{
     "core/ffi.cx",
     "core/async.cx",
     "stdlib/cx/lib.cx",
+    "stdlib/cx/ansi.cx",
     "stdlib/cx/async.cx",
     "stdlib/cx/bench.cx",
     "stdlib/cx/cli.cx",
     "stdlib/cx/col.cx",
+    "stdlib/cx/color.cx",
     "stdlib/cx/crypto.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
@@ -2201,7 +2205,7 @@ pub const STD_CORE_CANONICAL_MODULES = [53][]const u8{
 };
 
 comptime {
-    std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 53);
+    std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 55);
 }
 
 /// `.std_core` trait method names excluded from eager broadcast trait-impl indexing (`O(1)` lookup).
@@ -4105,6 +4109,34 @@ fn hashSymbolDeprecationMeta(
     }
 }
 
+/// Appends a canonical, span-independent hash of a single `AttrArgValue` (including nested slices/tuples) into `hasher`.
+fn hashAttrArgValueCanonical(
+    hasher: *StructuralHasher,
+    interner: *const StringInterner,
+    val: type_system.AttrArgValue,
+) void {
+    hasher.updateU8(@backingInt(val));
+    switch (val) {
+        .bool_val => |flag_val| hasher.updateU8(@intFromBool(flag_val)),
+        .char_val => |cp_val| hasher.updateU32(cp_val),
+        .int_val => |int_val| {
+            const bits: u128 = @bitCast(int_val);
+            hasher.updateU64(@truncate(bits));
+            hasher.updateU64(@truncate(bits >> 64));
+        },
+        .float_val => |flt_val| hasher.updateU64(@bitCast(flt_val)),
+        .str_val => |str_sym| hashSymbolTextCanonical(hasher, interner, str_sym),
+        .enum_tag => |tag_ord| hasher.updateU32(tag_ord),
+        .aggregate_vals => |agg_slice| {
+            hasher.updateU32(@intCast(agg_slice.len));
+            for (agg_slice) |child_val| {
+                hashAttrArgValueCanonical(hasher, interner, child_val);
+            }
+        },
+        .none_opt => {},
+    }
+}
+
 /// Appends a canonical, span-independent hash of `attrs` (`@attribute_schema` instances) into `hasher`.
 fn hashAttrInstancesCanonical(
     hasher: *StructuralHasher,
@@ -4132,20 +4164,7 @@ fn hashAttrInstancesCanonical(
         for (attr_inst.fields) |fld_init| {
             hashSymbolTextCanonical(hasher, interner, fld_init.field_name);
             hasher.updateU16(fld_init.field_ordinal);
-            hasher.updateU8(@backingInt(fld_init.value));
-            switch (fld_init.value) {
-                .bool_val => |flag_val| hasher.updateU8(@intFromBool(flag_val)),
-                .char_val => |cp_val| hasher.updateU32(cp_val),
-                .int_val => |int_val| {
-                    const bits: u128 = @bitCast(int_val);
-                    hasher.updateU64(@truncate(bits));
-                    hasher.updateU64(@truncate(bits >> 64));
-                },
-                .float_val => |flt_val| hasher.updateU64(@bitCast(flt_val)),
-                .str_val => |str_sym| hashSymbolTextCanonical(hasher, interner, str_sym),
-                .enum_tag => |tag_ord| hasher.updateU32(tag_ord),
-                .none_opt => {},
-            }
+            hashAttrArgValueCanonical(hasher, interner, fld_init.value);
         }
     }
 }
@@ -5919,6 +5938,7 @@ pub const CompilerDb = struct {
             },
             CONFIG_KEY_INCLUDE_TESTS => {
                 hasher.updateU8(@intFromBool(self.is_including_tests));
+                hasher.updateU64(self.explicit_lint_targets_epoch);
             },
             else => {},
         }
@@ -8242,9 +8262,9 @@ pub const CompilerDb = struct {
         return is_global_core or self.isStdlibFile(file_id);
     }
 
-    /// Returns `true` iff `test`/`bench` items should be retained for `file_id` (`false` for external deps).
-    pub fn isIncludingTestsForFile(self: *CompilerDb, file_id: FileId) QueryError!bool {
-        if (!(try self.readIncludeTests())) return false;
+    /// Non-tracking helper evaluating whether `test`/`bench` items and `@cfg(test)` apply to `file_id`.
+    fn peekIsIncludingTestsForFile(self: *const CompilerDb, file_id: FileId) bool {
+        if (!self.is_including_tests) return false;
         const pkg_id = self.symbol_table.getFilePackageId(file_id);
         if (pkg_id == .root) return true;
         if (pkg_id == .std_core) {
@@ -8254,6 +8274,34 @@ pub const CompilerDb = struct {
             return self.explicit_lint_target_files.count() == 0;
         }
         return false;
+    }
+
+    /// Invalidates cached Pass-1 and Stage-6+ memos for files whose effective `is_including_tests` state toggled.
+    fn invalidateStaleTestInclusionPass1States(self: *CompilerDb) void {
+        while (true) {
+            var batch: [64]FileId = undefined;
+            var batch_len: usize = 0;
+            var p1_it = self.file_pass1_states.iterator();
+            while (p1_it.next()) |kv| {
+                const fid = FileId.fromInt(kv.key_ptr.*);
+                if (kv.value_ptr.is_including_tests != self.peekIsIncludingTestsForFile(fid)) {
+                    batch[batch_len] = fid;
+                    batch_len += 1;
+                    if (batch_len == batch.len) break;
+                }
+            }
+            if (batch_len == 0) break;
+            for (batch[0..batch_len]) |fid| {
+                _ = self.file_pass1_states.remove(fid.asInt());
+                self.invalidateFileSignatureAndBodyMemos(fid);
+            }
+        }
+    }
+
+    /// Returns `true` iff `test`/`bench` items should be retained for `file_id` (`false` for external deps).
+    pub fn isIncludingTestsForFile(self: *CompilerDb, file_id: FileId) QueryError!bool {
+        if (!(try self.readIncludeTests())) return false;
+        return self.peekIsIncludingTestsForFile(file_id);
     }
 
     /// Returns the precomputed 128-bit `@cfg` feature fingerprint for `file_id`'s `PackageId`.
@@ -8314,6 +8362,7 @@ pub const CompilerDb = struct {
         self.is_including_tests = is_enabled;
         self.symbol_table.is_including_tests = is_enabled;
         self.bumpConfigInput(CONFIG_KEY_INCLUDE_TESTS);
+        self.invalidateStaleTestInclusionPass1States();
     }
 
     /// Updates `active_fuzz_instrumented` (`@cfg(fuzz_mode)` & SanCov roots) and invalidates affected queries.
@@ -10839,6 +10888,8 @@ pub const CompilerDb = struct {
         self.explicit_lint_targets_epoch +%= 1;
         self.bumpLintPolicyRevision();
         self.bumpConfigInput(CONFIG_KEY_INTERNAL_CORE);
+        self.bumpConfigInput(CONFIG_KEY_INCLUDE_TESTS);
+        self.invalidateStaleTestInclusionPass1States();
         var memo_iter = self.memos.iterator();
         while (memo_iter.next()) |kv| {
             const unpacked = unpackQueryKeyU64(kv.key_ptr.*);
@@ -13328,8 +13379,12 @@ pub const CompilerDb = struct {
         target_fid: FileId,
         pkg_id: PackageId,
     ) QueryError!FilePass1State {
+        const is_target_including_tests = try self.isIncludingTestsForFile(target_fid);
         if (self.file_pass1_states.get(target_fid.asInt())) |existing_p1| {
-            if (existing_p1.created_revision == self.current_revision and !existing_p1.has_consumed_pass2) {
+            if (existing_p1.created_revision == self.current_revision and
+                !existing_p1.has_consumed_pass2 and
+                existing_p1.is_including_tests == is_target_including_tests)
+            {
                 return existing_p1;
             }
         }
@@ -13341,7 +13396,6 @@ pub const CompilerDb = struct {
         {
             _ = try self.parseCst(target_fid);
         }
-        const is_target_including_tests = try self.isIncludingTestsForFile(target_fid);
         self.symbol_table.interner_ref = &self.interner;
         self.symbol_table.is_ide_lossless_mode = self.is_ide_lossless_mode;
         const is_target_core_allowed = self.isCoreAllowedForFile(target_fid);
@@ -13484,6 +13538,7 @@ pub const CompilerDb = struct {
             .sym_end = sym_end,
             .created_revision = self.current_revision,
             .has_consumed_pass2 = false,
+            .is_including_tests = is_target_including_tests,
             .tree_fingerprint = sync_tree.tree_fingerprint,
         };
         try self.file_pass1_states.put(self.allocator, target_fid.asInt(), state);
@@ -13606,11 +13661,13 @@ pub const CompilerDb = struct {
                     }
                 }
             }
+            const is_member_inc_tests = try self.isIncludingTestsForFile(member_fid);
             const has_clean_unconsumed_pass1 = if (self.file_pass1_states.get(member_fid.asInt())) |p1_cur|
                 (!p1_cur.mod_scope.isNone() and
                     p1_cur.created_revision == self.current_revision and
                     !p1_cur.has_consumed_pass2 and
                     !p1_cur.has_resolved_uses and
+                    p1_cur.is_including_tests == is_member_inc_tests and
                     !has_bound_imports_in_scope)
             else
                 false;
@@ -13723,55 +13780,100 @@ pub const CompilerDb = struct {
                 memo_ptr.output_fingerprint.low ^= 1;
             }
         }
-        if (self.item_trees.getPtr(member_fid.asInt())) |mtree| {
-            for (mtree.entries) |mentry| {
-                if (mentry.def_id.isNone()) continue;
-                const def_raw = mentry.def_id.asInt();
-                for ([_]QueryStage{
-                    .def_signature,
-                    .typecheck_body,
-                    .verify_sast_mir,
-                    .lower_def_hir,
-                    .build_def_mir,
-                }) |stage_tag| {
-                    const def_qkey = QueryKey.forDef(stage_tag, mentry.def_id).asU64();
-                    if (!self.in_flight_keys.contains(def_qkey)) {
-                        if (self.memos.getPtr(def_qkey)) |memo_ptr| {
-                            memo_ptr.has_overflowed_deps = true;
-                            memo_ptr.verified_at = .initial;
-                            memo_ptr.output_fingerprint.low ^= 1;
+        for ([_]bool{ false, true }) |is_rel_mode| {
+            const opt_qkey = QueryKey.forFileMode(.optimize_mir_module, member_fid, is_rel_mode).asU64();
+            if (!self.in_flight_keys.contains(opt_qkey)) {
+                if (self.memos.getPtr(opt_qkey)) |memo_ptr| {
+                    memo_ptr.has_overflowed_deps = true;
+                    memo_ptr.verified_at = .initial;
+                    memo_ptr.output_fingerprint.low ^= 1;
+                }
+                if (self.optimized_mir_modules.fetchRemove(opt_qkey)) |removed_opt| {
+                    var opt_val = removed_opt.value;
+                    opt_val.deinit();
+                }
+                if (self.opt_diagnostics.fetchRemove(opt_qkey)) |removed_sink| {
+                    var sink_val = removed_sink.value;
+                    sink_val.deinit();
+                }
+            }
+        }
+        var max_def_count: usize = if (self.item_trees.getPtr(member_fid.asInt())) |mtree|
+            mtree.entries.len
+        else
+            0;
+        if (self.parsed_artifacts.getPtr(member_fid.asInt())) |parsed_ptr| {
+            if (parsed_ptr.ast_arena.countNodes() > 0 and !parsed_ptr.root_node.isNone()) {
+                const root_ast = parsed_ptr.ast_arena.getNode(parsed_ptr.root_node);
+                if (root_ast.lhs.tag == .extra and root_ast.rhs.tag == .extra and root_ast.rhs.payload > 0) {
+                    var total_items: usize = 0;
+                    const raw_items = parsed_ptr.ast_arena.getExtraSlice(
+                        ExtraIndex.fromInt(root_ast.lhs.payload),
+                        root_ast.rhs.payload,
+                    );
+                    for (raw_items) |raw_idx| {
+                        const top_id = NodeIndex.fromInt(raw_idx);
+                        if (top_id.asInt() >= parsed_ptr.ast_arena.countNodes()) continue;
+                        const top_tag = parsed_ptr.ast_arena.getNode(top_id).tag;
+                        if (top_tag == .extern_block_decl) {
+                            total_items += parsed_ptr.ast_arena.getExternBlockItems(top_id).len;
+                        } else {
+                            total_items += 1;
                         }
                     }
+                    if (total_items > max_def_count) max_def_count = total_items;
                 }
-                const sast_proj_qkey = QueryKey.forSastSummaryProj(mentry.def_id).asU64();
-                if (!self.in_flight_keys.contains(sast_proj_qkey)) {
-                    if (self.memos.getPtr(sast_proj_qkey)) |memo_ptr| {
+            }
+        }
+        const capped_def_count = @min(max_def_count, @as(usize, std.math.maxInt(u12)));
+        var def_ord: usize = 0;
+        while (def_ord < capped_def_count) : (def_ord += 1) {
+            const target_def_id = DefId.init(member_fid, @intCast(def_ord));
+            const def_raw = target_def_id.asInt();
+            for ([_]QueryStage{
+                .def_signature,
+                .typecheck_body,
+                .verify_sast_mir,
+                .lower_def_hir,
+                .build_def_mir,
+            }) |stage_tag| {
+                const def_qkey = QueryKey.forDef(stage_tag, target_def_id).asU64();
+                if (!self.in_flight_keys.contains(def_qkey)) {
+                    if (self.memos.getPtr(def_qkey)) |memo_ptr| {
                         memo_ptr.has_overflowed_deps = true;
                         memo_ptr.verified_at = .initial;
                         memo_ptr.output_fingerprint.low ^= 1;
                     }
                 }
-                if (!self.in_flight_keys.contains(QueryKey.forDef(.typecheck_body, mentry.def_id).asU64())) {
-                    if (self.def_side_tables.fetchRemove(def_raw)) |removed_st| {
-                        var side_val = removed_st.value;
-                        side_val.deinit();
-                    }
+            }
+            const sast_proj_qkey = QueryKey.forSastSummaryProj(target_def_id).asU64();
+            if (!self.in_flight_keys.contains(sast_proj_qkey)) {
+                if (self.memos.getPtr(sast_proj_qkey)) |memo_ptr| {
+                    memo_ptr.has_overflowed_deps = true;
+                    memo_ptr.verified_at = .initial;
+                    memo_ptr.output_fingerprint.low ^= 1;
                 }
-                if (!self.in_flight_keys.contains(QueryKey.forDef(.lower_def_hir, mentry.def_id).asU64())) {
-                    if (self.lowered_def_hirs.fetchRemove(def_raw)) |removed_hir| {
-                        var hir_val = removed_hir.value;
-                        hir_val.deinit();
-                    }
+            }
+            if (!self.in_flight_keys.contains(QueryKey.forDef(.typecheck_body, target_def_id).asU64())) {
+                if (self.def_side_tables.fetchRemove(def_raw)) |removed_st| {
+                    var side_val = removed_st.value;
+                    side_val.deinit();
                 }
-                if (!self.in_flight_keys.contains(QueryKey.forDef(.build_def_mir, mentry.def_id).asU64())) {
-                    if (self.built_def_mirs.fetchRemove(def_raw)) |removed_mir| {
-                        var mir_val = removed_mir.value;
-                        mir_val.deinit();
-                    }
-                    if (self.comptime_elab_mirs.fetchRemove(def_raw)) |removed_elab| {
-                        var elab_val = removed_elab.value;
-                        elab_val.deinit();
-                    }
+            }
+            if (!self.in_flight_keys.contains(QueryKey.forDef(.lower_def_hir, target_def_id).asU64())) {
+                if (self.lowered_def_hirs.fetchRemove(def_raw)) |removed_hir| {
+                    var hir_val = removed_hir.value;
+                    hir_val.deinit();
+                }
+            }
+            if (!self.in_flight_keys.contains(QueryKey.forDef(.build_def_mir, target_def_id).asU64())) {
+                if (self.built_def_mirs.fetchRemove(def_raw)) |removed_mir| {
+                    var mir_val = removed_mir.value;
+                    mir_val.deinit();
+                }
+                if (self.comptime_elab_mirs.fetchRemove(def_raw)) |removed_elab| {
+                    var elab_val = removed_elab.value;
+                    elab_val.deinit();
                 }
             }
         }
@@ -13853,6 +13955,7 @@ pub const CompilerDb = struct {
                 }
                 if (self.file_pass1_states.get(member_fid.asInt())) |existing_p1| {
                     if (!existing_p1.mod_scope.isNone() and
+                        existing_p1.is_including_tests == member_tree.is_including_tests and
                         Fingerprint128.eql(existing_p1.tree_fingerprint, member_tree.tree_fingerprint) and
                         self.symbol_table.file_module_scopes.get(member_fid.asInt()) == existing_p1.mod_scope)
                     {
@@ -14277,6 +14380,7 @@ pub const CompilerDb = struct {
             {
                 if (self.file_pass1_states.get(file_id.asInt())) |existing_p1| {
                     if (existing_p1.mod_scope == prev_sigs.module_scope and
+                        existing_p1.is_including_tests == is_including_tests and
                         Fingerprint128.eql(existing_p1.tree_fingerprint, item_tree_fp) and
                         self.symbol_table.file_module_scopes.get(file_id.asInt()) == prev_sigs.module_scope and
                         !self.hasEmbedOrCImportEdgeInPrevMemo(QueryKey.forFile(.resolve_signatures, file_id)))
@@ -15740,71 +15844,73 @@ pub const CompilerDb = struct {
                         var merged_attrs: std.ArrayListUnmanaged(type_system.AttrInstance) = .empty;
                         errdefer {
                             for (merged_attrs.items) |attr_item| {
-                                if (attr_item.fields.len > 0) self.allocator.free(attr_item.fields);
+                                type_system.freeAttrFieldInits(self.allocator, attr_item.fields);
                             }
                             merged_attrs.deinit(self.allocator);
                         }
                         for (body_st.attr_instances) |existing_attr| {
-                            const duped = self.allocator.dupe(
-                                type_system.AttrFieldInit,
+                            const duped = type_system.cloneAttrFieldInitsAlloc(
+                                self.allocator,
                                 existing_attr.fields,
                             ) catch return error.OutOfMemory;
                             var cloned = existing_attr;
                             cloned.fields = duped;
                             merged_attrs.append(self.allocator, cloned) catch {
-                                if (duped.len > 0) self.allocator.free(duped);
+                                type_system.freeAttrFieldInits(self.allocator, duped);
                                 return error.OutOfMemory;
                             };
                         }
                         for (file_st.attr_instances) |mod_attr| {
                             if (mod_attr.owner_def_id == def_id) continue;
-                            const duped = self.allocator.dupe(
-                                type_system.AttrFieldInit,
+                            const duped = type_system.cloneAttrFieldInitsAlloc(
+                                self.allocator,
                                 mod_attr.fields,
                             ) catch return error.OutOfMemory;
                             var cloned = mod_attr;
                             cloned.fields = duped;
                             merged_attrs.append(self.allocator, cloned) catch {
-                                if (duped.len > 0) self.allocator.free(duped);
+                                type_system.freeAttrFieldInits(self.allocator, duped);
                                 return error.OutOfMemory;
                             };
                         }
+                        const new_attrs = merged_attrs.toOwnedSlice(self.allocator) catch
+                            return error.OutOfMemory;
                         for (body_st.attr_instances) |old_attr| {
-                            if (old_attr.fields.len > 0) self.allocator.free(old_attr.fields);
+                            type_system.freeAttrFieldInits(self.allocator, old_attr.fields);
                         }
                         if (body_st.attr_instances.len > 0) self.allocator.free(body_st.attr_instances);
-                        body_st.attr_instances = merged_attrs.toOwnedSlice(self.allocator) catch
-                            return error.OutOfMemory;
+                        body_st.attr_instances = new_attrs;
                         if (body_st.impl_target_tables.count() > 0) {
                             var sub_it = body_st.impl_target_tables.valueIterator();
                             while (sub_it.next()) |ord_st_ptr| {
                                 var sub_attrs: std.ArrayListUnmanaged(type_system.AttrInstance) = .empty;
                                 errdefer {
                                     for (sub_attrs.items) |attr_item| {
-                                        if (attr_item.fields.len > 0) self.allocator.free(attr_item.fields);
+                                        type_system.freeAttrFieldInits(self.allocator, attr_item.fields);
                                     }
                                     sub_attrs.deinit(self.allocator);
                                 }
                                 for (body_st.attr_instances) |src_attr| {
-                                    const duped = self.allocator.dupe(
-                                        type_system.AttrFieldInit,
+                                    const duped = type_system.cloneAttrFieldInitsAlloc(
+                                        self.allocator,
                                         src_attr.fields,
                                     ) catch return error.OutOfMemory;
                                     var cloned = src_attr;
                                     cloned.fields = duped;
                                     sub_attrs.append(self.allocator, cloned) catch {
-                                        if (duped.len > 0) self.allocator.free(duped);
+                                        type_system.freeAttrFieldInits(self.allocator, duped);
                                         return error.OutOfMemory;
                                     };
                                 }
+                                const new_sub_attrs = sub_attrs.toOwnedSlice(self.allocator) catch
+                                    return error.OutOfMemory;
                                 for (ord_st_ptr.*.attr_instances) |old_sub_attr| {
-                                    if (old_sub_attr.fields.len > 0) self.allocator.free(old_sub_attr.fields);
+                                    type_system.freeAttrFieldInits(self.allocator, old_sub_attr.fields);
                                 }
                                 if (ord_st_ptr.*.attr_instances.len > 0) {
                                     self.allocator.free(ord_st_ptr.*.attr_instances);
                                 }
-                                ord_st_ptr.*.attr_instances = sub_attrs.toOwnedSlice(self.allocator) catch
-                                    return error.OutOfMemory;
+                                ord_st_ptr.*.attr_instances = new_sub_attrs;
                             }
                         }
                     }

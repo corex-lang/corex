@@ -7,7 +7,7 @@
 /| Eight-step horizontal fractional block bar glyphs (`1/8` through `8/8` full block).
 pub const BLOCK_EIGHTHS: [str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
 
-/| Ten-frame monochrome Braille spinner sequence (`80 ms` cadence in `ProgressSpinner`).
+/| Ten-frame monochrome Braille spinner sequence (`80 ms` cadence in `ThrobberGuard`).
 pub const BRAILLE_FRAMES: [str; 10] = [
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧",
     "⠇", "⠏",
@@ -40,6 +40,24 @@ pub const ELLIPSIS_V: str = "⋮";
 /| Monochrome ballot-cross failure badge (`U+2717`).
 pub const FAIL: str = "✗";
 
+/| Canonical ten-frame Braille throbber sequence (`FRAMES_STANDARD`).
+pub const FRAMES_STANDARD: [str; 10] = BRAILLE_FRAMES;
+
+/| Sixteen-frame monochrome Braille windmill throbber sequence (`FRAMES_WINDMILL`).
+pub const FRAMES_WINDMILL: [str; 16] = [
+    "⠓⠆", "⠳⠄", "⠹⠄",   "⠽ ", "⠼⠁", "⠞⠁", "⠖⠃", "⠓⠃",
+    "⠓⠆", "⠙⠆", "⠹⠄", "⠸⠅", "⠼⠁", "⠴⠃", "⠖⠃", "⠖⠆",
+];
+
+/| Monochrome full-height solid block side guard (`U+2588`).
+pub const FULL_BLOCK: str = "█";
+
+/| Monochrome lower half-block banner top cap (`U+2584`).
+pub const HALF_BLOCK_LOWER: str = "▄";
+
+/| Monochrome upper half-block banner bottom cap (`U+2580`).
+pub const HALF_BLOCK_UPPER: str = "▀";
+
 /| Box-drawing horizontal rule (`U+2500`).
 pub const HORIZ: str = "─";
 
@@ -48,6 +66,12 @@ pub const PASS: str = "✓";
 
 /| Monochrome right-pointing triangle pointer (`U+25B8`).
 pub const POINTER: str = "▸";
+
+/| Nine-step smooth sub-cell progress bar glyphs (`0/8` space through `8/8` full block).
+pub const PROGRESS_BLOCKS_8: [str; 9] = [
+      " ", "▏", "▎", "▍", "▌", "▋", "▊", "▉",
+    "█",
+];
 
 /| Eight-level vertical sparkline bar glyphs (`1/8` bottom bar through full block).
 pub const SPARK_BARS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];

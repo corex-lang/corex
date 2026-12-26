@@ -502,12 +502,12 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "    let argv: [str; 2] = [\"std04-probe\", \"--verbose\"];\n" ++
         "    let cli_res = parse_probe_cli(&argv);\n" ++
         "    assert(cli_res is .Ok(_));\n" ++
-        "    let sim_res = cx.test.sim.run_with_seed(\n" ++
-        "        cx.test.sim.SimConfig { seed: 0x1234_u64, oom_mode: .Off, .. },\n" ++
+        "    let sim_res = cx.test.sim.run(\n" ++
         "        || {\n" ++
         "            let kept = @black_box(7_u64);\n" ++
         "            assert(kept == 7_u64);\n" ++
         "        },\n" ++
+        "        config: cx.test.sim.SimConfig { seed: 0x1234_u64, oom_mode: .Off, .. },\n" ++
         "    );\n" ++
         "    assert(sim_res is .Ok(_));\n" ++
         "}\n\n" ++
@@ -666,7 +666,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     const parse_from_slice_pos = locateOffset(app_cx, "cx.cli.parse_from_slice", "cx.cli.".len + 2);
     const json_from_str_pos = locateOffset(app_cx, "cx.serde.json.from_str", "cx.serde.json.".len + 2);
     const toml_editor_pos = locateOffset(app_cx, "cx.serde.toml.TomlEditor", "cx.serde.toml.".len + 2);
-    const run_with_seed_pos = locateOffset(app_cx, "cx.test.sim.run_with_seed", "cx.test.sim.".len + 2);
+    const sim_run_pos = locateOffset(app_cx, "cx.test.sim.run", "cx.test.sim.".len + 1);
     const compute_mad_pos = locateOffset(app_cx, "cx.bench.compute_mad_stats", "cx.bench.".len + 2);
     const black_box_pos = locateOffset(app_cx, "@black_box(parsed_cli)", 2);
     const no_fuzz_attr_pos = locateOffset(app_cx, "@no_fuzz_instrument @no_alloc", 2);
@@ -683,7 +683,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         parse_from_slice_pos,
         json_from_str_pos,
         toml_editor_pos,
-        run_with_seed_pos,
+        sim_run_pos,
         compute_mad_pos,
         black_box_pos,
         no_fuzz_attr_pos,
@@ -729,7 +729,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         .{ .position = parse_from_slice_pos, .expected_uri = std04_uris[0] },
         .{ .position = json_from_str_pos, .expected_uri = serde_json_uri },
         .{ .position = toml_editor_pos, .expected_uri = serde_toml_uri },
-        .{ .position = run_with_seed_pos, .expected_uri = test_sim_uri },
+        .{ .position = sim_run_pos, .expected_uri = test_sim_uri },
         .{ .position = compute_mad_pos, .expected_uri = std04_uris[3] },
     };
     for (def_specs, 0..) |def_spec, i| {
@@ -907,7 +907,11 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
 
     const h_sim = findFrameByIdFragment(out_2.frames, "\"id\":23").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, h_sim, "pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation") != null,
+        std.mem.indexOf(
+            u8,
+            h_sim,
+            "pub fn run(body: ||, /, *, config: SimConfig = …): u64!SimViolation",
+        ) != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, h_sim, "SimWorld") != null);
 

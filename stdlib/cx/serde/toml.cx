@@ -22,6 +22,7 @@ use ../serde.{
     serialize_value,
 };
 use ../str.{String, format_float, format_int, parse_float};
+use ../time.{is_valid_toml_ymd_prefix, parse_toml_temporal};
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| Target TOML language specification version (`V1_1` default, `V1_0` strict compatibility gate).
@@ -1378,114 +1379,7 @@ fn decode_toml_key_segment(
     };
 }
 
-/| Parses fixed `count` ASCII digits at `bytes[pos .. pos + count]` into `u32`.
-fn parse_fixed_digits_u32(bytes: &[u8], pos: usize, count: usize, /): u32? {
-    if pos + count > bytes.len() {
-        return .None;
-    }
-    var acc = 0_u32;
-    var i = 0_usize;
-    while i < count {
-        let db: u8 = read_byte_at(bytes, pos + i)?;
-        if db < b'0' or db > b'9' {
-            return .None;
-        }
-        acc = (acc * 10_u32) + ((db - b'0') as u32);
-        i += 1_usize;
-    }
-    return .Some(acc);
-}
-
-/| Validates `YYYY-MM-DD` calendar date (`bytes[0..10]`) including leap-year February rules.
-fn is_valid_toml_ymd(bytes: &[u8], /): bool {
-    if bytes.len() < 10_usize
-        or read_byte_at(bytes, 4_usize) != .Some(b'-')
-        or read_byte_at(bytes, 7_usize) != .Some(b'-') {
-        return false;
-    }
-    let year: u32 = parse_fixed_digits_u32(bytes, 0_usize, 4_usize) orelse return false;
-    let month: u32 = parse_fixed_digits_u32(bytes, 5_usize, 2_usize) orelse return false;
-    let day: u32 = parse_fixed_digits_u32(bytes, 8_usize, 2_usize) orelse return false;
-    if month < 1_u32 or month > 12_u32 or day < 1_u32 {
-        return false;
-    }
-    let is_leap: bool = (year % 4_u32 == 0_u32 and year % 100_u32 != 0_u32)
-        or (year % 400_u32 == 0_u32);
-    let max_day: u32 = match month {
-        2_u32 => if is_leap => 29_u32 else 28_u32,
-        4_u32 | 6_u32 | 9_u32 | 11_u32 => 30_u32,
-        _ => 31_u32,
-    };
-    return day <= max_day;
-}
-
-/| Validates TOML time suffix `HH:MM[:SS[.frac]][Z|[+-]HH:MM]`, returning `.Ok((true, omitted_seconds))` when valid.
-fn validate_toml_time_part(bytes: &[u8], allow_offset: bool, /): (bool, bool) {
-    let len: usize = bytes.len();
-    if len < 5_usize or read_byte_at(bytes, 2_usize) != .Some(b':') {
-        return (false, false);
-    }
-    let hh: u32 = parse_fixed_digits_u32(bytes, 0_usize, 2_usize) orelse return (false, false);
-    let mm: u32 = parse_fixed_digits_u32(bytes, 3_usize, 2_usize) orelse return (false, false);
-    if hh > 23_u32 or mm > 59_u32 {
-        return (false, false);
-    }
-
-    var pos = 5_usize;
-    var omitted_secs = true;
-    if read_byte_at(bytes, pos) == .Some(b':') {
-        omitted_secs = false;
-        let ss: u32 = parse_fixed_digits_u32(bytes, pos + 1_usize, 2_usize)
-            orelse return (false, false);
-        if ss > 60_u32 {
-            return (false, false);
-        }
-        pos += 3_usize;
-        if read_byte_at(bytes, pos) == .Some(b'.') {
-            pos += 1_usize;
-            if pos >= len {
-                return (false, false);
-            }
-            var frac_n = 0_usize;
-            while pos < len {
-                let fb: u8 = read_byte_at(bytes, pos) orelse break;
-                if fb < b'0' or fb > b'9' {
-                    break;
-                }
-                pos += 1_usize;
-                frac_n += 1_usize;
-            }
-            if frac_n == 0_usize {
-                return (false, false);
-            }
-        }
-    }
-
-    if pos == len {
-        return (true, omitted_secs);
-    }
-    if not allow_offset {
-        return (false, false);
-    }
-
-    let tz_ch: u8 = read_byte_at(bytes, pos) orelse return (false, false);
-    if tz_ch == b'Z' or tz_ch == b'z' {
-        return (pos + 1_usize == len, omitted_secs);
-    }
-    if (tz_ch == b'+' or tz_ch == b'-')
-        and pos + 6_usize == len
-        and read_byte_at(bytes, pos + 3_usize) == .Some(b':') {
-        let off_h: u32 = parse_fixed_digits_u32(bytes, pos + 1_usize, 2_usize)
-            orelse return (false, false);
-        let off_m: u32 = parse_fixed_digits_u32(bytes, pos + 4_usize, 2_usize)
-            orelse return (false, false);
-        return (off_h <= 23_u32 and off_m <= 59_u32, omitted_secs);
-    }
-    return (false, false);
-}
-
-/| Checks whether `raw_text` is a valid TOML Date/Time/DateTime (`gating omitted seconds when spec == .V1_0`).
-@std_cap_boundary(clears: [unsafe_op])
+/| Checks whether `raw_text` is a valid TOML Date/Time/DateTime (gating omitted seconds when `spec == .V1_0`).
 fn try_classify_toml_datetime(
     source: str,
     raw_text: str,
@@ -1496,47 +1390,27 @@ fn try_classify_toml_datetime(
 ): bool!SerdeError {
     let bytes: &[u8] = raw_text.as_bytes();
     let len: usize = bytes.len();
-
-    // Local Time (`HH:MM` or `HH:MM:SS[.frac]`):
-    if len >= 5_usize and read_byte_at(bytes, 2_usize) == .Some(b':') {
-        let (ok_time, no_secs) = validate_toml_time_part(bytes, false);
-        if not ok_time {
-            return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, b':'));
-        }
-        if no_secs and spec == .V1_0 {
-            return .Err(make_toml_err(source, .V1_0ForbiddenConstruct, start_off, depth, b':'));
-        }
-        return .Ok(true);
-    }
-
-    // Date (`YYYY-MM-DD`) or DateTime (`YYYY-MM-DD[T|t|' ']HH:MM…`):
-    if len >= 10_usize
+    let is_time_cand: bool = len >= 5_usize and read_byte_at(bytes, 2_usize) == .Some(b':');
+    let is_date_cand: bool = len >= 10_usize
         and read_byte_at(bytes, 4_usize) == .Some(b'-')
-        and read_byte_at(bytes, 7_usize) == .Some(b'-') {
-        if not is_valid_toml_ymd(bytes) {
-            return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, b'-'));
-        }
-        if len == 10_usize {
-            return .Ok(true);
-        }
-        let sep_b: u8 = read_byte_at(bytes, 10_usize) orelse 0_u8;
-        if (sep_b != b'T' and sep_b != b't' and sep_b != b' ') or len <= 11_usize {
-            return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, sep_b));
-        }
-        let time_slice: &[u8] = unsafe {
-            @slice_from_raw_parts(bytes.as_ptr().add(11_usize), len - 11_usize)
-        };
-        let (ok_dt, no_secs) = validate_toml_time_part(time_slice, true);
-        if not ok_dt {
-            return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, sep_b));
-        }
-        if no_secs and spec == .V1_0 {
+        and read_byte_at(bytes, 7_usize) == .Some(b'-');
+    if not is_time_cand and not is_date_cand {
+        return .Ok(false);
+    }
+    if parse_toml_temporal(raw_text, allow_omitted_seconds: spec == .V1_1) is .Err(parse_err) {
+        if parse_err == .SecondsRequired {
             return .Err(make_toml_err(source, .V1_0ForbiddenConstruct, start_off, depth, b':'));
         }
-        return .Ok(true);
+        let bad_byte: u8 = if is_time_cand {
+            b':'
+        } else if len > 10_usize and is_valid_toml_ymd_prefix(bytes) {
+            read_byte_at(bytes, 10_usize) orelse b'-'
+        } else {
+            b'-'
+        };
+        return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, bad_byte));
     }
-
-    return .Ok(false);
+    return .Ok(true);
 }
 
 /| Returns `true` if `ch_b` is valid in radix `base` (`2`, `8`, `10`, or `16`).
@@ -2656,7 +2530,7 @@ fn parse_toml_value(
             // Check `YYYY-MM-DD HH:MM…` space-separated DateTime:
             let (s0, e0) = get_toml_token_span(&cst.tokens, start_tok_idx);
             let first_str: str = slice_source_str(cst.tokens.source, s0, e0);
-            if first_str.len() == 10_usize and is_valid_toml_ymd(first_str.as_bytes()) {
+            if first_str.len() == 10_usize and is_valid_toml_ymd_prefix(first_str.as_bytes()) {
                 let ws_tok: TomlToken = get_toml_token(&cst.tokens, tok_cursor.*);
                 let time_cand_idx: u32 = tok_cursor.* + 1_u32;
                 let time_cand_tok: TomlToken = get_toml_token(&cst.tokens, time_cand_idx);

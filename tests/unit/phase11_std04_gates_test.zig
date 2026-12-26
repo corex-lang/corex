@@ -669,6 +669,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\/# Renders deterministic `NO_COLOR=1` monochrome snapshots for 8-lane `render_diagnostic`, `render_box_table`,
         \\/# Myers `render_unified_diff`, and `TransactionalPatcher` with zero ANSI escapes or colored emojis.
         \\
+        \\use cx/ansi.TermCaps;
         \\use cx/cli & .{
         \\    ByteTextEdit,
         \\    ColAlign,
@@ -677,7 +678,6 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    LabeledSpanView,
         \\    ShellKind,
         \\    SourceSpanView,
-        \\    TermCaps,
         \\    TransactionalPatcher,
         \\    glyphs,
         \\};
@@ -869,7 +869,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    unsafe {
         \\        env.remove_var("NO_COLOR")
         \\    } catch {};
-        \\    if caps.color_enabled {
+        \\    if caps.has_color() {
         \\        return false;
         \\    }
         \\
@@ -1156,6 +1156,50 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-pos"];
         \\    _ = cli.parse_from_slice[BadPosBeforeFlag](&argv).ok();
+        \\    return 0;
+        \\}
+    ++ "\n",
+        .e0510_compile_assertion_failed,
+    );
+
+    try expectCompileFail(
+        allocator,
+        io,
+        "gate2_neg_short_alias_flag_cluster_collision",
+        \\use cx/cli;
+        \\@cli_command(name: "bad-alias-cluster", version: "0.1.0")
+        \\struct BadShortAliasFlagCluster {
+        \\    @flag(short: 'n', long: "dry-run")
+        \\    dry_run: bool = false,
+        \\    @flag(short: 'g', long: "global")
+        \\    global: bool = false,
+        \\    @flag(short_alias: "ng", long: "no-git")
+        \\    no_git: bool = false,
+        \\}
+        \\pub fn main(): i32 {
+        \\    let argv: [str; 1] = ["bad-alias-cluster"];
+        \\    _ = cli.parse_from_slice[BadShortAliasFlagCluster](&argv).ok();
+        \\    return 0;
+        \\}
+    ++ "\n",
+        .e0510_compile_assertion_failed,
+    );
+
+    try expectCompileFail(
+        allocator,
+        io,
+        "gate2_neg_short_alias_arg_cluster_collision",
+        \\use cx/cli;
+        \\@cli_command(name: "bad-alias-arg", version: "0.1.0")
+        \\struct BadShortAliasArgCluster {
+        \\    @arg(short: 'j', long: "jobs")
+        \\    jobs: u16 = 4,
+        \\    @flag(short_alias: "j8", long: "jobs-eight")
+        \\    jobs_eight: bool = false,
+        \\}
+        \\pub fn main(): i32 {
+        \\    let argv: [str; 1] = ["bad-alias-arg"];
+        \\    _ = cli.parse_from_slice[BadShortAliasArgCluster](&argv).ok();
         \\    return 0;
         \\}
     ++ "\n",
@@ -1791,7 +1835,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
     const gate4_app_src =
         \\/# Gate 4 Deterministic Simulation, OOM Sweep, SimVfs Crash Durability & TORC8 Shrinking Probe
         \\/#
-        \\/# Verifies bit-identical multi-seed `sim.run_with_seed` `ExecutionDigest` replay across virtual `sleep`,
+        \\/# Verifies bit-identical multi-seed `sim.run` `ExecutionDigest` replay across virtual `sleep`,
         \\/# `Map[u64, u64]` seeded hashing, and `SimEnv`, plus `0..N_alloc` OOM sweeps across `System` and `Arena` slabs.
         \\/#
         \\/# Validates `SimVfs` `crash_remount_vfs` durability and `TORC8` `0x4358_465A_3230_3236` 5-pass shortlex shrinking.
@@ -1824,8 +1868,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\        max_steps: 10_000,
         \\        check_determinism: true,
         \\    };
-        \\    let digest: u64 = sim.run_with_seed(
-        \\        cfg,
+        \\    let digest: u64 = sim.run(
         \\        || {
         \\            let t0 = Instant.now();
         \\            cx.time.sleep(Duration.from_millis(125));
@@ -1857,6 +1900,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\                step += 1_u64;
         \\            }
         \\        },
+        \\        config: cfg,
         \\    ) catch return .None;
         \\    return .Some(digest);
         \\}
@@ -1883,8 +1927,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\        max_steps: 10_000,
         \\        check_determinism: true,
         \\    };
-        \\    let oom_res = sim.run_with_seed(
-        \\        oom_cfg,
+        \\    let oom_res = sim.run(
         \\        || {
         \\            if OwnPtr[u64].try_new(0xABCD_1234_u64) is .Ok(sys_box) {
         \\                var dyn_vec = Vec[u64].new();
@@ -1933,6 +1976,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\            let view_14: &[u8] = (&check_buf)[0..14];
         \\            assert_bytes_eq(view_14, b"durable-header");
         \\        },
+        \\        config: oom_cfg,
         \\    );
         \\    let post_stats = cx.mem.snapshot_alloc_telemetry();
         \\    return oom_res is .Ok(_)
@@ -3132,6 +3176,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\/# `TomlEditor` edit coalescing, `apply_in_memory` OOM/bounds guards, `>= 10,000`-line diagnostic
         \\/# gutter alignment, `SimVfs` `64 MiB` + `EBADF` enforcement, `exempt_depth` resets, and `align: 32` `Arbitrary`.
         \\
+        \\use cx/ansi.TermCaps;
         \\use cx/cli & .{
         \\    ByteTextEdit,
         \\    ColAlign,
@@ -3139,7 +3184,6 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    DiagReportView,
         \\    LabeledSpanView,
         \\    SourceSpanView,
-        \\    TermCaps,
         \\    TransactionalPatcher,
         \\};
         \\use cx/env;
@@ -3242,10 +3286,11 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\fn is_ansi_utf8_truncation_ok(): bool {
         \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
         \\    let mono_caps = TermCaps {
-        \\        color_enabled: false,
+        \\        color_depth: .None,
         \\        is_tty: false,
         \\        sync_output_2026: false,
         \\        width_cols: 80,
+        \\        ..
         \\    };
         \\    let cols: [ColumnSpec; 1] = [
         \\        ColumnSpec { header: "Cell", align: ColAlign.Left, min_width: 4, max_width: 4 },
@@ -3463,10 +3508,11 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\        ..
         \\    };
         \\    let mono_caps = TermCaps {
-        \\        color_enabled: false,
+        \\        color_depth: .None,
         \\        is_tty: false,
         \\        sync_output_2026: false,
         \\        width_cols: 100,
+        \\        ..
         \\    };
         \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
         \\    var diag_sw = SliceWriter.new(&mut scratch);
@@ -3495,8 +3541,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\        max_steps: 10_000,
         \\        check_determinism: false,
         \\    };
-        \\    let sim_res = sim.run_with_seed(
-        \\        sim_cfg,
+        \\    let sim_res = sim.run(
         \\        || {
         \\            var vfs_file = File.create("vfs_bounds.bin") catch unreachable;
         \\            let staged = StagedAtomicFile.create("staged_ebadf.bin") catch {
@@ -3558,6 +3603,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\                unreachable
         \\            }
         \\        },
+        \\        config: sim_cfg,
         \\    );
         \\    return sim_res is .Ok(_);
         \\}

@@ -11,7 +11,8 @@
 
 use cx/meta.TypeInfo;
 
-use ./cli.{ColorChoice, TermCaps, render_unified_diff};
+use ./ansi.{ColorChoice, TermCaps};
+use ./cli.render_unified_diff;
 use ./cli/glyphs;
 use ./col.{Map, Set, SmallVec, Vec};
 use ./crypto/wyhash;
@@ -32,7 +33,7 @@ use ./mem.{
 };
 use ./path.PathBuf;
 use ./process.{Command, Stdio};
-use ./str.String;
+use ./str.{String, plural};
 use ./time.Instant;
 
 @cfg(test)
@@ -182,7 +183,7 @@ pub(super) struct TestHarnessSlab {
     pub(super) cmp_events: u64,
     /| Count of unique `SanCov` edges unlocked across `sweep_sancov_counters_simd` calls in this process.
     pub(super) ever_hit_edges: usize,
-    /| Active `*mut opaque` (`*mut sim.SimWorld`) bound during `sim.run_with_seed` (`null` outside `--sim`).
+    /| Active `*mut opaque` (`*mut sim.SimWorld`) bound during `sim.run` (`null` outside `--sim`).
     pub(super) active_sim_world: *mut opaque,
     /| Pointer to active test item UTF-8 name bytes (`null` when idle).
     pub(super) active_test_ptr: *u8,
@@ -2943,11 +2944,11 @@ pub fn run_unit_test(
         };
         begin_active_test_context(name, TEST_MODE_SIM, eff_seed);
         let sim_started = Instant.now();
-        if sim.run_with_seed(
-            sim_cfg,
+        if sim.run(
             || {
                 test_fn();
             },
+            config: sim_cfg,
         ) is .Err(sim_err) {
             if not has_cleared_active_test_with_prior_evt() {
                 let sim_msg = String.fmt(f"simulation invariant violation: {sim_err:?}");
@@ -3051,11 +3052,13 @@ pub fn run_unit_test(
     let leaked_sys: bool = was_off and after.live_system_blocks > before.live_system_blocks;
     let leaked_slab: bool = was_off and after.live_arena_slabs > before.live_arena_slabs;
     if leaked_sys or leaked_slab {
-        let delta_sys: u64 = after.live_system_blocks -| before.live_system_blocks;
-        let delta_slab: u64 = after.live_arena_slabs -| before.live_arena_slabs;
+        let delta_sys_u64: u64 = after.live_system_blocks -| before.live_system_blocks;
+        let delta_slab_u64: u64 = after.live_arena_slabs -| before.live_arena_slabs;
+        let delta_sys = delta_sys_u64 as| usize;
+        let delta_slab = delta_slab_u64 as| usize;
         if not has_reactor and not has_cleared_active_test_with_prior_evt() {
             let leak_msg = String.fmt(
-                f"memory leak: {delta_sys} System block(s), {delta_slab} Arena slab(s)",
+                f"memory leak: {plural(delta_sys, "System block")}, {plural(delta_slab, "Arena slab")}",
             );
             emit_test_fail_ipc_frame(
                 name,
@@ -3074,7 +3077,7 @@ pub fn run_unit_test(
             _ = has_cleared_active_test_with_prior_evt();
         }
         eprintln(
-            f"  {glyphs.FAIL} {name} (memory leak: {delta_sys} System block(s), {delta_slab} Arena slab(s))",
+            f"  {glyphs.FAIL} {name} (memory leak: {plural(delta_sys, "System block")}, {plural(delta_slab, "Arena slab")})",
         );
         record_runner_outcome(false, false);
         return false;
@@ -3163,8 +3166,7 @@ pub fn run_unit_test_fallible[E](
         };
         begin_active_test_context(name, TEST_MODE_SIM, eff_seed);
         let sim_started = Instant.now();
-        if sim.run_with_seed(
-            sim_cfg,
+        if sim.run(
             || {
                 if test_fn() is .Err(_) and not err_ptr.is_null() {
                     unsafe {
@@ -3172,6 +3174,7 @@ pub fn run_unit_test_fallible[E](
                     }
                 }
             },
+            config: sim_cfg,
         ) is .Err(sim_err) {
             if not has_cleared_active_test_with_prior_evt() {
                 let sim_msg = String.fmt(f"simulation invariant violation: {sim_err:?}");
@@ -3537,7 +3540,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
                 );
                 _ = has_cleared_active_test_with_prior_evt();
             }
-            eprintln(f"  {glyphs.FAIL} {name} (minimized failure to {shrunk.len()} byte(s))");
+            eprintln(f"  {glyphs.FAIL} {name} (minimized failure to {plural(shrunk.len(), "byte")})");
             record_runner_outcome(false, false);
             return false;
         }
@@ -3625,7 +3628,7 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): b
                     _ = has_cleared_active_test_with_prior_evt();
                 }
                 eprintln(
-                    f"  {glyphs.FAIL} {name} (minimized fuzz failure to {shrunk.len()} byte(s))",
+                    f"  {glyphs.FAIL} {name} (minimized fuzz failure to {plural(shrunk.len(), "byte")})",
                 );
                 return true;
             }
@@ -3861,7 +3864,7 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](
                 _ = has_cleared_active_test_with_prior_evt();
             }
             eprintln(
-                f"  {glyphs.FAIL} {name} (property counterexample shrunk to {shrunk.len()} choice byte(s))",
+                f"  {glyphs.FAIL} {name} (property counterexample shrunk to {plural(shrunk.len(), "choice byte")})",
             );
             record_runner_outcome(false, false);
             return false;
@@ -4143,7 +4146,7 @@ test "ChoiceSpan 12B layout, ChoiceCursor 0x00 defaults, and @derive(Arbitrary) 
 test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM sweep, and crash_remount_vfs" {
     assert(not sim.should_buggify());
 
-    // [1] Full `run_with_seed` calibration + determinism check + `0..N_alloc` countdown OOM recovery + `SimVfs`:
+    // [1] Full `sim.run` calibration + determinism check + `0..N_alloc` countdown OOM recovery + `SimVfs`:
     let cfg = sim.SimConfig {
         seed: 0xC02E_5140_u64,
         schedule_mode: .Pct,
@@ -4152,8 +4155,7 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
         max_steps: 10_000,
         check_determinism: true,
     };
-    let digest_a: u64 = sim.run_with_seed(
-        cfg,
+    let digest_a: u64 = sim.run(
         || {
             let t0 = Instant.now();
             cx.time.sleep(Duration.from_millis(250));
@@ -4196,10 +4198,10 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
             assert(read_n == 12_usize);
             assert_bytes_eq(read_buf[0..12], b"v1-committed");
         },
+        config: cfg,
     ) catch unreachable;
 
-    let digest_b: u64 = sim.run_with_seed(
-        cfg,
+    let digest_b: u64 = sim.run(
         || {
             let t0 = Instant.now();
             cx.time.sleep(Duration.from_millis(250));
@@ -4227,12 +4229,12 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
             _ = reopen_f.read(&mut read_buf) catch unreachable;
             reopen_f.close();
         },
+        config: cfg,
     ) catch unreachable;
     assert(digest_a == digest_b);
 
     // [2] Verify golden `.snap` update + match entirely inside `SimVfs` without touching host disk:
-    let snap_res = sim.run_with_seed(
-        sim.SimConfig { seed: 77_u64, oom_mode: .Off, check_determinism: false, .. },
+    let snap_res = sim.run(
         || {
             unsafe {
                 cx.env.set_var("COREX_UPDATE_SNAPSHOTS", "1") catch unreachable;
@@ -4244,6 +4246,7 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
             }
             assert_snapshot("greeting_card", "hello\nworld\n", snap_dir: "sim_snaps");
         },
+        config: sim.SimConfig { seed: 77_u64, oom_mode: .Off, check_determinism: false, .. },
     );
     assert(snap_res is .Ok(_));
 
@@ -4549,7 +4552,7 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
     fixture_box.free();
     pcs_box.free();
 
-    // [2] `sim.run_with_seed` (`check_determinism: true`) with `Map[u64, u64]` insertions + iteration:
+    // [2] `sim.run` (`check_determinism: true`) with `Map[u64, u64]` insertions + iteration:
     let map_sim_cfg = sim.SimConfig {
         seed: 0x514D_A900_u64,
         schedule_mode: .Pct,
@@ -4558,8 +4561,7 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
         max_steps: 10_000,
         check_determinism: true,
     };
-    let map_digest_1: u64 = sim.run_with_seed(
-        map_sim_cfg,
+    let map_digest_1: u64 = sim.run(
         || {
             var table = Map[u64, u64].new();
             var key_i: u64 = 0;
@@ -4583,9 +4585,9 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
             assert(iter_step == 24_u64);
             assert(value_sum == 2_676_u64);
         },
+        config: map_sim_cfg,
     ) catch unreachable;
-    let map_digest_2: u64 = sim.run_with_seed(
-        map_sim_cfg,
+    let map_digest_2: u64 = sim.run(
         || {
             var table = Map[u64, u64].new();
             var key_i: u64 = 0;
@@ -4603,6 +4605,7 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
                 iter_step += 1_u64;
             }
         },
+        config: map_sim_cfg,
     ) catch unreachable;
     assert(map_digest_1 == map_digest_2);
 
