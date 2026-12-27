@@ -778,8 +778,14 @@ fn ptrIntType(emitter: *const LlvmModuleEmitter) []const u8 {
     return if (emitter.cfg.target.isWasm()) "i32" else "i64";
 }
 
-/// Returns the function attribute suffix (`"nounwind"` on `wasm32`, `"nounwind uwtable(sync)"` on native).
+/// Returns the function attribute suffix (`"nounwind"` on `wasm32`, `"nounwind uwtable(sync)"` on native, plus `minsize optsize` in `-Oz`).
 fn fnUnwindAttrs(emitter: *const LlvmModuleEmitter) []const u8 {
+    if (emitter.cfg.opt_level == .release_small_oz) {
+        return if (emitter.cfg.target.isWasm())
+            "nounwind minsize optsize"
+        else
+            "nounwind minsize optsize uwtable(sync)";
+    }
     return if (emitter.cfg.target.isWasm()) "nounwind" else "nounwind uwtable(sync)";
 }
 
@@ -3350,6 +3356,10 @@ fn emitRodataAndRuntimeHelpers(
             _ = try emitter.markExternDeclared("snprintf");
             try emitter.print("declare i32 @snprintf(ptr, {s}, ptr, ...) nounwind\n", .{ptr_int});
         }
+        _ = try emitter.markExternDeclared("memcmp");
+        _ = try emitter.markExternDeclared("memcpy");
+        _ = try emitter.markExternDeclared("memmove");
+        _ = try emitter.markExternDeclared("memset");
         try emitter.writeAll("declare void @llvm.trap() cold noreturn nounwind\n\n");
         try emitter.print(
             "define internal void @_cx_rt_init() {s} {{\nentry:\n  ret void\n}}\n\n" ++
@@ -28159,6 +28169,99 @@ pub fn emitModule(
                 "  %_res_hi = getelementptr inbounds i64, ptr %_res, i32 1\n" ++
                 "  store i64 %_hi, ptr %_res_hi, align 8\n" ++
                 "  ret void\n" ++
+                "}\n\n" ++
+                "define weak_odr hidden i32 @memcmp(ptr readonly %_a, ptr readonly %_b, i32 %_n) " ++
+                "unnamed_addr nounwind minsize optsize \"no-builtins\" {\n" ++
+                "entry:\n" ++
+                "  br label %loop\n" ++
+                "loop:\n" ++
+                "  %_i = phi i32 [ 0, %entry ], [ %_ni, %step ]\n" ++
+                "  %_done = icmp uge i32 %_i, %_n\n" ++
+                "  br i1 %_done, label %eq, label %body\n" ++
+                "body:\n" ++
+                "  %_pa = getelementptr inbounds i8, ptr %_a, i32 %_i\n" ++
+                "  %_pb = getelementptr inbounds i8, ptr %_b, i32 %_i\n" ++
+                "  %_ba = load i8, ptr %_pa, align 1\n" ++
+                "  %_bb = load i8, ptr %_pb, align 1\n" ++
+                "  %_same = icmp eq i8 %_ba, %_bb\n" ++
+                "  br i1 %_same, label %step, label %diff\n" ++
+                "step:\n" ++
+                "  %_ni = add nuw i32 %_i, 1\n" ++
+                "  br label %loop\n" ++
+                "diff:\n" ++
+                "  %_za = zext i8 %_ba to i32\n" ++
+                "  %_zb = zext i8 %_bb to i32\n" ++
+                "  %_sub = sub nsw i32 %_za, %_zb\n" ++
+                "  ret i32 %_sub\n" ++
+                "eq:\n" ++
+                "  ret i32 0\n" ++
+                "}\n\n" ++
+                "define weak_odr hidden ptr @memcpy(ptr %_dst, ptr readonly %_src, i32 %_n) " ++
+                "unnamed_addr nounwind minsize optsize \"no-builtins\" {\n" ++
+                "entry:\n" ++
+                "  br label %loop\n" ++
+                "loop:\n" ++
+                "  %_i = phi i32 [ 0, %entry ], [ %_ni, %body ]\n" ++
+                "  %_done = icmp uge i32 %_i, %_n\n" ++
+                "  br i1 %_done, label %exit, label %body\n" ++
+                "body:\n" ++
+                "  %_ps = getelementptr inbounds i8, ptr %_src, i32 %_i\n" ++
+                "  %_pd = getelementptr inbounds i8, ptr %_dst, i32 %_i\n" ++
+                "  %_bv = load i8, ptr %_ps, align 1\n" ++
+                "  store i8 %_bv, ptr %_pd, align 1\n" ++
+                "  %_ni = add nuw i32 %_i, 1\n" ++
+                "  br label %loop\n" ++
+                "exit:\n" ++
+                "  ret ptr %_dst\n" ++
+                "}\n\n" ++
+                "define weak_odr hidden ptr @memmove(ptr %_dst, ptr readonly %_src, i32 %_n) " ++
+                "unnamed_addr nounwind minsize optsize \"no-builtins\" {\n" ++
+                "entry:\n" ++
+                "  %_di = ptrtoint ptr %_dst to i32\n" ++
+                "  %_si = ptrtoint ptr %_src to i32\n" ++
+                "  %_fwd = icmp ule i32 %_di, %_si\n" ++
+                "  br i1 %_fwd, label %f_loop, label %b_loop\n" ++
+                "f_loop:\n" ++
+                "  %_fi = phi i32 [ 0, %entry ], [ %_fni, %f_body ]\n" ++
+                "  %_fdone = icmp uge i32 %_fi, %_n\n" ++
+                "  br i1 %_fdone, label %exit, label %f_body\n" ++
+                "f_body:\n" ++
+                "  %_fps = getelementptr inbounds i8, ptr %_src, i32 %_fi\n" ++
+                "  %_fpd = getelementptr inbounds i8, ptr %_dst, i32 %_fi\n" ++
+                "  %_fbv = load i8, ptr %_fps, align 1\n" ++
+                "  store i8 %_fbv, ptr %_fpd, align 1\n" ++
+                "  %_fni = add nuw i32 %_fi, 1\n" ++
+                "  br label %f_loop\n" ++
+                "b_loop:\n" ++
+                "  %_bi = phi i32 [ %_n, %entry ], [ %_bpi, %b_body ]\n" ++
+                "  %_bdone = icmp eq i32 %_bi, 0\n" ++
+                "  br i1 %_bdone, label %exit, label %b_body\n" ++
+                "b_body:\n" ++
+                "  %_bpi = sub i32 %_bi, 1\n" ++
+                "  %_bps = getelementptr inbounds i8, ptr %_src, i32 %_bpi\n" ++
+                "  %_bpd = getelementptr inbounds i8, ptr %_dst, i32 %_bpi\n" ++
+                "  %_bbv = load i8, ptr %_bps, align 1\n" ++
+                "  store i8 %_bbv, ptr %_bpd, align 1\n" ++
+                "  br label %b_loop\n" ++
+                "exit:\n" ++
+                "  ret ptr %_dst\n" ++
+                "}\n\n" ++
+                "define weak_odr hidden ptr @memset(ptr %_dst, i32 %_val, i32 %_n) " ++
+                "unnamed_addr nounwind minsize optsize \"no-builtins\" {\n" ++
+                "entry:\n" ++
+                "  %_b = trunc i32 %_val to i8\n" ++
+                "  br label %loop\n" ++
+                "loop:\n" ++
+                "  %_i = phi i32 [ 0, %entry ], [ %_ni, %body ]\n" ++
+                "  %_done = icmp uge i32 %_i, %_n\n" ++
+                "  br i1 %_done, label %exit, label %body\n" ++
+                "body:\n" ++
+                "  %_pd = getelementptr inbounds i8, ptr %_dst, i32 %_i\n" ++
+                "  store i8 %_b, ptr %_pd, align 1\n" ++
+                "  %_ni = add nuw i32 %_i, 1\n" ++
+                "  br label %loop\n" ++
+                "exit:\n" ++
+                "  ret ptr %_dst\n" ++
                 "}\n\n",
         ) catch return error.OutOfMemory;
     }

@@ -4025,8 +4025,9 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "    if cfg.mode == .DryRun {\n" ++
         "        return .Ok(stage_bytes +| (started.elapsed().saturating_add(deadline_win).as_millis() as% usize));\n" ++
         "    }\n\n" ++
-        "    Dir.open(root_dir)?.close();\n\n" ++
-        "    var file_handle = File.open(target_buf.as_path())?;\n" ++
+        "    let root_handle: Dir = root_dir.open_dir()?;\n" ++
+        "    root_handle.close();\n\n" ++
+        "    var file_handle: File = target_buf.open()?;\n" ++
         "    var read_backing: [u8; 64] = [0_u8; 64];\n" ++
         "    var buf_reader = BufReader.over_slice(file_handle.as_reader(), &mut read_backing);\n" ++
         "    let peeked_len = (buf_reader.peek(1_usize) catch |read_err| {\n" ++
@@ -4142,7 +4143,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
     }
 
-    // Confirm all `53` canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
+    // Confirm all `58` canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
     for (corex.query_db.STD_CORE_CANONICAL_MODULES) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);
         try std.testing.expect(session.mounted_file_set.contains(std_fid.asInt()));
@@ -4173,7 +4174,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     const over_uninit_pos = PosHelper.locateOffset(app_cx, "OutBuf.over_uninit(", "OutBuf.".len + 2);
     const buf_writer_ty_pos = PosHelper.locateOffset(app_cx, "BufWriter.over_uninit(", 2);
     const path_buf_ty_pos = PosHelper.locateOffset(app_cx, "PathBuf.from(", 2);
-    const file_open_pos = PosHelper.locateOffset(app_cx, "File.open(target_buf", "File.".len + 1);
+    const file_open_pos = PosHelper.locateOffset(app_cx, "target_buf.open()", "target_buf.".len + 1);
     const instant_now_pos = PosHelper.locateOffset(app_cx, "Instant.now()", "Instant.".len + 1);
     const env_get_var_pos = PosHelper.locateOffset(app_cx, "env.get_var(", "env.".len + 2);
     const command_new_pos = PosHelper.locateOffset(app_cx, "Command.new(", "Command.".len + 1);

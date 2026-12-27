@@ -9584,6 +9584,12 @@ const MirLowerer = struct {
         const tok = node.origin_token;
         const opt_hir = HirIndex.fromInt(node.data.lhs);
         const fallback_hir = HirIndex.fromInt(node.data.rhs);
+        const has_val = node.type_id != .unit_ty and node.type_id != .never_ty;
+        const has_result_regions = has_val and self.hasTypeRegions(node.type_id);
+        const pre_orelse_local_len = self.body.locals.items.len;
+        const pre_orelse_inst_len = self.body.insts.len;
+        var cond_ref_loans: std.ArrayListUnmanaged(CondRefLoanSpec) = .empty;
+        defer cond_ref_loans.deinit(self.allocator);
 
         const opt_borrow_base = self.active_expr_borrows.items.len;
         const opt_val = try self.lowerRValue(opt_hir);
@@ -9591,7 +9597,7 @@ const MirLowerer = struct {
             self.active_expr_borrows.items.len = opt_borrow_base;
             return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
         }
-        if (!self.hasTypeRegions(node.type_id)) {
+        if (!has_result_regions) {
             try self.popAndCloseBorrowsTo(opt_borrow_base, tok);
         }
 
@@ -9617,7 +9623,6 @@ const MirLowerer = struct {
             .operands = .{ .lhs = discr_val.asInt(), .rhs = some_tag_val.asInt() },
         }, tok);
 
-        const has_val = node.type_id != .unit_ty and node.type_id != .never_ty;
         const res_var = if (has_val)
             try self.allocTempLocal(node.type_id, tok, false, false)
         else
@@ -9650,9 +9655,15 @@ const MirLowerer = struct {
         const fb_borrow_base = self.active_expr_borrows.items.len;
         const fb_val = try self.lowerRValue(fallback_hir);
         if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
-            if (!self.hasTypeRegions(node.type_id)) {
-                try self.popAndCloseBorrowsTo(fb_borrow_base, tok);
+            if (has_result_regions) {
+                try self.collectBranchBorrowsIntoCondRefLoans(
+                    &cond_ref_loans,
+                    fb_borrow_base,
+                    pre_orelse_inst_len,
+                    pre_orelse_local_len,
+                );
             }
+            try self.popAndCloseBorrowsTo(fb_borrow_base, tok);
             if (has_val) try self.ssa.writeVariable(res_var.asInt(), self.cur_bb, fb_val);
             try self.emitBr(join_bb, &.{});
         } else {
@@ -9662,6 +9673,17 @@ const MirLowerer = struct {
         try self.ssa.sealBlock(join_bb);
         _ = &has_reaches_join;
         self.cur_bb = join_bb;
+        if (has_result_regions) {
+            for (cond_ref_loans.items) |loan_spec| {
+                const join_ref_tok = try self.emitGhostOpen(
+                    if (loan_spec.is_mut) .ghost_access_inout else .ghost_access_let,
+                    loan_spec.place_id,
+                    .addr_borrow,
+                    tok,
+                );
+                try self.active_expr_borrows.append(self.allocator, join_ref_tok);
+            }
+        }
         if (has_val) return self.ssa.readVariable(res_var.asInt(), join_bb);
         return self.emitUnitVal(tok);
     }
@@ -10579,6 +10601,10 @@ const MirLowerer = struct {
         const arms = self.hir_store.match_arms.items[arm_start .. arm_start + arm_len];
         const is_destructuring_let = self.isDestructuringLetMatch(node);
         const fsm_meta_opt = self.hir_store.labeled_matches.get(match_hir.asInt());
+        const pre_match_local_len = self.body.locals.items.len;
+        const pre_match_inst_len = self.body.insts.len;
+        var match_ref_loans: std.ArrayListUnmanaged(CondRefLoanSpec) = .empty;
+        defer match_ref_loans.deinit(self.allocator);
 
         // [1] Materialize scrutinee into an addressable `PlaceId` so sub-places can project & downcast:
         const scrut_borrow_base = self.active_expr_borrows.items.len;
@@ -10778,6 +10804,7 @@ const MirLowerer = struct {
                 }
                 try self.popAndCloseBorrowsTo(header_check_base, arm.origin_token);
             }
+            const arm_body_borrow_base = self.active_expr_borrows.items.len;
             const arm_val = try self.lowerRValue(arm.body_hir);
             if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
                 if (is_destructuring_let and arm_i == 0) {
@@ -10799,6 +10826,14 @@ const MirLowerer = struct {
                     }
                     self.ssa.setTerminator(self.cur_bb, .{ .kind = .unreachable_term });
                 } else {
+                    if (has_val and self.hasTypeRegions(node.type_id)) {
+                        try self.collectBranchBorrowsIntoCondRefLoans(
+                            &match_ref_loans,
+                            arm_body_borrow_base,
+                            pre_match_inst_len,
+                            pre_match_local_len,
+                        );
+                    }
                     try self.popAndCloseBorrowsTo(arm_borrow_base, arm.origin_token);
                     if (arm_storage_locals != null) {
                         try self.exitLexicalScopeCleanups(outer_scope_depth + 1, true, arm.origin_token);
@@ -10840,14 +10875,31 @@ const MirLowerer = struct {
             if (!is_closing_scrut_early) {
                 try self.popAndCloseBorrowsTo(scrut_borrow_base, tok);
             }
-        } else if (has_any_arm_ref and fsm_meta_opt == null) {
-            const join_ref_tok = try self.emitGhostOpen(
-                if (has_any_mut_arm_ref) .ghost_access_inout else .ghost_access_let,
-                scrut_place,
-                .addr_borrow,
-                tok,
-            );
-            try self.active_expr_borrows.append(self.allocator, join_ref_tok);
+        } else {
+            const has_scrut_join_loan = has_any_arm_ref and fsm_meta_opt == null;
+            if (has_scrut_join_loan) {
+                const join_ref_tok = try self.emitGhostOpen(
+                    if (has_any_mut_arm_ref) .ghost_access_inout else .ghost_access_let,
+                    scrut_place,
+                    .addr_borrow,
+                    tok,
+                );
+                try self.active_expr_borrows.append(self.allocator, join_ref_tok);
+            }
+            for (match_ref_loans.items) |loan_spec| {
+                if (has_scrut_join_loan and isSamePlacePath(self.body, loan_spec.place_id, scrut_place) and
+                    (!loan_spec.is_mut or has_any_mut_arm_ref))
+                {
+                    continue;
+                }
+                const arm_join_tok = try self.emitGhostOpen(
+                    if (loan_spec.is_mut) .ghost_access_inout else .ghost_access_let,
+                    loan_spec.place_id,
+                    .addr_borrow,
+                    tok,
+                );
+                try self.active_expr_borrows.append(self.allocator, arm_join_tok);
+            }
         }
 
         if (has_val) {

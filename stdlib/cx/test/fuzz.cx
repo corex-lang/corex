@@ -7,10 +7,12 @@ use core/simd.Simd;
 use cx/crypto/blake3;
 
 use ../col.Vec;
+use ../encoding.Hex;
+use ../fs.FsError;
 use ../mem.{enter_alloc_exempt, exit_alloc_exempt};
+use ../path.{Path, PathBuf};
 use ../str.String;
 use ../test.{
-    HEX_DIGITS_LOWER,
     MAX_SANCOV_SPANS,
     SancovCntrSpan,
     SancovPcSpan,
@@ -26,7 +28,6 @@ use ../test.{
     register_sancov_atexit_once,
     sanitize_artifact_slug,
     slab_total_sancov_edges,
-    str_from_valid_utf8,
 };
 use ../time.Instant;
 use ./sim;
@@ -1356,29 +1357,19 @@ pub fn save_crash_artifact(
     /,
     *,
     corpus_root: str = "tests/fuzz/corpus",
-): String!cx.fs.FsError {
+): String!FsError {
     let digest: [u8; 32] = blake3.hash(minimized);
     var hex16_bytes: [u8; 16] = [0_u8; 16];
-    var i: usize = 0;
-    while i < 8_usize {
-        let byte_v: u8 = digest[i];
-        let hi_nib = (byte_v >> 4_u8) as usize;
-        let lo_nib = (byte_v & 0x0F_u8) as usize;
-        let out_hi: usize = i * 2_usize;
-        let out_lo: usize = out_hi +% 1_usize;
-        if out_hi < hex16_bytes.len() and hi_nib < HEX_DIGITS_LOWER.len() {
-            hex16_bytes[out_hi] = HEX_DIGITS_LOWER[hi_nib];
-        }
-        if out_lo < hex16_bytes.len() and lo_nib < HEX_DIGITS_LOWER.len() {
-            hex16_bytes[out_lo] = HEX_DIGITS_LOWER[lo_nib];
-        }
-        i += 1;
-    }
-    let hex16_str: str = str_from_valid_utf8(&hex16_bytes) orelse "0000000000000000";
+    let hex16_str: str = Hex.encode_into(digest[0..8], &mut hex16_bytes) catch "0000000000000000";
     let slug: String = sanitize_artifact_slug(target_name);
-    let dir_path = String.fmt(f"{corpus_root}/{slug.as_str()}");
-    cx.fs.create_dir_all(dir_path.as_str())?;
-    let artifact_path = String.fmt(f"{dir_path.as_str()}/crash-{hex16_str}.cxfuzz");
-    cx.fs.write_atomic(artifact_path.as_str(), minimized, durability: .CrashSafe)?;
-    return .Ok(own artifact_path);
+    let dir_pb: PathBuf = Path(corpus_root) / slug.as_str();
+    dir_pb.mkdir(parents: true)?;
+    let file_name = String.fmt(f"crash-{hex16_str}.cxfuzz");
+    let artifact_pb: PathBuf = dir_pb.as_path() / file_name.as_str();
+    artifact_pb.write_atomic(minimized, durability: .CrashSafe)?;
+    var out_str = String.new();
+    if artifact_pb.as_str() is .Some(valid_path) {
+        out_str.push_str(valid_path);
+    }
+    return .Ok(own out_str);
 }

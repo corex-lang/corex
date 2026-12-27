@@ -8627,7 +8627,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     if (scratch_m != 0) cur_scratch &= ~scratch_m;
                 }
 
-                // Dereference read/write uses loans stored in the base reference local:
+                // Dereference or `.slice_len` read/write uses loans stored in the base reference/slice local:
                 if (inst.op == .place_load or inst.op == .place_store or
                     inst.op == .place_discriminant or inst.op == .place_set_discrim)
                 {
@@ -8635,7 +8635,10 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         const pl_id = PlaceId.fromInt(inst.operands.lhs);
                         const projs = body.getPlaceProjections(pl_id);
                         const base_loc = body.places.items[inst.operands.lhs].base;
-                        if (projs.len > 0 and projs[0].kind == .deref and base_loc < local_count) {
+                        const is_deref_or_slice_len = projs.len > 0 and
+                            (projs[0].kind == .deref or
+                                (inst.op == .place_load and projs[projs.len - 1].kind == .slice_len));
+                        if (is_deref_or_slice_len and base_loc < local_count) {
                             cur_loans.unionInPlace(local_prov[base_loc].loan_mask);
                             cur_scratch |= local_prov[base_loc].scratch_mask;
                             recordLastUseTokens(loan_list.items, local_prov[base_loc].loan_mask, tok);

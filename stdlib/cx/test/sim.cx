@@ -13,6 +13,8 @@ use core/async.{
     SIM_OP_ENV_OP,
     SIM_OP_FS_CLOSE,
     SIM_OP_FS_DIR_OP,
+    SIM_OP_FS_LOCK,
+    SIM_OP_FS_MATERIALIZE,
     SIM_OP_FS_MMAP,
     SIM_OP_FS_OPEN,
     SIM_OP_FS_OP_BENEATH,
@@ -22,6 +24,7 @@ use core/async.{
     SIM_OP_FS_SEEK,
     SIM_OP_FS_STAT,
     SIM_OP_FS_SYNC,
+    SIM_OP_FS_WATCH_POLL,
     SIM_OP_FUTEX,
     SIM_OP_NET_BIND,
     SIM_OP_NET_LISTEN,
@@ -40,7 +43,7 @@ use core/async.{
 use ../async.{SimCqe, SimReactor};
 use ../col.Vec;
 use ../env.{SimEnvKvPair, SimEnvPayload, SimEnvSlice, SimEnvSubOp};
-use ../fs.Metadata;
+use ../fs.{FilePermissions, FileType, Metadata};
 use ../io.stdio_reset_live_frame_for_sim;
 use ../mem.{
     AllocStats,
@@ -218,23 +221,52 @@ struct SimFsMmapReq {
     mapped_len: usize,
 }
 
-/| In-memory simulated file inode separating durable `synced_bytes` from volatile `page_cache`.
+/| Mirror of `cx/fs` `SimDirEntryRaw` C-ABI directory entry payload (`SIM_OP_FS_DIR_OP` `next`).
+@repr(C) @derive(Copy)
+struct SimFsDirEntryRaw {
+    /| Pointer to entry base filename bytes owned by `SimVfsDirIter`.
+    name_ptr: *u8,
+    /| Byte length of `name_ptr`.
+    name_len: usize,
+    /| Logical byte size of the entry (`0` for directories).
+    size: u64,
+    /| Simulated 64-bit inode identifier.
+    inode_id: u64,
+    /| Low 12-bit POSIX permission mode (`0o644`, `0o755`, etc.).
+    mode_bits: u16,
+    /| `FileType` wire byte (`0 = RegularFile`, `1 = Directory`, `2 = Symlink`).
+    file_type: u8,
+    /| `1` when the entry is a symbolic link (`lstat` view), else `0`.
+    is_symlink: u8,
+    /| Reserved alignment padding (`0`).
+    _pad: u32,
+}
+
+/| In-memory simulated filesystem inode separating durable `synced_bytes` from volatile `page_cache`.
 struct SimVfsInode {
-    /| Normalized virtual path key.
+    /| Normalized virtual POSIX path key (`"/"`, `"/sim/work/file.txt"`, etc.).
     path: String,
+    /| Inode entry classification (`RegularFile`, `Directory`, `Symlink`).
+    file_type: FileType,
+    /| Simulated 12-bit POSIX permission mode (`0o644`, `0o755`, `0o700`, etc.).
+    mode_bits: u16,
+    /| Stable 64-bit simulated inode identifier (`>= 1`).
+    inode_id: u64,
+    /| Target path string when `file_type == .Symlink` (empty otherwise).
+    symlink_target: String,
     /| Crash-consistent bytes committed via `File.sync` or `write_atomic` (`CrashSafe` / `PowerSafe`).
     synced_bytes: Vec[u8],
     /| Volatile page-cache bytes written since the last durability barrier.
     unflushed_page_cache: Vec[u8],
-    /| `true` once at least one `sync` or durable `publish` committed this inode to simulated disk.
+    /| `true` once at least one `sync`, `mkdir`, or durable `publish` committed this inode to simulated disk.
     is_synced_created: bool,
     /| `true` when `unflushed_page_cache` differs from `synced_bytes`.
     has_unflushed: bool,
-    /| `true` when unlinked.
+    /| `true` when unlinked or removed.
     is_deleted: bool,
 }
 
-/| Simulated open file or staged-atomic descriptor inside `SimWorld`.
+/| Simulated open file, directory, lock, or staged-atomic descriptor inside `SimWorld`.
 struct SimVfsOpenFd {
     /| Backing `SimVfsInode` index inside `SimWorld.vfs_inodes`.
     inode_idx: usize,
@@ -242,12 +274,40 @@ struct SimVfsOpenFd {
     cursor: u64,
     /| Target publish path when opened via `StagedAtomicFile.create`.
     staged_dst_path: String,
+    /| Active advisory lock state (`0 = None`, `1 = Shared`, `2 = Exclusive`).
+    lock_mode: u8,
     /| `true` while descriptor remains open (unclosed descriptors fail leak check!).
     is_open: bool,
     /| `true` when opened in append mode.
     is_append: bool,
     /| `true` when backing a `StagedAtomicFile` temporary handle.
     is_staged_atomic: bool,
+}
+
+/| Shuffled directory entry snapshot stored inside an open `SimVfsDirIter`.
+struct SimVfsDirEntrySnap {
+    /| Base child filename (excluding parent prefix).
+    name: String,
+    /| Logical byte size at directory-snapshot time.
+    size: u64,
+    /| Child `inode_id`.
+    inode_id: u64,
+    /| Child 12-bit POSIX permission mode.
+    mode_bits: u16,
+    /| Child `FileType`.
+    file_type: FileType,
+    /| `true` when child is a `.Symlink`.
+    is_symlink: bool,
+}
+
+/| Simulated streaming `DirIter` handle (`SIM_DIR_ITER_BASE + idx`) with Fisher–Yates shuffled entries.
+struct SimVfsDirIter {
+    /| `SimPrng`-shuffled direct child snapshots captured at `Dir.entries()` / `walk()` open.
+    entries: Vec[SimVfsDirEntrySnap],
+    /| Next unconsumed index in `entries`.
+    cursor: usize,
+    /| `true` until `DirIter.close()` is called.
+    is_open: bool,
 }
 
 /| Simulated one-way network port partition rule `(from_port → to_port)`.
@@ -337,8 +397,14 @@ pub struct SimWorld {
     vfs_partial_rw_ppm: u32,
     /| Simulated `SimVfs` in-memory inode table.
     vfs_inodes: Vec[SimVfsInode],
-    /| Simulated `SimVfs` open file descriptor table (virtual FDs `SIM_VFS_FD_BASE + idx`).
+    /| Simulated `SimVfs` open file and directory descriptor table (virtual FDs `SIM_VFS_FD_BASE + idx`).
     vfs_fds: Vec[SimVfsOpenFd],
+    /| Simulated `SimVfs` active directory-iterator table (handles `SIM_DIR_ITER_BASE + idx`).
+    vfs_dir_iters: Vec[SimVfsDirIter],
+    /| Monotonic simulated 64-bit inode number generator (`>= 1`).
+    vfs_next_inode_id: u64,
+    /| Monotonic simulated `WatchId` counter (`>= 1`).
+    vfs_next_watch_id: u32,
     /| Simulated `SimNet` minimum link latency (ns).
     net_delay_min_ns: u64,
     /| Simulated `SimNet` maximum link latency (ns).
@@ -353,6 +419,8 @@ pub struct SimWorld {
     env_vars: Vec[SimEnvEntry],
     /| Scratch `SimEnvKvPair` buffer backing `SIM_OP_ENV_OP` `ListVars`.
     env_kv_scratch: Vec[SimEnvKvPair],
+    /| Scratch buffer holding derived XDG directory paths (`$HOME/.cache`, etc.) across `SIM_OP_ENV_OP`.
+    env_path_scratch: String,
     /| Simulated current working directory path (`/sim/work` default).
     env_cwd: String,
     /| Fixed `@no_alloc` 64-slot table tracking two-phase `should_buggify` site activation.
@@ -375,6 +443,21 @@ const SIM_INITIAL_WALL_NS: u64 = 1_767_225_600_000_000_000_u64;
 /| Virtual file descriptor base distinguishing `SimVfs` FDs from `SimReactor` loopback FDs.
 const SIM_VFS_FD_BASE: i32 = 10_000;
 
+/| Virtual non-null opaque handle base identifying `SimVfsDirIter` slots (`20_000 + slot`).
+const SIM_DIR_ITER_BASE: usize = 20_000;
+
+/| Maximum symbolic-link expansion hops inside `SimVfs` before returning `SIM_FAULT_ELOOP` (`32`).
+const MAX_SIM_SYMLINK_HOPS: usize = 32;
+
+/| Static virtual executable path returned by `SIM_OP_ENV_OP` `CurrentExe` (`"/sim/bin/corex"`).
+const SIM_DEFAULT_EXE_PATH: str = "/sim/bin/corex";
+
+/| Static virtual home directory returned by `SIM_OP_ENV_OP` `HomeDir` when `$HOME` is unset (`"/sim/home"`).
+const SIM_DEFAULT_HOME_PATH: str = "/sim/home";
+
+/| Static virtual temporary directory returned by `SIM_OP_ENV_OP` `TempDir` when `$TMPDIR` is unset (`"/sim/tmp"`).
+const SIM_DEFAULT_TMP_PATH: str = "/sim/tmp";
+
 /| Maximum byte size (`64 MiB`) permitted per virtual `SimVfs` file before returning `ENOSPC`.
 pub const MAX_SIM_VFS_FILE_BYTES: usize = 67_108_864_usize;
 
@@ -384,15 +467,29 @@ const FNV64_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325_u64;
 /| FNV-1a 64-bit prime multiplier for `SimWorld.fold_digest`.
 const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3_u64;
 
-/| Linux-normalized `.SimFault` errno constants (`ENOENT=2`, `EIO=5`, `EBADF=9`, `ENOSPC=28`, `ETIMEDOUT=110`).
+/| Simulated `.SimFault` file or directory not found (`-2` -> `.NotFound`).
 const SIM_FAULT_ENOENT: i64 = -2_i64;
-/| Simulated `.SimFault` I/O device error (`-5`).
+/| Simulated `.SimFault` I/O device error (`-5` -> `.Other`).
 const SIM_FAULT_EIO: i64 = -5_i64;
-/| Simulated `.SimFault` bad file descriptor (`-9`).
+/| Simulated `.SimFault` bad file descriptor (`-9` -> `.InvalidInput`).
 const SIM_FAULT_EBADF: i64 = -9_i64;
-/| Simulated `.SimFault` storage full error (`-28`).
+/| Simulated `.SimFault` target already exists (`-17` -> `.AlreadyExists`).
+const SIM_FAULT_EEXIST: i64 = -17_i64;
+/| Simulated `.SimFault` target is not a directory (`-20` -> `.NotADirectory`).
+const SIM_FAULT_ENOTDIR: i64 = -20_i64;
+/| Simulated `.SimFault` target is a directory (`-21` -> `.IsADirectory`).
+const SIM_FAULT_EISDIR: i64 = -21_i64;
+/| Simulated `.SimFault` invalid argument (`-22` -> `.InvalidInput`).
+const SIM_FAULT_EINVAL: i64 = -22_i64;
+/| Simulated `.SimFault` storage full error (`-28` -> `.StorageFull`).
 const SIM_FAULT_ENOSPC: i64 = -28_i64;
-/| Simulated `.SimFault` network timeout / partition error (`-110`).
+/| Simulated `.SimFault` advisory file lock conflict (`-35` -> `.FileLockConflict`).
+const SIM_FAULT_ELOCKCONFLICT: i64 = -35_i64;
+/| Simulated `.SimFault` non-empty directory removal (`-39` -> `.DirectoryNotEmpty`).
+const SIM_FAULT_ENOTEMPTY: i64 = -39_i64;
+/| Simulated `.SimFault` symlink loop or `O_NOFOLLOW` rejection (`-40` -> `.FilesystemLoop`).
+const SIM_FAULT_ELOOP: i64 = -40_i64;
+/| Simulated `.SimFault` network timeout / partition error (`-110` -> `.TimedOut`).
 const SIM_FAULT_ETIMEDOUT: i64 = -110_i64;
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -401,6 +498,148 @@ fn rotl64(val: u64, shift: u32, /): u64 {
     let lo_s: u64 = (shift as u64) & 63_u64;
     let hi_s: u64 = (64_u64 -% lo_s) & 63_u64;
     return (val << lo_s) | (val >> hi_s);
+}
+
+/| Returns `true` when `byte_val` is a POSIX or Windows path separator (`'/'` or `'\\'`).
+fn is_sim_sep(byte_val: u8, /): bool => byte_val == b'/' or byte_val == b'\\';
+
+/| Normalizes `raw_path` lexically against `base_dir` into a `'/'`-rooted virtual `SimVfs` path.
+fn normalize_sim_virtual_path(base_dir: str, raw_path: str, /): String {
+    var seg_starts: [usize; 128] = [0_usize; 128];
+    var seg_ends: [usize; 128] = [0_usize; 128];
+    var seg_from_raw: [bool; 128] = [false; 128];
+    var seg_count: usize = 0;
+
+    let raw_bytes: &[u8] = raw_path.as_bytes();
+    let is_abs: bool = if raw_bytes.len() > 0_usize => is_sim_sep(raw_bytes[0]) else false;
+    if not is_abs {
+        let base_bytes: &[u8] = base_dir.as_bytes();
+        var idx: usize = 0;
+        while idx < base_bytes.len() {
+            while idx < base_bytes.len() and is_sim_sep(base_bytes[idx]) {
+                idx += 1;
+            }
+            let start_pos: usize = idx;
+            while idx < base_bytes.len() and not is_sim_sep(base_bytes[idx]) {
+                idx += 1;
+            }
+            let seg_len: usize = idx -% start_pos;
+            if seg_len == 0_usize {
+                continue;
+            }
+            if seg_len == 1_usize and start_pos < base_bytes.len() and base_bytes[start_pos] == b'.' {
+                continue;
+            }
+            let next_pos: usize = start_pos +% 1_usize;
+            if seg_len == 2_usize
+                and start_pos < base_bytes.len()
+                and next_pos < base_bytes.len()
+                and base_bytes[start_pos] == b'.'
+                and base_bytes[next_pos] == b'.' {
+                seg_count -|= 1_usize;
+                continue;
+            }
+            if seg_count < 128_usize {
+                seg_starts[seg_count] = start_pos;
+                seg_ends[seg_count] = idx;
+                seg_from_raw[seg_count] = false;
+                seg_count += 1;
+            }
+        }
+    }
+
+    var r_idx: usize = 0;
+    while r_idx < raw_bytes.len() {
+        while r_idx < raw_bytes.len() and is_sim_sep(raw_bytes[r_idx]) {
+            r_idx += 1;
+        }
+        let start_pos: usize = r_idx;
+        while r_idx < raw_bytes.len() and not is_sim_sep(raw_bytes[r_idx]) {
+            r_idx += 1;
+        }
+        let seg_len: usize = r_idx -% start_pos;
+        if seg_len == 0_usize {
+            continue;
+        }
+        if seg_len == 1_usize and start_pos < raw_bytes.len() and raw_bytes[start_pos] == b'.' {
+            continue;
+        }
+        let next_pos: usize = start_pos +% 1_usize;
+        if seg_len == 2_usize
+            and start_pos < raw_bytes.len()
+            and next_pos < raw_bytes.len()
+            and raw_bytes[start_pos] == b'.'
+            and raw_bytes[next_pos] == b'.' {
+            seg_count -|= 1_usize;
+            continue;
+        }
+        if seg_count < 128_usize {
+            seg_starts[seg_count] = start_pos;
+            seg_ends[seg_count] = r_idx;
+            seg_from_raw[seg_count] = true;
+            seg_count += 1;
+        }
+    }
+
+    if seg_count == 0_usize {
+        var root_out = String.with_capacity(1_usize);
+        root_out.push_str("/");
+        return root_out;
+    }
+
+    var out = String.with_capacity(base_dir.len() +% raw_path.len() +% 2_usize);
+    let base_bytes_ref: &[u8] = base_dir.as_bytes();
+    var i: usize = 0;
+    while i < seg_count and i < 128_usize {
+        out.push_str("/");
+        let src_bytes: &[u8] = if seg_from_raw[i] => raw_bytes else base_bytes_ref;
+        let s_off: usize = seg_starts[i];
+        let e_off: usize = seg_ends[i];
+        if s_off <= e_off and e_off <= src_bytes.len() {
+            let seg_slice: &[u8] = src_bytes[s_off..e_off];
+            if str_from_valid_utf8(seg_slice) is .Some(seg_str) {
+                out.push_str(seg_str);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/| Splits normalized virtual path `norm_path` (`"/a/b"`) into `(parent_str, leaf_str)`.
+fn split_sim_parent_leaf(norm_path: str, /): (str, str) {
+    if norm_path == "/" or norm_path.is_empty() {
+        return ("/", "");
+    }
+    let bytes: &[u8] = norm_path.as_bytes();
+    var slash_pos: usize = 0;
+    var i: usize = bytes.len();
+    while i > 0_usize {
+        i -= 1;
+        if i < bytes.len() and bytes[i] == b'/' {
+            slash_pos = i;
+            break;
+        }
+    }
+    let parent_part: str = if slash_pos == 0_usize or slash_pos > norm_path.len() => "/"
+        else norm_path[0_usize..slash_pos];
+    let leaf_start: usize = slash_pos +% 1_usize;
+    let leaf_part: str = if leaf_start <= norm_path.len() => norm_path[leaf_start..norm_path.len()]
+        else "";
+    return (parent_part, leaf_part);
+}
+
+/| Returns `true` when normalized virtual `cand_path` is strictly inside `dir_path` (`cand_path == dir_path + "/…"`).
+fn is_sim_strict_descendant(dir_path: str, cand_path: str, /): bool {
+    if dir_path == "/" {
+        return cand_path.len() > 1_usize and cand_path.starts_with("/");
+    }
+    let cand_bytes: &[u8] = cand_path.as_bytes();
+    let dir_len: usize = dir_path.len();
+    if cand_bytes.len() <= dir_len +% 1_usize or dir_len >= cand_bytes.len() {
+        return false;
+    }
+    return cand_path.starts_with(dir_path) and cand_bytes[dir_len] == b'/';
 }
 
 /| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `sim.run`).
@@ -860,7 +1099,7 @@ impl SimWorld {
         }
         var norm_cfg: SimConfig = cfg;
         norm_cfg.pct_depth = clamped_depth;
-        return SimWorld {
+        var world = SimWorld {
             vtable: ReactorVTable {
                 monotonic_ns: .Some(world_cb_monotonic_ns),
                 wall_epoch_ns: .Some(world_cb_wall_epoch_ns),
@@ -895,6 +1134,9 @@ impl SimWorld {
             vfs_partial_rw_ppm: 0_u32,
             vfs_inodes: Vec[SimVfsInode].new(),
             vfs_fds: Vec[SimVfsOpenFd].new(),
+            vfs_dir_iters: Vec[SimVfsDirIter].new(),
+            vfs_next_inode_id: 1_u64,
+            vfs_next_watch_id: 1_u32,
             net_delay_min_ns: 0_u64,
             net_delay_max_ns: 0_u64,
             net_drop_ppm: 0_u32,
@@ -902,9 +1144,34 @@ impl SimWorld {
             net_sockets: Vec[SimSocketMeta].new(),
             env_vars: own init_env_vars,
             env_kv_scratch: Vec[SimEnvKvPair].new(),
+            env_path_scratch: String.new(),
             env_cwd: own default_cwd,
             buggify_sites: [BuggifySiteSlot { .. }; 64],
         };
+        let preseeded_dirs: [str; 6] = [
+            "/",
+            "/sim",
+            "/sim/work",
+            "/sim/home",
+            "/sim/tmp",
+            "/sim/bin",
+        ];
+        var seed_i: usize = 0;
+        while seed_i < preseeded_dirs.len() {
+            _ = world.upsert_vfs_dir_inode(preseeded_dirs[seed_i], 0o755_u16, true);
+            seed_i += 1;
+        }
+        return world;
+    }
+
+    /| Seeds a virtual symbolic link at `link_path` pointing to `target_path` inside `SimVfs` (for hermetic `--sim` tests).
+    pub fn seed_symlink(&mut self, link_path: str, target_path: str, /) {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        let norm_link: String = normalize_sim_virtual_path(self.env_cwd.as_str(), link_path);
+        let (parent_str, _) = split_sim_parent_leaf(norm_link.as_str());
+        _ = self.ensure_vfs_dir_ancestors(parent_str, 0o755_u16);
+        _ = self.upsert_vfs_symlink_inode(norm_link.as_str(), target_path);
     }
 
     /| Borrows `self`'s composite `Reactor` vtable capability for `with context.reactor = …`.
@@ -1052,6 +1319,14 @@ impl SimWorld {
             }
             i += 1;
         }
+        let dir_iter_slice: &[SimVfsDirIter] = self.vfs_dir_iters.as_slice();
+        var k: usize = 0;
+        while k < dir_iter_slice.len() {
+            if dir_iter_slice[k].is_open {
+                count +|= 1_u32;
+            }
+            k += 1;
+        }
         let sock_slice: &[SimSocketMeta] = self.net_sockets.as_slice();
         var j: usize = 0;
         while j < sock_slice.len() {
@@ -1193,7 +1468,8 @@ impl SimWorld {
                 0_i64
             },
             SIM_OP_ENV_OP => self.handle_sim_env_op(sub),
-            SIM_OP_FS_OPEN | SIM_OP_FS_OP_BENEATH => self.handle_sim_fs_open(sub),
+            SIM_OP_FS_OPEN => self.handle_sim_fs_open(sub),
+            SIM_OP_FS_OP_BENEATH => self.handle_sim_fs_op_beneath(sub),
             SIM_OP_FS_RW => self.handle_sim_fs_rw(sub),
             SIM_OP_FS_SEEK => self.handle_sim_fs_seek(sub),
             SIM_OP_FS_SYNC => self.handle_sim_fs_sync(sub),
@@ -1202,7 +1478,10 @@ impl SimWorld {
             SIM_OP_FS_RENAME_ATOMIC => self.handle_sim_fs_rename_atomic(sub),
             SIM_OP_FS_RESOLVE => self.handle_sim_fs_resolve(sub),
             SIM_OP_FS_MMAP => self.handle_sim_fs_mmap(sub),
-            SIM_OP_FS_DIR_OP => 0_i64,
+            SIM_OP_FS_DIR_OP => self.handle_sim_fs_dir_op(sub),
+            SIM_OP_FS_MATERIALIZE => self.handle_sim_fs_materialize(sub),
+            SIM_OP_FS_LOCK => self.handle_sim_fs_lock(sub),
+            SIM_OP_FS_WATCH_POLL => self.handle_sim_fs_watch_poll(sub),
             SIM_OP_NET_SOCKET => self.handle_sim_net_socket(sub),
             SIM_OP_NET_BIND => self.handle_sim_net_bind(sub),
             SIM_OP_CONNECT => self.handle_sim_net_connect(sub),
@@ -1338,13 +1617,7 @@ impl SimWorld {
             payload.out_count = kv_slice.len();
             return 0_i64;
         }
-        if sub.flags == (SimEnvSubOp.CurrentDir as u8)
-            or sub.flags == (SimEnvSubOp.CurrentExe as u8)
-            or sub.flags == (SimEnvSubOp.TempDir as u8)
-            or sub.flags == (SimEnvSubOp.HomeDir as u8)
-            or sub.flags == (SimEnvSubOp.CacheDir as u8)
-            or sub.flags == (SimEnvSubOp.ConfigDir as u8)
-            or sub.flags == (SimEnvSubOp.DataLocalDir as u8) {
+        if sub.flags == (SimEnvSubOp.CurrentDir as u8) {
             let cwd_bytes: &[u8] = self.env_cwd.as_bytes();
             payload.out_slice = SimEnvSlice {
                 ptr: cwd_bytes.as_ptr(),
@@ -1352,19 +1625,132 @@ impl SimWorld {
             };
             return 1_i64;
         }
+        if sub.flags == (SimEnvSubOp.CurrentExe as u8) {
+            let exe_bytes: &[u8] = SIM_DEFAULT_EXE_PATH.as_bytes();
+            payload.out_slice = SimEnvSlice {
+                ptr: exe_bytes.as_ptr(),
+                len: exe_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.HomeDir as u8) {
+            let home_str: str = self.resolve_sim_home_str();
+            let home_bytes: &[u8] = home_str.as_bytes();
+            payload.out_slice = SimEnvSlice {
+                ptr: home_bytes.as_ptr(),
+                len: home_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.TempDir as u8) {
+            let tmp_str: str = match self.lookup_sim_env_abs("TMPDIR") {
+                .Some(custom_tmp) => custom_tmp,
+                .None => SIM_DEFAULT_TMP_PATH,
+            };
+            let tmp_bytes: &[u8] = tmp_str.as_bytes();
+            payload.out_slice = SimEnvSlice {
+                ptr: tmp_bytes.as_ptr(),
+                len: tmp_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.CacheDir as u8) {
+            let cache_bytes: &[u8] = self.resolve_sim_xdg_bytes("XDG_CACHE_HOME", ".cache");
+            payload.out_slice = SimEnvSlice {
+                ptr: cache_bytes.as_ptr(),
+                len: cache_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.ConfigDir as u8) {
+            let cfg_bytes: &[u8] = self.resolve_sim_xdg_bytes("XDG_CONFIG_HOME", ".config");
+            payload.out_slice = SimEnvSlice {
+                ptr: cfg_bytes.as_ptr(),
+                len: cfg_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.DataLocalDir as u8) {
+            let data_bytes: &[u8] = self.resolve_sim_xdg_bytes("XDG_DATA_HOME", ".local/share");
+            payload.out_slice = SimEnvSlice {
+                ptr: data_bytes.as_ptr(),
+                len: data_bytes.len(),
+            };
+            return 1_i64;
+        }
         if sub.flags == (SimEnvSubOp.SetCurrentDir as u8) {
             let dir_bytes: &[u8] = raw_bytes_view(payload.in_primary.ptr, payload.in_primary.len);
-            if str_from_valid_utf8(dir_bytes) is .Some(dir_str) {
+            let dir_str: str = str_from_valid_utf8(dir_bytes) orelse return SIM_FAULT_EINVAL;
+            if dir_str.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let resolved_dir: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                dir_str,
+                true,
+            ) catch |err_rc| {
+                return err_rc;
+            };
+            if self.find_vfs_inode(resolved_dir.as_bytes(), false) is .Some(dir_idx) {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if dir_idx < inodes.len() and inodes[dir_idx].file_type != .Directory {
+                    return SIM_FAULT_ENOTDIR;
+                }
                 self.env_cwd.clear();
-                self.env_cwd.push_str(dir_str);
+                self.env_cwd.push_str(resolved_dir.as_str());
                 return 0_i64;
             }
-            return SIM_FAULT_EIO;
+            return SIM_FAULT_ENOENT;
         }
         if sub.flags == (SimEnvSubOp.ProcessId as u8) {
             return 4_242_i64;
         }
         return SIM_UNHANDLED_SENTINEL;
+    }
+
+    /| Looks up an absolute (`/`-prefixed) environment override inside `self.env_vars`.
+    fn lookup_sim_env_abs(&self, key_name: str, /): str? {
+        let entries: &[SimEnvEntry] = self.env_vars.as_slice();
+        var i: usize = 0;
+        while i < entries.len() {
+            if entries[i].key.as_str() == key_name {
+                let val_str: str = entries[i].val.as_str();
+                if val_str.starts_with("/") or val_str.starts_with("\\") {
+                    return .Some(val_str);
+                }
+                return .None;
+            }
+            i += 1;
+        }
+        return .None;
+    }
+
+    /| Resolves `$HOME` override or falls back to `SIM_DEFAULT_HOME_PATH` (`"/sim/home"`).
+    fn resolve_sim_home_str(&self): str {
+        if self.lookup_sim_env_abs("HOME") is .Some(custom_home) {
+            return custom_home;
+        }
+        return SIM_DEFAULT_HOME_PATH;
+    }
+
+    /| Resolves `$XDG_*` override or populates `self.env_path_scratch` with `f"{home}/{rel_sub}"`.
+    fn resolve_sim_xdg_bytes(&mut self, xdg_key: str, rel_sub: str, /): &[u8] {
+        if self.lookup_sim_env_abs(xdg_key) is .Some(custom_xdg) {
+            return custom_xdg.as_bytes();
+        }
+        var home_copy = String.new();
+        home_copy.push_str(self.resolve_sim_home_str());
+        let joined: String = normalize_sim_virtual_path(home_copy.as_str(), rel_sub);
+        self.env_path_scratch.clear();
+        self.env_path_scratch.push_str(joined.as_str());
+        return self.env_path_scratch.as_bytes();
+    }
+
+    /| Allocates a fresh simulated 64-bit inode identifier (`>= 1`).
+    fn next_vfs_inode_num(&mut self): u64 {
+        let assigned: u64 = self.vfs_next_inode_id;
+        self.vfs_next_inode_id +%= 1_u64;
+        return assigned;
     }
 
     /| Finds an existing `SimVfsInode` index for `path_bytes` (including deleted slots when `include_deleted`).
@@ -1381,11 +1767,104 @@ impl SimWorld {
         return .None;
     }
 
-    /| Ensures an active `SimVfsInode` exists for `path_str` and returns its index.
-    fn get_or_create_vfs_inode(&mut self, path_str: str, is_synced: bool, /): usize {
-        if self.find_vfs_inode(path_str.as_bytes(), true) is .Some(existing_idx) {
+    /| Ensures a `.Directory` `SimVfsInode` exists at normalized `dir_str` and returns its index.
+    fn upsert_vfs_dir_inode(&mut self, dir_str: str, mode_bits: u16, is_synced: bool, /): usize {
+        let eff_mode: u16 = if mode_bits == 0_u16 => 0o755_u16 else mode_bits & 0o7777_u16;
+        if self.find_vfs_inode(dir_str.as_bytes(), true) is .Some(existing_idx) {
+            let new_ino: u64 = self.next_vfs_inode_num();
             let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
             if existing_idx < inodes_mut.len() and inodes_mut[existing_idx].is_deleted {
+                inodes_mut[existing_idx].file_type = .Directory;
+                inodes_mut[existing_idx].mode_bits = eff_mode;
+                inodes_mut[existing_idx].inode_id = new_ino;
+                inodes_mut[existing_idx].symlink_target.clear();
+                inodes_mut[existing_idx].synced_bytes.clear();
+                inodes_mut[existing_idx].unflushed_page_cache.clear();
+                inodes_mut[existing_idx].is_synced_created = is_synced;
+                inodes_mut[existing_idx].has_unflushed = false;
+                inodes_mut[existing_idx].is_deleted = false;
+            }
+            return existing_idx;
+        }
+        let new_ino: u64 = self.next_vfs_inode_num();
+        let new_idx: usize = self.vfs_inodes.len();
+        var owned_path = String.new();
+        owned_path.push_str(dir_str);
+        self.vfs_inodes.push(
+            SimVfsInode {
+                path: own owned_path,
+                file_type: .Directory,
+                mode_bits: eff_mode,
+                inode_id: new_ino,
+                symlink_target: String.new(),
+                synced_bytes: Vec[u8].new(),
+                unflushed_page_cache: Vec[u8].new(),
+                is_synced_created: is_synced,
+                has_unflushed: false,
+                is_deleted: false,
+            },
+        );
+        return new_idx;
+    }
+
+    /| Creates or replaces a `.Symlink` `SimVfsInode` at normalized `link_str` pointing to `target_str`.
+    fn upsert_vfs_symlink_inode(&mut self, link_str: str, target_str: str, /): usize {
+        let new_ino: u64 = self.next_vfs_inode_num();
+        if self.find_vfs_inode(link_str.as_bytes(), true) is .Some(existing_idx) {
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if existing_idx < inodes_mut.len() {
+                inodes_mut[existing_idx].file_type = .Symlink;
+                inodes_mut[existing_idx].mode_bits = 0o777_u16;
+                inodes_mut[existing_idx].inode_id = new_ino;
+                inodes_mut[existing_idx].symlink_target.clear();
+                inodes_mut[existing_idx].symlink_target.push_str(target_str);
+                inodes_mut[existing_idx].synced_bytes.clear();
+                inodes_mut[existing_idx].unflushed_page_cache.clear();
+                inodes_mut[existing_idx].is_synced_created = true;
+                inodes_mut[existing_idx].has_unflushed = false;
+                inodes_mut[existing_idx].is_deleted = false;
+            }
+            return existing_idx;
+        }
+        let new_idx: usize = self.vfs_inodes.len();
+        var owned_path = String.new();
+        owned_path.push_str(link_str);
+        var owned_target = String.new();
+        owned_target.push_str(target_str);
+        self.vfs_inodes.push(
+            SimVfsInode {
+                path: own owned_path,
+                file_type: .Symlink,
+                mode_bits: 0o777_u16,
+                inode_id: new_ino,
+                symlink_target: own owned_target,
+                synced_bytes: Vec[u8].new(),
+                unflushed_page_cache: Vec[u8].new(),
+                is_synced_created: true,
+                has_unflushed: false,
+                is_deleted: false,
+            },
+        );
+        return new_idx;
+    }
+
+    /| Ensures an active `.RegularFile` `SimVfsInode` exists for normalized `path_str` and returns its index.
+    fn get_or_create_vfs_file_inode(
+        &mut self,
+        path_str: str,
+        mode_bits: u16,
+        is_synced: bool,
+        /,
+    ): usize {
+        let eff_mode: u16 = if mode_bits == 0_u16 => 0o644_u16 else mode_bits & 0o7777_u16;
+        if self.find_vfs_inode(path_str.as_bytes(), true) is .Some(existing_idx) {
+            let new_ino: u64 = self.next_vfs_inode_num();
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if existing_idx < inodes_mut.len() and inodes_mut[existing_idx].is_deleted {
+                inodes_mut[existing_idx].file_type = .RegularFile;
+                inodes_mut[existing_idx].mode_bits = eff_mode;
+                inodes_mut[existing_idx].inode_id = new_ino;
+                inodes_mut[existing_idx].symlink_target.clear();
                 inodes_mut[existing_idx].synced_bytes.clear();
                 inodes_mut[existing_idx].unflushed_page_cache.clear();
                 inodes_mut[existing_idx].is_synced_created = is_synced;
@@ -1394,12 +1873,17 @@ impl SimWorld {
             }
             return existing_idx;
         }
+        let new_ino: u64 = self.next_vfs_inode_num();
         let new_idx: usize = self.vfs_inodes.len();
         var owned_path = String.new();
         owned_path.push_str(path_str);
         self.vfs_inodes.push(
             SimVfsInode {
                 path: own owned_path,
+                file_type: .RegularFile,
+                mode_bits: eff_mode,
+                inode_id: new_ino,
+                symlink_target: String.new(),
                 synced_bytes: Vec[u8].new(),
                 unflushed_page_cache: Vec[u8].new(),
                 is_synced_created: is_synced,
@@ -1410,13 +1894,281 @@ impl SimWorld {
         return new_idx;
     }
 
-    /| Allocates a virtual `SimVfs` file descriptor (`SIM_VFS_FD_BASE + slot`) for `inode_idx`.
+    /| Ensures every ancestor directory along normalized `norm_dir` exists (`SIM_FAULT_ENOTDIR` if blocked by a file).
+    fn ensure_vfs_dir_ancestors(&mut self, norm_dir: str, mode_bits: u16, /): i64 {
+        if norm_dir == "/" or norm_dir.is_empty() {
+            return 0_i64;
+        }
+        let bytes: &[u8] = norm_dir.as_bytes();
+        var idx: usize = 1;
+        while idx <= bytes.len() {
+            let is_boundary: bool = if idx < bytes.len() => bytes[idx] == b'/' else true;
+            if is_boundary and idx <= norm_dir.len() {
+                let prefix_str: str = norm_dir[0_usize..idx];
+                if self.find_vfs_inode(prefix_str.as_bytes(), false) is .Some(found_idx) {
+                    let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                    if found_idx < inodes.len() and inodes[found_idx].file_type != .Directory {
+                        return SIM_FAULT_ENOTDIR;
+                    }
+                } else {
+                    _ = self.upsert_vfs_dir_inode(prefix_str, mode_bits, true);
+                }
+            }
+            idx += 1;
+        }
+        return 0_i64;
+    }
+
+    /| Resolves `raw_path` from `base_dir`, expanding intermediate symlinks (and terminal symlinks when `follow_terminal`).
+    fn resolve_vfs_path_from(
+        &self,
+        base_dir: str,
+        raw_path: str,
+        follow_terminal: bool,
+        /,
+    ): String!i64 {
+        var cur_path: String = normalize_sim_virtual_path(base_dir, raw_path);
+        var hops: usize = 0;
+        while hops <= MAX_SIM_SYMLINK_HOPS {
+            let cur_view: str = cur_path.as_str();
+            let bytes: &[u8] = cur_view.as_bytes();
+            var expanded_intermediate = false;
+            var idx: usize = 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'/' {
+                    let prefix_str: str = if idx <= cur_view.len() => cur_view[0_usize..idx]
+                        else cur_view;
+                    let rest_start: usize = idx +% 1_usize;
+                    let rest_str: str = if rest_start <= cur_view.len() {
+                        cur_view[rest_start..cur_view.len()]
+                    } else {
+                        ""
+                    };
+                    if self.find_vfs_inode(prefix_str.as_bytes(), false) is .Some(anc_idx) {
+                        let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                        if anc_idx < inodes.len() {
+                            if inodes[anc_idx].file_type == .Symlink {
+                                if hops >= MAX_SIM_SYMLINK_HOPS {
+                                    return .Err(SIM_FAULT_ELOOP);
+                                }
+                                let (anc_parent, _) = split_sim_parent_leaf(prefix_str);
+                                let target_base: String = normalize_sim_virtual_path(
+                                    anc_parent,
+                                    inodes[anc_idx].symlink_target.as_str(),
+                                );
+                                cur_path = normalize_sim_virtual_path(
+                                    target_base.as_str(),
+                                    rest_str,
+                                );
+                                hops += 1;
+                                expanded_intermediate = true;
+                                break;
+                            } else if inodes[anc_idx].file_type != .Directory {
+                                return .Err(SIM_FAULT_ENOTDIR);
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if expanded_intermediate {
+                continue;
+            }
+            if follow_terminal
+                and self.find_vfs_inode(cur_path.as_bytes(), false) is .Some(term_idx) {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if term_idx < inodes.len() and inodes[term_idx].file_type == .Symlink {
+                    if hops >= MAX_SIM_SYMLINK_HOPS {
+                        return .Err(SIM_FAULT_ELOOP);
+                    }
+                    let (term_parent, _) = split_sim_parent_leaf(cur_path.as_str());
+                    cur_path = normalize_sim_virtual_path(
+                        term_parent,
+                        inodes[term_idx].symlink_target.as_str(),
+                    );
+                    hops += 1;
+                    continue;
+                }
+            }
+            return .Ok(own cur_path);
+        }
+        return .Err(SIM_FAULT_ELOOP);
+    }
+
+    /| Verifies that the parent directory of normalized `norm_path` exists and is a `.Directory`.
+    fn verify_vfs_parent_dir(&self, norm_path: str, /): i64 {
+        let (parent_str, _) = split_sim_parent_leaf(norm_path);
+        if self.find_vfs_inode(parent_str.as_bytes(), false) is .Some(par_idx) {
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if par_idx < inodes.len() and inodes[par_idx].file_type == .Directory {
+                return 0_i64;
+            }
+            return SIM_FAULT_ENOTDIR;
+        }
+        return SIM_FAULT_ENOENT;
+    }
+
+    /| Verifies confined `*_beneath` resolution from `base_dir` with zero symlink traversal (`SIM_FAULT_ELOOP` on symlinks).
+    fn resolve_confined_no_symlinks(&self, base_dir: str, rel_str: str, /): String!i64 {
+        let target: String = normalize_sim_virtual_path(base_dir, rel_str);
+        if target.as_str() != base_dir and not is_sim_strict_descendant(base_dir, target.as_str()) {
+            return .Err(SIM_FAULT_ELOOP);
+        }
+        let base_prefix_len: usize = if base_dir == "/" => 1_usize else base_dir.len() +% 1_usize;
+        let target_view: str = target.as_str();
+        let bytes: &[u8] = target_view.as_bytes();
+        var idx: usize = base_prefix_len;
+        while idx < bytes.len() {
+            if bytes[idx] == b'/' and idx <= target_view.len() {
+                let sub_anc: str = target_view[0_usize..idx];
+                if self.find_vfs_inode(sub_anc.as_bytes(), false) is .Some(anc_idx) {
+                    let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                    if anc_idx < inodes.len() {
+                        if inodes[anc_idx].file_type == .Symlink {
+                            return .Err(SIM_FAULT_ELOOP);
+                        }
+                        if inodes[anc_idx].file_type != .Directory {
+                            return .Err(SIM_FAULT_ENOTDIR);
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        return .Ok(own target);
+    }
+
+    /| Resolves confined relative symlinks strictly beneath `base_dir` (`Dir.metadata_beneath(…, follow_symlinks: true)`).
+    fn resolve_confined_follow_symlinks(&self, base_dir: str, rel_str: str, /): String!i64 {
+        var cur_path: String = normalize_sim_virtual_path(base_dir, rel_str);
+        var hops: usize = 0;
+        while hops <= MAX_SIM_SYMLINK_HOPS {
+            if cur_path.as_str() != base_dir
+                and not is_sim_strict_descendant(base_dir, cur_path.as_str()) {
+                return .Err(SIM_FAULT_ELOOP);
+            }
+            let base_prefix_len: usize = if base_dir == "/" => 1_usize
+                else base_dir.len() +% 1_usize;
+            let cur_view: str = cur_path.as_str();
+            let bytes: &[u8] = cur_view.as_bytes();
+            var expanded = false;
+            var idx: usize = base_prefix_len;
+            while idx <= bytes.len() {
+                let is_boundary: bool = if idx < bytes.len() => bytes[idx] == b'/' else true;
+                if is_boundary and idx <= cur_view.len() {
+                    let sub_str: str = cur_view[0_usize..idx];
+                    if self.find_vfs_inode(sub_str.as_bytes(), false) is .Some(sub_idx) {
+                        let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                        if sub_idx < inodes.len() and inodes[sub_idx].file_type == .Symlink {
+                            if hops >= MAX_SIM_SYMLINK_HOPS {
+                                return .Err(SIM_FAULT_ELOOP);
+                            }
+                            let link_tgt: str = inodes[sub_idx].symlink_target.as_str();
+                            if link_tgt.is_empty()
+                                or link_tgt.starts_with("/")
+                                or link_tgt.starts_with("\\") {
+                                return .Err(SIM_FAULT_ELOOP);
+                            }
+                            let (sub_parent, _) = split_sim_parent_leaf(sub_str);
+                            let target_sub: String = normalize_sim_virtual_path(
+                                sub_parent,
+                                link_tgt,
+                            );
+                            if target_sub.as_str() != base_dir
+                                and not is_sim_strict_descendant(base_dir, target_sub.as_str()) {
+                                return .Err(SIM_FAULT_ELOOP);
+                            }
+                            if idx < bytes.len() {
+                                let tail_start: usize = idx +% 1_usize;
+                                let tail_str: str = if tail_start <= cur_view.len() {
+                                    cur_view[tail_start..cur_view.len()]
+                                } else {
+                                    ""
+                                };
+                                cur_path = normalize_sim_virtual_path(
+                                    target_sub.as_str(),
+                                    tail_str,
+                                );
+                            } else {
+                                cur_path = own target_sub;
+                            }
+                            hops += 1;
+                            expanded = true;
+                            break;
+                        } else if idx < bytes.len()
+                            and sub_idx < inodes.len()
+                            and inodes[sub_idx].file_type != .Directory {
+                            return .Err(SIM_FAULT_ENOTDIR);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if not expanded {
+                return .Ok(own cur_path);
+            }
+        }
+        return .Err(SIM_FAULT_ELOOP);
+    }
+
+    /| Writes normalized `Metadata` fields for `inode_idx` into `meta_ptr`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn write_vfs_metadata_into(&self, inode_idx: usize, meta_ptr: *mut Metadata, /): i64 {
+        if meta_ptr.is_null() {
+            return SIM_FAULT_EBADF;
+        }
+        let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+        if inode_idx >= inodes.len() {
+            return SIM_FAULT_EBADF;
+        }
+        let size_val: u64 = match inodes[inode_idx].file_type {
+            .RegularFile => inodes[inode_idx].unflushed_page_cache.len() as u64,
+            .Symlink => inodes[inode_idx].symlink_target.len() as u64,
+            _ => 0_u64,
+        };
+        unsafe {
+            meta_ptr.*.file_type = inodes[inode_idx].file_type;
+            meta_ptr.*.size = size_val;
+            meta_ptr.*.permissions = FilePermissions.from_posix_mode(inodes[inode_idx].mode_bits);
+            meta_ptr.*.dev_id = 1_u64;
+            meta_ptr.*.inode_or_file_id = inodes[inode_idx].inode_id;
+            meta_ptr.*.hardlink_count = 1_u32;
+        }
+        return 0_i64;
+    }
+
+    /| Resolves an open `Dir` virtual FD (`SIM_VFS_FD_BASE + slot`) to its normalized directory path.
+    fn get_open_dir_fd_path(&self, fd_val: i32, /): String!i64 {
+        let raw_slot: i32 = fd_val - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            return .Err(SIM_FAULT_EBADF);
+        }
+        let fd_slot = (raw_slot as isize) as% usize;
+        let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+        if fd_slot >= fds_view.len() or not fds_view[fd_slot].is_open {
+            return .Err(SIM_FAULT_EBADF);
+        }
+        let inode_idx: usize = fds_view[fd_slot].inode_idx;
+        let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+        if inode_idx >= inodes.len() or inodes[inode_idx].is_deleted {
+            return .Err(SIM_FAULT_EBADF);
+        }
+        if inodes[inode_idx].file_type != .Directory {
+            return .Err(SIM_FAULT_ENOTDIR);
+        }
+        var out = String.new();
+        out.push_str(inodes[inode_idx].path.as_str());
+        return .Ok(own out);
+    }
+
+    /| Allocates a virtual `SimVfs` file or directory descriptor (`SIM_VFS_FD_BASE + slot`) for `inode_idx`.
     fn alloc_vfs_fd(
         &mut self,
         inode_idx: usize,
         is_append: bool,
         is_staged_atomic: bool,
         dst_str: str,
+        lock_mode: u8,
         /,
     ): i64 {
         let slot_idx: usize = self.vfs_fds.len();
@@ -1434,6 +2186,7 @@ impl SimWorld {
                 inode_idx,
                 cursor: init_cursor,
                 staged_dst_path: own dst_owned,
+                lock_mode,
                 is_open: true,
                 is_append,
                 is_staged_atomic,
@@ -1442,7 +2195,105 @@ impl SimWorld {
         return (SIM_VFS_FD_BASE +| (slot_idx as| i32)) as i64;
     }
 
-    /| Handles `SIM_OP_FS_OPEN` and `SIM_OP_FS_OP_BENEATH` against `SimVfs`.
+    /| Common file-open execution against `SimVfs` enforcing `create_new`, `no_follow`, `EISDIR`, and `truncate`.
+    fn open_vfs_file_resolved(
+        &mut self,
+        base_dir: str,
+        raw_str: str,
+        flags: u32,
+        mode_bits: u16,
+        /,
+    ): i64 {
+        if raw_str.is_empty() {
+            return SIM_FAULT_ENOENT;
+        }
+        let is_append: bool = (flags & 0x04_u32) != 0_u32;
+        let is_create_new: bool = (flags & 0x10_u32) != 0_u32;
+        let is_create: bool = (flags & 0x08_u32) != 0_u32 or is_create_new;
+        let is_truncate: bool = (flags & 0x20_u32) != 0_u32;
+        let is_no_follow: bool = (flags & 0x40_u32) != 0_u32;
+        let is_sync_data: bool = (flags & 0x80_u32) != 0_u32;
+        let lock_mode: u8 = if (flags & 0x200_u32) != 0_u32 => 2_u8
+            else if (flags & 0x100_u32) != 0_u32 => 1_u8
+            else 0_u8;
+
+        // Check `no_follow` and `create_new` before terminal symlink expansion:
+        let lstat_path: String = self.resolve_vfs_path_from(base_dir, raw_str, false) catch |e_rc| {
+            return e_rc;
+        };
+        if self.find_vfs_inode(lstat_path.as_bytes(), false) is .Some(lstat_idx) {
+            if is_create_new {
+                return SIM_FAULT_EEXIST;
+            }
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if lstat_idx < inodes.len() and inodes[lstat_idx].file_type == .Symlink and is_no_follow {
+                return SIM_FAULT_ELOOP;
+            }
+        }
+
+        let resolved_path: String = if is_no_follow or is_create_new {
+            own lstat_path
+        } else {
+            self.resolve_vfs_path_from(base_dir, raw_str, true) catch |e_rc| {
+                return e_rc;
+            }
+        };
+
+        let inode_idx: usize = if self.find_vfs_inode(resolved_path.as_bytes(), false) is .Some(
+            found_idx,
+        ) {
+            {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if found_idx < inodes.len() and inodes[found_idx].file_type == .Directory {
+                    return SIM_FAULT_EISDIR;
+                }
+            }
+            if lock_mode != 0_u8 and self.has_conflicting_vfs_lock(found_idx, lock_mode) {
+                return SIM_FAULT_ELOCKCONFLICT;
+            }
+            if is_truncate {
+                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                if found_idx < inodes_mut.len() {
+                    inodes_mut[found_idx].unflushed_page_cache.clear();
+                    if is_sync_data {
+                        inodes_mut[found_idx].synced_bytes.clear();
+                        inodes_mut[found_idx].is_synced_created = true;
+                        inodes_mut[found_idx].has_unflushed = false;
+                    } else {
+                        inodes_mut[found_idx].has_unflushed = true;
+                    }
+                }
+            }
+            found_idx
+        } else if is_create {
+            let par_rc: i64 = self.verify_vfs_parent_dir(resolved_path.as_str());
+            if par_rc < 0_i64 {
+                return par_rc;
+            }
+            self.get_or_create_vfs_file_inode(resolved_path.as_str(), mode_bits, is_sync_data)
+        } else {
+            return SIM_FAULT_ENOENT;
+        };
+        return self.alloc_vfs_fd(inode_idx, is_append, false, "", lock_mode);
+    }
+
+    /| Returns `true` when another open `SimVfsOpenFd` holds a conflicting advisory lock on `inode_idx`.
+    fn has_conflicting_vfs_lock(&self, inode_idx: usize, req_lock: u8, /): bool {
+        let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+        var i: usize = 0;
+        while i < fds_view.len() {
+            if fds_view[i].is_open
+                and fds_view[i].inode_idx == inode_idx
+                and fds_view[i].lock_mode != 0_u8
+                and (req_lock == 2_u8 or fds_view[i].lock_mode == 2_u8) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    /| Handles `SIM_OP_FS_OPEN` against `SimVfs`.
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_fs_open(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
@@ -1456,27 +2307,154 @@ impl SimWorld {
             req_ptr.*
         };
         let path_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
-        let path_str: str = str_from_valid_utf8(path_bytes) orelse return SIM_FAULT_EIO;
-        let flags: u32 = req.aux_flags;
-        let is_append: bool = (flags & 0x04_u32) != 0_u32;
-        let is_create: bool = (flags & 0x08_u32) != 0_u32 or (flags & 0x10_u32) != 0_u32;
-        let is_truncate: bool = (flags & 0x20_u32) != 0_u32;
+        let path_str: str = str_from_valid_utf8(path_bytes) orelse return SIM_FAULT_EINVAL;
+        var cwd_copy = String.new();
+        cwd_copy.push_str(self.env_cwd.as_str());
+        return self.open_vfs_file_resolved(
+            cwd_copy.as_str(),
+            path_str,
+            req.aux_flags,
+            req.mode_bits as% u16,
+        );
+    }
 
-        let inode_idx: usize = if self.find_vfs_inode(path_bytes, false) is .Some(found_idx) {
-            if is_truncate {
-                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
-                if found_idx < inodes_mut.len() {
-                    inodes_mut[found_idx].unflushed_page_cache.clear();
-                    inodes_mut[found_idx].has_unflushed = true;
+    /| Handles parent-fd-relative `SIM_OP_FS_OP_BENEATH` (`open_file`, `open_dir`, `mkdir`, `unlink`, `metadata`, `rmdir`).
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_op_beneath(&mut self, sub: &IoSubmission, /): i64 {
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        let base_dir: String = self.get_open_dir_fd_path(sub.fd_or_handle) catch |err_rc| {
+            return err_rc;
+        };
+
+        // `flags == 4` (`lstat` beneath) and `flags == 5` (`stat` confined beneath):
+        if sub.flags == 4_u8 or sub.flags == 5_u8 {
+            let rel_ptr = (*u8).from_addr(sub.offset_or_ns as% usize);
+            let rel_bytes: &[u8] = raw_bytes_view(rel_ptr, sub.buf_len as usize);
+            let rel_str: str = str_from_valid_utf8(rel_bytes) orelse return SIM_FAULT_EINVAL;
+            let resolved_beneath: String = if sub.flags == 5_u8 {
+                self.resolve_confined_follow_symlinks(base_dir.as_str(), rel_str) catch |e_rc| {
+                    return e_rc;
+                }
+            } else {
+                self.resolve_confined_no_symlinks(base_dir.as_str(), rel_str) catch |e_rc| {
+                    return e_rc;
+                }
+            };
+            let inode_idx: usize = self.find_vfs_inode(resolved_beneath.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            return self.write_vfs_metadata_into(inode_idx, sub.buf_ptr.cast[Metadata]());
+        }
+
+        let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: SimFsPathReq = unsafe {
+            req_ptr.*
+        };
+        let rel_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
+        let rel_str: str = str_from_valid_utf8(rel_bytes) orelse return SIM_FAULT_EINVAL;
+        let confined_path: String = self.resolve_confined_no_symlinks(base_dir.as_str(), rel_str)
+            catch |e_rc| {
+                return e_rc;
+            };
+
+        // `flags == 0`; `open_file_beneath` (strictly no symlinks!):
+        if sub.flags == 0_u8 {
+            if self.find_vfs_inode(confined_path.as_bytes(), false) is .Some(existing_idx) {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if existing_idx < inodes.len() and inodes[existing_idx].file_type == .Symlink {
+                    return SIM_FAULT_ELOOP;
                 }
             }
-            found_idx
-        } else if is_create {
-            self.get_or_create_vfs_inode(path_str, false)
-        } else {
-            return SIM_FAULT_ENOENT;
-        };
-        return self.alloc_vfs_fd(inode_idx, is_append, false, "");
+            return self.open_vfs_file_resolved(
+                base_dir.as_str(),
+                rel_str,
+                req.aux_flags | 0x40_u32,
+                req.mode_bits as% u16,
+            );
+        }
+        // `flags == 1`; `open_dir_beneath`:
+        if sub.flags == 1_u8 {
+            let dir_idx: usize = self.find_vfs_inode(confined_path.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if dir_idx < inodes.len() {
+                if inodes[dir_idx].file_type == .Symlink {
+                    return SIM_FAULT_ELOOP;
+                }
+                if inodes[dir_idx].file_type != .Directory {
+                    return SIM_FAULT_ENOTDIR;
+                }
+            }
+            return self.alloc_vfs_fd(dir_idx, false, false, "", 0_u8);
+        }
+        // `flags == 2`; `create_dir_beneath` (`aux_flags == 1` also opens and returns the new `Dir` FD):
+        if sub.flags == 2_u8 {
+            if self.find_vfs_inode(confined_path.as_bytes(), false) is .Some(_) {
+                return SIM_FAULT_EEXIST;
+            }
+            let par_rc: i64 = self.verify_vfs_parent_dir(confined_path.as_str());
+            if par_rc < 0_i64 {
+                return par_rc;
+            }
+            let dir_idx: usize = self.upsert_vfs_dir_inode(
+                confined_path.as_str(),
+                req.mode_bits as% u16,
+                true,
+            );
+            if req.aux_flags == 1_u32 {
+                return self.alloc_vfs_fd(dir_idx, false, false, "", 0_u8);
+            }
+            return 0_i64;
+        }
+        // `flags == 3`; `unlink_file_beneath`:
+        if sub.flags == 3_u8 {
+            let target_idx: usize = self.find_vfs_inode(confined_path.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if target_idx < inodes_mut.len() {
+                if inodes_mut[target_idx].file_type == .Directory {
+                    return SIM_FAULT_EISDIR;
+                }
+                if inodes_mut[target_idx].file_type == .Symlink and req.aux_flags == 0_u32 {
+                    return SIM_FAULT_ELOOP;
+                }
+                inodes_mut[target_idx].is_deleted = true;
+            }
+            return 0_i64;
+        }
+        // `flags == 6`; `rmdir_beneath`:
+        if sub.flags == 6_u8 {
+            return self.remove_empty_vfs_dir(confined_path.as_str());
+        }
+        // `flags == 7` (`open_dir_at` following symlinks) and `flags == 8` (`is_dir` probe following symlinks):
+        if sub.flags == 7_u8 or sub.flags == 8_u8 {
+            let followed_path: String = self.resolve_vfs_path_from(
+                base_dir.as_str(),
+                rel_str,
+                true,
+            ) catch |e_rc| {
+                return if sub.flags == 8_u8 => 0_i64 else e_rc;
+            };
+            let target_idx: usize = match self.find_vfs_inode(followed_path.as_bytes(), false) {
+                .Some(found_i) => found_i,
+                .None => return if sub.flags == 8_u8 => 0_i64 else SIM_FAULT_ENOENT,
+            };
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            let is_target_dir: bool = target_idx < inodes.len()
+                and inodes[target_idx].file_type == .Directory;
+            if sub.flags == 8_u8 {
+                return if is_target_dir => 1_i64 else 0_i64;
+            }
+            if not is_target_dir {
+                return SIM_FAULT_ENOTDIR;
+            }
+            return self.alloc_vfs_fd(target_idx, false, false, "", 0_u8);
+        }
+        return SIM_FAULT_EINVAL;
     }
 
     /| Handles `SIM_OP_FS_RW` with partial `1..len` read/write slicing and `EIO`/`ENOSPC` injection.
@@ -1722,9 +2700,31 @@ impl SimWorld {
         return 0_i64;
     }
 
-    /| Handles `SIM_OP_FS_STAT` on `SimVfs` descriptors, populating `Metadata.size`.
+    /| Handles `SIM_OP_FS_STAT` (`0 = fstat`, `1 = stat`, `2 = fchmod`, `3 = lstat`) on `SimVfs`.
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_fs_stat(&mut self, sub: &IoSubmission, /): i64 {
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        if sub.flags == 1_u8 or sub.flags == 3_u8 {
+            let path_ptr = (*u8).from_addr(sub.offset_or_ns as% usize);
+            let path_bytes: &[u8] = raw_bytes_view(path_ptr, sub.buf_len as usize);
+            let path_str: str = str_from_valid_utf8(path_bytes) orelse return SIM_FAULT_EINVAL;
+            if path_str.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_str,
+                sub.flags == 1_u8,
+            ) catch |err_rc| {
+                return err_rc;
+            };
+            let found_idx: usize = self.find_vfs_inode(resolved.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            return self.write_vfs_metadata_into(found_idx, sub.buf_ptr.cast[Metadata]());
+        }
+
         let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
         if raw_slot < 0 {
             return SIM_FAULT_EBADF;
@@ -1733,27 +2733,22 @@ impl SimWorld {
         var inode_idx: usize = 0;
         {
             let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
-            if fd_slot >= fds_view.len() {
-                return SIM_FAULT_EBADF;
-            }
-            if not fds_view[fd_slot].is_open {
+            if fd_slot >= fds_view.len() or not fds_view[fd_slot].is_open {
                 return SIM_FAULT_EBADF;
             }
             inode_idx = fds_view[fd_slot].inode_idx;
         }
-        let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
-        if inode_idx >= inodes_view.len() {
-            return SIM_FAULT_EBADF;
+        if sub.flags == 2_u8 {
+            let perms = FilePermissions.from_posix_mode((sub.offset_or_ns & 0xFFFF_u64) as% u16);
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if inode_idx >= inodes_mut.len() {
+                return SIM_FAULT_EBADF;
+            }
+            inodes_mut[inode_idx].mode_bits = perms.posix_mode & 0o7777_u16;
+            return 0_i64;
         }
         if sub.flags == 0_u8 and (sub.buf_len as usize) >= @size_of[Metadata]() {
-            let meta_ptr = sub.buf_ptr.cast[Metadata]();
-            if not meta_ptr.is_null() {
-                let size_val = inodes_view[inode_idx].unflushed_page_cache.len() as u64;
-                unsafe {
-                    meta_ptr.*.size = size_val;
-                    meta_ptr.*.inode_or_file_id = (inode_idx +% 1_usize) as u64;
-                }
-            }
+            return self.write_vfs_metadata_into(inode_idx, sub.buf_ptr.cast[Metadata]());
         }
         return 0_i64;
     }
@@ -1774,6 +2769,7 @@ impl SimWorld {
             let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
             if fd_slot < fds_mut.len() {
                 fds_mut[fd_slot].is_open = false;
+                fds_mut[fd_slot].lock_mode = 0_u8;
             }
             return 0_i64;
         }
@@ -1790,7 +2786,7 @@ impl SimWorld {
         return self.forward_to_base(&close_sub);
     }
 
-    /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`).
+    /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`, and `TempFile.persist_to`).
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_fs_rename_atomic(&mut self, sub: &IoSubmission, /): i64 {
         // `flags == 0`; `StagedAtomicFile.create`:
@@ -1806,10 +2802,28 @@ impl SimWorld {
                 req_ptr.*
             };
             let dst_bytes: &[u8] = raw_bytes_view(req.dst_ptr, req.dst_len);
-            let dst_str: str = str_from_valid_utf8(dst_bytes) orelse return SIM_FAULT_EIO;
-            let tmp_name = String.fmt(f"{dst_str}.__sim_tmp_{self.vfs_fds.len()}");
-            let tmp_inode: usize = self.get_or_create_vfs_inode(tmp_name.as_str(), false);
-            return self.alloc_vfs_fd(tmp_inode, false, true, dst_str);
+            let dst_raw: str = str_from_valid_utf8(dst_bytes) orelse return SIM_FAULT_EINVAL;
+            if dst_raw.is_empty() {
+                return SIM_FAULT_EINVAL;
+            }
+            let resolved_dst: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                dst_raw,
+                false,
+            ) catch |err_rc| {
+                return err_rc;
+            };
+            let par_rc: i64 = self.verify_vfs_parent_dir(resolved_dst.as_str());
+            if par_rc < 0_i64 {
+                return par_rc;
+            }
+            let tmp_name = String.fmt(f"{resolved_dst}.__sim_tmp_{self.vfs_fds.len()}");
+            let tmp_inode: usize = self.get_or_create_vfs_file_inode(
+                tmp_name.as_str(),
+                req.mode_bits as% u16,
+                false,
+            );
+            return self.alloc_vfs_fd(tmp_inode, false, true, resolved_dst.as_str(), 0_u8);
         }
         // `flags == 1`; `StagedAtomicFile.publish`:
         if sub.flags == 1_u8 {
@@ -1820,19 +2834,20 @@ impl SimWorld {
             let fd_slot = (raw_slot as isize) as% usize;
             let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
             var durability_mode = 1_u32;
+            var target_mode = 0o644_u16;
             if not req_ptr.is_null() {
                 durability_mode = unsafe {
                     req_ptr.*.aux_flags
+                };
+                target_mode = unsafe {
+                    req_ptr.*.mode_bits as% u16
                 };
             }
             var src_inode: usize = 0;
             var dst_copy = String.new();
             {
                 let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
-                if fd_slot >= fds_view.len() {
-                    return SIM_FAULT_EBADF;
-                }
-                if not fds_view[fd_slot].is_open {
+                if fd_slot >= fds_view.len() or not fds_view[fd_slot].is_open {
                     return SIM_FAULT_EBADF;
                 }
                 src_inode = fds_view[fd_slot].inode_idx;
@@ -1845,43 +2860,15 @@ impl SimWorld {
                 let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
                 if fd_slot < fds_mut.len() {
                     fds_mut[fd_slot].is_open = false;
+                    fds_mut[fd_slot].lock_mode = 0_u8;
                 }
             }
-            var staged_payload = Vec[u8].new();
-            {
-                let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
-                if src_inode < inodes_view.len() {
-                    staged_payload.extend_from_slice(
-                        inodes_view[src_inode].unflushed_page_cache.as_slice(),
-                    );
-                }
-            }
-            {
-                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
-                if src_inode < inodes_mut.len() {
-                    inodes_mut[src_inode].is_deleted = true;
-                }
-            }
-            let is_durable: bool = durability_mode >= 1_u32;
-            let dst_inode: usize = self.get_or_create_vfs_inode(dst_copy.as_str(), is_durable);
-            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
-            if dst_inode < inodes_mut.len() {
-                inodes_mut[dst_inode].unflushed_page_cache.clear();
-                inodes_mut[dst_inode]
-                    .unflushed_page_cache
-                    .extend_from_slice(staged_payload.as_slice());
-                if is_durable {
-                    inodes_mut[dst_inode].synced_bytes.clear();
-                    inodes_mut[dst_inode]
-                        .synced_bytes
-                        .extend_from_slice(staged_payload.as_slice());
-                    inodes_mut[dst_inode].is_synced_created = true;
-                    inodes_mut[dst_inode].has_unflushed = false;
-                } else {
-                    inodes_mut[dst_inode].has_unflushed = true;
-                }
-            }
-            return 0_i64;
+            return self.commit_vfs_atomic_replace(
+                src_inode,
+                dst_copy.as_str(),
+                target_mode,
+                durability_mode >= 1_u32,
+            );
         }
         // `flags == 2`; `StagedAtomicFile.abort`:
         if sub.flags == 2_u8 {
@@ -1893,10 +2880,7 @@ impl SimWorld {
             var rm_inode: usize = 0;
             {
                 let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
-                if fd_slot >= fds_view.len() {
-                    return SIM_FAULT_EBADF;
-                }
-                if not fds_view[fd_slot].is_open {
+                if fd_slot >= fds_view.len() or not fds_view[fd_slot].is_open {
                     return SIM_FAULT_EBADF;
                 }
                 rm_inode = fds_view[fd_slot].inode_idx;
@@ -1905,6 +2889,7 @@ impl SimWorld {
                 let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
                 if fd_slot < fds_mut.len() {
                     fds_mut[fd_slot].is_open = false;
+                    fds_mut[fd_slot].lock_mode = 0_u8;
                 }
             }
             let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
@@ -1913,15 +2898,662 @@ impl SimWorld {
             }
             return 0_i64;
         }
-        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
-            return SIM_FAULT_EIO;
+        // `flags == 3`; path-to-path atomic publish (`TempFile.persist_to`):
+        if sub.flags == 3_u8 {
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+            if req_ptr.is_null() {
+                return SIM_FAULT_EIO;
+            }
+            let req: SimFsPathReq = unsafe {
+                req_ptr.*
+            };
+            let src_raw: str = str_from_valid_utf8(raw_bytes_view(req.path_ptr, req.path_len))
+                orelse return SIM_FAULT_EINVAL;
+            let dst_raw: str = str_from_valid_utf8(raw_bytes_view(req.dst_ptr, req.dst_len))
+                orelse return SIM_FAULT_EINVAL;
+            let src_norm: String = self.resolve_vfs_path_from(self.env_cwd.as_str(), src_raw, false)
+                catch |e_rc| {
+                    return e_rc;
+                };
+            let dst_norm: String = self.resolve_vfs_path_from(self.env_cwd.as_str(), dst_raw, false)
+                catch |e_rc| {
+                    return e_rc;
+                };
+            if (par_rc := self.verify_vfs_parent_dir(dst_norm.as_str())) < 0_i64 {
+                return par_rc;
+            }
+            let src_idx: usize = self.find_vfs_inode(src_norm.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            var src_mode = 0o600_u16;
+            {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if src_idx < inodes.len() {
+                    src_mode = inodes[src_idx].mode_bits;
+                }
+            }
+            return self.commit_vfs_atomic_replace(
+                src_idx,
+                dst_norm.as_str(),
+                src_mode,
+                req.aux_flags >= 1_u32,
+            );
+        }
+        return SIM_FAULT_EINVAL;
+    }
+
+    /| Publishes `src_inode` onto `dst_norm_str` and marks `src_inode` deleted.
+    fn commit_vfs_atomic_replace(
+        &mut self,
+        src_inode: usize,
+        dst_norm_str: str,
+        mode_bits: u16,
+        is_durable: bool,
+        /,
+    ): i64 {
+        if self.find_vfs_inode(dst_norm_str.as_bytes(), false) is .Some(existing_dst) {
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if existing_dst < inodes.len() and inodes[existing_dst].file_type == .Directory {
+                return SIM_FAULT_EISDIR;
+            }
+            if existing_dst == src_inode {
+                return 0_i64;
+            }
+        }
+        var staged_payload = Vec[u8].new();
+        {
+            let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if src_inode < inodes_view.len() {
+                staged_payload.extend_from_slice(
+                    inodes_view[src_inode].unflushed_page_cache.as_slice(),
+                );
+            }
+        }
+        {
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if src_inode < inodes_mut.len() {
+                inodes_mut[src_inode].is_deleted = true;
+            }
+        }
+        let dst_inode: usize = self.get_or_create_vfs_file_inode(dst_norm_str, mode_bits, is_durable);
+        let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+        if dst_inode < inodes_mut.len() {
+            inodes_mut[dst_inode].file_type = .RegularFile;
+            inodes_mut[dst_inode].mode_bits = if mode_bits == 0_u16 => 0o644_u16 else mode_bits;
+            inodes_mut[dst_inode].symlink_target.clear();
+            inodes_mut[dst_inode].unflushed_page_cache.clear();
+            inodes_mut[dst_inode]
+                .unflushed_page_cache
+                .extend_from_slice(staged_payload.as_slice());
+            if is_durable {
+                inodes_mut[dst_inode].synced_bytes.clear();
+                inodes_mut[dst_inode].synced_bytes.extend_from_slice(staged_payload.as_slice());
+                inodes_mut[dst_inode].is_synced_created = true;
+                inodes_mut[dst_inode].has_unflushed = false;
+            } else {
+                inodes_mut[dst_inode].has_unflushed = true;
+            }
         }
         return 0_i64;
     }
 
-    /| Handles `SIM_OP_FS_RESOLVE` by returning normalized virtual path bytes.
+    /| Removes an empty `.Directory` at normalized `dir_str` (`ENOTDIR` / `ENOTEMPTY`).
+    fn remove_empty_vfs_dir(&mut self, dir_str: str, /): i64 {
+        if dir_str == "/" {
+            return SIM_FAULT_EINVAL;
+        }
+        let dir_idx: usize = self.find_vfs_inode(dir_str.as_bytes(), false)
+            orelse return SIM_FAULT_ENOENT;
+        {
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if dir_idx < inodes.len() and inodes[dir_idx].file_type != .Directory {
+                return SIM_FAULT_ENOTDIR;
+            }
+            var i: usize = 0;
+            while i < inodes.len() {
+                if not inodes[i].is_deleted
+                    and is_sim_strict_descendant(dir_str, inodes[i].path.as_str()) {
+                    return SIM_FAULT_ENOTEMPTY;
+                }
+                i += 1;
+            }
+        }
+        let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+        if dir_idx < inodes_mut.len() {
+            inodes_mut[dir_idx].is_deleted = true;
+        }
+        return 0_i64;
+    }
+
+    /| Handles `SIM_OP_FS_DIR_OP` (`open_dir`, shuffled `entries`, `next`, `close`, `mkdir`, `unlink`, `remove_tree`, `rmdir`, `rename`).
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_dir_op(&mut self, sub: &IoSubmission, /): i64 {
+        // `flags == 1`; `Dir.entries()` -> collect direct children and Fisher–Yates shuffle via `self.prng`:
+        if sub.flags == 1_u8 {
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            let dir_path: String = self.get_open_dir_fd_path(sub.fd_or_handle) catch |e_rc| {
+                return e_rc;
+            };
+            var children = Vec[SimVfsDirEntrySnap].new();
+            {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                var i: usize = 0;
+                while i < inodes.len() {
+                    if not inodes[i].is_deleted and inodes[i].path.as_str() != "/" {
+                        let (par_str, leaf_str) = split_sim_parent_leaf(inodes[i].path.as_str());
+                        if par_str == dir_path.as_str() and not leaf_str.is_empty() {
+                            var leaf_owned = String.new();
+                            leaf_owned.push_str(leaf_str);
+                            let sz: u64 = if inodes[i].file_type == .RegularFile {
+                                inodes[i].unflushed_page_cache.len() as u64
+                            } else {
+                                0_u64
+                            };
+                            children.push(
+                                SimVfsDirEntrySnap {
+                                    name: own leaf_owned,
+                                    size: sz,
+                                    inode_id: inodes[i].inode_id,
+                                    mode_bits: inodes[i].mode_bits,
+                                    file_type: inodes[i].file_type,
+                                    is_symlink: inodes[i].file_type == .Symlink,
+                                },
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            // Deterministic Fisher–Yates shuffle catching order-dependent directory scan bugs:
+            var shuf_i: usize = children.len();
+            while shuf_i > 1_usize {
+                shuf_i -= 1_usize;
+                let swap_j = self.prng.next_range((shuf_i +% 1_usize) as u64) as% usize;
+                self.fold_digest(0xD12E_4700_u64, shuf_i as u64, swap_j as u64);
+                if swap_j != shuf_i {
+                    let slice_mut: &mut [SimVfsDirEntrySnap] = children.as_mut_slice();
+                    if swap_j < slice_mut.len() and shuf_i < slice_mut.len() {
+                        unsafe {
+                            let ptr_a: *mut SimVfsDirEntrySnap = &raw mut slice_mut[shuf_i];
+                            let ptr_b: *mut SimVfsDirEntrySnap = &raw mut slice_mut[swap_j];
+                            let tmp_item: SimVfsDirEntrySnap = ptr_a.read();
+                            ptr_a.write(ptr_b.read());
+                            ptr_b.write(own tmp_item);
+                        }
+                    }
+                }
+            }
+            let iter_slot: usize = self.vfs_dir_iters.len();
+            self.vfs_dir_iters.push(
+                SimVfsDirIter {
+                    entries: own children,
+                    cursor: 0_usize,
+                    is_open: true,
+                },
+            );
+            return (SIM_DIR_ITER_BASE +% iter_slot) as% i64;
+        }
+        // `flags == 2`; `DirIter.next` -> populate `SimFsDirEntryRaw`:
+        if sub.flags == 2_u8 {
+            let raw_addr = (sub.fd_or_handle as isize) as% usize;
+            if raw_addr < SIM_DIR_ITER_BASE {
+                return SIM_FAULT_EBADF;
+            }
+            let slot: usize = raw_addr -% SIM_DIR_ITER_BASE;
+            let iters_mut: &mut [SimVfsDirIter] = self.vfs_dir_iters.as_mut_slice();
+            if slot >= iters_mut.len() or not iters_mut[slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            let cur_idx: usize = iters_mut[slot].cursor;
+            let snap_slice: &[SimVfsDirEntrySnap] = iters_mut[slot].entries.as_slice();
+            if cur_idx >= snap_slice.len() {
+                return 0_i64;
+            }
+            let out_ptr = sub.buf_ptr.cast[SimFsDirEntryRaw]();
+            if out_ptr.is_null() {
+                return SIM_FAULT_EINVAL;
+            }
+            if (sub.buf_len as usize) < @size_of[SimFsDirEntryRaw]() {
+                return SIM_FAULT_EINVAL;
+            }
+            let name_bytes: &[u8] = snap_slice[cur_idx].name.as_bytes();
+            unsafe {
+                out_ptr.*.name_ptr = name_bytes.as_ptr();
+                out_ptr.*.name_len = name_bytes.len();
+                out_ptr.*.size = snap_slice[cur_idx].size;
+                out_ptr.*.inode_id = snap_slice[cur_idx].inode_id;
+                out_ptr.*.mode_bits = snap_slice[cur_idx].mode_bits;
+                out_ptr.*.file_type = snap_slice[cur_idx].file_type as u8;
+                out_ptr.*.is_symlink = if snap_slice[cur_idx].is_symlink => 1_u8 else 0_u8;
+                out_ptr.*._pad = 0_u32;
+            }
+            iters_mut[slot].cursor = cur_idx +% 1_usize;
+            return 1_i64;
+        }
+        // `flags == 3`; `DirIter.close`:
+        if sub.flags == 3_u8 {
+            let raw_addr = (sub.fd_or_handle as isize) as% usize;
+            if raw_addr < SIM_DIR_ITER_BASE {
+                return SIM_FAULT_EBADF;
+            }
+            let slot: usize = raw_addr -% SIM_DIR_ITER_BASE;
+            let iters_mut: &mut [SimVfsDirIter] = self.vfs_dir_iters.as_mut_slice();
+            if slot >= iters_mut.len() or not iters_mut[slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            iters_mut[slot].is_open = false;
+            return 0_i64;
+        }
+
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: SimFsPathReq = unsafe {
+            req_ptr.*
+        };
+        let path_raw: str = str_from_valid_utf8(raw_bytes_view(req.path_ptr, req.path_len))
+            orelse return SIM_FAULT_EINVAL;
+
+        // `flags == 0`; `open_dir` (`aux_flags & 2 != 0` enforces `O_NOFOLLOW`):
+        if sub.flags == 0_u8 {
+            if path_raw.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let no_follow: bool = (req.aux_flags & 2_u32) != 0_u32;
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                not no_follow,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            let dir_idx: usize = self.find_vfs_inode(resolved.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if dir_idx < inodes.len() {
+                if inodes[dir_idx].file_type == .Symlink {
+                    return SIM_FAULT_ELOOP;
+                }
+                if inodes[dir_idx].file_type != .Directory {
+                    return SIM_FAULT_ENOTDIR;
+                }
+            }
+            return self.alloc_vfs_fd(dir_idx, false, false, "", 0_u8);
+        }
+        // `flags == 4`; `mkdir` (`aux_flags` bit 0 = `parents`, bit 1 = `exist_ok`):
+        if sub.flags == 4_u8 {
+            if path_raw.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let create_parents: bool = (req.aux_flags & 1_u32) != 0_u32;
+            let exist_ok: bool = (req.aux_flags & 2_u32) != 0_u32;
+            let mode_u16 = req.mode_bits as% u16;
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                true,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if self.find_vfs_inode(resolved.as_bytes(), false) is .Some(found_idx) {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if exist_ok
+                    and found_idx < inodes.len()
+                    and inodes[found_idx].file_type == .Directory {
+                    return 0_i64;
+                }
+                return SIM_FAULT_EEXIST;
+            }
+            if create_parents {
+                return self.ensure_vfs_dir_ancestors(resolved.as_str(), mode_u16);
+            }
+            if (par_rc := self.verify_vfs_parent_dir(resolved.as_str())) < 0_i64 {
+                return par_rc;
+            }
+            _ = self.upsert_vfs_dir_inode(resolved.as_str(), mode_u16, true);
+            return 0_i64;
+        }
+        // `flags == 5`; `unlink` (`aux_flags` bit 0 = `missing_ok`):
+        if sub.flags == 5_u8 {
+            if path_raw.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let missing_ok: bool = (req.aux_flags & 1_u32) != 0_u32;
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                false,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if self.find_vfs_inode(resolved.as_bytes(), false) is .Some(found_idx) {
+                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                if found_idx < inodes_mut.len() {
+                    if inodes_mut[found_idx].file_type == .Directory {
+                        return SIM_FAULT_EISDIR;
+                    }
+                    inodes_mut[found_idx].is_deleted = true;
+                }
+                return 0_i64;
+            }
+            return if missing_ok => 0_i64 else SIM_FAULT_ENOENT;
+        }
+        // `flags == 6`; `remove_tree` (`aux_flags` bit 0 = `missing_ok`, never follows terminal symlink):
+        if sub.flags == 6_u8 {
+            if path_raw.is_empty() {
+                return SIM_FAULT_EINVAL;
+            }
+            let missing_ok: bool = (req.aux_flags & 1_u32) != 0_u32;
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                false,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if resolved.as_str() == "/" {
+                return SIM_FAULT_EINVAL;
+            }
+            let root_idx: usize = match self.find_vfs_inode(resolved.as_bytes(), false) {
+                .Some(idx_val) => idx_val,
+                .None => return if missing_ok => 0_i64 else SIM_FAULT_ENOENT,
+            };
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if root_idx < inodes_mut.len() {
+                let is_dir_root: bool = inodes_mut[root_idx].file_type == .Directory;
+                inodes_mut[root_idx].is_deleted = true;
+                if is_dir_root {
+                    var i: usize = 0;
+                    while i < inodes_mut.len() {
+                        if not inodes_mut[i].is_deleted
+                            and is_sim_strict_descendant(
+                                resolved.as_str(),
+                                inodes_mut[i].path.as_str(),
+                            ) {
+                            inodes_mut[i].is_deleted = true;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            return 0_i64;
+        }
+        // `flags == 7`; `rmdir`:
+        if sub.flags == 7_u8 {
+            if path_raw.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                false,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            return self.remove_empty_vfs_dir(resolved.as_str());
+        }
+        // `flags == 8`; `rename_to` (`aux_flags` bit 0 = `replace_existing`):
+        if sub.flags == 8_u8 {
+            let dst_raw: str = str_from_valid_utf8(raw_bytes_view(req.dst_ptr, req.dst_len))
+                orelse return SIM_FAULT_EINVAL;
+            if path_raw.is_empty() or dst_raw.is_empty() {
+                return SIM_FAULT_ENOENT;
+            }
+            let replace_existing: bool = (req.aux_flags & 1_u32) != 0_u32;
+            let src_norm: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                path_raw,
+                false,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            let dst_norm: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                dst_raw,
+                false,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if src_norm.as_str() == "/" or dst_norm.as_str() == "/" {
+                return SIM_FAULT_EINVAL;
+            }
+            if is_sim_strict_descendant(src_norm.as_str(), dst_norm.as_str()) {
+                return SIM_FAULT_EINVAL;
+            }
+            if (par_rc := self.verify_vfs_parent_dir(dst_norm.as_str())) < 0_i64 {
+                return par_rc;
+            }
+            let src_idx: usize = self.find_vfs_inode(src_norm.as_bytes(), false)
+                orelse return SIM_FAULT_ENOENT;
+            if src_norm.as_str() == dst_norm.as_str() {
+                return 0_i64;
+            }
+            var src_is_dir = false;
+            {
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if src_idx < inodes.len() {
+                    src_is_dir = inodes[src_idx].file_type == .Directory;
+                }
+            }
+            if self.find_vfs_inode(dst_norm.as_bytes(), false) is .Some(dst_idx) {
+                if not replace_existing {
+                    return SIM_FAULT_EEXIST;
+                }
+                let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                let dst_is_dir: bool = dst_idx < inodes.len()
+                    and inodes[dst_idx].file_type == .Directory;
+                if src_is_dir and not dst_is_dir {
+                    return SIM_FAULT_ENOTDIR;
+                }
+                if not src_is_dir and dst_is_dir {
+                    return SIM_FAULT_EISDIR;
+                }
+                if dst_is_dir {
+                    let rm_rc: i64 = self.remove_empty_vfs_dir(dst_norm.as_str());
+                    if rm_rc < 0_i64 {
+                        return rm_rc;
+                    }
+                } else {
+                    let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                    if dst_idx < inodes_mut.len() {
+                        inodes_mut[dst_idx].is_deleted = true;
+                    }
+                }
+            }
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if src_idx < inodes_mut.len() {
+                inodes_mut[src_idx].path.clear();
+                inodes_mut[src_idx].path.push_str(dst_norm.as_str());
+            }
+            if src_is_dir {
+                var i: usize = 0;
+                while i < inodes_mut.len() {
+                    if not inodes_mut[i].is_deleted
+                        and is_sim_strict_descendant(
+                            src_norm.as_str(),
+                            inodes_mut[i].path.as_str(),
+                        ) {
+                        let child_view: str = inodes_mut[i].path.as_str();
+                        let cut_off: usize = src_norm.len();
+                        let suffix_str: str = if cut_off <= child_view.len() {
+                            child_view[cut_off..child_view.len()]
+                        } else {
+                            ""
+                        };
+                        let updated_child = String.fmt(f"{dst_norm}{suffix_str}");
+                        inodes_mut[i].path = own updated_child;
+                    }
+                    i += 1;
+                }
+            }
+            return 0_i64;
+        }
+        return SIM_FAULT_EINVAL;
+    }
+
+    /| Handles `SIM_OP_FS_MATERIALIZE` (`copy_to`) in memory inside `SimVfs`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_materialize(&mut self, sub: &IoSubmission, /): i64 {
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: SimFsPathReq = unsafe {
+            req_ptr.*
+        };
+        let src_raw: str = str_from_valid_utf8(raw_bytes_view(req.path_ptr, req.path_len))
+            orelse return SIM_FAULT_EINVAL;
+        let dst_raw: str = str_from_valid_utf8(raw_bytes_view(req.dst_ptr, req.dst_len))
+            orelse return SIM_FAULT_EINVAL;
+        let overwrite: bool = (req.mode_bits & 1_u32) != 0_u32;
+        let follow_symlinks: bool = (req.mode_bits & 2_u32) != 0_u32;
+        let preserve_meta: bool = (req.mode_bits & 4_u32) != 0_u32;
+        let is_durable: bool = ((req.mode_bits >> 8_u32) & 0xFF_u32) >= 1_u32;
+
+        let src_norm: String = self.resolve_vfs_path_from(
+            self.env_cwd.as_str(),
+            src_raw,
+            follow_symlinks,
+        ) catch |e_rc| {
+            return e_rc;
+        };
+        let dst_norm: String = self.resolve_vfs_path_from(
+            self.env_cwd.as_str(),
+            dst_raw,
+            false,
+        ) catch |e_rc| {
+            return e_rc;
+        };
+        if (par_rc := self.verify_vfs_parent_dir(dst_norm.as_str())) < 0_i64 {
+            return par_rc;
+        }
+        let src_idx: usize = self.find_vfs_inode(src_norm.as_bytes(), false)
+            orelse return SIM_FAULT_ENOENT;
+        var src_bytes = Vec[u8].new();
+        var src_mode = 0o644_u16;
+        {
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if src_idx >= inodes.len() or inodes[src_idx].file_type != .RegularFile {
+                return SIM_FAULT_EINVAL;
+            }
+            src_mode = inodes[src_idx].mode_bits;
+            src_bytes.extend_from_slice(inodes[src_idx].unflushed_page_cache.as_slice());
+        }
+        if self.find_vfs_inode(dst_norm.as_bytes(), false) is .Some(dst_existing) {
+            if not overwrite {
+                return SIM_FAULT_EEXIST;
+            }
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if dst_existing < inodes.len() and inodes[dst_existing].file_type == .Directory {
+                return SIM_FAULT_EISDIR;
+            }
+            if dst_existing == src_idx {
+                return 2_i64;
+            }
+        }
+        let eff_mode: u16 = if preserve_meta => src_mode else 0o644_u16;
+        let dst_idx: usize = self.get_or_create_vfs_file_inode(
+            dst_norm.as_str(),
+            eff_mode,
+            is_durable,
+        );
+        let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+        if dst_idx < inodes_mut.len() {
+            inodes_mut[dst_idx].file_type = .RegularFile;
+            inodes_mut[dst_idx].mode_bits = eff_mode;
+            inodes_mut[dst_idx].symlink_target.clear();
+            inodes_mut[dst_idx].unflushed_page_cache.clear();
+            inodes_mut[dst_idx].unflushed_page_cache.extend_from_slice(src_bytes.as_slice());
+            if is_durable {
+                inodes_mut[dst_idx].synced_bytes.clear();
+                inodes_mut[dst_idx].synced_bytes.extend_from_slice(src_bytes.as_slice());
+                inodes_mut[dst_idx].is_synced_created = true;
+                inodes_mut[dst_idx].has_unflushed = false;
+            } else {
+                inodes_mut[dst_idx].has_unflushed = true;
+            }
+        }
+        return if sub.flags == 1_u8 => 1_i64 else 0_i64;
+    }
+
+    /| Handles `SIM_OP_FS_LOCK` (`Shared` / `Exclusive` advisory locking and `unlock_and_close`) inside `SimVfs`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_lock(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.flags == 2_u8 {
+            return self.handle_sim_fs_close(sub.fd_or_handle);
+        }
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: SimFsPathReq = unsafe {
+            req_ptr.*
+        };
+        let lock_raw: str = str_from_valid_utf8(raw_bytes_view(req.path_ptr, req.path_len))
+            orelse return SIM_FAULT_EINVAL;
+        let lock_bits: u32 = if sub.flags == 0_u8 => 0x01_u32 | 0x02_u32 | 0x08_u32 | 0x100_u32
+            else 0x01_u32 | 0x02_u32 | 0x08_u32 | 0x200_u32;
+        var cwd_copy = String.new();
+        cwd_copy.push_str(self.env_cwd.as_str());
+        return self.open_vfs_file_resolved(cwd_copy.as_str(), lock_raw, lock_bits, 0o644_u16);
+    }
+
+    /| Handles `SIM_OP_FS_WATCH_POLL` in memory so `FsWatcher` never falls through to host OS under `--sim`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_watch_poll(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.flags == 0_u8 {
+            return 1_i64;
+        }
+        if sub.flags == 1_u8 {
+            let req_ptr = sub.buf_ptr.cast_const().cast[SimFsPathReq]();
+            if req_ptr.is_null() {
+                return SIM_FAULT_EIO;
+            }
+            let req: SimFsPathReq = unsafe {
+                req_ptr.*
+            };
+            let watch_raw: str = str_from_valid_utf8(raw_bytes_view(req.path_ptr, req.path_len))
+                orelse return SIM_FAULT_EINVAL;
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                watch_raw,
+                true,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if self.find_vfs_inode(resolved.as_bytes(), false) is .None {
+                return SIM_FAULT_ENOENT;
+            }
+            let assigned_id: u32 = self.vfs_next_watch_id;
+            self.vfs_next_watch_id +%= 1_u32;
+            return assigned_id as i64;
+        }
+        return 0_i64;
+    }
+
+    /| Handles `SIM_OP_FS_RESOLVE` (`resolve_path` & `resolve_or_create_path`) inside `SimVfs`.
     @std_cap_boundary(clears: [unsafe_op])
     fn handle_sim_fs_resolve(&mut self, sub: &IoSubmission, /): i64 {
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
         let req_ptr = sub.buf_ptr.cast[SimFsResolveReq]();
         if req_ptr.is_null() {
             return SIM_FAULT_EIO;
@@ -1930,7 +3562,74 @@ impl SimWorld {
             &mut req_ptr.*
         };
         let in_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
-        req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, in_bytes);
+        let raw_str: str = str_from_valid_utf8(in_bytes) orelse return SIM_FAULT_EINVAL;
+        if raw_str.is_empty() {
+            return SIM_FAULT_EINVAL;
+        }
+        let mode_u16 = (sub.offset_or_ns & 0xFFFF_u64) as% u16;
+
+        // `flags == 0`; `resolve_path` (must exist!):
+        if sub.flags == 0_u8 {
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                raw_str,
+                true,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            if self.find_vfs_inode(resolved.as_bytes(), false) is .None {
+                return SIM_FAULT_ENOENT;
+            }
+            req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, resolved.as_bytes());
+            return 0_i64;
+        }
+
+        // `flags == 1` (`.Dir`), `2` (`.FileParent`), `3` (`.File`):
+        let norm_initial: String = normalize_sim_virtual_path(self.env_cwd.as_str(), raw_str);
+        if sub.flags == 1_u8 {
+            let anc_rc: i64 = self.ensure_vfs_dir_ancestors(norm_initial.as_str(), mode_u16);
+            if anc_rc < 0_i64 {
+                return anc_rc;
+            }
+            let resolved: String = self.resolve_vfs_path_from(
+                self.env_cwd.as_str(),
+                norm_initial.as_str(),
+                true,
+            ) catch |e_rc| {
+                return e_rc;
+            };
+            req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, resolved.as_bytes());
+            return 0_i64;
+        }
+        let (parent_str, leaf_str) = split_sim_parent_leaf(norm_initial.as_str());
+        if leaf_str.is_empty() {
+            return SIM_FAULT_EINVAL;
+        }
+        let par_rc: i64 = self.ensure_vfs_dir_ancestors(parent_str, mode_u16);
+        if par_rc < 0_i64 {
+            return par_rc;
+        }
+        let resolved_parent: String = self.resolve_vfs_path_from(
+            self.env_cwd.as_str(),
+            parent_str,
+            true,
+        ) catch |e_rc| {
+            return e_rc;
+        };
+        let joined_leaf: String = normalize_sim_virtual_path(resolved_parent.as_str(), leaf_str);
+        if sub.flags == 3_u8 and self.find_vfs_inode(joined_leaf.as_bytes(), false) is .None {
+            let file_mode: u16 = if mode_u16 == 0o755_u16 or mode_u16 == 0_u16 => 0o644_u16
+                else mode_u16;
+            _ = self.get_or_create_vfs_file_inode(joined_leaf.as_str(), file_mode, true);
+        }
+        let final_resolved: String = self.resolve_vfs_path_from(
+            self.env_cwd.as_str(),
+            joined_leaf.as_str(),
+            true,
+        ) catch |e_rc| {
+            return e_rc;
+        };
+        req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, final_resolved.as_bytes());
         return 0_i64;
     }
 
@@ -1976,7 +3675,14 @@ impl SimWorld {
         var fd_i: usize = 0;
         while fd_i < fds_mut.len() {
             fds_mut[fd_i].is_open = false;
+            fds_mut[fd_i].lock_mode = 0_u8;
             fd_i += 1;
+        }
+        let dir_iters_mut: &mut [SimVfsDirIter] = self.vfs_dir_iters.as_mut_slice();
+        var di_i: usize = 0;
+        while di_i < dir_iters_mut.len() {
+            dir_iters_mut[di_i].is_open = false;
+            di_i += 1;
         }
         let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
         var idx: usize = 0;

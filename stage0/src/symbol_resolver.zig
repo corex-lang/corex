@@ -3617,6 +3617,180 @@ fn collectItemSliceInScopeWithOrdinal(
             }
         }
     }
+
+    // Rehome top-level `@constructor` `.fn_sym` declarations into a same-name nominal type's `target_scope` (`ADR-STD09-D`):
+    if (enclosing_owner_def.isNone()) {
+        const RehomedConstructor = struct {
+            /// Top-level `@constructor` `.fn_sym` handle to move out of `enclosing_scope`.
+            fn_idx: SymbolIndex,
+            /// Destination `.nominal_type_scope` owned by the same-name nominal type.
+            target_scope: ScopeId,
+        };
+        var rehomed_ctors: std.ArrayListUnmanaged(RehomedConstructor) = .empty;
+        defer rehomed_ctors.deinit(sym_table.allocator);
+
+        for (sym_table.getScopeMembers(enclosing_scope)) |cand_idx| {
+            const cand_sym = sym_table.getSymbol(cand_idx).*;
+            if (cand_sym.kind != .fn_sym or !cand_sym.extra_flags.is_constructor or
+                cand_sym.sym_extra_flags.is_tuple_struct_ctor or
+                !cand_sym.owner_def_id.isNone() or cand_sym.flags.is_imported)
+            {
+                continue;
+            }
+            const nom_idx = sym_table.lookupInScopeDirect(
+                enclosing_scope,
+                cand_sym.name,
+                NamespaceMask.TYPE_ONLY,
+            );
+            if (nom_idx.isNone()) continue;
+            const nom_sym = sym_table.getSymbol(nom_idx).*;
+            if ((nom_sym.kind == .struct_sym or nom_sym.kind == .enum_sym or nom_sym.kind == .union_sym) and
+                !nom_sym.target_scope.isNone())
+            {
+                try rehomed_ctors.append(sym_table.allocator, .{
+                    .fn_idx = cand_idx,
+                    .target_scope = nom_sym.target_scope,
+                });
+            }
+        }
+
+        if (rehomed_ctors.items.len > 0) {
+            var emptied_groups: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+            defer emptied_groups.deinit(sym_table.allocator);
+
+            // [1] Detach rehomed constructors from `enclosing_scope`'s `.value_ns` lookup table and overload sets:
+            for (rehomed_ctors.items) |rehomed| {
+                const fn_rec = sym_table.getSymbol(rehomed.fn_idx).*;
+                const old_key = packScopedSymbolKey(enclosing_scope, fn_rec.name, .value_ns);
+                if (sym_table.scoped_map.get(old_key)) |mapped_idx| {
+                    if (mapped_idx == rehomed.fn_idx) {
+                        _ = sym_table.scoped_map.remove(old_key);
+                    } else if (sym_table.getSymbol(mapped_idx).kind == .overload_group_sym) {
+                        const ov_idx = sym_table.getSymbol(mapped_idx).target_symbol.asInt();
+                        if (ov_idx < sym_table.overload_sets.items.len) {
+                            const members_ptr = &sym_table.overload_sets.items[ov_idx].members;
+                            var write_i: usize = 0;
+                            for (members_ptr.items) |ov_mem_idx| {
+                                if (ov_mem_idx != rehomed.fn_idx) {
+                                    members_ptr.items[write_i] = ov_mem_idx;
+                                    write_i += 1;
+                                }
+                            }
+                            members_ptr.items.len = write_i;
+                            if (members_ptr.items.len == 0) {
+                                _ = sym_table.scoped_map.remove(old_key);
+                                try emptied_groups.append(sym_table.allocator, mapped_idx);
+                            } else if (members_ptr.items.len == 1) {
+                                try sym_table.scoped_map.put(
+                                    sym_table.allocator,
+                                    old_key,
+                                    members_ptr.items[0],
+                                );
+                                try emptied_groups.append(sym_table.allocator, mapped_idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // [2] Compact `enclosing_scope`'s `scope_members` slice in place:
+            if (sym_table.scope_members.getPtr(enclosing_scope.asInt())) |enc_members| {
+                var write_i: usize = 0;
+                for (enc_members.items) |mem_idx| {
+                    var should_remove = false;
+                    for (rehomed_ctors.items) |rehomed| {
+                        if (rehomed.fn_idx == mem_idx) {
+                            should_remove = true;
+                            break;
+                        }
+                    }
+                    if (!should_remove) {
+                        for (emptied_groups.items) |grp_idx| {
+                            if (grp_idx == mem_idx) {
+                                should_remove = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!should_remove) {
+                        enc_members.items[write_i] = mem_idx;
+                        write_i += 1;
+                    }
+                }
+                enc_members.items.len = write_i;
+            }
+
+            // [3] Register each rehomed constructor in `nom_sym.target_scope` (preserving `owner_def_id = .NONE` & `def_id`):
+            for (rehomed_ctors.items) |rehomed| {
+                sym_table.getSymbolMut(rehomed.fn_idx).scope_id = rehomed.target_scope;
+                const fn_rec = sym_table.getSymbol(rehomed.fn_idx).*;
+                const mem_gop = try sym_table.scope_members.getOrPut(
+                    sym_table.allocator,
+                    rehomed.target_scope.asInt(),
+                );
+                if (!mem_gop.found_existing) mem_gop.value_ptr.* = .empty;
+                try mem_gop.value_ptr.append(sym_table.allocator, rehomed.fn_idx);
+
+                const new_key = packScopedSymbolKey(rehomed.target_scope, fn_rec.name, .value_ns);
+                if (sym_table.scoped_map.get(new_key)) |existing_idx| {
+                    const existing = sym_table.getSymbol(existing_idx).*;
+                    if (fn_rec.flags.is_overload and existing.flags.is_overload and
+                        (existing.kind == .fn_sym or existing.kind == .overload_group_sym))
+                    {
+                        const merged_vis: Visibility = @fromBackingInt(
+                            @max(@backingInt(existing.visibility), @backingInt(fn_rec.visibility)),
+                        );
+                        if (existing.kind == .overload_group_sym) {
+                            const ov_idx = existing.target_symbol.asInt();
+                            try sym_table.overload_sets.items[ov_idx].members.append(
+                                sym_table.allocator,
+                                rehomed.fn_idx,
+                            );
+                            sym_table.getSymbolMut(existing_idx).visibility = merged_vis;
+                            sym_table.getSymbolMut(existing_idx).flags.is_pub = (merged_vis == .public);
+                        } else {
+                            const ov_set_idx: u32 = @intCast(sym_table.overload_sets.items.len);
+                            var new_ov_set = OverloadSet{
+                                .name = fn_rec.name,
+                                .scope_id = rehomed.target_scope,
+                            };
+                            try new_ov_set.members.append(sym_table.allocator, existing_idx);
+                            try new_ov_set.members.append(sym_table.allocator, rehomed.fn_idx);
+                            try sym_table.overload_sets.append(sym_table.allocator, new_ov_set);
+
+                            const group_sym_idx = try sym_table.appendSymbol(.{
+                                .name = fn_rec.name,
+                                .name_text = fn_rec.name_text,
+                                .kind = .overload_group_sym,
+                                .namespace = .value_ns,
+                                .visibility = merged_vis,
+                                .flags = .{
+                                    .is_pub = (merged_vis == .public),
+                                    .is_overload = true,
+                                },
+                                .scope_id = rehomed.target_scope,
+                                .decl_span = existing.decl_span,
+                                .target_symbol = SymbolIndex.fromInt(ov_set_idx),
+                            });
+                            try sym_table.scoped_map.put(sym_table.allocator, new_key, group_sym_idx);
+                        }
+                    } else if (!existing.has_cfg_attr and !fn_rec.has_cfg_attr) {
+                        if (diagnostic_sink) |sink| {
+                            try emitDuplicateDefinitionDiagnostic(
+                                sink,
+                                fn_rec.name_text,
+                                fn_rec.decl_span,
+                                existing.decl_span,
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    try sym_table.scoped_map.put(sym_table.allocator, new_key, rehomed.fn_idx);
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` if `sink` already contains a diagnostic with `code` overlapping `span`.
@@ -6147,13 +6321,30 @@ pub const SymbolTable = struct {
         self.recordCrossModuleAccess(caller_scope, resolved_idx);
         if (queried_name.isNone()) return;
 
-        const resolved_sym = self.symbols.items[resolved_idx.asInt()];
-        const target_ns = resolved_sym.namespace;
+        var effective_idx = resolved_idx;
+        var effective_sym = self.symbols.items[resolved_idx.asInt()];
+        if (effective_sym.kind == .fn_sym and effective_sym.extra_flags.is_constructor and
+            !effective_sym.scope_id.isNone() and effective_sym.scope_id.asInt() < self.scope_arena.countScopes())
+        {
+            const sc_rec = self.scope_arena.getScope(effective_sym.scope_id);
+            if (sc_rec.kind == .nominal_type_scope and !sc_rec.owner_def_id.isNone()) {
+                if (self.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
+                    if (!owner_idx.isNone() and owner_idx.asInt() < self.symbols.items.len) {
+                        self.markSymbolUsed(owner_idx);
+                        self.recordCrossModuleAccess(caller_scope, owner_idx);
+                        effective_idx = owner_idx;
+                        effective_sym = self.symbols.items[owner_idx.asInt()];
+                    }
+                }
+            }
+        }
+
+        const target_ns = effective_sym.namespace;
         var cur = caller_scope;
         var steps: usize = 0;
         while (!cur.isNone() and cur.asInt() < self.scope_arena.countScopes() and steps <= MAX_SCOPE_DEPTH) : (steps += 1) {
             if (self.scoped_map.get(packScopedSymbolKey(cur, queried_name, target_ns))) |cand_idx| {
-                if (cand_idx == resolved_idx) {
+                if (cand_idx == effective_idx) {
                     self.markSymbolUsed(cand_idx);
                     break;
                 }
@@ -6168,12 +6359,12 @@ pub const SymbolTable = struct {
                     }
                     const matches_overload_sibling = !unwrapped_idx.isNone() and
                         unwrapped_idx.asInt() < self.symbols.items.len and
-                        resolved_sym.flags.is_overload and
+                        effective_sym.flags.is_overload and
                         self.symbols.items[unwrapped_idx.asInt()].flags.is_overload and
-                        self.symbols.items[unwrapped_idx.asInt()].scope_id == resolved_sym.scope_id and
-                        self.symbols.items[unwrapped_idx.asInt()].name == resolved_sym.name;
-                    if (cand_sym.target_symbol == resolved_idx or
-                        unwrapped_idx == resolved_idx or
+                        self.symbols.items[unwrapped_idx.asInt()].scope_id == effective_sym.scope_id and
+                        self.symbols.items[unwrapped_idx.asInt()].name == effective_sym.name;
+                    if (cand_sym.target_symbol == effective_idx or
+                        unwrapped_idx == effective_idx or
                         matches_overload_sibling)
                     {
                         var alias_walk = cand_idx;
@@ -18010,7 +18201,14 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
         if (eff_reach == .public and sym.visibility == .public) {
             req = .public;
         } else {
-            if (sym.flags.has_pkg_wide_ref) {
+            const is_compiler_lowered_path_seam = pkg_id == .std_core and
+                !sym_table.isCoreKernelFile(target_file_id) and
+                sym.visibility == .pub_pkg and
+                sym.kind == .fn_sym and
+                (std.mem.eql(u8, sym.name_text, "join_path") or
+                    std.mem.eql(u8, sym.name_text, "push_algebraic") or
+                    std.mem.eql(u8, sym.name_text, "path_from_str"));
+            if (sym.flags.has_pkg_wide_ref or is_compiler_lowered_path_seam) {
                 req = @fromBackingInt(@max(@backingInt(req), @backingInt(Visibility.pub_pkg)));
             } else if (sym.flags.has_parent_mod_ref) {
                 const def_fid = sym_table.scope_arena.getScope(def_mod).file_id;

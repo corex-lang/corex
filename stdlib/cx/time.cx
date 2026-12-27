@@ -18,6 +18,8 @@ use core/async.{
     SIM_UNHANDLED_SENTINEL,
 };
 
+use ./path.{Path, PathBuf};
+
 // ---------------------------------------- TYPES ----------------------------------------
 /| Sub-second nanosecond offset (`0..=999_999_999`) shared by [SystemTime].
 type SubsecNanos = u32;
@@ -2156,37 +2158,29 @@ fn is_utc_zone_alias(tz_bytes: &[u8], /): bool {
         or is_bytes_eq(tz_bytes, b"Zulu");
 }
 
-/| Builds NUL-terminated `<dir>/<rel>\0` inside `out_buf`, returning `true` when it fits cleanly.
+/| Builds NUL-terminated `<dir>/<rel>\0` inside `out_buf` via `Path.join_beneath` (`CWE-22` safe), returning `true` when it fits.
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
+@std_cap_boundary(clears: [alloc])
 fn join_nul_zoneinfo_path(
     out_buf: &mut [u8; 512],
     dir_bytes: &[u8],
     rel_bytes: &[u8],
     /,
 ): bool {
-    let trim_dir: &[u8] = if not dir_bytes.is_empty()
-        and read_ascii_byte(dir_bytes, dir_bytes.len() -% 1_usize) == b'/' {
-        subslice_bytes(dir_bytes, 0_usize, dir_bytes.len() -% 1_usize)
-    } else {
-        dir_bytes
-    };
-    let total_needed: usize = trim_dir.len() +% 1_usize +% rel_bytes.len() +% 1_usize;
-    if total_needed > out_buf.len() {
+    if rel_bytes.is_empty() {
+        return false;
+    }
+    let joined_pb: PathBuf = if dir_bytes.is_empty() => Path(rel_bytes).normalize_lexical()
+        else Path(dir_bytes).join_beneath(Path(rel_bytes)) orelse return false;
+    let joined_bytes: &[u8] = joined_pb.as_os_bytes();
+    if joined_bytes.is_empty() or joined_bytes.len() +% 1_usize > out_buf.len() {
         return false;
     }
     var pos = 0_usize;
-    var d_i = 0_usize;
-    while d_i < trim_dir.len() {
-        pos = push_ascii_byte(&mut out_buf.*, pos, read_ascii_byte(trim_dir, d_i));
-        d_i += 1_usize;
-    }
-    if not rel_bytes.is_empty() and read_ascii_byte(rel_bytes, 0_usize) != b'/' {
-        pos = push_ascii_byte(&mut out_buf.*, pos, b'/');
-    }
-    var r_i = 0_usize;
-    while r_i < rel_bytes.len() {
-        pos = push_ascii_byte(&mut out_buf.*, pos, read_ascii_byte(rel_bytes, r_i));
-        r_i += 1_usize;
+    var i = 0_usize;
+    while i < joined_bytes.len() {
+        pos = push_ascii_byte(&mut out_buf.*, pos, read_ascii_byte(joined_bytes, i));
+        i += 1_usize;
     }
     _ = push_ascii_byte(&mut out_buf.*, pos, 0_u8);
     return true;
@@ -2857,8 +2851,8 @@ impl Instant {
         return Instant { mono_ns: host_monotonic_nanos() };
     }
 
-    /| Constructs an [Instant] directly from raw monotonic nanoseconds (`cx` package internal).
-    pub(pkg) fn from_raw_nanos(mono_ns: u64, /): Instant => Instant { mono_ns };
+    /| Constructs an [Instant] directly from raw monotonic nanoseconds (`cx.time` internal).
+    fn from_raw_nanos(mono_ns: u64, /): Instant => Instant { mono_ns };
 
     /| Extracts the raw monotonic nanosecond count (`cx` package internal).
     @expect(unused-pkg-visibility, reason: "used by cx.fs and cx.bench in Phase 11.2a–11.3")

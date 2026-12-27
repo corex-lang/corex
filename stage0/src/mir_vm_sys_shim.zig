@@ -110,7 +110,10 @@ const ShimOp = enum(u16) {
     win_get_temp_path_w,
     win_get_module_handle_w,
     win_get_proc_address,
+    win_get_current_process,
     win_get_current_process_id,
+    win_open_process_token,
+    win_get_token_information,
     win_create_pipe,
     win_set_handle_information,
     win_get_handle_information,
@@ -195,6 +198,7 @@ const ShimOp = enum(u16) {
     posix_fstat,
     posix_lstat,
     posix_fstatat,
+    posix_faccessat,
     posix_getdirentries64,
     posix_clock_gettime,
     posix_clock_gettime_nsec_np,
@@ -748,6 +752,7 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn GetExitCodeProcess(proc_h: *anyopaque, code_out: *u32) callconv(.winapi) i32;
     extern "kernel32" fn TerminateProcess(proc_h: *anyopaque, code: u32) callconv(.winapi) i32;
     extern "kernel32" fn LoadLibraryExW(name: [*:0]const u16, file_null: ?*anyopaque, flags: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
     extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
     extern "kernel32" fn GetSystemInfo(info_out: [*]u8) callconv(.winapi) void;
     extern "kernel32" fn CreateIoCompletionPort(
@@ -819,6 +824,18 @@ const advapi32 = if (builtin.os.tag == .windows) struct {
         cb_inout: ?*u32,
     ) callconv(.winapi) i32;
     extern "advapi32" fn RegCloseKey(key: *anyopaque) callconv(.winapi) i32;
+    extern "advapi32" fn OpenProcessToken(
+        process_h: *anyopaque,
+        desired_access: u32,
+        token_out: *?*anyopaque,
+    ) callconv(.winapi) i32;
+    extern "advapi32" fn GetTokenInformation(
+        token_h: *anyopaque,
+        token_info_class: i32,
+        token_info_out: ?[*]u8,
+        token_info_len: u32,
+        return_len_out: *u32,
+    ) callconv(.winapi) i32;
 } else struct {};
 
 /// Direct Darwin `libSystem` declarations compiled only when targeting a macOS host.
@@ -858,6 +875,7 @@ const darwin_c = if (builtin.os.tag == .macos) struct {
     extern "c" fn fstat(fd: c_int, out: [*]u8) c_int;
     extern "c" fn lstat(path: [*:0]const u8, out: [*]u8) c_int;
     extern "c" fn fstatat(dir_fd: c_int, path: [*:0]const u8, out: [*]u8, flags: c_int) c_int;
+    extern "c" fn faccessat(dir_fd: c_int, path: [*:0]const u8, mode: c_int, flags: c_int) c_int;
     extern "c" fn __getdirentries64(fd: c_int, buf: [*]u8, bytes: usize, basep: *i64) isize;
     extern "c" fn clock_gettime(clk_id: c_int, tp_out: *[2]i64) c_int;
     extern "c" fn clock_gettime_nsec_np(clk_id: c_int) u64;
@@ -937,6 +955,8 @@ const STD_IN_TOKEN: u32 = 0x0001_0000;
 const STD_OUT_TOKEN: u32 = 0x0001_0001;
 /// Base `byte_offset` on `dangling_empty_alloc` for standard error (`0x0001_0002`).
 const STD_ERR_TOKEN: u32 = 0x0001_0002;
+/// Base `byte_offset` on `dangling_empty_alloc` for `GetCurrentProcess()` pseudo-handle (`0x0001_000F`).
+const CUR_PROCESS_PSEUDO_TOKEN: u32 = 0x0001_000F;
 /// Base `byte_offset` on `dangling_empty_alloc` for allocated `win_handles` slots (`0x0002_0000 + idx`).
 const HANDLE_SLOT_BASE: u32 = 0x0002_0000;
 /// Synthetic `DefId` sentinel identifying a dynamically resolved `ConnectEx` callable in `MirVm`.
@@ -987,6 +1007,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "GetConsoleMode", .win_get_console_mode },
     .{ "GetConsoleScreenBufferInfo", .win_get_console_screen_buffer_info },
     .{ "GetCurrentDirectoryW", .win_get_current_directory_w },
+    .{ "GetCurrentProcess", .win_get_current_process },
     .{ "GetCurrentProcessId", .win_get_current_process_id },
     .{ "GetDynamicTimeZoneInformation", .win_get_dynamic_time_zone_information },
     .{ "GetEnvironmentStringsW", .win_get_environment_strings_w },
@@ -1011,11 +1032,13 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "GetSystemTimePreciseAsFileTime", .win_get_system_time_precise },
     .{ "GetTempPathW", .win_get_temp_path_w },
     .{ "GetTimeZoneInformationForYear", .win_get_time_zone_information_for_year },
+    .{ "GetTokenInformation", .win_get_token_information },
     .{ "InitializeProcThreadAttributeList", .win_init_proc_thread_attr_list },
     .{ "LockFileEx", .win_lock_file_ex },
     .{ "MapViewOfFile", .win_map_view_of_file },
     .{ "MoveFileExW", .win_move_file_ex_w },
     .{ "NtCreateFile", .win_nt_create_file },
+    .{ "OpenProcessToken", .win_open_process_token },
     .{ "PostQueuedCompletionStatus", .win_post_queued_completion_status },
     .{ "QueryPerformanceCounter", .win_query_performance_counter },
     .{ "QueryPerformanceFrequency", .win_query_performance_frequency },
@@ -1088,6 +1111,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "epoll_ctl", .posix_epoll_ctl },
     .{ "epoll_pwait", .posix_epoll_pwait },
     .{ "eventfd", .posix_eventfd },
+    .{ "faccessat", .posix_faccessat },
     .{ "fchmod", .posix_fchmod },
     .{ "fcntl", .posix_fcntl },
     .{ "fcopyfile", .posix_fcopyfile },
@@ -1750,12 +1774,53 @@ fn evalWindowsHostOp(
                 .buf = host_units.ptr,
             };
             const root_os_h = if (root_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, root_vm_h);
+            const sec_desc_vm_ptr = try vm.readPointerAt(try vm.advanceSymbolicPtr(oa_ptr, 32), ptr_align);
+            var host_sd_buf: [512]u8 align(8) = @splat(0);
+            var has_host_sd = false;
+            if (!sec_desc_vm_ptr.alloc_id.isNullOrNone()) {
+                var sd_hdr: [20]u8 = undefined;
+                try vm.readScalarBytes(sec_desc_vm_ptr, 0, &sd_hdr);
+                const sd_rev = sd_hdr[0];
+                const sd_ctrl = std.mem.readInt(u16, sd_hdr[2..4], .little);
+                if (sd_rev == 1 and (sd_ctrl & 0x8000) != 0) {
+                    var total_sd_len: usize = 20;
+                    const owner_off = std.mem.readInt(u32, sd_hdr[4..8], .little);
+                    const group_off = std.mem.readInt(u32, sd_hdr[8..12], .little);
+                    const sacl_off = std.mem.readInt(u32, sd_hdr[12..16], .little);
+                    const dacl_off = std.mem.readInt(u32, sd_hdr[16..20], .little);
+                    if (dacl_off >= 20 and dacl_off + 8 <= host_sd_buf.len) {
+                        var acl_hdr: [8]u8 = undefined;
+                        try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, dacl_off), 0, &acl_hdr);
+                        const acl_sz = std.mem.readInt(u16, acl_hdr[2..4], .little);
+                        total_sd_len = @max(total_sd_len, @as(usize, dacl_off) + @as(usize, acl_sz));
+                    }
+                    if (sacl_off >= 20 and sacl_off + 8 <= host_sd_buf.len) {
+                        var sacl_hdr: [8]u8 = undefined;
+                        try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, sacl_off), 0, &sacl_hdr);
+                        const sacl_sz = std.mem.readInt(u16, sacl_hdr[2..4], .little);
+                        total_sd_len = @max(total_sd_len, @as(usize, sacl_off) + @as(usize, sacl_sz));
+                    }
+                    inline for ([_]u32{ owner_off, group_off }) |sid_off| {
+                        if (sid_off >= 20 and sid_off + 8 <= host_sd_buf.len) {
+                            var sid_hdr: [2]u8 = undefined;
+                            try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, sid_off), 0, &sid_hdr);
+                            if (sid_hdr[0] == 1 and sid_hdr[1] <= 15) {
+                                total_sd_len = @max(total_sd_len, @as(usize, sid_off) + 8 + @as(usize, sid_hdr[1]) * 4);
+                            }
+                        }
+                    }
+                    if (total_sd_len <= host_sd_buf.len) {
+                        try vm.readScalarBytes(sec_desc_vm_ptr, 0, host_sd_buf[0..total_sd_len]);
+                        has_host_sd = true;
+                    }
+                }
+            }
             var host_oa = ntdll.ObjectAttributes{
                 .len = @sizeOf(ntdll.ObjectAttributes),
                 .root_dir = root_os_h,
                 .obj_name = &host_us,
                 .attrs = oa_attrs,
-                .sec_desc = null,
+                .sec_desc = if (has_host_sd) @ptrCast(&host_sd_buf) else null,
                 .sec_qos = null,
             };
             var host_iosb = ntdll.IoStatusBlock{ .status = 0, .info = 0 };
@@ -2864,8 +2929,101 @@ fn evalWindowsHostOp(
             if (proc_addr == null) return retPtr(SymbolicPtr.NULL);
             return retPtr(.{ .alloc_id = vm.dangling_empty_alloc, .byte_offset = 0x0003_0001 });
         },
+        .win_get_current_process => {
+            return retPtr(.{ .alloc_id = vm.dangling_empty_alloc, .byte_offset = CUR_PROCESS_PSEUDO_TOKEN });
+        },
         .win_get_current_process_id => {
             return try retUnsigned(vm, ret_ty, win32.GetCurrentProcessId());
+        },
+        .win_open_process_token => {
+            const proc_ptr = argPtr(vm, frame_idx, call_site, 0);
+            const desired_access: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const token_out = argPtr(vm, frame_idx, call_site, 2);
+            const host_proc_h: *anyopaque = if (resolveWinOsHandle(vm, proc_ptr)) |os_h|
+                os_h
+            else if ((proc_ptr.alloc_id == vm.dangling_empty_alloc and
+                (proc_ptr.byte_offset == CUR_PROCESS_PSEUDO_TOKEN or proc_ptr.byte_offset == std.math.maxInt(u32))) or
+                (proc_ptr.alloc_id.isNullOrNone() and proc_ptr.byte_offset == std.math.maxInt(u64)))
+                win32.GetCurrentProcess()
+            else {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            var opened_token: ?*anyopaque = null;
+            const ok = advapi32.OpenProcessToken(host_proc_h, desired_access, &opened_token);
+            sys_st.win_last_error = win32.GetLastError();
+            if (ok != 0 and opened_token != null and !token_out.alloc_id.isNullOrNone()) {
+                const vm_tok = try registerWinHandle(vm, .os_handle, @intFromPtr(opened_token.?));
+                try vm.writePointerAt(token_out, vm.options.target_layout.ptr_align_log2, vm_tok);
+            } else if (ok != 0 and opened_token != null) {
+                _ = win32.CloseHandle(opened_token.?);
+            }
+            return try retSigned(vm, ret_ty, ok);
+        },
+        .win_get_token_information => {
+            const tok_os_h = resolveWinOsHandle(vm, argPtr(vm, frame_idx, call_site, 0)) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const info_class: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const info_out = argPtr(vm, frame_idx, call_site, 2);
+            const info_cap: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            const ret_len_out = argPtr(vm, frame_idx, call_site, 4);
+            if (info_cap > 65_536) return error.ResourceLimitExceeded;
+
+            var ret_len: u32 = 0;
+            if (info_out.alloc_id.isNullOrNone() or info_cap == 0) {
+                const ok = advapi32.GetTokenInformation(tok_os_h, info_class, null, 0, &ret_len);
+                sys_st.win_last_error = win32.GetLastError();
+                if (!ret_len_out.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_len_out, ret_len);
+                return try retSigned(vm, ret_ty, ok);
+            }
+
+            const host_buf = vm.allocator.alignedAlloc(u8, .@"8", info_cap) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            @memset(host_buf, 0);
+            const ok = advapi32.GetTokenInformation(tok_os_h, info_class, host_buf.ptr, info_cap, &ret_len);
+            sys_st.win_last_error = win32.GetLastError();
+            if (!ret_len_out.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_len_out, ret_len);
+            if (ok != 0 and ret_len > 0 and ret_len <= info_cap) {
+                try vm.writeScalarBytes(info_out, 0, host_buf[0..ret_len]);
+                // Relocate `TOKEN_USER` (`1`), `TOKEN_GROUPS` (`11`), & `TOKEN_APPCONTAINER_INFORMATION` (`31`) `PSID`s:
+                const ptr_size = @sizeOf(usize);
+                const host_base = @intFromPtr(host_buf.ptr);
+                if ((info_class == 1 and ret_len >= ptr_size * 2) or
+                    (info_class == 31 and ret_len >= ptr_size))
+                {
+                    const host_sid = std.mem.readInt(usize, host_buf[0..ptr_size], .little);
+                    if (host_sid == 0) {
+                        try vm.writePointerAt(info_out, vm.options.target_layout.ptr_align_log2, SymbolicPtr.NULL);
+                    } else if (host_sid >= host_base and host_sid < host_base + ret_len) {
+                        try vm.writePointerAt(
+                            info_out,
+                            vm.options.target_layout.ptr_align_log2,
+                            try vm.advanceSymbolicPtr(info_out, host_sid - host_base),
+                        );
+                    }
+                } else if (info_class == 11 and ret_len >= ptr_size) {
+                    const group_count = std.mem.readInt(u32, host_buf[0..4], .little);
+                    var grp_i: usize = 0;
+                    while (grp_i < group_count) : (grp_i += 1) {
+                        const elem_off = ptr_size + grp_i * (ptr_size * 2);
+                        if (elem_off + ptr_size > ret_len) break;
+                        const host_sid = std.mem.readInt(usize, host_buf[elem_off..][0..ptr_size], .little);
+                        const elem_ptr = try vm.advanceSymbolicPtr(info_out, elem_off);
+                        if (host_sid == 0) {
+                            try vm.writePointerAt(elem_ptr, vm.options.target_layout.ptr_align_log2, SymbolicPtr.NULL);
+                        } else if (host_sid >= host_base and host_sid < host_base + ret_len) {
+                            try vm.writePointerAt(
+                                elem_ptr,
+                                vm.options.target_layout.ptr_align_log2,
+                                try vm.advanceSymbolicPtr(info_out, host_sid - host_base),
+                            );
+                        }
+                    }
+                }
+            }
+            return try retSigned(vm, ret_ty, ok);
         },
         .win_create_pipe => {
             const rd_out = argPtr(vm, frame_idx, call_site, 0);
@@ -5089,6 +5247,47 @@ fn evalPosixHostOp(
                 return try retSigned(vm, ret_ty, res);
             }
             return null;
+        },
+        .posix_faccessat => {
+            const dir_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const path_z = try readVmCStringZ(vm, argPtr(vm, frame_idx, call_site, 1));
+            defer vm.allocator.free(path_z);
+            const mode: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const flags: i32 = if (call_site.args_len >= 4)
+                @truncate(try argI64(vm, frame_idx, call_site, 3))
+            else
+                0;
+            if (builtin.os.tag == .linux) {
+                const dir_fd_u: usize = @bitCast(@as(isize, dir_fd));
+                const mode_u: usize = @bitCast(@as(isize, mode));
+                const flags_u: usize = @bitCast(@as(isize, flags));
+                const faccessat2_nr: i64 = 439;
+                var raw_rc = std.os.linux.syscall4(
+                    @fromBackingInt(@intCast(faccessat2_nr)),
+                    dir_fd_u,
+                    @intFromPtr(path_z.ptr),
+                    mode_u,
+                    flags_u,
+                );
+                const signed_rc: isize = @bitCast(raw_rc);
+                if (signed_rc == -38 and flags == 0) {
+                    const legacy_nr: i64 = if (builtin.cpu.arch == .aarch64) 48 else 269;
+                    raw_rc = std.os.linux.syscall3(
+                        @fromBackingInt(@intCast(legacy_nr)),
+                        dir_fd_u,
+                        @intFromPtr(path_z.ptr),
+                        mode_u,
+                    );
+                }
+                const rc = try finishLinuxSyscall(vm, raw_rc, span);
+                return try retSigned(vm, ret_ty, rc);
+            } else {
+                const res = darwin_c.faccessat(dir_fd, path_z.ptr, mode, flags);
+                if (res < 0) {
+                    _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                }
+                return try retSigned(vm, ret_ty, res);
+            }
         },
         .posix_getdirentries64 => {
             if (builtin.os.tag == .macos) {

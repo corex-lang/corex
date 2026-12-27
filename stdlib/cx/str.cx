@@ -10,6 +10,11 @@
 /# `GRAPHEME_DFA` completely unless `.graphemes()` or `grapheme_class` is called (`< 8.7 KiB` Profile C).
 
 use ./col.Vec;
+use ./io.{IoError, Writer};
+
+@cfg(test)
+use ./io.SliceWriter;
+
 use ./math.{carrying_add_u64, widening_mul_u64};
 use ./mem.{AllocError, AllocatorHandle, Arena, Layout};
 
@@ -226,6 +231,17 @@ type ActiveStrOps = SimdStrOps;
 /| Active target SIMD/SWAR string-kernel selector (`SwarStrOps` on `wasm32` and portable targets).
 @cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
 type ActiveStrOps = SwarStrOps;
+
+/| Pre-computed indentation stripping metrics shared between [dedent_in] and [dedent].
+@derive(Copy)
+struct DedentPlan {
+    /| Exact byte count of common horizontal whitespace (`' '` / `'\t'`) stripped from non-blank lines.
+    eff_prefix: usize,
+    /| Exact output UTF-8 byte count after stripping `eff_prefix` and normalizing whitespace-only blank lines.
+    out_len: usize,
+    /| `true` when at least one non-blank line loses leading bytes or a whitespace-only blank line is normalized.
+    needs_rewrite: bool,
+}
 
 // --------------------------------------- CONSTS ----------------------------------------
 // -------------------- SSO & SWAR Bit Masks --------------------
@@ -3279,6 +3295,80 @@ impl GraphemeIndicesIter {
     }
 }
 
+/| Measures the common leading horizontal whitespace prefix and exact output byte length for [dedent_in] and [dedent].
+fn measure_dedent_plan(bytes: &[u8], /): DedentPlan {
+    let total: usize = bytes.len();
+    var common_prefix_start = 0_usize;
+    var common_prefix_len = 0_usize;
+    var has_non_blank = false;
+    var has_ws_blank_line = false;
+    var total_content_bytes = 0_usize;
+    var total_ending_bytes = 0_usize;
+    var non_blank_count = 0_usize;
+
+    var cursor = 0_usize;
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+        let ending_len: usize = next_cursor -% content_end;
+
+        var ws_end: usize = line_start;
+        while ws_end < content_end {
+            let ws_ch: u8 = bytes.get_copy(ws_end) orelse 0_u8;
+            if ws_ch != b' ' and ws_ch != b'\t' {
+                break;
+            }
+            ws_end += 1_usize;
+        }
+        if ws_end == content_end {
+            if ws_end > line_start {
+                has_ws_blank_line = true;
+            }
+        } else {
+            let lead_len: usize = ws_end -% line_start;
+            if not has_non_blank {
+                has_non_blank = true;
+                common_prefix_start = line_start;
+                common_prefix_len = lead_len;
+            } else {
+                let cap_common: usize = if common_prefix_len < lead_len => common_prefix_len
+                    else lead_len;
+                var match_k = 0_usize;
+                while match_k < cap_common
+                    and (bytes.get_copy(common_prefix_start +% match_k) orelse 0_u8)
+                        == (bytes.get_copy(line_start +% match_k) orelse 1_u8) {
+                    match_k += 1_usize;
+                }
+                common_prefix_len = match_k;
+            }
+            non_blank_count += 1_usize;
+            total_content_bytes +%= (content_end -% line_start);
+        }
+        total_ending_bytes +%= ending_len;
+        cursor = next_cursor;
+    }
+
+    let eff_prefix: usize = if has_non_blank => common_prefix_len else 0_usize;
+    let out_len: usize = (total_content_bytes -% (non_blank_count *% eff_prefix))
+        +% total_ending_bytes;
+    return DedentPlan {
+        eff_prefix,
+        out_len,
+        needs_rewrite: eff_prefix > 0_usize or has_ws_blank_line,
+    };
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 // --------------------- 24-Byte SSO String ---------------------
 impl String {
@@ -3800,6 +3890,22 @@ impl String {
     @no_alloc @no_panic @must_use
     pub fn rfind(&self, needle: str, /, *, ignore_ascii_case: bool = false): usize? =>
         self.as_str().rfind(needle, ignore_ascii_case: ignore_ascii_case);
+
+    /| Splits `self` around the first occurrence of non-empty `sep`, or returns `(self.as_str(), "", "")` on miss.
+    @no_alloc @no_panic @must_use
+    pub fn partition(&self, sep: str, /): (str, str, str) => self.as_str().partition(sep);
+
+    /| Splits `self` around the last occurrence of non-empty `sep`, or returns `("", "", self.as_str())` on miss.
+    @no_alloc @no_panic @must_use
+    pub fn rpartition(&self, sep: str, /): (str, str, str) => self.as_str().rpartition(sep);
+
+    /| Returns a new `String` with ASCII `A..=Z` mapped to `a..=z` (`0` heap allocs when `<= 23` bytes).
+    @must_use
+    pub fn to_ascii_lowercase(&self): String => self.as_str().to_ascii_lowercase();
+
+    /| Returns a new `String` with ASCII `a..=z` mapped to `A..=Z` (`0` heap allocs when `<= 23` bytes).
+    @must_use
+    pub fn to_ascii_uppercase(&self): String => self.as_str().to_ascii_uppercase();
 }
 
 impl AutoDrop for String {
@@ -4323,6 +4429,62 @@ impl str {
         return .None;
     }
 
+    /| Splits `self` around the first occurrence of non-empty `sep` in one `@no_alloc @no_panic` pass.
+    /|
+    /| => `(before, sep, after)` on match, or `(self, "", "")` when `sep` is empty or absent.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn partition(self, sep: str, /): (str, str, str) {
+        if sep.is_empty() {
+            return (self, "", "");
+        }
+        if self.find(sep) is .Some(idx) {
+            let ptr: *u8 = self.as_ptr();
+            let sep_len: usize = sep.len();
+            let after_start: usize = idx +% sep_len;
+            let before: str = unsafe {
+                @str_from_utf8_unchecked(@slice_from_raw_parts(ptr, idx))
+            };
+            let matched_sep: str = unsafe {
+                @str_from_utf8_unchecked(@slice_from_raw_parts(ptr.add(idx), sep_len))
+            };
+            let after: str = unsafe {
+                @str_from_utf8_unchecked(
+                    @slice_from_raw_parts(ptr.add(after_start), self.len() -% after_start),
+                )
+            };
+            return (before, matched_sep, after);
+        }
+        return (self, "", "");
+    }
+
+    /| Splits `self` around the last occurrence of non-empty `sep` in one `@no_alloc @no_panic` pass.
+    /|
+    /| => `(before, sep, after)` on match, or `("", "", self)` when `sep` is empty or absent.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn rpartition(self, sep: str, /): (str, str, str) {
+        if sep.is_empty() {
+            return ("", "", self);
+        }
+        if self.rfind(sep) is .Some(idx) {
+            let ptr: *u8 = self.as_ptr();
+            let sep_len: usize = sep.len();
+            let after_start: usize = idx +% sep_len;
+            let before: str = unsafe {
+                @str_from_utf8_unchecked(@slice_from_raw_parts(ptr, idx))
+            };
+            let matched_sep: str = unsafe {
+                @str_from_utf8_unchecked(@slice_from_raw_parts(ptr.add(idx), sep_len))
+            };
+            let after: str = unsafe {
+                @str_from_utf8_unchecked(
+                    @slice_from_raw_parts(ptr.add(after_start), self.len() -% after_start),
+                )
+            };
+            return (before, matched_sep, after);
+        }
+        return ("", "", self);
+    }
+
     /| Returns a lazy line iterator stripping `\n` and `\r\n` endings.
     @inline @no_alloc @no_panic
     pub fn lines(self): LinesIter {
@@ -4418,7 +4580,7 @@ impl str {
     }
 
     /| Returns a new `String` with ASCII `A..Z` mapped to `a..z` in place (`0` heap allocs when `<= 23` bytes).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears: [unsafe_op]) @must_use
     pub fn to_ascii_lowercase(self): String {
         var out = String.from_str(self);
         let len: usize = out.len();
@@ -4453,7 +4615,7 @@ impl str {
     }
 
     /| Returns a new `String` with ASCII `a..z` mapped to `A..Z` in place (`0` heap allocs when `<= 23` bytes).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears: [unsafe_op]) @must_use
     pub fn to_ascii_uppercase(self): String {
         var out = String.from_str(self);
         let len: usize = out.len();
@@ -5305,6 +5467,297 @@ impl Display for PluralDisplay {
     }
 }
 
+/| Strips common leading horizontal whitespace across non-blank lines into `arena` (`0`-alloc borrow when already dedented).
+@std_cap_boundary(clears: [unsafe_op]) @must_use
+pub fn dedent_in(arena: &mut Arena, text: str, /): str {
+    if text.is_empty() {
+        return "";
+    }
+    let bytes: &[u8] = text.as_bytes();
+    let total: usize = bytes.len();
+    let plan: DedentPlan = measure_dedent_plan(bytes);
+    if not plan.needs_rewrite {
+        return text;
+    }
+    if plan.out_len == 0_usize {
+        return "";
+    }
+
+    // Materialize stripped lines into a single exact-sized `arena` slice:
+    let dst: &mut [u8] = arena.alloc_slice[u8](plan.out_len, zeroed: false);
+    var write_pos = 0_usize;
+    var cursor = 0_usize;
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+
+        var ws_end: usize = line_start;
+        while ws_end < content_end {
+            let ws_ch: u8 = bytes.get_copy(ws_end) orelse 0_u8;
+            if ws_ch != b' ' and ws_ch != b'\t' {
+                break;
+            }
+            ws_end += 1_usize;
+        }
+        let copy_start: usize = if ws_end == content_end => content_end
+            else line_start +% plan.eff_prefix;
+        var src_i: usize = copy_start;
+        while src_i < next_cursor {
+            if dst.get_mut(write_pos) is .Some(slot) {
+                slot.* = bytes.get_copy(src_i) orelse 0_u8;
+            }
+            write_pos += 1_usize;
+            src_i += 1_usize;
+        }
+        cursor = next_cursor;
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(dst)
+    };
+}
+
+/| Owned 24-byte SSO [String] counterpart to [dedent_in].
+@std_cap_boundary(clears: [unsafe_op]) @must_use
+pub fn dedent(text: str, /): String {
+    if text.is_empty() {
+        return String.new();
+    }
+    let bytes: &[u8] = text.as_bytes();
+    let total: usize = bytes.len();
+    let plan: DedentPlan = measure_dedent_plan(bytes);
+    if not plan.needs_rewrite {
+        return String.from_str(text);
+    }
+    if plan.out_len == 0_usize {
+        return String.new();
+    }
+
+    var out = String.with_capacity(plan.out_len);
+    let ptr: *u8 = text.as_ptr();
+    var cursor = 0_usize;
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+
+        var ws_end: usize = line_start;
+        while ws_end < content_end {
+            let ws_ch: u8 = bytes.get_copy(ws_end) orelse 0_u8;
+            if ws_ch != b' ' and ws_ch != b'\t' {
+                break;
+            }
+            ws_end += 1_usize;
+        }
+        let copy_start: usize = if ws_end == content_end => content_end
+            else line_start +% plan.eff_prefix;
+        if next_cursor > copy_start {
+            let chunk: str = unsafe {
+                @str_from_utf8_unchecked(
+                    @slice_from_raw_parts(ptr.add(copy_start), next_cursor -% copy_start),
+                )
+            };
+            out.push_str(chunk);
+        }
+        cursor = next_cursor;
+    }
+    return out;
+}
+
+/| Streams `text` to `out`, prepending `prefix` to every non-blank line (or all lines when `indent_empty_lines` is `true`).
+@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+pub fn write_indented(
+    out: &mut Writer,
+    text: str,
+    prefix: str,
+    /,
+    *,
+    indent_empty_lines: bool = false,
+): unit!IoError {
+    if text.is_empty() {
+        return .Ok(());
+    }
+    let bytes: &[u8] = text.as_bytes();
+    if prefix.is_empty() {
+        return out.write_all(bytes);
+    }
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    let total: usize = bytes.len();
+    var cursor = 0_usize;
+
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+
+        var should_indent: bool = indent_empty_lines;
+        if not should_indent {
+            var scan: usize = line_start;
+            while scan < content_end {
+                let ch: u8 = bytes.get_copy(scan) orelse 0_u8;
+                if ch != b' ' and ch != b'\t' {
+                    should_indent = true;
+                    break;
+                }
+                scan += 1_usize;
+            }
+        }
+        if should_indent {
+            out.write_all(prefix_bytes)?;
+        }
+        if bytes.get_range(line_start, next_cursor) is .Some(line_bytes) {
+            out.write_all(line_bytes)?;
+        }
+        cursor = next_cursor;
+    }
+    return .Ok(());
+}
+
+/| Arena-backed counterpart to [write_indented].
+@std_cap_boundary(clears: [unsafe_op]) @must_use
+pub fn indent_in(
+    arena: &mut Arena,
+    text: str,
+    prefix: str,
+    /,
+    *,
+    indent_empty_lines: bool = false,
+): str {
+    if text.is_empty() {
+        return "";
+    }
+    if prefix.is_empty() {
+        return text;
+    }
+    let bytes: &[u8] = text.as_bytes();
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    let total: usize = bytes.len();
+    var indented_lines = 0_usize;
+    var cursor = 0_usize;
+
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+
+        if indent_empty_lines {
+            indented_lines += 1_usize;
+        } else {
+            var scan: usize = line_start;
+            while scan < content_end {
+                let ch: u8 = bytes.get_copy(scan) orelse 0_u8;
+                if ch != b' ' and ch != b'\t' {
+                    indented_lines += 1_usize;
+                    break;
+                }
+                scan += 1_usize;
+            }
+        }
+        cursor = next_cursor;
+    }
+
+    if indented_lines == 0_usize {
+        return text;
+    }
+    assert(
+        prefix_bytes.len() <= (usize.MAX -% total) / indented_lines,
+        "str.indent_in output length overflow",
+    );
+    let out_len: usize = total +% (indented_lines *% prefix_bytes.len());
+    let dst: &mut [u8] = arena.alloc_slice[u8](out_len, zeroed: false);
+    var write_pos = 0_usize;
+    cursor = 0_usize;
+
+    while cursor < total {
+        let line_start: usize = cursor;
+        var nl_pos: usize = line_start;
+        while nl_pos < total and (bytes.get_copy(nl_pos) orelse 0_u8) != b'\n' {
+            nl_pos += 1_usize;
+        }
+        let content_end: usize = if nl_pos < total
+            and nl_pos > line_start
+            and (bytes.get_copy(nl_pos -% 1_usize) orelse 0_u8) == b'\r' {
+            nl_pos -% 1_usize
+        } else {
+            nl_pos
+        };
+        let next_cursor: usize = if nl_pos < total => nl_pos +% 1_usize else total;
+
+        var should_indent: bool = indent_empty_lines;
+        if not should_indent {
+            var scan: usize = line_start;
+            while scan < content_end {
+                let ch: u8 = bytes.get_copy(scan) orelse 0_u8;
+                if ch != b' ' and ch != b'\t' {
+                    should_indent = true;
+                    break;
+                }
+                scan += 1_usize;
+            }
+        }
+        if should_indent {
+            for p_byte in prefix_bytes {
+                if dst.get_mut(write_pos) is .Some(slot) {
+                    slot.* = p_byte;
+                }
+                write_pos += 1_usize;
+            }
+        }
+        var src_i: usize = line_start;
+        while src_i < next_cursor {
+            if dst.get_mut(write_pos) is .Some(slot) {
+                slot.* = bytes.get_copy(src_i) orelse 0_u8;
+            }
+            write_pos += 1_usize;
+            src_i += 1_usize;
+        }
+        cursor = next_cursor;
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(dst)
+    };
+}
+
 // ---------------------------------------- TESTS ----------------------------------------
 test "str.plural morphology, irregular override, include_count, and whole-output FmtSpec alignment" {
     var scratch: [u8; 96] = [0_u8; 96];
@@ -5362,4 +5815,53 @@ test "str and String ignore_ascii_case consolidation across all 8 comparison and
     assert(owned.contains("ENGINE", ignore_ascii_case: true));
     assert(owned.find("engine", ignore_ascii_case: true) == .Some(9_usize));
     assert(owned.rfind("COREX", ignore_ascii_case: true) == .Some(16_usize));
+}
+
+test "str and String partition, rpartition, ASCII case forwarders, dedent_in, dedent, and write_indented" {
+    // [1] `partition` and `rpartition` (including empty separator guard and `String` forwarders):
+    assert("key=val=extra".partition("=") == ("key", "=", "val=extra"));
+    assert("key=val=extra".rpartition("=") == ("key=val", "=", "extra"));
+    assert("no-delim".partition("=") == ("no-delim", "", ""));
+    assert("no-delim".rpartition("=") == ("", "", "no-delim"));
+    assert("non-empty".partition("") == ("non-empty", "", ""));
+    assert("non-empty".rpartition("") == ("", "", "non-empty"));
+
+    let owned_s = String.from_str("CoreX::Module::Item");
+    assert(owned_s.partition("::") == ("CoreX", "::", "Module::Item"));
+    assert(owned_s.rpartition("::") == ("CoreX::Module", "::", "Item"));
+    assert(owned_s.to_ascii_lowercase().as_str() == "corex::module::item");
+    assert(owned_s.to_ascii_uppercase().as_str() == "COREX::MODULE::ITEM");
+
+    // [2] `dedent_in` 0-alloc borrow fast path vs. whitespace-only blank-line stripping:
+    var arena = Arena.new();
+    defer arena.release();
+
+    let clean_block = "fn main() {\n\n    run();\n}\n";
+    let fast_borrowed: str = dedent_in(&mut arena, clean_block);
+    assert(fast_borrowed == clean_block);
+    assert(fast_borrowed.as_ptr() == clean_block.as_ptr());
+
+    let dirty_blank_only = "fn main() {\n    \n    run();\n}\n";
+    let stripped_blank: str = dedent_in(&mut arena, dirty_blank_only);
+    assert(stripped_blank == clean_block);
+    assert(stripped_blank.as_ptr() != dirty_blank_only.as_ptr());
+
+    let indented_code = "    fn add(lhs: i32, rhs: i32): i32 {\r\n        return lhs + rhs;\r\n  \r\n    }\r\n";
+    let expected_dedent = "fn add(lhs: i32, rhs: i32): i32 {\r\n    return lhs + rhs;\r\n\r\n}\r\n";
+    assert(dedent_in(&mut arena, indented_code) == expected_dedent);
+    assert(dedent(indented_code).as_str() == expected_dedent);
+
+    // [3] `write_indented` and `indent_in` (`indent_empty_lines: false` vs `true`):
+    let src_lines = "alpha\n\n  \nbeta\n";
+    assert(indent_in(&mut arena, src_lines, "│ ") == "│ alpha\n\n  \n│ beta\n");
+    assert(
+        indent_in(&mut arena, src_lines, "│ ", indent_empty_lines: true)
+            == "│ alpha\n│ \n│   \n│ beta\n",
+    );
+
+    var stream_buf: [u8; 64] = [0_u8; 64];
+    var sw = SliceWriter.new(&mut stream_buf);
+    var writer: Writer = sw.as_writer();
+    write_indented(&mut writer, "x\n\ny", "  ") catch unreachable;
+    assert(sw.written() == b"  x\n\n  y");
 }

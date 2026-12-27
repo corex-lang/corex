@@ -9708,6 +9708,11 @@ const HirLowerer = struct {
                 return self.lowerNominalPipeEqStmt(lhs_id, rhs_id, merge_sym, tok);
             }
         }
+        if (op_kind == .slash_eq) {
+            if (try self.tryLowerSealedPathSlashEqStmt(lhs_id, rhs_id, tok)) |slash_eq_hir| {
+                return slash_eq_hir;
+            }
+        }
         const bin_op: HirBinaryOp = switch (op_kind) {
             .plus_eq => .add,
             .minus_eq => .sub,
@@ -9888,6 +9893,550 @@ const HirLowerer = struct {
             .unit_ty,
             tok,
         );
+    }
+
+    /// Operand classification for sealed `.std_core` `Path` / `PathBuf` `/` and `/=` HIR lowering (`ADR-STD09-A`).
+    const HirSealedPathKind = enum {
+        /// Borrowed path slice `cx/path.Path` (or `&[mut] Path`).
+        cx_path,
+        /// Owned path buffer `cx/path.PathBuf` (or `&[mut] PathBuf`).
+        cx_path_buf,
+        /// Primitive UTF-8 string slice `str` (or `&[mut] str`).
+        prim_str,
+        /// Owned UTF-8 string `cx/str.String` (or `&[mut] String`).
+        cx_string,
+        /// Any other primitive, aggregate, or non-`.std_core` type.
+        other,
+    };
+
+    /// Resolved `stdlib/cx/path.cx` `TypeId`s and helper symbols used during sealed `.slash` / `.slash_eq` lowering.
+    const HirSealedPathContext = struct {
+        /// Concrete `TypeId` of `cx/path.Path`.
+        path_ty: TypeId = .err_ty,
+        /// Concrete `TypeId` of `cx/path.PathBuf`.
+        path_buf_ty: TypeId = .err_ty,
+        /// Inherent `PathBuf.join_owned` `.fn_sym` handle.
+        join_owned_method: SymbolIndex = .none,
+        /// Inherent `PathBuf.as_path` `.fn_sym` handle.
+        as_path_method: SymbolIndex = .none,
+        /// Package-visible `cx/path.join_path` `.fn_sym` handle.
+        join_path_fn: SymbolIndex = .none,
+        /// Package-visible `cx/path.push_algebraic` `.fn_sym` handle.
+        push_algebraic_fn: SymbolIndex = .none,
+        /// Package-visible `cx/path.path_from_str` `.fn_sym` handle.
+        path_from_str_fn: SymbolIndex = .none,
+    };
+
+    /// Peels at most one outer `&T` or `&mut T` reference layer while preserving `distinct` newtypes.
+    fn unwrapSingleRefForSealedPathHir(self: *const HirLowerer, raw_ty: TypeId) TypeId {
+        const conc_ty = self.concreteType(raw_ty);
+        if (conc_ty.isError() or self.pool.getTag(conc_ty) == .distinct_ty) return conc_ty;
+        const under = self.pool.unwrapUnderlyingType(conc_ty);
+        const node = self.pool.getNode(under);
+        if (node.tag == .ref_ty or node.tag == .mut_ref_ty) {
+            return TypeId.fromInt(node.lhs);
+        }
+        return under;
+    }
+
+    /// Verifies that `mod_scope` matches `cx/<expected_submod>` when mounted under the `cx` root scope.
+    fn matchesExpectedStdCoreSubmoduleHir(
+        self: *const HirLowerer,
+        mod_scope: ScopeId,
+        expected_submod: []const u8,
+    ) bool {
+        if (mod_scope.isNone()) return false;
+        const root_scope = if (!self.sym_table.cx_prelude_scope.isNone())
+            self.sym_table.cx_prelude_scope
+        else
+            self.sym_table.cx_root_scope;
+        if (root_scope.isNone()) return true;
+        const sub_id = self.interner.lookup(expected_submod) orelse return true;
+        const raw_mod_idx = self.sym_table.lookupInScopeDirect(root_scope, sub_id, NamespaceMask.VALUE_ONLY);
+        const mod_idx = self.sym_table.unwrapAliasSymbolIdx(raw_mod_idx);
+        if (mod_idx.isNone()) return true;
+        const mod_sym = self.sym_table.getSymbol(mod_idx).*;
+        if (mod_sym.flags.is_builtin or mod_sym.kind != .module_sym or mod_sym.target_scope.isNone()) return true;
+        return mod_sym.target_scope == mod_scope;
+    }
+
+    /// Classifies `raw_ty` against sealed `PackageId.std_core` `Path`, `PathBuf`, `str`, and `String` types.
+    fn classifySealedPathOperandHirType(self: *const HirLowerer, raw_ty: TypeId) HirSealedPathKind {
+        const conc_ty = self.concreteType(raw_ty);
+        if (conc_ty.isError() or self.pool.getTag(conc_ty) == .distinct_ty) return .other;
+        const unref_ty = self.unwrapSingleRefForSealedPathHir(conc_ty);
+        if (unref_ty.isError() or self.pool.getTag(unref_ty) == .distinct_ty) return .other;
+        const base_ty = self.pool.unwrapUnderlyingType(unref_ty);
+        if (base_ty == .str_ty) return .prim_str;
+        const base_node = self.pool.getNode(base_ty);
+        if (base_node.tag != .struct_ty) return .other;
+        const nom_sym_idx = SymbolIndex.fromInt(base_node.rhs);
+        if (nom_sym_idx.isNone() or nom_sym_idx.asInt() >= self.sym_table.symbols.items.len) return .other;
+        const nom_sym = self.sym_table.getSymbol(nom_sym_idx).*;
+        if (nom_sym.decl_span.file_id.isNone()) return .other;
+        if (self.sym_table.getFilePackageId(nom_sym.decl_span.file_id) != .std_core) return .other;
+        if (self.sym_table.isCoreKernelFile(nom_sym.decl_span.file_id)) return .other;
+
+        if (std.mem.eql(u8, nom_sym.name_text, "Path")) {
+            if (!self.matchesExpectedStdCoreSubmoduleHir(nom_sym.scope_id, "path")) return .other;
+            return .cx_path;
+        }
+        if (std.mem.eql(u8, nom_sym.name_text, "PathBuf")) {
+            if (!self.matchesExpectedStdCoreSubmoduleHir(nom_sym.scope_id, "path")) return .other;
+            return .cx_path_buf;
+        }
+        if (std.mem.eql(u8, nom_sym.name_text, "String")) {
+            if (!self.matchesExpectedStdCoreSubmoduleHir(nom_sym.scope_id, "str")) return .other;
+            return .cx_string;
+        }
+        return .other;
+    }
+
+    /// Peels 1-element non-comma `.tuple_lit` grouping parentheses `(expr)` from `expr_id`.
+    fn peelGroupingParensHirAst(self: *const HirLowerer, expr_id: NodeIndex) NodeIndex {
+        var cur = expr_id;
+        var depth: u8 = 0;
+        while (depth < 32 and !cur.isNone() and cur.asInt() < self.ast_arena.countNodes()) : (depth += 1) {
+            if (self.ast_arena.getNode(cur).tag != .tuple_lit) break;
+            const elems = self.getAstExtraSlice(cur, false);
+            if (elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                self.cst_arena,
+                self.tokens,
+                self.ast_arena.getCstOrigin(cur),
+            )) {
+                cur = NodeIndex.fromInt(elems[0]);
+                continue;
+            }
+            break;
+        }
+        return cur;
+    }
+
+    /// Returns `true` if `expr_id` is an assignable lvalue place AST node (mirroring `TypeChecker.isAssignablePlace`).
+    fn isAssignablePlaceHirAst(self: *const HirLowerer, expr_id: NodeIndex) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return true;
+        const node = self.ast_arena.getNode(expr_id);
+        return switch (node.tag) {
+            .wildcard_pat, .expr_hole, .stmt_hole, .incomplete_member_access => true,
+            .ident_expr => blk: {
+                const sym_idx = self.unwrapAliasSymbolIdx(self.nodeSymbol(expr_id));
+                if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const kind = self.sym_table.getSymbol(sym_idx).kind;
+                    break :blk kind == .local_let_sym or kind == .local_var_sym or
+                        kind == .param_sym or kind == .extern_static_sym;
+                }
+                const ident_str = symbol_resolver.extractTokenSlice(self.source, self.tokens, node.main_token);
+                if (self.interner.lookup(ident_str)) |ident_id| {
+                    if (self.active_name_to_local.contains(ident_id.asInt())) break :blk true;
+                }
+                break :blk false;
+            },
+            .self_val, .deref_expr => true,
+            .field_access => if (node.lhs.tag == .node) blk: {
+                const lhs_id = NodeIndex.fromInt(node.lhs.payload);
+                const base_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(lhs_id)));
+                if (!base_ty.isError()) {
+                    const base_tag = self.pool.getTag(base_ty);
+                    if (base_tag == .ref_ty or base_tag == .mut_ref_ty) break :blk true;
+                }
+                break :blk self.isAssignablePlaceHirAst(lhs_id);
+            } else false,
+            .index_expr => if (node.lhs.tag == .node) blk: {
+                const lhs_id = NodeIndex.fromInt(node.lhs.payload);
+                const base_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(lhs_id)));
+                if (!base_ty.isError()) {
+                    const base_tag = self.pool.getTag(base_ty);
+                    if (base_tag == .ref_ty or base_tag == .mut_ref_ty or
+                        base_tag == .slice_ty or base_tag == .soa_slice_ty or
+                        base_tag == .soa_vec_ty)
+                    {
+                        break :blk true;
+                    }
+                }
+                if (!self.nodeSymbol(expr_id).isNone()) break :blk true;
+                break :blk self.isAssignablePlaceHirAst(lhs_id);
+            } else false,
+            .tuple_lit => blk: {
+                const elems = self.getAstExtraSlice(expr_id, false);
+                if (elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.tokens,
+                    self.ast_arena.getCstOrigin(expr_id),
+                )) {
+                    break :blk self.isAssignablePlaceHirAst(NodeIndex.fromInt(elems[0]));
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    /// Fallback unaliased owned `PathBuf` rvalue predicate when `side_tables` lacks concrete specialization symbols.
+    fn isUnaliasedOwnedPathBufRvalueHir(self: *const HirLowerer, lhs_id: NodeIndex, lhs_ty: TypeId) bool {
+        const conc_ty = self.concreteType(lhs_ty);
+        if (conc_ty.isError() or self.pool.getTag(conc_ty) == .distinct_ty) return false;
+        const under = self.pool.unwrapUnderlyingType(conc_ty);
+        if (self.pool.getTag(under) != .struct_ty) return false;
+        if (self.classifySealedPathOperandHirType(under) != .cx_path_buf) return false;
+
+        const unwrapped_lhs = self.peelGroupingParensHirAst(lhs_id);
+        if (unwrapped_lhs.isNone() or unwrapped_lhs.asInt() >= self.ast_arena.countNodes()) return false;
+        if (self.isAssignablePlaceHirAst(unwrapped_lhs)) return false;
+        const tag = self.ast_arena.getNode(unwrapped_lhs).tag;
+        return tag != .field_access and tag != .index_expr;
+    }
+
+    /// Looks up `stdlib/cx/path.cx` `TypeId`s and helper functions for `.slash` / `.slash_eq` lowering.
+    fn resolveHirSealedPathContext(
+        self: *HirLowerer,
+        hint_lhs_ty: TypeId,
+        hint_rhs_ty: TypeId,
+    ) !?HirSealedPathContext {
+        var path_mod_scope: ScopeId = .none;
+        for ([2]TypeId{ hint_lhs_ty, hint_rhs_ty }) |cand_ty| {
+            const kind = self.classifySealedPathOperandHirType(cand_ty);
+            if (kind == .cx_path or kind == .cx_path_buf) {
+                const base_ty = self.pool.unwrapUnderlyingType(self.unwrapSingleRefForSealedPathHir(cand_ty));
+                if (self.pool.getTag(base_ty) == .struct_ty) {
+                    const sym_idx = SymbolIndex.fromInt(self.pool.getNode(base_ty).rhs);
+                    if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                        path_mod_scope = self.sym_table.getSymbol(sym_idx).scope_id;
+                        break;
+                    }
+                }
+            }
+        }
+        if (path_mod_scope.isNone()) {
+            const root_scope = if (!self.sym_table.cx_prelude_scope.isNone())
+                self.sym_table.cx_prelude_scope
+            else
+                self.sym_table.cx_root_scope;
+            if (!root_scope.isNone()) {
+                if (self.interner.lookup("path")) |path_mod_id| {
+                    const mod_idx = self.sym_table.unwrapAliasSymbolIdx(
+                        self.sym_table.lookupInScopeDirect(root_scope, path_mod_id, NamespaceMask.VALUE_ONLY),
+                    );
+                    if (!mod_idx.isNone()) {
+                        path_mod_scope = self.sym_table.getSymbol(mod_idx).target_scope;
+                    }
+                }
+            }
+        }
+        if (path_mod_scope.isNone()) return null;
+
+        var ctx = HirSealedPathContext{};
+        if (self.interner.lookup("Path")) |path_id| {
+            const path_sym_idx = self.sym_table.unwrapAliasSymbolIdx(
+                self.sym_table.lookupInScopeDirect(path_mod_scope, path_id, NamespaceMask.TYPE_ONLY),
+            );
+            if (!path_sym_idx.isNone()) {
+                ctx.path_ty = self.concreteType(self.sym_table.getSymbol(path_sym_idx).type_id);
+            }
+        }
+        if (self.interner.lookup("PathBuf")) |pb_id| {
+            const pb_sym_idx = self.sym_table.unwrapAliasSymbolIdx(
+                self.sym_table.lookupInScopeDirect(path_mod_scope, pb_id, NamespaceMask.TYPE_ONLY),
+            );
+            if (!pb_sym_idx.isNone()) {
+                ctx.path_buf_ty = self.concreteType(self.sym_table.getSymbol(pb_sym_idx).type_id);
+            }
+        }
+        if (ctx.path_ty.isError() or ctx.path_buf_ty.isError()) return null;
+
+        if (self.interner.lookup("join_path")) |fn_id| {
+            ctx.join_path_fn = self.sym_table.unwrapAliasSymbolIdx(
+                self.sym_table.lookupInScopeDirect(path_mod_scope, fn_id, NamespaceMask.VALUE_ONLY),
+            );
+        }
+        if (self.interner.lookup("push_algebraic")) |fn_id| {
+            ctx.push_algebraic_fn = self.sym_table.unwrapAliasSymbolIdx(
+                self.sym_table.lookupInScopeDirect(path_mod_scope, fn_id, NamespaceMask.VALUE_ONLY),
+            );
+        }
+        if (self.interner.lookup("path_from_str")) |fn_id| {
+            ctx.path_from_str_fn = self.sym_table.unwrapAliasSymbolIdx(
+                self.sym_table.lookupInScopeDirect(path_mod_scope, fn_id, NamespaceMask.VALUE_ONLY),
+            );
+        }
+        ctx.join_owned_method = (try self.lookupMethodOnType(ctx.path_buf_ty, "join_owned")) orelse .none;
+        ctx.as_path_method = (try self.lookupMethodOnType(ctx.path_buf_ty, "as_path")) orelse .none;
+        return ctx;
+    }
+
+    /// Binds any temporary rvalue root of `raw_hir` into `outer_stmts` so `ElaborateDrops` drops it after the outer call.
+    fn hoistRvalueRootForOuterLifetime(
+        self: *HirLowerer,
+        raw_hir: HirIndex,
+        tok: TokenIndex,
+        outer_stmts: *std.ArrayListUnmanaged(u32),
+    ) anyerror!HirIndex {
+        if (raw_hir.isNone() or self.isPurePlaceHir(raw_hir)) return raw_hir;
+        const node = self.store.getNode(raw_hir);
+        if (node.flags.category == .rvalue) {
+            const tmp_slot = try self.allocTempLocal(node.type_id, tok, false);
+            try outer_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(tmp_slot, raw_hir, tok)).asInt(),
+            );
+            return self.emitVarRef(tmp_slot, tok, .none);
+        }
+        if (node.tag == .hir_field_proj) {
+            const old_base = HirIndex.fromInt(node.data.lhs);
+            const hoisted_base = try self.hoistRvalueRootForOuterLifetime(old_base, tok, outer_stmts);
+            if (hoisted_base == old_base) return raw_hir;
+            return self.emitNode(.{
+                .tag = .hir_field_proj,
+                .flags = .{ .category = node.flags.category, .is_synthetic = true },
+                .type_id = node.type_id,
+                .origin_token = tok,
+                .data = .{ .lhs = hoisted_base.asInt(), .rhs = node.data.rhs },
+            }, .none);
+        }
+        return raw_hir;
+    }
+
+    /// Borrows or reborrows `raw_hir` as `&T` / `&mut T`, extending rvalue lifetimes into `outer_stmts`.
+    fn emitSealedBorrowWithOuterLifetime(
+        self: *HirLowerer,
+        raw_hir: HirIndex,
+        is_mut: bool,
+        tok: TokenIndex,
+        outer_stmts: *std.ArrayListUnmanaged(u32),
+    ) anyerror!HirIndex {
+        const raw_ty = self.pool.unwrapUnderlyingType(self.store.getNode(raw_hir).type_id);
+        const tag = self.pool.getTag(raw_ty);
+        if (tag == .ref_ty and !is_mut) {
+            if (self.store.getNode(raw_hir).flags.category == .rvalue) {
+                const tmp_ref = try self.allocTempLocal(self.store.getNode(raw_hir).type_id, tok, false);
+                try outer_stmts.append(
+                    self.allocator,
+                    (try self.emitLocalDeclNode(tmp_ref, raw_hir, tok)).asInt(),
+                );
+                return self.emitVarRef(tmp_ref, tok, .none);
+            }
+            return raw_hir;
+        }
+        if (tag == .mut_ref_ty) {
+            var ref_base = raw_hir;
+            if (self.store.getNode(ref_base).flags.category == .rvalue) {
+                const tmp_mref = try self.allocTempLocal(self.store.getNode(ref_base).type_id, tok, false);
+                try outer_stmts.append(
+                    self.allocator,
+                    (try self.emitLocalDeclNode(tmp_mref, ref_base, tok)).asInt(),
+                );
+                ref_base = try self.emitVarRef(tmp_mref, tok, .none);
+            }
+            const pointee_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(raw_ty).lhs));
+            const deref_hir = try self.emitNode(.{
+                .tag = .hir_unary_op,
+                .flags = .{
+                    .category = if (is_mut) .place_mut else .place_imm,
+                    .is_synthetic = true,
+                },
+                .type_id = pointee_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @backingInt(HirUnaryOp.deref),
+                    .rhs = ref_base.asInt(),
+                },
+            }, .none);
+            return self.emitSyntheticAddrOf(
+                deref_hir,
+                try self.pool.internRef(pointee_ty, is_mut),
+                is_mut,
+                tok,
+            );
+        }
+
+        const place_hir = try self.hoistRvalueRootForOuterLifetime(raw_hir, tok, outer_stmts);
+        const place_ty = self.store.getNode(place_hir).type_id;
+        return self.emitSyntheticAddrOf(
+            place_hir,
+            try self.pool.internRef(place_ty, is_mut),
+            is_mut,
+            tok,
+        );
+    }
+
+    /// Evaluates `seg_id` and converts it to `cx/path.Path`, binding any temporary `PathBuf` / `String` in `outer_stmts`.
+    fn emitSealedSegmentAsPath(
+        self: *HirLowerer,
+        seg_id: NodeIndex,
+        ctx: HirSealedPathContext,
+        tok: TokenIndex,
+        outer_stmts: *std.ArrayListUnmanaged(u32),
+    ) anyerror!HirIndex {
+        const raw_seg_hir = try self.lowerPlaceWithMutCtx(seg_id, .err_ty, false);
+        const seg_ty = self.store.getNode(raw_seg_hir).type_id;
+        return switch (self.classifySealedPathOperandHirType(seg_ty)) {
+            .cx_path => self.autoDerefPlace(raw_seg_hir, tok),
+            .prim_str => blk_str: {
+                if (ctx.path_from_str_fn.isNone()) {
+                    break :blk_str self.emitErrorHole(tok, seg_id, ctx.path_ty);
+                }
+                const str_val = try self.autoDerefPlace(raw_seg_hir, tok);
+                break :blk_str self.emitDirectSymbolCall(
+                    ctx.path_from_str_fn,
+                    &[1]HirIndex{str_val},
+                    ctx.path_ty,
+                    tok,
+                );
+            },
+            .cx_path_buf => blk_pb: {
+                if (ctx.as_path_method.isNone()) {
+                    break :blk_pb self.emitErrorHole(tok, seg_id, ctx.path_ty);
+                }
+                const pb_ref = try self.emitSealedBorrowWithOuterLifetime(raw_seg_hir, false, tok, outer_stmts);
+                break :blk_pb self.emitDirectSymbolCall(
+                    ctx.as_path_method,
+                    &[1]HirIndex{pb_ref},
+                    ctx.path_ty,
+                    tok,
+                );
+            },
+            .cx_string => blk_string: {
+                if (ctx.path_from_str_fn.isNone()) {
+                    break :blk_string self.emitErrorHole(tok, seg_id, ctx.path_ty);
+                }
+                const str_base_ty = self.pool.unwrapUnderlyingType(self.unwrapSingleRefForSealedPathHir(seg_ty));
+                const as_str_sym = (try self.lookupMethodOnType(str_base_ty, "as_str")) orelse
+                    break :blk_string self.emitErrorHole(tok, seg_id, ctx.path_ty);
+                const string_ref = try self.emitSealedBorrowWithOuterLifetime(
+                    raw_seg_hir,
+                    false,
+                    tok,
+                    outer_stmts,
+                );
+                const str_slice_hir = try self.emitDirectSymbolCall(
+                    as_str_sym,
+                    &[1]HirIndex{string_ref},
+                    .str_ty,
+                    tok,
+                );
+                break :blk_string self.emitDirectSymbolCall(
+                    ctx.path_from_str_fn,
+                    &[1]HirIndex{str_slice_hir},
+                    ctx.path_ty,
+                    tok,
+                );
+            },
+            .other => self.emitErrorHole(tok, seg_id, ctx.path_ty),
+        };
+    }
+
+    /// Lowers sealed `buf /= rhs;` (`ADR-STD09-A`), evaluating `rhs` into `rhs_local` before borrowing `&mut buf`.
+    fn tryLowerSealedPathSlashEqStmt(
+        self: *HirLowerer,
+        lhs_id: NodeIndex,
+        rhs_id: NodeIndex,
+        tok: TokenIndex,
+    ) anyerror!?HirIndex {
+        const lhs_hint_ty = self.concreteType(self.nodeType(lhs_id));
+        if (self.classifySealedPathOperandHirType(lhs_hint_ty) != .cx_path_buf) return null;
+        const rhs_hint_ty = self.concreteType(self.nodeType(rhs_id));
+        const ctx = (try self.resolveHirSealedPathContext(lhs_hint_ty, rhs_hint_ty)) orelse return null;
+        if (ctx.push_algebraic_fn.isNone()) return null;
+
+        var outer_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer outer_stmts.deinit(self.allocator);
+
+        // [1] Evaluate `rhs` into `rhs_local` BEFORE taking `&mut buf` so `MirSast` Pass-2 catches `buf /= buf.as_path()`:
+        const rhs_path_hir = try self.emitSealedSegmentAsPath(rhs_id, ctx, tok, &outer_stmts);
+        const rhs_local = try self.allocTempLocal(ctx.path_ty, tok, false);
+        try outer_stmts.append(
+            self.allocator,
+            (try self.emitLocalDeclNode(rhs_local, rhs_path_hir, tok)).asInt(),
+        );
+
+        // [2] Borrow or reborrow `&mut buf` and invoke `cx/path.push_algebraic(&mut buf, rhs_local)`:
+        const raw_lhs_hir = try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, true);
+        const mut_buf_ref = try self.emitSealedBorrowWithOuterLifetime(raw_lhs_hir, true, tok, &outer_stmts);
+        const push_call = try self.emitDirectSymbolCall(
+            ctx.push_algebraic_fn,
+            &[2]HirIndex{ mut_buf_ref, try self.emitVarRef(rhs_local, tok, .none) },
+            .unit_ty,
+            tok,
+        );
+        try outer_stmts.append(self.allocator, push_call.asInt());
+        return try self.emitSyntheticBlock(outer_stmts.items, .none, .unit_ty, tok);
+    }
+
+    /// Lowers sealed `lhs / rhs` (`ADR-STD09-A`), evaluating `lhs` before `rhs` with outer `seq_stmts` temp lifetimes.
+    fn tryLowerSealedPathSlashExpr(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        lhs_id: NodeIndex,
+        rhs_id: NodeIndex,
+        tok: TokenIndex,
+    ) anyerror!?HirIndex {
+        const lhs_hint_ty = self.concreteType(self.nodeType(lhs_id));
+        const lhs_kind = self.classifySealedPathOperandHirType(lhs_hint_ty);
+        if (lhs_kind != .cx_path and lhs_kind != .cx_path_buf) return null;
+        const rhs_hint_ty = self.concreteType(self.nodeType(rhs_id));
+        const rhs_kind = self.classifySealedPathOperandHirType(rhs_hint_ty);
+        if (rhs_kind == .other) return null;
+
+        const ctx = (try self.resolveHirSealedPathContext(lhs_hint_ty, rhs_hint_ty)) orelse return null;
+        const recorded_sym = self.unwrapAliasSymbolIdx(self.nodeSymbol(expr_id));
+        const is_owned_join = if (!recorded_sym.isNone() and !ctx.join_owned_method.isNone() and
+            recorded_sym == ctx.join_owned_method)
+            true
+        else if (!recorded_sym.isNone())
+            false
+        else
+            self.isUnaliasedOwnedPathBufRvalueHir(lhs_id, lhs_hint_ty);
+
+        var outer_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer outer_stmts.deinit(self.allocator);
+
+        if (is_owned_join and !ctx.join_owned_method.isNone()) {
+            const raw_lhs_hir = try self.lowerExpr(lhs_id, ctx.path_buf_ty);
+            const lhs_local = try self.allocTempLocal(ctx.path_buf_ty, tok, true);
+            try outer_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(lhs_local, raw_lhs_hir, tok)).asInt(),
+            );
+            const rhs_path_hir = try self.emitSealedSegmentAsPath(rhs_id, ctx, tok, &outer_stmts);
+            const rhs_local = try self.allocTempLocal(ctx.path_ty, tok, false);
+            try outer_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(rhs_local, rhs_path_hir, tok)).asInt(),
+            );
+            const join_owned_call = try self.emitDirectSymbolCall(
+                ctx.join_owned_method,
+                &[2]HirIndex{
+                    try self.emitVarRef(lhs_local, tok, .none),
+                    try self.emitVarRef(rhs_local, tok, .none),
+                },
+                ctx.path_buf_ty,
+                tok,
+            );
+            return try self.emitSyntheticBlock(outer_stmts.items, join_owned_call, ctx.path_buf_ty, tok);
+        }
+
+        if (ctx.join_path_fn.isNone()) return null;
+        const lhs_path_hir = try self.emitSealedSegmentAsPath(lhs_id, ctx, tok, &outer_stmts);
+        const lhs_local = try self.allocTempLocal(ctx.path_ty, tok, false);
+        try outer_stmts.append(
+            self.allocator,
+            (try self.emitLocalDeclNode(lhs_local, lhs_path_hir, tok)).asInt(),
+        );
+        const rhs_path_hir = try self.emitSealedSegmentAsPath(rhs_id, ctx, tok, &outer_stmts);
+        const rhs_local = try self.allocTempLocal(ctx.path_ty, tok, false);
+        try outer_stmts.append(
+            self.allocator,
+            (try self.emitLocalDeclNode(rhs_local, rhs_path_hir, tok)).asInt(),
+        );
+        const join_call = try self.emitDirectSymbolCall(
+            ctx.join_path_fn,
+            &[2]HirIndex{
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+            },
+            ctx.path_buf_ty,
+            tok,
+        );
+        return try self.emitSyntheticBlock(outer_stmts.items, join_call, ctx.path_buf_ty, tok);
     }
 
     /// Lowers nominal `lhs |= rhs` (`STD-08` `.pipe_eq` -> `merge`), evaluating `rhs` before `lhs`.
@@ -12639,7 +13188,8 @@ const HirLowerer = struct {
     fn lowerArrayLit(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
         const elem_nodes = self.getAstExtraSlice(expr_id, false);
-        const ty_node = self.pool.getNode(target_ty);
+        const resolved_target_ty = self.concreteType(target_ty);
+        const ty_node = self.pool.getNode(resolved_target_ty);
         const elem_ty = if (ty_node.tag == .array_ty or ty_node.tag == .slice_ty or
             ty_node.tag == .soa_array_ty or ty_node.tag == .soa_slice_ty)
             TypeId.fromInt(ty_node.lhs)
@@ -12651,16 +13201,28 @@ const HirLowerer = struct {
             self.tokens,
             self.ast_arena.getCstOrigin(expr_id),
         )) {
-            const repeat_count: u32 = if (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty)
-                (ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG)
-            else if (try self.tryEvalAstComptime(NodeIndex.fromInt(elem_nodes[1]), .usize_ty)) |cnt_val|
+            const is_symbolic_len = (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty) and
+                (ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0;
+            const eval_cnt_opt = if (is_symbolic_len or
+                (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty))
+                try self.tryEvalAstComptime(NodeIndex.fromInt(elem_nodes[1]), .usize_ty)
+            else
+                null;
+            const has_concrete_repeat = !is_symbolic_len or
+                (eval_cnt_opt != null and eval_cnt_opt.? == .int_val and eval_cnt_opt.?.int_val >= 0);
+            const repeat_count: u32 = if (!is_symbolic_len and
+                (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty))
+                ty_node.rhs
+            else if (eval_cnt_opt) |cnt_val|
                 (if (cnt_val == .int_val and cnt_val.int_val >= 0) @intCast(cnt_val.int_val) else 0)
             else
                 0;
-            if (!elem_ty.isError() and
-                type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .copy_tier and
-                repeat_count <= 256)
-            {
+            const is_non_copy_elem = !elem_ty.isError() and
+                type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .copy_tier;
+            if (is_symbolic_len and !has_concrete_repeat and is_non_copy_elem) {
+                self.active_fn_has_reflective_comptime = true;
+            }
+            if (has_concrete_repeat and is_non_copy_elem and repeat_count <= 256) {
                 var unrolled_elems: std.ArrayListUnmanaged(u32) = .empty;
                 defer unrolled_elems.deinit(self.allocator);
                 try unrolled_elems.ensureTotalCapacity(self.allocator, repeat_count);
@@ -13588,6 +14150,33 @@ const HirLowerer = struct {
                     try self.pool.internOutRef(inner_node.type_id)
                 else
                     try self.pool.internRef(inner_node.type_id, is_mut_borrow_op);
+                const is_range_index_inner = blk_rng_idx: {
+                    const inner_ast = self.ast_arena.getNode(inner_id);
+                    if (inner_ast.tag != .index_expr or inner_ast.rhs.tag != .node) break :blk_rng_idx false;
+                    break :blk_rng_idx self.extractRangeAstInfo(NodeIndex.fromInt(inner_ast.rhs.payload)) != null;
+                };
+                const unwrapped_inner_ty = self.pool.unwrapUnderlyingType(inner_node.type_id);
+                const unwrapped_target_ty = if (!target_ty.isError())
+                    self.pool.unwrapUnderlyingType(target_ty)
+                else
+                    .err_ty;
+                const target_wants_single_slice = target_ty.isError() or
+                    self.pool.isSliceRefType(unwrapped_target_ty) or
+                    unwrapped_target_ty == .str_ty;
+                if (!has_out and !needs_dyn_coercion and is_range_index_inner and
+                    (self.pool.isSliceRefType(unwrapped_inner_ty) or unwrapped_inner_ty == .str_ty) and
+                    target_wants_single_slice)
+                {
+                    const out_slice_ty = if (!target_ty.isError()) target_ty else inner_node.type_id;
+                    if (inner_node.type_id == out_slice_ty) return inner_hir;
+                    return self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = out_slice_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = inner_hir.asInt(), .rhs = @backingInt(HirCastKind.noop) },
+                    }, expr_id);
+                }
                 return self.emitNode(.{
                     .tag = .hir_unary_op,
                     .flags = .{ .category = .rvalue },
@@ -16053,6 +16642,13 @@ const HirLowerer = struct {
                 .data = .{ .lhs = cond_extra_idx, .rhs = 1 },
             }, expr_id);
             return self.wrapBoundedWalrusBlock(cond_if_hir, saved_walrus_count, tok);
+        }
+
+        // [1b] Sealed `PackageId.std_core` `Path` / `PathBuf` `/` join seam (`ADR-STD09-A`):
+        if (op_kind == .slash) {
+            if (try self.tryLowerSealedPathSlashExpr(expr_id, lhs_id, rhs_id, tok)) |slash_hir| {
+                return slash_hir;
+            }
         }
 
         // [2] Resolved operator trait call (`side_tables` or nominal `Equatable.eq` for `==` / `!=` or `STD-08` `merge` for `|`):
@@ -19344,7 +19940,8 @@ const HirLowerer = struct {
         }
         if (!resolved_sym_idx.isNone()) {
             const cand_sym = self.sym_table.getSymbol(resolved_sym_idx).*;
-            if ((cand_sym.kind == .struct_sym or cand_sym.kind == .enum_sym or cand_sym.kind == .distinct_type_sym) and
+            if ((cand_sym.kind == .struct_sym or cand_sym.kind == .enum_sym or
+                cand_sym.kind == .union_sym or cand_sym.kind == .distinct_type_sym) and
                 !cand_sym.target_scope.isNone())
             {
                 for (self.sym_table.getScopeMembers(cand_sym.target_scope)) |mem_idx| {
@@ -19757,11 +20354,28 @@ const HirLowerer = struct {
                 effective_def_id = resolved_impl.impl_def_id;
                 effective_fn_ty = self.concreteType(self.sym_table.getSymbol(effective_sym_idx).type_id);
                 if (resolved_impl.type_args_len > 0) {
-                    try resolved_call_targs.insertSlice(
-                        self.allocator,
-                        0,
-                        resolved_impl_type_args[0..resolved_impl.type_args_len],
-                    );
+                    var impl_fn_param_count: usize = 0;
+                    const eff_impl_sym = self.sym_table.getSymbol(effective_sym_idx).*;
+                    if (!eff_impl_sym.target_scope.isNone()) {
+                        for (self.sym_table.getScopeMembers(eff_impl_sym.target_scope)) |mem_idx| {
+                            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                            if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                                (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                            {
+                                impl_fn_param_count += 1;
+                            }
+                        }
+                    }
+                    if (impl_fn_param_count > 0 and resolved_call_targs.items.len == impl_fn_param_count + 1) {
+                        _ = resolved_call_targs.orderedRemove(0);
+                    }
+                    if (impl_fn_param_count == 0 or resolved_call_targs.items.len == impl_fn_param_count) {
+                        try resolved_call_targs.insertSlice(
+                            self.allocator,
+                            0,
+                            resolved_impl_type_args[0..resolved_impl.type_args_len],
+                        );
+                    }
                 }
             }
         }
@@ -22878,6 +23492,19 @@ const HirLowerer = struct {
                     return self.lowerTupleStructCtorCall(expr_id, ctor_idx, val_args, target_ty, tok);
                 }
             }
+            if ((msym_rec.kind == .struct_sym or msym_rec.kind == .enum_sym or
+                msym_rec.kind == .union_sym or msym_rec.kind == .distinct_type_sym) and
+                !msym_rec.target_scope.isNone())
+            {
+                for (self.sym_table.getScopeMembers(msym_rec.target_scope)) |mem_idx| {
+                    if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind == .fn_sym and mem_sym.extra_flags.is_constructor) {
+                        method_sym_idx = mem_idx;
+                        break;
+                    }
+                }
+            }
         }
 
         // Static `Enum.Variant(args)` constructor resolved via `nodeSymbol` or `target_scope`:
@@ -22934,6 +23561,28 @@ const HirLowerer = struct {
                     .rhs = extra_idx,
                 },
             }, expr_id);
+        }
+
+        if (method_sym_idx.isNone() and self.generic_subst != null and !is_static_dot_call and
+            val_args.len == 0 and std.mem.eql(u8, member_name, "as_bytes"))
+        {
+            const concrete_recv = self.pool.unwrapUnderlyingType(self.unwrapRefType(self.nodeType(recv_id)));
+            if (!concrete_recv.isError() and self.pool.getTag(concrete_recv) == .struct_ty) {
+                const nom_sym_idx = SymbolIndex.fromInt(self.pool.getNode(concrete_recv).rhs);
+                if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const nom_scope = self.sym_table.getSymbol(nom_sym_idx).target_scope;
+                    if (!nom_scope.isNone()) {
+                        for (self.sym_table.getScopeMembers(nom_scope)) |mem_idx| {
+                            if (!self.isSymbolCfgEnabled(mem_idx)) continue;
+                            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                            if (mem_sym.kind == .fn_sym and std.mem.eql(u8, mem_sym.name_text, "as_bytes")) {
+                                method_sym_idx = mem_idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (method_sym_idx.isNone() or
@@ -23774,9 +24423,17 @@ const HirLowerer = struct {
                     const deref_recv_hir = try self.autoDerefPlace(raw_recv_hir, tok);
                     const inner_ty = self.pool.unwrapUnderlyingType(self.store.getNode(deref_recv_hir).type_id);
                     const inner_tag = self.pool.getTag(inner_ty);
+                    const is_union_as_bytes = type_system.hasUnionAsBytesCapability(
+                        self.pool,
+                        self.sym_table,
+                        inner_ty,
+                    );
+                    if (is_union_as_bytes) {
+                        self.active_fn_has_reflective_comptime = true;
+                    }
                     if (inner_ty == .str_ty or
                         self.unionSliceElemType(inner_ty) != null or
-                        type_system.hasUnionAsBytesCapability(self.pool, self.sym_table, inner_ty))
+                        is_union_as_bytes)
                     {
                         return self.emitNode(.{
                             .tag = .hir_cast,
@@ -24412,15 +25069,38 @@ const HirLowerer = struct {
                 .data = .{ .lhs = callee_hir.asInt(), .rhs = extra_idx },
             }, expr_id);
             if (!is_sub_method) {
-                if (resolved_impl_type_args_len > 0 and type_arg_nodes.len == 0) {
-                    const start_idx: u32 = @intCast(self.store.extra_data.items.len);
-                    for (resolved_impl_type_args[0..resolved_impl_type_args_len]) |impl_ty| {
-                        try self.store.extra_data.append(self.allocator, self.concreteType(impl_ty).toU32());
+                if (resolved_impl_type_args_len > 0) {
+                    var fn_targs: std.ArrayListUnmanaged(TypeId) = .empty;
+                    defer fn_targs.deinit(self.allocator);
+                    try self.resolveConcreteCallTypeArgs(expr_id, type_arg_nodes, &fn_targs);
+                    var impl_fn_param_count: usize = 0;
+                    const eff_impl_sym = self.sym_table.getSymbol(effective_sym_idx).*;
+                    if (!eff_impl_sym.target_scope.isNone()) {
+                        for (self.sym_table.getScopeMembers(eff_impl_sym.target_scope)) |mem_idx| {
+                            const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                            if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                                (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                            {
+                                impl_fn_param_count += 1;
+                            }
+                        }
                     }
-                    try self.store.call_type_args.put(self.allocator, emitted_mcall.asInt(), .{
-                        .start = start_idx,
-                        .len = resolved_impl_type_args_len,
-                    });
+                    const skip_self_prefix: usize = if (impl_fn_param_count > 0 and
+                        fn_targs.items.len == impl_fn_param_count + 1) 1 else 0;
+                    const kept_fn_targs = fn_targs.items[skip_self_prefix..];
+                    if (impl_fn_param_count == 0 or kept_fn_targs.len == impl_fn_param_count) {
+                        const start_idx: u32 = @intCast(self.store.extra_data.items.len);
+                        for (resolved_impl_type_args[0..resolved_impl_type_args_len]) |impl_ty| {
+                            try self.store.extra_data.append(self.allocator, self.concreteType(impl_ty).toU32());
+                        }
+                        for (kept_fn_targs) |fn_ty| {
+                            try self.store.extra_data.append(self.allocator, self.concreteType(fn_ty).toU32());
+                        }
+                        try self.store.call_type_args.put(self.allocator, emitted_mcall.asInt(), .{
+                            .start = start_idx,
+                            .len = @intCast(@as(usize, resolved_impl_type_args_len) + kept_fn_targs.len),
+                        });
+                    }
                 } else {
                     try self.recordCallTypeArgs(expr_id, emitted_mcall, type_arg_nodes);
                 }

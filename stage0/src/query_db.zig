@@ -916,6 +916,8 @@ pub const ItemTree = struct {
     is_including_tests: bool = true,
     /// `false` when a file-top `@cfg(expr);` directive evaluated to `false` (`ADR-30A.2`).
     is_cfg_active: bool = true,
+    /// `true` when `entries` contains one or more top-level `impl` blocks (`ADR-STD09-D`).
+    has_impl_decl: bool = false,
     /// Top-of-file `/#` module doc-comment span (excluded from `tree_fingerprint` to preserve Early Cutoff).
     mod_doc: DocTriviaSpan = .{},
     /// 128-bit fingerprint of all item signatures in this file (excluding function bodies).
@@ -2146,7 +2148,7 @@ const INJECTED_ERROR_LEAF_MARKER: u8 = 0xEE;
 pub const MAX_MOUNTED_MODULE_FILES: usize = 65_536;
 
 /// Canonical bijective `core/` and `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
-pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
+pub const STD_CORE_CANONICAL_MODULES = [58][]const u8{
     "core/lib.cx",
     "core/primitives.cx",
     "core/mem.cx",
@@ -2169,6 +2171,8 @@ pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
     "stdlib/cx/col.cx",
     "stdlib/cx/color.cx",
     "stdlib/cx/crypto.cx",
+    "stdlib/cx/diff.cx",
+    "stdlib/cx/encoding.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
     "stdlib/cx/http.cx",
@@ -2183,6 +2187,7 @@ pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
     "stdlib/cx/sync.cx",
     "stdlib/cx/test.cx",
     "stdlib/cx/time.cx",
+    "stdlib/cx/uri.cx",
     "stdlib/cx/cli/glyphs.cx",
     "stdlib/cx/sync/futex.cx",
     "stdlib/cx/serde/json.cx",
@@ -2205,7 +2210,7 @@ pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
 };
 
 comptime {
-    std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 55);
+    std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 58);
 }
 
 /// `.std_core` trait method names excluded from eager broadcast trait-impl indexing (`O(1)` lookup).
@@ -4037,7 +4042,9 @@ fn extractItemTreeFromAst(
     if (!Fingerprint128.eql(pkg_cfg_fp, Fingerprint128.ZERO)) {
         sig_tree_hasher.updateFingerprint(pkg_cfg_fp);
     }
+    var has_impl_decl = false;
     for (entries_list.items) |entry| {
+        if (entry.kind == .impl_decl) has_impl_decl = true;
         sig_tree_hasher.updateU32(entry.def_id.asInt());
         sig_tree_hasher.updateU8(@backingInt(entry.kind));
         sig_tree_hasher.updateU8(@backingInt(entry.visibility));
@@ -4063,6 +4070,7 @@ fn extractItemTreeFromAst(
         .file_id = file_id,
         .is_including_tests = is_including_tests,
         .is_cfg_active = is_cfg_active,
+        .has_impl_decl = has_impl_decl,
         .mod_doc = mod_doc,
         .tree_fingerprint = tree_fp,
         .combined_fingerprint = combined_hasher.final(),
@@ -5551,6 +5559,8 @@ pub const CompilerDb = struct {
     tc_scratch_symbols: std.ArrayListUnmanaged(SymbolIndex) = .empty,
     /// Reentrancy guard (`true` while an outer `TypeChecker` borrows `tc_scratch_*`).
     is_tc_scratch_in_use: bool = false,
+    /// Non-reentrant guard (`true` while `ensureMountedPackageImplSignatures` converges cross-file `impl` blocks).
+    is_converging_pkg_impls: bool = false,
     /// Lazy $O(1)$ cache of canonical `TypeId` fingerprints indexed by `TypeId.toU32()`.
     type_canon_hashes: std.ArrayListUnmanaged(Fingerprint128) = .empty,
     /// Cross-`DefId` cache of store-independent scalar `const` evaluations keyed by `SymbolIndex.asInt()`.
@@ -9513,6 +9523,13 @@ pub const CompilerDb = struct {
     pub fn resolveSignatures(self: *CompilerDb, file_id: FileId) QueryError!ResolvedSignaturesArtifact {
         _ = try self.fetchQuery(QueryKey.forFile(.resolve_signatures, file_id));
         try self.ensureFreshSignatureAstAndSideTables(file_id);
+        if (self.active_stack.items.len == 0) {
+            try self.ensureMountedPackageImplSignatures(file_id);
+            if (!self.resolved_signatures.contains(file_id.asInt())) {
+                _ = try self.fetchQuery(QueryKey.forFile(.resolve_signatures, file_id));
+                try self.ensureFreshSignatureAstAndSideTables(file_id);
+            }
+        }
         return self.resolved_signatures.get(file_id.asInt()) orelse error.MissingSourceInput;
     }
 
@@ -10339,16 +10356,27 @@ pub const CompilerDb = struct {
                     }
                 }
             } else if (!orig_sym.owner_def_id.isNone()) {
+                const orig_ord = self.symbol_table.impl_member_target_ord.get(target_sym_idx.asInt()) orelse 0;
                 if (self.symbol_table.owner_def_members.getPtr(orig_sym.owner_def_id.asInt())) |mem_list| {
+                    var matched_by_ord: ?SymbolIndex = null;
                     for (mem_list.items) |cand_idx| {
                         if (cand_idx.isNone() or cand_idx.asInt() >= self.symbol_table.countSymbols()) continue;
                         const cand_sym = self.symbol_table.getSymbol(cand_idx).*;
-                        if (cand_sym.kind == orig_sym.kind and cand_sym.name == orig_sym.name and
-                            !cand_sym.type_id.isError())
+                        if (cand_sym.kind != orig_sym.kind or cand_sym.name != orig_sym.name or
+                            cand_sym.type_id.isError()) continue;
+                        if (cand_idx == target_sym_idx or
+                            (!orig_sym.def_id.isNone() and cand_sym.def_id == orig_sym.def_id))
                         {
-                            live_sym_idx = cand_idx;
+                            matched_by_ord = cand_idx;
                             break;
                         }
+                        const cand_ord = self.symbol_table.impl_member_target_ord.get(cand_idx.asInt()) orelse 0;
+                        if (cand_ord == orig_ord and matched_by_ord == null) {
+                            matched_by_ord = cand_idx;
+                        }
+                    }
+                    if (matched_by_ord) |best_idx| {
+                        live_sym_idx = best_idx;
                     }
                 }
             }
@@ -15495,6 +15523,147 @@ pub const CompilerDb = struct {
         _ = try self.resolveSignatures(root_fid);
     }
 
+    /// Converges cross-file `impl` blocks across `seed_file_id`'s package and imported packages in topological post-order.
+    fn ensureMountedPackageImplSignatures(self: *CompilerDb, seed_file_id: FileId) QueryError!void {
+        if (self.is_converging_pkg_impls or self.is_tc_scratch_in_use) return;
+        if (seed_file_id.isNone() or seed_file_id.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) return;
+        for (self.active_stack.items) |frame| {
+            if (frame.key.stage == .resolve_signatures) return;
+        }
+
+        self.is_converging_pkg_impls = true;
+        defer self.is_converging_pkg_impls = false;
+
+        // Suspend `active_stack` so converging sibling `impl` files records `0` artificial `dep_edges` on callers:
+        const saved_active_stack = self.active_stack;
+        self.active_stack = .empty;
+        defer {
+            self.active_stack.deinit(self.allocator);
+            self.active_stack = saved_active_stack;
+        }
+
+        const caller_pkg = self.symbol_table.getFilePackageId(seed_file_id);
+        const seed_is_core = self.symbol_table.isCoreKernelFile(seed_file_id);
+
+        var allowed_pkgs: std.AutoHashMapUnmanaged(PackageId, void) = .empty;
+        defer allowed_pkgs.deinit(self.allocator);
+        try allowed_pkgs.put(self.allocator, caller_pkg, {});
+        if (caller_pkg != .std_core and (!self.cx_stdlib_root_fid.isNone() or self.root_module_files.count() > 0)) {
+            try allowed_pkgs.put(self.allocator, .std_core, {});
+        }
+        var pkg_round: u8 = 0;
+        while (pkg_round < 16) : (pkg_round += 1) {
+            var added_pkg = false;
+            var dep_it = self.package_dep_files.iterator();
+            while (dep_it.next()) |dep_kv| {
+                const from_pkg = dep_kv.key_ptr.caller_pkg;
+                if (!allowed_pkgs.contains(from_pkg)) continue;
+                const dep_root_fid = dep_kv.value_ptr.*;
+                if (dep_root_fid.isNone()) continue;
+                const to_pkg = self.symbol_table.getFilePackageId(dep_root_fid);
+                if (!(try allowed_pkgs.getOrPut(self.allocator, to_pkg)).found_existing) {
+                    added_pkg = true;
+                }
+            }
+            if (!added_pkg) break;
+        }
+
+        var pending_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer pending_files.deinit(self.allocator);
+        var src_it = self.source_inputs.keyIterator();
+        while (src_it.next()) |raw_fid_ptr| {
+            const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+            if (cand_fid.isNone() or cand_fid.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) continue;
+            if (self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, cand_fid).asU64())) continue;
+            const cand_pkg = self.symbol_table.getFilePackageId(cand_fid);
+            if (!allowed_pkgs.contains(cand_pkg)) continue;
+            if (cand_pkg == .std_core) {
+                const expected_core = if (caller_pkg == .std_core) seed_is_core else false;
+                if (self.symbol_table.isCoreKernelFile(cand_fid) != expected_core) continue;
+            }
+            if (self.item_trees.getPtr(cand_fid.asInt())) |cached_tree| {
+                if (!cached_tree.is_cfg_active or !cached_tree.has_impl_decl) continue;
+            }
+            if (try self.isRootSignaturesCurrent(cand_fid)) continue;
+            const tree = try self.extractItemTree(cand_fid);
+            if (!tree.is_cfg_active or !tree.has_impl_decl) continue;
+            try pending_files.append(self.allocator, cand_fid);
+        }
+        if (pending_files.items.len == 0) return;
+
+        std.mem.sort(FileId, pending_files.items, {}, struct {
+            fn lessThan(_: void, lhs_fid: FileId, rhs_fid: FileId) bool {
+                return lhs_fid.asInt() < rhs_fid.asInt();
+            }
+        }.lessThan);
+
+        var pending_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer pending_set.deinit(self.allocator);
+        for (pending_files.items) |pfid| {
+            try pending_set.put(self.allocator, pfid.asInt(), {});
+        }
+
+        // Topological `file_use_edges` post-order traversal over mounted files so dependencies resolve before `impl` importers:
+        var visit_state: std.AutoHashMapUnmanaged(u32, u8) = .empty;
+        defer visit_state.deinit(self.allocator);
+        var ordered_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer ordered_files.deinit(self.allocator);
+
+        const DfsFrame = struct {
+            /// Mounted `FileId` visited by the topological `file_use_edges` walk.
+            fid: FileId,
+            /// `true` when post-order exit emission is scheduled for `fid`.
+            is_exit: bool,
+        };
+        var dfs_stack: std.ArrayListUnmanaged(DfsFrame) = .empty;
+        defer dfs_stack.deinit(self.allocator);
+
+        for (pending_files.items) |root_cand| {
+            if ((visit_state.get(root_cand.asInt()) orelse 0) != 0) continue;
+            try dfs_stack.append(self.allocator, .{ .fid = root_cand, .is_exit = false });
+            while (dfs_stack.pop()) |dfs_item| {
+                if (dfs_item.is_exit) {
+                    try visit_state.put(self.allocator, dfs_item.fid.asInt(), 2);
+                    if (pending_set.contains(dfs_item.fid.asInt())) {
+                        try ordered_files.append(self.allocator, dfs_item.fid);
+                    }
+                    continue;
+                }
+                const cur_state = visit_state.get(dfs_item.fid.asInt()) orelse 0;
+                if (cur_state != 0) continue;
+                try visit_state.put(self.allocator, dfs_item.fid.asInt(), 1);
+                try dfs_stack.append(self.allocator, .{ .fid = dfs_item.fid, .is_exit = true });
+
+                if (self.file_use_edges.getPtr(dfs_item.fid.asInt())) |edges| {
+                    var edge_idx = edges.items.len;
+                    while (edge_idx > 0) {
+                        edge_idx -= 1;
+                        const dep_fid = edges.items[edge_idx];
+                        if (dep_fid.isNone() or dep_fid.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) continue;
+                        if (!self.source_inputs.contains(dep_fid.asInt())) continue;
+                        const dep_pkg = self.symbol_table.getFilePackageId(dep_fid);
+                        if (!allowed_pkgs.contains(dep_pkg)) continue;
+                        if (dep_pkg == .std_core) {
+                            const expected_core = if (caller_pkg == .std_core) seed_is_core else false;
+                            if (self.symbol_table.isCoreKernelFile(dep_fid) != expected_core) continue;
+                        }
+                        if ((visit_state.get(dep_fid.asInt()) orelse 0) == 0) {
+                            try dfs_stack.append(self.allocator, .{ .fid = dep_fid, .is_exit = false });
+                        }
+                    }
+                }
+            }
+        }
+
+        for (ordered_files.items) |cand_fid| {
+            try self.unwindIfCanceled();
+            if (self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, cand_fid).asU64())) continue;
+            if (try self.isRootSignaturesCurrent(cand_fid)) continue;
+            _ = try self.fetchQuery(QueryKey.forFile(.resolve_signatures, cand_fid));
+            try self.ensureFreshSignatureAstAndSideTables(cand_fid);
+        }
+    }
+
     /// Ensures enclosing package/stdlib root module signatures are resolved before submodule bodies run.
     fn ensureEnclosingRootSignatures(self: *CompilerDb, file_id: FileId) QueryError!void {
         const pkg_id = self.symbol_table.getFilePackageId(file_id);
@@ -15589,6 +15758,10 @@ pub const CompilerDb = struct {
                 did_reresolve = true;
             }
             if (!did_reresolve) break;
+        }
+        try self.ensureMountedPackageImplSignatures(file_id);
+        if (!self.resolved_signatures.contains(file_id.asInt())) {
+            _ = try self.resolveSignatures(file_id);
         }
     }
 

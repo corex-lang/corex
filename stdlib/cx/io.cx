@@ -16,6 +16,8 @@ use core/async.{
 use core/sys;
 
 use ./col.Vec;
+
+@cfg(target.os != "freestanding")
 use ./fs.{
     file_sentinel_flush,
     file_sentinel_read_out,
@@ -24,6 +26,7 @@ use ./fs.{
     file_sentinel_write,
     file_sentinel_write_vectored,
 };
+
 use ./mem.{Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
 use ./str.{String, is_valid_utf8};
 
@@ -894,6 +897,53 @@ fn sink_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]): usize!IoError {
 fn sink_flush_cb(ctx: *mut opaque): unit!IoError {
     _ = ctx;
     return .Ok(());
+}
+
+/| Freestanding `File.read_out` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_read_out(ctx: *mut opaque, out: &mut OutBuf, /): usize!IoError {
+    _ = ctx;
+    _ = out;
+    return .Err(IoError.from_kind(.Unsupported, op: .Read));
+}
+
+/| Freestanding `File.read_vectored` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_read_vectored(ctx: *mut opaque, bufs: &mut [IoSliceMut], /): usize!IoError {
+    _ = ctx;
+    _ = bufs;
+    return .Err(IoError.from_kind(.Unsupported, op: .Read));
+}
+
+/| Freestanding `File.write` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_write(ctx: *mut opaque, buf: &[u8], /): usize!IoError {
+    _ = ctx;
+    _ = buf;
+    return .Err(IoError.from_kind(.Unsupported, op: .Write));
+}
+
+/| Freestanding `File.write_vectored` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_write_vectored(ctx: *mut opaque, bufs: &[IoSlice], /): usize!IoError {
+    _ = ctx;
+    _ = bufs;
+    return .Err(IoError.from_kind(.Unsupported, op: .Write));
+}
+
+/| Freestanding `File.flush` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_flush(ctx: *mut opaque): unit!IoError {
+    _ = ctx;
+    return .Err(IoError.from_kind(.Unsupported, op: .Flush));
+}
+
+/| Freestanding `File.seek` sentinel stub keeping `cx.io` decoupled from `cx.fs` on `wasm32-unknown-freestanding`.
+@cfg(target.os == "freestanding")
+fn file_sentinel_seek(ctx: *mut opaque, pos: SeekFrom, /): u64!IoError {
+    _ = ctx;
+    _ = pos;
+    return .Err(IoError.from_kind(.Unsupported, op: .Seek));
 }
 
 /| `FmtWriter` callback batching formatted chunks into `WriterFmtBridge.scratch` (`512 B` stack buffer).

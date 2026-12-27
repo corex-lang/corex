@@ -1514,6 +1514,8 @@ const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
     "stdlib/cx/crypto/tls_sig.cx",
     "stdlib/cx/crypto/wyhash.cx",
     "stdlib/cx/crypto/x25519.cx",
+    "stdlib/cx/diff.cx",
+    "stdlib/cx/encoding.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
     "stdlib/cx/http.cx",
@@ -1534,6 +1536,7 @@ const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
     "stdlib/cx/test/fuzz.cx",
     "stdlib/cx/test/sim.cx",
     "stdlib/cx/time.cx",
+    "stdlib/cx/uri.cx",
 };
 
 /// $O(1)$ lookup set of canonical `core/…` and `cx/…` `/` module specifiers (plus legacy `cx/collections`).
@@ -1574,6 +1577,8 @@ const STD_CORE_MODULE_PATH_SET = std.StaticStringMap(void).initComptime(.{
     .{ "cx/crypto/tls_sig", {} },
     .{ "cx/crypto/wyhash", {} },
     .{ "cx/crypto/x25519", {} },
+    .{ "cx/diff", {} },
+    .{ "cx/encoding", {} },
     .{ "cx/env", {} },
     .{ "cx/ffi", {} },
     .{ "cx/fs", {} },
@@ -1603,6 +1608,7 @@ const STD_CORE_MODULE_PATH_SET = std.StaticStringMap(void).initComptime(.{
     .{ "cx/test/fuzz", {} },
     .{ "cx/test/sim", {} },
     .{ "cx/time", {} },
+    .{ "cx/uri", {} },
 });
 
 /// Canonical ASCII-sorted `LOCKFILE_CAP_BITS` (`0x033F`) table verified at comptime against `MANIFEST_CAPABILITY_MAP`.

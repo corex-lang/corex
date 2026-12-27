@@ -676,7 +676,7 @@ test "test_parser_catch_and_orelse_right_associativity_and_e0264_pipe_recovery" 
 test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics" {
     const showcase_1_cli =
         \\use cx/env;
-        \\use cx/fs.{File, BufReader};
+        \\use cx/fs.{BufReader, Path};
         \\use cx/io.{IoError, Stdout};
         \\use cx/mem.Arena;
         \\const DEFAULT_BUF_CAP: usize = 65_536;
@@ -692,7 +692,7 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    pub max_matches: usize = 1_000,
         \\}
         \\pub fn scan_file(arena: &mut Arena, opts: &ScanOptions, out: &mut Stdout): u64!IoError {
-        \\    let file = File.open(opts.file_path)?;
+        \\    let file = Path(opts.file_path).open()?;
         \\    defer file.close();
         \\    var reader = BufReader.with_capacity(arena, own file, DEFAULT_BUF_CAP);
         \\    var matches_found: u64 = 0;

@@ -6,10 +6,10 @@
 //! Phase 11.1 (`STD-01`), Phase 11.1b (`DR-24`), Phase 11.1c (`DR-25`), Phase 11.2a (`STD-02`),
 //! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), Phase 11.4a (`DR-26`, `DR-29`–`DR-32`),
 //! Phase 11.4b (`DR-26`, `DR-31`), Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`),
-//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), and Phase 11.4e (`STD-08`, `SW-034`, `SW-005`)
-//! isolated unit tests (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`),
-//! golden snapshot tests (`tests/snapshots/`), deterministic PRNG fuzzers (`tests/fuzz/`), and
-//! drift guards (`tests/drift/`).
+//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), Phase 11.4e (`STD-08`, `SW-034`, `SW-005`), and
+//! Phase 11.4f (`STD-09`) isolated unit tests (`tests/unit/`), negative lint/safety tests
+//! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), deterministic PRNG
+//! fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
 //!
 //! Invoked automatically by `zig build test` alongside internal `stage0/src/` module tests.
 
@@ -105,6 +105,8 @@ pub const phase114c_doc_ast_check_use_test = @import("unit/phase114c_doc_ast_che
 pub const phase114d_cli_doc_ndjson_test = @import("unit/phase114d_cli_doc_ndjson_test.zig");
 /// Comprehensive Phase 11.4e (`STD-08`, `SW-034`, `SW-005`) `color`, `ansi`, `cli` v2, LSP swatches, `plural`, & `time` suite.
 pub const phase114e_std08_test = @import("unit/phase114e_std08_test.zig");
+/// Comprehensive Phase 11.4f (`STD-09`) `Path`/`PathBuf`, `/` seam, Russ Cox glob/walk/`TempDir`, & `PURE` batteries suite.
+pub const phase114f_std09_test = @import("unit/phase114f_std09_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -149,6 +151,8 @@ pub const phase11_std04_fuzz = @import("fuzz/phase11_std04_fuzz.zig");
 pub const phase114d_cxd_ndjson_doc_fuzz = @import("fuzz/phase114d_cxd_ndjson_doc_fuzz.zig");
 /// Phase 11.4e (`STD-08`) deterministic PRNG fuzzing suite (`Color.parse_hex`, `ansi` UAX #29/CSI/OSC, `cli` v2, & EAF `time`).
 pub const phase114e_std08_fuzz = @import("fuzz/phase114e_std08_fuzz.zig");
+/// Phase 11.4f (`STD-09`) deterministic PRNG fuzzing suite (`CompiledGlob` monotonicity, `Uri`, `Hex`/`Base64`, `join_beneath`, & `diff`).
+pub const phase114f_std09_fuzz = @import("fuzz/phase114f_std09_fuzz.zig");
 /// Repository-wide drift guards (zero colored emojis, CLI parity, diagnostic catalog, `<= 150` col format).
 pub const drift_guard_test = @import("drift/drift_guard_test.zig");
 
@@ -198,6 +202,7 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase114c_doc_ast_check_use_test;
     _ = phase114d_cli_doc_ndjson_test;
     _ = phase114e_std08_test;
+    _ = phase114f_std09_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;
@@ -220,5 +225,6 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase11_std04_fuzz;
     _ = phase114d_cxd_ndjson_doc_fuzz;
     _ = phase114e_std08_fuzz;
+    _ = phase114f_std09_fuzz;
     _ = drift_guard_test;
 }

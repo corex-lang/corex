@@ -31,9 +31,9 @@ const mir_sast = corex.mir_sast;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `std02_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `54` mounted standard-library `FileId`s.
+    /// Fixed storage for up to `59` mounted standard-library `FileId`s.
     storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
-    /// Active count (`53` without probe, `54` with `std02_probe`).
+    /// Active count (`58` without probe, `59` with `std02_probe`).
     count: usize = 0,
     /// `FileId` of `stdlib/cx/path.cx` inside `db`.
     path_fid: FileId = .none,
@@ -48,7 +48,7 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..58`) module paths (`58` files).
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
@@ -73,7 +73,7 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all `53` canonical `core/` and `stdlib/cx/` files (plus optional `cx/std02_probe`) into `db`.
+/// Mounts all `58` canonical `core/` and `stdlib/cx/` files (plus optional `cx/std02_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -785,7 +785,7 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "};\n" ++
         "use cx/str.String;\n\n" ++
         "fn check_reversible_components(raw_path: &[u8], flavor: PathFlavor, /): bool {\n" ++
-        "    let view = Path.from_bytes(raw_path);\n" ++
+        "    let view = Path(raw_path);\n" ++
         "    var fwd = Vec[Component].new();\n" ++
         "    var it_f: ComponentsIter = components_with_flavor(view, flavor);\n" ++
         "    while it_f.next() is .Some(comp_f) {\n" ++
@@ -820,25 +820,25 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    pb.push(\"sub_module_with_long_filename_exceeding_sso.cx\");\n" ++
         "    let grew_heap: bool = pb.len() > 23_usize and pb.capacity() > 23_usize;\n" ++
         "    let popped: bool = pb.pop();\n" ++
-        "    pb.set_file_name(\"lib.cx\");\n" ++
-        "    let set_ext_ok: bool = pb.set_extension(\"cxi\");\n" ++
-        "    let replaced_pb: PathBuf = pb.as_path().with_file_name(\"alt.cx\");\n" ++
-        "    let joined_pb: PathBuf = pb.as_path().join(\"nested\");\n" ++
+        "    pb = pb.as_path().with_name(\"lib.cx\");\n" ++
+        "    pb = pb.as_path().with_suffix(\".cxi\");\n" ++
+        "    let replaced_pb: PathBuf = pb.as_path().with_name(\"alt.cx\");\n" ++
+        "    let joined_pb: PathBuf = pb.as_path() / \"nested\";\n" ++
         "    var arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
         "    let arena_leaf_ok: bool = {\n" ++
         "        var arena_pb = PathBuf.in_arena(&mut arena, cap: 64_usize);\n" ++
         "        arena_pb.push(\"arena_root\");\n" ++
         "        arena_pb.push(\"leaf.cx\");\n" ++
-        "        arena_pb.as_path().file_name_str() == .Some(\"leaf.cx\")\n" ++
+        "        arena_pb.as_path().name() == .Some(\"leaf.cx\")\n" ++
         "    };\n" ++
         "    arena.release();\n" ++
         "    let rodata_pb = PathBuf.from_string(\n" ++
         "        String.from_static(\"/immutable/rodata/path/longer_than_twenty_three_bytes.cx\"),\n" ++
         "    );\n" ++
-        "    if was_inline and grew_heap and popped and set_ext_ok and\n" ++
-        "        pb.as_path().extension_str() == .Some(\"cxi\") and\n" ++
-        "        replaced_pb.as_path().file_name_str() == .Some(\"alt.cx\") and\n" ++
-        "        joined_pb.as_path().file_name_str() == .Some(\"nested\") and\n" ++
+        "    if was_inline and grew_heap and popped and\n" ++
+        "        pb.as_path().suffix() == \".cxi\" and\n" ++
+        "        replaced_pb.as_path().name() == .Some(\"alt.cx\") and\n" ++
+        "        joined_pb.as_path().name() == .Some(\"nested\") and\n" ++
         "        arena_leaf_ok and rodata_pb.capacity() == 0_usize and rodata_pb.len() > 23_usize\n" ++
         "    {\n" ++
         "        score += 2;\n" ++
@@ -850,28 +850,30 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "        check_reversible_components(b\"C:rel\\\\sub\\\\\", .Windows) and\n" ++
         "        check_reversible_components(b\"\\\\\\\\server\\\\share\\\\dir\\\\a.txt\", .Windows) and\n" ++
         "        check_reversible_components(b\"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\", .Windows);\n" ++
-        "    var verb_it: ComponentsIter = components_with_flavor(Path.new(\"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\"), .Windows);\n" ++
+        "    var verb_it: ComponentsIter = components_with_flavor(Path(\"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\"), .Windows);\n" ++
         "    let v0_ok: bool = verb_it.next() == .Some(.Prefix(.VerbatimDisk(b'C')));\n" ++
         "    let v1_ok: bool = verb_it.next() == .Some(.RootDir);\n" ++
         "    let v2_ok: bool = verb_it.next() == .Some(.Normal(\"a\".as_bytes()));\n" ++
         "    let v3_ok: bool = verb_it.next() == .Some(.Normal(\"..\".as_bytes()));\n" ++
         "    let v4_ok: bool = verb_it.next() == .Some(.Normal(\"b\".as_bytes()));\n" ++
         "    let verb_dots_literal: bool = v0_ok and v1_ok and v2_ok and v3_ok and v4_ok;\n\n" ++
-        "    let norm_posix: PathBuf = normalize_lexical_with_flavor(Path.new(\"/usr/local/../bin/./corex/\"), .Posix);\n" ++
-        "    let norm_win: PathBuf = normalize_lexical_with_flavor(Path.new(\"C:/dir/sub/../file.cx\"), .Windows);\n" ++
-        "    let norm_verb: PathBuf = normalize_lexical_with_flavor(Path.new(\"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\"), .Windows);\n" ++
+        "    let norm_posix: PathBuf = normalize_lexical_with_flavor(Path(\"/usr/local/../bin/./corex/\"), .Posix);\n" ++
+        "    let norm_win: PathBuf = normalize_lexical_with_flavor(Path(\"C:/dir/sub/../file.cx\"), .Windows);\n" ++
+        "    let norm_verb: PathBuf = normalize_lexical_with_flavor(Path(\"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\"), .Windows);\n" ++
         "    let stripped_opt: Path? = strip_prefix_with_flavor(\n" ++
-        "        Path.new(\"C:\\\\Workspace\\\\CoreX\\\\src\\\\main.cx\"),\n" ++
-        "        Path.new(\"c:/Workspace/CoreX\"),\n" ++
+        "        Path(\"C:\\\\Workspace\\\\CoreX\\\\src\\\\main.cx\"),\n" ++
+        "        Path(\"c:/Workspace/CoreX\"),\n" ++
         "        .Windows,\n" ++
         "    );\n" ++
-        "    let trail_bytes: &[u8] = Path.new(\"/usr/bin/\").as_bytes();\n" ++
-        "    let has_trail: bool = not trail_bytes.is_empty() and is_separator(trail_bytes[trail_bytes.len() - 1_usize]);\n" ++
+        "    let trimmed_trail: &[u8] = Path(\"/usr/bin/\").as_os_bytes();\n" ++
+        "    let root_only: &[u8] = Path(\"/\").as_os_bytes();\n" ++
+        "    let trail_trimmed_ok: bool = trimmed_trail == \"/usr/bin\".as_bytes() and\n" ++
+        "        root_only.len() == 1_usize and is_separator(root_only[0]);\n" ++
         "    if rev_ok and verb_dots_literal and\n" ++
-        "        norm_posix.as_bytes() == \"/usr/bin/corex\".as_bytes() and\n" ++
-        "        norm_win.as_bytes() == \"C:\\\\dir\\\\file.cx\".as_bytes() and\n" ++
-        "        norm_verb.as_bytes() == \"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\".as_bytes() and\n" ++
-        "        (stripped_opt is .Some(sp) and sp.as_bytes() == \"src\\\\main.cx\".as_bytes()) and has_trail\n" ++
+        "        norm_posix.as_os_bytes() == \"/usr/bin/corex\".as_bytes() and\n" ++
+        "        norm_win.as_os_bytes() == \"C:\\\\dir\\\\file.cx\".as_bytes() and\n" ++
+        "        norm_verb.as_os_bytes() == \"\\\\\\\\?\\\\C:\\\\a\\\\..\\\\b\".as_bytes() and\n" ++
+        "        (stripped_opt is .Some(sp) and sp.as_os_bytes() == \"src\\\\main.cx\".as_bytes()) and trail_trimmed_ok\n" ++
         "    {\n" ++
         "        score += 4;\n" ++
         "    }\n\n" ++
@@ -880,13 +882,13 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    let wtf16_conin = [0x0063_u16, 0x006F_u16, 0x006E_u16, 0x0069_u16, 0x006E_u16, 0x0024_u16];\n" ++
         "    let wtf16_trail = [0x0061_u16, 0x002E_u16, 0x0020_u16];\n" ++
         "    let wtf16_plain = [0x006D_u16, 0x0061_u16, 0x0069_u16, 0x006E_u16];\n" ++
-        "    let dos_ok: bool = Path.new(\"CON\").has_dos_reserved_stem() and\n" ++
-        "        Path.new(\"dir/NUL.txt\").has_dos_reserved_stem() and\n" ++
-        "        Path.new(\"LPT1\").has_dos_reserved_stem() and\n" ++
-        "        Path.from_bytes(com_sup1).has_dos_reserved_stem() and\n" ++
-        "        Path.new(\"conin$\").has_dos_reserved_stem() and\n" ++
-        "        Path.new(\"aux . .  \").has_dos_reserved_stem() and\n" ++
-        "        not Path.new(\"config.cx\").has_dos_reserved_stem() and\n" ++
+        "    let dos_ok: bool = Path(\"CON\").has_dos_reserved_stem() and\n" ++
+        "        Path(\"dir/NUL.txt\").has_dos_reserved_stem() and\n" ++
+        "        Path(\"LPT1\").has_dos_reserved_stem() and\n" ++
+        "        Path(com_sup1).has_dos_reserved_stem() and\n" ++
+        "        Path(\"conin$\").has_dos_reserved_stem() and\n" ++
+        "        Path(\"aux . .  \").has_dos_reserved_stem() and\n" ++
+        "        not Path(\"config.cx\").has_dos_reserved_stem() and\n" ++
         "        is_dos_reserved_wtf16(&wtf16_conin) and\n" ++
         "        should_promote_verbatim_win32(&wtf16_conin) and\n" ++
         "        should_promote_verbatim_win32(&wtf16_trail) and\n" ++
@@ -899,7 +901,7 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    let lone_u16 = [0x0061_u16, 0xD800_u16, 0x005F_u16, 0xDC00_u16, 0xD800_u16];\n" ++
         "    let surr_pb: PathBuf = decode_wtf16_to_path_buf(&lone_u16);\n" ++
         "    var round_u16 = [0_u16; 8];\n" ++
-        "    let enc_len: usize = encode_wtf8_to_wtf16(surr_pb.as_bytes(), &mut round_u16) catch return -30;\n" ++
+        "    let enc_len: usize = encode_wtf8_to_wtf16(surr_pb.as_os_bytes(), &mut round_u16) catch return -30;\n" ++
         "    var dec_bytes = [0_u8; 16];\n" ++
         "    let round_view: &[u16] = &round_u16;\n" ++
         "    let dec_len: usize = decode_wtf16_to_wtf8(round_view[0..enc_len], &mut dec_bytes);\n" ++
@@ -910,7 +912,7 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    let lone_view: &[u16] = &lone_u16;\n" ++
         "    let dec_view: &[u8] = &dec_bytes;\n" ++
         "    if enc_len == 5_usize and round_view[0..5] == lone_view and\n" ++
-        "        dec_len == surr_pb.len() and dec_view[0..dec_len] == surr_pb.as_bytes() and\n" ++
+        "        dec_len == surr_pb.len() and dec_view[0..dec_len] == surr_pb.as_os_bytes() and\n" ++
         "        cesu8_res == .Err(.InvalidWtf8) and nul_res == .Err(.InteriorNulByte)\n" ++
         "    {\n" ++
         "        score += 16;\n" ++
@@ -1129,6 +1131,8 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
         allocator,
         "use cx/col.Vec;\n" ++
             "use cx/fs.{{\n" ++
+            "    CopyFlags,\n" ++
+            "    CopyOptions,\n" ++
             "    Dir,\n" ++
             "    DirIter,\n" ++
             "    FS_DIAG_RING_MAGIC,\n" ++
@@ -1138,25 +1142,18 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    FsDiagPathSlot,\n" ++
             "    FsWatcher,\n" ++
             "    OpenOptions,\n" ++
+            "    Path,\n" ++
+            "    PathBuf,\n" ++
             "    StagedAtomicFile,\n" ++
             "    WatchEvent,\n" ++
             "    WatchMask,\n" ++
-            "    create_dir_all,\n" ++
-            "    load_file_thresholded,\n" ++
-            "    materialize_file,\n" ++
-            "    read_to_bytes,\n" ++
-            "    remove_dir_all,\n" ++
-            "    resolve_or_create_path,\n" ++
-            "    resolve_path,\n" ++
-            "    write_atomic,\n" ++
             "}};\n" ++
             "use cx/mem.Arena;\n" ++
-            "use cx/path.{{Path, PathBuf}};\n" ++
             "use cx/str.String;\n" ++
             "use cx/time.Duration;\n\n" ++
             "const TMP_ROOT: str = \"{s}\";\n\n" ++
             "fn join_work(rel: str, /): PathBuf {{\n" ++
-            "    return Path.new(TMP_ROOT).join(\"work\").as_path().join(rel);\n" ++
+            "    return Path(TMP_ROOT) / \"work\" / rel;\n" ++
             "}}\n\n" ++
             "fn is_open_file_beneath_rejected(dir: &Dir, rel: str, /): bool {{\n" ++
             "    return match dir.open_file_beneath(rel) {{\n" ++
@@ -1177,33 +1174,32 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }};\n" ++
             "}}\n\n" ++
             "pub fn run_gate4(): i32 {{\n" ++
-            "    let work_root: PathBuf = Path.new(TMP_ROOT).join(\"work\");\n" ++
-            "    remove_dir_all(work_root.as_path()) catch {{}};\n" ++
-            "    create_dir_all(work_root.as_path()) catch return -1;\n" ++
+            "    let work_root: PathBuf = Path(TMP_ROOT) / \"work\";\n" ++
+            "    work_root.remove_tree(missing_ok: true) catch {{}};\n" ++
+            "    work_root.mkdir(parents: true) catch return -1;\n" ++
             "    var score = 0;\n\n" ++
             "    // [1] `File`/`Dir` CRUD, `as_reader`/`as_writer`/`as_seeker` sentinels, `DirIter` (no `.`/`..`),\n" ++
             "    //     `resolve_path`, & `resolve_or_create_path`:\n" ++
-            "    let nested_file_pb: PathBuf = resolve_or_create_path(\n" ++
-            "        join_work(\"tree/leaf/hello.txt\").as_path(),\n" ++
+            "    let nested_file_pb: PathBuf = join_work(\"tree/leaf/hello.txt\").resolve_or_create_path(\n" ++
             "        kind: .File,\n" ++
             "    ) catch return -2;\n" ++
-            "    let canon_pb: PathBuf = resolve_path(nested_file_pb.as_path()) catch return -3;\n" ++
-            "    var crud_f: File = File.create(nested_file_pb.as_path()) catch return -4;\n" ++
+            "    let canon_pb: PathBuf = nested_file_pb.resolve_path() catch return -3;\n" ++
+            "    var crud_f: File = nested_file_pb.create() catch return -4;\n" ++
             "    crud_f.as_writer().write_all(b\"0123456789\") catch {{ crud_f.close(); return -5; }};\n" ++
             "    crud_f.sync_close() catch return -6;\n" ++
-            "    var rd_f: File = File.open(canon_pb.as_path()) catch return -7;\n" ++
+            "    var rd_f: File = canon_pb.open() catch return -7;\n" ++
             "    let seek_pos: u64 = rd_f.as_seeker().seek(.Start(4_u64)) catch {{ rd_f.close(); return -8; }};\n" ++
             "    var tail_vec = Vec[u8].new();\n" ++
             "    let got_tail: usize = rd_f.as_reader().read_to_end(&mut tail_vec) catch {{ rd_f.close(); return -9; }};\n" ++
             "    rd_f.close();\n" ++
-            "    var leaf_dir: Dir = Dir.open(join_work(\"tree/leaf\").as_path()) catch return -10;\n" ++
+            "    var leaf_dir: Dir = join_work(\"tree/leaf\").open_dir() catch return -10;\n" ++
             "    var dir_it: DirIter = leaf_dir.entries() catch {{ leaf_dir.close(); return -11; }};\n" ++
             "    var entry_count = 0_usize;\n" ++
             "    var saw_dot = false;\n" ++
             "    while true {{\n" ++
             "        let next_opt = dir_it.next() catch {{ dir_it.close(); leaf_dir.close(); return -12; }};\n" ++
             "        if next_opt is .Some(entry) {{\n" ++
-            "            if entry.name.as_bytes() == \".\".as_bytes() or entry.name.as_bytes() == \"..\".as_bytes() {{\n" ++
+            "            if entry.name.as_os_bytes() == \".\".as_bytes() or entry.name.as_os_bytes() == \"..\".as_bytes() {{\n" ++
             "                saw_dot = true;\n" ++
             "            }}\n" ++
             "            entry_count += 1_usize;\n" ++
@@ -1218,24 +1214,24 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    {{\n" ++
             "        score += 1;\n" ++
             "    }}\n\n" ++
-            "    // [2] `load_file_thresholded`: `0 B`, `< 16 KiB` `ArenaBuf` + `\\0`, & `>= 16 KiB` (`20,500 B`) `Mapped` + `\\0`:\n" ++
+            "    // [2] `Path.load_thresholded`: `0 B`, `< 16 KiB` `ArenaBuf` + `\\0`, & `>= 16 KiB` (`20,500 B`) `Mapped` + `\\0`:\n" ++
             "    let p_zero: PathBuf = join_work(\"zero.cx\");\n" ++
             "    let p_small: PathBuf = join_work(\"small.cx\");\n" ++
             "    let p_large: PathBuf = join_work(\"large_20k.cx\");\n" ++
-            "    write_atomic(p_zero.as_path(), b\"\", durability: .FastLocal) catch return -13;\n" ++
+            "    p_zero.write_atomic(b\"\", durability: .FastLocal) catch return -13;\n" ++
             "    var small_data = [b's'; 1024];\n" ++
             "    small_data[1023] = b';';\n" ++
-            "    write_atomic(p_small.as_path(), &small_data, durability: .FastLocal) catch return -14;\n" ++
+            "    p_small.write_atomic(&small_data, durability: .FastLocal) catch return -14;\n" ++
             "    var large_vec = Vec[u8].with_capacity(20_500_usize);\n" ++
             "    var li = 0_usize;\n" ++
             "    while li < 20_500_usize {{\n" ++
             "        large_vec.push(b'a' + ((li % 26_usize) as% u8));\n" ++
             "        li += 1_usize;\n" ++
             "    }}\n" ++
-            "    write_atomic(p_large.as_path(), large_vec.as_slice(), durability: .FastLocal) catch return -15;\n" ++
+            "    p_large.write_atomic(large_vec.as_slice(), durability: .FastLocal) catch return -15;\n" ++
             "    var load_ok = true;\n" ++
             "    var load_arena = Arena.new(slab_bytes: 32_768_usize);\n" ++
-            "    if load_file_thresholded(&mut load_arena, p_zero.as_path()) is .Ok(lf_zero) {{\n" ++
+            "    if p_zero.load_thresholded(&mut load_arena) is .Ok(lf_zero) {{\n" ++
             "        let z_empty: bool = lf_zero.is_empty();\n" ++
             "        let z_nul: u8 = unsafe {{ lf_zero.as_slice().as_ptr().read() }};\n" ++
             "        lf_zero.close();\n" ++
@@ -1243,7 +1239,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }} else {{\n" ++
             "        load_ok = false;\n" ++
             "    }}\n" ++
-            "    if load_file_thresholded(&mut load_arena, p_small.as_path()) is .Ok(lf_small) {{\n" ++
+            "    if p_small.load_thresholded(&mut load_arena) is .Ok(lf_small) {{\n" ++
             "        let is_small_arena: bool = match &lf_small {{\n" ++
             "            .ArenaBuf(_) => true,\n" ++
             "            .Mapped(&_unused_m) => false,\n" ++
@@ -1255,7 +1251,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }} else {{\n" ++
             "        load_ok = false;\n" ++
             "    }}\n" ++
-            "    if load_file_thresholded(&mut load_arena, p_large.as_path()) is .Ok(lf_large) {{\n" ++
+            "    if p_large.load_thresholded(&mut load_arena) is .Ok(lf_large) {{\n" ++
             "        let is_large_mmap: bool = match &lf_large {{\n" ++
             "            .ArenaBuf(_) => false,\n" ++
             "            .Mapped(&_unused_m2) => true,\n" ++
@@ -1274,9 +1270,9 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n\n" ++
             "    // [3] Live `write_atomic` & `StagedAtomicFile` (`FastLocal` & `CrashSafe`) while an open `File` holds old inode:\n" ++
             "    let atom_pb: PathBuf = join_work(\"live_atomic.txt\");\n" ++
-            "    write_atomic(atom_pb.as_path(), b\"gen-v1-old\", durability: .FastLocal) catch return -19;\n" ++
-            "    var held_old: File = File.open(atom_pb.as_path()) catch return -20;\n" ++
-            "    if write_atomic(atom_pb.as_path(), b\"gen-v2-fast\", durability: .FastLocal) is .Err(_) {{\n" ++
+            "    atom_pb.write_atomic(b\"gen-v1-old\", durability: .FastLocal) catch return -19;\n" ++
+            "    var held_old: File = atom_pb.open() catch return -20;\n" ++
+            "    if atom_pb.write_atomic(b\"gen-v2-fast\", durability: .FastLocal) is .Err(_) {{\n" ++
             "        held_old.close();\n" ++
             "        return -21;\n" ++
             "    }}\n" ++
@@ -1299,21 +1295,31 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    var old_bytes = Vec[u8].new();\n" ++
             "    _ = held_old.as_reader().read_to_end(&mut old_bytes) catch {{ held_old.close(); return -26; }};\n" ++
             "    held_old.close();\n" ++
-            "    let fresh_bytes: Vec[u8] = read_to_bytes(atom_pb.as_path()) catch return -27;\n" ++
+            "    let fresh_bytes: Vec[u8] = atom_pb.read_bytes() catch return -27;\n" ++
             "    if old_bytes.as_slice() == \"gen-v1-old\".as_bytes() and\n" ++
             "        fresh_bytes.as_slice() == \"gen-v3-crashsafe\".as_bytes()\n" ++
             "    {{\n" ++
             "        score += 4;\n" ++
             "    }}\n\n" ++
-            "    // [4] `materialize_file` (`.ReflinkOrCopy`, `.ImmutableCas`, self-copy safety, `overwrite: false` -> `AlreadyExists`):\n" ++
+            "    // [4] `Path.copy_to` (`.ReflinkOrCopy`, `.ImmutableCas`, self-copy safety, `overwrite: false` -> `AlreadyExists`):\n" ++
             "    let mat_dst1: PathBuf = join_work(\"mat_reflink.txt\");\n" ++
             "    let mat_dst2: PathBuf = join_work(\"mat_cas.txt\");\n" ++
-            "    _ = materialize_file(atom_pb.as_path(), mat_dst1.as_path(), policy: .ReflinkOrCopy) catch return -28;\n" ++
-            "    _ = materialize_file(atom_pb.as_path(), mat_dst2.as_path(), policy: .ImmutableCas) catch return -29;\n" ++
-            "    _ = materialize_file(mat_dst1.as_path(), mat_dst1.as_path(), overwrite: true) catch return -30;\n" ++
-            "    let no_ovw_res = materialize_file(atom_pb.as_path(), mat_dst1.as_path(), overwrite: false);\n" ++
-            "    let mat1_bytes: Vec[u8] = read_to_bytes(mat_dst1.as_path()) catch return -31;\n" ++
-            "    let mat2_bytes: Vec[u8] = read_to_bytes(mat_dst2.as_path()) catch return -32;\n" ++
+            "    _ = atom_pb.copy_to(mat_dst1.as_path(), options: CopyOptions {{ policy: .ReflinkOrCopy, .. }}) catch return -28;\n" ++
+            "    _ = atom_pb.copy_to(mat_dst2.as_path(), options: CopyOptions {{ policy: .ImmutableCas, .. }}) catch return -29;\n" ++
+            "    _ = mat_dst1.copy_to(mat_dst1.as_path()) catch return -30;\n" ++
+            "    let no_ovw_res = atom_pb.copy_to(\n" ++
+            "        mat_dst1.as_path(),\n" ++
+            "        options: CopyOptions {{\n" ++
+            "            flags: CopyFlags {{\n" ++
+            "                follow_symlinks: false,\n" ++
+            "                preserve_metadata: true,\n" ++
+            "                overwrite: false,\n" ++
+            "            }},\n" ++
+            "            ..\n" ++
+            "        }},\n" ++
+            "    );\n" ++
+            "    let mat1_bytes: Vec[u8] = mat_dst1.read_bytes() catch return -31;\n" ++
+            "    let mat2_bytes: Vec[u8] = mat_dst2.read_bytes() catch return -32;\n" ++
             "    if mat1_bytes.as_slice() == \"gen-v3-crashsafe\".as_bytes() and\n" ++
             "        mat2_bytes.as_slice() == \"gen-v3-crashsafe\".as_bytes() and\n" ++
             "        (no_ovw_res is .Err(me) and me.kind() == .AlreadyExists)\n" ++
@@ -1321,8 +1327,8 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        score += 8;\n" ++
             "    }}\n\n" ++
             "    // [5] `Dir.*_beneath` confinement (valid relative child vs `..`, absolute, `:` ADS/drive, & escaping symlink/junction):\n" ++
-            "    let conf_pb: PathBuf = Path.new(TMP_ROOT).join(\"confined\");\n" ++
-            "    var conf_dir: Dir = Dir.open(conf_pb.as_path()) catch return -33;\n" ++
+            "    let conf_pb: PathBuf = Path(TMP_ROOT) / \"confined\";\n" ++
+            "    var conf_dir: Dir = conf_pb.open_dir() catch return -33;\n" ++
             "    conf_dir.create_dir_beneath(\"ephemeral\") catch {{ conf_dir.close(); return -34; }};\n" ++
             "    var sub_wr: File = conf_dir.open_file_beneath(\n" ++
             "        \"ephemeral/item.txt\",\n" ++
@@ -1356,17 +1362,17 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    let link_lstat = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks: false);\n" ++
             "    let link_follow = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks: true);\n" ++
             "    conf_dir.close();\n" ++
-            "    remove_dir_all(conf_pb.as_path().join(\"ephemeral\").as_path()) catch {{}};\n" ++
+            "    (conf_pb.as_path() / \"ephemeral\").remove_tree(missing_ok: true) catch {{}};\n" ++
             "    if sub_vec.as_slice() == \"confined-ok\".as_bytes() and meta_valid.size == 11_u64 and\n" ++
             "        rej_dotdot and rej_deep and rej_abs and rej_colon and rej_link_open and rej_link_dir and\n" ++
             "        (link_lstat is .Ok(lm) and lm.file_type == .Symlink) and (link_follow is .Err(_))\n" ++
             "    {{\n" ++
             "        score += 16;\n" ++
             "    }}\n\n" ++
-            "    // [6] `FileLock` (`acquire` exclusive + nonblocking `FileLockConflict`) & `FsWatcher` (`new`, `watch`, `poll_events`):\n" ++
+            "    // [6] `FileLock` (`Path.lock` exclusive + nonblocking `FileLockConflict`) & `FsWatcher` (`new`, `watch`, `poll_events`):\n" ++
             "    let lock_pb: PathBuf = join_work(\"exclusive.lock\");\n" ++
-            "    let lock_a: FileLock = FileLock.acquire(lock_pb.as_path(), mode: .Exclusive, nonblocking: false) catch return -41;\n" ++
-            "    let lock_b_res = FileLock.acquire(lock_pb.as_path(), mode: .Exclusive, nonblocking: true);\n" ++
+            "    let lock_a: FileLock = lock_pb.lock(mode: .Exclusive, nonblocking: false) catch return -41;\n" ++
+            "    let lock_b_res = lock_pb.lock(mode: .Exclusive, nonblocking: true);\n" ++
             "    var lock_conflict_ok = false;\n" ++
             "    match lock_b_res {{\n" ++
             "        .Err(le) => {{\n" ++
@@ -1378,14 +1384,13 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n" ++
             "    lock_a.unlock_and_close();\n\n" ++
             "    let watch_dir_pb: PathBuf = join_work(\"watched_dir\");\n" ++
-            "    create_dir_all(watch_dir_pb.as_path()) catch return -42;\n" ++
+            "    watch_dir_pb.mkdir(parents: true) catch return -42;\n" ++
             "    var watcher: FsWatcher = FsWatcher.new() catch return -43;\n" ++
             "    let watch_id = watcher.watch(watch_dir_pb.as_path(), mask: WatchMask.ALL_RECURSIVE) catch {{\n" ++
             "        watcher.close();\n" ++
             "        return -44;\n" ++
             "    }};\n" ++
-            "    write_atomic(\n" ++
-            "        watch_dir_pb.as_path().join(\"event_probe.txt\").as_path(),\n" ++
+            "    (watch_dir_pb.as_path() / \"event_probe.txt\").write_atomic(\n" ++
             "        b\"watch-payload\",\n" ++
             "        durability: .FastLocal,\n" ++
             "    ) catch {{ watcher.close(); return -45; }};\n" ++
@@ -1413,7 +1418,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    let missing_pb: PathBuf = join_work(\"missing_ring_target.cx\");\n" ++
             "    var ring_ok = false;\n" ++
             "    with context.diagnostics = ring_sink {{\n" ++
-            "        match File.open(missing_pb.as_path()) {{\n" ++
+            "        match missing_pb.open() {{\n" ++
             "            .Err(fe) => {{\n" ++
             "                let msg_txt: String = String.fmt(f\"{{fe}}\");\n" ++
             "                ring_ok = fe.kind() == .NotFound and\n" ++
@@ -1430,7 +1435,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    let foreign_sink: DiagSink = unsafe {{ (&raw non_magic_ptr).cast[DiagSink]().read() }};\n" ++
             "    var foreign_safe = false;\n" ++
             "    with context.diagnostics = foreign_sink {{\n" ++
-            "        match File.open(missing_pb.as_path()) {{\n" ++
+            "        match missing_pb.open() {{\n" ++
             "            .Err(fe2) => {{\n" ++
             "                foreign_safe = fe2.failed_path() == .None and non_magic_word == 0xCAFE_F00D_1234_5678_u64;\n" ++
             "            }},\n" ++
@@ -1442,7 +1447,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    if ring_ok and foreign_safe {{\n" ++
             "        score += 64;\n" ++
             "    }}\n\n" ++
-            "    remove_dir_all(work_root.as_path()) catch {{}};\n" ++
+            "    work_root.remove_tree(missing_ok: true) catch {{}};\n" ++
             "    return score;\n" ++
             "}}\n",
         .{tmp_root},
@@ -1544,35 +1549,28 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
         allocator,
         "use cx/env.{{\n" ++
             "    VarError,\n" ++
-            "    cache_dir,\n" ++
-            "    config_dir,\n" ++
-            "    current_dir,\n" ++
-            "    current_exe,\n" ++
-            "    data_local_dir,\n" ++
             "    get_var,\n" ++
             "    get_var_in,\n" ++
             "    get_var_os,\n" ++
-            "    home_dir,\n" ++
             "    parse_win32_cmdline_in,\n" ++
             "    process_id,\n" ++
             "    remove_var,\n" ++
             "    set_var,\n" ++
-            "    temp_dir,\n" ++
             "}};\n" ++
+            "use cx/fs.{{Path, PathBuf}};\n" ++
             "use cx/mem.Arena;\n" ++
-            "use cx/path.{{Path, PathBuf}};\n" ++
             "use cx/process.{{Command, Output, Stdio}};\n" ++
             "use cx/str.String;\n\n" ++
             "const CHILD_EXE_PATH: str = \"{s}\";\n\n" ++
             "pub fn run_gate5(): i32 {{\n" ++
             "    var score = 0;\n\n" ++
-            "    // [1] `current_dir`, `current_exe`, `get_var*` (unset vs empty `\"\"` vs `InvalidName`), & standard dirs:\n" ++
+            "    // [1] `Path.cwd`, `Path.current_exe`, `get_var*` (unset vs empty `\"\"` vs `InvalidName`), & standard dirs:\n" ++
             "    unsafe {{\n" ++
             "        remove_var(\"COREX_STD02_DEFINITELY_UNSET_VAR_991\") catch {{}};\n" ++
             "        set_var(\"COREX_STD02_EMPTY_TEST_VAR\", \"\") catch return -10;\n" ++
             "    }}\n" ++
-            "    let cwd_pb: PathBuf = current_dir() catch return -1;\n" ++
-            "    let exe_pb: PathBuf = current_exe() catch return -2;\n" ++
+            "    let cwd_pb: PathBuf = Path.cwd() catch return -1;\n" ++
+            "    let exe_pb: PathBuf = Path.current_exe() catch return -2;\n" ++
             "    var arena = Arena.new(slab_bytes: 8_192_usize);\n" ++
             "    let miss_v: String!VarError = get_var(\"COREX_STD02_DEFINITELY_UNSET_VAR_991\");\n" ++
             "    let miss_in_ok: bool = get_var_in(\n" ++
@@ -1585,11 +1583,11 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "    let bad_eq: String!VarError = get_var(\"=\");\n" ++
             "    let bad_kv: String!VarError = get_var(\"A=B\");\n" ++
             "    let bad_empty_in_ok: bool = get_var_in(&mut arena, \"\") == .Err(.InvalidName);\n" ++
-            "    let _home_opt: PathBuf? = home_dir();\n" ++
-            "    let _cache_opt: PathBuf? = cache_dir();\n" ++
-            "    let _cfg_opt: PathBuf? = config_dir();\n" ++
-            "    let _local_opt: PathBuf? = data_local_dir();\n" ++
-            "    let tmp_pb: PathBuf = temp_dir();\n" ++
+            "    let _home_opt: PathBuf? = Path.home();\n" ++
+            "    let _cache_opt: PathBuf? = Path.cache_dir();\n" ++
+            "    let _cfg_opt: PathBuf? = Path.config_dir();\n" ++
+            "    let _local_opt: PathBuf? = Path.data_local_dir();\n" ++
+            "    let tmp_pb: PathBuf = Path.temp_dir();\n" ++
             "    if not cwd_pb.is_empty() and not exe_pb.is_empty() and not tmp_pb.is_empty() and\n" ++
             "        miss_v == .Err(.NotPresent) and miss_in_ok and miss_os == .None and\n" ++
             "        (empty_v is .Ok(ev_str) and ev_str.as_str() == \"\") and empty_in_ok and\n" ++
@@ -1608,10 +1606,10 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "    ];\n" ++
             "    let parsed_argv: &[Path] = parse_win32_cmdline_in(&mut arena, &raw_cmd_u16);\n" ++
             "    if parsed_argv.len() == 4_usize and\n" ++
-            "        parsed_argv[0].as_bytes() == \"C:\\\\bin\\\\app.exe\".as_bytes() and\n" ++
-            "        parsed_argv[1].as_bytes() == \"a\\\\\\\"b\".as_bytes() and\n" ++
-            "        parsed_argv[2].as_bytes() == \"\".as_bytes() and\n" ++
-            "        parsed_argv[3].as_bytes() == \"plai\".as_bytes()\n" ++
+            "        parsed_argv[0].as_os_bytes() == \"C:\\\\bin\\\\app.exe\".as_bytes() and\n" ++
+            "        parsed_argv[1].as_os_bytes() == \"a\\\\\\\"b\".as_bytes() and\n" ++
+            "        parsed_argv[2].as_os_bytes() == \"\".as_bytes() and\n" ++
+            "        parsed_argv[3].as_os_bytes() == \"plai\".as_bytes()\n" ++
             "    {{\n" ++
             "        score += 2;\n" ++
             "    }}\n" ++
@@ -1760,7 +1758,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    SIM_OP_STDIO_RW,\n" ++
         "    SIM_UNHANDLED_SENTINEL,\n" ++
         "};\n" ++
-        "use cx/fs.File;\n" ++
+        "use cx/fs.{File, Path};\n" ++
         "use cx/io.{stdin_locked, stdout_locked};\n" ++
         "use cx/time.{Duration, Instant, SystemTime, sleep};\n\n" ++
         "@repr(C)\n" ++
@@ -1921,7 +1919,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "            if state.stdout_len != 13_usize or out_view[0..13] != \"ack:sim-input\".as_bytes() {\n" ++
         "                return 0_u64;\n" ++
         "            }\n\n" ++
-        "            var sim_f: File = File.open(\"virtual/faults.bin\") catch return 0_u64;\n" ++
+        "            var sim_f: File = Path(\"virtual/faults.bin\").open() catch return 0_u64;\n" ++
         "            var round = 0_usize;\n" ++
         "            while round < 16_usize {\n" ++
         "                match sim_f.write_all(b\"01234567\") {\n" ++
@@ -2013,11 +2011,10 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
     wasi_db.setTargetSpec(TargetSpec.WASM32_WASI);
     const wasi_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &wasi_db, &wasi_vfs_map, 1, null);
     const wasi_src =
-        "use cx/env.{current_dir, get_var};\n" ++
-        "use cx/fs.{Dir, File, load_file_thresholded};\n" ++
+        "use cx/env.get_var;\n" ++
+        "use cx/fs.{Path, PathBuf};\n" ++
         "use cx/io.{BufReader, BufWriter, ByteReader, OutBuf, SliceWriter};\n" ++
         "use cx/mem.Arena;\n" ++
-        "use cx/path.PathBuf;\n" ++
         "use cx/process.{Command, Stdio};\n" ++
         "use cx/time.{Duration, Instant, SystemTime, sleep};\n\n" ++
         "pub fn main(): i32 {\n" ++
@@ -2028,12 +2025,12 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    let _t0 = Instant.now();\n" ++
         "    let _w0 = SystemTime.now();\n" ++
         "    sleep(Duration.ZERO);\n" ++
-        "    if current_dir() is .Ok(_) {}\n" ++
+        "    if Path.cwd() is .Ok(_) {}\n" ++
         "    if get_var(\"HOME\") is .Ok(_) {}\n" ++
-        "    if File.open(pb.as_path()) is .Ok(f_open) { f_open.close(); }\n" ++
-        "    if Dir.open(\".\") is .Ok(d_open) { d_open.close(); }\n" ++
+        "    if pb.open() is .Ok(f_open) { f_open.close(); }\n" ++
+        "    if Path(\".\").open_dir() is .Ok(d_open) { d_open.close(); }\n" ++
         "    var arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
-        "    if load_file_thresholded(&mut arena, pb.as_path()) is .Ok(loaded) { loaded.close(); }\n" ++
+        "    if pb.load_thresholded(&mut arena) is .Ok(loaded) { loaded.close(); }\n" ++
         "    arena.release();\n" ++
         "    if Command.new(\"tool\").stdout(Stdio.null()).status() is .Ok(_) {}\n" ++
         "    var dst = [0_u8; 16];\n" ++
@@ -2150,8 +2147,8 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         // [B] `@no_block` violations (`E0322`) calling blocking `cx.fs`, `cx.time`, and `cx.process` APIs:
         .{
             .label = "noblock_fs_open",
-            .source = "use cx/fs.File;\n@no_block\npub fn bad_nb_fs() {\n" ++
-                "    if File.open(\"a.txt\") is .Ok(file) { file.close(); }\n}\n",
+            .source = "use cx/fs.Path;\n@no_block\npub fn bad_nb_fs() {\n" ++
+                "    if Path(\"a.txt\").open() is .Ok(file) { file.close(); }\n}\n",
             .expected = .e0322_no_block_contract_violation,
         },
         .{
@@ -2215,8 +2212,8 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         // [D] `comptime` hermeticity (`E0325` / `E0503` on host OS I/O or clocks inside `comptime`):
         .{
             .label = "comptime_hermetic_fs_open",
-            .source = "use cx/fs.File;\nconst BAD_CT_FS: i32 = comptime {\n" ++
-                "    if File.open(\"Cargo.toml\") is .Ok(file) { file.close(); }\n" ++
+            .source = "use cx/fs.Path;\nconst BAD_CT_FS: i32 = comptime {\n" ++
+                "    if Path(\"Cargo.toml\").open() is .Ok(file) { file.close(); }\n" ++
                 "    1\n};\npub fn main(): i32 { return BAD_CT_FS; }\n",
             .expected = .e0503_forbidden_comptime_operation,
             .needs_module_compile = true,
@@ -2266,7 +2263,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
     const cap_cases = [_]CapViolationCase{
         .{
             .label = "cap_deny_fs_e0324",
-            .source = "use cx/fs.File;\npub fn touch_fs() {\n    if File.open(\"x.txt\") is .Ok(file) { file.close(); }\n}\n",
+            .source = "use cx/fs.Path;\npub fn touch_fs() {\n    if Path(\"x.txt\").open() is .Ok(file) { file.close(); }\n}\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .fs = true }).asBits(),
         },
         .{
@@ -2333,15 +2330,15 @@ test "test_std02_cross_module_from_error_fserror_to_ioerror_upcast_4tier" {
     const io = std.testing.io;
 
     const upcast_src =
-        "use cx/fs.{Dir, File};\n" ++
+        "use cx/fs.Path;\n" ++
         "use cx/io.IoError;\n\n" ++
         "fn try_open_missing_file(): usize!IoError {\n" ++
-        "    let handle = File.open(\"__cx_std02_missing_from_error_probe__.bin\")?;\n" ++
+        "    let handle = Path(\"__cx_std02_missing_from_error_probe__.bin\").open()?;\n" ++
         "    handle.close();\n" ++
         "    return .Ok(1_usize);\n" ++
         "}\n\n" ++
         "fn try_open_missing_dir(): usize!IoError {\n" ++
-        "    Dir.open(\"__cx_std02_missing_from_error_dir__\")?.close();\n" ++
+        "    Path(\"__cx_std02_missing_from_error_dir__\").open_dir()?.close();\n" ++
         "    return .Ok(2_usize);\n" ++
         "}\n\n" ++
         "pub fn main(): i32 {\n" ++

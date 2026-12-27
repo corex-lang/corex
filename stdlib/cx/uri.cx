@@ -1,0 +1,1616 @@
+/# Zero-Copy `RFC 3986` URI Parser, Percent-Encoding, and `RFC 8089` / LSP 3.17 `file://` Bridge (`cx.uri`)
+/#
+/# Retires legacy `;params` URI splitting in favor of a zero-allocation `48 B` (`40 B` on `wasm32`)
+/# `RFC 3986` [Uri] view (`CVE-2025-0938` IPv6-hardened) alongside `RFC 8089` and VS Code LSP 3.17
+/# `file://` ↔ [Path] conversion (`STD-09`).
+/#
+/# Executes with zero OS syscalls and `EffectCapabilityMask == 0x0000` (`PURE`) across native and `wasm32` targets.
+
+use ./col.Vec;
+use ./io.{IoError, Writer, WriterVTable};
+
+@cfg(test)
+use ./io.SliceWriter;
+
+use ./mem.{Arena, Span16, with_scratch};
+use ./path.{ACTIVE_FLAVOR, Path, PathBuf, PathFlavor, is_valid_wtf8};
+use ./str.{String, is_valid_utf8};
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Validation and streaming errors returned by [Uri.parse], [percent_decode_in], and [Path] file-URI methods.
+@derive(Copy, Equatable, Clone, Debug, From)
+pub enum UriError {
+    /| Input is empty, exceeds `65,535` bytes, or contains ASCII whitespace or control bytes (`<= 0x20` or `0x7F`).
+    InvalidControlOrLength,
+    /| Missing or malformed `RFC 3986` §3.1 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+    InvalidScheme,
+    /| Unmatched `[` / `]` in host (`CVE-2025-0938` spoofing defense), illegal colon, or port `> 65535`.
+    InvalidAuthority,
+    /| Truncated or non-hex `%XX` escape sequence, or forbidden `%00` / `%2F` / `%5C` in `file://` URI.
+    InvalidPercentEscape,
+    /| URI scheme is not `file:`, non-local authority on POSIX, query/fragment/port/userinfo present, or invalid path.
+    InvalidFileUri,
+    /| Path is not absolute, contains interior `NUL`, or contains unencodable ill-formed surrogates for `to_file_uri`.
+    NotAbsolutePath,
+    /| Underlying [Writer] failed while streaming URI bytes.
+    @from
+    Io(IoError),
+}
+
+/| Character-set presets for `RFC 3986` percent-encoding.
+@derive(Copy, Equatable, Clone, Debug)
+pub enum PercentEncodeSet: u8 {
+    /| `RFC 3986` §2.3 unreserved characters only (`A-Z a-z 0-9 - . _ ~`; encodes `/`, `?`, `&`, `=`, `#`, ` `).
+    Component = 0,
+    /| Preserves `/` plus unreserved and `RFC 3986` §3.3 `pchar` sub-delimiters (`file://` and URL path construction).
+    PathPreservingSlashes = 1,
+    /| Preserves query-safe characters while encoding `&`, `=`, `+`, `#`, `%`, and `' '` (`+` or `%20`).
+    QueryValue = 2,
+}
+
+/| Packed flags on [Uri] recording optional subcomponent presence (`0` extra `Option` padding bytes).
+@derive(Copy, Equatable, Clone, Debug)
+pub bit_field UriFlags: u16 {
+    /| URI carries an explicit validated `scheme:`.
+    pub has_scheme: bool,
+    /| URI carries a `//authority` section (including empty `file:///`).
+    pub has_authority: bool,
+    /| Authority includes an explicit `userinfo@` prefix.
+    pub has_userinfo: bool,
+    /| Authority includes a non-empty numeric `:port` in `0..=65535`.
+    pub has_port: bool,
+    /| URI includes a `?query` component.
+    pub has_query: bool,
+    /| URI includes a `#fragment` component.
+    pub has_fragment: bool,
+    /| Host was parsed from a bracketed `[IPv6]` or `[vX.…]` `IP-literal`.
+    pub is_ipv6_host: bool,
+    /| Authority had a trailing empty `:` port separator (`http://example.com:/`).
+    pub has_empty_port_colon: bool,
+    _: 8 = 0,
+}
+
+/| Zero-copy `48 B` (`40 B` on `wasm32`) `RFC 3986` 5-component URI view borrowing directly from `raw`.
+@repr(C) @derive(Copy, Equatable, Clone, Debug)
+pub struct Uri {
+    /| Underlying borrowed UTF-8 URI or relative-reference text (`<= 65,535` bytes).
+    raw: str,
+    /| Byte span of `scheme` (excluding trailing `:`).
+    scheme_span: Span16,
+    /| Byte span of `userinfo` (excluding trailing `@`).
+    userinfo_span: Span16,
+    /| Byte span of `host` (excluding outer `[` and `]` on `IP-literal` hosts).
+    host_span: Span16,
+    /| Byte span of raw `path` (preserving `;` segment parameters per `RFC 3986` §3.3).
+    path_span: Span16,
+    /| Byte span of raw `query` (excluding leading `?`).
+    query_span: Span16,
+    /| Byte span of raw `fragment` (excluding leading `#`).
+    fragment_span: Span16,
+    /| Decoded `0..=65535` port when `flags.has_port` is `true` (`0` otherwise).
+    port_num: u16,
+    /| Optional-component presence and `IP-literal` bitflags.
+    flags: UriFlags,
+    /| Explicit 4-byte tail alignment field locking `Uri` to `48 B` on 64-bit and `40 B` on 32-bit.
+    _pad: u32 = 0_u32,
+}
+
+/| Growable `Vec[u8]` sink adapting [Path.write_file_uri] for [Path.to_file_uri].
+struct UriVecSink {
+    /| Owned byte accumulator transferred into [String] on completion.
+    buf: Vec[u8],
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Expected compile-time byte size of [Uri] on 64-bit targets (`48 B`).
+@cfg(target.ptr_width == 64)
+const EXPECTED_URI_SIZE: usize = 48_usize;
+
+/| Expected compile-time byte size of [Uri] on 32-bit (`wasm32`) targets (`40 B`).
+@cfg(target.ptr_width == 32)
+const EXPECTED_URI_SIZE: usize = 40_usize;
+
+/| Maximum `RFC 3986` input byte length addressable by `Span16` (`65,535 B`).
+const MAX_URI_BYTES: usize = 65_535_usize;
+
+// -------------------------------------- INTERNALS --------------------------------------
+// ---------------- Character & Hex Classifiers -----------------
+/| Reads `slice[idx]` without bounds-trap codegen (`0` fallback).
+fn read_u8(slice: &[u8], idx: usize, /): u8 => slice.get_copy(idx) orelse 0_u8;
+
+/| Writes `val` to `slice[idx]` without bounds-trap codegen.
+fn write_u8(slice: &mut [u8], idx: usize, val: u8, /) {
+    if slice.get_mut(idx) is .Some(slot) {
+        slot.* = val;
+    }
+}
+
+/| Slices `slice[start..end]` without bounds-trap codegen (`b""` fallback).
+fn slice_u8(slice: &[u8], start: usize, end: usize, /): &[u8] =>
+    slice.get_range(start, end) orelse b"";
+
+/| Converts lowercase ASCII `'a'..'z'` to uppercase `'A'..'Z'`.
+fn ascii_upper_byte(byte_val: u8, /): u8 =>
+    if byte_val >= b'a' and byte_val <= b'z' => byte_val -% 32_u8 else byte_val;
+
+/| Returns `true` when `byte_val` is an ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`).
+fn is_ascii_hexdig(byte_val: u8, /): bool =>
+    (byte_val >= b'0' and byte_val <= b'9')
+        or (byte_val >= b'a' and byte_val <= b'f')
+        or (byte_val >= b'A' and byte_val <= b'F');
+
+/| Decodes a single hexadecimal ASCII digit into `0..=15`, or `.None` on invalid byte.
+fn decode_hex_nibble(byte_val: u8, /): u8? {
+    if byte_val >= b'0' and byte_val <= b'9' {
+        return .Some(byte_val -% b'0');
+    } else if byte_val >= b'a' and byte_val <= b'f' {
+        return .Some(byte_val -% b'a' +% 10_u8);
+    } else if byte_val >= b'A' and byte_val <= b'F' {
+        return .Some(byte_val -% b'A' +% 10_u8);
+    }
+    return .None;
+}
+
+/| Encodes a 4-bit nibble `0..=15` as an uppercase hexadecimal ASCII byte (`0 B` `.rodata` LUT).
+fn encode_upper_hex_nibble(nib: u8, /): u8 {
+    let val = (nib & 0x0F_u8) as u32;
+    let ascii: u32 = 48_u32 +% val +% (((9_u32 -% val) >> 31_u32) *% 7_u32);
+    return ascii as% u8;
+}
+
+/| Returns `true` when `byte_val` is an `RFC 3986` §2.3 `unreserved` character (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+fn is_unreserved_byte(byte_val: u8, /): bool =>
+    (byte_val >= b'A' and byte_val <= b'Z')
+        or (byte_val >= b'a' and byte_val <= b'z')
+        or (byte_val >= b'0' and byte_val <= b'9')
+        or byte_val == b'-'
+        or byte_val == b'.'
+        or byte_val == b'_'
+        or byte_val == b'~';
+
+/| Returns `true` when `byte_val` is an `RFC 3986` §2.2 `sub-delims` character.
+fn is_sub_delim_byte(byte_val: u8, /): bool =>
+    byte_val == b'!'
+        or byte_val == b'$'
+        or byte_val == b'&'
+        or byte_val == b'\''
+        or byte_val == b'('
+        or byte_val == b')'
+        or byte_val == b'*'
+        or byte_val == b'+'
+        or byte_val == b','
+        or byte_val == b';'
+        or byte_val == b'=';
+
+/| Returns `true` when `byte_val` may be emitted unescaped under `encode_set`.
+fn is_preserved_in_encode_set(byte_val: u8, encode_set: PercentEncodeSet, /): bool {
+    if is_unreserved_byte(byte_val) {
+        return true;
+    }
+    return match encode_set {
+        .Component => false,
+        .PathPreservingSlashes => byte_val == b'/'
+            or byte_val == b':'
+            or byte_val == b'@'
+            or is_sub_delim_byte(byte_val),
+        .QueryValue => byte_val == b'/'
+            or byte_val == b'?'
+            or byte_val == b':'
+            or byte_val == b'@'
+            or byte_val == b'!'
+            or byte_val == b'$'
+            or byte_val == b'\''
+            or byte_val == b'('
+            or byte_val == b')'
+            or byte_val == b'*'
+            or byte_val == b','
+            or byte_val == b';',
+    };
+}
+
+/| Returns `true` when `byte_val` is valid at position `is_first` of an `RFC 3986` §3.1 scheme.
+fn is_valid_scheme_byte(byte_val: u8, is_first: bool, /): bool {
+    let is_alpha: bool = (byte_val >= b'a' and byte_val <= b'z')
+        or (byte_val >= b'A' and byte_val <= b'Z');
+    if is_first {
+        return is_alpha;
+    }
+    return is_alpha
+        or (byte_val >= b'0' and byte_val <= b'9')
+        or byte_val == b'+'
+        or byte_val == b'-'
+        or byte_val == b'.';
+}
+
+/| Parses a non-empty decimal port slice into `0..=65535`, failing with `.InvalidAuthority` on non-digits or overflow.
+fn parse_uri_port(port_bytes: &[u8], /): u16!UriError {
+    if port_bytes.is_empty() {
+        return .Err(.InvalidAuthority);
+    }
+    var acc = 0_u32;
+    var p_idx = 0_usize;
+    while p_idx < port_bytes.len() {
+        let byte_val: u8 = read_u8(port_bytes, p_idx);
+        if byte_val < b'0' or byte_val > b'9' {
+            return .Err(.InvalidAuthority);
+        }
+        acc = acc *% 10_u32 +% ((byte_val -% b'0') as u32);
+        if acc > 65_535_u32 {
+            return .Err(.InvalidAuthority);
+        }
+        p_idx +%= 1_usize;
+    }
+    return .Ok(acc as% u16);
+}
+
+/| Validates the interior of `[…]` as an `RFC 3986` §3.2.2 `IPv6address` or `IPvFuture` (`CVE-2025-0938` hardened).
+fn is_valid_bracketed_ip_literal(lit: &[u8], /): bool {
+    if lit.len() < 2_usize {
+        return false;
+    }
+    let first: u8 = read_u8(lit, 0_usize);
+    if first == b'v' or first == b'V' {
+        // `IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`:
+        var idx = 1_usize;
+        while idx < lit.len() and is_ascii_hexdig(read_u8(lit, idx)) {
+            idx +%= 1_usize;
+        }
+        if idx == 1_usize or idx +% 1_usize >= lit.len() or read_u8(lit, idx) != b'.' {
+            return false;
+        }
+        idx +%= 1_usize;
+        while idx < lit.len() {
+            let ch: u8 = read_u8(lit, idx);
+            if not (is_unreserved_byte(ch) or is_sub_delim_byte(ch) or ch == b':') {
+                return false;
+            }
+            idx +%= 1_usize;
+        }
+        return true;
+    }
+
+    // `IPv6address` (`RFC 3986` §3.2.2): `1..=4` hex digits per `h16`, at most one `::`, optional trailing IPv4:
+    return is_valid_rfc3986_ipv6_bytes(lit);
+}
+
+/| Validates an `RFC 3986` §3.2.2 `IPv4address` (`dec-octet "." dec-octet "." dec-octet "." dec-octet`).
+fn is_valid_rfc3986_ipv4_tail(bytes: &[u8], /): bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    var octet_count = 0_usize;
+    var cursor = 0_usize;
+    while cursor < bytes.len() {
+        if octet_count >= 4_usize {
+            return false;
+        }
+        let oct_start: usize = cursor;
+        var val = 0_u32;
+        while cursor < bytes.len() and read_u8(bytes, cursor) != b'.' {
+            let ch: u8 = read_u8(bytes, cursor);
+            if ch < b'0' or ch > b'9' {
+                return false;
+            }
+            val = (val *% 10_u32) +% ((ch -% b'0') as u32);
+            cursor +%= 1_usize;
+            if cursor -% oct_start > 3_usize {
+                return false;
+            }
+        }
+        let digits: usize = cursor -% oct_start;
+        if digits == 0_usize or val > 255_u32 {
+            return false;
+        }
+        if digits > 1_usize and read_u8(bytes, oct_start) == b'0' {
+            return false;
+        }
+        octet_count +%= 1_usize;
+        if cursor < bytes.len() {
+            if octet_count == 4_usize {
+                return false;
+            }
+            cursor +%= 1_usize;
+            if cursor == bytes.len() {
+                return false;
+            }
+        }
+    }
+    return octet_count == 4_usize;
+}
+
+/| Validates an `RFC 3986` §3.2.2 `IPv6address` byte slice (without enclosing `[` and `]`).
+fn is_valid_rfc3986_ipv6_bytes(lit: &[u8], /): bool {
+    if lit.len() < 2_usize {
+        return false;
+    }
+    var has_double_colon = false;
+    var groups = 0_usize;
+    var idx = 0_usize;
+
+    if read_u8(lit, 0_usize) == b':' {
+        if read_u8(lit, 1_usize) != b':' {
+            return false;
+        }
+        has_double_colon = true;
+        idx = 2_usize;
+        if idx == lit.len() {
+            return true;
+        }
+    }
+
+    while idx < lit.len() {
+        if groups >= 8_usize {
+            return false;
+        }
+        let seg_start: usize = idx;
+        var saw_dot = false;
+        while idx < lit.len() and read_u8(lit, idx) != b':' {
+            let ch: u8 = read_u8(lit, idx);
+            if ch == b'.' {
+                saw_dot = true;
+            } else if not is_ascii_hexdig(ch) {
+                return false;
+            }
+            idx +%= 1_usize;
+        }
+        if saw_dot {
+            if idx != lit.len() or groups > 6_usize {
+                return false;
+            }
+            if not is_valid_rfc3986_ipv4_tail(slice_u8(lit, seg_start, idx)) {
+                return false;
+            }
+            groups +%= 2_usize;
+            break;
+        }
+        let hex_len: usize = idx -% seg_start;
+        if hex_len == 0_usize or hex_len > 4_usize {
+            return false;
+        }
+        groups +%= 1_usize;
+        if idx < lit.len() {
+            idx +%= 1_usize;
+            if idx == lit.len() {
+                return false;
+            }
+            if read_u8(lit, idx) == b':' {
+                if has_double_colon {
+                    return false;
+                }
+                has_double_colon = true;
+                idx +%= 1_usize;
+                if idx == lit.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    return if has_double_colon => groups < 8_usize else groups == 8_usize;
+}
+
+/| Projects ASCII-delimited `span` onto validated UTF-8 `raw` in `O(1)`.
+@std_cap_boundary(clears: [unsafe_op])
+fn project_uri_span(raw: str, span: Span16, /): str {
+    if span.slice(raw.as_bytes()) is .Some(sub_bytes) {
+        return unsafe {
+            @str_from_utf8_unchecked(sub_bytes)
+        };
+    }
+    return "";
+}
+
+// --------------- Flavor-Parameterized `file://` ---------------
+/| Percent-decodes a `file://` path or host component into `out`, rejecting `%00`, `%2F` (`/`), `%5C` (`\`), and raw `\`.
+fn decode_file_uri_part(raw_part: &[u8], reject_slash: bool, out: &mut Vec[u8], /): unit!UriError {
+    var idx = 0_usize;
+    while idx < raw_part.len() {
+        let byte_val: u8 = read_u8(raw_part, idx);
+        if byte_val == b'\\' or (reject_slash and byte_val == b'/') {
+            return .Err(.InvalidFileUri);
+        }
+        if byte_val == b'%' {
+            if idx +% 2_usize >= raw_part.len() {
+                return .Err(.InvalidPercentEscape);
+            }
+            let hi: u8 = decode_hex_nibble(read_u8(raw_part, idx +% 1_usize))
+                orelse return .Err(.InvalidPercentEscape);
+            let lo: u8 = decode_hex_nibble(read_u8(raw_part, idx +% 2_usize))
+                orelse return .Err(.InvalidPercentEscape);
+            let decoded: u8 = (hi << 4_u8) | lo;
+            if decoded == 0_u8 or decoded == b'/' or decoded == b'\\' {
+                return .Err(.InvalidPercentEscape);
+            }
+            out.push(decoded);
+            idx +%= 3_usize;
+        } else {
+            out.push(byte_val);
+            idx +%= 1_usize;
+        }
+    }
+    return .Ok(());
+}
+
+/| Lexically normalizes decoded POSIX `/…` bytes into `out_bytes` (collapsing `//`, `.`, and `..` clamped at `/`).
+fn normalize_posix_file_bytes_into(
+    scratch: &mut Arena,
+    decoded: &[u8],
+    out_bytes: &mut Vec[u8],
+    /,
+) {
+    var segs = Vec[(usize, usize)].in_arena(scratch, 16_usize);
+    var cursor = 0_usize;
+    while cursor < decoded.len() {
+        while cursor < decoded.len() and read_u8(decoded, cursor) == b'/' {
+            cursor += 1_usize;
+        }
+        var seg_end: usize = cursor;
+        while seg_end < decoded.len() and read_u8(decoded, seg_end) != b'/' {
+            seg_end += 1_usize;
+        }
+        if seg_end > cursor {
+            let seg: &[u8] = slice_u8(decoded, cursor, seg_end);
+            if seg == b"." {
+                // Skip `.`.
+            } else if seg == b".." {
+                _ = segs.pop();
+            } else {
+                segs.push((cursor, seg_end));
+            }
+        }
+        cursor = seg_end;
+    }
+
+    if segs.is_empty() {
+        out_bytes.push(b'/');
+        return;
+    }
+
+    for span_pair in segs.as_slice() {
+        out_bytes.push(b'/');
+        for byte_val in slice_u8(decoded, span_pair.0, span_pair.1) {
+            out_bytes.push(byte_val);
+        }
+    }
+}
+
+/| Appends normalized Windows `\`-separated relative segments from `/`-delimited `tail_bytes` onto `prefix_bytes` inside `out_bytes`.
+fn append_windows_normalized_bytes_into(
+    scratch: &mut Arena,
+    prefix_bytes: &[u8],
+    always_trailing_root_when_empty: bool,
+    tail_bytes: &[u8],
+    out_bytes: &mut Vec[u8],
+    /,
+) {
+    var segs = Vec[(usize, usize)].in_arena(scratch, 16_usize);
+    var cursor = 0_usize;
+    while cursor < tail_bytes.len() {
+        while cursor < tail_bytes.len() and read_u8(tail_bytes, cursor) == b'/' {
+            cursor += 1_usize;
+        }
+        var seg_end: usize = cursor;
+        while seg_end < tail_bytes.len() and read_u8(tail_bytes, seg_end) != b'/' {
+            seg_end += 1_usize;
+        }
+        if seg_end > cursor {
+            let seg: &[u8] = slice_u8(tail_bytes, cursor, seg_end);
+            if seg == b"." {
+                // Skip `.`.
+            } else if seg == b".." {
+                _ = segs.pop();
+            } else {
+                segs.push((cursor, seg_end));
+            }
+        }
+        cursor = seg_end;
+    }
+
+    for byte_val in prefix_bytes {
+        out_bytes.push(byte_val);
+    }
+    if segs.is_empty() {
+        if always_trailing_root_when_empty {
+            out_bytes.push(b'\\');
+        }
+        return;
+    }
+    for span_pair in segs.as_slice() {
+        out_bytes.push(b'\\');
+        for byte_val in slice_u8(tail_bytes, span_pair.0, span_pair.1) {
+            out_bytes.push(byte_val);
+        }
+    }
+}
+
+/| Core `RFC 8089` / LSP 3.17 `file://` decoder writing normalized path bytes into `out_bytes` using `scratch` directly.
+fn decode_file_uri_into_vec_with_flavor(
+    scratch: &mut Arena,
+    out_bytes: &mut Vec[u8],
+    uri_text: str,
+    flavor: PathFlavor,
+    /,
+): unit!UriError {
+    let parsed: Uri = Uri.parse(uri_text)?;
+    let scheme: str = parsed.scheme() orelse return .Err(.InvalidFileUri);
+    if not scheme.equals("file", ignore_ascii_case: true) {
+        return .Err(.InvalidFileUri);
+    }
+    if parsed.flags.has_query
+        or parsed.flags.has_fragment
+        or parsed.flags.has_userinfo
+        or parsed.flags.has_port
+        or parsed.flags.has_empty_port_colon {
+        return .Err(.InvalidFileUri);
+    }
+
+    let host_raw: str = parsed.host() orelse "";
+    let is_local_host: bool = host_raw.is_empty()
+        or host_raw.equals("localhost", ignore_ascii_case: true);
+    let enc_path: &[u8] = parsed.path_raw().as_bytes();
+    if enc_path.is_empty() or read_u8(enc_path, 0_usize) != b'/' {
+        return .Err(.InvalidFileUri);
+    }
+
+    var dec_vec = Vec[u8].in_arena(scratch, enc_path.len());
+    decode_file_uri_part(enc_path, false, &mut dec_vec)?;
+    let dec_bytes: &[u8] = dec_vec.as_slice();
+
+    if flavor == .Posix {
+        if not is_local_host {
+            return .Err(.InvalidFileUri);
+        }
+        normalize_posix_file_bytes_into(scratch, dec_bytes, out_bytes);
+        return .Ok(());
+    }
+
+    // Windows WTF-8 / UTF-8 invariant check on percent-decoded URI bytes:
+    if not is_valid_wtf8(dec_bytes) or not is_valid_utf8(dec_bytes) {
+        return .Err(.InvalidPercentEscape);
+    }
+
+    // [1] Non-local authority → 2-slash UNC `file://server/share[/dir]` → `\\server\share[\dir]`:
+    if not is_local_host {
+        if parsed.flags.is_ipv6_host {
+            return .Err(.InvalidFileUri);
+        }
+        var host_vec = Vec[u8].in_arena(scratch, host_raw.len());
+        decode_file_uri_part(host_raw.as_bytes(), true, &mut host_vec)?;
+        let srv_bytes: &[u8] = host_vec.as_slice();
+        if srv_bytes.is_empty() or not is_valid_wtf8(srv_bytes) or not is_valid_utf8(srv_bytes) {
+            return .Err(.InvalidFileUri);
+        }
+        // Require non-empty first segment `share` immediately after single leading `/`:
+        if dec_bytes.len() < 2_usize or read_u8(dec_bytes, 1_usize) == b'/' {
+            return .Err(.InvalidFileUri);
+        }
+        var sh_end = 1_usize;
+        while sh_end < dec_bytes.len() and read_u8(dec_bytes, sh_end) != b'/' {
+            sh_end += 1_usize;
+        }
+        if sh_end <= 1_usize {
+            return .Err(.InvalidFileUri);
+        }
+        let sh_bytes: &[u8] = slice_u8(dec_bytes, 1_usize, sh_end);
+        if sh_bytes == b"." or sh_bytes == b".." {
+            return .Err(.InvalidFileUri);
+        }
+
+        var unc_prefix = Vec[u8].in_arena(scratch, 3_usize +% srv_bytes.len() +% sh_bytes.len());
+        unc_prefix.push(b'\\');
+        unc_prefix.push(b'\\');
+        for b_srv in srv_bytes {
+            unc_prefix.push(b_srv);
+        }
+        unc_prefix.push(b'\\');
+        for b_sh in sh_bytes {
+            unc_prefix.push(b_sh);
+        }
+        append_windows_normalized_bytes_into(
+            scratch,
+            unc_prefix.as_slice(),
+            false,
+            slice_u8(dec_bytes, sh_end, dec_bytes.len()),
+            out_bytes,
+        );
+        return .Ok(());
+    }
+
+    // [2] 4-slash UNC `file:////server/share[/dir]` (requiring non-empty `server` and `share`):
+    if dec_bytes.len() >= 2_usize
+        and read_u8(dec_bytes, 0_usize) == b'/'
+        and read_u8(dec_bytes, 1_usize) == b'/' {
+        if dec_bytes.len() < 5_usize or read_u8(dec_bytes, 2_usize) == b'/' {
+            return .Err(.InvalidFileUri);
+        }
+        var srv_end = 2_usize;
+        while srv_end < dec_bytes.len() and read_u8(dec_bytes, srv_end) != b'/' {
+            if read_u8(dec_bytes, srv_end) == b':' {
+                return .Err(.InvalidFileUri);
+            }
+            srv_end += 1_usize;
+        }
+        if srv_end <= 2_usize or srv_end +% 1_usize >= dec_bytes.len() {
+            return .Err(.InvalidFileUri);
+        }
+        let srv4: &[u8] = slice_u8(dec_bytes, 2_usize, srv_end);
+        let sh_start: usize = srv_end +% 1_usize;
+        if read_u8(dec_bytes, sh_start) == b'/' {
+            return .Err(.InvalidFileUri);
+        }
+        var sh_end: usize = sh_start;
+        while sh_end < dec_bytes.len() and read_u8(dec_bytes, sh_end) != b'/' {
+            sh_end += 1_usize;
+        }
+        if sh_end <= sh_start {
+            return .Err(.InvalidFileUri);
+        }
+        let sh4: &[u8] = slice_u8(dec_bytes, sh_start, sh_end);
+        if srv4 == b"." or srv4 == b".." or sh4 == b"." or sh4 == b".." {
+            return .Err(.InvalidFileUri);
+        }
+
+        var unc4_prefix = Vec[u8].in_arena(scratch, 3_usize +% srv4.len() +% sh4.len());
+        unc4_prefix.push(b'\\');
+        unc4_prefix.push(b'\\');
+        for b_srv in srv4 {
+            unc4_prefix.push(b_srv);
+        }
+        unc4_prefix.push(b'\\');
+        for b_sh in sh4 {
+            unc4_prefix.push(b_sh);
+        }
+        append_windows_normalized_bytes_into(
+            scratch,
+            unc4_prefix.as_slice(),
+            false,
+            slice_u8(dec_bytes, sh_end, dec_bytes.len()),
+            out_bytes,
+        );
+        return .Ok(());
+    }
+
+    // [3] DOS drive `/C:/Users/…`, `/c%3A/Users/…` (decoded `/c:/…`), or legacy `/c|/Users/…`:
+    if dec_bytes.len() >= 3_usize and read_u8(dec_bytes, 0_usize) == b'/' {
+        let drive_upper: u8 = ascii_upper_byte(read_u8(dec_bytes, 1_usize));
+        let sep_mark: u8 = read_u8(dec_bytes, 2_usize);
+        if drive_upper >= b'A' and drive_upper <= b'Z' and (sep_mark == b':' or sep_mark == b'|') {
+            if dec_bytes.len() > 3_usize and read_u8(dec_bytes, 3_usize) != b'/' {
+                return .Err(.InvalidFileUri);
+            }
+            let drive_prefix: [u8; 2] = [drive_upper, b':'];
+            append_windows_normalized_bytes_into(
+                scratch,
+                &drive_prefix,
+                true,
+                slice_u8(dec_bytes, 3_usize, dec_bytes.len()),
+                out_bytes,
+            );
+            return .Ok(());
+        }
+    }
+    return .Err(.InvalidFileUri);
+}
+
+/| Decodes an `RFC 8089` / LSP 3.17 `file://` URI into `arena` under explicit `flavor` (`.Posix` or `.Windows`).
+@std_cap_boundary(clears: [unsafe_op])
+fn from_file_uri_in_with_flavor(
+    arena: &mut Arena,
+    uri_text: str,
+    flavor: PathFlavor,
+    /,
+): Path!UriError {
+    var out_bytes = Vec[u8].in_arena(arena, uri_text.len());
+    with_scratch[unit!UriError](
+        arena.as_handle(),
+        |scratch: &mut Arena|: unit!UriError {
+            return decode_file_uri_into_vec_with_flavor(scratch, &mut out_bytes, uri_text, flavor);
+        },
+    )?;
+    let (raw_ptr, final_len, _, _) = (own out_bytes).into_raw_parts();
+    let slice_in_arena: &[u8] = unsafe {
+        @slice_from_raw_parts(raw_ptr as *u8, final_len)
+    };
+    return .Ok(Path(slice_in_arena));
+}
+
+/| Owned [PathBuf] counterpart to [from_file_uri_in_with_flavor].
+fn from_file_uri_with_flavor(uri_text: str, flavor: PathFlavor, /): PathBuf!UriError {
+    return with_scratch(|scratch: &mut Arena|: PathBuf!UriError {
+        var tmp_bytes = Vec[u8].in_arena(scratch, uri_text.len());
+        decode_file_uri_into_vec_with_flavor(scratch, &mut tmp_bytes, uri_text, flavor)?;
+        return .Ok(PathBuf.from(tmp_bytes.as_slice()));
+    });
+}
+
+/| Validates an optional `host` authority passed to [Path.write_file_uri] / [Path.to_file_uri].
+fn validate_file_uri_host(host: str, /): unit!UriError {
+    for byte_val in host.as_bytes() {
+        if byte_val <= 0x20_u8
+            or byte_val == 0x7F_u8
+            or byte_val == b'/'
+            or byte_val == b'\\'
+            or byte_val == b'?'
+            or byte_val == b'#'
+            or byte_val == b'@'
+            or byte_val == b'['
+            or byte_val == b']'
+            or byte_val == b':' {
+            return .Err(.InvalidAuthority);
+        }
+    }
+    return .Ok(());
+}
+
+/| Streams Windows path `tail` (`\` or `/` separated) as `/`-prefixed percent-encoded `RFC 8089` URI path bytes.
+@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+fn write_win_path_tail_encoded(out: &mut Writer, tail: &[u8], /): unit!IoError {
+    var cursor = 0_usize;
+    var wrote_any = false;
+    while cursor < tail.len() {
+        while cursor < tail.len()
+            and (read_u8(tail, cursor) == b'\\' or read_u8(tail, cursor) == b'/') {
+            cursor += 1_usize;
+        }
+        var seg_end: usize = cursor;
+        while seg_end < tail.len()
+            and read_u8(tail, seg_end) != b'\\'
+            and read_u8(tail, seg_end) != b'/' {
+            seg_end += 1_usize;
+        }
+        if seg_end > cursor {
+            out.write_byte(b'/')?;
+            write_percent_encoded(
+                &mut out.*,
+                slice_u8(tail, cursor, seg_end),
+                encode_set: .PathPreservingSlashes,
+            )?;
+            wrote_any = true;
+        }
+        cursor = seg_end;
+    }
+    if not wrote_any {
+        out.write_byte(b'/')?;
+    }
+    return .Ok(());
+}
+
+/| Compares two byte slices for ASCII case-insensitive equality (`A..=Z` <-> `a..=z`).
+fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    var idx = 0_usize;
+    while idx < lhs.len() {
+        let lb: u8 = read_u8(lhs, idx);
+        let rb: u8 = read_u8(rhs, idx);
+        let lf: u8 = if lb >= b'A' and lb <= b'Z' => lb | 0x20_u8 else lb;
+        let rf: u8 = if rb >= b'A' and rb <= b'Z' => rb | 0x20_u8 else rb;
+        if lf != rf {
+            return false;
+        }
+        idx +%= 1_usize;
+    }
+    return true;
+}
+
+/| Streams Windows UNC `server\share[\rest]` after `"file://"` with zero heap allocations.
+@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+fn write_win_unc_uri_body(out: &mut Writer, unc_body: &[u8], host: str, /): unit!UriError {
+    var srv_end = 0_usize;
+    while srv_end < unc_body.len()
+        and read_u8(unc_body, srv_end) != b'\\'
+        and read_u8(unc_body, srv_end) != b'/' {
+        srv_end += 1_usize;
+    }
+    if srv_end == 0_usize or srv_end +% 1_usize >= unc_body.len() {
+        return .Err(.NotAbsolutePath);
+    }
+    let srv_bytes: &[u8] = slice_u8(unc_body, 0_usize, srv_end);
+    if not host.is_empty() and not is_ascii_eq_ignore_case(host.as_bytes(), srv_bytes) {
+        return .Err(.InvalidFileUri);
+    }
+
+    let sh_start: usize = srv_end +% 1_usize;
+    if read_u8(unc_body, sh_start) == b'\\' or read_u8(unc_body, sh_start) == b'/' {
+        return .Err(.NotAbsolutePath);
+    }
+    var sh_end: usize = sh_start;
+    while sh_end < unc_body.len()
+        and read_u8(unc_body, sh_end) != b'\\'
+        and read_u8(unc_body, sh_end) != b'/' {
+        sh_end += 1_usize;
+    }
+    if sh_end <= sh_start {
+        return .Err(.NotAbsolutePath);
+    }
+    let sh_bytes: &[u8] = slice_u8(unc_body, sh_start, sh_end);
+
+    out.write_all(b"file://")?;
+    write_percent_encoded(&mut out.*, srv_bytes, encode_set: .Component)?;
+    out.write_byte(b'/')?;
+    write_percent_encoded(&mut out.*, sh_bytes, encode_set: .Component)?;
+    if sh_end < unc_body.len() {
+        let rest: &[u8] = slice_u8(unc_body, sh_end, unc_body.len());
+        var cursor = 0_usize;
+        while cursor < rest.len() {
+            while cursor < rest.len()
+                and (read_u8(rest, cursor) == b'\\' or read_u8(rest, cursor) == b'/') {
+                cursor += 1_usize;
+            }
+            var seg_end: usize = cursor;
+            while seg_end < rest.len()
+                and read_u8(rest, seg_end) != b'\\'
+                and read_u8(rest, seg_end) != b'/' {
+                seg_end += 1_usize;
+            }
+            if seg_end > cursor {
+                out.write_byte(b'/')?;
+                write_percent_encoded(
+                    &mut out.*,
+                    slice_u8(rest, cursor, seg_end),
+                    encode_set: .PathPreservingSlashes,
+                )?;
+            }
+            cursor = seg_end;
+        }
+    }
+    return .Ok(());
+}
+
+/| Strips a leading `\\?\` extended-length DOS prefix when present.
+fn strip_win_verbatim_drive_prefix(win_bytes: &[u8], /): &[u8] {
+    if win_bytes.len() >= 4_usize
+        and (read_u8(win_bytes, 0_usize) == b'\\' or read_u8(win_bytes, 0_usize) == b'/')
+        and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
+        and read_u8(win_bytes, 2_usize) == b'?'
+        and (read_u8(win_bytes, 3_usize) == b'\\' or read_u8(win_bytes, 3_usize) == b'/') {
+        return slice_u8(win_bytes, 4_usize, win_bytes.len());
+    }
+    return win_bytes;
+}
+
+/| Streams `path` as a canonical `RFC 8089` `file://` URI under explicit `flavor` with `0` heap allocations.
+@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+fn write_file_uri_with_flavor(
+    path: Path,
+    out: &mut Writer,
+    host: str,
+    flavor: PathFlavor,
+    /,
+): unit!UriError {
+    validate_file_uri_host(host)?;
+    let raw: &[u8] = path.as_os_bytes();
+    if raw.is_empty() {
+        return .Err(.NotAbsolutePath);
+    }
+    for byte_val in raw {
+        if byte_val == 0_u8 {
+            return .Err(.NotAbsolutePath);
+        }
+    }
+
+    // [1] POSIX flavor: accepts arbitrary raw non-NUL POSIX bytes starting with `/` and percent-encodes raw bytes:
+    if flavor == .Posix {
+        if read_u8(raw, 0_usize) != b'/' {
+            return .Err(.NotAbsolutePath);
+        }
+        out.write_all(b"file://")?;
+        if not host.is_empty() {
+            out.write_all(host.as_bytes())?;
+        }
+        write_percent_encoded(&mut out.*, raw, encode_set: .PathPreservingSlashes)?;
+        return .Ok(());
+    }
+
+    // [2] Windows flavor: requires valid UTF-8 (rejecting unencodable unpaired WTF-8 surrogates) + drive or UNC root:
+    if not is_valid_wtf8(raw) {
+        return .Err(.NotAbsolutePath);
+    }
+    let utf8: str = path.as_str() orelse return .Err(.NotAbsolutePath);
+    let win_bytes: &[u8] = utf8.as_bytes();
+
+    // `\\?\UNC\server\share[\rest]` extended-length UNC:
+    if win_bytes.len() >= 8_usize
+        and (read_u8(win_bytes, 0_usize) == b'\\' or read_u8(win_bytes, 0_usize) == b'/')
+        and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
+        and read_u8(win_bytes, 2_usize) == b'?'
+        and (read_u8(win_bytes, 3_usize) == b'\\' or read_u8(win_bytes, 3_usize) == b'/')
+        and ascii_upper_byte(read_u8(win_bytes, 4_usize)) == b'U'
+        and ascii_upper_byte(read_u8(win_bytes, 5_usize)) == b'N'
+        and ascii_upper_byte(read_u8(win_bytes, 6_usize)) == b'C'
+        and (read_u8(win_bytes, 7_usize) == b'\\' or read_u8(win_bytes, 7_usize) == b'/') {
+        return write_win_unc_uri_body(out, slice_u8(win_bytes, 8_usize, win_bytes.len()), host);
+    }
+
+    // Reject `\\.\` Win32 device namespace paths (`\\.\PIPE\…`):
+    if win_bytes.len() >= 4_usize
+        and (read_u8(win_bytes, 0_usize) == b'\\' or read_u8(win_bytes, 0_usize) == b'/')
+        and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
+        and read_u8(win_bytes, 2_usize) == b'.'
+        and (read_u8(win_bytes, 3_usize) == b'\\' or read_u8(win_bytes, 3_usize) == b'/') {
+        return .Err(.NotAbsolutePath);
+    }
+
+    // Standard UNC `\\server\share[\rest]` (excluding `\\?\`):
+    if win_bytes.len() >= 5_usize
+        and (read_u8(win_bytes, 0_usize) == b'\\' or read_u8(win_bytes, 0_usize) == b'/')
+        and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
+        and read_u8(win_bytes, 2_usize) != b'?'
+        and read_u8(win_bytes, 2_usize) != b'\\'
+        and read_u8(win_bytes, 2_usize) != b'/' {
+        return write_win_unc_uri_body(out, slice_u8(win_bytes, 2_usize, win_bytes.len()), host);
+    }
+
+    let clean: &[u8] = strip_win_verbatim_drive_prefix(win_bytes);
+
+    if clean.len() >= 3_usize {
+        let drive_upper: u8 = ascii_upper_byte(read_u8(clean, 0_usize));
+        let sep_after_colon: u8 = read_u8(clean, 2_usize);
+        if drive_upper >= b'A'
+            and drive_upper <= b'Z'
+            and read_u8(clean, 1_usize) == b':'
+            and (sep_after_colon == b'\\' or sep_after_colon == b'/') {
+            out.write_all(b"file://")?;
+            if not host.is_empty() {
+                out.write_all(host.as_bytes())?;
+            }
+            out.write_byte(b'/')?;
+            out.write_byte(drive_upper)?;
+            out.write_byte(b':')?;
+            write_win_path_tail_encoded(&mut out.*, slice_u8(clean, 2_usize, clean.len()))?;
+            return .Ok(());
+        }
+    }
+    return .Err(.NotAbsolutePath);
+}
+
+/| `WriterVTable.write` callback appending streamed URI bytes into `UriVecSink`.
+@std_cap_boundary(clears: [unsafe_op])
+fn uri_vec_write_cb(ctx: *mut opaque, buf: &[u8]): usize!IoError {
+    let sink_ptr = ctx.cast[UriVecSink]();
+    if sink_ptr.is_null() {
+        return .Ok(buf.len());
+    }
+    if buf.is_empty() {
+        return .Ok(0_usize);
+    }
+    let sink: &mut UriVecSink = unsafe {
+        &mut sink_ptr.*
+    };
+    sink.buf.try_reserve(buf.len()) catch {
+        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
+    };
+    for byte_val in buf {
+        sink.buf.push(byte_val);
+    }
+    return .Ok(buf.len());
+}
+
+/| Formats `path` into an owned `RFC 8089` `file://` [String] under explicit `flavor`.
+@std_cap_boundary(clears: [unsafe_op])
+fn to_file_uri_with_flavor(path: Path, host: str, flavor: PathFlavor, /): String!UriError {
+    var sink = UriVecSink {
+        buf: Vec[u8].with_capacity(path.len() +% 16_usize),
+    };
+    let vtable = WriterVTable {
+        write: uri_vec_write_cb,
+        write_vectored: .None,
+        flush: .None,
+    };
+    var writer: Writer = unsafe {
+        Writer.from_raw((&raw mut sink) as *mut opaque, &raw vtable)
+    };
+    write_file_uri_with_flavor(path, &mut writer, host, flavor)?;
+    return .Ok(
+        String.from_utf8(own sink.buf) catch {
+            return .Err(.NotAbsolutePath);
+        },
+    );
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl TrivialDrop for UriError {}
+
+impl TrivialDrop for PercentEncodeSet {}
+
+impl TrivialDrop for UriFlags {}
+
+impl TrivialDrop for Uri {}
+
+// --------------------- Zero-Copy RFC 3986 ---------------------
+impl Uri {
+    /| Parses and validates an `RFC 3986` URI or relative reference in zero heap allocations.
+    /|
+    /| : raw: Borrowed UTF-8 URI or relative-reference text (`1..=65535` bytes).
+    /| => Validated zero-copy [Uri] view borrowing directly from `raw`.
+    /| ! InvalidControlOrLength: `raw` is empty, exceeds `65,535` bytes, or contains bytes `<= 0x20` or `0x7F`.
+    /| ! InvalidScheme: Leading `:` is empty or contains non-scheme characters before `/`, `?`, or `#`.
+    /| ! InvalidAuthority: Malformed `[IPv6]`/`[IPvFuture]` literal, illegal `[`/`]`/`:`/`@`, or port `> 65535`.
+    @no_alloc @no_panic
+    pub fn parse(raw: str, /): Uri!UriError {
+        let bytes: &[u8] = raw.as_bytes();
+        if bytes.is_empty() or bytes.len() > MAX_URI_BYTES {
+            return .Err(.InvalidControlOrLength);
+        }
+        var chk_idx = 0_usize;
+        while chk_idx < bytes.len() {
+            let byte_val: u8 = read_u8(bytes, chk_idx);
+            if byte_val <= 0x20_u8 or byte_val == 0x7F_u8 {
+                return .Err(.InvalidControlOrLength);
+            }
+            chk_idx +%= 1_usize;
+        }
+
+        var flags = UriFlags {
+            has_scheme: false,
+            has_authority: false,
+            has_userinfo: false,
+            has_port: false,
+            has_query: false,
+            has_fragment: false,
+            is_ipv6_host: false,
+            has_empty_port_colon: false,
+        };
+        var scheme_span: Span16 = Span16.EMPTY;
+        var userinfo_span: Span16 = Span16.EMPTY;
+        var host_span: Span16 = Span16.EMPTY;
+        var query_span: Span16 = Span16.EMPTY;
+        var fragment_span: Span16 = Span16.EMPTY;
+        var port_num = 0_u16;
+        var cursor = 0_usize;
+
+        // [1] Optional `scheme:` (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"` before `/`, `?`, `#`):
+        var colon_pos: usize? = .None;
+        var scan = 0_usize;
+        while scan < bytes.len() {
+            let ch: u8 = read_u8(bytes, scan);
+            if ch == b':' {
+                colon_pos = .Some(scan);
+                break;
+            }
+            if ch == b'/' or ch == b'?' or ch == b'#' {
+                break;
+            }
+            scan +%= 1_usize;
+        }
+        if colon_pos is .Some(c_idx) {
+            if c_idx == 0_usize {
+                return .Err(.InvalidScheme);
+            }
+            var s_i = 0_usize;
+            while s_i < c_idx {
+                if not is_valid_scheme_byte(read_u8(bytes, s_i), s_i == 0_usize) {
+                    return .Err(.InvalidScheme);
+                }
+                s_i +%= 1_usize;
+            }
+            flags.has_scheme = true;
+            scheme_span = Span16 {
+                off: 0_u16,
+                len: c_idx as% u16,
+            };
+            cursor = c_idx +% 1_usize;
+        }
+
+        // [2] Peel `#fragment` and `?query` from right bound (`RFC 3986` §3.4–3.5):
+        var hier_end: usize = bytes.len();
+        var frag_scan: usize = cursor;
+        while frag_scan < hier_end {
+            if read_u8(bytes, frag_scan) == b'#' {
+                flags.has_fragment = true;
+                let frag_start: usize = frag_scan +% 1_usize;
+                fragment_span = Span16 {
+                    off: frag_start as% u16,
+                    len: (bytes.len() -% frag_start) as% u16,
+                };
+                hier_end = frag_scan;
+                break;
+            }
+            frag_scan +%= 1_usize;
+        }
+
+        var query_scan: usize = cursor;
+        while query_scan < hier_end {
+            if read_u8(bytes, query_scan) == b'?' {
+                flags.has_query = true;
+                let q_start: usize = query_scan +% 1_usize;
+                query_span = Span16 {
+                    off: q_start as% u16,
+                    len: (hier_end -% q_start) as% u16,
+                };
+                hier_end = query_scan;
+                break;
+            }
+            query_scan +%= 1_usize;
+        }
+
+        // [3] Optional `//authority` (`[userinfo "@"] host [":" port]`, `CVE-2025-0938` hardened):
+        if cursor +% 2_usize <= hier_end
+            and read_u8(bytes, cursor) == b'/'
+            and read_u8(bytes, cursor +% 1_usize) == b'/' {
+            flags.has_authority = true;
+            cursor +%= 2_usize;
+            var auth_end: usize = cursor;
+            while auth_end < hier_end and read_u8(bytes, auth_end) != b'/' {
+                auth_end +%= 1_usize;
+            }
+
+            var host_start: usize = cursor;
+            var at_scan: usize = cursor;
+            while at_scan < auth_end {
+                if read_u8(bytes, at_scan) == b'@' {
+                    flags.has_userinfo = true;
+                    userinfo_span = Span16 {
+                        off: cursor as% u16,
+                        len: (at_scan -% cursor) as% u16,
+                    };
+                    var u_i: usize = cursor;
+                    while u_i < at_scan {
+                        let u_ch: u8 = read_u8(bytes, u_i);
+                        if u_ch == b'[' or u_ch == b']' {
+                            return .Err(.InvalidAuthority);
+                        }
+                        u_i +%= 1_usize;
+                    }
+                    host_start = at_scan +% 1_usize;
+                    break;
+                }
+                at_scan +%= 1_usize;
+            }
+
+            // Reject duplicate `@` anywhere inside `host_start..auth_end`:
+            var extra_at: usize = host_start;
+            while extra_at < auth_end {
+                if read_u8(bytes, extra_at) == b'@' {
+                    return .Err(.InvalidAuthority);
+                }
+                extra_at +%= 1_usize;
+            }
+
+            if host_start < auth_end and read_u8(bytes, host_start) == b'[' {
+                var close_opt: usize? = .None;
+                var b_scan: usize = host_start +% 1_usize;
+                while b_scan < auth_end {
+                    let b_ch: u8 = read_u8(bytes, b_scan);
+                    if b_ch == b'[' {
+                        return .Err(.InvalidAuthority);
+                    }
+                    if b_ch == b']' {
+                        close_opt = .Some(b_scan);
+                        break;
+                    }
+                    b_scan +%= 1_usize;
+                }
+                let close_idx: usize = close_opt orelse return .Err(.InvalidAuthority);
+                let inner_start: usize = host_start +% 1_usize;
+                if inner_start >= close_idx or close_idx > bytes.len() {
+                    return .Err(.InvalidAuthority);
+                }
+                if not is_valid_bracketed_ip_literal(slice_u8(bytes, inner_start, close_idx)) {
+                    return .Err(.InvalidAuthority);
+                }
+                flags.is_ipv6_host = true;
+                host_span = Span16 {
+                    off: inner_start as% u16,
+                    len: (close_idx -% inner_start) as% u16,
+                };
+                if close_idx +% 1_usize < auth_end {
+                    if read_u8(bytes, close_idx +% 1_usize) != b':' {
+                        return .Err(.InvalidAuthority);
+                    }
+                    let port_start: usize = close_idx +% 2_usize;
+                    if port_start == auth_end {
+                        flags.has_empty_port_colon = true;
+                    } else if port_start < auth_end {
+                        port_num = parse_uri_port(slice_u8(bytes, port_start, auth_end))?;
+                        flags.has_port = true;
+                    }
+                }
+            } else {
+                var host_end: usize = auth_end;
+                var p_scan: usize = host_start;
+                while p_scan < auth_end {
+                    if read_u8(bytes, p_scan) == b':' {
+                        host_end = p_scan;
+                        break;
+                    }
+                    p_scan +%= 1_usize;
+                }
+                var h_i: usize = host_start;
+                while h_i < host_end {
+                    let h_ch: u8 = read_u8(bytes, h_i);
+                    if h_ch == b'[' or h_ch == b']' or h_ch == b':' {
+                        return .Err(.InvalidAuthority);
+                    }
+                    h_i +%= 1_usize;
+                }
+                if host_end < auth_end {
+                    let port_start: usize = host_end +% 1_usize;
+                    if port_start == auth_end {
+                        flags.has_empty_port_colon = true;
+                    } else if port_start < auth_end {
+                        port_num = parse_uri_port(slice_u8(bytes, port_start, auth_end))?;
+                        flags.has_port = true;
+                    }
+                }
+                host_span = Span16 {
+                    off: host_start as% u16,
+                    len: (host_end -% host_start) as% u16,
+                };
+            }
+            cursor = auth_end;
+        }
+
+        let path_span = Span16 {
+            off: cursor as% u16,
+            len: (hier_end -% cursor) as% u16,
+        };
+        return .Ok(
+            Uri {
+                raw,
+                scheme_span,
+                userinfo_span,
+                host_span,
+                path_span,
+                query_span,
+                fragment_span,
+                port_num,
+                flags,
+                _pad: 0_u32,
+            },
+        );
+    }
+
+    /| Returns the full underlying borrowed URI string.
+    @no_alloc @no_panic @must_use
+    pub fn as_str(&self): str => self.raw;
+
+    /| Returns the raw scheme slice (`"https"`, `"file"`, or `.None` for relative references).
+    @no_alloc @no_panic @must_use
+    pub fn scheme(&self): str? {
+        if not self.flags.has_scheme {
+            return .None;
+        }
+        return .Some(project_uri_span(self.raw, self.scheme_span));
+    }
+
+    /| Returns the host slice (strips outer `[` and `]` on IPv6 literals; `.Some("")` on `file:///`).
+    @no_alloc @no_panic @must_use
+    pub fn host(&self): str? {
+        if not self.flags.has_authority {
+            return .None;
+        }
+        return .Some(project_uri_span(self.raw, self.host_span));
+    }
+
+    /| Returns the validated `0..=65535` port number when explicitly present.
+    @no_alloc @no_panic @must_use
+    pub fn port(&self): u16? => if self.flags.has_port => .Some(self.port_num) else .None;
+
+    /| Returns the `userinfo` subcomponent before `@` when present (`RFC 3986` §3.2.1).
+    @no_alloc @no_panic @must_use
+    pub fn userinfo(&self): str? {
+        if not self.flags.has_userinfo {
+            return .None;
+        }
+        return .Some(project_uri_span(self.raw, self.userinfo_span));
+    }
+
+    /| Returns the raw (un-decoded) path component (`""` when empty; preserves `;` segment parameters).
+    @no_alloc @no_panic @must_use
+    pub fn path_raw(&self): str => project_uri_span(self.raw, self.path_span);
+
+    /| Returns the raw query string after `?` (`.None` when `?` is absent).
+    @no_alloc @no_panic @must_use
+    pub fn query_raw(&self): str? {
+        if not self.flags.has_query {
+            return .None;
+        }
+        return .Some(project_uri_span(self.raw, self.query_span));
+    }
+
+    /| Returns the raw fragment after `#` (`.None` when `#` is absent).
+    @no_alloc @no_panic @must_use
+    pub fn fragment_raw(&self): str? {
+        if not self.flags.has_fragment {
+            return .None;
+        }
+        return .Some(project_uri_span(self.raw, self.fragment_span));
+    }
+}
+
+// ---------------------- Percent-Encoding ----------------------
+/| Streams `RFC 3986` percent-encoded `input` directly to `out` with zero heap allocations.
+@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+pub fn write_percent_encoded(
+    out: &mut Writer,
+    input: &[u8],
+    /,
+    *,
+    encode_set: PercentEncodeSet = .Component,
+    space_as_plus: bool = false,
+): unit!IoError {
+    var run_start = 0_usize;
+    var idx = 0_usize;
+    while idx < input.len() {
+        let byte_val: u8 = read_u8(input, idx);
+        if is_preserved_in_encode_set(byte_val, encode_set)
+            and not (space_as_plus and byte_val == b'+') {
+            idx += 1_usize;
+            continue;
+        }
+        if idx > run_start {
+            out.write_all(slice_u8(input, run_start, idx))?;
+        }
+        if byte_val == b' ' and space_as_plus {
+            out.write_byte(b'+')?;
+        } else {
+            let esc: [u8; 3] = [
+                b'%',
+                encode_upper_hex_nibble(byte_val >> 4_u8),
+                encode_upper_hex_nibble(byte_val & 0x0F_u8),
+            ];
+            out.write_all(&esc)?;
+        }
+        idx += 1_usize;
+        run_start = idx;
+    }
+    if idx > run_start {
+        out.write_all(slice_u8(input, run_start, idx))?;
+    }
+    return .Ok(());
+}
+
+/| Decodes `%XX` escapes into `arena` (`0`-allocation borrow fast path when `encoded` needs no decoding).
+pub fn percent_decode_in(
+    arena: &mut Arena,
+    encoded: str,
+    /,
+    *,
+    plus_as_space: bool = false,
+    reject_nul: bool = true,
+): (&[u8])!UriError {
+    let raw: &[u8] = encoded.as_bytes();
+    var pct_count = 0_usize;
+    var needs_alloc = false;
+    var idx = 0_usize;
+
+    // [1] Pre-validate `%XX` escapes and NULs before touching `arena` (`0` bytes bumped on error or fast path):
+    while idx < raw.len() {
+        let ch: u8 = read_u8(raw, idx);
+        if reject_nul and ch == 0_u8 {
+            return .Err(.InvalidPercentEscape);
+        }
+        if ch == b'%' {
+            if idx +% 2_usize >= raw.len() {
+                return .Err(.InvalidPercentEscape);
+            }
+            let hi: u8 = decode_hex_nibble(read_u8(raw, idx +% 1_usize))
+                orelse return .Err(.InvalidPercentEscape);
+            let lo: u8 = decode_hex_nibble(read_u8(raw, idx +% 2_usize))
+                orelse return .Err(.InvalidPercentEscape);
+            let val: u8 = (hi << 4_u8) | lo;
+            if reject_nul and val == 0_u8 {
+                return .Err(.InvalidPercentEscape);
+            }
+            pct_count += 1_usize;
+            needs_alloc = true;
+            idx +%= 3_usize;
+        } else {
+            if plus_as_space and ch == b'+' {
+                needs_alloc = true;
+            }
+            idx += 1_usize;
+        }
+    }
+
+    if not needs_alloc {
+        return .Ok(raw);
+    }
+
+    // [2] Single exact-sized bump allocation in `arena`:
+    let out_len: usize = raw.len() -% (2_usize *% pct_count);
+    let dst: &mut [u8] = arena.alloc_slice[u8](out_len, zeroed: false);
+    var r_i = 0_usize;
+    var w_i = 0_usize;
+    while r_i < raw.len() {
+        let ch: u8 = read_u8(raw, r_i);
+        if ch == b'%' {
+            let hi: u8 = decode_hex_nibble(read_u8(raw, r_i +% 1_usize)) orelse 0_u8;
+            let lo: u8 = decode_hex_nibble(read_u8(raw, r_i +% 2_usize)) orelse 0_u8;
+            write_u8(dst, w_i, (hi << 4_u8) | lo);
+            r_i +%= 3_usize;
+            w_i +%= 1_usize;
+        } else {
+            write_u8(dst, w_i, if plus_as_space and ch == b'+' => b' ' else ch);
+            r_i +%= 1_usize;
+            w_i +%= 1_usize;
+        }
+    }
+    return .Ok(dst);
+}
+
+// ----------- `RFC 8089` & LSP 3.17 `file://` Bridge -----------
+impl Path {
+    /| Decodes an `RFC 8089` / LSP 3.17 `file://` URI into an OS [PathBuf] (`c%3A`, `localhost`, and Win32 UNC safe).
+    pub fn from_file_uri(uri_text: str, /): PathBuf!UriError =>
+        from_file_uri_with_flavor(uri_text, ACTIVE_FLAVOR);
+
+    /| Arena-backed counterpart to [Path.from_file_uri].
+    pub fn from_file_uri_in(arena: &mut Arena, uri_text: str, /): Path!UriError =>
+        from_file_uri_in_with_flavor(arena, uri_text, ACTIVE_FLAVOR);
+
+    /| Streams `self` as a canonical `RFC 8089` `file://` URI into `out` (`0` heap allocs; used by `OSC 7` / `OSC 8`).
+    @std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+    pub fn write_file_uri(self, out: &mut Writer, /, *, host: str = ""): unit!UriError =>
+        write_file_uri_with_flavor(self, out, host, ACTIVE_FLAVOR);
+
+    /| Formats absolute `self` into an owned `RFC 8089` `file://` URI [String].
+    pub fn to_file_uri(self, *, host: str = ""): String!UriError =>
+        to_file_uri_with_flavor(self, host, ACTIVE_FLAVOR);
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        @size_of[PercentEncodeSet]() == 1_usize and @align_of[PercentEncodeSet]() == 1_usize,
+    );
+    @compile_assert(@size_of[UriFlags]() == 2_usize and @align_of[UriFlags]() == 2_usize);
+    @compile_assert(@size_of[Uri]() == EXPECTED_URI_SIZE);
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+test "Uri.parse RFC 3986 components, relative refs, `;` params, and CVE-2025-0938 bracket hardening" {
+    // [1] Full 5-component URI with `;` path segment parameters preserved (`cpython#144148` fix):
+    let parsed = Uri.parse(
+        "https://user:pass@Example.COM:8443/v1/items;type=cx;ver=1/list?q=a+b&k=2#top",
+    )
+        catch unreachable;
+    assert(parsed.as_str().starts_with("https://"));
+    assert(parsed.scheme() == .Some("https"));
+    assert(parsed.userinfo() == .Some("user:pass"));
+    assert(parsed.host() == .Some("Example.COM"));
+    assert(parsed.port() == .Some(8443_u16));
+    assert(parsed.path_raw() == "/v1/items;type=cx;ver=1/list");
+    assert(parsed.query_raw() == .Some("q=a+b&k=2"));
+    assert(parsed.fragment_raw() == .Some("top"));
+
+    // [2] Bracketed IPv6 & IPvFuture, empty authority `file:///`, empty port `:`, and relative references:
+    let ipv6_uri = Uri.parse("http://[2001:db8::1]:8080/index") catch unreachable;
+    assert(ipv6_uri.flags.is_ipv6_host);
+    assert(ipv6_uri.host() == .Some("2001:db8::1"));
+    assert(ipv6_uri.port() == .Some(8080_u16));
+
+    let ipvf_uri = Uri.parse("http://[v1.fe80::a+en0]:9000/") catch unreachable;
+    assert(ipvf_uri.flags.is_ipv6_host);
+    assert(ipvf_uri.host() == .Some("v1.fe80::a+en0"));
+    assert(ipvf_uri.port() == .Some(9000_u16));
+
+    let empty_auth = Uri.parse("file:///usr/bin/corex") catch unreachable;
+    assert(empty_auth.scheme() == .Some("file"));
+    assert(empty_auth.host() == .Some(""));
+    assert(empty_auth.path_raw() == "/usr/bin/corex");
+
+    let empty_port = Uri.parse("http://example.com:/health") catch unreachable;
+    assert(empty_port.host() == .Some("example.com"));
+    assert(empty_port.port() == .None);
+    assert(empty_port.flags.has_empty_port_colon);
+
+    let rel_ref = Uri.parse("../sub/mod.cx?lint=strict#L42") catch unreachable;
+    assert(rel_ref.scheme() == .None);
+    assert(rel_ref.host() == .None);
+    assert(rel_ref.path_raw() == "../sub/mod.cx");
+    assert(rel_ref.query_raw() == .Some("lint=strict"));
+    assert(rel_ref.fragment_raw() == .Some("L42"));
+
+    // [3] `CVE-2025-0938` spoofing, unmatched brackets, unbracketed colons, controls, and port overflow rejections:
+    assert(Uri.parse("") == .Err(.InvalidControlOrLength));
+    assert(Uri.parse("https://example.com/has space") == .Err(.InvalidControlOrLength));
+    assert(Uri.parse("https://example.com/\x7f") == .Err(.InvalidControlOrLength));
+    assert(Uri.parse("://missing-scheme") == .Err(.InvalidScheme));
+    assert(Uri.parse("1bad://host") == .Err(.InvalidScheme));
+    assert(Uri.parse("http://[evil.com]/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://[::1/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://::1:8080/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://evil]host.com/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://[spoof]@good.com/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://a@b@good.com/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://[::1]extra/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://example.com:65536/") == .Err(.InvalidAuthority));
+    assert(Uri.parse("http://example.com:abc/") == .Err(.InvalidAuthority));
+}
+
+test "percent_decode_in zero-alloc borrow fast path, write_percent_encoded sets, and cross-OS file:// codecs" {
+    var arena = Arena.new();
+    defer arena.release();
+
+    // [1] `percent_decode_in` 0-alloc borrow fast path + `write_percent_encoded` sets:
+    let clean_str = "corex_v1.0-alpha~ok";
+    let borrowed = percent_decode_in(&mut arena, clean_str) catch b"";
+    assert(borrowed.as_ptr() == clean_str.as_ptr());
+
+    let decoded_q = percent_decode_in(&mut arena, "hello+world%21", plus_as_space: true) catch b"";
+    assert(decoded_q == b"hello world!");
+    assert(percent_decode_in(&mut arena, "bad%00nul") == .Err(.InvalidPercentEscape));
+    assert(percent_decode_in(&mut arena, "trunc%2") == .Err(.InvalidPercentEscape));
+
+    var enc_buf: [u8; 64] = [0_u8; 64];
+    var sw = SliceWriter.new(&mut enc_buf);
+    var sw_writer: Writer = sw.as_writer();
+    write_percent_encoded(&mut sw_writer, b"a b/c?d=1") catch unreachable;
+    assert(sw.written() == b"a%20b%2Fc%3Fd%3D1");
+
+    var plus_buf: [u8; 64] = [0_u8; 64];
+    var plus_sw = SliceWriter.new(&mut plus_buf);
+    var plus_writer: Writer = plus_sw.as_writer();
+    write_percent_encoded(
+        &mut plus_writer,
+        b"a+b c/d",
+        encode_set: .PathPreservingSlashes,
+        space_as_plus: true,
+    ) catch unreachable;
+    assert(plus_sw.written() == b"a%2Bb+c/d");
+    assert((percent_decode_in(&mut arena, "a%2Bb+c/d", plus_as_space: true) catch b"") == b"a+b c/d");
+
+    // [2] Cross-OS Windows `file://` decoding & encoding (executed on EVERY host OS!):
+    let win_vscode = from_file_uri_with_flavor("file:///c%3A/Users/foo%20bar/main.cx", .Windows)
+        catch unreachable;
+    assert(win_vscode.as_os_bytes() == b"C:\\Users\\foo bar\\main.cx");
+    assert(
+        (to_file_uri_with_flavor(win_vscode.as_path(), "", .Windows) catch unreachable).as_str()
+            == "file:///C:/Users/foo%20bar/main.cx",
+    );
+
+    let win_std = from_file_uri_with_flavor("file:///C:/Users", .Windows) catch unreachable;
+    assert(win_std.as_os_bytes() == b"C:\\Users");
+
+    let win_pipe = from_file_uri_with_flavor("file:///c|/Users", .Windows) catch unreachable;
+    assert(win_pipe.as_os_bytes() == b"C:\\Users");
+
+    let win_local = from_file_uri_with_flavor("file://localhost/C:/Users", .Windows)
+        catch unreachable;
+    assert(win_local.as_os_bytes() == b"C:\\Users");
+
+    let win_unc2 = from_file_uri_with_flavor("file://server/share/dir", .Windows) catch unreachable;
+    assert(win_unc2.as_os_bytes() == b"\\\\server\\share\\dir");
+    assert(
+        (to_file_uri_with_flavor(win_unc2.as_path(), "", .Windows) catch unreachable).as_str()
+            == "file://server/share/dir",
+    );
+
+    let win_unc4 = from_file_uri_with_flavor("file:////server/share/dir", .Windows)
+        catch unreachable;
+    assert(win_unc4.as_os_bytes() == b"\\\\server\\share\\dir");
+
+    assert(from_file_uri_with_flavor("file://server/", .Windows) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:////server/", .Windows) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:////", .Windows) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:///C:relative", .Windows) == .Err(.InvalidFileUri));
+
+    // [3] Cross-OS POSIX `file://` decoding, raw non-UTF-8 byte percent-encoding, and security smuggling rejections:
+    let posix_p = from_file_uri_with_flavor("file:///usr/local/bin/corex%20lsp", .Posix)
+        catch unreachable;
+    assert(posix_p.as_os_bytes() == b"/usr/local/bin/corex lsp");
+
+    let raw_posix = Path(b"/tmp/raw\xff/a b");
+    assert(raw_posix.len() == 13_usize);
+    let raw_posix_uri = to_file_uri_with_flavor(raw_posix, "", .Posix) catch unreachable;
+    assert(raw_posix_uri.as_str() == "file:///tmp/raw%FF/a%20b");
+    let roundtrip_posix = from_file_uri_with_flavor(raw_posix_uri.as_str(), .Posix)
+        catch unreachable;
+    assert(roundtrip_posix.as_os_bytes() == b"/tmp/raw\xff/a b");
+
+    assert(from_file_uri_with_flavor("https://example.com/a", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file://remotesrv/etc/passwd", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:///tmp/a?query=1", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:///tmp/a#frag", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file://localhost:80/tmp/a", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file://localhost:/tmp/a", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file://user@localhost/tmp/a", .Posix) == .Err(.InvalidFileUri));
+    assert(from_file_uri_with_flavor("file:///tmp/a%00b", .Posix) == .Err(.InvalidPercentEscape));
+    assert(from_file_uri_with_flavor("file:///tmp/a%2Fb", .Posix) == .Err(.InvalidPercentEscape));
+    assert(from_file_uri_with_flavor("file:///tmp/a%5Cb", .Posix) == .Err(.InvalidPercentEscape));
+    assert(to_file_uri_with_flavor(Path("relative/path"), "", .Posix) == .Err(.NotAbsolutePath));
+    assert(to_file_uri_with_flavor(Path("relative\\path"), "", .Windows) == .Err(.NotAbsolutePath));
+}

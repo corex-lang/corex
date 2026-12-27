@@ -273,7 +273,7 @@ const MAX_PRETTY_SIGNATURE_ROWS: usize = 128;
 const MAX_SEARCH_RESULTS: usize = 40;
 
 /// Schema domain tag mixed into the stdlib `.cxd` `BLAKE3` cache key.
-const STDLIB_CXD_CACHE_DOMAIN: []const u8 = "corex.stdlib.cxd.v6.2026";
+const STDLIB_CXD_CACHE_DOMAIN: []const u8 = "corex.stdlib.cxd.v7.2026";
 
 /// Canonical `corex doc` flag table sorted alphabetically by `long_flag`.
 pub const DOC_FLAGS = [_]DocFlagDescriptor{
@@ -379,6 +379,8 @@ const KNOWN_STD_MODULE_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "cx/crypto/tls_sig", {} },
     .{ "cx/crypto/wyhash", {} },
     .{ "cx/crypto/x25519", {} },
+    .{ "cx/diff", {} },
+    .{ "cx/encoding", {} },
     .{ "cx/env", {} },
     .{ "cx/ffi", {} },
     .{ "cx/fs", {} },
@@ -403,17 +405,21 @@ const KNOWN_STD_MODULE_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "cx/test/fuzz", {} },
     .{ "cx/test/sim", {} },
     .{ "cx/time", {} },
+    .{ "cx/uri", {} },
 });
 
 /// $O(1)$ map from well-known stdlib error type short names to canonical FQNs for cross-module `T!E` resolution.
 const WELL_KNOWN_STD_ERROR_MAP = std.StaticStringMap([]const u8).initComptime(.{
     .{ "AllocError", "cx/mem.AllocError" },
+    .{ "Base64Error", "cx/encoding.Base64Error" },
     .{ "CliError", "cx/cli.CliError" },
     .{ "CryptoError", "cx/crypto.CryptoError" },
     .{ "EnvError", "cx/env.EnvError" },
     .{ "FmtError", "cx.FmtError" },
     .{ "FsError", "cx/fs.FsError" },
+    .{ "GlobError", "cx/path.GlobError" },
     .{ "HexColorError", "cx/color.HexColorError" },
+    .{ "HexError", "cx/encoding.HexError" },
     .{ "HttpError", "cx/http.HttpError" },
     .{ "IoError", "cx/io.IoError" },
     .{ "IoErrorKind", "cx/io.IoErrorKind" },
@@ -428,6 +434,7 @@ const WELL_KNOWN_STD_ERROR_MAP = std.StaticStringMap([]const u8).initComptime(.{
     .{ "TimeParseError", "cx/time.TimeParseError" },
     .{ "TimeoutError", "cx/async.TimeoutError" },
     .{ "TomlError", "cx/serde/toml.TomlError" },
+    .{ "UriError", "cx/uri.UriError" },
     .{ "Utf8Error", "cx/str.Utf8Error" },
 });
 
@@ -631,6 +638,63 @@ fn splitSlashDotQuery(trimmed: []const u8) struct { mod_part: []const u8, sym_pa
         };
     }
     return .{ .mod_part = trimmed, .sym_part = "" };
+}
+
+/// Resolves `<mod>.<ReexportedType>[.<member>]` queries (e.g., `cx/fs.Path.write_atomic`, `cx/uri.Path.from_file_uri`).
+fn resolveCrossModuleImplOrReexportIndex(
+    allocator: std.mem.Allocator,
+    view: CxdView,
+    module_stem: []const u8,
+    symbol_tail: []const u8,
+) !?u32 {
+    if (module_stem.len == 0 or symbol_tail.len == 0) return null;
+    const mod_idx = view.findSymbolIndex(module_stem) orelse return null;
+    if (view.symbols[mod_idx].kind != .module) return null;
+    const mod_file_path = view.symbolFilePath(mod_idx);
+
+    const first_dot = std.mem.indexOfScalar(u8, symbol_tail, '.');
+    const lead_type_name = if (first_dot) |dot_i| symbol_tail[0..dot_i] else symbol_tail;
+    const rest_tail = if (first_dot) |dot_i| symbol_tail[dot_i + 1 ..] else "";
+    if (!startsWithAsciiUpper(lead_type_name)) return null;
+
+    // [1] Match cross-file inherent `impl <LeadType>` blocks authored directly inside `mod_file_path`:
+    if (mod_file_path.len > 0) {
+        var sym_i: u32 = 0;
+        while (sym_i < view.symbols.len) : (sym_i += 1) {
+            if (sym_i == mod_idx) continue;
+            if (!std.mem.eql(u8, view.symbolFilePath(sym_i), mod_file_path)) continue;
+            const cand_fqn = view.symbolFqn(sym_i);
+            const last_dot = std.mem.lastIndexOfScalar(u8, cand_fqn, '.') orelse continue;
+            const owner_fqn = cand_fqn[0..last_dot];
+            const owner_short = extractSymbolTailView(owner_fqn);
+            if (!std.mem.eql(u8, owner_short, lead_type_name)) continue;
+
+            if (rest_tail.len == 0) {
+                if (view.findSymbolIndex(owner_fqn)) |owner_idx| return owner_idx;
+            } else {
+                const redirected_fqn = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}.{s}",
+                    .{ owner_fqn, rest_tail },
+                );
+                defer allocator.free(redirected_fqn);
+                if (view.findSymbolIndex(redirected_fqn)) |target_idx| return target_idx;
+            }
+        }
+    }
+
+    // [2] Match `cx/fs` public re-exports of `cx/path` nominal types (`ADR-STD09-B` `pub use ./path.{…}`):
+    if (std.mem.eql(u8, module_stem, "cx/fs")) {
+        const path_type_fqn = try std.fmt.allocPrint(allocator, "cx/path.{s}", .{lead_type_name});
+        defer allocator.free(path_type_fqn);
+        if (view.findSymbolIndex(path_type_fqn)) |path_type_idx| {
+            if (rest_tail.len == 0) return path_type_idx;
+            const path_member_fqn = try std.fmt.allocPrint(allocator, "cx/path.{s}", .{symbol_tail});
+            defer allocator.free(path_member_fqn);
+            if (view.findSymbolIndex(path_member_fqn)) |path_mem_idx| return path_mem_idx;
+        }
+    }
+    return null;
 }
 
 // ------------- CST & DocAst Fast Symbol Extractor -------------
@@ -2158,7 +2222,12 @@ fn emitCstItemToCxdBuilder(
     );
     if (parts.name.len == 0) return;
 
-    const item_fqn = try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ parent_fqn, parts.name });
+    const effective_parent_fqn = if (attrs.is_constructor and item_kind.isCallable() and
+        std.mem.eql(u8, parent_fqn, module_fqn) and local_types.contains(parts.name))
+        try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ module_fqn, parts.name })
+    else
+        parent_fqn;
+    const item_fqn = try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ effective_parent_fqn, parts.name });
     const is_const_or_alias = (item_kind == .constant or item_kind == .type_alias);
     const raw_sig = try formatDeclHeaderSignatureAlloc(
         arena_alloc,
@@ -2404,7 +2473,7 @@ fn emitCstItemToCxdBuilder(
 
     try cxd_builder.addSymbol(.{
         .fqn = item_fqn,
-        .parent_fqn = parent_fqn,
+        .parent_fqn = effective_parent_fqn,
         .decl_ordinal = decl_ordinal,
         .error_type_fqn = error_type_fqn,
         .signature = final_sig,
@@ -2515,7 +2584,9 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
     var item_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
     for (root_children.items) |top_id| {
         const top_kind = cst_arena.getNode(top_id).kind;
-        if (top_kind == .enum_item or top_kind == .struct_item or top_kind == .type_alias_item) {
+        if (top_kind == .enum_item or top_kind == .struct_item or top_kind == .union_item or
+            top_kind == .bit_field_item or top_kind == .type_alias_item)
+        {
             try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
             const info = findDeclNameAndReturnCst(source, &cst_arena, &token_buffer, top_kind, item_children.items);
             if (info.name.len > 0) try local_types.put(arena_alloc, info.name, {});
@@ -2760,12 +2831,21 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
                     else => .method,
                 };
                 for (target_names.items) |target_ty_name| {
-                    const owner_fqn = try std.fmt.allocPrint(
-                        arena_alloc,
-                        "{s}.{s}",
-                        .{ module_fqn, target_ty_name },
-                    );
-                    const next_ord = method_ordinals.get(owner_fqn) orelse 0;
+                    const is_cross_file_target = !local_types.contains(target_ty_name) and
+                        imported_types.contains(target_ty_name);
+                    const owner_fqn = if (is_cross_file_target)
+                        imported_types.get(target_ty_name).?
+                    else
+                        try std.fmt.allocPrint(
+                            arena_alloc,
+                            "{s}.{s}",
+                            .{ module_fqn, target_ty_name },
+                        );
+                    const base_ord: u32 = if (is_cross_file_target)
+                        (module_ordinal +| 1) *| 1024
+                    else
+                        0;
+                    const next_ord = method_ordinals.get(owner_fqn) orelse base_ord;
                     try method_ordinals.put(arena_alloc, owner_fqn, next_ord + 1);
                     try emitCstItemToCxdBuilder(
                         arena_alloc,
@@ -5093,8 +5173,27 @@ fn renderModuleSignatures(
 ) !void {
     const mod_rec = view.symbols[mod_symbol_idx];
     const mod_fqn = view.symbolFqn(mod_symbol_idx);
+    const mod_file_path = view.symbolFilePath(mod_symbol_idx);
     const mod_summary = view.symbolSummary(mod_symbol_idx);
     const top_children = view.childrenForParentHash(mod_rec.symbol_path_hash);
+
+    // Collect any cross-module inherent `impl` methods authored inside `mod_rec`'s source file (`ADR-STD09-D`):
+    var cross_impl_syms: std.ArrayListUnmanaged(u32) = .empty;
+    defer cross_impl_syms.deinit(allocator);
+    if (mod_file_path.len > 0) {
+        var sym_i: u32 = 0;
+        while (sym_i < view.symbols.len) : (sym_i += 1) {
+            if (sym_i == mod_symbol_idx) continue;
+            if (!std.mem.eql(u8, view.symbolFilePath(sym_i), mod_file_path)) continue;
+            const cand_fqn = view.symbolFqn(sym_i);
+            const is_under_mod_fqn = cand_fqn.len > mod_fqn.len and
+                std.mem.startsWith(u8, cand_fqn, mod_fqn) and
+                cand_fqn[mod_fqn.len] == '.';
+            if (!is_under_mod_fqn) {
+                try cross_impl_syms.append(allocator, sym_i);
+            }
+        }
+    }
 
     if (format == .json) {
         try writer.writeAll("{\"v\":1,\"module\":");
@@ -5118,6 +5217,7 @@ fn renderModuleSignatures(
             if (item_rec.kind.isContainer()) {
                 for (view.childrenForParentHash(item_rec.symbol_path_hash)) |m_edge| {
                     if (!view.isDirectChildOfParentFqn(m_edge.symbol_index, item_fqn)) continue;
+                    if (!std.mem.eql(u8, view.symbolFilePath(m_edge.symbol_index), mod_file_path)) continue;
                     try writer.writeAll(",{\"symbol\":");
                     try writeJsonString(writer, view.symbolFqn(m_edge.symbol_index));
                     try writer.writeAll(",\"sig\":");
@@ -5125,6 +5225,15 @@ fn renderModuleSignatures(
                     try writer.writeByte('}');
                 }
             }
+        }
+        for (cross_impl_syms.items) |cross_idx| {
+            if (emitted > 0) try writer.writeByte(',');
+            emitted += 1;
+            try writer.writeAll("{\"symbol\":");
+            try writeJsonString(writer, view.symbolFqn(cross_idx));
+            try writer.writeAll(",\"sig\":");
+            try writeJsonString(writer, view.symbolSignature(cross_idx));
+            try writer.writeByte('}');
         }
         try writer.writeAll("]}\n");
         return;
@@ -5165,6 +5274,7 @@ fn renderModuleSignatures(
         if (item_rec.kind.isContainer()) {
             for (view.childrenForParentHash(item_rec.symbol_path_hash)) |m_edge| {
                 if (!view.isDirectChildOfParentFqn(m_edge.symbol_index, item_fqn)) continue;
+                if (!std.mem.eql(u8, view.symbolFilePath(m_edge.symbol_index), mod_file_path)) continue;
                 if (format == .pretty and row_count >= MAX_PRETTY_SIGNATURE_ROWS) {
                     extra_rows += 1;
                     continue;
@@ -5182,6 +5292,40 @@ fn renderModuleSignatures(
                 row_count += 1;
             }
         }
+    }
+
+    var active_cross_owner: []const u8 = "";
+    for (cross_impl_syms.items) |cross_idx| {
+        const cross_fqn = view.symbolFqn(cross_idx);
+        const owner_fqn = if (std.mem.lastIndexOfScalar(u8, cross_fqn, '.')) |last_dot|
+            cross_fqn[0..last_dot]
+        else
+            "";
+        if (owner_fqn.len > 0 and !std.mem.eql(u8, owner_fqn, active_cross_owner)) {
+            active_cross_owner = owner_fqn;
+            const owner_short = extractSymbolTailView(owner_fqn);
+            if (format == .pretty and row_count >= MAX_PRETTY_SIGNATURE_ROWS) {
+                extra_rows += 1;
+            } else {
+                try writer.print("impl {s}\n", .{owner_short});
+                row_count += 1;
+            }
+        }
+        if (format == .pretty and row_count >= MAX_PRETTY_SIGNATURE_ROWS) {
+            extra_rows += 1;
+            continue;
+        }
+        const m_rec = view.symbols[cross_idx];
+        const m_sig = view.symbolSignature(cross_idx);
+        const m_contracts = resolveSymbolContracts(m_rec, null);
+        const m_badge = try formatInlineContractBadgeAlloc(allocator, m_contracts);
+        defer allocator.free(m_badge);
+        if (m_badge.len > 0) {
+            try writer.print("  {s}  // {s}\n", .{ m_sig, m_badge[1 .. m_badge.len - 1] });
+        } else {
+            try writer.print("  {s}\n", .{m_sig});
+        }
+        row_count += 1;
     }
 
     if (extra_rows > 0) {
@@ -6355,7 +6499,9 @@ pub fn runDocCommand(
     var matched_idx: u32 = 0;
 
     if (dep_bundle_opt) |db_b| {
-        if (db_b.view.findSymbolIndex(norm.canonical_fqn)) |found_i| {
+        if (db_b.view.findSymbolIndex(norm.canonical_fqn) orelse
+            try resolveCrossModuleImplOrReexportIndex(allocator, db_b.view, norm.module_stem, norm.symbol_tail)) |found_i|
+        {
             matched_view = db_b.view;
             matched_idx = found_i;
         }
@@ -6365,7 +6511,9 @@ pub fn runDocCommand(
             stdlib_bundle_opt = try loadOrBuildStdlibCxdBundle(allocator, io, cache_ptr, options.corex_version);
         }
         if (stdlib_bundle_opt) |sb| {
-            if (sb.view.findSymbolIndex(norm.canonical_fqn)) |found_i| {
+            if (sb.view.findSymbolIndex(norm.canonical_fqn) orelse
+                try resolveCrossModuleImplOrReexportIndex(allocator, sb.view, norm.module_stem, norm.symbol_tail)) |found_i|
+            {
                 matched_view = sb.view;
                 matched_idx = found_i;
             }
@@ -6535,7 +6683,14 @@ pub fn runDocCommand(
                     .owned_bytes = ws_cxd,
                 };
 
-                if (local_ws_bundle_opt.?.view.findSymbolIndex(probe_fqn)) |ws_i| {
+                if (local_ws_bundle_opt.?.view.findSymbolIndex(probe_fqn) orelse
+                    try resolveCrossModuleImplOrReexportIndex(
+                        allocator,
+                        local_ws_bundle_opt.?.view,
+                        ws_file.effective_mod_fqn,
+                        norm.symbol_tail,
+                    )) |ws_i|
+                {
                     matched_view = local_ws_bundle_opt.?.view;
                     matched_idx = ws_i;
                 }

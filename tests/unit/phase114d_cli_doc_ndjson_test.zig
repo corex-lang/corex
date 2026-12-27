@@ -899,7 +899,7 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
         var sym_cap = try runCliCaptured(
             allocator,
             io,
-            &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+            &.{ "doc", "--format=json", "cx/path.Path.write_atomic" },
         );
         defer sym_cap.deinit(allocator);
         try std.testing.expectEqual(@as(u8, 0), sym_cap.exit_code);
@@ -907,7 +907,7 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
         defer parsed_sym.deinit();
         try std.testing.expect(std.mem.indexOf(u8, sym_cap.stdout, "write_atomic") != null);
 
-        var miss_cap = try runCliCaptured(allocator, io, &.{ "doc", "cx/fs.write_atomc" });
+        var miss_cap = try runCliCaptured(allocator, io, &.{ "doc", "cx/path.Path.write_atomc" });
         defer miss_cap.deinit(allocator);
         try std.testing.expectEqual(@as(u8, 1), miss_cap.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, miss_cap.stderr, "E0021") != null);
@@ -1035,7 +1035,7 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
             \\/#
             \\/# Exercises parameter modes/zones, tuple returns, depth-2 `@from` `IoError`, and SAST contracts.
             \\
-            \\use cx/fs.{DurabilityMode, FsError, metadata};
+            \\use cx/fs.{DurabilityMode, FsError};
             \\use cx/io.IoError;
             \\use cx/path.Path;
             \\
@@ -1113,7 +1113,7 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
             \\pub fn unit_paren_ret(): ()!IoError => .Ok(());
             \\
             \\/| Queries filesystem metadata to exercise inferred `fs` capability projection.
-            \\pub fn probe_file_len(target: Path, /): u64!FsError => .Ok(metadata(target)?.len());
+            \\pub fn probe_file_len(target: Path, /): u64!FsError => .Ok(target.metadata()?.len());
             ++ "\n",
         });
 
@@ -1548,7 +1548,7 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\/#
             \\/# Exercises `CowStr`, `mix`, `count_units`, `save_file`, `ChoiceCursor`, and `@derive(Arbitrary)`.
             \\
-            \\use cx/fs.{DurabilityMode, File, FsError};
+            \\use cx/fs.{DurabilityMode, FsError};
             \\use cx/io.{IoError, println};
             \\use cx/mem.snapshot_alloc_telemetry;
             \\use cx/path.Path;
@@ -1613,7 +1613,7 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\    if buf.is_empty() {
             \\        return .Err(.EmptyPayload);
             \\    }
-            \\    var file = File.create(dst)?;
+            \\    var file = dst.create()?;
             \\    errdefer file.close();
             \\    file.write_all(buf)?;
             \\    file.sync(mode)?;
@@ -1648,7 +1648,7 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\    assert_eq(&(7_u8).mix(11_u64), &(7_u32).mix(11_u64));
             \\    assert_eq(&(7_u16).mix(11_u64), &(7_u32).mix(11_u64));
             \\    assert_eq(&count_units[SaveError](), &1_u32);
-            \\    let empty_res = save_file(Path.new("build/tmp_phase114d_diff_backends/unused.bin"), &[]);
+            \\    let empty_res = save_file(Path("build/tmp_phase114d_diff_backends/unused.bin"), &[]);
             \\    assert_eq(&(empty_res is .Err(.EmptyPayload)), &true);
             \\}
             \\
@@ -1713,7 +1713,7 @@ test "test_phase114d_cold_vs_warm_cxd_parity_corrupt_self_healing_and_cxi_mismat
         allocator,
         io,
         &home_env,
-        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+        &.{ "doc", "--format=json", "cx/path.Path.write_atomic" },
     );
     defer cold_json.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), cold_json.exit_code);
@@ -1722,7 +1722,7 @@ test "test_phase114d_cold_vs_warm_cxd_parity_corrupt_self_healing_and_cxi_mismat
         allocator,
         io,
         &home_env,
-        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+        &.{ "doc", "--format=json", "cx/path.Path.write_atomic" },
     );
     defer warm_json.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), warm_json.exit_code);
@@ -1732,12 +1732,12 @@ test "test_phase114d_cold_vs_warm_cxd_parity_corrupt_self_healing_and_cxi_mismat
         allocator,
         io,
         &home_env,
-        &.{ "doc", "cx/fs.write_atomic" },
+        &.{ "doc", "cx/path.Path.write_atomic" },
     );
     defer warm_pretty.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), warm_pretty.exit_code);
 
-    var cold_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/fs.write_atomic" });
+    var cold_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/path.Path.write_atomic" });
     defer cold_pretty.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), cold_pretty.exit_code);
     try std.testing.expectEqualStrings(cold_pretty.stdout, warm_pretty.stdout);
@@ -1784,7 +1784,7 @@ test "test_phase114d_cold_vs_warm_cxd_parity_corrupt_self_healing_and_cxi_mismat
         allocator,
         io,
         &home_env,
-        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+        &.{ "doc", "--format=json", "cx/path.Path.write_atomic" },
     );
     defer healed_json.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), healed_json.exit_code);
@@ -1988,10 +1988,10 @@ test "test_phase114d_dotted_doc_query_parity_and_markdown_alloc_borrows_contract
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] Dotted `cx.fs.write_atomic` === slash+dot `cx/fs.write_atomic` across `pretty` and `json`:
-    var slash_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/fs.write_atomic" });
+    // [1] Dotted `cx.path.Path.write_atomic` === slash+dot `cx/path.Path.write_atomic` across `pretty` and `json`:
+    var slash_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx/path.Path.write_atomic" });
     defer slash_pretty.deinit(allocator);
-    var dot_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx.fs.write_atomic" });
+    var dot_pretty = try runCliCaptured(allocator, io, &.{ "doc", "cx.path.Path.write_atomic" });
     defer dot_pretty.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), slash_pretty.exit_code);
     try std.testing.expectEqual(@as(u8, 0), dot_pretty.exit_code);
@@ -2000,13 +2000,13 @@ test "test_phase114d_dotted_doc_query_parity_and_markdown_alloc_borrows_contract
     var slash_json = try runCliCaptured(
         allocator,
         io,
-        &.{ "doc", "--format=json", "cx/fs.write_atomic" },
+        &.{ "doc", "--format=json", "cx/path.Path.write_atomic" },
     );
     defer slash_json.deinit(allocator);
     var dot_json = try runCliCaptured(
         allocator,
         io,
-        &.{ "doc", "--format=json", "cx.fs.write_atomic" },
+        &.{ "doc", "--format=json", "cx.path.Path.write_atomic" },
     );
     defer dot_json.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), slash_json.exit_code);
@@ -2096,7 +2096,7 @@ test "test_phase114d_surgical_fix_code_preserves_unrequested_w0202_and_max_error
         \\/| Returns the byte length of `target`.
         \\@must_use
         \\pub fn measure_path(target: Path, /): usize {
-        \\    var byte_len = (target.to_str() orelse "").len();
+        \\    var byte_len = (target.as_str() orelse "").len();
         \\    return byte_len;
         \\}
         ++ "\n",

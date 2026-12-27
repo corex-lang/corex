@@ -25,12 +25,14 @@ use ./color.{
     ansi256_to_color,
     sample_gradient,
 };
+use ./encoding.Base64;
 use ./env;
 use ./io.{IoError, SliceWriter, Writer};
 use ./math;
 use ./mem.Arena;
 use ./path.Path;
 use ./str;
+use ./uri;
 
 // ---------------------------------------- TYPES ----------------------------------------
 // --------------- Capabilities, Colors & Styles ----------------
@@ -435,24 +437,6 @@ const ACTIVE_STDIO_FMT_FD_OFFSET: usize = 400_usize;
 
 /| Fixed byte offset (`408`) inside `1024 B` `@tls_alloc_state()` reserved for `AnsiFmtTlsState`.
 const ANSI_FMT_TLS_OFFSET: usize = 408_usize;
-
-/| RFC 4648 standard Base64 alphabet table used by `OSC 52` streaming chunks (`64 B` `.rodata`).
-const BASE64_ALPHABET: [u8; 64] = [
-    b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
-    b'I', b'J', b'K', b'L', b'M', b'N', b'O', b'P',
-    b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X',
-    b'Y', b'Z', b'a', b'b', b'c', b'd', b'e', b'f',
-    b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n',
-    b'o', b'p', b'q', b'r', b's', b't', b'u', b'v',
-    b'w', b'x', b'y', b'z', b'0', b'1', b'2', b'3',
-    b'4', b'5', b'6', b'7', b'8', b'9', b'+', b'/',
-];
-
-/| Uppercase hexadecimal digit table used by `OSC 7` URI percent-encoding (`16 B` `.rodata`).
-const HEX_UPPER: [u8; 16] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
-    b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
-];
 
 // -------------------------------------- INTERNALS --------------------------------------
 // -------------------- SGR & TLS Sink State --------------------
@@ -2433,100 +2417,6 @@ fn append_u16_dec(buf: &mut [u8; 24], var pos: usize, val: u16, /): usize {
         }
     }
     return pos;
-}
-
-/| Encodes `src` (`len == 57`, `19` 3-byte triples) into `76` unpadded RFC 4648 Base64 bytes.
-@std_cap_boundary(clears: [may_panic])
-fn encode_base64_chunk57(src: &[u8], dst: &mut [u8; 76], /) {
-    var s_idx = 0_usize;
-    var d_idx = 0_usize;
-    while s_idx +% 3_usize <= 57_usize and s_idx +% 3_usize <= src.len() {
-        let b0 = read_b(src, s_idx) as u32;
-        let b1 = read_b(src, s_idx +% 1_usize) as u32;
-        let b2 = read_b(src, s_idx +% 2_usize) as u32;
-        let triple: u32 = (b0 << 16_u32) | (b1 << 8_u32) | b2;
-        write_b(
-            &mut dst.*,
-            d_idx,
-            read_b(&BASE64_ALPHABET, ((triple >> 18_u32) & 0x3F_u32) as usize),
-        );
-        write_b(
-            &mut dst.*,
-            d_idx +% 1_usize,
-            read_b(&BASE64_ALPHABET, ((triple >> 12_u32) & 0x3F_u32) as usize),
-        );
-        write_b(
-            &mut dst.*,
-            d_idx +% 2_usize,
-            read_b(&BASE64_ALPHABET, ((triple >> 6_u32) & 0x3F_u32) as usize),
-        );
-        write_b(&mut dst.*, d_idx +% 3_usize, read_b(&BASE64_ALPHABET, (triple & 0x3F_u32) as usize));
-        s_idx +%= 3_usize;
-        d_idx +%= 4_usize;
-    }
-}
-
-/| Encodes `tail` (`1..=56` bytes) into RFC 4648 Base64 with `=`/`==` padding on the final partial triple, returning length.
-@std_cap_boundary(clears: [may_panic])
-fn encode_base64_tail(tail: &[u8], dst: &mut [u8; 76], /): usize {
-    let total: usize = tail.len();
-    var s_idx = 0_usize;
-    var d_idx = 0_usize;
-    while s_idx +% 3_usize <= total and d_idx +% 4_usize <= 76_usize {
-        let b0 = read_b(tail, s_idx) as u32;
-        let b1 = read_b(tail, s_idx +% 1_usize) as u32;
-        let b2 = read_b(tail, s_idx +% 2_usize) as u32;
-        let triple: u32 = (b0 << 16_u32) | (b1 << 8_u32) | b2;
-        write_b(
-            &mut dst.*,
-            d_idx,
-            read_b(&BASE64_ALPHABET, ((triple >> 18_u32) & 0x3F_u32) as usize),
-        );
-        write_b(
-            &mut dst.*,
-            d_idx +% 1_usize,
-            read_b(&BASE64_ALPHABET, ((triple >> 12_u32) & 0x3F_u32) as usize),
-        );
-        write_b(
-            &mut dst.*,
-            d_idx +% 2_usize,
-            read_b(&BASE64_ALPHABET, ((triple >> 6_u32) & 0x3F_u32) as usize),
-        );
-        write_b(&mut dst.*, d_idx +% 3_usize, read_b(&BASE64_ALPHABET, (triple & 0x3F_u32) as usize));
-        s_idx +%= 3_usize;
-        d_idx +%= 4_usize;
-    }
-    let rem: usize = total -% s_idx;
-    if rem == 1_usize and d_idx +% 4_usize <= 76_usize {
-        let b0 = read_b(tail, s_idx) as u32;
-        write_b(&mut dst.*, d_idx, read_b(&BASE64_ALPHABET, ((b0 >> 2_u32) & 0x3F_u32) as usize));
-        write_b(
-            &mut dst.*,
-            d_idx +% 1_usize,
-            read_b(&BASE64_ALPHABET, ((b0 << 4_u32) & 0x3F_u32) as usize),
-        );
-        write_b(&mut dst.*, d_idx +% 2_usize, b'=');
-        write_b(&mut dst.*, d_idx +% 3_usize, b'=');
-        d_idx +%= 4_usize;
-    } else if rem == 2_usize and d_idx +% 4_usize <= 76_usize {
-        let b0 = read_b(tail, s_idx) as u32;
-        let b1 = read_b(tail, s_idx +% 1_usize) as u32;
-        let pair: u32 = (b0 << 8_u32) | b1;
-        write_b(&mut dst.*, d_idx, read_b(&BASE64_ALPHABET, ((pair >> 10_u32) & 0x3F_u32) as usize));
-        write_b(
-            &mut dst.*,
-            d_idx +% 1_usize,
-            read_b(&BASE64_ALPHABET, ((pair >> 4_u32) & 0x3F_u32) as usize),
-        );
-        write_b(
-            &mut dst.*,
-            d_idx +% 2_usize,
-            read_b(&BASE64_ALPHABET, ((pair << 2_u32) & 0x3F_u32) as usize),
-        );
-        write_b(&mut dst.*, d_idx +% 3_usize, b'=');
-        d_idx +%= 4_usize;
-    }
-    return d_idx;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -4743,65 +4633,11 @@ impl Term {
     /| Notifies the terminal emulator of the active working directory via `OSC 7` (`file://<host>/<percent-encoded-path>`).
     @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
     pub fn notify_cwd_osc7(out: &mut Writer, host: str, abs_path: Path, /): unit!IoError {
-        out.write_all(b"\x1b]7;file://")?;
-        let host_b: &[u8] = host.as_bytes();
-        var h_idx = 0_usize;
-        while h_idx < host_b.len() {
-            let hb: u8 = host_b[h_idx];
-            if hb >= 0x21_u8 and hb <= 0x7E_u8 and hb != b'/' and hb != b'\\' {
-                out.write_all(slice_b(host_b, h_idx, h_idx +% 1_usize))?;
-            }
-            h_idx += 1_usize;
-        }
-
-        let path_b: &[u8] = abs_path.as_bytes();
-        if not path_b.is_empty() and path_b[0] != b'/' and path_b[0] != b'\\' {
-            out.write_all(b"/")?;
-        }
-        var chunk_buf: [u8; 64] = [0_u8; 64];
-        var chunk_len = 0_usize;
-        var p_idx = 0_usize;
-        while p_idx < path_b.len() {
-            let raw_b: u8 = path_b[p_idx];
-            let norm_b: u8 = if raw_b == b'\\' => b'/' else raw_b;
-            let is_safe_uri: bool = (norm_b >= b'A' and norm_b <= b'Z')
-                or (norm_b >= b'a' and norm_b <= b'z')
-                or (norm_b >= b'0' and norm_b <= b'9')
-                or norm_b == b'/'
-                or norm_b == b'-'
-                or norm_b == b'.'
-                or norm_b == b'_'
-                or norm_b == b'~'
-                or norm_b == b':';
-            if is_safe_uri {
-                if chunk_len +% 1_usize > 64_usize {
-                    out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
-                    chunk_len = 0_usize;
-                }
-                write_b(&mut chunk_buf, chunk_len, norm_b);
-                chunk_len +%= 1_usize;
-            } else {
-                if chunk_len +% 3_usize > 64_usize {
-                    out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
-                    chunk_len = 0_usize;
-                }
-                write_b(&mut chunk_buf, chunk_len, b'%');
-                write_b(
-                    &mut chunk_buf,
-                    chunk_len +% 1_usize,
-                    read_b(&HEX_UPPER, ((norm_b >> 4_u8) & 0x0F_u8) as usize),
-                );
-                write_b(
-                    &mut chunk_buf,
-                    chunk_len +% 2_usize,
-                    read_b(&HEX_UPPER, (norm_b & 0x0F_u8) as usize),
-                );
-                chunk_len +%= 3_usize;
-            }
-            p_idx += 1_usize;
-        }
-        if chunk_len > 0_usize {
-            out.write_all(slice_b(&chunk_buf, 0_usize, chunk_len))?;
+        out.write_all(b"\x1b]7;")?;
+        match abs_path.write_file_uri(&mut out.*, host: host) {
+            .Ok(_) => {},
+            .Err(uri.UriError.Io(io_err)) => return .Err(io_err),
+            .Err(_) => return .Err(IoError.from_kind(.InvalidInput, op: .Write)),
         }
         return out.write_all(b"\x1b\\");
     }
@@ -4830,14 +4666,22 @@ impl Term {
         var b64_buf: [u8; 76] = [0_u8; 76];
         var offset = 0_usize;
         while offset +% 57_usize <= bytes.len() {
-            encode_base64_chunk57(slice_b(bytes, offset, offset +% 57_usize), &mut b64_buf);
-            out.write_all(&b64_buf)?;
+            let chunk_b64: str = Base64.encode_into(
+                slice_b(bytes, offset, offset +% 57_usize),
+                &mut b64_buf,
+                variant: .StandardUnpadded,
+            ) catch "";
+            out.write_all(chunk_b64.as_bytes())?;
             offset +%= 57_usize;
         }
         if offset < bytes.len() {
-            let tail_len: usize = encode_base64_tail(bytes[offset..bytes.len()], &mut b64_buf);
-            if tail_len > 0_usize {
-                out.write_all(slice_b(&b64_buf, 0_usize, tail_len))?;
+            let tail_b64: str = Base64.encode_into(
+                bytes[offset..bytes.len()],
+                &mut b64_buf,
+                variant: .Standard,
+            ) catch "";
+            if not tail_b64.is_empty() {
+                out.write_all(tail_b64.as_bytes())?;
             }
         }
         out.write_all(b"\x1b\\")?;

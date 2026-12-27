@@ -340,9 +340,12 @@ extern "C" CxLlvmStatus cx_llvm_compile_ir_to_object(
 #endif
 
     // Configure New Pass Manager (`DR-09` Section 4.1 MVS AA + `DR-18` `OptimizerLastEP` SanCov):
+    const bool is_speed_opt =
+        (request->opt_level == CX_LLVM_OPT_O2 || request->opt_level == CX_LLVM_OPT_O3);
     llvm::PipelineTuningOptions tuning_opts;
-    tuning_opts.LoopVectorization = (request->opt_level != CX_LLVM_OPT_O0);
-    tuning_opts.SLPVectorization = (request->opt_level != CX_LLVM_OPT_O0);
+    tuning_opts.LoopVectorization = is_speed_opt;
+    tuning_opts.SLPVectorization = is_speed_opt;
+    tuning_opts.LoopUnrolling = is_speed_opt;
 
     llvm::PassBuilder pass_builder(target_machine.get(), tuning_opts);
     if (request->is_fuzz_sancov != 0) {

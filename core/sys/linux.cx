@@ -439,6 +439,12 @@ pub const AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
 /| Remove directory instead of unlinking file in `unlinkat` (`0x200`).
 pub const AT_REMOVEDIR: i32 = 0x0200;
 
+/| Check effective UID/GID credentials in `faccessat` (`0x200`).
+pub const AT_EACCESS: i32 = 0x200;
+
+/| `access` / `faccessat` execute/search permission test bit (`1`).
+pub const X_OK: i32 = 1;
+
 /| Follow symbolic links in `linkat` (`0x400`).
 pub const AT_SYMLINK_FOLLOW: i32 = 0x0400;
 
@@ -1230,6 +1236,10 @@ pub extern "C" fn linux_getcwd(buf_out: *mut u8, buf_cap: usize): *mut u8;
 /| POSIX `chdir(path_ptr)` working-directory change prototype.
 @link(name: "chdir")
 pub extern "C" fn linux_chdir(path_ptr: *u8): i32;
+
+/| POSIX `faccessat(dir_fd, path_ptr, mode, flags)` effective-credential permission check prototype.
+@link(name: "faccessat")
+pub extern "C" fn faccessat(dir_fd: i32, path_ptr: *u8, mode: i32, flags: i32): i32;
 
 /| POSIX `mmap(addr_hint, map_len, prot_flags, map_flags, file_desc, file_offset)` prototype.
 @link(name: "mmap")

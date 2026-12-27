@@ -247,6 +247,12 @@ pub const DARWIN_MAXPATHLEN: usize = 1024;
 /| Darwin `AT_FDCWD` sentinel resolving relative paths against the current working directory (`-2`).
 pub const AT_FDCWD: i32 = -2;
 
+/| Check effective UID/GID credentials in `faccessat` (`0x0010`).
+pub const AT_EACCESS: i32 = 0x0010;
+
+/| `access` / `faccessat` execute/search permission test bit (`1`).
+pub const X_OK: i32 = 1;
+
 /| Do not follow terminal symbolic link (`0x0020`).
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
 
@@ -258,6 +264,9 @@ pub const AT_REMOVEDIR: i32 = 0x0080;
 
 /| Reject any symbolic link encountered along the path (`0x0800`).
 pub const AT_SYMLINK_NOFOLLOW_ANY: i32 = 0x0800;
+
+/| `renameatx_np` exclusive rename flag failing with `EEXIST` if target exists (`0x0000_0004`).
+pub const RENAME_EXCL: u32 = 0x0000_0004;
 
 /| Open for reading only (`0x0000`).
 pub const O_RDONLY: i32 = 0x0000;
@@ -964,6 +973,16 @@ pub extern "C" fn darwin_renameat(
     new_path_ptr: *u8,
 ): i32;
 
+/| Darwin `renameatx_np(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, flags)` prototype.
+@link(name: "renameatx_np")
+pub extern "C" fn darwin_renameatx_np(
+    old_dir_fd: i32,
+    old_path_ptr: *u8,
+    new_dir_fd: i32,
+    new_path_ptr: *u8,
+    flags: u32,
+): i32;
+
 /| Darwin `unlinkat(dir_fd, path_ptr, flags)` prototype (`0` or `AT_REMOVEDIR`).
 @link(name: "unlinkat")
 pub extern "C" fn darwin_unlinkat(dir_fd: i32, path_ptr: *u8, flags: i32): i32;
@@ -1006,6 +1025,10 @@ pub extern "C" fn darwin_getcwd(buf_out: *mut u8, buf_cap: usize): *mut u8;
 /| Darwin `chdir(path_ptr)` working-directory change prototype.
 @link(name: "chdir")
 pub extern "C" fn darwin_chdir(path_ptr: *u8): i32;
+
+/| Darwin `faccessat(dir_fd, path_ptr, mode, flags)` effective-credential permission check prototype.
+@link(name: "faccessat")
+pub extern "C" fn faccessat(dir_fd: i32, path_ptr: *u8, mode: i32, flags: i32): i32;
 
 /| Darwin APFS `clonefileat(src_dir_fd, src_ptr, dst_dir_fd, dst_ptr, clone_flags)` CoW clone prototype.
 @link(name: "clonefileat")

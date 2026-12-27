@@ -257,6 +257,43 @@ pub struct Win32FileIdInfo {
     pub file_id_bytes: [u8; 16],
 }
 
+/| Win32 `FileIdBothDirectoryInfo` (`10` / `11`) fixed `104 B` entry header (`FileName` starts at offset `104`).
+@repr(C, align: 8)
+pub struct Win32FileIdBothDirInfoHdr {
+    /| Byte stride to the next `8`-byte-aligned record (`0` on the final entry in the batch).
+    pub next_entry_offset: u32,
+    /| Undefined directory index field (`0` on NTFS/ReFS).
+    pub file_index: u32,
+    /| Creation timestamp in `100`-ns ticks since `1601-01-01`.
+    pub creation_time: i64,
+    /| Last access timestamp in `100`-ns ticks.
+    pub last_access_time: i64,
+    /| Last write timestamp in `100`-ns ticks.
+    pub last_write_time: i64,
+    /| Last metadata change timestamp in `100`-ns ticks.
+    pub change_time: i64,
+    /| Logical end-of-file byte length.
+    pub end_of_file: i64,
+    /| Allocated disk byte size.
+    pub allocation_size: i64,
+    /| `FILE_ATTRIBUTE_*` bitmask (`FILE_ATTRIBUTE_DIRECTORY`, `FILE_ATTRIBUTE_REPARSE_POINT`, etc.).
+    pub file_attributes: u32,
+    /| Byte length of the variable-length UTF-16LE `FileName` at offset `104` (excluding NUL).
+    pub file_name_byte_len: u32,
+    /| Extended-attribute byte size, or 32-bit `ReparseTag` when `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+    pub ea_size: u32,
+    /| Byte length of `short_name` (`0..=24`).
+    pub short_name_byte_len: u8,
+    /| Explicit alignment byte preceding `short_name` (`0`).
+    pub reserved_pad0: u8,
+    /| Legacy DOS `8.3` UTF-16LE name buffer (`12` `WCHAR`s = `24 B`).
+    pub short_name: [u16; 12],
+    /| Explicit alignment halfword preceding 8-byte-aligned `file_id` (`0`).
+    pub reserved_pad1: u16,
+    /| 64-bit volume-local file reference number (`FileId` at byte offset `96..104`).
+    pub file_id: u64,
+}
+
 /| Win32 `FileDispositionInfo` (`4`) legacy delete flag (`FILE_DISPOSITION_INFO`, `1` byte).
 @repr(C)
 pub struct Win32FileDispositionInfo {
@@ -723,6 +760,9 @@ pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 /| Bypass lazy write cache (`0x8000_0000`).
 pub const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
+/| Microsoft `IsReparseTagNameSurrogate` bit (`0x2000_0000`) identifying link-like reparse points (symlinks, junctions, AppExecLinks).
+pub const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+
 /| NTFS directory junction reparse tag (`0xA000_0003`).
 pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
@@ -752,6 +792,12 @@ pub const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
 
 /| `FILE_INFO_BY_HANDLE_CLASS` `FileAttributeTagInfo` (`9`).
 pub const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+
+/| `FILE_INFO_BY_HANDLE_CLASS` `FileIdBothDirectoryInfo` (`10` – continue directory enumeration).
+pub const FILE_ID_BOTH_DIRECTORY_INFO_CLASS: i32 = 10;
+
+/| `FILE_INFO_BY_HANDLE_CLASS` `FileIdBothDirectoryRestartInfo` (`11` – restart directory scan from entry `0`).
+pub const FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS: i32 = 11;
 
 /| `FILE_INFO_BY_HANDLE_CLASS` `FileIdInfo` (`18`).
 pub const FILE_ID_INFO_CLASS: i32 = 18;
@@ -948,6 +994,9 @@ pub const ERROR_INVALID_HANDLE: u32 = 6;
 /| Win32 `ERROR_NOT_ENOUGH_MEMORY` (`8`).
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 
+/| Win32 `ERROR_NO_MORE_FILES` (`18` – end of directory enumeration).
+pub const ERROR_NO_MORE_FILES: u32 = 18;
+
 /| Win32 `ERROR_SHARING_VIOLATION` (`32`).
 pub const ERROR_SHARING_VIOLATION: u32 = 32;
 
@@ -989,6 +1038,9 @@ pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 
 /| Win32 `ERROR_MORE_DATA` (`234`).
 pub const ERROR_MORE_DATA: u32 = 234;
+
+/| Win32 `TOKEN_QUERY` (`0x0008`) access mask for `OpenProcessToken`.
+pub const TOKEN_QUERY: u32 = 0x0008;
 
 /| Win32 `ERROR_DIRECTORY` (`267`).
 pub const ERROR_DIRECTORY: u32 = 267;
@@ -1812,6 +1864,10 @@ pub extern "C" fn win32_get_proc_address(
     proc_name_ptr: *u8,
 ): *mut opaque;
 
+/| Win32 `GetCurrentProcess()` pseudo-handle (`-1`) query (`kernel32`).
+@link(name: "GetCurrentProcess")
+pub extern "C" fn win32_get_current_process(): *mut opaque;
+
 /| Win32 `GetCurrentProcessId()` process identifier query (`kernel32`).
 @link(name: "GetCurrentProcessId")
 pub extern "C" fn win32_get_current_process_id(): u32;
@@ -1950,6 +2006,24 @@ pub extern "C" fn win32_reg_query_value_ex_w(
 /| Registry `RegCloseKey(hkey)` key close prototype (`advapi32.dll`).
 @link(name: "RegCloseKey") @link_lib("advapi32")
 pub extern "C" fn win32_reg_close_key(hkey: *mut opaque): i32;
+
+/| Win32 `OpenProcessToken(process_handle, desired_access, token_out)` token query (`advapi32.dll`).
+@link(name: "OpenProcessToken") @link_lib("advapi32")
+pub extern "C" fn win32_open_process_token(
+    process_handle: *mut opaque,
+    desired_access: u32,
+    token_out: *mut *mut opaque,
+): i32;
+
+/| Win32 `GetTokenInformation(…)` token SID/attribute query (`advapi32.dll`).
+@link(name: "GetTokenInformation") @link_lib("advapi32")
+pub extern "C" fn win32_get_token_information(
+    token_handle: *mut opaque,
+    token_info_class: i32,
+    token_info_out: *mut u8,
+    token_info_len: u32,
+    return_len_out: *mut u32,
+): i32;
 
 /| CNG `BCryptGenRandom(alg_handle, buf_out, buf_bytes, flags)` CSPRNG prototype (`bcrypt.dll`).
 @link(name: "BCryptGenRandom") @link_lib("bcrypt")
@@ -2266,5 +2340,9 @@ comptime {
     @compile_assert(
         @size_of[Win32DynamicTimeZoneInformation]() == 432_usize
             and @align_of[Win32DynamicTimeZoneInformation]() == 4_usize,
+    );
+    @compile_assert(
+        @size_of[Win32FileIdBothDirInfoHdr]() == 104_usize
+            and @align_of[Win32FileIdBothDirInfoHdr]() == 8_usize,
     );
 }

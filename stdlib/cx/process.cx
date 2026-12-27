@@ -759,7 +759,7 @@ fn escape_cmd_exe_script_line(
     out: &mut Vec[u16],
     /,
 ): unit!IoError {
-    let batch_bytes: &[u8] = batch_path.as_bytes();
+    let batch_bytes: &[u8] = batch_path.as_os_bytes();
     if batch_bytes.is_empty() {
         return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
     }
@@ -774,7 +774,7 @@ fn escape_cmd_exe_script_line(
     for &arg_buf in args_slice {
         out.push(0x0020_u16);
         scratch_u16.clear();
-        append_wtf8_as_wtf16(arg_buf.as_bytes(), &mut scratch_u16)?;
+        append_wtf8_as_wtf16(arg_buf.as_os_bytes(), &mut scratch_u16)?;
         append_cmd_escaped_token_wtf16(scratch_u16.as_slice(), false, true, out)?;
     }
 
@@ -799,7 +799,7 @@ fn validate_command_common(
         return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
     }
     for &arg_buf in args_slice {
-        let raw_arg: &[u8] = arg_buf.as_bytes();
+        let raw_arg: &[u8] = arg_buf.as_os_bytes();
         if contains_nul_byte(raw_arg) {
             return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
         }
@@ -808,7 +808,7 @@ fn validate_command_common(
         }
     }
     if cwd_opt.* is .Some(&cwd_buf) {
-        let cwd_bytes: &[u8] = cwd_buf.as_bytes();
+        let cwd_bytes: &[u8] = cwd_buf.as_os_bytes();
         if cwd_bytes.is_empty() or contains_nul_byte(cwd_bytes) {
             return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
         }
@@ -927,7 +927,7 @@ fn try_sim_spawn_child(
     var cwd_ptr: *u8 = .null;
     var cwd_len: usize = 0;
     if cwd_opt.* is .Some(&cwd_pb) {
-        let cwd_slice: &[u8] = cwd_pb.as_bytes();
+        let cwd_slice: &[u8] = cwd_pb.as_os_bytes();
         cwd_ptr = cwd_slice.as_ptr();
         cwd_len = cwd_slice.len();
     }
@@ -1786,7 +1786,7 @@ fn host_spawn_child(
     var cwd_w = Vec[u16].new();
     var cwd_ptr: *u16 = .null;
     if cwd_opt.* is .Some(&cwd_pb) {
-        cwd_w = encode_win32_wide_z(cwd_pb.as_bytes()) catch |err| {
+        cwd_w = encode_win32_wide_z(cwd_pb.as_os_bytes()) catch |err| {
             close_win32_handle_array(&owned_cleanup, cleanup_n);
             return .Err(err);
         };
@@ -1812,7 +1812,7 @@ fn host_spawn_child(
         };
         cmd_line.push(0_u16);
     } else {
-        let prog_w: Vec[u16] = encode_win32_wide_z(program.as_bytes()) catch |err| {
+        let prog_w: Vec[u16] = encode_win32_wide_z(program.as_os_bytes()) catch |err| {
             close_win32_handle_array(&owned_cleanup, cleanup_n);
             return .Err(err);
         };
@@ -1838,7 +1838,7 @@ fn host_spawn_child(
         for &arg_buf in args_slice {
             cmd_line.push(0x0020_u16);
             arg_w.clear();
-            append_wtf8_as_wtf16(arg_buf.as_bytes(), &mut arg_w) catch |err| {
+            append_wtf8_as_wtf16(arg_buf.as_os_bytes(), &mut arg_w) catch |err| {
                 close_win32_handle_array(&owned_cleanup, cleanup_n);
                 return .Err(err);
             };
@@ -3009,7 +3009,7 @@ fn host_spawn_child(
     }
 
     // [2] Pack `argv`, optional `cwd`, and `envp` C-string pointer tables:
-    let prog_bytes: &[u8] = program.as_bytes();
+    let prog_bytes: &[u8] = program.as_os_bytes();
     var has_slash = false;
     for b_val in prog_bytes {
         if b_val == b'/' {
@@ -3020,7 +3020,7 @@ fn host_spawn_child(
     var argv_items = Vec[Vec[u8]].with_capacity(args_slice.len() +% 1_usize);
     argv_items.push(Vec[u8].from_slice(prog_bytes));
     for &arg_buf in args_slice {
-        argv_items.push(Vec[u8].from_slice(arg_buf.as_bytes()));
+        argv_items.push(Vec[u8].from_slice(arg_buf.as_os_bytes()));
     }
     var argv_slab = Vec[u8].new();
     var argv_ptrs = Vec[*mut u8].new();
@@ -3029,7 +3029,7 @@ fn host_spawn_child(
     var cwd_z = Vec[u8].new();
     var cwd_ptr: *u8 = .null;
     if cwd_opt.* is .Some(&cwd_pb) {
-        let cwd_bytes: &[u8] = cwd_pb.as_bytes();
+        let cwd_bytes: &[u8] = cwd_pb.as_os_bytes();
         cwd_z.reserve(cwd_bytes.len() +% 1_usize);
         cwd_z.extend_from_slice(cwd_bytes);
         cwd_z.push(0_u8);
@@ -4002,7 +4002,7 @@ impl Command {
             return .Err(IoError.from_kind(.InvalidScriptExtension, op: .Spawn));
         }
         validate_command_common(
-            program_path.as_bytes(),
+            program_path.as_os_bytes(),
             arg_list.as_slice(),
             &cwd_path,
             env_list.as_slice(),
@@ -4011,7 +4011,7 @@ impl Command {
 
         // [2] Route through `context.reactor` (`SimReactor`) when active before touching the host kernel:
         if try_sim_spawn_child(
-            program_path.as_bytes(),
+            program_path.as_os_bytes(),
             &cwd_path,
             arg_list.len(),
             allow_windows_batch,
@@ -4166,13 +4166,13 @@ extern "C" fn mock_proc_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission): i64
 }
 
 test "BatBadBut script detection, MSVCRT quoting, and cmd.exe escaping" {
-    assert(is_windows_batch_path(Path.new("evil.bat")));
-    assert(is_windows_batch_path(Path.new("C:\\scripts\\BUILD.CMD")));
-    assert(is_windows_batch_path(Path.new("evil.bat . .   ")));
-    assert(is_windows_batch_path(Path.new("evil.cmd:$DATA")));
-    assert(not is_windows_batch_path(Path.new("tool.exe")));
-    assert(not is_windows_batch_path(Path.new("tool.bat.exe")));
-    assert(not is_windows_batch_path(Path.new("bat")));
+    assert(is_windows_batch_path(Path("evil.bat")));
+    assert(is_windows_batch_path(Path("C:\\scripts\\BUILD.CMD")));
+    assert(is_windows_batch_path(Path("evil.bat . .   ")));
+    assert(is_windows_batch_path(Path("evil.cmd:$DATA")));
+    assert(not is_windows_batch_path(Path("tool.exe")));
+    assert(not is_windows_batch_path(Path("tool.bat.exe")));
+    assert(not is_windows_batch_path(Path("bat")));
 
     // Verify `Command.new` 1-line fluent chains reject `.bat`/`.cmd` fail-closed across all OS targets:
     let bad_spawn = Command.new("deploy.bat").arg("--prod").spawn();
@@ -4226,7 +4226,7 @@ test "BatBadBut script detection, MSVCRT quoting, and cmd.exe escaping" {
         PathBuf.from("safe&calc|(x)^!"),
         PathBuf.from("C:\\Program Files\\"),
     ];
-    escape_cmd_exe_script_line(Path.new("task.bat"), &script_args, &mut script_line)
+    escape_cmd_exe_script_line(Path("task.bat"), &script_args, &mut script_line)
         catch unreachable;
     let line_slice: &[u16] = script_line.as_slice();
     assert(line_slice.len() > 48_usize);
@@ -4240,7 +4240,7 @@ test "BatBadBut script detection, MSVCRT quoting, and cmd.exe escaping" {
     script_line.clear();
     let bad_quote_args: [PathBuf; 1] = [PathBuf.from("foo\\\"&whoami")];
     let quote_res = escape_cmd_exe_script_line(
-        Path.new("task.bat"),
+        Path("task.bat"),
         &bad_quote_args,
         &mut script_line,
     );
@@ -4261,7 +4261,7 @@ test "BatBadBut script detection, MSVCRT quoting, and cmd.exe escaping" {
 
     script_line.clear();
     let bad_crlf: [PathBuf; 1] = [PathBuf.from("line1\r\nline2")];
-    let crlf_res = escape_cmd_exe_script_line(Path.new("task.bat"), &bad_crlf, &mut script_line);
+    let crlf_res = escape_cmd_exe_script_line(Path("task.bat"), &bad_crlf, &mut script_line);
     if crlf_res is .Err(err) {
         assert(err.kind() == .InvalidInput);
     } else {

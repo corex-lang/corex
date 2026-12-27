@@ -3986,6 +3986,121 @@ fn evalMonomorphizedImplements(
     return type_system.evalStaticImplements(pool, sym_table, target_layout, subst_ty, bound_ty);
 }
 
+/// Unifies `pattern_ty` against `concrete_ty` on the stack, recording matches for `fn_param_keys` into `fn_param_vals`.
+fn matchFnTypeParamsOnStack(
+    pool: *const InternPool,
+    pattern_ty: TypeId,
+    concrete_ty: TypeId,
+    fn_param_keys: []const TypeId,
+    fn_param_vals: []TypeId,
+    depth: u8,
+) void {
+    if (depth >= 16 or pattern_ty.isError() or concrete_ty.isError() or pattern_ty == concrete_ty) return;
+    const pat_node = pool.getNode(pattern_ty);
+    switch (pat_node.tag) {
+        .type_param,
+        .bind_once_group_var,
+        .bind_many_any_var,
+        .builtin_group,
+        .user_group,
+        .trait_ty,
+        => {
+            for (fn_param_keys, 0..) |key_ty, slot_i| {
+                if (key_ty == pattern_ty and fn_param_vals[slot_i].isError()) {
+                    fn_param_vals[slot_i] = concrete_ty;
+                    return;
+                }
+            }
+            return;
+        },
+        else => {},
+    }
+    const conc_unwrapped = pool.unwrapUnderlyingType(concrete_ty);
+    if (pat_node.tag == .refined_ty) {
+        matchFnTypeParamsOnStack(
+            pool,
+            TypeId.fromInt(pat_node.rhs),
+            conc_unwrapped,
+            fn_param_keys,
+            fn_param_vals,
+            depth + 1,
+        );
+        return;
+    }
+    const conc_node = pool.getNode(conc_unwrapped);
+    if (pat_node.tag != conc_node.tag) return;
+    switch (pat_node.tag) {
+        .ref_ty,
+        .mut_ref_ty,
+        .raw_ptr_ty,
+        .slice_ty,
+        .soa_slice_ty,
+        .soa_vec_ty,
+        .optional_ty,
+        .tilde_approx,
+        .array_ty,
+        .soa_array_ty,
+        => matchFnTypeParamsOnStack(
+            pool,
+            TypeId.fromInt(pat_node.lhs),
+            TypeId.fromInt(conc_node.lhs),
+            fn_param_keys,
+            fn_param_vals,
+            depth + 1,
+        ),
+        .result_ty => {
+            matchFnTypeParamsOnStack(
+                pool,
+                TypeId.fromInt(pat_node.lhs),
+                TypeId.fromInt(conc_node.lhs),
+                fn_param_keys,
+                fn_param_vals,
+                depth + 1,
+            );
+            matchFnTypeParamsOnStack(
+                pool,
+                TypeId.fromInt(pat_node.rhs),
+                TypeId.fromInt(conc_node.rhs),
+                fn_param_keys,
+                fn_param_vals,
+                depth + 1,
+            );
+        },
+        .tuple_ty => {
+            const pat_elems = pool.getTupleElements(pattern_ty);
+            const conc_elems = pool.getTupleElements(conc_unwrapped);
+            if (pat_elems.len != conc_elems.len) return;
+            for (pat_elems, conc_elems) |raw_p, raw_c| {
+                matchFnTypeParamsOnStack(
+                    pool,
+                    TypeId.fromInt(raw_p),
+                    TypeId.fromInt(raw_c),
+                    fn_param_keys,
+                    fn_param_vals,
+                    depth + 1,
+                );
+            }
+        },
+        .struct_ty, .enum_ty, .union_ty => {
+            if (pat_node.rhs != conc_node.rhs) return;
+            const pat_args = pool.getGenericTypeArgs(pattern_ty);
+            const conc_args = pool.getGenericTypeArgs(conc_unwrapped);
+            if (pat_args.len != conc_args.len) return;
+            for (pat_args, conc_args) |raw_p, raw_c| {
+                matchFnTypeParamsOnStack(
+                    pool,
+                    TypeId.fromInt(raw_p),
+                    TypeId.fromInt(raw_c),
+                    fn_param_keys,
+                    fn_param_vals,
+                    depth + 1,
+                );
+            }
+        },
+        else => {},
+    }
+}
+
 /// Redirects prototype-only trait method calls (`Hasher.write_u64`, `Hash.hash`, `Equatable.eq`, `Comparable.cmp`,
 /// `Default.default`, `FromCliStr.parse_cli_str`, `Serialize.serialize`, `Deserialize.deserialize`, `Arbitrary.arbitrary`,
 /// `Display.fmt`, etc.) inside a monomorphized `spec` body to their concrete `impl` method (`STD-04` Trap 1B).
@@ -4028,7 +4143,8 @@ fn resolveMonomorphizedTraitMethodCall(
     ) orelse return;
 
     const impl_sym = sym_table.getSymbol(resolved.impl_sym_idx).*;
-    if (pool.getFnSignatureView(impl_sym.type_id)) |impl_sig| {
+    const impl_sig_opt = pool.getFnSignatureView(impl_sym.type_id);
+    if (impl_sig_opt) |impl_sig| {
         if (impl_sig.paramCount() != sub_cs.args_len) return;
     }
 
@@ -4046,20 +4162,94 @@ fn resolveMonomorphizedTraitMethodCall(
     if (resolved.type_args_len > 0) {
         const old_start = sub_cs.type_args_start;
         const old_len: usize = sub_cs.type_args_len;
-        const new_len: usize = @as(usize, resolved.type_args_len) + old_len;
-        if (spec.extra_args.ensureUnusedCapacity(spec.allocator, new_len)) |_| {
-            const new_start: u32 = @intCast(spec.extra_args.items.len);
-            for (0..resolved.type_args_len) |ti| {
-                spec.extra_args.appendAssumeCapacity(impl_targs[ti].toU32());
-            }
-            if (old_len > 0 and old_start + old_len <= new_start) {
-                for (0..old_len) |oi| {
-                    spec.extra_args.appendAssumeCapacity(spec.extra_args.items[old_start + oi]);
+
+        var fn_param_keys: [16]TypeId = undefined;
+        var fn_param_vals: [16]TypeId = @splat(.err_ty);
+        var fn_param_count: usize = 0;
+        var has_const_fn_param = false;
+        if (!impl_sym.target_scope.isNone()) {
+            for (sym_table.getScopeMembers(impl_sym.target_scope)) |mem_idx| {
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                    if (fn_param_count < fn_param_keys.len) {
+                        fn_param_keys[fn_param_count] = mem_sym.type_id;
+                    }
+                    fn_param_count += 1;
+                } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                    has_const_fn_param = true;
+                    fn_param_count += 1;
                 }
             }
-            sub_cs.type_args_start = new_start;
-            sub_cs.type_args_len = @intCast(new_len);
-        } else |_| {}
+        }
+
+        if (fn_param_count > 0 and old_len == 0) {
+            // Method-level generic args were inferred without turbofish (e.g., `TokenKey[T].hash[H]`):
+            // infer `fn_param_vals` so `[owner_params..., fn_params...]` stays aligned, or leave `type_args_len = 0`
+            // so `D5` unifies both owner and method params from `(arg_tys, ret_ty)` without misbinding `fn_param[0]`.
+            var has_all_fn_params = !has_const_fn_param and fn_param_count <= fn_param_keys.len;
+            if (has_all_fn_params) {
+                if (impl_sig_opt) |impl_sig| {
+                    const pair_n = @min(impl_sig.paramCount(), arg_cap);
+                    for (0..pair_n) |pi| {
+                        matchFnTypeParamsOnStack(
+                            pool,
+                            impl_sig.getParamType(pi),
+                            arg_ty_buf[pi],
+                            fn_param_keys[0..fn_param_count],
+                            fn_param_vals[0..fn_param_count],
+                            0,
+                        );
+                    }
+                    matchFnTypeParamsOnStack(
+                        pool,
+                        impl_sig.ret_ty,
+                        sub_cs.ret_ty,
+                        fn_param_keys[0..fn_param_count],
+                        fn_param_vals[0..fn_param_count],
+                        0,
+                    );
+                }
+                for (fn_param_vals[0..fn_param_count]) |inferred_ty| {
+                    if (inferred_ty.isError()) {
+                        has_all_fn_params = false;
+                        break;
+                    }
+                }
+            }
+            if (has_all_fn_params) {
+                const full_len: usize = @as(usize, resolved.type_args_len) + fn_param_count;
+                if (spec.extra_args.ensureUnusedCapacity(spec.allocator, full_len)) |_| {
+                    const new_start: u32 = @intCast(spec.extra_args.items.len);
+                    for (0..resolved.type_args_len) |ti| {
+                        spec.extra_args.appendAssumeCapacity(impl_targs[ti].toU32());
+                    }
+                    for (0..fn_param_count) |fi| {
+                        spec.extra_args.appendAssumeCapacity(fn_param_vals[fi].toU32());
+                    }
+                    sub_cs.type_args_start = new_start;
+                    sub_cs.type_args_len = @intCast(full_len);
+                } else |_| {}
+            }
+        } else {
+            const skip_self_prefix: usize = if (fn_param_count > 0 and old_len == fn_param_count + 1) 1 else 0;
+            const kept_old_len: usize = old_len - skip_self_prefix;
+            const new_len: usize = @as(usize, resolved.type_args_len) + kept_old_len;
+            if (spec.extra_args.ensureUnusedCapacity(spec.allocator, new_len)) |_| {
+                const new_start: u32 = @intCast(spec.extra_args.items.len);
+                for (0..resolved.type_args_len) |ti| {
+                    spec.extra_args.appendAssumeCapacity(impl_targs[ti].toU32());
+                }
+                if (kept_old_len > 0 and old_start + old_len <= new_start) {
+                    for (0..kept_old_len) |oi| {
+                        spec.extra_args.appendAssumeCapacity(
+                            spec.extra_args.items[old_start + skip_self_prefix + oi],
+                        );
+                    }
+                }
+                sub_cs.type_args_start = new_start;
+                sub_cs.type_args_len = @intCast(new_len);
+            } else |_| {}
+        }
     }
 }
 
@@ -5207,6 +5397,33 @@ fn isCalleeTargetEqual(
     };
 }
 
+/// Extracts the concrete fixed-array length `N` when `.unary_op(.ptr_cast / .bitcast_op)` widens `&[T; N]` to a slice.
+fn extractArrayToSliceCastLen(pool: *const InternPool, src_ty: TypeId, dst_ty: TypeId) ?u32 {
+    const unwrapped_src = pool.unwrapUnderlyingType(src_ty);
+    const unwrapped_dst = pool.unwrapUnderlyingType(dst_ty);
+    if (unwrapped_src.isError() or unwrapped_dst.isError()) return null;
+    const dst_is_slice = pool.isSliceRefType(unwrapped_dst) or blk_raw_dst: {
+        const dst_node = pool.getNode(unwrapped_dst);
+        if (dst_node.tag != .raw_ptr_ty) break :blk_raw_dst false;
+        const dst_inner = pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+        const dst_tag = pool.getNode(dst_inner).tag;
+        break :blk_raw_dst dst_tag == .slice_ty or dst_tag == .soa_slice_ty;
+    };
+    if (!dst_is_slice) return null;
+    const src_outer = pool.getNode(unwrapped_src);
+    if (src_outer.tag != .ref_ty and src_outer.tag != .mut_ref_ty and src_outer.tag != .raw_ptr_ty) {
+        return null;
+    }
+    const src_inner = pool.unwrapUnderlyingType(TypeId.fromInt(src_outer.lhs));
+    const arr_node = pool.getNode(src_inner);
+    if ((arr_node.tag == .array_ty or arr_node.tag == .soa_array_ty) and
+        (arr_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+    {
+        return arr_node.rhs;
+    }
+    return null;
+}
+
 /// Computes a 64-bit `Wyhash(0)` digest of all projected field byte offsets, interior field shapes,
 /// folded constants, and resolved callees inside a specialized `MirBody`.
 fn computeFieldOffsetsAndCalleesDigest(
@@ -5364,9 +5581,21 @@ fn computeFieldOffsetsAndCalleesDigest(
     }
     for (0..body.insts.len) |inst_idx| {
         const inst = body.insts.get(inst_idx);
+        if (inst.op == .unary_op) {
+            if (inst.operands.lhs < body.insts.len) {
+                const src_ty = body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id;
+                if (extractArrayToSliceCastLen(pool, src_ty, inst.type_id)) |arr_len| {
+                    hasher.update(std.mem.asBytes(&inst.aux_u16));
+                    hasher.update(std.mem.asBytes(&arr_len));
+                }
+            }
+            continue;
+        }
         if (inst.op == .aggregate_make) {
             const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
-            if (agg_kind == .closure_make) {
+            if (agg_kind == .array_repeat) {
+                hasher.update(std.mem.asBytes(&inst.operands.rhs));
+            } else if (agg_kind == .closure_make) {
                 hashCalleeTargetCanonical(
                     &hasher,
                     inst.operands.lhs,
@@ -5704,7 +5933,14 @@ fn specializeClosureTemplateRecursive(
             }
         } else if (inst.op == .aggregate_make) {
             const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
-            if (agg_kind == .closure_make) {
+            if (agg_kind == .array_repeat) {
+                const subst_arr_node = pool.getNode(pool.unwrapUnderlyingType(inst.type_id));
+                if ((subst_arr_node.tag == .array_ty or subst_arr_node.tag == .soa_array_ty) and
+                    (subst_arr_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                {
+                    inst.operands.rhs = subst_arr_node.rhs;
+                }
+            } else if (agg_kind == .closure_make) {
                 if (tmpl_map.lookup(DefId.fromInt(inst.operands.lhs), .none, sym_table)) |nested_clos_idx| {
                     const nested_def = try specializeClosureTemplateRecursive(
                         allocator,
@@ -6953,7 +7189,14 @@ fn runPassD5MonomorphizeAndPromote(
                     }
                 } else if (inst.op == .aggregate_make) {
                     const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
-                    if (agg_kind == .closure_make) {
+                    if (agg_kind == .array_repeat) {
+                        const subst_arr_node = pool.getNode(pool.unwrapUnderlyingType(inst.type_id));
+                        if ((subst_arr_node.tag == .array_ty or subst_arr_node.tag == .soa_array_ty) and
+                            (subst_arr_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                        {
+                            inst.operands.rhs = subst_arr_node.rhs;
+                        }
+                    } else if (agg_kind == .closure_make) {
                         if (tmpl_map.lookup(DefId.fromInt(inst.operands.lhs), .none, sym_table)) |clos_tmpl_idx| {
                             const clos_def = try specializeClosureTemplateRecursive(
                                 allocator,
@@ -10084,6 +10327,12 @@ fn computeMirBodyStructuralHashWithInterner(
                     const nl = if (inst.operands.lhs < val_norm.len) val_norm[inst.operands.lhs] else mir.NONE_U32;
                     hasher.update(std.mem.asBytes(&nl));
                     hasher.update(std.mem.asBytes(&inst.operands.rhs));
+                    if (inst.op == .unary_op and inst.operands.lhs < body.insts.len) {
+                        const src_ty = body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id;
+                        if (extractArrayToSliceCastLen(pool, src_ty, inst.type_id)) |arr_len| {
+                            hasher.update(std.mem.asBytes(&arr_len));
+                        }
+                    }
                 },
                 .aggregate_extract => {
                     const nl = if (inst.operands.lhs < val_norm.len) val_norm[inst.operands.lhs] else mir.NONE_U32;
@@ -10548,6 +10797,15 @@ pub fn isMirBodyStructurallyEqual(
                 .copy_val, .unary_op, .bitfield_extract, .ghost_access_end => {
                     if (val_a[inst_a.operands.lhs] != val_b[inst_b.operands.lhs] or
                         inst_a.operands.rhs != inst_b.operands.rhs) return false;
+                    if (inst_a.op == .unary_op) {
+                        const src_ty_a = body_a.getInst(MirValueId.fromInt(inst_a.operands.lhs)).type_id;
+                        const src_ty_b = body_b.getInst(MirValueId.fromInt(inst_b.operands.lhs)).type_id;
+                        if (extractArrayToSliceCastLen(pool, src_ty_a, inst_a.type_id) !=
+                            extractArrayToSliceCastLen(pool, src_ty_b, inst_b.type_id))
+                        {
+                            return false;
+                        }
+                    }
                 },
                 .aggregate_extract => {
                     if (val_a[inst_a.operands.lhs] != val_b[inst_b.operands.lhs] or

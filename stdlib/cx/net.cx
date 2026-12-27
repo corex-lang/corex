@@ -53,7 +53,6 @@ use ./crypto/tls_sig;
 use ./crypto/wyhash;
 use ./crypto/x25519;
 use ./env;
-use ./fs;
 use ./io.{ErrDomain, IoError, IoErrorBits, IoErrorKind, IoOp, pack_io_error_bits};
 use ./path.Path;
 use ./time.{Duration, Instant, SystemTime};
@@ -3448,7 +3447,7 @@ fn normalize_lookup_host(host: str, /): str {
 /| Reads a bounded configuration `Path` (`<= 64 KiB`, e.g., `/etc/hosts` or `/etc/resolv.conf`) under `net` cap.
 @std_cap_boundary(emits: [net], clears: [fs, ffi, unsafe_op, blocking_sync])
 fn read_net_config_path(file_path: Path, /): Vec[u8]? {
-    if fs.read_to_bytes(file_path, max_bytes: 65_536_usize) is .Ok(content) {
+    if file_path.read_bytes(max_bytes: 65_536_usize) is .Ok(content) {
         return .Some(own content);
     }
     return .None;
@@ -3456,7 +3455,7 @@ fn read_net_config_path(file_path: Path, /): Vec[u8]? {
 
 /| Reads a bounded configuration file (`<= 64 KiB`) by UTF-8 `file_path` under `net` cap.
 fn read_net_config_bytes(file_path: str, /): Vec[u8]? {
-    return read_net_config_path(Path.new(file_path));
+    return read_net_config_path(Path(file_path));
 }
 
 /| Queries `SystemRoot` on Windows (`C:\Windows` fallback) and reads `…\System32\drivers\etc\hosts`.
@@ -5328,7 +5327,7 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
 
 /| Loads PEM certificates from `pem_path` (`Path`) into `bundle` when present (`0` on missing file).
 fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /): u32 {
-    if fs.read_to_bytes(pem_path, max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
+    if pem_path.read_bytes(max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
         return bundle.add_pem_bytes(raw_pem.as_slice()) catch 0_u32;
     }
     return 0_u32;
@@ -5336,7 +5335,7 @@ fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /): u32 {
 
 /| Loads PEM certificates from `pem_path` (`str`) into `bundle` when the file exists (`0` on missing file).
 fn try_load_pem_file_into(pem_path: str, bundle: &mut CertBundle, /): u32 {
-    return try_load_pem_path_into(Path.new(pem_path), bundle);
+    return try_load_pem_path_into(Path(pem_path), bundle);
 }
 
 // -------------- TLS 1.3 Key Schedule & Handshake --------------
@@ -7671,10 +7670,8 @@ impl CertBundle {
             if env.get_var_os("SSL_CERT_FILE") is .Some(override_pb) {
                 _ = try_load_pem_path_into(override_pb.as_path(), &mut bundle);
             }
-            if fs.read_to_bytes(
-                Path.new("/System/Library/Keychains/SystemRootCertificates.keychain"),
-                max_bytes: MAX_CERT_BUNDLE_FILE_BYTES,
-            ) is .Ok(kych_data) {
+            if Path("/System/Library/Keychains/SystemRootCertificates.keychain")
+                .read_bytes(max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(kych_data) {
                 _ = extract_apple_keychain_certs(kych_data.as_slice(), &mut bundle);
             }
             _ = try_load_pem_file_into("/etc/ssl/cert.pem", &mut bundle);

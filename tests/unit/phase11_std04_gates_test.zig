@@ -35,9 +35,9 @@ const type_system = corex.type_system;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `cx/std04_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `56` mounted standard-library `FileId`s (`55` `STD_CORE_MODULES` + `1` probe).
+    /// Fixed storage for up to `59` mounted standard-library `FileId`s (`58` `STD_CORE_MODULES` + `1` probe).
     storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
-    /// Active count (`55` without probe, `56` with `cx/std04_probe`).
+    /// Active count (`58` without probe, `59` with `cx/std04_probe`).
     count: usize = 0,
     /// Optional `FileId` of the mounted `cx/std04_probe` submodule.
     probe_fid: FileId = .none,
@@ -50,7 +50,7 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..55`) module paths (`55` files).
+/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..58`) module paths (`58` files).
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
@@ -94,7 +94,7 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all `55` canonical `core/` + `stdlib/cx/` files (plus optional `cx/std04_probe`) into `db`.
+/// Mounts all `58` canonical `core/` + `stdlib/cx/` files (plus optional `cx/std04_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1842,7 +1842,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\
         \\use cx/col.{Map, Vec};
         \\use cx/env;
-        \\use cx/fs.File;
+        \\use cx/fs.{File, Path};
         \\use cx/mem.{Arena, Layout, OwnPtr};
         \\use cx/test.{ChoiceCursor, ValueProfileRings, assert_bytes_eq, fuzz, sim};
         \\use cx/time.{Duration, Instant};
@@ -1943,7 +1943,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\            }
         \\            own slab_arena.release();
         \\
-        \\            var synced_file = File.create("wal_committed.bin") catch return;
+        \\            var synced_file: File = Path("wal_committed.bin").create() catch return;
         \\            if synced_file.write_all(b"durable-header") is .Err(_) {
         \\                synced_file.close();
         \\                return;
@@ -1955,7 +1955,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\            _ = synced_file.write_all(b"-torn-tail").ok();
         \\            synced_file.close();
         \\
-        \\            if File.create("unsynced_temp.bin") is .Ok(temp_f) {
+        \\            if Path("unsynced_temp.bin").create() is .Ok(temp_f) {
         \\                var mut_tmp = own temp_f;
         \\                _ = mut_tmp.write_all(b"ephemeral").ok();
         \\                mut_tmp.close();
@@ -1963,10 +1963,10 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\
         \\            sim.crash_remount_vfs();
         \\
-        \\            if cx.fs.exists("unsynced_temp.bin") {
+        \\            if Path("unsynced_temp.bin").exists() {
         \\                unreachable
         \\            }
-        \\            var reopened = File.open("wal_committed.bin") catch unreachable;
+        \\            var reopened: File = Path("wal_committed.bin").open() catch unreachable;
         \\            var check_buf: [u8; 32] = [0_u8; 32];
         \\            let n_read: usize = reopened.read(&mut check_buf) catch unreachable;
         \\            reopened.close();
@@ -2136,6 +2136,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
     const fuzz_src = try std.fmt.allocPrint(
         allocator,
         \\use cx/col.Vec;
+        \\use cx/fs.Path;
         \\use cx/test.{{ValueProfileRings, fuzz, sim}};
         \\
         \\pub fn main(): i32 {{
@@ -2191,7 +2192,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\        shrunk.as_slice(),
         \\        corpus_root: "{s}",
         \\    ) catch return 3;
-        \\    if not cx.fs.exists(saved_path.as_str()) {{
+        \\    if not Path(saved_path.as_str()).exists() {{
         \\        return 4;
         \\    }}
         \\    return 0;
@@ -3187,7 +3188,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    TransactionalPatcher,
         \\};
         \\use cx/env;
-        \\use cx/fs.{File, Mmap, RawOsFd, StagedAtomicFile};
+        \\use cx/fs.{File, Mmap, Path, RawOsFd, StagedAtomicFile};
         \\use cx/io.{IoErrorKind, SliceWriter, Writer};
         \\use cx/mem.Arena;
         \\use cx/serde;
@@ -3562,8 +3563,8 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    };
         \\    let sim_res = sim.run(
         \\        || {
-        \\            var vfs_file = File.create("vfs_bounds.bin") catch unreachable;
-        \\            let staged = StagedAtomicFile.create("staged_ebadf.bin") catch {
+        \\            var vfs_file: File = Path("vfs_bounds.bin").create() catch unreachable;
+        \\            let staged = StagedAtomicFile.create(Path("staged_ebadf.bin")) catch {
         \\                vfs_file.close();
         \\                unreachable
         \\            };

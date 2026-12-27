@@ -16,6 +16,7 @@ use ./cli.render_unified_diff;
 use ./cli/glyphs;
 use ./col.{Map, Set, SmallVec, Vec};
 use ./crypto/wyhash;
+use ./encoding.Hex;
 use ./env;
 use ./fs.Dir;
 use ./io.{SliceWriter, Writer, eprintln, println};
@@ -31,7 +32,7 @@ use ./mem.{
     exit_alloc_exempt,
     snapshot_alloc_telemetry,
 };
-use ./path.PathBuf;
+use ./path.{Path, PathBuf};
 use ./process.{Command, Stdio};
 use ./str.{String, plural};
 use ./time.Instant;
@@ -268,12 +269,6 @@ const MAX_RECORDED_SPANS: usize = 16_384;
 
 /| Canonical quiet `NaN` bit pattern (`0x7FF8_0000_0000_0000`) for cross-ISA float determinism.
 const CANONICAL_QNAN_F64_BITS: u64 = 0x7FF8_0000_0000_0000_u64;
-
-/| Lowercase hexadecimal ASCII digit table.
-pub(super) const HEX_DIGITS_LOWER: [u8; 16] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
-    b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
-];
 
 /| Active test execution mode tag for normal unit tests (`0`).
 const TEST_MODE_UNIT: u8 = 0_u8;
@@ -589,12 +584,12 @@ fn dump_sancov_at_exit() {
         sancov_path.push_str(explicit_out);
     } else if env.get_var_buf("COREX_SANCOV_DIR", &mut dir_path_buf) is .Ok(sancov_dir)
         and not sancov_dir.is_empty() {
-        _ = cx.fs.create_dir_all(sancov_dir).ok();
+        _ = Path(sancov_dir).mkdir(parents: true).ok();
         let pid_txt = String.fmt(f"{env.process_id()}");
-        sancov_path.push_str(sancov_dir);
-        sancov_path.push_str("/corex-");
-        sancov_path.push_str(pid_txt.as_str());
-        sancov_path.push_str(".sancov");
+        let joined_sancov: PathBuf = Path(sancov_dir) / f"corex-{pid_txt.as_str()}.sancov";
+        if joined_sancov.as_str() is .Some(joined_txt) {
+            sancov_path.push_str(joined_txt);
+        }
     } else if env.get_var_buf("COREX_DUMP_SANCOV", &mut flag_buf) is .Ok(flag_val)
         and (flag_val == "1" or flag_val == "true") {
         let pid_txt = String.fmt(f"{env.process_id()}");
@@ -690,9 +685,8 @@ fn dump_sancov_at_exit() {
             }
             pc_span_i += 1;
         }
-        _ = cx
-            .fs
-            .write_atomic(sancov_path.as_str(), raw_sancov.as_slice(), durability: .CrashSafe)
+        _ = Path(sancov_path.as_str())
+            .write_atomic(raw_sancov.as_slice(), durability: .CrashSafe)
             .ok();
     }
 }
@@ -877,17 +871,10 @@ pub(super) fn sanitize_artifact_slug(name: str, /): String {
 
 /| Appends a two-digit uppercase hex byte representation of `val` into `dst`.
 fn push_hex_byte_upper(dst: &mut Vec[u8], val: u8, /) {
-    let hi_idx = (val >> 4_u8) as usize;
-    let lo_idx = (val & 0x0F_u8) as usize;
-    let hex_upper: [u8; 16] = [
-        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
-        b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
-    ];
-    if hi_idx < hex_upper.len() {
-        dst.push(hex_upper[hi_idx]);
-    }
-    if lo_idx < hex_upper.len() {
-        dst.push(hex_upper[lo_idx]);
+    let src_byte: [u8; 1] = [val];
+    var pair_buf: [u8; 2] = [0_u8; 2];
+    if Hex.encode_into(&src_byte, &mut pair_buf, upper: true) is .Ok(hex_pair) {
+        dst.extend_from_slice(hex_pair.as_bytes());
     }
 }
 
@@ -1039,67 +1026,30 @@ fn record_runner_outcome(did_pass: bool, was_skipped: bool, /) {
     }
 }
 
-/| Decodes a single ASCII hexadecimal byte into `0..=15`, returning `.None` on non-hex input.
-@no_fuzz_instrument
-fn decode_hex_nibble(ch_byte: u8, /): u8? {
-    if ch_byte >= b'0' and ch_byte <= b'9' {
-        return .Some(ch_byte - b'0');
-    } else if ch_byte >= b'a' and ch_byte <= b'f' {
-        return .Some((ch_byte - b'a') + 10_u8);
-    } else if ch_byte >= b'A' and ch_byte <= b'F' {
-        return .Some((ch_byte - b'A') + 10_u8);
-    }
-    return .None;
-}
-
 /| Decodes an optional-`0x`-prefixed hexadecimal string into raw bytes (`""` or `"0x"` yields empty `Vec[u8]`).
 @no_fuzz_instrument
 fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? {
-    let raw: &[u8] = hex_text.as_bytes();
-    var start_idx: usize = 0;
-    var end_idx: usize = raw.len();
-    while start_idx < end_idx and raw.get_copy(start_idx) is .Some(lead) {
-        if lead == b' ' or lead == b'\t' or lead == b'\r' or lead == b'\n' {
-            start_idx += 1;
-        } else {
-            break;
-        }
-    }
-    while end_idx > start_idx {
-        let tail_idx: usize = end_idx -% 1_usize;
-        if raw.get_copy(tail_idx) is .Some(tail)
-            and (tail == b' ' or tail == b'\t' or tail == b'\r' or tail == b'\n') {
-            end_idx = tail_idx;
-        } else {
-            break;
-        }
-    }
-    if (end_idx -% start_idx) >= 2_usize
-        and raw.get_copy(start_idx) == .Some(b'0')
-        and (
-            raw.get_copy(start_idx +% 1_usize) == .Some(b'x')
-                or raw.get_copy(start_idx +% 1_usize) == .Some(b'X')
-        ) {
-        start_idx +%= 2_usize;
-    }
-    let hex_len: usize = end_idx -% start_idx;
-    if hex_len == 0_usize {
+    let trimmed: str = hex_text.trim();
+    let clean_hex: str = if trimmed.strip_prefix("0x") is .Some(after_lo) => after_lo
+        else if trimmed.strip_prefix("0X") is .Some(after_hi) => after_hi
+        else trimmed;
+    if clean_hex.is_empty() {
         return .Some(Vec[u8].new());
     }
-    if hex_len > MAX_FUZZ_REPLAY_HEX_CHARS or (hex_len & 1_usize) != 0_usize {
+    if clean_hex.len() > MAX_FUZZ_REPLAY_HEX_CHARS or (clean_hex.len() & 1_usize) != 0_usize {
         return .None;
     }
-    var decoded = Vec[u8].with_capacity(hex_len >> 1_usize);
-    var pos: usize = start_idx;
-    while pos +% 1_usize < end_idx {
-        let hi_byte: u8 = raw.get_copy(pos) orelse return .None;
-        let lo_byte: u8 = raw.get_copy(pos +% 1_usize) orelse return .None;
-        let nibble_hi: u8 = decode_hex_nibble(hi_byte) orelse return .None;
-        let nibble_lo: u8 = decode_hex_nibble(lo_byte) orelse return .None;
-        decoded.push((nibble_hi << 4_u8) | nibble_lo);
-        pos +%= 2_usize;
+    let out_len: usize = clean_hex.len() >> 1_usize;
+    var decoded = Vec[u8].with_capacity(out_len);
+    var fill_i: usize = 0;
+    while fill_i < out_len {
+        decoded.push(0_u8);
+        fill_i += 1;
     }
-    return .Some(own decoded);
+    if Hex.decode_into(clean_hex, decoded.as_mut_slice()) is .Ok(_) {
+        return .Some(own decoded);
+    }
+    return .None;
 }
 
 /| Reads `COREX_FUZZ_INPUT_HEX`, returning `(0, [])` when unset, `(1, bytes)` when valid, or `(2, [])` when malformed.
@@ -1152,13 +1102,10 @@ fn append_bytes_hex_lower(dst: &mut Vec[u8], bytes: &[u8], /) {
         if taken >= MAX_IPC_FUZZ_HEX_BYTES {
             break;
         }
-        let hi_idx = (byte_val >> 4_u8) as usize;
-        let lo_idx = (byte_val & 0x0F_u8) as usize;
-        if hi_idx < HEX_DIGITS_LOWER.len() {
-            dst.push(HEX_DIGITS_LOWER[hi_idx]);
-        }
-        if lo_idx < HEX_DIGITS_LOWER.len() {
-            dst.push(HEX_DIGITS_LOWER[lo_idx]);
+        let one_byte: [u8; 1] = [byte_val];
+        var pair_buf: [u8; 2] = [0_u8; 2];
+        if Hex.encode_into(&one_byte, &mut pair_buf) is .Ok(hex_pair) {
+            dst.extend_from_slice(hex_pair.as_bytes());
         }
         taken += 1;
     }
@@ -1167,15 +1114,10 @@ fn append_bytes_hex_lower(dst: &mut Vec[u8], bytes: &[u8], /) {
 /| Formats `data` (clamped to `MAX_IPC_FUZZ_HEX_BYTES`) as a lowercase hexadecimal `String`.
 @no_fuzz_instrument
 fn format_bytes_hex_summary(data: &[u8], /): String {
-    let clamped_len: usize = if data.len() <= MAX_IPC_FUZZ_HEX_BYTES => data.len()
-        else MAX_IPC_FUZZ_HEX_BYTES;
-    var hex_buf = Vec[u8].with_capacity(clamped_len * 2_usize);
-    append_bytes_hex_lower(&mut hex_buf, data);
-    var out = String.new();
-    if str_from_valid_utf8(hex_buf.as_slice()) is .Some(hex_txt) {
-        out.push_str(hex_txt);
+    if data.len() > MAX_IPC_FUZZ_HEX_BYTES {
+        return Hex.encode(data[0..MAX_IPC_FUZZ_HEX_BYTES]);
     }
-    return own out;
+    return Hex.encode(data);
 }
 
 /| Appends decimal digits of `val` into `dst` without intermediate `String` allocation.
@@ -1212,13 +1154,10 @@ fn append_json_string(dst: &mut Vec[u8], text: str, /) {
             dst.extend_from_slice(b"\\t");
         } else if byte_val < 0x20_u8 {
             dst.extend_from_slice(b"\\u00");
-            let hi_idx = (byte_val >> 4_u8) as usize;
-            let lo_idx = (byte_val & 0x0F_u8) as usize;
-            if hi_idx < HEX_DIGITS_LOWER.len() {
-                dst.push(HEX_DIGITS_LOWER[hi_idx]);
-            }
-            if lo_idx < HEX_DIGITS_LOWER.len() {
-                dst.push(HEX_DIGITS_LOWER[lo_idx]);
+            let one_byte: [u8; 1] = [byte_val];
+            var pair_buf: [u8; 2] = [0_u8; 2];
+            if Hex.encode_into(&one_byte, &mut pair_buf) is .Ok(hex_pair) {
+                dst.extend_from_slice(hex_pair.as_bytes());
             }
         } else {
             dst.push(byte_val);
@@ -1657,9 +1596,9 @@ fn emit_assertion_ipc_event(
     );
 }
 
-/| Spawns `current_exe()` isolated to `COREX_TEST_SINGLE_CHILD=name` and verifies panic exit (plus `expected_panic_msg` in `stderr`).
+/| Spawns `Path.current_exe()` isolated to `COREX_TEST_SINGLE_CHILD=name` and verifies panic exit (plus `expected_panic_msg` in `stderr`).
 fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
-    let exe_path: PathBuf = env.current_exe() catch {
+    let exe_path: PathBuf = Path.current_exe() catch {
         eprintln(f"  {glyphs.FAIL} {name} (failed to resolve current executable for panic check)");
         return false;
     };
@@ -1705,11 +1644,11 @@ fn did_child_test_panic(name: str, expected_panic_msg: str, /): bool {
 fn load_committed_corpus_inputs(target_name: str, /): Vec[Vec[u8]] {
     var inputs = Vec[Vec[u8]].new();
     let slug: String = sanitize_artifact_slug(target_name);
-    let dir_path = String.fmt(f"tests/fuzz/corpus/{slug.as_str()}");
-    if not cx.fs.exists(dir_path.as_str()) {
+    let dir_pb: PathBuf = Path("tests/fuzz/corpus") / slug.as_str();
+    if not dir_pb.exists() {
         return own inputs;
     }
-    let dir_handle: Dir = Dir.open(dir_path.as_str()) catch {
+    let dir_handle: Dir = dir_pb.open_dir() catch {
         return own inputs;
     };
     var iter = dir_handle.entries() catch {
@@ -1721,25 +1660,10 @@ fn load_committed_corpus_inputs(target_name: str, /): Vec[Vec[u8]] {
             break;
         };
         if next_opt is .Some(entry) {
-            let entry_bytes: &[u8] = entry.name.as_bytes();
-            let suffix: &[u8] = b".cxfuzz";
-            if entry_bytes.len() >= suffix.len() {
-                let tail_start: usize = entry_bytes.len() -% suffix.len();
-                var has_ext = true;
-                var k: usize = 0;
-                while k < suffix.len() {
-                    let idx: usize = tail_start +% k;
-                    if idx >= entry_bytes.len() or entry_bytes[idx] != suffix[k] {
-                        has_ext = false;
-                        break;
-                    }
-                    k += 1;
-                }
-                if has_ext and str_from_valid_utf8(entry_bytes) is .Some(file_name) {
-                    let full_path = String.fmt(f"{dir_path.as_str()}/{file_name}");
-                    if cx.fs.read_to_bytes(full_path.as_str()) is .Ok(raw_vec) {
-                        inputs.push(own raw_vec);
-                    }
+            if entry.name.as_path().suffix() == ".cxfuzz" {
+                let full_pb: PathBuf = dir_pb.as_path() / entry.name.as_path();
+                if full_pb.read_bytes() is .Ok(raw_vec) {
+                    inputs.push(own raw_vec);
                 }
             }
         } else {
@@ -2795,6 +2719,9 @@ pub fn assert_snapshot(
         panic(bad_msg.as_str(), loc: loc);
     }
     let norm_actual: String = normalize_lf_string(actual);
+    let snap_leaf: String = if name.ends_with(".snap") => String.from_str(name)
+        else String.fmt(f"{name}.snap");
+    let snap_pb: PathBuf = Path(snap_dir) / snap_leaf.as_str();
     let snap_path: String = if name.ends_with(".snap") => String.fmt(f"{snap_dir}/{name}")
         else String.fmt(f"{snap_dir}/{name}.snap");
 
@@ -2817,16 +2744,15 @@ pub fn assert_snapshot(
             emit_assertion_ipc_event(loc, ci_msg.as_str(), false, "", "", "");
             panic(ci_msg.as_str(), loc: loc);
         }
-        cx.fs.create_dir_all(snap_dir) catch |mkdir_err| {
+        Path(snap_dir).mkdir(parents: true) catch |mkdir_err| {
             let mkdir_msg = String.fmt(
                 f"assert_snapshot: failed to create snapshot directory `{snap_dir}`: {mkdir_err}",
             );
             emit_assertion_ipc_event(loc, mkdir_msg.as_str(), false, "", "", "");
             panic(mkdir_msg.as_str(), loc: loc);
         };
-        cx.fs.write_atomic(
-            snap_path.as_str(),
-            norm_actual.as_bytes(),
+        snap_pb.write_atomic(
+            norm_actual.as_str(),
             durability: .CrashSafe,
         ) catch |write_err| {
             let write_msg = String.fmt(
@@ -2838,7 +2764,7 @@ pub fn assert_snapshot(
         return;
     }
 
-    let raw_expected: String = cx.fs.read_to_string(snap_path.as_str()) catch {
+    let raw_expected: String = snap_pb.read_text() catch {
         let missing_msg = String.fmt(
             f"assert_snapshot: missing golden snapshot `{snap_path.as_str()}`",
         );
@@ -4181,20 +4107,20 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
             assert(got_env == "deterministic");
 
             // `SimVfs` durability barrier vs `crash_remount_vfs` unsynced rollback:
-            var durable_f = cx.fs.File.create("durable.log") catch unreachable;
+            var durable_f = Path("durable.log").create() catch unreachable;
             durable_f.write_all(b"v1-committed") catch unreachable;
             durable_f.sync(.CrashSafe) catch unreachable;
             durable_f.write_all(b"-unflushed-tail") catch unreachable;
             durable_f.close();
 
-            var volatile_f = cx.fs.File.create("volatile.tmp") catch unreachable;
+            var volatile_f = Path("volatile.tmp").create() catch unreachable;
             volatile_f.write_all(b"lost-on-crash") catch unreachable;
             volatile_f.close();
 
             sim.crash_remount_vfs();
 
-            assert(not cx.fs.exists("volatile.tmp"));
-            var reopen_f = cx.fs.File.open("durable.log") catch unreachable;
+            assert(not Path("volatile.tmp").exists());
+            var reopen_f = Path("durable.log").open() catch unreachable;
             var read_buf: [u8; 32] = [0_u8; 32];
             let read_n: usize = reopen_f.read(&mut read_buf) catch unreachable;
             reopen_f.close();
@@ -4217,17 +4143,17 @@ test "SimWorld: PCT priority scheduling, quiescent virtual clock, Deadlock, OOM 
             }
             var env_scratch: [u8; 32] = [0_u8; 32];
             _ = cx.env.get_var_buf("SIM_MODE_KEY", &mut env_scratch) catch unreachable;
-            var durable_f = cx.fs.File.create("durable.log") catch unreachable;
+            var durable_f = Path("durable.log").create() catch unreachable;
             durable_f.write_all(b"v1-committed") catch unreachable;
             durable_f.sync(.CrashSafe) catch unreachable;
             durable_f.write_all(b"-unflushed-tail") catch unreachable;
             durable_f.close();
-            var volatile_f = cx.fs.File.create("volatile.tmp") catch unreachable;
+            var volatile_f = Path("volatile.tmp").create() catch unreachable;
             volatile_f.write_all(b"lost-on-crash") catch unreachable;
             volatile_f.close();
             sim.crash_remount_vfs();
-            assert(not cx.fs.exists("volatile.tmp"));
-            var reopen_f = cx.fs.File.open("durable.log") catch unreachable;
+            assert(not Path("volatile.tmp").exists());
+            var reopen_f = Path("durable.log").open() catch unreachable;
             var read_buf: [u8; 32] = [0_u8; 32];
             _ = reopen_f.read(&mut read_buf) catch unreachable;
             reopen_f.close();

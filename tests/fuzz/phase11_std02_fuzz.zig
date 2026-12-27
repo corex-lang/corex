@@ -24,11 +24,11 @@ const TargetSpec = corex.TargetSpec;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `STD_CORE_CANONICAL_MODULES` (`53`) and `stdlib/cx/std02_fuzz_probe.cx`.
+/// Mounted `FileId` handles for `STD_CORE_CANONICAL_MODULES` (`58`) and `stdlib/cx/std02_fuzz_probe.cx`.
 const FuzzStdBundle = struct {
-    /// Fixed storage for `54` mounted `FileId`s (`53` `.std_core` + `1` probe).
+    /// Fixed storage for `59` mounted `FileId`s (`58` `.std_core` + `1` probe).
     storage: [corex.query_db.STD_CORE_CANONICAL_MODULES.len + 1]FileId = undefined,
-    /// Active `FileId` count (`54`).
+    /// Active `FileId` count (`59`).
     count: usize = 0,
     /// `FileId` of `stdlib/cx/std02_fuzz_probe.cx`.
     probe_fid: FileId = .none,
@@ -200,7 +200,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    return z_val ^ (z_val >> 31_u64);\n" ++
         "}\n\n" ++
         "fn verify_flavor_invariants(raw: &[u8], flavor: PathFlavor, /): bool {\n" ++
-        "    let path_view = Path.from_bytes(raw);\n" ++
+        "    let path_view = Path(raw);\n" ++
         "    var fwd = Vec[Component].new();\n" ++
         "    var it_fwd: ComponentsIter = components_with_flavor(path_view, flavor);\n" ++
         "    while it_fwd.next() is .Some(comp_f) {\n" ++
@@ -224,7 +224,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    }\n" ++
         "    let norm1: PathBuf = normalize_lexical_with_flavor(path_view, flavor);\n" ++
         "    let norm2: PathBuf = normalize_lexical_with_flavor(norm1.as_path(), flavor);\n" ++
-        "    return norm1.as_bytes() == norm2.as_bytes();\n" ++
+        "    return norm1.as_os_bytes() == norm2.as_os_bytes();\n" ++
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0001_u64;\n" ++
@@ -353,7 +353,7 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "        let dec_bytes: usize = decode_wtf16_to_wtf8(src_slice, &mut wtf8_buf);\n" ++
         "        let pb: PathBuf = decode_wtf16_to_path_buf(src_slice);\n" ++
         "        let wtf8_view: &[u8] = &wtf8_buf;\n" ++
-        "        if exp_bytes != dec_bytes or pb.as_bytes() != wtf8_view[0..dec_bytes] {\n" ++
+        "        if exp_bytes != dec_bytes or pb.as_os_bytes() != wtf8_view[0..dec_bytes] {\n" ++
         "            return 1000 + (round_i as% i32);\n" ++
         "        }\n" ++
         "        let enc_res: usize!Wtf8Error = encode_wtf8_to_wtf16(wtf8_view[0..dec_bytes], &mut u16_out);\n" ++
@@ -739,7 +739,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "            } else {\n" ++
         "                var chk_i = 0_usize;\n" ++
         "                while chk_i < parsed.len() {\n" ++
-        "                    if parsed[chk_i].as_bytes() != expected_pbs.as_slice()[chk_i].as_bytes() {\n" ++
+        "                    if parsed[chk_i].as_os_bytes() != expected_pbs.as_slice()[chk_i].as_os_bytes() {\n" ++
         "                        failure_code = 2000 + (iter_i as% i32);\n" ++
         "                        break;\n" ++
         "                    }\n" ++

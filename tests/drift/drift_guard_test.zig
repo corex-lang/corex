@@ -383,7 +383,7 @@ fn walkDirectoryZeroRetiredHubFiles(
     }
 }
 
-/// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 55-module `CompilerDb`.
+/// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 58-module `CompilerDb`.
 var has_verified_phase114d_gate4_in_shared_db: bool = false;
 
 /// Splits a Markdown table row on unescaped `|` delimiters (preserving `\|` inside inline code spans).
@@ -2568,11 +2568,11 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
     const FileId = corex.FileId;
     const CompilerDb = corex.CompilerDb;
     const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
-    try std.testing.expectEqual(@as(usize, 55), canonical_modules.len);
+    try std.testing.expectEqual(@as(usize, 58), canonical_modules.len);
     try std.testing.expectEqualStrings("core/lib.cx", canonical_modules[0]);
     try std.testing.expectEqualStrings("stdlib/cx/lib.cx", canonical_modules[14]);
 
-    // [1] Verify all 55 `STD_CORE_CANONICAL_MODULES` (`14` `core/` + `41` `stdlib/cx/`) emit 0 diagnostics under `--sast-strict`:
+    // [1] Verify all 58 `STD_CORE_CANONICAL_MODULES` (`14` `core/` + `44` `stdlib/cx/`) emit 0 diagnostics under `--sast-strict`:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();

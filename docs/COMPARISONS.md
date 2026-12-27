@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4e`); **`[v0.0.1]`** = scheduled in `Phase 11.4f–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4f`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -123,7 +123,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 ### 3.11 First-Class AI-Agent Toolchain: Token-Minimal NDJSON, `< 5 ms` `corex doc` & Embedded `--llm-guide` (`[Live]`)
 
 -   **Token-Minimal Streaming `--format=ndjson|json|sarif` & Surgical Auto-Repair (`ADR-28A`):** Emits pure `stdout` NDJSON (`150–400 B` per `diag`, `~6–10x` smaller than `rustc --message-format=json`, with zero ANSI noise or source-line duplication), batch JSON, and OASIS `SARIF 2.1.0` across `corex check`, `corex build`, `corex test`, and `corex upgrade` (`E0022` on invalid format). Every diagnostic carries lazy `O(log L)` 4-integer `[start_byte, end_byte, line_1b, col_1b_utf8]` spans, bijective `E0xxx` / `W0xxx/kebab-slug` codes, minimal-hop `DR-17` `wit` witness chains, byte-exact `TransactionalPatcher` `fixes` (`"app": "auto" | "unsafe" | "placeholder"`, preserving pre-fix `"fixed": true` audit records under `--fix` / `--fix-unsafe` / `--fix-code=<codes_or_slugs>`), `--max-errors=<N>` truncation tracking, `<= 250`-token `--explain=<code_or_slug>` invariant cards, and deterministic `corex test --fuzz-input=0x<hex>` counterexample replay.
--   **Sub-5 ms Zero-Daemon `corex doc` With 1-Turn Inline `T!E` Expansion (`ADR-28B`):** Queries any standard-library, dependency, or local workspace module/symbol (`corex doc cx/fs.write_atomic`, `--signatures`, `--search`, `--format=pretty|md|json`, `E0021` Jaro–Winkler typo hints) in `< 1 ms` via `<tree_blake3>.cxd` binary sidecars (`64 B` `CxdHeader` / `CxdSymbolRecord`) or `< 4 ms` via `LosslessCstArena` `subtree_size` body-skipping + single-`DefId` `FnRegionSummary` projection – expanding `T!E` / `T?!E` / `Future[T!E]` error-enum variants inline up to `@from` depth `2` (`MAX_INLINE_ERR_VARIANTS = 16`) alongside verified `@no_alloc`, `@no_panic`, `@no_block`, `max_stack`, and OS/FFI capability footers in a single turn.
+-   **Sub-5 ms Zero-Daemon `corex doc` With 1-Turn Inline `T!E` Expansion (`ADR-28B`):** Queries any standard-library, dependency, or local workspace module/symbol (`corex doc cx/path.Path.write_atomic`, `--signatures`, `--search`, `--format=pretty|md|json`, `E0021` Jaro–Winkler typo hints) in `< 1 ms` via `<tree_blake3>.cxd` binary sidecars (`64 B` `CxdHeader` / `CxdSymbolRecord`) or `< 4 ms` via `LosslessCstArena` `subtree_size` body-skipping + single-`DefId` `FnRegionSummary` projection – expanding `T!E` / `T?!E` / `Future[T!E]` error-enum variants inline up to `@from` depth `2` (`MAX_INLINE_ERR_VARIANTS = 16`) alongside verified `@no_alloc`, `@no_panic`, `@no_block`, `max_stack`, and OS/FFI capability footers in a single turn.
 -   **`< 4 KiB` Embedded `corex doc --llm-guide` & Zero-Sprawl `corex init` (`ADR-28C`–`28D`):** Inflates a `<= 4 KiB` raw-DEFLATE `.rodata` CoreX v1.0 Negative-Transfer & MVS cheat sheet (`<= 2,500` BPE tokens, compile-checked across all 5 drift-guard gates) in `< 35 µs` with zero heap allocation, while `corex init` (`< 5 ms`) embeds a 1-line `corex doc --llm-guide` discovery header in `corex.toml` and gates the 18-line vendor-neutral `AGENTS.md` strictly behind opt-in `corex init --agents`.
 
 ---
@@ -173,7 +173,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 -   **Where Python Hurts:** `50–200x` slower execution, GIL/multiprocessing friction, runtime `TypeError`/`KeyError`/`AttributeError` surprises in production, fragile packaging/virtualenv sprawl, and inability to ship a tiny standalone native binary or `< 10 KB` WASM module.
 -   **How CoreX Wins:**
-    -   **Preserves the exact ergonomic features Python developers love most** – `: ReturnType` declarations, `=>` single-expression functions, `1 File == 1 Module` `/`-separated imports, `and` / `or` / `not`, `(x := expr)` walrus bindings, `x is Pattern` / `is not`, `whole := SubPat` & `Pat where cond =>` match guards, `for item in own iter`, `if cond => a else b` inline conditionals, `f"{val=:#06x}"` / `f#"…"#` self-documenting interpolation, `"<newline> … "` dedented multiline strings, `/` and `*` keyword-only parameter zones, `= default` parameters, `[Data: str | &[u8]]` inline union bounds, and `[T = f64]` generic defaults (`[Live]`), plus unified `pathlib`-grade `(Path(dir) / sub / "main.cx").read_text()?` `/` & `/=` joining (`24 B` inline-SSO `PathBuf`, linear-time non-backtracking `glob`/`walk`, `@linear` `TempDir`, and Histogram/Myers `cx/diff`, `[v0.0.1]`) – **compiled to 100% statically verified native machine code at C speed**.
+    -   **Preserves the exact ergonomic features Python developers love most** – `: ReturnType` declarations, `=>` single-expression functions, `1 File == 1 Module` `/`-separated imports, `and` / `or` / `not`, `(x := expr)` walrus bindings, `x is Pattern` / `is not`, `whole := SubPat` & `Pat where cond =>` match guards, `for item in own iter`, `if cond => a else b` inline conditionals, `f"{val=:#06x}"` / `f#"…"#` self-documenting interpolation, `"<newline> … "` dedented multiline strings, `/` and `*` keyword-only parameter zones, `= default` parameters, `[Data: str | &[u8]]` inline union bounds, `[T = f64]` generic defaults, and unified `pathlib`-grade `(Path(dir) / sub / "main.cx").read_text()?` `/` & `/=` joining (`24 B` inline-SSO `PathBuf`, linear-time non-backtracking `glob`/`walk`, `@linear` `TempDir`, Histogram/Myers `cx/diff`, constant-time `cx/encoding`, and RFC 3986/8089 `cx/uri`, `[Live]`) – **compiled to 100% statically verified native machine code at C speed**.
     -   **Ships zero-dependency standalone binaries across all 11 desktop/server targets and `< 10 KB` `wasm32-unknown-freestanding` modules** from a single command (`[Live]`).
 
 ---
@@ -541,7 +541,7 @@ use cx/process.{Command, Output, Stdio};
 /| Reads the first line of `rel_cfg` confined strictly beneath `sandbox_root` (`openat2` / `NtCreateFile`)
 /| using a zero-`memset` `&out` stack buffer, then invokes `tool_exe` (`CVE-2024-24576` `.bat`/`.cmd` blocked).
 pub fn run_sandboxed_tool(sandbox_root: Path, rel_cfg: str, tool_exe: Path): Output!IoError {
-    let root_dir = Dir.open(sandbox_root)?;
+    let root_dir: Dir = sandbox_root.open_dir()?;
     defer root_dir.close();
 
     var cfg_file = root_dir.open_file_beneath(rel_cfg)?;
@@ -709,5 +709,38 @@ pub fn render_status_line(raw_ts: str, errors: usize, caps: TermCaps, /): String
             caps: caps,
         ),
     );
+}
+```
+
+### Showcase 17: Unified `Path` `/` Joining, `@linear` `TempDir`, Cox `rglob` & Histogram `diff` (`[Live]`)
+
+```cx
+/# Unified `Path` `/` Joining, `@linear` `TempDir`, Cox `rglob`, and Histogram `diff` (`STD-09`)
+
+use cx/diff.unified_diff_in;
+use cx/encoding.Hex;
+use cx/fs.{FsError, TempDir};
+use cx/mem.Arena;
+
+/| Stages a hex digest in a `0o700` `@linear` sandbox and diffs against `expected`.
+/|
+/| : arena: Destination arena storing the formatted unified diff slice.
+/| : expected: Reference digest text compared against the staged `.hex` file.
+/| : tag: Raw digest bytes encoded via constant-time `RFC 4648` [Hex].
+/| => Unified diff text inside `arena` (`""` when identical or absent).
+pub fn stage_and_diff(arena: &mut Arena, expected: str, tag: &[u8], /): str!FsError {
+    let sandbox = TempDir.create(prefix: "cx-rel-")?;
+    defer sandbox.cleanup_silent();
+
+    let dist_dir = sandbox.path() / "dist";
+    dist_dir.mkdir(parents: true)?;
+    (dist_dir / "TAG.hex").write_atomic(Hex.encode(tag).as_str())?;
+
+    var glob_it = sandbox.path().rglob("*.hex")?;
+    defer glob_it.close();
+    if glob_it.next()? is .Some(found) {
+        return .Ok(unified_diff_in(arena, expected, found.path.read_text()?.as_str()));
+    }
+    return .Ok("");
 }
 ```

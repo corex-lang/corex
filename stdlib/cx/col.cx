@@ -280,6 +280,26 @@ pub struct ChunksIter[T] {
     chunk_size: usize,
 }
 
+/| Zero-allocation contiguous equivalence-run iterator returned by [chunk_by].
+@repr(C)
+pub struct ChunkByIter[T] {
+    /| Remaining unyielded slice tail.
+    slice: &[T],
+    /| Predicate returning `true` when adjacent `(&prev, &curr)` belong to the same run.
+    same_group: fn(&T, &T): bool,
+}
+
+/| Zero-allocation lockstep pair iterator over two slices returned by [zip].
+@repr(C)
+pub struct ZipSliceIter[A, B] {
+    /| Non-null pointer to remaining `A` elements (`dangling` when empty or ZST).
+    left_ptr: *A,
+    /| Non-null pointer to remaining `B` elements (`dangling` when empty or ZST).
+    right_ptr: *B,
+    /| Remaining pair count (`min(left.len(), right.len())`).
+    remaining: usize,
+}
+
 /| Unconstrained generic pointer, slice, and sorting kernel carrier.
 struct SliceOps[T] {}
 
@@ -1873,6 +1893,47 @@ impl[T] SliceOps[T] {
         let depth_limit: u32 = 2_u32 *% (ilog2_usize_local(n) +% 1_u32);
         self.introselect_loop(slice.as_mut_ptr(), n, nth, depth_limit, less);
     }
+
+    /| Swap-based consecutive deduplication kernel shared by `Vec.dedup_by` and free `dedup_by`.
+    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    fn dedup_by_impl(&self, slice: &mut [T], same_bucket: |&T, &mut T|: bool, /): usize {
+        let n: usize = slice.len();
+        if n <= 1_usize {
+            return n;
+        }
+        let base: *mut T = slice.as_mut_ptr();
+        var write_idx = 1_usize;
+        var read_idx = 1_usize;
+        if @size_of[T]() == 0_usize {
+            while read_idx < n {
+                let cand_zst: &T = self.ptr_ref(base as *T);
+                let kept_zst: &mut T = self.ptr_mut(base);
+                if not same_bucket(cand_zst, kept_zst) {
+                    write_idx +%= 1_usize;
+                }
+                read_idx +%= 1_usize;
+            }
+            return write_idx;
+        }
+        while read_idx < n {
+            let cand_ref: &T = self.ptr_ref(
+                unsafe {
+                    base.add(read_idx) as *T
+                },
+            );
+            let kept_mut: &mut T = self.ptr_mut(
+                unsafe {
+                    base.add(write_idx -% 1_usize)
+                },
+            );
+            if not same_bucket(cand_ref, kept_mut) {
+                self.swap_at(base, write_idx, read_idx);
+                write_idx +%= 1_usize;
+            }
+            read_idx +%= 1_usize;
+        }
+        return write_idx;
+    }
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -2190,6 +2251,13 @@ impl[T] Vec[T] {
             read_idx +%= 1;
         }
         self.truncate(write_idx);
+    }
+
+    /| Removes consecutive duplicate elements in place where `same_bucket(&candidate, &mut kept)` holds, dropping removed items.
+    @std_cap_boundary(clears: [alloc]) @no_alloc
+    pub fn dedup_by(&mut self, same_bucket: |&T, &mut T|: bool, /) {
+        let unique_len: usize = (SliceOps[T] {}).dedup_by_impl(self.as_mut_slice(), same_bucket);
+        self.truncate(unique_len);
     }
 
     /| Consumes `self` without dropping or freeing, returning `(ptr, len, capacity, alloc)`.
@@ -4252,6 +4320,15 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 }
 
+impl[K: Equatable & Hash, H: Hasher] Map[K, u64, H] {
+    /| Increments `key`'s counter by `delta` (inserting `delta` if absent) and returns the updated count.
+    pub fn increment_count(&mut self, key: own K, /, delta: u64 = 1_u64): u64 {
+        let count_ref: &mut u64 = self.get_or_insert_with(own key, ||: u64 => 0_u64);
+        count_ref.* +|= delta;
+        return count_ref.*;
+    }
+}
+
 impl[K, V] MapIter[K, V] {
     /| Advances the iterator and returns the next live `(&K, &V)` pair, or `.None` when exhausted.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
@@ -4688,6 +4765,28 @@ pub fn binary_search_by[T](slice: &[T], cmp_fn: |&T|: Ordering, /): usize!usize 
     return .Err(base +% ((final_ord == .Less) as usize));
 }
 
+/| Binary-searches `slice` ordered by `key_fn`, returning `.Ok(idx)` on match or `.Err(insert_idx)` on miss.
+@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc @no_panic
+pub fn binary_search_by_key[T, K: Comparable](
+    slice: &[T],
+    target: &K,
+    key_fn: |&T|: K,
+    /,
+): usize!usize {
+    return binary_search_by(
+        slice,
+        |elem: &T|: Ordering {
+            let elem_key: K = key_fn(elem);
+            if elem_key < target.* {
+                return .Less;
+            } else if elem_key == target.* {
+                return .Equal;
+            }
+            return .Greater;
+        },
+    );
+}
+
 /| Returns the first index where partitioned `pred(&elem)` becomes `false` (`0` Pentagon bounds traps).
 @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
 pub fn partition_point[T](slice: &[T], pred: |&T|: bool, /): usize {
@@ -4742,6 +4841,11 @@ pub fn dedup_slice[T: Equatable](slice: &mut [T], /): usize {
     }
     return write_idx;
 }
+
+/| Coalesces consecutive duplicate elements in place using `same_bucket(&candidate, &mut kept)`, returning unique prefix length.
+@std_cap_boundary(clears: [alloc]) @no_alloc
+pub fn dedup_by[T](slice: &mut [T], same_bucket: |&T, &mut T|: bool, /): usize =>
+    (SliceOps[T] {}).dedup_by_impl(slice, same_bucket);
 
 /| Partitions `slice` in place so elements satisfying `pred` precede those that do not, returning the split index.
 @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
@@ -4896,4 +5000,277 @@ impl[T] ChunksIter[T] {
         };
         return .Some(chunk_sl);
     }
+}
+
+/| Returns a zero-allocation iterator partitioning `slice` into maximal runs where `same_group(&prev, &curr)` holds.
+@no_alloc @no_panic @must_use
+pub fn chunk_by[T](slice: &[T], same_group: fn(&T, &T): bool, /): ChunkByIter[T] => ChunkByIter[T] {
+    slice,
+    same_group,
+};
+
+/| Returns a lockstep zero-allocation iterator over `(&A, &B)` pairs up to `min(left.len(), right.len())`.
+@no_alloc @no_panic @must_use
+pub fn zip[A, B](left: &[A], right: &[B], /): ZipSliceIter[A, B] => ZipSliceIter[A, B] {
+    left_ptr: left.as_ptr(),
+    right_ptr: right.as_ptr(),
+    remaining: min_usize_local(left.len(), right.len()),
+};
+
+impl[T] ChunkByIter[T] {
+    /| Advances to the next maximal equivalence run `&[T]`, or returns `.None` when exhausted.
+    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque]) @no_alloc @no_panic
+    pub fn next(&mut self): (&[T])? {
+        let rem: usize = self.slice.len();
+        if rem == 0_usize {
+            return .None;
+        }
+        let ptr: *T = self.slice.as_ptr();
+        var run_len = 1_usize;
+        if @size_of[T]() == 0_usize {
+            let zst_ref: &T = (SliceOps[T] {}).ptr_ref(ptr);
+            while run_len < rem {
+                if not (self.same_group)(zst_ref, zst_ref) {
+                    break;
+                }
+                run_len +%= 1_usize;
+            }
+        } else {
+            while run_len < rem {
+                let prev_ref: &T = (SliceOps[T] {}).ptr_ref(
+                    unsafe {
+                        ptr.add(run_len -% 1_usize)
+                    },
+                );
+                let curr_ref: &T = (SliceOps[T] {}).ptr_ref(
+                    unsafe {
+                        ptr.add(run_len)
+                    },
+                );
+                if not (self.same_group)(prev_ref, curr_ref) {
+                    break;
+                }
+                run_len +%= 1_usize;
+            }
+        }
+        let head: &[T] = unsafe {
+            @slice_from_raw_parts(ptr, run_len)
+        };
+        let next_ptr: *T = if @size_of[T]() == 0_usize {
+            ptr
+        } else {
+            unsafe {
+                ptr.add(run_len)
+            }
+        };
+        self.slice = unsafe {
+            @slice_from_raw_parts(next_ptr, rem -% run_len)
+        };
+        return .Some(head);
+    }
+}
+
+impl[A, B] ZipSliceIter[A, B] {
+    /| Returns the number of remaining `(&A, &B)` pairs in `self`.
+    @no_alloc @no_panic @must_use
+    pub fn len(&self): usize => self.remaining;
+
+    /| Returns `true` when zero `(&A, &B)` pairs remain in `self`.
+    @no_alloc @no_panic @must_use
+    pub fn is_empty(&self): bool => self.remaining == 0_usize;
+
+    /| Yields the next `(&A, &B)` pair in lockstep, or `.None` when either slice reaches its end.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    pub fn next(&mut self): (&A, &B)? {
+        if self.remaining == 0_usize {
+            return .None;
+        }
+        let item_a: &A = (SliceOps[A] {}).ptr_ref(self.left_ptr);
+        let item_b: &B = (SliceOps[B] {}).ptr_ref(self.right_ptr);
+        if @size_of[A]() != 0_usize {
+            self.left_ptr = unsafe {
+                self.left_ptr.add(1_usize)
+            };
+        }
+        if @size_of[B]() != 0_usize {
+            self.right_ptr = unsafe {
+                self.right_ptr.add(1_usize)
+            };
+        }
+        self.remaining -%= 1_usize;
+        return .Some((item_a, item_b));
+    }
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+/| Zero-sized marker type testing ZST pointer-advance safety in `chunk_by`, `dedup_by`, and `zip`.
+@cfg(test) @derive(Copy, Equatable)
+struct ZstTag {}
+
+/| Non-`Copy` `AutoDrop` payload tracking exact destructor invocations across swap-based `Vec.dedup_by`.
+@cfg(test)
+struct DropTrackedBucket {
+    /| Equivalence bucket key.
+    bucket: u32,
+    /| Sum of merged values accumulated into the retained representative.
+    total: u32,
+    /| Counter incremented once upon `AutoDrop.drop`.
+    drop_counter: *mut usize,
+}
+
+@cfg(test)
+impl AutoDrop for DropTrackedBucket {
+    /| Records a single destructor execution into `*self.drop_counter`.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        if not self.drop_counter.is_null() {
+            unsafe {
+                self.drop_counter.* +%= 1_usize;
+            }
+        }
+    }
+}
+
+/| Pair carrying an index key and value for [binary_search_by_key] unit tests.
+@cfg(test) @derive(Copy, Equatable)
+struct KeyedRecord {
+    /| Monotonic lookup key.
+    line_off: u32,
+    /| Payload tag.
+    tag: u32,
+}
+
+test "col chunk_by, dedup_by (AutoDrop & ZST), binary_search_by_key, zip, and Map.increment_count" {
+    // [1] `chunk_by` over parity runs, empty slices, and ZST arrays:
+    let nums: [u32; 7] = [2_u32, 4_u32, 1_u32, 3_u32, 5_u32, 8_u32, 9_u32];
+    var cb_iter = chunk_by(
+        nums[0..7],
+        |lhs: &u32, rhs: &u32|: bool => (lhs.* & 1_u32) == (rhs.* & 1_u32),
+    );
+    assert((cb_iter.next() orelse &[]) == nums[0..2]);
+    assert((cb_iter.next() orelse &[]) == nums[2..5]);
+    assert((cb_iter.next() orelse &[]) == nums[5..6]);
+    assert((cb_iter.next() orelse &[]) == nums[6..7]);
+    assert(cb_iter.next() == .None);
+
+    let empty_u32: &[u32] = &[];
+    var empty_cb = chunk_by(
+        empty_u32,
+        |lhs: &u32, rhs: &u32|: bool => (lhs.* & 1_u32) == (rhs.* & 1_u32),
+    );
+    assert(empty_cb.next() == .None);
+
+    let zsts: [ZstTag; 4] = [ZstTag {}, ZstTag {}, ZstTag {}, ZstTag {}];
+    var zst_cb = chunk_by(zsts[0..4], |_: &ZstTag, _: &ZstTag|: bool => true);
+    assert((zst_cb.next() orelse &[]).len() == 4_usize);
+    assert(zst_cb.next() == .None);
+
+    // [2] Swap-based `dedup_by` and `Vec.dedup_by` with `AutoDrop` destructor accounting & ZSTs:
+    var raw_vals: [u32; 6] = [100_u32, 102_u32, 200_u32, 205_u32, 209_u32, 300_u32];
+    let uniq_n: usize = dedup_by(
+        &mut raw_vals[0..6],
+        |cand: &u32, kept: &mut u32|: bool {
+            if (cand.* / 100_u32) == (kept.* / 100_u32) {
+                kept.* +%= (cand.* % 100_u32);
+                return true;
+            }
+            return false;
+        },
+    );
+    assert(uniq_n == 3_usize);
+    assert(raw_vals[0] == 102_u32 and raw_vals[1] == 214_u32 and raw_vals[2] == 300_u32);
+
+    var drops_observed = 0_usize;
+    {
+        var vec_tracked = Vec[DropTrackedBucket].new();
+        vec_tracked.push(
+            DropTrackedBucket {
+                bucket: 1_u32,
+                total: 10_u32,
+                drop_counter: &raw mut drops_observed,
+            },
+        );
+        vec_tracked.push(
+            DropTrackedBucket {
+                bucket: 1_u32,
+                total: 5_u32,
+                drop_counter: &raw mut drops_observed,
+            },
+        );
+        vec_tracked.push(
+            DropTrackedBucket {
+                bucket: 2_u32,
+                total: 7_u32,
+                drop_counter: &raw mut drops_observed,
+            },
+        );
+        vec_tracked.push(
+            DropTrackedBucket {
+                bucket: 2_u32,
+                total: 3_u32,
+                drop_counter: &raw mut drops_observed,
+            },
+        );
+        vec_tracked.dedup_by(|cand: &DropTrackedBucket, kept: &mut DropTrackedBucket|: bool {
+            if cand.bucket == kept.bucket {
+                kept.total +%= cand.total;
+                return true;
+            }
+            return false;
+        });
+        assert(drops_observed == 2_usize);
+        assert(vec_tracked.len() == 2_usize);
+        assert(vec_tracked[0].total == 15_u32 and vec_tracked[1].total == 10_u32);
+    }
+    assert(drops_observed == 4_usize);
+
+    var zst_mut: [ZstTag; 3] = [ZstTag {}, ZstTag {}, ZstTag {}];
+    assert(dedup_by(&mut zst_mut[0..3], |_: &ZstTag, _: &mut ZstTag|: bool => true) == 1_usize);
+    assert(dedup_by(&mut zst_mut[0..3], |_: &ZstTag, _: &mut ZstTag|: bool => false) == 3_usize);
+
+    // [3] `binary_search_by_key`:
+    let records: [KeyedRecord; 4] = [
+        KeyedRecord { line_off: 0_u32, tag: 100_u32 },
+        KeyedRecord { line_off: 14_u32, tag: 200_u32 },
+        KeyedRecord { line_off: 29_u32, tag: 300_u32 },
+        KeyedRecord { line_off: 64_u32, tag: 400_u32 },
+    ];
+    let hit_key = 29_u32;
+    let miss_key = 20_u32;
+    assert(
+        binary_search_by_key(records[0..4], &hit_key, |rec: &KeyedRecord|: u32 => rec.line_off)
+            == .Ok(2_usize),
+    );
+    assert(
+        binary_search_by_key(records[0..4], &miss_key, |rec: &KeyedRecord|: u32 => rec.line_off)
+            == .Err(2_usize),
+    );
+
+    // [4] `zip` over asymmetric lengths and ZSTs:
+    let left_s: [u32; 3] = [10_u32, 20_u32, 30_u32];
+    let right_s: [u8; 5] = [b'a', b'b', b'c', b'd', b'e'];
+    var z_it = zip(left_s[0..3], right_s[0..5]);
+    assert(z_it.len() == 3_usize and not z_it.is_empty());
+    var acc_sum = 0_u32;
+    while z_it.next() is .Some((lv_ref, rv_ref)) {
+        acc_sum +%= lv_ref.* +% (rv_ref.* as u32);
+    }
+    assert(acc_sum == (10_u32 + 97_u32) + (20_u32 + 98_u32) + (30_u32 + 99_u32));
+    assert(z_it.is_empty());
+
+    var zst_zip = zip(zsts[0..4], left_s[0..3]);
+    assert(zst_zip.len() == 3_usize);
+    var zst_pairs = 0_usize;
+    while zst_zip.next() is .Some(_) {
+        zst_pairs += 1_usize;
+    }
+    assert(zst_pairs == 3_usize);
+
+    // [5] `Map.increment_count` default delta, custom delta, `String` keys, and `u64.MAX` saturation:
+    var counter = Map[String, u64].new();
+    assert(counter.increment_count(String.from_str("tok_ident")) == 1_u64);
+    assert(counter.increment_count(String.from_str("tok_ident")) == 2_u64);
+    assert(counter.increment_count(String.from_str("tok_ident"), 5_u64) == 7_u64);
+    assert(counter.increment_count(String.from_str("tok_eof"), u64.MAX) == u64.MAX);
+    assert(counter.increment_count(String.from_str("tok_eof"), 10_u64) == u64.MAX);
 }

@@ -74,7 +74,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (reuses `if … => … else …` + `@cfg(…)` in type-alias Pass-1 resolution and `comptime` `const` folding).
 -   **Real Call-Site Evidence:**
-    -   `156` duplicate `@cfg` `type`/`const` items (`~325` savable LOC) across `core/ffi.cx:39-145`, `core/sys/linux.cx:28-210`, `stdlib/cx/col.cx:88-116`, and `stdlib/cx/path.cx:45-76`.
+    -   `182` duplicate `@cfg` `type`/`const`/`fn` items (`~390` savable LOC) across `core/ffi.cx:39-145`, `core/sys/linux.cx:28-210`, `stdlib/cx/col.cx:88-116`, `stdlib/cx/path.cx:45-76, 178-206`, `stdlib/cx/uri.cx:111-118`, and `stdlib/cx/fs.cx:5407-5590`.
 
 ### `SW-030` – Built-In `@no_alloc @no_panic` Inherent ASCII Classification, Case-Folding & `eq_ignore_ascii_case` Methods
 
@@ -95,7 +95,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure inherent methods in `core/primitives.cx` / `stdlib/cx/str.cx`, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
-    -   `374` raw ASCII byte-range endpoints + `7` private `ascii_to_lower` / `is_ascii_lt` / `is_ascii_eq_ignore_case` helpers across `stdlib/cx/serde/json.cx` (`73`: `1898-2305`), `stdlib/cx/cli.cx` (`62`: `1514-1605`), `stdlib/cx/serde/toml.cx` (`59`: `4406-4420`), `stdlib/cx/time.cx` (`52`: `732-1155`), `stdlib/cx/ansi.cx` (`44`: `472-479`), `stdlib/cx/net.cx` (`38`: `838-850`), `stdlib/cx/http.cx` (`36`: `484-496`), and `stdlib/cx/color.cx` (`10`).
+    -   `406` raw ASCII byte-range endpoints + `14` private `ascii_to_lower` / `ascii_to_upper` / `is_ascii_alpha` / `is_ascii_hexdig` / `is_ascii_eq_ignore_case` helpers across `stdlib/cx/serde/json.cx` (`73`: `1898-2305`), `stdlib/cx/cli.cx` (`62`: `1514-1605`), `stdlib/cx/serde/toml.cx` (`59`: `4406-4420`), `stdlib/cx/time.cx` (`52`: `732-1155`), `stdlib/cx/ansi.cx` (`44`: `472-479`), `stdlib/cx/net.cx` (`38`: `838-850`), `stdlib/cx/http.cx` (`36`: `484-496`), `stdlib/cx/uri.cx` (`18`: `137-166, 779`), `stdlib/cx/color.cx` (`10`), `stdlib/cx/str.cx` (`8`), `stdlib/cx/path.cx` (`3`: `465-472`), and `stdlib/cx/encoding.cx` (`3`).
 
 ### `SW-031` – Top-Level `@compile_assert(cond, "msg");` Item Without `comptime { … }` Wrapper
 
@@ -118,7 +118,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`Parser.parseTopLevelItem` `@compile_assert` dispatch to `AstTag.comptime_decl` / static assertion).
 -   **Real Call-Site Evidence:**
-    -   `17` module-level `comptime { @compile_assert(…); }` blocks (plus `4` function-scoped blocks) across `stdlib/cx/mem.cx:2921`, `stdlib/cx/async.cx:482`, `stdlib/cx/io.cx:5013`, `stdlib/cx/http.cx:381`, `stdlib/cx/color.cx:1253`, `stdlib/cx/ansi.cx:4735`, `stdlib/cx/cli.cx:8296`, `stdlib/cx/time.cx:3966`, `stdlib/cx/test.cx:296`, `stdlib/cx/bench.cx:1938`, `stdlib/cx/serde.cx:159, 238, 314`, `stdlib/cx/serde/json.cx:82, 140`, and `stdlib/cx/serde/toml.cx:108, 193`.
+    -   `22` module-level `comptime { @compile_assert(…); }` blocks (plus `4` function-scoped blocks) across `stdlib/cx/mem.cx:2921`, `stdlib/cx/async.cx:482`, `stdlib/cx/io.cx:5013`, `stdlib/cx/http.cx:381`, `stdlib/cx/color.cx:1253`, `stdlib/cx/ansi.cx:4735`, `stdlib/cx/cli.cx:8296`, `stdlib/cx/time.cx:3966`, `stdlib/cx/test.cx:296`, `stdlib/cx/bench.cx:1938`, `stdlib/cx/serde.cx:159, 238, 314`, `stdlib/cx/serde/json.cx:82, 140`, `stdlib/cx/serde/toml.cx:108, 193`, `stdlib/cx/path.cx:4476`, `stdlib/cx/fs.cx:17903`, `stdlib/cx/diff.cx:1899`, `stdlib/cx/encoding.cx:595`, and `stdlib/cx/uri.cx:1454`.
 
 ### `SW-032` – Inherent `checked_add` / `checked_sub` / `checked_mul` (`: Self?`) and `div_ceil` on Integer Primitives
 
@@ -142,7 +142,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (inherent integer methods lowered to `@llvm.uadd.with.overflow` / `@llvm.umul.with.overflow`).
 -   **Real Call-Site Evidence:**
-    -   `8` manual division-based overflow guards across `stdlib/cx/mem.cx:148-192`, `stdlib/cx/serde/json.cx:1118-1145`, and `stdlib/cx/serde/toml.cx:885-912`, plus slab/page rounding across `core/mem.cx` and `compiler/*.cx`.
+    -   `15` manual division-based overflow guards across `stdlib/cx/mem.cx:148-192`, `stdlib/cx/serde/json.cx:1118-1145`, `stdlib/cx/serde/toml.cx:885-912`, `stdlib/cx/encoding.cx:152, 194, 211, 318, 412, 434`, and `stdlib/cx/str.cx:5703`, plus slab/page rounding across `core/mem.cx` and `compiler/*.cx`.
 
 ### `SW-036` – Lossless Type-Erased Raw-Pointer Coercion (`*T → *opaque` & `*mut T → *mut opaque`) at FFI Boundaries
 
@@ -163,7 +163,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional raw-pointer coercion rule when `target_pointee == .opaque_ty` and `!target_is_mut or src_is_mut`).
 -   **Real Call-Site Evidence:**
-    -   `117` type-erasing `.cast[opaque]()` (`12`) and `.cast[u8]()` (`105`) call sites across `10` modules (`stdlib/cx/fs.cx` `66`: `876, 877, 5623`; `stdlib/cx/mem.cx` `22`; `stdlib/cx/col.cx` `9`; `stdlib/cx/io.cx` `4`; `stdlib/cx/async.cx` `3`; `stdlib/cx/cli.cx` `2`: `836, 860`).
+    -   `150` type-erasing `.cast[opaque]()` and `.cast[u8]()` call sites across `11` modules (`stdlib/cx/fs.cx` `88`: `876, 877, 5541, 5652, 5773`; `stdlib/cx/mem.cx` `22`; `stdlib/cx/col.cx` `9`; `stdlib/cx/io.cx` `4`; `stdlib/cx/async.cx` `3`; `stdlib/cx/env.cx` `2`; `stdlib/cx/cli.cx` `2`: `836, 860`).
 
 ### `SW-037` – First-Class `UnsafeCell[T]` Interior-Mutability Primitive Replacing `(&raw self.inner).cast_mut()`
 
@@ -279,7 +279,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` inherent method resolution fallback coercing `[T; N]` receiver to `&[T]` / `&mut [T]`).
 -   **Real Call-Site Evidence:**
-    -   `5` private `[T; N] → &[T]` forwarding wrappers (`read_b`, `read_ascii_byte`, `read_byte_opt`, `subslice_bytes`) + `154` call sites across `stdlib/cx/time.cx:553, 561, 584` (`82` call sites), `stdlib/cx/ansi.cx:458` (`68` call sites), and `stdlib/cx/cli.cx:755` (`4` call sites), alongside `stdlib/cx/test.cx:272, 1144, 1204` (`HEX_DIGITS_LOWER: [u8; 16]`).
+    -   `5` private `[T; N] → &[T]` forwarding wrappers (`read_b`, `read_ascii_byte`, `read_byte_opt`, `subslice_bytes`) + `164` call sites across `stdlib/cx/time.cx:553, 561, 584` (`82` call sites), `stdlib/cx/ansi.cx:458` (`68` call sites), `stdlib/cx/col.cx` & `stdlib/cx/diff.cx` inline tests (`10` `&arr` slice-projection bindings), and `stdlib/cx/cli.cx:755` (`4` call sites).
 
 ### `SW-042` – Explicit Scoped Early-Drop Helper `mem.drop[T](value: own T, /)` in `core/mem` & `cx/mem`
 
@@ -323,32 +323,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `stdlib/cx/test.cx:2573, 2619, 2653, 2673, 2741` and `tests/unit/phase114d_cli_doc_ndjson_test.zig:1476-1525`.
 
-### `SW-044` – Canonical `@no_alloc @no_panic` Hexadecimal Byte-Slice Encoding & Decoding in `cx/str`
-
--   **Category:** `Stdlib Ergonomics`
--   **Problem & Friction:**
-    -   Hexadecimal lookup tables and nibble encoders/decoders (`0x`-prefixed or raw) are currently hand-rolled `11` separate times across `stdlib/cx/` (`decode_hex_nibble`, `decode_fuzz_input_hex_bytes`, `push_hex_byte_upper`, `append_u64_hex_0x_upper`, `append_bytes_hex_lower` in `stdlib/cx/test.cx`; corpus hex naming in `stdlib/cx/test/fuzz.cx`; and `\uXXXX` hex parsers in `stdlib/cx/serde/json.cx`), and will recur heavily across `Phase 12` `compiler/*.cx` (`BLAKE3` `.cxi`/`.cxd` digests, `SemanticTokensCache` `resultId`s, C99/LLVM escapes, and `--fuzz-input` parsing).
--   **Candidate CoreX Design(s):**
-    -   Pair `SW-030` (`u8.decode_hex_nibble(self): u8?`) with `@no_alloc @no_panic` `cx/str.encode_hex_into(bytes: &[u8], dst: &mut [u8], /, *, upper: bool = false): str?` and `cx/str.decode_hex_into(hex_text: str, dst: &mut [u8], /): usize?`, plus allocating `cx/str.encode_hex` / `cx/str.decode_hex` convenience helpers:
-
-        ```cx
-        // Before (stdlib/cx/test.cx:1031-1090, 60 LOC of manual trimming + 0x stripping + nibble decoding):
-        fn decode_hex_nibble(ch_byte: u8, /): u8? { … }
-        fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? { … }
-
-        // After (4 LOC):
-        fn decode_fuzz_input_hex_bytes(hex_text: str, /): Vec[u8]? {
-            let trimmed = hex_text.trim();
-            let body = trimmed.strip_prefix("0x", ignore_ascii_case: true) orelse trimmed;
-            return if body.len() <= MAX_FUZZ_REPLAY_HEX_CHARS => cx.str.decode_hex(body).ok() else .None;
-        }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/str.cx` helpers, tree-shaken when unused).
--   **Real Call-Site Evidence:**
-    -   `11` duplicate hex codecs across `3` modules (`stdlib/cx/test.cx:272, 866, 1031, 1044, 1123, 1136, 1156`; `stdlib/cx/test/fuzz.cx:1369-1373`; `stdlib/cx/serde/json.cx:288, 620, 1567-1568`).
-
 ### `SW-045` – Inherent `@no_alloc @no_panic` UTF-8 Boundary Inspection & Checked Sub-Slicing on `str`
 
 -   **Category:** `Stdlib Ergonomics`
@@ -375,7 +349,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure inherent `str` methods checking `start <= end <= self.len()` and `(byte as i8) >= -0x40_i8` UTF-8 lead/ASCII boundaries in $O(1)$, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
-    -   `3` private `@str_from_utf8_unchecked` sub-slice helpers (`subslice_str` in `stdlib/cx/cli.cx:760-769`, `subslice_utf8_safe` in `stdlib/cx/ansi.cx:1786-1807`, and `ascii_subslice_as_str` in `stdlib/cx/time.cx:589-600`) with `43` direct call sites across `cli.cx` (`30`), `ansi.cx` (`9`), and `time.cx` (`4`), plus `10` raw `@str_from_utf8_unchecked` slice reconstructions in `cli.cx:2370, 2399, 3442, 6116, 6134, 6253` and `ansi.cx:857, 1225, 3667, 3880`.
+    -   `6` private `@str_from_utf8_unchecked` sub-slice helpers (`subslice_str` in `stdlib/cx/cli.cx:760-769`, `subslice_utf8_safe` in `stdlib/cx/ansi.cx:1786-1807`, `ascii_subslice_as_str` in `stdlib/cx/time.cx:589-600`, `bytes_to_str_opt` in `stdlib/cx/path.cx:456-463`, `slice_raw_str` in `stdlib/cx/uri.cx:130-135`, and `subslice_ascii_str` in `stdlib/cx/diff.cx:182-192`) with `58` direct call sites across `cli.cx`, `ansi.cx`, `time.cx`, `path.cx`, `uri.cx`, and `diff.cx`, plus `14` raw `@str_from_utf8_unchecked` slice reconstructions in `cli.cx`, `ansi.cx`, `encoding.cx:175, 200, 390, 421`, and `str.cx:5526, 5576, 5757`.
 
 ### `SW-046` – `ComptimeStrBuilder.push_utf8(bytes: &[u8], /): bool` for Stack Byte-Buffer → `.rodata` `str` Assembly
 
@@ -433,7 +407,55 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`kw_mod` is already reserved in `TokenSet128`; `Parser` accepts braced `mod Name { … }` lexical `module_scope` containers while keeping `mod foo;` rejected via `E0250`; `corex fmt`, `corex doc`, and `corex lsp` reuse existing qualified `SymbolKind.module_sym` resolution without `isStaticConstReceiverAst`).
 -   **Real Call-Site Evidence:**
-    -   Eliminates `4` dummy empty ZST structs (`BrStyles`, `BgBrStyles`, `BgStyles`, `S` at `stdlib/cx/ansi.cx:296-308`) + `1` `Term` namespace ZST (`stdlib/cx/ansi.cx:312`), `5` `impl TrivialDrop` blocks (`stdlib/cx/ansi.cx:2351-2359`), `3` ZST value constants (`stdlib/cx/ansi.cx:3233, 3283, 3285`), and `TypeChecker.isStaticConstReceiverAst` (`stage0/src/type_system.zig:46241, 46313`).
+    -   Eliminates `9` dummy empty ZST namespace/dispatch structs (`BrStyles`, `BgBrStyles`, `BgStyles`, `S`, `Term` in `stdlib/cx/ansi.cx:296-312`; `Hex`, `Base64` in `stdlib/cx/encoding.cx:18, 55`; `PtrWidthOps64`, `PtrWidthOps32` in `stdlib/cx/path.cx:179, 194`), `7` `impl TrivialDrop` blocks, `3` ZST value constants (`stdlib/cx/ansi.cx:3233, 3283, 3285`), and `TypeChecker.isStaticConstReceiverAst` (`stage0/src/type_system.zig:46241, 46313`).
+
+### `SW-048` – Inherent `@no_alloc @no_panic` Checked Slice Element Write (`[T].set(&mut self, idx: usize, val: own T, /): bool`)
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `SW-009` (`DR-26` `ADR-26F`) added `@no_alloc @no_panic` `[T].get_copy(idx): T?` and `[T].get_mut(idx): (&mut T)?`, eliminating Pentagon bounds traps on reads without `unsafe`. However, writing a single element into `&mut [T]` under `@no_panic` still requires either a 3-line `if slice.get_mut(idx) is .Some(slot) { slot.* = val; }` block or a module-private `@std_cap_boundary(clears: [unsafe_op]) fn write_u8_at(…)` wrapper around `unsafe { slice.as_mut_ptr().add(idx).write(val); }`.
+-   **Candidate CoreX Design(s):**
+    -   Add `@no_alloc @no_panic pub fn set(&mut self, idx: usize, val: own T, /): bool` directly on `[T]` (returning `true` when `idx < self.len()` and `false` out of bounds without panicking):
+
+        ```cx
+        // Before (stdlib/cx/diff.cx:158, 168, 1361; stdlib/cx/str.cx:5517, 5740, 5748):
+        if dst.get_mut(write_pos) is .Some(slot) {
+            slot.* = byte_val;
+        }
+
+        // After (zero `unsafe`, 1 expression, `@no_alloc @no_panic`):
+        _ = dst.set(write_pos, byte_val);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` inherent `[T]` slice method symmetric to `get_mut` / `get_copy`).
+-   **Real Call-Site Evidence:**
+    -   `22` `if slice.get_mut(idx) is .Some(slot) { slot.* = …; }` blocks + `7` private `write_*_at` helpers across `stdlib/cx/diff.cx` (`18`: `158, 168, 1361, 1374, 1449-1561, 1950-2070`), `stdlib/cx/str.cx` (`3`: `5517, 5740, 5748`), `stdlib/cx/uri.cx` (`1`: `123`), `stdlib/cx/encoding.cx:73`, `stdlib/cx/path.cx:373`, `stdlib/cx/env.cx:244`, and `stdlib/cx/fs.cx:1032`.
+
+### `SW-049` – Built-In `Vec[u8].as_writer(&mut self): Writer` & `ArenaWriter` in `cx/io` Eliminating Private `WriterVTable` Sink Structs
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `cx/io` provides `SliceWriter` over fixed `&mut [u8]` buffers, whereas streaming formatters and codecs (`unified_diff_in`, `write_percent_encoded` -> `String`/`Arena` helpers) that stream through `cx/io.Writer` into a growable `Vec[u8]` or bump `Arena` must each define a private ~45-LOC `WriterVTable` adapter struct (`ArenaDiffSink` in `stdlib/cx/diff.cx:214-273`, `UriVecSink` in `stdlib/cx/uri.cx:268-304`).
+-   **Candidate CoreX Design(s):**
+    -   Provide `Vec[u8].as_writer(&mut self): Writer` (or `VecWriter`) and `ArenaWriter` directly in `cx/io` so any `write_*(out: Writer, …)` engine composes with `Vec[u8]` and `Arena` in 1 line with zero private `WriterVTable` boilerplate:
+
+        ```cx
+        // Before (45 LOC private WriterVTable struct in stdlib/cx/diff.cx:214-273 & stdlib/cx/uri.cx:268-304):
+        var sink = ArenaDiffSink.new(arena);
+        write_unified_diff(sink.as_writer(), old_text, new_text, options: options) catch {};
+        return sink.finish_str();
+
+        // After:
+        var writer = ArenaWriter.new(arena);
+        write_unified_diff(writer.as_writer(), old_text, new_text, options: options) catch {};
+        return writer.into_str();
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/io.cx` writer adapter, tree-shaken when unused).
+-   **Real Call-Site Evidence:**
+    -   `2` duplicate `WriterVTable` byte-accumulator structs (`ArenaDiffSink` in `stdlib/cx/diff.cx:214-273` and `UriVecSink` in `stdlib/cx/uri.cx:268-304`, `~95` savable LOC).
 
 ---
 
@@ -471,3 +493,4 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 | `SW-033` | Require explicit `return expr;` in all braced `{ … }` non-`unit` `fn`/method bodies (banning implicit tail returns) | Approved & Implemented | `Phase 11.4b`: 1-liner functions use `fn sig: T => expr;`; braced `{ … }` value functions require explicit `return expr;` (`MachineApplicable` `return …;` quick-fix, retiring `W0209` Case B while keeping value blocks in `if`/`else`, `match` arms, and `let x = { … };`). |
 | `SW-034` | `cx/str.plural(count, singular, /, plural_form = "", *, include_count = true)` & stdlib default/keyword-parameter consolidations | Approved & Implemented | `STD-08` `ADR-STD08-C`–`D` (`Phase 11.4e`: zero-alloc `PluralDisplay` (`y`→`ies`, `s`/`x`/`z`/`ch`/`sh`→`es`, optional irregular override, `include_count`) + consolidating `json.{to_string,to_slice,to_str}(*, pretty = false)`, `File.open(*, options = …)`, `sim.run(*, config = …)`, and `str`/`String` `*, ignore_ascii_case = false`). |
 | `SW-035` | Unified strict left-to-right bounded `:=` scoping across `f"…"`, positive `and` chains, `match` headers, and call/initializer lists | Approved & Implemented | `Phase 11.4b`: bare `{[var] x [: T] := expr[:spec]}` in top-level `f"…"` holes + parenthesized `([var] x [: T] := expr)` across `f"…"`, standalone positive `and` chains, `match (x := expr) { … }`, and call/struct/tuple/array lists; strictly left-to-right, zero outer-scope leakage, reverse-LIFO `AutoDrop`, and `W0402` + `unusedRanges`. |
+| `SW-044` | Canonical `@no_alloc @no_panic` hexadecimal & Base64 byte-slice encoding/decoding | Approved & Implemented | `STD-09` `ADR-STD09-C` (`Phase 11.4f`: `0 B`-LUT constant-time ALU `Hex` & 4-variant `RFC 4648` §3.5 canonical zero-pad-bit `Base64` in Tier-2 `PURE` `stdlib/cx/encoding.cx`, consolidating duplicate hex/Base64 codecs across `ansi.cx`, `test.cx`, and `test/fuzz.cx`). |

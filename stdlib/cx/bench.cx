@@ -12,7 +12,11 @@ use ./cli.{ColumnSpec, render_box_table};
 use ./cli/glyphs;
 use ./col.{Vec, sort_unstable_by};
 use ./env.get_var_buf;
-use ./fs.{FsError, create_dir_all, exists, read_to_string, write_atomic};
+use ./fs.FsError;
+
+@cfg(test)
+use ./fs.TempDir;
+
 use ./io.{IoError, StdoutLock, Writer, eprintln, stdout_locked};
 use ./math.{abs, ceil, floor, is_finite, is_nan, max, min, sqrt, total_cmp};
 use ./mem.{
@@ -27,6 +31,7 @@ use ./mem.{
     reset_alloc_telemetry,
     snapshot_alloc_telemetry,
 };
+use ./path.Path;
 use ./serde.SerdeError;
 use ./serde/json;
 use ./str.{String, format_into, from_utf8, parse_int};
@@ -1329,11 +1334,11 @@ fn ensure_ignored_baseline_root(dir: str, /) {
     };
     let tag_path: str = if gitignore_path == "target/.gitignore" => "target/CACHEDIR.TAG"
         else ".corex/CACHEDIR.TAG";
-    if not exists(gitignore_path) {
-        write_atomic(gitignore_path, IGNORED_DIR_GITIGNORE_TEXT.as_bytes()) catch {};
+    if not Path(gitignore_path).exists() {
+        Path(gitignore_path).write_atomic(IGNORED_DIR_GITIGNORE_TEXT) catch {};
     }
-    if not exists(tag_path) {
-        write_atomic(tag_path, CACHEDIR_TAG_TEXT.as_bytes()) catch {};
+    if not Path(tag_path).exists() {
+        Path(tag_path).write_atomic(CACHEDIR_TAG_TEXT) catch {};
     }
 }
 
@@ -1562,16 +1567,16 @@ pub fn load_baseline(
     var primary_buf: [u8; 512] = [0_u8; 512];
     let primary_path: str = build_baseline_file_path(dir, name, &mut primary_buf)?;
     var fallback_buf: [u8; 512] = [0_u8; 512];
-    let chosen_path: str = if exists(primary_path) {
+    let chosen_path: str = if Path(primary_path).exists() {
         primary_path
     } else if dir == DEFAULT_BASELINE_DIR {
         let alt_path: str = build_baseline_file_path(FALLBACK_BASELINE_DIR, name, &mut fallback_buf)?;
-        if exists(alt_path) => alt_path else return .Err(.BaselineNotFound)
+        if Path(alt_path).exists() => alt_path else return .Err(.BaselineNotFound)
     } else {
         return .Err(.BaselineNotFound);
     };
 
-    let raw_content: String = read_to_string(chosen_path, max_bytes: MAX_BASELINE_FILE_BYTES)?;
+    let raw_content: String = Path(chosen_path).read_text(max_bytes: MAX_BASELINE_FILE_BYTES)?;
     let decoded: BenchBaseline = json.from_str[BenchBaseline](arena, raw_content.as_str())?;
     return .Ok(own decoded);
 }
@@ -1585,10 +1590,10 @@ pub fn save_baseline_atomic(
 ): unit!BenchError {
     var dst_buf: [u8; 512] = [0_u8; 512];
     let dst_path: str = build_baseline_file_path(dir, baseline.name.as_str(), &mut dst_buf)?;
-    create_dir_all(dir)?;
+    Path(dir).mkdir(parents: true)?;
     ensure_ignored_baseline_root(dir);
     let pretty_json: String = json.to_string(baseline, pretty: true)?;
-    write_atomic(dst_path, pretty_json.as_str().as_bytes())?;
+    Path(dst_path).write_atomic(pretty_json.as_str())?;
     return .Ok(());
 }
 
@@ -2261,15 +2266,14 @@ test "baseline atomic JSON persistence, >2% noise gate, and summary/JSON/CSV ren
     var arena = Arena.with_capacity(65_536_usize) catch unreachable;
     defer own arena.release();
     assert(load_baseline(&mut arena, "../escape") is .Err(.InvalidBaselineName));
+    let tmp_sandbox: TempDir = TempDir.create(prefix: "cx-bench-unit-") catch unreachable;
+    defer tmp_sandbox.cleanup_silent();
+    let test_dir: str = tmp_sandbox.path().as_str() orelse unreachable;
     assert(
-        load_baseline(&mut arena, "missing_v999", dir: ".zig-cache/cx_bench_missing") is .Err(
+        load_baseline(&mut arena, "missing_v999", dir: test_dir) is .Err(
             .BaselineNotFound,
         ),
     );
-
-    let test_dir = ".zig-cache/cx_bench_baseline_unit";
-    cx.fs.remove_dir_all(test_dir) catch {};
-    defer cx.fs.remove_dir_all(test_dir) catch {};
 
     var entries = Vec[BenchBaselineEntry].new();
     entries.push(

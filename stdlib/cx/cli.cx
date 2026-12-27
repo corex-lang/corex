@@ -25,8 +25,15 @@ use ./ansi & .{
     TermCaps,
 };
 use ./col.Vec;
+use ./diff.{
+    DiffOp,
+    DiffOpKind,
+    UnifiedDiffOptions,
+    compute_line_diff_ops_in,
+    split_diff_lines_in,
+};
 use ./env;
-use ./fs & .FsError;
+use ./fs.FsError;
 use ./io.{
     IoError,
     SliceWriter,
@@ -346,17 +353,6 @@ pub struct TransactionalPatcher {
     arena_ptr: *mut Arena,
     /| Ordered list of staged per-file edit sets.
     staged: Vec[StagedFileEdits],
-}
-
-/| Internal Myers diff edit kind (`Equal`, `Delete`, `Insert`).
-@derive(Copy, Equatable)
-enum DiffOpKind: u8 {
-    /| Unchanged shared context line (`' '`).
-    Equal = 0,
-    /| Line removed from `old_src` (`'-'`).
-    Delete = 1,
-    /| Line inserted into `new_src` (`'+'`).
-    Insert = 2,
 }
 
 /| Single line-level edit step in a materialized diff script.
@@ -1252,276 +1248,6 @@ fn validate_edit_order(edits: &[ByteTextEdit], /): unit!PatchError {
         idx += 1_usize;
     }
     return .Ok(());
-}
-
-/| Splits `source` into logical line slices (stripping `\r\n` / `\n` without adding a phantom trailing line).
-fn split_diff_lines(source: str, /): Vec[str] {
-    var lines = Vec[str].new();
-    if source.is_empty() {
-        return lines;
-    }
-    let bytes: &[u8] = source.as_bytes();
-    var line_start = 0_usize;
-    var idx = 0_usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'\n' {
-            var line_end: usize = idx;
-            if idx > line_start {
-                let prev_i: usize = idx - 1_usize;
-                if prev_i < bytes.len() and bytes[prev_i] == b'\r' {
-                    line_end = prev_i;
-                }
-            }
-            lines.push(subslice_str(source, line_start, line_end));
-            line_start = idx + 1_usize;
-        }
-        idx += 1_usize;
-    }
-    if line_start < bytes.len() {
-        var tail_end: usize = bytes.len();
-        let last_i: usize = bytes.len() - 1_usize;
-        if last_i < bytes.len() and bytes[last_i] == b'\r' {
-            tail_end = last_i;
-        }
-        lines.push(subslice_str(source, line_start, tail_end));
-    }
-    return lines;
-}
-
-/| Appends anchored fallback `Delete` + `Insert` steps for `mid_old` and `mid_new` into `steps`.
-@std_cap_boundary(clears: [may_panic])
-fn append_anchored_fallback_steps(
-    steps: &mut Vec[DiffStep],
-    mid_old: &[str],
-    mid_new: &[str],
-    prefix_len: usize,
-    /,
-) {
-    var i = 0_usize;
-    while i < mid_old.len() {
-        steps.push(
-            DiffStep {
-                kind: .Delete,
-                old_idx: prefix_len + i,
-                new_idx: prefix_len,
-                text: mid_old[i],
-            },
-        );
-        i += 1_usize;
-    }
-    var j = 0_usize;
-    while j < mid_new.len() {
-        steps.push(
-            DiffStep {
-                kind: .Insert,
-                old_idx: prefix_len + mid_old.len(),
-                new_idx: prefix_len + j,
-                text: mid_new[j],
-            },
-        );
-        j += 1_usize;
-    }
-}
-
-/| Computes a minimal Myers `O(ND)` edit script over `mid_old` vs `mid_new` (bounded by `MAX_DIFF_COST`).
-@std_cap_boundary(clears: [may_panic])
-fn compute_myers_middle_steps(
-    steps: &mut Vec[DiffStep],
-    mid_old: &[str],
-    mid_new: &[str],
-    prefix_len: usize,
-    /,
-) {
-    let old_n: usize = mid_old.len();
-    let new_m: usize = mid_new.len();
-    if old_n == 0_usize and new_m == 0_usize {
-        return;
-    }
-    if old_n == 0_usize or new_m == 0_usize or (old_n + new_m) > MAX_DIFF_COST {
-        append_anchored_fallback_steps(steps, mid_old, mid_new, prefix_len);
-        return;
-    }
-
-    comptime {
-        @compile_assert(
-            MAX_DIFF_COST <= 16_383_usize,
-            "MAX_DIFF_COST must allow `old_n + max_d` to fit losslessly inside `i16`",
-        );
-    }
-    let max_d: usize = old_n + new_m;
-    let v_len: usize = 2_usize * max_d + 1_usize;
-    let k_offset = max_d as% isize;
-
-    var v_curr = Vec[i16].with_capacity(v_len);
-    var idx_init = 0_usize;
-    while idx_init < v_len {
-        v_curr.push(0_i16);
-        idx_init += 1_usize;
-    }
-
-    // Store only the active `[-dist..=dist]` slice (`2 * dist + 1` entries at offset `dist * dist`) lazily:
-    var trace = Vec[i16].with_capacity(64_usize);
-    var found_d: usize? = .None;
-    var dist = 0_usize;
-
-    ^search_loop while dist <= max_d {
-        let dist_i = dist as% isize;
-        let slice_start = (k_offset - dist_i) as% usize;
-        let slice_len: usize = 2_usize * dist + 1_usize;
-        trace.reserve(slice_len);
-        var snap_off = 0_usize;
-        while snap_off < slice_len {
-            let src_idx: usize = slice_start + snap_off;
-            trace.push(if src_idx < v_curr.len() => v_curr[src_idx] else 0_i16);
-            snap_off += 1_usize;
-        }
-
-        var diag_k: isize = -dist_i;
-        while diag_k <= dist_i {
-            let k_idx = (diag_k + k_offset) as% usize;
-            var prev_v = 0_isize;
-            if k_idx > 0_usize and (k_idx - 1_usize) < v_curr.len() {
-                prev_v = v_curr[k_idx - 1_usize] as isize;
-            }
-            var next_v = 0_isize;
-            if (k_idx + 1_usize) < v_curr.len() {
-                next_v = v_curr[k_idx + 1_usize] as isize;
-            }
-            let take_down: bool = diag_k == -dist_i or (diag_k != dist_i and prev_v < next_v);
-            var cur_x: isize = if take_down => next_v else prev_v + 1_isize;
-
-            var cur_y: isize = cur_x - diag_k;
-            while cur_x >= 0_isize and cur_y >= 0_isize {
-                let cx_u = cur_x as% usize;
-                let cy_u = cur_y as% usize;
-                if cx_u < mid_old.len() and cy_u < mid_new.len() and mid_old[cx_u] == mid_new[cy_u] {
-                    cur_x += 1_isize;
-                    cur_y += 1_isize;
-                } else {
-                    break;
-                }
-            }
-            if k_idx < v_curr.len() {
-                v_curr[k_idx] = cur_x as% i16;
-            }
-            if cur_x >= (old_n as% isize) and cur_y >= (new_m as% isize) {
-                found_d = .Some(dist);
-                break ^search_loop;
-            }
-            diag_k += 2_isize;
-        }
-        dist += 1_usize;
-    }
-
-    if found_d is .Some(final_d) {
-        let base_len: usize = steps.len();
-        steps.reserve((old_n + new_m) / 2_usize + final_d + 1_usize);
-        var back_x = old_n as% isize;
-        var back_y = new_m as% isize;
-        var step_d = final_d as% isize;
-
-        while step_d > 0_isize {
-            let step_u = step_d as% usize;
-            let row_base: usize = step_u * step_u;
-            let diag_k: isize = back_x - back_y;
-            let from_down: bool = if diag_k <= -step_d {
-                true
-            } else if diag_k >= step_d {
-                false
-            } else {
-                let left_idx: usize = row_base + (((diag_k - 1_isize) + step_d) as% usize);
-                let right_idx: usize = row_base + (((diag_k + 1_isize) + step_d) as% usize);
-                let left_t: isize = if left_idx < trace.len() => trace[left_idx] as isize
-                    else 0_isize;
-                let right_t: isize = if right_idx < trace.len() => trace[right_idx] as isize
-                    else 0_isize;
-                left_t < right_t
-            };
-            let prev_k: isize = if from_down => diag_k + 1_isize else diag_k - 1_isize;
-            let prev_rel: isize = prev_k + step_d;
-            let prev_t_idx: usize = if prev_rel >= 0_isize => row_base + (prev_rel as% usize)
-                else trace.len();
-            let prev_x: isize = if prev_t_idx < trace.len() => trace[prev_t_idx] as isize
-                else 0_isize;
-            let prev_y: isize = prev_x - prev_k;
-
-            while back_x > prev_x and back_y > prev_y {
-                back_x -= 1_isize;
-                back_y -= 1_isize;
-                let bx = back_x as% usize;
-                let by = back_y as% usize;
-                let eq_line: str = if bx < mid_old.len() => mid_old[bx] else "";
-                steps.push(
-                    DiffStep {
-                        kind: .Equal,
-                        old_idx: prefix_len + bx,
-                        new_idx: prefix_len + by,
-                        text: eq_line,
-                    },
-                );
-            }
-
-            if back_x == prev_x {
-                back_y -= 1_isize;
-                let bx = back_x as% usize;
-                let by = back_y as% usize;
-                let ins_line: str = if by < mid_new.len() => mid_new[by] else "";
-                steps.push(
-                    DiffStep {
-                        kind: .Insert,
-                        old_idx: prefix_len + bx,
-                        new_idx: prefix_len + by,
-                        text: ins_line,
-                    },
-                );
-            } else {
-                back_x -= 1_isize;
-                let bx = back_x as% usize;
-                let by = back_y as% usize;
-                let del_line: str = if bx < mid_old.len() => mid_old[bx] else "";
-                steps.push(
-                    DiffStep {
-                        kind: .Delete,
-                        old_idx: prefix_len + bx,
-                        new_idx: prefix_len + by,
-                        text: del_line,
-                    },
-                );
-            }
-            step_d -= 1_isize;
-        }
-
-        while back_x > 0_isize and back_y > 0_isize {
-            back_x -= 1_isize;
-            back_y -= 1_isize;
-            let bx = back_x as% usize;
-            let by = back_y as% usize;
-            let eq_line: str = if bx < mid_old.len() => mid_old[bx] else "";
-            steps.push(
-                DiffStep {
-                    kind: .Equal,
-                    old_idx: prefix_len + bx,
-                    new_idx: prefix_len + by,
-                    text: eq_line,
-                },
-            );
-        }
-
-        let mut_steps: &mut [DiffStep] = steps.as_mut_slice();
-        var lo: usize = base_len;
-        var hi: usize = mut_steps.len();
-        while lo + 1_usize < hi {
-            hi -= 1_usize;
-            if lo < mut_steps.len() and hi < mut_steps.len() {
-                let tmp_step: DiffStep = mut_steps[lo];
-                mut_steps[lo] = mut_steps[hi];
-                mut_steps[hi] = tmp_step;
-            }
-            lo += 1_usize;
-        }
-    } else {
-        append_anchored_fallback_steps(steps, mid_old, mid_new, prefix_len);
-    }
 }
 
 // --------- Comptime Schema, Help & Completion Helpers ---------
@@ -4899,7 +4625,7 @@ impl FromCliStr for Path {
         if raw.is_empty() {
             return .Err("expected non-empty filesystem path");
         }
-        return .Ok(Path.new(raw));
+        return .Ok(Path(raw));
     }
 }
 
@@ -6233,7 +5959,7 @@ pub fn write_cli_error(
 }
 
 // -------- Unified Diff, Patcher, Table, Diag & Widgets --------
-/| Renders a Myers `O(ND)` unified diff (`MAX_DIFF_COST = 4,096` with anchored hunk fallback) inside monochrome box borders.
+/| Renders a Histogram + linear-space Myers `O(ND)` unified diff (`cx/diff`) inside monochrome box borders.
 @std_cap_boundary(clears: [may_panic])
 pub fn render_unified_diff(
     out: &mut Writer,
@@ -6249,73 +5975,59 @@ pub fn render_unified_diff(
         return .Ok(());
     }
 
-    let old_lines: Vec[str] = split_diff_lines(old_src);
-    let new_lines: Vec[str] = split_diff_lines(new_src);
-    let old_total: usize = old_lines.len();
-    let new_total: usize = new_lines.len();
-
-    // [1] Trim shared leading and trailing lines in O(N):
-    var prefix_len = 0_usize;
-    while prefix_len < old_lines.len()
-        and prefix_len < new_lines.len()
-        and old_lines[prefix_len] == new_lines[prefix_len] {
-        prefix_len += 1_usize;
-    }
-
-    var suffix_len = 0_usize;
-    while (prefix_len + suffix_len) < old_lines.len()
-        and (prefix_len + suffix_len) < new_lines.len() {
-        let oi: usize = old_lines.len() - 1_usize - suffix_len;
-        let ni: usize = new_lines.len() - 1_usize - suffix_len;
-        if oi < old_lines.len() and ni < new_lines.len() and old_lines[oi] == new_lines[ni] {
-            suffix_len += 1_usize;
-        } else {
-            break;
-        }
-    }
-
-    // [2] Materialize full edit script (retaining up to `context_lines` around middle edits):
-    let ctx_before_start: usize = if prefix_len > context_lines => prefix_len - context_lines
-        else 0_usize;
-    let mid_old_end: usize = old_total - suffix_len;
-    let mid_new_end: usize = new_total - suffix_len;
-    let suffix_keep: usize = if suffix_len > context_lines => context_lines else suffix_len;
-
-    var steps = Vec[DiffStep].new();
-    var pre_i: usize = ctx_before_start;
-    while pre_i < prefix_len and pre_i < old_lines.len() {
-        steps.push(
-            DiffStep {
-                kind: .Equal,
-                old_idx: pre_i,
-                new_idx: pre_i,
-                text: old_lines[pre_i],
-            },
-        );
-        pre_i += 1_usize;
-    }
-
-    compute_myers_middle_steps(
-        &mut steps,
-        subslice_strs(old_lines.as_slice(), prefix_len, mid_old_end),
-        subslice_strs(new_lines.as_slice(), prefix_len, mid_new_end),
-        prefix_len,
+    var old_line_arena = Arena.new();
+    defer old_line_arena.release();
+    var new_line_arena = Arena.new();
+    defer new_line_arena.release();
+    let (old_lines, _) = split_diff_lines_in(&mut old_line_arena, old_src);
+    let (new_lines, _) = split_diff_lines_in(&mut new_line_arena, new_src);
+    var ops_arena = Arena.new();
+    defer ops_arena.release();
+    let ops: &[DiffOp] = compute_line_diff_ops_in(
+        &mut ops_arena,
+        old_lines,
+        new_lines,
+        options: UnifiedDiffOptions {
+            context_lines: context_lines as| u16,
+            max_myers_d: MAX_DIFF_COST as| u16,
+            ..
+        },
     );
 
-    var suf_i = 0_usize;
-    while suf_i < suffix_keep and (mid_old_end + suf_i) < old_lines.len() {
-        steps.push(
-            DiffStep {
-                kind: .Equal,
-                old_idx: mid_old_end + suf_i,
-                new_idx: mid_new_end + suf_i,
-                text: old_lines[mid_old_end + suf_i],
-            },
-        );
-        suf_i += 1_usize;
+    var steps = Vec[DiffStep].new();
+    var has_any_edit = false;
+    var op_i = 0_usize;
+    while op_i < ops.len() {
+        let op: DiffOp = ops[op_i];
+        let run_len = op.len as usize;
+        let base_old = op.old_idx as usize;
+        let base_new = op.new_idx as usize;
+        if op.kind != .Equal and run_len > 0_usize {
+            has_any_edit = true;
+        }
+        var k = 0_usize;
+        while k < run_len {
+            let old_pos: usize = base_old +% k;
+            let new_pos: usize = base_new +% k;
+            let line_txt: str = match op.kind {
+                .Equal => if old_pos < old_lines.len() => old_lines[old_pos] else "",
+                .Delete => if old_pos < old_lines.len() => old_lines[old_pos] else "",
+                .Insert => if new_pos < new_lines.len() => new_lines[new_pos] else "",
+            };
+            steps.push(
+                DiffStep {
+                    kind: op.kind,
+                    old_idx: if op.kind == .Insert => base_old else old_pos,
+                    new_idx: if op.kind == .Delete => base_new else new_pos,
+                    text: line_txt,
+                },
+            );
+            k += 1_usize;
+        }
+        op_i += 1_usize;
     }
 
-    if steps.is_empty() {
+    if not has_any_edit or steps.is_empty() {
         return .Ok(());
     }
 
@@ -6635,17 +6347,17 @@ impl TransactionalPatcher {
         var i = 0_usize;
         while i < self.staged.len() {
             let item: StagedFileEdits = self.staged[i];
-            let orig_owned = fs.read_to_string(Path.new(item.file_path))?;
+            let orig_owned: String = Path(item.file_path).read_text()?;
             let patched: str = Self.apply_in_memory(&mut arena.*, orig_owned.as_str(), item.edits)?;
             materialized.push((item.file_path, patched));
             i += 1_usize;
         }
 
-        // [2] Phase 2 – Publish each patched payload via `cx.fs.write_atomic`:
+        // [2] Phase 2 – Publish each patched payload via `Path.write_atomic`:
         var wi = 0_usize;
         while wi < materialized.len() {
             let (target_path, content) = materialized[wi];
-            fs.write_atomic(Path.new(target_path), content.as_bytes())?;
+            Path(target_path).write_atomic(content)?;
             wi += 1_usize;
         }
         return .Ok(());
@@ -8848,7 +8560,7 @@ test "cli parse_from_slice zero_alloc clusters negatable and osa typos" {
         assert(parsed.jobs == 8_u16);
         assert(parsed.input == "-literal.cx");
         if parsed.output is .Some(out_path) {
-            assert(out_path.to_str() == .Some("bin/app"));
+            assert(out_path.as_str() == .Some("bin/app"));
         } else {
             assert(false);
         }
@@ -9329,7 +9041,7 @@ test "cli v2 short_alias default_missing choices intermixed comptime_examples an
 }
 
 test "cli red_team regressions myers lazy_trace diag u32_max and arena env precedence" {
-    // [1] `compute_myers_middle_steps` lazy `d * d` trace (`old_n + new_m == 4,096`, `d == 2` `< 64 KiB` vs `268.5 MiB`):
+    // [1] `compute_line_diff_ops_in` Histogram + linear-space Myers (`old_n + new_m == 4,096`, `d == 2` `< 256 KiB` vs `268.5 MiB`):
     var mid_old = Vec[str].with_capacity(2_048);
     var mid_new = Vec[str].with_capacity(2_048);
     var li = 0_usize;
@@ -9338,27 +9050,36 @@ test "cli red_team regressions myers lazy_trace diag u32_max and arena env prece
         mid_new.push(if li == 1_024_usize => "new_anchor_line" else "shared_line");
         li += 1_usize;
     }
-    var steps = Vec[DiffStep].with_capacity(4_100);
+    var diff_arena = Arena.new();
     cx.mem.enable_alloc_telemetry();
     cx.mem.reset_alloc_telemetry();
-    compute_myers_middle_steps(&mut steps, mid_old.as_slice(), mid_new.as_slice(), 0_usize);
+    let ops: &[DiffOp] = compute_line_diff_ops_in(
+        &mut diff_arena,
+        mid_old.as_slice(),
+        mid_new.as_slice(),
+    );
     let myers_snap = cx.mem.snapshot_alloc_telemetry();
     cx.mem.disable_alloc_telemetry();
 
-    assert(myers_snap.peak_live_bytes <= 65_536_u64);
-    assert(steps.len() == 2_049_usize);
+    assert(myers_snap.peak_live_bytes <= 262_144_u64);
     var saw_del = false;
     var saw_ins = false;
     var si = 0_usize;
-    while si < steps.len() {
-        if steps[si].kind == .Delete and steps[si].text == "old_anchor_line" {
+    while si < ops.len() {
+        let op: DiffOp = ops[si];
+        if op.kind == .Delete
+            and (op.old_idx as usize) < mid_old.len()
+            and mid_old[op.old_idx as usize] == "old_anchor_line" {
             saw_del = true;
         }
-        if steps[si].kind == .Insert and steps[si].text == "new_anchor_line" {
+        if op.kind == .Insert
+            and (op.new_idx as usize) < mid_new.len()
+            and mid_new[op.new_idx as usize] == "new_anchor_line" {
             saw_ins = true;
         }
         si += 1_usize;
     }
+    diff_arena.release();
     assert(saw_del and saw_ins);
 
     // [2] `render_diagnostic` `u32.MAX` line bounds (`0` overflow, `0` infinite loop, O(N) source clamping):
@@ -9492,7 +9213,7 @@ test "cli red_team regressions myers lazy_trace diag u32_max and arena env prece
             if parse_from_slice[DemoEnvArgsOpts](mat_argv.as_slice()) is .Ok(env_parsed) {
                 assert(env_parsed.input == "-dash_env_entry.cx");
                 if env_parsed.output is .Some(out_p) {
-                    assert(out_p.to_str() == .Some("build/from_env"));
+                    assert(out_p.as_str() == .Some("build/from_env"));
                 } else {
                     assert(false);
                 }
@@ -9522,7 +9243,7 @@ test "cli red_team regressions myers lazy_trace diag u32_max and arena env prece
     if parse_from_slice[DemoEnvArgsOpts](&cli_override_argv) is .Ok(cli_parsed) {
         assert(cli_parsed.input == "cli_entry.cx");
         if cli_parsed.output is .Some(out_p) {
-            assert(out_p.to_str() == .Some("build/from_cli"));
+            assert(out_p.as_str() == .Some("build/from_cli"));
         } else {
             assert(false);
         }

@@ -1925,16 +1925,18 @@ const STD_CORE_STR_METHOD_TRIGGER_SET = std.StaticStringMap(void).initComptime(.
     .{ "contains", {} },
     .{ "display_width", {} },
     .{ "ends_with", {} },
-    .{ "eq_ascii_ignore_case", {} },
+    .{ "equals", {} },
     .{ "find", {} },
     .{ "graphemes", {} },
     .{ "is_ascii", {} },
     .{ "lines", {} },
     .{ "parse_float", {} },
     .{ "parse_int", {} },
+    .{ "partition", {} },
     .{ "replace", {} },
     .{ "replace_in", {} },
     .{ "rfind", {} },
+    .{ "rpartition", {} },
     .{ "rsplit_once", {} },
     .{ "split", {} },
     .{ "split_once", {} },
@@ -6841,6 +6843,57 @@ fn appendSplitSemanticSpan(
     }
 }
 
+/// Returns `true` when `sym` is a `@constructor` `.fn_sym` or an `.overload_group_sym` of `@constructor`s.
+fn isConstructorCallableSymbol(
+    sym_table: *const symbol_resolver.SymbolTable,
+    sym: SymbolRecord,
+) bool {
+    if (sym.kind == .fn_sym) return sym.extra_flags.is_constructor;
+    if (sym.kind == .overload_group_sym) {
+        const ov_idx = sym.target_symbol.asInt();
+        if (ov_idx < sym_table.overload_sets.items.len) {
+            for (sym_table.overload_sets.items[ov_idx].members.items) |mem_idx| {
+                if (sym_table.getSymbol(mem_idx).extra_flags.is_constructor) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Resolves `SEM_TOK_ENUM` when `ctor_sym`'s owning nominal type is an `enum`, otherwise `SEM_TOK_STRUCT`.
+fn resolveConstructorOwnerSemanticTokType(
+    sym_table: *const symbol_resolver.SymbolTable,
+    ctor_sym: SymbolRecord,
+) u32 {
+    if (!ctor_sym.scope_id.isNone() and ctor_sym.scope_id.asInt() < sym_table.scope_arena.countScopes()) {
+        const sc_rec = sym_table.scope_arena.getScope(ctor_sym.scope_id);
+        if (sc_rec.kind == .nominal_type_scope) {
+            if (!sc_rec.owner_def_id.isNone()) {
+                if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
+                    if (!owner_idx.isNone() and owner_idx.asInt() < sym_table.countSymbols() and
+                        sym_table.getSymbol(owner_idx).kind == .enum_sym)
+                    {
+                        return SEM_TOK_ENUM;
+                    }
+                }
+            }
+            if (!sc_rec.parent.isNone()) {
+                const nom_idx = sym_table.lookupInScopeDirect(
+                    sc_rec.parent,
+                    ctor_sym.name,
+                    symbol_resolver.NamespaceMask.TYPE_ONLY,
+                );
+                if (!nom_idx.isNone() and nom_idx.asInt() < sym_table.countSymbols() and
+                    sym_table.getSymbol(nom_idx).kind == .enum_sym)
+                {
+                    return SEM_TOK_ENUM;
+                }
+            }
+        }
+    }
+    return SEM_TOK_STRUCT;
+}
+
 /// Maps a resolved `SymbolRecord` to `(semantic_token_type, semantic_modifier_bits)`.
 fn classifySymbolSemanticStyle(
     session: *LspSession,
@@ -6897,6 +6950,9 @@ fn classifySymbolSemanticStyle(
         .fn_sym, .overload_group_sym => blk: {
             if (sym.sym_extra_flags.is_tuple_struct_ctor) {
                 break :blk SEM_TOK_STRUCT;
+            }
+            if (!is_decl_site and isConstructorCallableSymbol(&session.db.symbol_table, sym)) {
+                break :blk resolveConstructorOwnerSemanticTokType(&session.db.symbol_table, sym);
             }
             if (!sym.type_id.isPrimitiveOrSentinel()) {
                 if (session.db.type_pool.getFnSignatureView(sym.type_id)) |sig_v| {
@@ -18448,6 +18504,116 @@ fn collectColocatedImplSiblingSymbols(
         }
     }
 
+    // [1b] Co-locate nominal type (`struct`/`enum`/`union`) and same-name `@constructor` `.fn_sym` for atomic `F2` rename:
+    const appendSameNameConstructorsInScope = struct {
+        fn run(
+            sym_table: *const SymbolTable,
+            alloc: std.mem.Allocator,
+            scope_id: ScopeId,
+            skip_sym: SymbolIndex,
+            target_name: SymbolId,
+            list: *std.ArrayListUnmanaged(SymbolIndex),
+        ) !void {
+            if (scope_id.isNone()) return;
+            for (sym_table.getScopeMembers(scope_id)) |mem_idx| {
+                if (mem_idx == skip_sym) continue;
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if (mem_sym.kind == .fn_sym and mem_sym.extra_flags.is_constructor and
+                    !mem_sym.sym_extra_flags.is_tuple_struct_ctor and
+                    !mem_sym.flags.is_imported and mem_sym.name == target_name)
+                {
+                    var already_present = false;
+                    for (list.items) |ex_idx| {
+                        if (ex_idx == mem_idx) {
+                            already_present = true;
+                            break;
+                        }
+                    }
+                    if (!already_present) try list.append(alloc, mem_idx);
+                }
+            }
+        }
+    }.run;
+    const is_nominal_type = switch (base_sym.kind) {
+        .struct_sym, .enum_sym, .union_sym => true,
+        else => false,
+    };
+    if (is_nominal_type) {
+        try appendSameNameConstructorsInScope(
+            &session.db.symbol_table,
+            arena_alloc,
+            base_sym.target_scope,
+            canonical_sym,
+            base_sym.name,
+            out_syms,
+        );
+        try appendSameNameConstructorsInScope(
+            &session.db.symbol_table,
+            arena_alloc,
+            base_sym.scope_id,
+            canonical_sym,
+            base_sym.name,
+            out_syms,
+        );
+    } else if (base_sym.kind == .fn_sym and base_sym.extra_flags.is_constructor and
+        !base_sym.scope_id.isNone() and
+        base_sym.scope_id.asInt() < session.db.symbol_table.scope_arena.countScopes())
+    {
+        const sc_rec = session.db.symbol_table.scope_arena.getScope(base_sym.scope_id);
+        var owner_nom_idx: SymbolIndex = .none;
+        if (sc_rec.kind == .nominal_type_scope) {
+            if (!sc_rec.owner_def_id.isNone()) {
+                owner_nom_idx = session.db.symbol_table.def_to_symbol.get(sc_rec.owner_def_id.asInt()) orelse .none;
+            }
+            if (owner_nom_idx.isNone() and !sc_rec.parent.isNone()) {
+                owner_nom_idx = session.db.symbol_table.lookupInScopeDirect(
+                    sc_rec.parent,
+                    base_sym.name,
+                    symbol_resolver.NamespaceMask.TYPE_ONLY,
+                );
+            }
+        } else if (sc_rec.kind == .module_scope) {
+            owner_nom_idx = session.db.symbol_table.lookupInScopeDirect(
+                base_sym.scope_id,
+                base_sym.name,
+                symbol_resolver.NamespaceMask.TYPE_ONLY,
+            );
+        }
+        if (!owner_nom_idx.isNone() and owner_nom_idx.asInt() < session.db.symbol_table.countSymbols()) {
+            const owner_nom = session.db.symbol_table.getSymbol(owner_nom_idx).*;
+            const is_owner_nom = switch (owner_nom.kind) {
+                .struct_sym, .enum_sym, .union_sym => true,
+                else => false,
+            };
+            if (is_owner_nom and !owner_nom.flags.is_imported and owner_nom.name == base_sym.name) {
+                var has_owner = false;
+                for (out_syms.items) |ex_idx| {
+                    if (ex_idx == owner_nom_idx) {
+                        has_owner = true;
+                        break;
+                    }
+                }
+                if (!has_owner) try out_syms.append(arena_alloc, owner_nom_idx);
+                try appendSameNameConstructorsInScope(
+                    &session.db.symbol_table,
+                    arena_alloc,
+                    owner_nom.target_scope,
+                    canonical_sym,
+                    base_sym.name,
+                    out_syms,
+                );
+                try appendSameNameConstructorsInScope(
+                    &session.db.symbol_table,
+                    arena_alloc,
+                    owner_nom.scope_id,
+                    canonical_sym,
+                    base_sym.name,
+                    out_syms,
+                );
+            }
+        }
+    }
+
     // [2] For body-local bindings inside a multi-target `impl` method, inspect `side_tables` for co-located target clones:
     const is_body_local = switch (base_sym.kind) {
         .local_let_sym, .local_var_sym, .param_sym => true,
@@ -18952,7 +19118,10 @@ fn appendContainerDocumentSymbolChildren(
         try out_children.append(arena_alloc, .{
             .name = c_sym.name_text,
             .detail = c_detail,
-            .kind = toLspSymbolKind(c_sym.kind),
+            .kind = if (c_sym.kind == .fn_sym and c_sym.extra_flags.is_constructor)
+                9
+            else
+                toLspSymbolKind(c_sym.kind),
             .is_deprecated = c_sym.extra_flags.is_deprecated or
                 session.db.symbol_table.getDeprecatedMeta(c_idx) != null,
             .full_span = c_live,
@@ -19086,7 +19255,11 @@ fn handleDocumentSymbolRequest(
             std.mem.sort(DocumentSymbolItem, child_list.items, {}, isDocumentSymbolBefore);
         }
 
-        const lsp_kind: u8 = switch (entry.kind) {
+        const is_top_ctor = entry.kind == .fn_decl and !matched_sym_idx.isNone() and
+            session.db.symbol_table.getSymbol(matched_sym_idx).extra_flags.is_constructor;
+        const lsp_kind: u8 = if (is_top_ctor)
+            9
+        else switch (entry.kind) {
             .fn_decl, .test_decl, .bench_decl, .subscript_decl => 12,
             .struct_decl, .union_decl => 23,
             .enum_decl => 10,
@@ -19935,6 +20108,12 @@ fn populateDotTargetCompletions(
                     const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
                     if (mem_sym.kind == .field_sym) continue;
                     if (mem_sym.extra_flags.is_subscript or std.mem.eql(u8, mem_sym.name_text, "subscript")) continue;
+                    if (mem_sym.kind == .fn_sym and
+                        (mem_sym.extra_flags.is_constructor or mem_sym.sym_extra_flags.is_tuple_struct_ctor) and
+                        mem_sym.name == nom_sym.name)
+                    {
+                        continue;
+                    }
                     if (mem_sym.kind == .fn_sym and hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) continue;
 
                     const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
@@ -20350,6 +20529,9 @@ fn populateDotTargetCompletions(
                     else => {},
                 }
             } else if (deref_ty == .str_ty) {
+                if (!session.has_mounted_std_core) {
+                    try ensureWorkspaceCoreStdlibMounted(session);
+                }
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "len",
                     .kind = 2,
@@ -20374,6 +20556,44 @@ fn populateDotTargetCompletions(
                     .detail = "fn(self): [u8]",
                     .sort_tier = 1,
                 });
+                const str_scope = session.db.symbol_table.getBuiltinTypeMemberScope(.str_ty);
+                if (!str_scope.isNone()) {
+                    for (session.db.symbol_table.getScopeMembers(str_scope)) |mem_idx| {
+                        if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
+                        const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                        if (mem_sym.extra_flags.is_subscript or std.mem.eql(u8, mem_sym.name_text, "subscript")) continue;
+                        const is_instance_method = (mem_sym.kind == .fn_sym and
+                            hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) or
+                            (mem_sym.kind == .overload_group_sym);
+                        if (!is_instance_method) continue;
+
+                        const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
+                        if (!mem_sym.flags.is_builtin and !mem_sym.visibility.isVisibleFrom(
+                            def_scope.enclosing_module,
+                            def_scope.pkg_id,
+                            caller_scope,
+                            caller_pkg_id,
+                            &session.db.symbol_table.scope_arena,
+                        )) {
+                            continue;
+                        }
+                        const detail_str: []const u8 = if (!mem_sym.type_id.isError() and mem_sym.type_id != .unit_ty)
+                            try arena_alloc.dupe(
+                                u8,
+                                session.db.type_pool.formatType(mem_sym.type_id, &session.db.symbol_table, &type_buf),
+                            )
+                        else
+                            "";
+                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                            .label = mem_sym.name_text,
+                            .kind = 2,
+                            .detail = detail_str,
+                            .sort_tier = 1,
+                            .is_deprecated = mem_sym.extra_flags.is_deprecated or
+                                session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
+                        });
+                    }
+                }
             } else if (type_system.TypeGroupMask.containsPrimitive(type_system.TypeGroupMask.INTEGER, deref_ty)) {
                 for ([_][]const u8{
                     "count_ones",
@@ -22461,7 +22681,11 @@ fn tryHandleDocstringCompletion(
                     for (session.db.symbol_table.getScopeMembers(eff_qual_scope)) |mem_idx| {
                         if (items.items.len >= MAX_COMPLETION_ITEMS) break;
                         const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
-                        if (mem_sym.is_derived or mem_sym.sym_extra_flags.is_tuple_struct_ctor) continue;
+                        if (mem_sym.is_derived or mem_sym.sym_extra_flags.is_tuple_struct_ctor or
+                            mem_sym.extra_flags.is_constructor)
+                        {
+                            continue;
+                        }
                         if (mem_sym.name_text.len == 0 or std.ascii.isDigit(mem_sym.name_text[0])) continue;
                         const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
                         if (!mem_sym.flags.is_builtin and !mod_scope.isNone() and
@@ -22608,7 +22832,11 @@ fn tryHandleDocstringCompletion(
                     for (session.db.symbol_table.getScopeMembers(cont_scope)) |mem_idx| {
                         if (items.items.len >= MAX_COMPLETION_ITEMS) break;
                         const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
-                        if (mem_sym.is_derived or mem_sym.sym_extra_flags.is_tuple_struct_ctor) continue;
+                        if (mem_sym.is_derived or mem_sym.sym_extra_flags.is_tuple_struct_ctor or
+                            mem_sym.extra_flags.is_constructor)
+                        {
+                            continue;
+                        }
                         if (mem_sym.name_text.len == 0 or std.ascii.isDigit(mem_sym.name_text[0])) continue;
                         try appendLinkSym(
                             arena_alloc,
@@ -25717,6 +25945,12 @@ fn isValidDr03RenameIdentifier(sym: SymbolRecord, new_name: []const u8) bool {
     } else if (is_expecting_screaming) {
         return classified.kind == .const_ident and classified.is_canonical;
     }
+    if (sym.kind == .fn_sym and sym.extra_flags.is_constructor) {
+        return classified.kind == .type_ident and classified.is_canonical;
+    }
+    if (sym.kind == .fn_sym and sym.extra_flags.is_builder) {
+        return (classified.kind == .type_ident or classified.kind == .ident) and classified.is_canonical;
+    }
     return classified.kind == .ident and classified.is_canonical;
 }
 
@@ -25887,6 +26121,18 @@ inline fn isColocatedRenameTargetSymbol(colocated_syms: []const SymbolIndex, can
     return false;
 }
 
+/// Returns `true` when any co-located rename slot in `colocated_syms` occupies `ns`.
+inline fn hasColocatedRenameNamespace(
+    session: *const LspSession,
+    colocated_syms: []const SymbolIndex,
+    ns: Namespace,
+) bool {
+    for (colocated_syms) |slot_idx| {
+        if (session.db.symbol_table.getSymbol(slot_idx).namespace == ns) return true;
+    }
+    return false;
+}
+
 /// Verifies `E0408` sibling collisions and upward/downward lexical shadowing hazards (`true` when hazard detected).
 fn hasRenameCollisionOrShadowingHazard(
     session: *LspSession,
@@ -25903,7 +26149,7 @@ fn hasRenameCollisionOrShadowingHazard(
         for (session.db.symbol_table.getScopeMembers(slot_sym.scope_id)) |sib_idx| {
             if (isColocatedRenameTargetSymbol(colocated_syms, sib_idx)) continue;
             const sib_sym = session.db.symbol_table.getSymbol(sib_idx).*;
-            if (sib_sym.namespace == target_sym.namespace and std.mem.eql(u8, sib_sym.name_text, new_name)) {
+            if (sib_sym.namespace == slot_sym.namespace and std.mem.eql(u8, sib_sym.name_text, new_name)) {
                 return true;
             }
         }
@@ -25941,7 +26187,7 @@ fn hasRenameCollisionOrShadowingHazard(
                         const unwrapped_other = resolveLiveCanonicalSymbol(session, other_idx);
                         if (isColocatedRenameTargetSymbol(colocated_syms, unwrapped_other)) continue;
                         const other_sym = session.db.symbol_table.getSymbol(unwrapped_other).*;
-                        if (other_sym.namespace != target_sym.namespace or
+                        if (!hasColocatedRenameNamespace(session, colocated_syms, other_sym.namespace) or
                             !std.mem.eql(u8, other_sym.name_text, new_name))
                         {
                             continue;
@@ -25968,7 +26214,7 @@ fn hasRenameCollisionOrShadowingHazard(
                     for (live_param_syms.items) |cand_idx| {
                         if (isColocatedRenameTargetSymbol(colocated_syms, cand_idx)) continue;
                         const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
-                        if (cand_sym.namespace == target_sym.namespace and
+                        if (hasColocatedRenameNamespace(session, colocated_syms, cand_sym.namespace) and
                             std.mem.eql(u8, cand_sym.name_text, new_name))
                         {
                             if (enc_entry_ptr.kind != .impl_decl or
@@ -25995,7 +26241,7 @@ fn hasRenameCollisionOrShadowingHazard(
                             else => false,
                         };
                         if (!is_body_local) continue;
-                        if (cand_sym.namespace == target_sym.namespace and
+                        if (hasColocatedRenameNamespace(session, colocated_syms, cand_sym.namespace) and
                             std.mem.eql(u8, cand_sym.name_text, new_name))
                         {
                             if (isScopeAncestorOrEqual(
@@ -26028,7 +26274,7 @@ fn hasRenameCollisionOrShadowingHazard(
                                 const unwrapped_htok = resolveLiveCanonicalSymbol(session, htok.symbol_index);
                                 if (unwrapped_htok.isNone() or isColocatedRenameTargetSymbol(colocated_syms, unwrapped_htok)) continue;
                                 const other_sym = session.db.symbol_table.getSymbol(unwrapped_htok).*;
-                                if (other_sym.namespace != target_sym.namespace or
+                                if (!hasColocatedRenameNamespace(session, colocated_syms, other_sym.namespace) or
                                     !std.mem.eql(u8, other_sym.name_text, new_name))
                                 {
                                     continue;
@@ -26076,7 +26322,9 @@ fn hasRenameCollisionOrShadowingHazard(
                         continue;
                     }
                     const m_sym = session.db.symbol_table.getSymbol(m_idx).*;
-                    if (m_sym.namespace == target_sym.namespace and std.mem.eql(u8, m_sym.name_text, new_name)) {
+                    if (hasColocatedRenameNamespace(session, colocated_syms, m_sym.namespace) and
+                        std.mem.eql(u8, m_sym.name_text, new_name))
+                    {
                         return true;
                     }
                 }
@@ -26113,7 +26361,7 @@ fn hasRenameCollisionOrShadowingHazard(
                 for (entry_params.items) |param_idx| {
                     if (isColocatedRenameTargetSymbol(colocated_syms, param_idx)) continue;
                     const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
-                    if (param_sym.namespace == target_sym.namespace and
+                    if (hasColocatedRenameNamespace(session, colocated_syms, param_sym.namespace) and
                         std.mem.eql(u8, param_sym.name_text, new_name))
                     {
                         return true;
@@ -26135,7 +26383,7 @@ fn hasRenameCollisionOrShadowingHazard(
                                 => true,
                                 else => false,
                             };
-                            if (is_inner_local and loc_sym.namespace == target_sym.namespace and
+                            if (is_inner_local and hasColocatedRenameNamespace(session, colocated_syms, loc_sym.namespace) and
                                 std.mem.eql(u8, loc_sym.name_text, new_name))
                             {
                                 return true;
@@ -26159,7 +26407,7 @@ fn hasRenameCollisionOrShadowingHazard(
                                         => true,
                                         else => false,
                                     };
-                                    if (is_inner_local and loc_sym.namespace == target_sym.namespace and
+                                    if (is_inner_local and hasColocatedRenameNamespace(session, colocated_syms, loc_sym.namespace) and
                                         std.mem.eql(u8, loc_sym.name_text, new_name))
                                     {
                                         return true;

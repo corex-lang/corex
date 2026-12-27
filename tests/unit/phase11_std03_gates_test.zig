@@ -35,9 +35,9 @@ const mir_sast = corex.mir_sast;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `std03_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `54` mounted standard-library `FileId`s.
+    /// Fixed storage for up to `59` mounted standard-library `FileId`s.
     storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
-    /// Active count (`53` without probe, `54` with `std03_probe`).
+    /// Active count (`58` without probe, `59` with `std03_probe`).
     count: usize = 0,
     /// Optional `FileId` of the mounted `cx/std03_probe` submodule.
     probe_fid: FileId = .none,
@@ -50,7 +50,7 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core/` + `stdlib/cx/` module paths (`53` files: `0..14` `core/`, `14..53` `stdlib/cx/`).
+/// Canonical Stage-1 `core/` + `stdlib/cx/` module paths (`58` files: `0..14` `core/`, `14..58` `stdlib/cx/`).
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
@@ -107,7 +107,7 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all 53 canonical `core/` + `stdlib/cx/` files (plus optional `cx/std03_probe`) into `db` and `vfs_map`.
+/// Mounts all 58 canonical `core/` + `stdlib/cx/` files (plus optional `cx/std03_probe`) into `db` and `vfs_map`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,

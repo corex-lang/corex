@@ -27,7 +27,7 @@ const VfsSourceMap = corex.VfsSourceMap;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..58`) module paths (`58` files).
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
@@ -129,7 +129,7 @@ fn loadCoreTreeIntoDb(
     return file_ids;
 }
 
-/// Mounts all `53` canonical `core/` and `stdlib/cx/` files into `db` as `.std_core`.
+/// Mounts all `58` canonical `core/` and `stdlib/cx/` files into `db` as `.std_core`.
 fn loadCoreAndCxStdlibIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1318,7 +1318,7 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] 4-Tier `diff_oracle` on `[P: str | Path]` -> `Path.new(path)` (`[S: str | &[u8] | Path]`) + `.as_bytes()`,
+    // [1] 4-Tier `diff_oracle` on `[P: str | Path]` -> `Path(path)` (`[S: str | &[u8] | Path | &PathBuf]`) + `.as_os_bytes()`,
     //     `@derive(Equatable)` on nested payload enum, qualified struct-variant literals, and stack array bounds proof:
     {
         const wave3a_path_src =
@@ -1333,8 +1333,8 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
             "    Wrapped(InnerKind),\n" ++
             "    Empty,\n" ++
             "}\n\n" ++
-            "fn measure_via_path_new[P: str | Path](input: P): usize {\n" ++
-            "    return Path.new(input).as_bytes().len();\n" ++
+            "fn measure_via_path_ctor[P: str | Path](input: P): usize {\n" ++
+            "    return Path(input).as_os_bytes().len();\n" ++
             "}\n\n" ++
             "@no_panic\n" ++
             "pub fn read_stack_byte_checked(idx: usize): u8 {\n" ++
@@ -1345,11 +1345,11 @@ test "test_std02_wave3a_union_bounds_path_as_bytes_nested_derive_eq_struct_varia
             "    return 0_u8;\n" ++
             "}\n\n" ++
             "pub fn main(): i32 {\n" ++
-            "    let len_str = measure_via_path_new(\"alpha/beta\") as% i32;\n" ++
-            "    let existing_path = Path.new(b\"gamma\");\n" ++
-            "    let len_path = measure_via_path_new(existing_path) as% i32;\n" ++
+            "    let len_str = measure_via_path_ctor(\"alpha/beta\") as% i32;\n" ++
+            "    let existing_path = Path(b\"gamma\");\n" ++
+            "    let len_path = measure_via_path_ctor(existing_path) as% i32;\n" ++
             "    let owned_pb = PathBuf.from(existing_path);\n" ++
-            "    let pb_ok: i32 = if owned_pb.as_bytes() == \"gamma\".as_bytes() => 10 else 0;\n\n" ++
+            "    let pb_ok: i32 = if owned_pb.as_os_bytes() == \"gamma\".as_bytes() => 10 else 0;\n\n" ++
             "    let ev_a = OuterEvent.Wrapped(InnerKind.Named { len: 9_u16, tag: 3_u8 });\n" ++
             "    let ev_b = OuterEvent.Wrapped(.Named { tag: 3_u8, len: 9_u16 });\n" ++
             "    let ev_c = OuterEvent.Wrapped(InnerKind.Code(7));\n" ++

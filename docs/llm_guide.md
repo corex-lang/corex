@@ -5,7 +5,7 @@
 ## 1. Agent CLI Workflow
 
 -   `corex check --format=ndjson --max-errors=10` (`corex check --fix`, `corex check --fix-unsafe`, `corex check --fix-code=E0446`, `corex check --explain E0321`).
--   `corex doc cx/fs.write_atomic` (`corex doc --format=json`, `corex doc --signatures cx/fs`, `corex doc --search atomic`).
+-   `corex doc cx/path.Path.write_atomic` (`corex doc --format=json`, `corex doc --signatures cx/fs`, `corex doc --search atomic`).
 -   `corex test --format=ndjson` (`corex test --sim --seed=1`, `corex test --fuzz`, `corex test --fuzz-input=2d30`).
 -   `corex fmt`: `100`-col formatter.
 
@@ -22,7 +22,7 @@
 | Pointers | `*ptr`, `p as usize` | `ptr.*`, `.null`, `as`, `as%`, `as\|`, `as?` |
 | Errors | `Result<T, E>`, `x?: T`, `try x` | `T!E`, `T?`, `.Ok(v)`/`.Err(e)`, `.Some(v)`/`.None`, `res?`, `catch`, `orelse` |
 | Control | `if let`, `P if c =>` | `if x is .Some(v) and (n := f()) > 0`, `P where c =>`, `^lbl` |
-| Strings | `"x={x}"`, `/* … */`, `///`, `/\| ->` | `f"x={x}"`, `//`, `/#`, `/\|` |
+| Strings | `"x={x}"`, `/* … */`, `///`, `/\| ->`, `"a" / "b"` | `f"x={x}"`, `//`, `/#`, `/\|`, `Path("a") / "b"` |
 | Layout | `pub impl`, `#soa`, `distinct` | `impl Hash for u8 \| u32`, `@soa`, `bit_field`, `struct Id(u32);` |
 
 ## 3. Lexical, MVS & `/|` Rules
@@ -39,7 +39,7 @@
 /# Exercises MVS, `@linear` `errdefer`, `/|`, `@Type`, and `task_group`.
 
 use cx/async.task_group;
-use cx/fs.{DurabilityMode, File, FsError, metadata};
+use cx/fs.{DurabilityMode, FsError};
 use cx/io.IoError;
 use cx/mem.Arena;
 use cx/path.Path;
@@ -67,7 +67,7 @@ pub fn save_file(dst: Path, buf: &[u8], /, *, mode: DurabilityMode = .CrashSafe)
     if buf.is_empty() {
         return .Err(.Empty);
     }
-    var file = File.create(dst)?;
+    var file = dst.create()?;
     errdefer file.close();
     file.write_all(buf)?;
     file.sync(mode)?;
@@ -111,7 +111,7 @@ pub fn count_units[E](): u32 {
 }
 
 /| File size.
-async fn file_len(path: Path, /): u64!FsError => .Ok(metadata(path)?.len());
+async fn file_len(path: Path, /): u64!FsError => .Ok(path.metadata()?.len());
 
 /| Sums two file sizes.
 pub async fn sum_pair(lhs: Path, rhs: Path, /): u64!FsError {
