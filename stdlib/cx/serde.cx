@@ -2266,8 +2266,7 @@ impl Serialize for CivilDate {
 impl Deserialize for CivilDate {
     /| Deserializes a [CivilDate] from an ISO-8601 calendar string via [CivilDate.parse_iso].
     pub fn deserialize(de: &mut Deserializer, /): CivilDate!SerdeError {
-        let raw: str = de.read_str()?;
-        return match CivilDate.parse_iso(raw) {
+        return match CivilDate.parse_iso(de.read_str()?) {
             .Ok(date_val) => .Ok(date_val),
             .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
         };
@@ -2283,10 +2282,12 @@ impl Serialize for CivilTime {
 }
 
 impl Deserialize for CivilTime {
-    /| Deserializes a [CivilTime] from an ISO-8601 wall-clock string via [CivilTime.parse_iso].
+    /| Deserializes a [CivilTime] from an ISO-8601 (or TOML v1.1 `HH:MM`) wall-clock string via [CivilTime.parse_iso].
     pub fn deserialize(de: &mut Deserializer, /): CivilTime!SerdeError {
-        let raw: str = de.read_str()?;
-        return match CivilTime.parse_iso(raw) {
+        return match CivilTime.parse_iso(
+            de.read_str()?,
+            allow_missing_seconds: de.format() == .Toml,
+        ) {
             .Ok(time_val) => .Ok(time_val),
             .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
         };
@@ -2302,49 +2303,9 @@ impl Serialize for UtcOffset {
 }
 
 impl Deserialize for UtcOffset {
-    /| Deserializes a [UtcOffset] from `"Z"`/`"z"` or `"±HH:MM[:SS]"`.
+    /| Deserializes a [UtcOffset] from `"Z"`/`"z"` or `"±HH:MM[:SS]"` via [UtcOffset.parse_iso].
     pub fn deserialize(de: &mut Deserializer, /): UtcOffset!SerdeError {
-        let raw: str = de.read_str()?;
-        let bytes: &[u8] = raw.as_bytes();
-        let b0: u8 = bytes.get_copy(0_usize) orelse {
-            return .Err(SerdeError { kind: .InvalidNumber, .. });
-        };
-        if bytes.len() == 1_usize and (b0 == b'Z' or b0 == b'z') {
-            return .Ok(UtcOffset.UTC);
-        }
-        if (bytes.len() != 6_usize and bytes.len() != 9_usize)
-            or (b0 != b'+' and b0 != b'-')
-            or (bytes.get_copy(3_usize) orelse 0_u8) != b':' {
-            return .Err(SerdeError { kind: .InvalidNumber, .. });
-        }
-        let sign: i8 = if b0 == b'-' => -1_i8 else 1_i8;
-        let b1: u8 = bytes.get_copy(1_usize) orelse 0_u8;
-        let b2: u8 = bytes.get_copy(2_usize) orelse 0_u8;
-        let b4: u8 = bytes.get_copy(4_usize) orelse 0_u8;
-        let b5: u8 = bytes.get_copy(5_usize) orelse 0_u8;
-        if b1 < b'0'
-            or b1 > b'9'
-            or b2 < b'0'
-            or b2 > b'9'
-            or b4 < b'0'
-            or b4 > b'9'
-            or b5 < b'0'
-            or b5 > b'9' {
-            return .Err(SerdeError { kind: .InvalidNumber, .. });
-        }
-        let hours: u8 = (b1 -% b'0') *% 10_u8 +% (b2 -% b'0');
-        let mins: u8 = (b4 -% b'0') *% 10_u8 +% (b5 -% b'0');
-        var secs = 0_u8;
-        if bytes.len() == 9_usize {
-            let b6: u8 = bytes.get_copy(6_usize) orelse 0_u8;
-            let b7: u8 = bytes.get_copy(7_usize) orelse 0_u8;
-            let b8: u8 = bytes.get_copy(8_usize) orelse 0_u8;
-            if b6 != b':' or b7 < b'0' or b7 > b'9' or b8 < b'0' or b8 > b'9' {
-                return .Err(SerdeError { kind: .InvalidNumber, .. });
-            }
-            secs = (b7 -% b'0') *% 10_u8 +% (b8 -% b'0');
-        }
-        return match UtcOffset.from_hms(sign, hours, mins, secs) {
+        return match UtcOffset.parse_iso(de.read_str()?) {
             .Ok(off_val) => .Ok(off_val),
             .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
         };
@@ -2360,10 +2321,19 @@ impl Serialize for DateTime {
 }
 
 impl Deserialize for DateTime {
-    /| Deserializes a [DateTime] from an RFC 3339 / RFC 9557 timestamp string.
+    /| Deserializes a [DateTime] from an RFC 3339 / RFC 9557 (or TOML v1.1 `HH:MM`) timestamp string.
     pub fn deserialize(de: &mut Deserializer, /): DateTime!SerdeError {
-        let raw: str = de.read_str()?;
-        return match DateTime.parse_rfc3339(raw) {
+        if de.format() == .Toml {
+            let raw: str = de.read_str()?;
+            if DateTime.parse_rfc3339(raw) is .Ok(dt_rfc) {
+                return .Ok(dt_rfc);
+            }
+            return match DateTime.parse_rfc3339(raw, format: .TomlV1_1) {
+                .Ok(dt_toml) => .Ok(dt_toml),
+                .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
+            };
+        }
+        return match DateTime.parse_rfc3339(de.read_str()?) {
             .Ok(dt_val) => .Ok(dt_val),
             .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
         };
@@ -3118,11 +3088,26 @@ struct TestNestedAotRoot {
     pipelines: Vec[TestNestedAotPipeline],
 }
 
+/| Temporal TOML v1.1 + RFC 9557 deserialization test fixture.
+@derive(Equatable, Debug, Serialize, Deserialize)
+struct TestTemporalRecord {
+    /| Calendar date scalar (`YYYY-MM-DD`).
+    date: CivilDate,
+    /| TOML v1.1 omitted-seconds local time (`HH:MM`).
+    hm_time: CivilTime,
+    /| Unquoted TOML v1.1 omitted-seconds offset timestamp (`YYYY-MM-DD HH:MMZ`).
+    hm_dt: DateTime,
+    /| Quoted RFC 9557 bracketed timestamp (`YYYY-MM-DDTHH:MM:SS+HH:MM[Zone]`).
+    ixdtf_dt: DateTime,
+    /| Sub-minute UTC offset (`±HH:MM:SS`).
+    offset: UtcOffset,
+}
+
 // ------------------------- Unit Tests -------------------------
 /| Asserts inside tests that `res` is `.Err(err)` with `err.kind == expected`.
 @cfg(test)
-fn assert_serde_err[T](res: T!SerdeError, expected: SerdeErrorKind, /) {
-    if res is .Err(err) {
+fn assert_serde_err[T](res: own (T!SerdeError), expected: SerdeErrorKind, /) {
+    if (&res) is .Err(err) {
         assert(err.kind == expected);
     } else {
         assert(false);
@@ -3202,14 +3187,14 @@ test "serde derive struct attributes across JSON, TOML, and Binary" {
 
     // Verify `deny_unknown_fields: true` rejects extra fields while `TestOpenRecord` skips nested unknown structures:
     assert_serde_err(
-        json.from_str[TestPkgConfig](
+        own json.from_str[TestPkgConfig](
             &mut arena,
             "{\"pkg_id\":1,\"build-target\":\"x\",\"rev_count\":1,\"rogue\":true}",
         ),
         .UnknownField,
     );
     assert_serde_err(
-        json.from_str[TestPkgConfig](&mut arena, "{\"pkg_id\":1,\"rev_count\":1}"),
+        own json.from_str[TestPkgConfig](&mut arena, "{\"pkg_id\":1,\"rev_count\":1}"),
         .MissingRequiredField,
     );
 
@@ -3319,7 +3304,10 @@ test "serde derive enum representations external, internal, adjacent, and untagg
         catch unreachable;
     assert(u_obj == .Obj { label: String.from_str("leaf") });
 
-    assert_serde_err(json.from_str[TestExtEvent](&mut arena, "\"NonExistent\""), .UnknownVariant);
+    assert_serde_err(
+        own json.from_str[TestExtEvent](&mut arena, "\"NonExistent\""),
+        .UnknownVariant,
+    );
 }
 
 test "serde primitives, collections, zero-copy CowStr, PathBuf, Duration, and Map/Set" {
@@ -3475,20 +3463,26 @@ test "json stage1 SIMD vs SWAR differential parity, UTF-16 surrogates, Eisel-Lem
     assert(sur_str.as_bytes() == expected_clef);
 
     // Unpaired high or low surrogates must fail with `InvalidUnicodeSurrogate`:
-    assert_serde_err(json.from_str[String](&mut misc_arena, "\"\\uD834\""), .InvalidUnicodeSurrogate);
-    assert_serde_err(json.from_str[String](&mut misc_arena, "\"\\uDD1E\""), .InvalidUnicodeSurrogate);
+    assert_serde_err(
+        own json.from_str[String](&mut misc_arena, "\"\\uD834\""),
+        .InvalidUnicodeSurrogate,
+    );
+    assert_serde_err(
+        own json.from_str[String](&mut misc_arena, "\"\\uDD1E\""),
+        .InvalidUnicodeSurrogate,
+    );
 
     // Unescaped `< 0x20` control char inside JSON string must fail with `UnescapedControlChar`:
     let raw_ctrl: [u8; 3] = [b'"', 0x0A_u8, b'"'];
-    assert_serde_err(json.parse_tape(&mut misc_arena, &raw_ctrl), .UnescapedControlChar);
+    assert_serde_err(own json.parse_tape(&mut misc_arena, &raw_ctrl), .UnescapedControlChar);
 
     // Strict RFC 8259 number rejections (`leading zero`, `+1`, `1.`, `1e400`, `NaN` serialization):
-    assert_serde_err(json.from_str[i32](&mut misc_arena, "01"), .InvalidNumber);
+    assert_serde_err(own json.from_str[i32](&mut misc_arena, "01"), .InvalidNumber);
     assert((json.from_str[i32](&mut misc_arena, "+1")) is .Err(_));
     assert((json.from_str[f64](&mut misc_arena, "1.")) is .Err(_));
-    assert_serde_err(json.from_str[f64](&mut misc_arena, "1e400"), .InvalidNumber);
+    assert_serde_err(own json.from_str[f64](&mut misc_arena, "1e400"), .InvalidNumber);
     let nan_val: f64 = @bit_cast[f64](0x7FF8_0000_0000_0000_u64);
-    assert_serde_err(json.to_string(&nan_val), .InvalidNumber);
+    assert_serde_err(own json.to_string(&nan_val), .InvalidNumber);
 
     // Pretty printing + arena `to_str` / `to_slice`:
     let rec = TestOpenRecord { id: 7, enabled: false };
@@ -3612,34 +3606,55 @@ test "toml lossless @soa CST, v1.1 vs v1.0 spec gating, sealing rules, and two-p
 
     // [2] Strict `TomlSpec.V1_0` rejections (`V1_0ForbiddenConstruct`):
     assert_serde_err(
-        toml.parse_cst(&mut arena, "k = \"\\e\"\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "k = \"\\e\"\n", spec: .V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "k = \"\\x41\"\n", spec: .V1_0),
-        .V1_0ForbiddenConstruct,
-    );
-    assert_serde_err(toml.parse_cst(&mut arena, "t = 07:32\n", spec: .V1_0), .V1_0ForbiddenConstruct);
-    assert_serde_err(
-        toml.parse_cst(&mut arena, "x = { a = 1, }\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "k = \"\\x41\"\n", spec: .V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "x = {\na = 1\n}\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "t = 07:32\n", spec: .V1_0),
+        .V1_0ForbiddenConstruct,
+    );
+    assert_serde_err(
+        own toml.parse_cst(&mut arena, "x = { a = 1, }\n", spec: .V1_0),
+        .V1_0ForbiddenConstruct,
+    );
+    assert_serde_err(
+        own toml.parse_cst(&mut arena, "x = {\na = 1\n}\n", spec: .V1_0),
         .V1_0ForbiddenConstruct,
     );
 
     // [3] Duplicate key, reopened table, inline table extension, and `null` diagnostics:
-    assert_serde_err(toml.parse_cst(&mut arena, "a = 1\na = 2\n"), .DuplicateKey);
+    assert_serde_err(own toml.parse_cst(&mut arena, "a = 1\na = 2\n"), .DuplicateKey);
     assert_serde_err(
-        toml.parse_cst(&mut arena, "[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n"),
+        own toml.parse_cst(&mut arena, "[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n"),
         .ReopenedTableOrInlineExtension,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "tbl = { a = 1 }\ntbl.b = 2\n"),
+        own toml.parse_cst(&mut arena, "tbl = { a = 1 }\ntbl.b = 2\n"),
         .ReopenedTableOrInlineExtension,
     );
-    assert_serde_err(toml.parse_cst(&mut arena, "k = null\n"), .UnsupportedTomlNull);
+    assert_serde_err(own toml.parse_cst(&mut arena, "k = null\n"), .UnsupportedTomlNull);
+
+    // Verify TOML v1.1 `HH:MM` `CivilTime`/`DateTime`, quoted RFC 9557 `[Zone]`, and `UtcOffset` deserialization:
+    var temporal_doc = String.from_str(
+        "date = 2026-11-20\nhm_time = 07:32\nhm_dt = 2026-11-20 11:52Z\n",
+    );
+    temporal_doc.push_str(
+        "ixdtf_dt = \"2026-12-25T20:30:19+01:00[Europe/Zurich]\"\noffset = \"-04:45:12\"\n",
+    );
+    let temporal_rec: TestTemporalRecord = toml.from_str[TestTemporalRecord](
+        &mut arena,
+        temporal_doc.as_str(),
+    ) catch unreachable;
+    assert(temporal_rec.date == (CivilDate { year: 2026, month: 11, day: 20 }));
+    assert(temporal_rec.hm_time == (CivilTime { hour: 7, minute: 32, second: 0, nanosecond: 0 }));
+    assert(temporal_rec.hm_dt.time.hour == 11_u8 and temporal_rec.hm_dt.time.minute == 52_u8);
+    assert(temporal_rec.ixdtf_dt.offset.total_seconds() == 3_600_i32);
+    assert(temporal_rec.offset.seconds_part() == -12_i8);
+    assert_serde_err(own json.from_str[CivilTime](&mut arena, "\"07:32\""), .InvalidNumber);
 
     // [4] Deterministic two-pass `toml.to_string` (`scalars ahead of [profile] & [[package]]`):
     var pkgs = Vec[TestTomlDep].new();
@@ -3749,7 +3764,7 @@ test "bin compact LEB128/ZigZag codec, @no_alloc to_slice, canonical varint, and
     assert(encoded.len() > 10_usize and encoded.len() < 40_usize);
 
     var tiny_dst: [u8; 3] = [0_u8; 3];
-    assert_serde_err(bin.to_slice(&mut tiny_dst, &tuple_val), .BufferTooSmall);
+    assert_serde_err(own bin.to_slice(&mut tiny_dst, &tuple_val), .BufferTooSmall);
 
     // Zero-copy `str` & `&[u8]` round-trip from `encoded`:
     let decoded: (i64, u64, str, &[u8]) = bin.from_slice[(i64, u64, str, &[u8])](&mut arena, encoded)
@@ -3768,17 +3783,17 @@ test "bin compact LEB128/ZigZag codec, @no_alloc to_slice, canonical varint, and
 
     // [2] Reject non-canonical overlong LEB128 (`[0x80, 0x00]` for `0_u64`):
     let overlong_u64: [u8; 2] = [0x80_u8, 0x00_u8];
-    assert_serde_err(bin.from_slice[u64](&mut arena, &overlong_u64), .InvalidNumber);
+    assert_serde_err(own bin.from_slice[u64](&mut arena, &overlong_u64), .InvalidNumber);
 
     // [3] Reject trailing unconsumed bytes (`[0x01, 0x00]` for `bool`):
     let trailing_bool: [u8; 2] = [0x01_u8, 0x00_u8];
-    assert_serde_err(bin.from_slice[bool](&mut arena, &trailing_bool), .TrailingCharacters);
+    assert_serde_err(own bin.from_slice[bool](&mut arena, &trailing_bool), .TrailingCharacters);
 
     // [4] Reject oversized (`> DEFAULT_MAX_BIN_BYTES`) and truncated (`16 > rem_bytes`) sequence headers without OOM:
     let malicious_vec: [u8; 5] = [0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8 & 0x7F_u8];
-    assert_serde_err(bin.from_slice[Vec[u64]](&mut arena, &malicious_vec), .PayloadTooLarge);
+    assert_serde_err(own bin.from_slice[Vec[u64]](&mut arena, &malicious_vec), .PayloadTooLarge);
     let truncated_vec: [u8; 2] = [0x10_u8, 0x01_u8];
-    assert_serde_err(bin.from_slice[Vec[u64]](&mut arena, &truncated_vec), .UnexpectedToken);
+    assert_serde_err(own bin.from_slice[Vec[u64]](&mut arena, &truncated_vec), .UnexpectedToken);
 }
 
 test "serde red-team regressions checkpoints, partial-init drop, nested AOT, TomlEditor, and u128 bounds" {
@@ -3837,9 +3852,9 @@ test "serde red-team regressions checkpoints, partial-init drop, nested AOT, Tom
 
     // Post-payload discriminant write + partial-init cleanup on failing tagged enums:
     let bad_ext = "{\"Named\":{\"host\":\"heap-allocated-hostname-exceeding-23-sso-bytes\",\"port\":\"bad\"}}";
-    assert_serde_err(json.from_str[TestExtEvent](&mut arena, bad_ext), .TypeMismatch);
+    assert_serde_err(own json.from_str[TestExtEvent](&mut arena, bad_ext), .TypeMismatch);
     let bad_int = "{\"kind\":\"run_job\",\"tag_name\":\"heap-allocated-tag-exceeding-23-sso-bytes\",\"workers\":\"bad\"}";
-    assert_serde_err(json.from_str[TestInternalCmd](&mut arena, bad_int), .TypeMismatch);
+    assert_serde_err(own json.from_str[TestInternalCmd](&mut arena, bad_int), .TypeMismatch);
 
     // [2] Nested `[[array_of_tables]]` inside `[[array_of_tables]]` round-trip in `TomlSerializer`:
     var steps_a = Vec[TestNestedAotStep].new();
@@ -3898,23 +3913,23 @@ test "serde red-team regressions checkpoints, partial-init drop, nested AOT, Tom
 
     // [4] `> u128.MAX` / `40`-digit TOML integer rejections, `V1_0` 64-bit bounds, and `> 64`-bit `f64` read:
     assert_serde_err(
-        toml.parse_cst(&mut arena, "big = 1000000000000000000000000000000000000000\n"),
+        own toml.parse_cst(&mut arena, "big = 1000000000000000000000000000000000000000\n"),
         .InvalidNumber,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "big = 999999999999999999999999999999999999999\n"),
+        own toml.parse_cst(&mut arena, "big = 999999999999999999999999999999999999999\n"),
         .InvalidNumber,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "neg = -170141183460469231731687303715884105729\n"),
+        own toml.parse_cst(&mut arena, "neg = -170141183460469231731687303715884105729\n"),
         .InvalidNumber,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "u = 9223372036854775808\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "u = 9223372036854775808\n", spec: .V1_0),
         .InvalidNumber,
     );
     assert_serde_err(
-        toml.parse_cst(&mut arena, "n = -9223372036854775809\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "n = -9223372036854775809\n", spec: .V1_0),
         .InvalidNumber,
     );
     let big_flt_map: Map[String, f64] = toml.from_str[Map[String, f64]](

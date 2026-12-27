@@ -36,6 +36,8 @@ All CLI diagnostics, diffs, tables, and progress indicators across `corex` and u
 
 ### 1.3 Canonical Public API Signatures for stdlib/cx/cli.cx
 
+> **Implementation Sync Note (`Phase 11.4e` / `STD-08`):** In the shipped `stdlib/cx/cli/glyphs.cx` and `stdlib/cx/cli.cx` implementation, `BRAILLE_FRAMES` and `BLOCK_EIGHTHS` are unified onto `STD-08`'s canonical `FRAMES_STANDARD` and `PROGRESS_BLOCKS_8` constants (enforcing One Canonical Way per `AGENTS.md` §4), while 16-byte `Style`, `ColorChoice`, and `TermCaps` move into `stdlib/cx/ansi.cx` along the acyclic `cx.color → cx.ansi → cx.cli` DAG.
+
 ```rust
 // File: stdlib/cx/cli.cx
 mod cli;

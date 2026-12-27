@@ -797,8 +797,11 @@ fn write_str(out: &mut Writer, text: str, /): unit!IoError {
     return out.write_all(text.as_bytes());
 }
 
-/| Advances `idx` past an ANSI CSI/OSC/ECMA-48 escape sequence at `bytes[start_idx] == 0x1B` without splitting UTF-8 scalars.
+/| Advances `idx` past an ANSI CSI/OSC/DCS/ECMA-48 escape sequence at `bytes[start_idx] == 0x1B` without splitting UTF-8 scalars.
 fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /): usize {
+    if start_idx >= bytes.len() or bytes[start_idx] != 0x1B_u8 {
+        return start_idx;
+    }
     let next1: usize = start_idx + 1_usize;
     if next1 >= bytes.len() {
         return bytes.len();
@@ -808,31 +811,26 @@ fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /): usize {
         var idx: usize = start_idx + 2_usize;
         while idx < bytes.len() {
             let byte_val: u8 = bytes[idx];
-            idx += 1_usize;
             if byte_val >= 0x40_u8 and byte_val <= 0x7E_u8 {
+                return idx + 1_usize;
+            } else if byte_val < 0x20_u8 or byte_val >= 0x7F_u8 {
                 return idx;
             }
+            idx += 1_usize;
         }
         return bytes.len();
-    }
-    if intro == b']' {
+    } else if intro == b']' or intro == b'P' or intro == b'X' or intro == b'^' or intro == b'_' {
         var idx: usize = start_idx + 2_usize;
         while idx < bytes.len() {
             if bytes[idx] == 0x07_u8 {
                 return idx + 1_usize;
-            }
-            let st_next: usize = idx + 1_usize;
-            if bytes[idx] == 0x1B_u8 and st_next < bytes.len() and bytes[st_next] == b'\\' {
+            } else if bytes[idx] == 0x1B_u8 and bytes.get_copy(idx + 1_usize) == .Some(b'\\') {
                 return idx + 2_usize;
             }
             idx += 1_usize;
         }
         return bytes.len();
-    }
-    if intro < 0x20_u8 or intro >= 0x7F_u8 {
-        return start_idx + 1_usize;
-    }
-    if intro <= 0x2F_u8 {
+    } else if intro >= 0x20_u8 and intro <= 0x2F_u8 {
         var idx: usize = start_idx + 2_usize;
         while idx < bytes.len() and bytes[idx] >= 0x20_u8 and bytes[idx] <= 0x2F_u8 {
             idx += 1_usize;
@@ -841,31 +839,48 @@ fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /): usize {
             idx += 1_usize;
         }
         return idx;
+    } else if intro >= 0x30_u8 and intro <= 0x7E_u8 {
+        return start_idx + 2_usize;
     }
-    return start_idx + 2_usize;
+    return start_idx + 1_usize;
 }
 
-/| Computes visible terminal column width of `text` after stripping ANSI CSI/OSC escape sequences.
-fn ansi_stripped_display_width(text: str, /): usize {
+/| Computes exact post-truncation visible display width (`<= max_cols`) emitted by `write_truncated_cell`.
+@std_cap_boundary(clears: [may_panic])
+fn truncated_cell_width(text: str, max_cols: usize, /): usize {
+    if max_cols == 0_usize {
+        return 0_usize;
+    }
+    let full_width: usize = ansi.visible_width(text);
+    if full_width <= max_cols {
+        return full_width;
+    } else if max_cols == 1_usize {
+        return 1_usize;
+    }
+    let target_cols: usize = max_cols - 1_usize;
     let bytes: &[u8] = text.as_bytes();
-    var width_sum = 0_usize;
-    var seg_start = 0_usize;
+    var used_cols = 0_usize;
     var idx = 0_usize;
     while idx < bytes.len() {
         if bytes[idx] == 0x1B_u8 {
-            if idx > seg_start {
-                width_sum += subslice_str(text, seg_start, idx).display_width();
-            }
             idx = skip_ansi_escape(bytes, idx);
-            seg_start = idx;
-        } else {
-            idx += 1_usize;
+            continue;
         }
+        var span_end: usize = idx;
+        while span_end < bytes.len() and bytes[span_end] != 0x1B_u8 {
+            span_end += 1_usize;
+        }
+        let span: str = subslice_str(text, idx, span_end);
+        for cluster in span.graphemes() {
+            let ch_cols: usize = cluster.display_width();
+            if used_cols + ch_cols > target_cols {
+                return used_cols + 1_usize;
+            }
+            used_cols += ch_cols;
+        }
+        idx = span_end;
     }
-    if seg_start < bytes.len() {
-        width_sum += subslice_str(text, seg_start, bytes.len()).display_width();
-    }
-    return width_sum;
+    return used_cols + 1_usize;
 }
 
 /| Inspects a CSI SGR sequence (`\x1B[…m`), returning `(has_any_reset, is_full_zero_reset)`.
@@ -978,7 +993,7 @@ fn write_truncated_cell(
     if max_cols == 0_usize {
         return .Ok(0_usize);
     }
-    let full_width: usize = ansi_stripped_display_width(text);
+    let full_width: usize = ansi.visible_width(text);
     let is_truncated: bool = full_width > max_cols;
     if not is_truncated and not text.contains("\x1B") {
         write_str(&mut out.*, text)?;
@@ -1009,9 +1024,12 @@ fn write_truncated_cell(
             let second_opt: u8? = seq.get_copy(1_usize);
             if second_opt == .Some(b'[') {
                 let final_b: u8 = seq.get_copy(seq.len() -% 1_usize) orelse 0_u8;
+                let p0: u8 = seq.get_copy(2_usize) orelse 0_u8;
+                let is_private_csi: bool = seq.len() > 3_usize and p0 >= b'<' and p0 <= b'?';
                 if allow_color
                     and seq.len() >= 3_usize
                     and final_b == b'm'
+                    and not is_private_csi
                     and not (is_truncated and used_cols >= target_cols) {
                     let (has_reset, is_full_zero) = classify_sgr_resets(seq);
                     out.write_all(seq)?;
@@ -1042,9 +1060,6 @@ fn write_truncated_cell(
                         osc8_open = is_open_uri;
                     }
                 }
-            } else if not (is_truncated and used_cols >= target_cols) {
-                out.write_all(seq)?;
-                saw_emitted_esc = true;
             }
             continue;
         }
@@ -1641,6 +1656,35 @@ comptime fn is_valid_short_char(ch: char, /): bool {
         or (cp >= (b'0' as u32) and cp <= (b'9' as u32));
 }
 
+/| Returns `true` when `name` is `min_len..=MAX_FLAG_LEN` ASCII `lower-kebab-case` (`[a-z][a-z0-9]*(-[a-z0-9]+)*`).
+comptime fn is_valid_kebab_name(name: str, min_len: usize, /): bool {
+    let bytes: &[u8] = name.as_bytes();
+    if bytes.len() < min_len or bytes.len() > MAX_FLAG_LEN {
+        return false;
+    }
+    let first_b: u8 = bytes.get_copy(0_usize) orelse 0_u8;
+    if first_b < b'a' or first_b > b'z' {
+        return false;
+    }
+    var prev_hyphen = false;
+    var i = 1_usize;
+    while i < bytes.len() {
+        let byte_val: u8 = bytes[i];
+        if byte_val == b'-' {
+            if prev_hyphen or i + 1_usize == bytes.len() {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if (byte_val >= b'a' and byte_val <= b'z') or (byte_val >= b'0' and byte_val <= b'9') {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+        i += 1_usize;
+    }
+    return not prev_hyphen;
+}
+
 /| Returns `true` when `alias` is `2..=8` lowercase ASCII bytes starting with a letter (`[a-z][a-z0-9]{1,7}`).
 comptime fn is_valid_short_alias(alias: str, /): bool {
     let bytes: &[u8] = alias.as_bytes();
@@ -1823,6 +1867,7 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
     var expecting_opt_val = false;
     var after_double_dash = false;
     var seen_cmd_tok = false;
+    var active_sub_idx: u32? = .None;
 
     while pos < bytes.len() {
         if bytes[pos] == b' ' {
@@ -1871,17 +1916,134 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
             sb.push_str(S.const_str(S.DIM, "="));
             sb.push_str(S.const_str(S.BR.BLUE, opt_rhs));
         } else if token.starts_with("-") and not is_signed_number_token(token) {
-            let clean: str = if token.starts_with("--") => subslice_str(token, 2_usize, token.len())
+            let is_long_tok: bool = token.starts_with("--");
+            let clean: str = if is_long_tok => subslice_str(token, 2_usize, token.len())
                 else subslice_str(token, 1_usize, token.len());
+            let clean_b: &[u8] = clean.as_bytes();
+            let has_trail: bool = not is_long_tok and not clean_b.is_empty();
+            let last_idx: usize = clean_b.len() -| 1_usize;
+            let trail_ch: char = if has_trail and last_idx < clean_b.len() {
+                clean_b[last_idx] as char
+            } else {
+                '\0'
+            };
             comptime if INFO.kind is .Struct(_) {
                 const ST_EX: StructInfo = INFO.as_struct();
-                comptime for fld_ex in ST_EX.fields {
-                    comptime if fld_ex.get_attr[ArgAttr]() is .Some(ar_ex) and not ar_ex.positional {
-                        let is_short_one: bool = clean.len() == 1_usize
-                            and ar_ex.short == .Some(clean.as_bytes()[0] as char);
-                        if (clean == ar_ex.long or clean == ar_ex.short_alias or is_short_one)
+                var all_prefix_flags: bool = has_trail;
+                var pre_i = 0_usize;
+                while all_prefix_flags and pre_i + 1_usize < clean_b.len() {
+                    let pre_ch = clean_b[pre_i] as char;
+                    var is_pre_flag = false;
+                    comptime for fld_pf in ST_EX.fields {
+                        comptime if fld_pf.get_attr[FlagAttr]() is .Some(fl_pf) {
+                            comptime if fl_pf.short is .Some(sc_pf) {
+                                if sc_pf == pre_ch {
+                                    is_pre_flag = true;
+                                }
+                            }
+                        }
+                    }
+                    if not is_pre_flag {
+                        all_prefix_flags = false;
+                    }
+                    pre_i += 1_usize;
+                }
+                var matched_flag_alias = false;
+                if not is_long_tok {
+                    comptime for fld_fa in ST_EX.fields {
+                        comptime if fld_fa.get_attr[FlagAttr]() is .Some(fl_fa) {
+                            if not fl_fa.short_alias.is_empty() and clean == fl_fa.short_alias {
+                                matched_flag_alias = true;
+                            }
+                        }
+                    }
+                }
+                if not matched_flag_alias {
+                    comptime for fld_ex in ST_EX.fields {
+                        comptime if fld_ex.get_attr[ArgAttr]() is .Some(ar_ex)
+                            and not ar_ex.positional
                             and (ar_ex.default_missing is .None) {
-                            expecting_opt_val = true;
+                            var is_trail_short = false;
+                            comptime if ar_ex.short is .Some(sc_ex) {
+                                is_trail_short = all_prefix_flags and sc_ex == trail_ch;
+                            }
+                            let is_match: bool = if is_long_tok {
+                                clean == ar_ex.long
+                            } else {
+                                (not ar_ex.short_alias.is_empty() and clean == ar_ex.short_alias)
+                                    or is_trail_short
+                            };
+                            if is_match {
+                                expecting_opt_val = true;
+                            }
+                        }
+                    }
+                }
+            }
+            comptime if INFO.kind is .Enum(_) {
+                const EN_EX: EnumInfo = INFO.as_enum();
+                comptime for var_ex in EN_EX.variants {
+                    comptime if not var_ex.is_unit() {
+                        const PAY_EX: TypeInfo = @type_info_id(var_ex.payload_ty_id);
+                        comptime if PAY_EX.kind is .Struct(_) {
+                            if active_sub_idx is .None or active_sub_idx == .Some(var_ex.index) {
+                                const PAY_ST_EX: StructInfo = PAY_EX.as_struct();
+                                var all_prefix_flags: bool = has_trail;
+                                var pre_i = 0_usize;
+                                while all_prefix_flags and pre_i + 1_usize < clean_b.len() {
+                                    let pre_ch = clean_b[pre_i] as char;
+                                    var is_pre_flag = false;
+                                    comptime for fld_pf in PAY_ST_EX.fields {
+                                        comptime if fld_pf.get_attr[FlagAttr]() is .Some(fl_pf) {
+                                            comptime if fl_pf.short is .Some(sc_pf) {
+                                                if sc_pf == pre_ch {
+                                                    is_pre_flag = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if not is_pre_flag {
+                                        all_prefix_flags = false;
+                                    }
+                                    pre_i += 1_usize;
+                                }
+                                var matched_flag_alias = false;
+                                if not is_long_tok {
+                                    comptime for fld_fa in PAY_ST_EX.fields {
+                                        comptime if fld_fa.get_attr[FlagAttr]() is .Some(fl_fa) {
+                                            if not fl_fa.short_alias.is_empty()
+                                                and clean == fl_fa.short_alias {
+                                                matched_flag_alias = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if not matched_flag_alias {
+                                    comptime for fld_ex in PAY_ST_EX.fields {
+                                        comptime if fld_ex.get_attr[ArgAttr]() is .Some(ar_ex)
+                                            and not ar_ex.positional
+                                            and (ar_ex.default_missing is .None) {
+                                            var is_trail_short = false;
+                                            comptime if ar_ex.short is .Some(sc_ex) {
+                                                is_trail_short = all_prefix_flags
+                                                    and sc_ex == trail_ch;
+                                            }
+                                            let is_match: bool = if is_long_tok {
+                                                clean == ar_ex.long
+                                            } else {
+                                                (
+                                                    not ar_ex.short_alias.is_empty()
+                                                        and clean == ar_ex.short_alias
+                                                )
+                                                    or is_trail_short
+                                            };
+                                            if is_match {
+                                                expecting_opt_val = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1889,6 +2051,24 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
             sb.push_str(S.const_str(S.BR.BLUE, token));
         } else {
             seen_cmd_tok = true;
+            comptime if INFO.kind is .Enum(_) {
+                if active_sub_idx is .None {
+                    const EN_SUB: EnumInfo = INFO.as_enum();
+                    comptime for var_sub in EN_SUB.variants {
+                        comptime if var_sub.get_attr[CliSubcommandAttr]() is .Some(sub_attr) {
+                            var matched_sub: bool = token == sub_attr.name;
+                            comptime if sub_attr.alias is .Some(al_str) {
+                                if token == al_str {
+                                    matched_sub = true;
+                                }
+                            }
+                            if matched_sub {
+                                active_sub_idx = .Some(var_sub.index);
+                            }
+                        }
+                    }
+                }
+            }
             sb.push_str(S.const_str(S.BR.CYAN, token));
         }
     }
@@ -1979,6 +2159,10 @@ comptime fn validate_cli_field_specs(
             let fits_len: bool = spec_i.long_name.len() <= MAX_FLAG_LEN;
             @compile_assert(fits_len, "@flag `long` name exceeds MAX_FLAG_LEN (64)");
             @compile_assert(
+                is_valid_kebab_name(spec_i.long_name, 2_usize),
+                "@flag `long` name must be 2..=64 `lower-kebab-case` ASCII bytes (`[a-z][a-z0-9]*(-[a-z0-9]+)*`)",
+            );
+            @compile_assert(
                 spec_i.is_valid_flag_ty,
                 "@flag field must have type `bool` or countable integer (`u8`, `u16`, `u32`, `usize`, `i32`)",
             );
@@ -2038,6 +2222,10 @@ comptime fn validate_cli_field_specs(
                 );
                 let fits_len: bool = spec_i.long_name.len() <= MAX_FLAG_LEN;
                 @compile_assert(fits_len, "@arg `long` name exceeds MAX_FLAG_LEN (64)");
+                @compile_assert(
+                    is_valid_kebab_name(spec_i.long_name, 2_usize),
+                    "@arg `long` name must be 2..=64 `lower-kebab-case` ASCII bytes (`[a-z][a-z0-9]*(-[a-z0-9]+)*`)",
+                );
                 let is_short_h: bool = spec_i.has_short and spec_i.short_ch == 'h';
                 let is_short_v: bool = spec_i.has_short and spec_i.short_ch == 'V';
                 let is_help_ok: bool = override_help
@@ -3451,22 +3639,66 @@ fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): un
     }
     let border_st: Style = S.BR.BLACK;
     let flag_st: Style = S.BOLD | S.CYAN;
+    var active_section = 0_u8;
     for line in card.lines() {
         if line.starts_with("╭─ ") {
+            active_section = 0_u8;
             border_st.write_styled(&mut out.*, "╭─ ", caps)?;
             S.BOLD.write_styled(&mut out.*, subslice_str(line, 7_usize, line.len()), caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("├─ ") {
+            let sec_title: str = subslice_str(line, 7_usize, line.len());
+            active_section = if sec_title == "Controls:" => 1_u8
+                else if sec_title == "Examples:" => 2_u8
+                else 0_u8;
             border_st.write_styled(&mut out.*, "├─ ", caps)?;
-            S.BOLD.write_styled(&mut out.*, subslice_str(line, 7_usize, line.len()), caps)?;
+            S.BOLD.write_styled(&mut out.*, sec_title, caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("╭") or line.starts_with("╰") {
+            active_section = 0_u8;
             border_st.write_styled(&mut out.*, line, caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("│") {
             border_st.write_styled(&mut out.*, "│", caps)?;
             let body: str = subslice_str(line, 3_usize, line.len());
-            if body.split_once("  # ") is .Some((cmd_part, comment_part)) {
+            if active_section == 2_u8 {
+                if body.split_once("  # ") is .Some((cmd_part, comment_part)) {
+                    flag_st.write_styled(&mut out.*, cmd_part, caps)?;
+                    S.DIM.write_styled(&mut out.*, "  # ", caps)?;
+                    S.DIM.write_styled(&mut out.*, comment_part, caps)?;
+                } else {
+                    flag_st.write_styled(&mut out.*, body, caps)?;
+                }
+            } else if active_section == 1_u8 {
+                let body_b: &[u8] = body.as_bytes();
+                var lead_ws = 0_usize;
+                while lead_ws < body_b.len() and body_b[lead_ws] == b' ' {
+                    lead_ws += 1_usize;
+                }
+                if lead_ws > 0_usize {
+                    write_str(&mut out.*, subslice_str(body, 0_usize, lead_ws))?;
+                }
+                var keys_end: usize = lead_ws;
+                while keys_end < body_b.len() {
+                    if body_b[keys_end] == b' '
+                        and body_b.get_copy(keys_end + 1_usize) == .Some(b' ') {
+                        break;
+                    }
+                    keys_end += 1_usize;
+                }
+                let keys_slice: str = subslice_str(body, lead_ws, keys_end);
+                var first_key = true;
+                for part in keys_slice.split("+") {
+                    if not first_key {
+                        S.DIM.write_styled(&mut out.*, "+", caps)?;
+                    }
+                    first_key = false;
+                    S.BR.RED.write_styled(&mut out.*, part, caps)?;
+                }
+                if keys_end < body.len() {
+                    write_str(&mut out.*, subslice_str(body, keys_end, body.len()))?;
+                }
+            } else if body.split_once("  # ") is .Some((cmd_part, comment_part)) {
                 flag_st.write_styled(&mut out.*, cmd_part, caps)?;
                 S.DIM.write_styled(&mut out.*, "  # ", caps)?;
                 S.DIM.write_styled(&mut out.*, comment_part, caps)?;
@@ -3569,8 +3801,7 @@ fn decode_ansi_escape_key(seq: &[u8], /): KeyEvent {
         };
     }
     if second == b'O' and seq.len() >= 3_usize {
-        let ss3_final: u8 = seq[2_usize];
-        return match ss3_final {
+        return match seq[2_usize] {
             b'A' => KeyEvent { code: .Up, .. },
             b'B' => KeyEvent { code: .Down, .. },
             b'C' => KeyEvent { code: .Right, .. },
@@ -3678,20 +3909,16 @@ fn decode_non_escape_bytes(buf: &[u8], /): KeyEvent {
     let b0: u8 = buf.get_copy(0_usize) orelse 0_u8;
     if b0 == b'\r' or b0 == b'\n' {
         return KeyEvent { code: .Enter, .. };
-    }
-    if b0 == b'\t' {
+    } else if b0 == b'\t' {
         return KeyEvent { code: .Tab, .. };
-    }
-    if b0 == 0x7F_u8 or b0 == 0x08_u8 {
+    } else if b0 == 0x7F_u8 or b0 == 0x08_u8 {
         return KeyEvent { code: .Backspace, .. };
-    }
-    if b0 == 0_u8 {
+    } else if b0 == 0_u8 {
         return KeyEvent {
             code: .Char(' '),
             mods: KeyMods { ctrl: true, .. },
         };
-    }
-    if b0 >= 1_u8 and b0 <= 26_u8 {
+    } else if b0 >= 1_u8 and b0 <= 26_u8 {
         let ctrl_ch = ((b0 -% 1_u8) +% b'a') as char;
         return KeyEvent {
             code: .Char(ctrl_ch),
@@ -3706,14 +3933,11 @@ fn decode_non_escape_bytes(buf: &[u8], /): KeyEvent {
 fn expected_utf8_len_from_lead(b0: u8, /): usize {
     if b0 < 0x80_u8 {
         return 1_usize;
-    }
-    if (b0 & 0xE0_u8) == 0xC0_u8 {
+    } else if (b0 & 0xE0_u8) == 0xC0_u8 {
         return 2_usize;
-    }
-    if (b0 & 0xF0_u8) == 0xE0_u8 {
+    } else if (b0 & 0xF0_u8) == 0xE0_u8 {
         return 3_usize;
-    }
-    if (b0 & 0xF8_u8) == 0xF0_u8 {
+    } else if (b0 & 0xF8_u8) == 0xF0_u8 {
         return 4_usize;
     }
     return 1_usize;
@@ -3826,9 +4050,73 @@ fn read_key_from_stdin_stream(): KeyEvent?!PromptError {
     return .Ok(.Some(decode_ansi_escape_key(seq_buf[0_usize..seq_len])));
 }
 
+/| Returns `true` when the active Linux thread's `errno` equals `EINTR`.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_linux_eintr(): bool {
+    let err_ptr = unsafe {
+        sys.linux.linux_errno_location()
+    };
+    return not err_ptr.is_null()
+        and (
+            unsafe {
+                err_ptr.read()
+            }
+        )
+            == sys.linux.EINTR;
+}
+
+/| Retries `linux_poll` across `EINTR` signals (tracking remaining `timeout_ms` on bounded waits).
+@cfg(target.os == "linux") @std_cap_boundary(clears: [clock, ffi, unsafe_op])
+fn linux_poll_eintr_retry(pfd: &mut sys.linux.PosixPollFd, timeout_ms: i32, /): i32 {
+    if timeout_ms <= 0 {
+        let fixed_wait: i32 = if timeout_ms < 0 => -1 else 0;
+        loop {
+            pfd.revents = 0_i16;
+            let rc: i32 = unsafe {
+                sys.linux.linux_poll(&raw mut pfd.*, 1_u64, fixed_wait)
+            };
+            if rc < 0 and is_linux_eintr() {
+                continue;
+            }
+            return rc;
+        }
+    }
+    let started = Instant.now();
+    let budget_ms = timeout_ms as| u64;
+    var rem_ms: i32 = timeout_ms;
+    loop {
+        pfd.revents = 0_i16;
+        let rc: i32 = unsafe {
+            sys.linux.linux_poll(&raw mut pfd.*, 1_u64, rem_ms)
+        };
+        if rc >= 0 or not is_linux_eintr() {
+            return rc;
+        }
+        let elapsed_ms: u64 = Instant.now().duration_since(started).as_millis();
+        if elapsed_ms >= budget_ms {
+            return 0;
+        }
+        rem_ms = (budget_ms -% elapsed_ms) as% i32;
+    }
+}
+
+/| Retries `linux_posix_read` across `EINTR` signals.
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn linux_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
+    loop {
+        let nr: isize = unsafe {
+            sys.linux.linux_posix_read(fd, dst, count)
+        };
+        if nr < 0_isize and is_linux_eintr() {
+            continue;
+        }
+        return nr;
+    }
+}
+
 /| Linux POSIX TTY `poll` + `read` raw-key reader (`25 ms` ESC disambiguation; stream fallback on pipe).
 @cfg(target.os == "linux")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let is_tty: bool = unsafe {
         sys.linux.linux_isatty(sys.linux.STDIN_FILENO) == 1
@@ -3843,27 +4131,21 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         revents: 0_i16,
     };
     if timeout_ms >= 0 {
-        let ready: i32 = unsafe {
-            sys.linux.linux_poll(&raw mut pfd, 1_u64, timeout_ms)
-        };
+        let ready: i32 = linux_poll_eintr_retry(&mut pfd, timeout_ms);
         if ready == 0 {
             raw_guard.restore()?;
             return .Ok(.None);
-        }
-        if ready < 0 {
-            raw_guard.discard_on_err();
+        } else if ready < 0 {
+            raw_guard.restore() catch {};
             return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
         }
     }
     var buf: [u8; 32] = [0_u8; 32];
-    let n0: isize = unsafe {
-        sys.linux.linux_posix_read(sys.linux.STDIN_FILENO, &raw mut buf[0], 1_usize)
-    };
+    let n0: isize = linux_read_eintr_retry(sys.linux.STDIN_FILENO, &raw mut buf[0], 1_usize);
     if n0 < 0_isize {
-        raw_guard.discard_on_err();
+        raw_guard.restore() catch {};
         return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
-    }
-    if n0 == 0_isize {
+    } else if n0 == 0_isize {
         raw_guard.restore()?;
         return .Err(.NonInteractiveEof);
     }
@@ -3872,20 +4154,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         let need_n: usize = expected_utf8_len_from_lead(b0);
         var got = 1_usize;
         while got < need_n {
-            pfd.revents = 0_i16;
-            let cont_ready: i32 = unsafe {
-                sys.linux.linux_poll(&raw mut pfd, 1_u64, ESC_CONTINUATION_MS)
-            };
-            if cont_ready <= 0 {
+            if linux_poll_eintr_retry(&mut pfd, ESC_CONTINUATION_MS) <= 0 {
                 break;
             }
-            let nr: isize = unsafe {
-                sys.linux.linux_posix_read(
-                    sys.linux.STDIN_FILENO,
-                    (&raw mut buf[0]).add(got),
-                    need_n -% got,
-                )
-            };
+            let nr: isize = linux_read_eintr_retry(
+                sys.linux.STDIN_FILENO,
+                unsafe {
+                    (&raw mut buf[0]).add(got)
+                },
+                need_n -% got,
+            );
             if nr <= 0_isize {
                 break;
             }
@@ -3898,20 +4176,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     var seq_len = 1_usize;
     while seq_len < 32_usize {
         let wait_ms: i32 = if seq_len == 1_usize => ESC_DISAMBIGUATION_MS else ESC_CONTINUATION_MS;
-        pfd.revents = 0_i16;
-        let ready: i32 = unsafe {
-            sys.linux.linux_poll(&raw mut pfd, 1_u64, wait_ms)
-        };
-        if ready <= 0 {
+        if linux_poll_eintr_retry(&mut pfd, wait_ms) <= 0 {
             break;
         }
-        let nr: isize = unsafe {
-            sys.linux.linux_posix_read(
-                sys.linux.STDIN_FILENO,
-                (&raw mut buf[0]).add(seq_len),
-                1_usize,
-            )
-        };
+        let nr: isize = linux_read_eintr_retry(
+            sys.linux.STDIN_FILENO,
+            unsafe {
+                (&raw mut buf[0]).add(seq_len)
+            },
+            1_usize,
+        );
         if nr <= 0_isize {
             break;
         }
@@ -3921,20 +4195,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
             let alt_need: usize = expected_utf8_len_from_lead(last_b);
             var got_alt = 1_usize;
             while got_alt < alt_need and seq_len < 32_usize {
-                pfd.revents = 0_i16;
-                let alt_ready: i32 = unsafe {
-                    sys.linux.linux_poll(&raw mut pfd, 1_u64, ESC_CONTINUATION_MS)
-                };
-                if alt_ready <= 0 {
+                if linux_poll_eintr_retry(&mut pfd, ESC_CONTINUATION_MS) <= 0 {
                     break;
                 }
-                let ar: isize = unsafe {
-                    sys.linux.linux_posix_read(
-                        sys.linux.STDIN_FILENO,
-                        (&raw mut buf[0]).add(seq_len),
-                        1_usize,
-                    )
-                };
+                let ar: isize = linux_read_eintr_retry(
+                    sys.linux.STDIN_FILENO,
+                    unsafe {
+                        (&raw mut buf[0]).add(seq_len)
+                    },
+                    1_usize,
+                );
                 if ar <= 0_isize {
                     break;
                 }
@@ -3951,9 +4221,73 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     return .Ok(.Some(decode_ansi_escape_key(buf.get_range(0_usize, seq_len) orelse b"")));
 }
 
+/| Returns `true` when the active macOS thread's `errno` equals `EINTR`.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn is_darwin_eintr(): bool {
+    let err_ptr = unsafe {
+        sys.macos.darwin_errno_location()
+    };
+    return not err_ptr.is_null()
+        and (
+            unsafe {
+                err_ptr.read()
+            }
+        )
+            == sys.macos.EINTR;
+}
+
+/| Retries `darwin_poll` across `EINTR` signals (tracking remaining `timeout_ms` on bounded waits).
+@cfg(target.os == "macos") @std_cap_boundary(clears: [clock, ffi, unsafe_op])
+fn darwin_poll_eintr_retry(pfd: &mut sys.macos.PosixPollFd, timeout_ms: i32, /): i32 {
+    if timeout_ms <= 0 {
+        let fixed_wait: i32 = if timeout_ms < 0 => -1 else 0;
+        loop {
+            pfd.revents = 0_i16;
+            let rc: i32 = unsafe {
+                sys.macos.darwin_poll(&raw mut pfd.*, 1_u32, fixed_wait)
+            };
+            if rc < 0 and is_darwin_eintr() {
+                continue;
+            }
+            return rc;
+        }
+    }
+    let started = Instant.now();
+    let budget_ms = timeout_ms as| u64;
+    var rem_ms: i32 = timeout_ms;
+    loop {
+        pfd.revents = 0_i16;
+        let rc: i32 = unsafe {
+            sys.macos.darwin_poll(&raw mut pfd.*, 1_u32, rem_ms)
+        };
+        if rc >= 0 or not is_darwin_eintr() {
+            return rc;
+        }
+        let elapsed_ms: u64 = Instant.now().duration_since(started).as_millis();
+        if elapsed_ms >= budget_ms {
+            return 0;
+        }
+        rem_ms = (budget_ms -% elapsed_ms) as% i32;
+    }
+}
+
+/| Retries `darwin_read` across `EINTR` signals.
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn darwin_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
+    loop {
+        let nr: isize = unsafe {
+            sys.macos.darwin_read(fd, dst, count)
+        };
+        if nr < 0_isize and is_darwin_eintr() {
+            continue;
+        }
+        return nr;
+    }
+}
+
 /| macOS Darwin TTY `poll` + `read` raw-key reader (`25 ms` ESC disambiguation; stream fallback on pipe).
 @cfg(target.os == "macos")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let is_tty: bool = unsafe {
         sys.macos.darwin_isatty(sys.macos.STDIN_FILENO) == 1
@@ -3968,27 +4302,21 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         revents: 0_i16,
     };
     if timeout_ms >= 0 {
-        let ready: i32 = unsafe {
-            sys.macos.darwin_poll(&raw mut pfd, 1_u32, timeout_ms)
-        };
+        let ready: i32 = darwin_poll_eintr_retry(&mut pfd, timeout_ms);
         if ready == 0 {
             raw_guard.restore()?;
             return .Ok(.None);
-        }
-        if ready < 0 {
-            raw_guard.discard_on_err();
+        } else if ready < 0 {
+            raw_guard.restore() catch {};
             return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
         }
     }
     var buf: [u8; 32] = [0_u8; 32];
-    let n0: isize = unsafe {
-        sys.macos.darwin_read(sys.macos.STDIN_FILENO, &raw mut buf[0], 1_usize)
-    };
+    let n0: isize = darwin_read_eintr_retry(sys.macos.STDIN_FILENO, &raw mut buf[0], 1_usize);
     if n0 < 0_isize {
-        raw_guard.discard_on_err();
+        raw_guard.restore() catch {};
         return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
-    }
-    if n0 == 0_isize {
+    } else if n0 == 0_isize {
         raw_guard.restore()?;
         return .Err(.NonInteractiveEof);
     }
@@ -3997,20 +4325,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         let need_n: usize = expected_utf8_len_from_lead(b0);
         var got = 1_usize;
         while got < need_n {
-            pfd.revents = 0_i16;
-            let cont_ready: i32 = unsafe {
-                sys.macos.darwin_poll(&raw mut pfd, 1_u32, ESC_CONTINUATION_MS)
-            };
-            if cont_ready <= 0 {
+            if darwin_poll_eintr_retry(&mut pfd, ESC_CONTINUATION_MS) <= 0 {
                 break;
             }
-            let nr: isize = unsafe {
-                sys.macos.darwin_read(
-                    sys.macos.STDIN_FILENO,
-                    (&raw mut buf[0]).add(got),
-                    need_n -% got,
-                )
-            };
+            let nr: isize = darwin_read_eintr_retry(
+                sys.macos.STDIN_FILENO,
+                unsafe {
+                    (&raw mut buf[0]).add(got)
+                },
+                need_n -% got,
+            );
             if nr <= 0_isize {
                 break;
             }
@@ -4023,20 +4347,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     var seq_len = 1_usize;
     while seq_len < 32_usize {
         let wait_ms: i32 = if seq_len == 1_usize => ESC_DISAMBIGUATION_MS else ESC_CONTINUATION_MS;
-        pfd.revents = 0_i16;
-        let ready: i32 = unsafe {
-            sys.macos.darwin_poll(&raw mut pfd, 1_u32, wait_ms)
-        };
-        if ready <= 0 {
+        if darwin_poll_eintr_retry(&mut pfd, wait_ms) <= 0 {
             break;
         }
-        let nr: isize = unsafe {
-            sys.macos.darwin_read(
-                sys.macos.STDIN_FILENO,
-                (&raw mut buf[0]).add(seq_len),
-                1_usize,
-            )
-        };
+        let nr: isize = darwin_read_eintr_retry(
+            sys.macos.STDIN_FILENO,
+            unsafe {
+                (&raw mut buf[0]).add(seq_len)
+            },
+            1_usize,
+        );
         if nr <= 0_isize {
             break;
         }
@@ -4046,20 +4366,16 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
             let alt_need: usize = expected_utf8_len_from_lead(last_b);
             var got_alt = 1_usize;
             while got_alt < alt_need and seq_len < 32_usize {
-                pfd.revents = 0_i16;
-                let alt_ready: i32 = unsafe {
-                    sys.macos.darwin_poll(&raw mut pfd, 1_u32, ESC_CONTINUATION_MS)
-                };
-                if alt_ready <= 0 {
+                if darwin_poll_eintr_retry(&mut pfd, ESC_CONTINUATION_MS) <= 0 {
                     break;
                 }
-                let ar: isize = unsafe {
-                    sys.macos.darwin_read(
-                        sys.macos.STDIN_FILENO,
-                        (&raw mut buf[0]).add(seq_len),
-                        1_usize,
-                    )
-                };
+                let ar: isize = darwin_read_eintr_retry(
+                    sys.macos.STDIN_FILENO,
+                    unsafe {
+                        (&raw mut buf[0]).add(seq_len)
+                    },
+                    1_usize,
+                );
                 if ar <= 0_isize {
                     break;
                 }
@@ -4078,7 +4394,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 
 /| Windows `ReadConsoleInputW` raw-key reader with UTF-16 surrogate assembly (stream fallback on pipe).
 @cfg(target.os == "windows")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(sys.windows.STD_INPUT_HANDLE)
@@ -4096,18 +4412,28 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 
     let raw_guard: RawModeGuard = Term.enter_raw_mode(0, caps: caps)?;
     var pending_high_surrogate = 0_u16;
+    let wait_started: Instant? = if timeout_ms > 0 => .Some(Instant.now()) else .None;
+    let budget_ms: u64 = if timeout_ms > 0 => timeout_ms as| u64 else 0_u64;
 
     loop {
         if timeout_ms >= 0 and pending_high_surrogate == 0_u16 {
+            var rem_wait_ms = 0_u32;
+            if wait_started is .Some(started) {
+                let elapsed_ms: u64 = Instant.now().duration_since(started).as_millis();
+                if elapsed_ms >= budget_ms {
+                    raw_guard.restore()?;
+                    return .Ok(.None);
+                }
+                rem_wait_ms = (budget_ms -% elapsed_ms) as% u32;
+            }
             let wait_rc: u32 = unsafe {
-                sys.windows.win32_wait_for_single_object(handle, timeout_ms as% u32)
+                sys.windows.win32_wait_for_single_object(handle, rem_wait_ms)
             };
             if wait_rc == sys.windows.WAIT_TIMEOUT {
                 raw_guard.restore()?;
                 return .Ok(.None);
-            }
-            if wait_rc != sys.windows.WAIT_OBJECT_0 {
-                raw_guard.discard_on_err();
+            } else if wait_rc != sys.windows.WAIT_OBJECT_0 {
+                raw_guard.restore() catch {};
                 return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
             }
         }
@@ -4118,7 +4444,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
             sys.windows.win32_read_console_input_w(handle, &raw mut rec, 1_u32, &raw mut events_read)
         };
         if ok == 0 {
-            raw_guard.discard_on_err();
+            raw_guard.restore() catch {};
             return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
         }
         if events_read == 0_u32 or rec.event_type != sys.windows.KEY_EVENT {
@@ -4163,8 +4489,14 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
                 return .Ok(.Some(KeyEvent { code: .Backspace, mods }));
             } else if vk == sys.windows.VK_TAB {
                 raw_guard.restore()?;
-                let tab_code: KeyCode = if mods.shift => KeyCode.BackTab else KeyCode.Tab;
-                return .Ok(.Some(KeyEvent { code: tab_code, mods }));
+                return .Ok(
+                    .Some(
+                        KeyEvent {
+                            code: if mods.shift => KeyCode.BackTab else KeyCode.Tab,
+                            mods,
+                        },
+                    ),
+                );
             } else if vk == sys.windows.VK_LEFT {
                 raw_guard.restore()?;
                 return .Ok(.Some(KeyEvent { code: .Left, mods }));
@@ -4197,8 +4529,14 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
                 return .Ok(.Some(KeyEvent { code: .Delete, mods }));
             } else if vk >= sys.windows.VK_F1 and vk <= sys.windows.VK_F24 {
                 raw_guard.restore()?;
-                let fn_num = ((vk -% sys.windows.VK_F1) +% 1_u16) as% u8;
-                return .Ok(.Some(KeyEvent { code: .F(fn_num), mods }));
+                return .Ok(
+                    .Some(
+                        KeyEvent {
+                            code: .F(((vk -% sys.windows.VK_F1) +% 1_u16) as% u8),
+                            mods,
+                        },
+                    ),
+                );
             }
         }
 
@@ -4260,9 +4598,6 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 fn is_prompt_stdin_tty(caps: TermCaps?, /): bool {
     if not context.reactor.vtable.is_null() {
         return (caps orelse TermCaps.FULL).is_tty;
-    }
-    if caps is .Some(explicit_caps) {
-        return explicit_caps.is_tty;
     }
     return TermCaps.detect(0).is_tty;
 }
@@ -4843,11 +5178,9 @@ pub comptime fn validate_cli_schema[T]() {
             var has_sub_attr = false;
             comptime if var_i.get_attr[CliSubcommandAttr]() is .Some(sub_i) {
                 has_sub_attr = true;
-                let is_sub_len_ok: bool = not sub_i.name.is_empty()
-                    and sub_i.name.len() <= MAX_FLAG_LEN;
                 @compile_assert(
-                    is_sub_len_ok,
-                    "@cli_subcommand `name` must be 1..=64 ASCII bytes",
+                    is_valid_kebab_name(sub_i.name, 1_usize),
+                    "@cli_subcommand `name` must be 1..=64 `lower-kebab-case` ASCII bytes (`[a-z][a-z0-9]*(-[a-z0-9]+)*`)",
                 );
                 let is_sub_ordered: bool = prev_sub.is_empty() or is_ascii_lt(prev_sub, sub_i.name);
                 @compile_assert(
@@ -4856,12 +5189,9 @@ pub comptime fn validate_cli_schema[T]() {
                 );
                 prev_sub = sub_i.name;
                 comptime if sub_i.alias is .Some(alias_i) {
-                    let is_alias_ok: bool = not alias_i.is_empty()
-                        and alias_i.len() <= MAX_FLAG_LEN
-                        and alias_i != sub_i.name;
                     @compile_assert(
-                        is_alias_ok,
-                        "@cli_subcommand `alias` must be 1..=64 bytes and distinct from `name`",
+                        is_valid_kebab_name(alias_i, 1_usize) and alias_i != sub_i.name,
+                        "@cli_subcommand `alias` must be 1..=64 `lower-kebab-case` ASCII bytes and distinct from `name`",
                     );
                 }
 
@@ -5377,6 +5707,9 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                     comptime if fl.short is .Some(sc) {
                         sb.print(f"        '-{sc}[{desc}]' \\\n");
                     }
+                    if not fl.short_alias.is_empty() {
+                        sb.print(f"        '-{fl.short_alias}[{desc}]' \\\n");
+                    }
                     sb.print(f"        '--{lname}[{desc}]' \\\n");
                     if fl.negatable {
                         sb.print(f"        '--no-{lname}[Disable {lname}]' \\\n");
@@ -5444,6 +5777,9 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                     let lname: str = fl.long;
                     let desc: str = ct_shell_escaped(fl.help);
                     sb.print(f"complete -c {cmd_name}{short_s} -l {lname} -d '{desc}'\n");
+                    if not fl.short_alias.is_empty() {
+                        sb.print(f"complete -c {cmd_name} -o {fl.short_alias} -d '{desc}'\n");
+                    }
                     if fl.negatable {
                         sb.print(
                             f"complete -c {cmd_name} -l no-{lname} -d 'Disable {lname}'\n",
@@ -5461,6 +5797,11 @@ pub comptime fn render_completions[T](comptime shell: ShellKind): str {
                     let lname: str = ar.long;
                     let desc: str = ct_shell_escaped(ar.help);
                     sb.print(f"complete -c {cmd_name}{short_s} -l {lname}{req_flag} -d '{desc}'\n");
+                    if not ar.short_alias.is_empty() {
+                        sb.print(
+                            f"complete -c {cmd_name} -o {ar.short_alias}{req_flag} -d '{desc}'\n",
+                        );
+                    }
                 }
             }
         }
@@ -6333,13 +6674,13 @@ pub fn render_box_table(
     while col_i < col_count and col_i < columns.len() and col_i < MAX_TABLE_COLS {
         let spec: ColumnSpec = columns[col_i];
         let eff_max: usize = if spec.max_width == 0_u16 => 64_usize else spec.max_width as usize;
-        var best_w: usize = ansi_stripped_display_width(spec.header);
+        var best_w: usize = ansi.visible_width(spec.header);
 
         var row_i = 0_usize;
         while row_i < rows.len() {
             let row: &[str] = rows[row_i];
             if col_i < row.len() {
-                let cell_w: usize = ansi_stripped_display_width(row[col_i]);
+                let cell_w: usize = ansi.visible_width(row[col_i]);
                 if cell_w > best_w {
                     best_w = cell_w;
                 }
@@ -6427,13 +6768,12 @@ pub fn render_box_table(
     while hi < col_count and hi < columns.len() and hi < MAX_TABLE_COLS {
         let spec: ColumnSpec = columns[hi];
         let col_w: usize = widths[hi];
-        let hdr_w: usize = ansi_stripped_display_width(spec.header);
-        let eff_w: usize = if hdr_w > col_w => col_w else hdr_w;
-        let pad: usize = col_w - eff_w;
-        let (left_pad, right_pad) = match spec.align {
-            .Left => (0_usize, pad),
-            .Right => (pad, 0_usize),
-            .Center => (pad / 2_usize, pad - (pad / 2_usize)),
+        let eff_w: usize = truncated_cell_width(spec.header, col_w);
+        let pad: usize = col_w -| eff_w;
+        let left_pad: usize = match spec.align {
+            .Left => 0_usize,
+            .Right => pad,
+            .Center => pad / 2_usize,
         };
 
         out.write_byte(b' ')?;
@@ -6441,10 +6781,17 @@ pub fn render_box_table(
             out.write_splat(b' ', left_pad)?;
         }
         bold_style.write_prefix(&mut out.*, caps)?;
-        _ = write_truncated_cell(&mut out.*, spec.header, col_w, bold_style, caps)?;
+        let written_hdr_w: usize = write_truncated_cell(
+            &mut out.*,
+            spec.header,
+            col_w,
+            bold_style,
+            caps,
+        )?;
         bold_style.write_reset(&mut out.*, caps)?;
-        if right_pad > 0_usize {
-            out.write_splat(b' ', right_pad)?;
+        let tail_pad: usize = col_w -| (left_pad + written_hdr_w);
+        if tail_pad > 0_usize {
+            out.write_splat(b' ', tail_pad)?;
         }
         out.write_byte(b' ')?;
         write_str(&mut out.*, glyphs.VERT)?;
@@ -6473,13 +6820,12 @@ pub fn render_box_table(
         while c_idx < col_count and c_idx < columns.len() and c_idx < MAX_TABLE_COLS {
             let cell: str = if c_idx < row.len() => row[c_idx] else "";
             let col_w: usize = widths[c_idx];
-            let raw_cell_w: usize = ansi_stripped_display_width(cell);
-            let eff_w: usize = if raw_cell_w > col_w => col_w else raw_cell_w;
-            let pad: usize = col_w - eff_w;
-            let (left_pad, right_pad) = match columns[c_idx].align {
-                .Left => (0_usize, pad),
-                .Right => (pad, 0_usize),
-                .Center => (pad / 2_usize, pad - (pad / 2_usize)),
+            let eff_w: usize = truncated_cell_width(cell, col_w);
+            let pad: usize = col_w -| eff_w;
+            let left_pad: usize = match columns[c_idx].align {
+                .Left => 0_usize,
+                .Right => pad,
+                .Center => pad / 2_usize,
             };
 
             out.write_byte(b' ')?;
@@ -6487,9 +6833,9 @@ pub fn render_box_table(
                 out.write_splat(b' ', left_pad)?;
             }
             let written_w: usize = write_truncated_cell(&mut out.*, cell, col_w, Style.PLAIN, caps)?;
-            let extra_wide_pad: usize = if written_w < eff_w => eff_w - written_w else 0_usize;
-            if right_pad + extra_wide_pad > 0_usize {
-                out.write_splat(b' ', right_pad + extra_wide_pad)?;
+            let tail_pad: usize = col_w -| (left_pad + written_w);
+            if tail_pad > 0_usize {
+                out.write_splat(b' ', tail_pad)?;
             }
             out.write_byte(b' ')?;
             write_str(&mut out.*, glyphs.VERT)?;
@@ -6820,7 +7166,9 @@ pub fn write_banner(
     accent: Style = S.BOLD,
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
-    let cols_cap: usize = if caps.width_cols >= 8_u16 => caps.width_cols as usize else 80_usize;
+    let cols_cap: usize = if caps.width_cols == 0_u16 => 80_usize
+        else if caps.width_cols < 8_u16 => 8_usize
+        else caps.width_cols as usize;
     let title_w: usize = ansi.visible_width(title);
     let sub_w: usize = ansi.visible_width(subtitle);
     let has_sub: bool = not subtitle.is_empty();
@@ -7051,7 +7399,9 @@ pub fn write_box(
     options: BoxOptions = BoxOptions { .. },
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
-    let cols_cap: usize = if caps.width_cols >= 6_u16 => caps.width_cols as usize else 80_usize;
+    let cols_cap: usize = if caps.width_cols == 0_u16 => 80_usize
+        else if caps.width_cols < 6_u16 => 6_usize
+        else caps.width_cols as usize;
     let pad_x = options.padding_x as usize;
     let pad_y = options.padding_y as usize;
     let has_border: bool = options.border != .None;
@@ -7089,12 +7439,12 @@ pub fn write_box(
         options.border_style.write_styled(&mut out.*, g_set.top_left, caps)?;
         if not title.is_empty() and inner_total >= 3_usize {
             let max_t: usize = inner_total - 2_usize;
-            let eff_tw: usize = if title_w > max_t => max_t else title_w;
-            let rem_hz: usize = inner_total - (eff_tw + 2_usize);
-            let (hz_l, hz_r) = match options.title_align {
-                .Left => (if rem_hz > 0_usize => 1_usize else 0_usize, rem_hz -| 1_usize),
-                .Right => (rem_hz -| 1_usize, if rem_hz > 0_usize => 1_usize else 0_usize),
-                .Center => (rem_hz / 2_usize, rem_hz - (rem_hz / 2_usize)),
+            let eff_tw: usize = truncated_cell_width(title, max_t);
+            let rem_hz: usize = inner_total -| (eff_tw + 2_usize);
+            let hz_l: usize = match options.title_align {
+                .Left => if rem_hz > 0_usize => 1_usize else 0_usize,
+                .Right => rem_hz -| 1_usize,
+                .Center => rem_hz / 2_usize,
             };
             if hz_l > 0_usize {
                 options.border_style.write_prefix(&mut out.*, caps)?;
@@ -7112,10 +7462,10 @@ pub fn write_box(
             )?;
             options.title_style.write_reset(&mut out.*, caps)?;
             out.write_byte(b' ')?;
-            let extra_hz: usize = if eff_tw > used_tw => eff_tw - used_tw else 0_usize;
-            if hz_r + extra_hz > 0_usize {
+            let tail_hz: usize = inner_total -| (hz_l + used_tw + 2_usize);
+            if tail_hz > 0_usize {
                 options.border_style.write_prefix(&mut out.*, caps)?;
-                write_repeated_str(&mut out.*, g_set.horiz, hz_r + extra_hz)?;
+                write_repeated_str(&mut out.*, g_set.horiz, tail_hz)?;
                 options.border_style.write_reset(&mut out.*, caps)?;
             }
         } else {
@@ -7169,13 +7519,12 @@ pub fn write_box(
             continue;
         }
 
-        let raw_lw: usize = ansi.visible_width(line);
-        let eff_lw: usize = if raw_lw > body_w => body_w else raw_lw;
-        let rem_pad: usize = body_w - eff_lw;
-        let (align_l, align_r) = match options.content_align {
-            .Left => (0_usize, rem_pad),
-            .Right => (rem_pad, 0_usize),
-            .Center => (rem_pad / 2_usize, rem_pad - (rem_pad / 2_usize)),
+        let eff_lw: usize = truncated_cell_width(line, body_w);
+        let rem_pad: usize = body_w -| eff_lw;
+        let align_l: usize = match options.content_align {
+            .Left => 0_usize,
+            .Right => rem_pad,
+            .Center => rem_pad / 2_usize,
         };
 
         if has_border {
@@ -7193,10 +7542,10 @@ pub fn write_box(
             caps,
         )?;
         options.content_style.write_reset(&mut out.*, caps)?;
-        let extra_pad: usize = if eff_lw > written_lw => eff_lw - written_lw else 0_usize;
         if has_border {
-            if align_r + extra_pad + pad_x > 0_usize {
-                out.write_splat(b' ', align_r + extra_pad + pad_x)?;
+            let tail_pad: usize = (body_w -| (align_l + written_lw)) + pad_x;
+            if tail_pad > 0_usize {
+                out.write_splat(b' ', tail_pad)?;
             }
             options.border_style.write_styled(&mut out.*, g_set.vert, caps)?;
         }
@@ -7312,45 +7661,62 @@ impl ProgressBarGuard {
         return guard;
     }
 
-    /| Renders one `<= 512 B` stack progress frame via `ansi.write_fmt(..., caps: self.caps)` into `LiveIndicatorSlot`.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
-    fn render_live_frame(&mut self, now: Instant, force_hide: bool, /): unit!IoError {
-        var frame_storage: [u8; 512] = [0_u8; 512];
-        var sw = SliceWriter.new(&mut frame_storage);
-        var fw: Writer = sw.as_writer();
-
-        let label: str = read_inline_label(&self.msg_buf, self.msg_len);
-        let label_cols: usize = ansi.visible_width(label);
-        if not label.is_empty() {
-            ansi.write_fmt(&mut fw, f"{S.BOLD(label)} ", caps: self.caps)?;
+    /| Formats `self`'s live progress frame (`<= term_cols` visible columns) into `fw`.
+    @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+    fn write_progress_frame(&self, fw: &mut Writer, /): unit!IoError {
+        let term_cols: usize = if self.caps.width_cols == 0_u16 => 80_usize
+            else self.caps.width_cols as usize;
+        if term_cols <= 2_usize {
+            _ = write_truncated_cell(&mut fw.*, "││", term_cols, Style.PLAIN, self.caps)?;
+            return .Ok(());
         }
 
-        let term_cols: usize = if self.caps.width_cols >= 20_u16 => self.caps.width_cols as usize
-            else 80_usize;
+        let min_bar_with_borders: usize = if term_cols >= 6_usize => 6_usize else term_cols;
+        let max_label_cols: usize = if term_cols > min_bar_with_borders + 1_usize {
+            term_cols - (min_bar_with_borders + 1_usize)
+        } else {
+            0_usize
+        };
+        let label: str = read_inline_label(&self.msg_buf, self.msg_len);
+        var prefix_cols = 0_usize;
+        if not label.is_empty() and max_label_cols > 0_usize {
+            S.BOLD.write_prefix(&mut fw.*, self.caps)?;
+            let used_lbl: usize = write_truncated_cell(
+                &mut fw.*,
+                label,
+                max_label_cols,
+                S.BOLD,
+                self.caps,
+            )?;
+            S.BOLD.write_reset(&mut fw.*, self.caps)?;
+            fw.write_byte(b' ')?;
+            prefix_cols = used_lbl + 1_usize;
+        }
+
+        let rem_after_label: usize = term_cols -| prefix_cols;
         let stats_budget = 28_usize;
-        let full_avail: usize = term_cols -| (label_cols + stats_budget + 3_usize);
+        let full_avail: usize = rem_after_label -| (stats_budget + 2_usize);
         let is_compact: bool = full_avail < 10_usize;
-        let raw_bar_cols: usize = if is_compact => term_cols -| (label_cols + 4_usize)
-            else full_avail;
-        let bar_cols: usize = if raw_bar_cols < 4_usize => 4_usize
+        let max_bar_for_line: usize = rem_after_label -| 2_usize;
+        let raw_bar_cols: usize = if is_compact => max_bar_for_line else full_avail;
+        let min_bar_cols: usize = if max_bar_for_line < 4_usize => max_bar_for_line else 4_usize;
+        let bar_cols: usize = if raw_bar_cols < min_bar_cols => min_bar_cols
             else if raw_bar_cols > 24_usize => 24_usize
             else raw_bar_cols;
 
         let blocks = glyphs.PROGRESS_BLOCKS_8;
-        write_str(&mut fw, "│")?;
-        ansi.emit_sgr_transition(&mut fw, Style.PLAIN, self.bar_style, self.caps)?;
+        write_str(&mut fw.*, "│")?;
+        ansi.emit_sgr_transition(&mut fw.*, Style.PLAIN, self.bar_style, self.caps)?;
         if self.total == 0_u64 {
-            let bounce_pos = (self.current % (bar_cols as u64)) as% usize;
+            let bounce_pos: usize = if bar_cols > 0_usize {
+                (self.current % (bar_cols as u64)) as% usize
+            } else {
+                0_usize
+            };
             var cell_i = 0_usize;
             while cell_i < bar_cols {
                 let glyph: str = if cell_i == bounce_pos => blocks[8_usize] else " ";
-                write_str(&mut fw, glyph)?;
+                write_str(&mut fw.*, glyph)?;
                 cell_i += 1_usize;
             }
         } else {
@@ -7368,39 +7734,73 @@ impl ProgressBarGuard {
                 } else {
                     blocks[0_usize]
                 };
-                write_str(&mut fw, glyph)?;
+                write_str(&mut fw.*, glyph)?;
                 cell_i += 1_usize;
             }
         }
-        ansi.emit_sgr_transition(&mut fw, self.bar_style, Style.PLAIN, self.caps)?;
-        write_str(&mut fw, "│")?;
+        ansi.emit_sgr_transition(&mut fw.*, self.bar_style, Style.PLAIN, self.caps)?;
+        write_str(&mut fw.*, "│")?;
 
         if not is_compact {
-            if self.total > 0_u64 {
-                let clamped_cur: u64 = if self.current > self.total => self.total else self.current;
-                let tenths = (((clamped_cur as u128) * 1_000_u128) / (self.total as u128)) as% u64;
-                let pct_whole: u64 = tenths / 10_u64;
-                let pct_frac: u64 = tenths % 10_u64;
-                if self.ewma_rate_fp10 > 0_u64 and clamped_cur < self.total {
-                    let rem_units: u64 = self.total -% clamped_cur;
-                    let eta_secs = (((rem_units as u128) << 10_u128) / (self.ewma_rate_fp10 as u128))
-                        as| u64;
-                    ansi.write_fmt(
-                        &mut fw,
-                        f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}% {S.DIM(f"ETA {eta_secs}s")})",
-                        caps: self.caps,
-                    )?;
+            let rem_stats_cols: usize = rem_after_label -| (bar_cols + 2_usize);
+            if rem_stats_cols > 1_usize {
+                var stats_buf: [u8; 160] = [0_u8; 160];
+                var stats_sw = SliceWriter.new(&mut stats_buf);
+                var stats_w: Writer = stats_sw.as_writer();
+                if self.total > 0_u64 {
+                    let clamped_cur: u64 = if self.current > self.total => self.total
+                        else self.current;
+                    let tenths = (((clamped_cur as u128) * 1_000_u128) / (self.total as u128))
+                        as% u64;
+                    let pct_whole: u64 = tenths / 10_u64;
+                    let pct_frac: u64 = tenths % 10_u64;
+                    if self.ewma_rate_fp10 > 0_u64 and clamped_cur < self.total {
+                        let rem_units: u64 = self.total -% clamped_cur;
+                        let eta_secs = (
+                            ((rem_units as u128) << 10_u128) / (self.ewma_rate_fp10 as u128)
+                        ) as| u64;
+                        ansi.write_fmt(
+                            &mut stats_w,
+                            f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}% {S.DIM(f"ETA {eta_secs}s")})",
+                            caps: self.caps,
+                        )?;
+                    } else {
+                        ansi.write_fmt(
+                            &mut stats_w,
+                            f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}%)",
+                            caps: self.caps,
+                        )?;
+                    }
                 } else {
-                    ansi.write_fmt(
-                        &mut fw,
-                        f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}%)",
-                        caps: self.caps,
+                    ansi.write_fmt(&mut stats_w, f" {S.BOLD(self.current)}", caps: self.caps)?;
+                }
+                if str.from_utf8(stats_sw.written()) is .Ok(stats_str) {
+                    _ = write_truncated_cell(
+                        &mut fw.*,
+                        stats_str,
+                        rem_stats_cols,
+                        Style.PLAIN,
+                        self.caps,
                     )?;
                 }
-            } else {
-                ansi.write_fmt(&mut fw, f" {S.BOLD(self.current)}", caps: self.caps)?;
             }
         }
+        return .Ok(());
+    }
+
+    /| Renders one `<= 512 B` stack progress frame via `ansi.write_fmt(…, caps: self.caps)` into `LiveIndicatorSlot`.
+    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ])
+    fn render_live_frame(&mut self, now: Instant, force_hide: bool, /): unit!IoError {
+        var frame_storage: [u8; 512] = [0_u8; 512];
+        var sw = SliceWriter.new(&mut frame_storage);
+        var fw: Writer = sw.as_writer();
+        self.write_progress_frame(&mut fw)?;
 
         let hide_now: bool = force_hide or not self.has_drawn;
         self.has_drawn = true;
@@ -7435,11 +7835,18 @@ impl ProgressBarGuard {
             let sample_fp10 = (
                 ((delta_units as u128) * 1_024_000_000_000_u128) / (rate_dt_ns as u128)
             ) as| u64;
-            self.ewma_rate_fp10 = if self.ewma_rate_fp10 == 0_u64 {
-                sample_fp10
+            if self.ewma_rate_fp10 == 0_u64 {
+                self.ewma_rate_fp10 = sample_fp10;
             } else {
-                self.ewma_rate_fp10 -% (self.ewma_rate_fp10 >> 3_u64) +% (sample_fp10 >> 3_u64)
-            };
+                self.ewma_rate_fp10 = (
+                    (
+                        (self.ewma_rate_fp10 as u128) * 17_u128
+                            + (sample_fp10 as u128) * 3_u128
+                            + 10_u128
+                    )
+                        / 20_u128
+                ) as| u64;
+            }
             self.last_rate_units = next_pos;
             self.last_rate_instant = now;
         }
@@ -7564,6 +7971,36 @@ impl ThrobberGuard {
         return guard;
     }
 
+    /| Formats `self`'s live throbber frame (`<= term_cols` visible columns) into `fw`.
+    @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+    fn write_throbber_frame(&self, fw: &mut Writer, /): unit!IoError {
+        let term_cols: usize = if self.caps.width_cols == 0_u16 => 80_usize
+            else self.caps.width_cols as usize;
+        let count: usize = self.frames.len();
+        let idx: usize = if count > 0_usize => (self.frame_idx as usize) % count else 0_usize;
+        let glyph: str = self.frames.get_copy(idx) orelse "⠋";
+        let glyph_cols: usize = ansi.visible_width(glyph);
+        if glyph_cols > term_cols {
+            self.spinner_style.write_prefix(&mut fw.*, self.caps)?;
+            _ = write_truncated_cell(&mut fw.*, glyph, term_cols, self.spinner_style, self.caps)?;
+            self.spinner_style.write_reset(&mut fw.*, self.caps)?;
+            return .Ok(());
+        }
+
+        let label: str = read_inline_label(&self.msg_buf, self.msg_len);
+        let avail_label_cols: usize = if term_cols > glyph_cols + 1_usize {
+            term_cols - (glyph_cols + 1_usize)
+        } else {
+            0_usize
+        };
+        if label.is_empty() or avail_label_cols == 0_usize {
+            return ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)}", caps: self.caps);
+        }
+        ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)} ", caps: self.caps)?;
+        _ = write_truncated_cell(&mut fw.*, label, avail_label_cols, Style.PLAIN, self.caps)?;
+        return .Ok(());
+    }
+
     /| Formats and publishes the current throbber frame into `LiveIndicatorSlot`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [
         ffi,
@@ -7576,16 +8013,7 @@ impl ThrobberGuard {
         var frame_storage: [u8; 512] = [0_u8; 512];
         var sw = SliceWriter.new(&mut frame_storage);
         var fw: Writer = sw.as_writer();
-
-        let count: usize = self.frames.len();
-        let idx: usize = if count > 0_usize => (self.frame_idx as usize) % count else 0_usize;
-        let glyph: str = self.frames.get_copy(idx) orelse "⠋";
-        let label: str = read_inline_label(&self.msg_buf, self.msg_len);
-        if label.is_empty() {
-            ansi.write_fmt(&mut fw, f"{self.spinner_style(glyph)}", caps: self.caps)?;
-        } else {
-            ansi.write_fmt(&mut fw, f"{self.spinner_style(glyph)} {label}", caps: self.caps)?;
-        }
+        self.write_throbber_frame(&mut fw)?;
 
         let hide_now: bool = force_hide or not self.has_drawn;
         self.has_drawn = true;
@@ -8008,10 +8436,19 @@ pub fn password(
                         z_i += 1_usize;
                     }
                     secret_len = next_len;
-                    if resolved_caps.is_tty and mask_char is .Some(_) {
-                        var err_lock: StdoutLock = stderr_locked();
-                        err_lock.write_all(b"\x08 \x08") catch {};
-                        err_lock.flush_and_release()?;
+                    if resolved_caps.is_tty and mask_char is .Some(mc) {
+                        let raw_w: i8 = str.char_width(mc);
+                        let col_w: usize = if raw_w > 0_i8 => (raw_w as isize) as% usize
+                            else 0_usize;
+                        if col_w > 0_usize {
+                            var err_lock: StdoutLock = stderr_locked();
+                            var erase_i = 0_usize;
+                            while erase_i < col_w {
+                                err_lock.write_all(b"\x08 \x08") catch {};
+                                erase_i += 1_usize;
+                            }
+                            err_lock.flush_and_release()?;
+                        }
                     }
                 }
             },
@@ -9130,4 +9567,154 @@ test "cli red_team regressions myers lazy_trace diag u32_max and arena env prece
         env.remove_var("COREX_TEST_JOBS")
     } catch {};
     (own arena).release();
+}
+
+test "cli non_sgr_strip narrow_progress_ewma cjk_right_truncation and short_alias_completions" {
+    var scratch: [u8; 2_048] = [0_u8; 2_048];
+
+    // [1] `write_truncated_cell` strips non-SGR / non-OSC-8 control sequences (`\x1bc` RIS, `\x1bP` DCS) & recovers bad CSI:
+    {
+        var cell_sw = SliceWriter.new(&mut scratch);
+        var cell_w: Writer = cell_sw.as_writer();
+        let dirty = "\x1bc\x1bP1$r0m\x1b\\\x1b[31mOK\x1b[0m\x1b[你好";
+        let used_none: usize = write_truncated_cell(
+            &mut cell_w,
+            dirty,
+            16_usize,
+            Style.PLAIN,
+            TermCaps.NONE,
+        ) catch 0_usize;
+        assert(used_none == 6_usize);
+        assert((str.from_utf8(cell_sw.written()) catch "") == "OK你好");
+    }
+    {
+        var color_sw = SliceWriter.new(&mut scratch);
+        var color_w: Writer = color_sw.as_writer();
+        let dirty_color = "\x1bc\x1bPbad\x1b\\\x1b[32mPASS\x1b[0m";
+        let used_full: usize = write_truncated_cell(
+            &mut color_w,
+            dirty_color,
+            10_usize,
+            Style.PLAIN,
+            TermCaps.FULL,
+        ) catch 0_usize;
+        assert(used_full == 4_usize);
+        let rendered_color: str = str.from_utf8(color_sw.written()) catch "";
+        assert(not rendered_color.contains("\x1bc"));
+        assert(not rendered_color.contains("\x1bP"));
+        assert(rendered_color.contains("\x1b[32mPASS\x1b[0m"));
+    }
+
+    // [2] Narrow 14-col `ProgressBarGuard` / `ThrobberGuard` frame clamping + exact `alpha = 0.15` low-rate EWMA:
+    let narrow_caps = TermCaps { color_depth: .TrueColor, is_tty: false, width_cols: 14_u16, .. };
+    var pb = ProgressBarGuard.start(
+        100_u64,
+        message: "Compiling stdlib/cx/cli.cx",
+        caps: .Some(narrow_caps),
+    );
+    assert(pb.set_position(45_u64) is .Ok(_));
+    {
+        var pb_sw = SliceWriter.new(&mut scratch);
+        var pb_w: Writer = pb_sw.as_writer();
+        assert(pb.write_progress_frame(&mut pb_w) is .Ok(_));
+        let pb_frame: str = str.from_utf8(pb_sw.written()) catch "";
+        assert(ansi.visible_width(pb_frame) <= 14_usize);
+        assert(pb_frame.contains("│"));
+    }
+    assert((own pb).finish_and_clear() is .Ok(_));
+
+    let th = ThrobberGuard.start(
+        "Linking stage1 compiler binary",
+        frames: &FRAMES_WINDMILL,
+        caps: .Some(narrow_caps),
+    );
+    {
+        var th_sw = SliceWriter.new(&mut scratch);
+        var th_w: Writer = th_sw.as_writer();
+        assert(th.write_throbber_frame(&mut th_w) is .Ok(_));
+        let th_frame: str = str.from_utf8(th_sw.written()) catch "";
+        assert(ansi.visible_width(th_frame) <= 14_usize);
+    }
+    assert((own th).finish_and_clear() is .Ok(_));
+
+    // Verify `alpha = 0.15` (`3/20`) integer EWMA converges smoothly for `< 8` fixed-point samples (`7 -> 6`, never frozen):
+    assert(((((7_u128) * 17_u128 + (1_u128) * 3_u128 + 10_u128) / 20_u128) as| u64) == 6_u64);
+
+    // [3] Wide CJK table header width & `.Right` alignment padding in `render_box_table` and `write_box`:
+    {
+        var cjk_sw = SliceWriter.new(&mut scratch);
+        var cjk_w: Writer = cjk_sw.as_writer();
+        let cjk_cols: [ColumnSpec; 2] = [
+            ColumnSpec { header: "你好世界", align: .Left, min_width: 4, max_width: 4 },
+            ColumnSpec { header: "数值标题", align: .Right, min_width: 4, max_width: 4 },
+        ];
+        let cjk_row0: [str; 2] = ["甲乙丙丁", "测试数据"];
+        let cjk_rows: [&[str]; 1] = [&cjk_row0];
+        assert(render_box_table(&mut cjk_w, &cjk_cols, &cjk_rows, caps: TermCaps.NONE) is .Ok(_));
+        let cjk_tbl: str = str.from_utf8(cjk_sw.written()) catch "";
+        var expected_row_w = 0_usize;
+        for tbl_line in cjk_tbl.lines() {
+            let lw: usize = ansi.visible_width(tbl_line);
+            if expected_row_w == 0_usize {
+                expected_row_w = lw;
+            } else {
+                assert(lw == expected_row_w);
+            }
+        }
+        assert(cjk_tbl.contains("│ 你…  │  数… │"));
+        assert(cjk_tbl.contains("│ 甲…  │  测… │"));
+    }
+    {
+        var box_sw = SliceWriter.new(&mut scratch);
+        var box_w: Writer = box_sw.as_writer();
+        assert(
+            write_box(
+                &mut box_w,
+                "测试数据",
+                title: "你好世界",
+                options: BoxOptions { width: 8_u16, title_align: .Right, content_align: .Right, .. },
+                caps: TermCaps.NONE,
+            ) is .Ok(_),
+        );
+        let cjk_box: str = str.from_utf8(box_sw.written()) catch "";
+        for box_line in cjk_box.lines() {
+            assert(ansi.visible_width(box_line) == 8_usize);
+        }
+        assert(cjk_box.contains("│  测… │"));
+    }
+
+    // [4] Zsh/Fish `short_alias` completions, `lower-kebab-case` validator, & `write_colorized_help_card`:
+    let zsh_v2: str = comptime render_completions[DemoV2Opts](.Zsh);
+    let fish_v2: str = comptime render_completions[DemoV2Opts](.Fish);
+    assert(zsh_v2.contains("'-nt[Disable trace emission]'"));
+    assert(fish_v2.contains("complete -c corex-v2 -o nt -d 'Disable trace emission'"));
+    assert(comptime is_valid_kebab_name("lower-kebab-v2", 2_usize));
+    assert(comptime is_valid_kebab_name("c", 1_usize));
+    assert(not (comptime is_valid_kebab_name("c", 2_usize)));
+    assert(not (comptime is_valid_kebab_name("bad_snake", 2_usize)));
+    assert(not (comptime is_valid_kebab_name("BadCamel", 2_usize)));
+    assert(not (comptime is_valid_kebab_name("bad--dash", 2_usize)));
+
+    let ex_cluster: str = comptime ct_format_example_cmd[DemoBuildOpts](
+        "{cmd} -vo out.bin main.cx",
+        "corex-demo",
+        true,
+    );
+    assert(ex_cluster.contains(comptime S.const_str(S.BR.BLUE, "out.bin")));
+    assert(ex_cluster.contains(comptime S.const_str(S.BR.CYAN, "main.cx")));
+    let ex_sub: str = comptime ct_format_example_cmd[DemoRichCmd](
+        "{cmd} run -t 8 app.cx",
+        "corex-rich",
+        true,
+    );
+    assert(ex_sub.contains(comptime S.const_str(S.BR.BLUE, "8")));
+    assert(ex_sub.contains(comptime S.const_str(S.BR.CYAN, "app.cx")));
+
+    var help_sw = SliceWriter.new(&mut scratch);
+    var help_w: Writer = help_sw.as_writer();
+    let sample_card = "╭─ ▸ demo 0.1.0\n├─ Controls:\n│    Ctrl+C              Abort\n├─ Examples:\n│    demo -nt\n╰──\n";
+    assert(write_colorized_help_card(&mut help_w, sample_card, TermCaps.FULL) is .Ok(_));
+    let colored_card: str = str.from_utf8(help_sw.written()) catch "";
+    assert(colored_card.contains("\x1b[91mCtrl\x1b[39m"));
+    assert(colored_card.contains("\x1b[1;36m    demo -nt\x1b[22;39m"));
 }

@@ -3166,7 +3166,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
         if (case_item.needs_module_compile) {
-            _ = db.compileModuleArtifact(
+            if (db.compileModuleArtifact(
                 app_fid,
                 .{
                     .tier_a_c99 = .{
@@ -3180,7 +3180,10 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
                     .extra_file_ids = std_bundle.asSlice(),
                     .diagnostic_sink = &sink,
                 },
-            ) catch {};
+            )) |ok_art| {
+                var owned_art = ok_art;
+                owned_art.deinit(allocator);
+            } else |_| {}
             const proj_sink = try db.projectFileDiagnostics(app_fid);
             for (proj_sink.diagnostics.items) |diag_item| {
                 _ = try sink.emit(diag_item);

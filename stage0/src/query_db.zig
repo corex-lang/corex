@@ -2145,7 +2145,7 @@ const INJECTED_ERROR_LEAF_MARKER: u8 = 0xEE;
 /// Maximum number of mounted `.cx` files visited during `discoverAndMountReachableUseGraph` (`AGENTS.md` §2).
 pub const MAX_MOUNTED_MODULE_FILES: usize = 65_536;
 
-/// Canonical `55`-file `Phase 11.4e` bijective `core/` + `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
+/// Canonical bijective `core/` and `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
 pub const STD_CORE_CANONICAL_MODULES = [55][]const u8{
     "core/lib.cx",
     "core/primitives.cx",
@@ -19842,18 +19842,19 @@ pub const CompilerDb = struct {
             return;
         }
 
-        // Extract first & last identifier tokens in `ast_id` CST (handles `alias` AND `mod_alias.Item`!):
+        // Extract first & last identifier tokens in `ast_id` CST (handles 1-token leaf aliases & `mod_alias.Item`):
         var first_id_tok: TokenIndex = .none;
         var last_id_tok: TokenIndex = .none;
         var saw_dot_between = false;
         const acst = scan_parsed.ast_arena.getCstOrigin(ast_id);
         if (!acst.isNone() and acst.asInt() < scan_parsed.cst_arena.countNodes()) {
             const c_s: usize = acst.asInt();
+            const acst_rec = scan_parsed.cst_arena.getNode(acst);
             const c_e: usize = @min(
-                c_s + @max(@as(usize, scan_parsed.cst_arena.getNode(acst).subtree_size), 1),
+                c_s + @max(@as(usize, acst_rec.subtree_size), 1),
                 scan_parsed.cst_arena.countNodes(),
             );
-            var c_i = c_s + 1;
+            var c_i = if (acst_rec.subtree_size <= 1) c_s else c_s + 1;
             while (c_i < c_e) : (c_i += 1) {
                 const lf = scan_parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(c_i)));
                 if (lf.subtree_size > 1 or lf.flags.is_missing_or_injected or
@@ -19866,7 +19867,8 @@ pub const CompilerDb = struct {
                     last_id_tok = lf.token;
                 }
             }
-        } else if (!ast_node.main_token.isNone() and ast_node.main_token.asInt() < tok_count and
+        }
+        if (last_id_tok.isNone() and !ast_node.main_token.isNone() and ast_node.main_token.asInt() < tok_count and
             symbol_resolver.isIdentifierToken(scan_parsed.token_buffer.getToken(ast_node.main_token).kind))
         {
             first_id_tok = ast_node.main_token;

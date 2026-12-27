@@ -697,36 +697,38 @@ impl Color {
     /| Lightens `self` toward perceptual white along [Oklch.lightness] (`amount` clamped to `[0.0, 1.0]`).
     @no_alloc @no_panic @must_use
     pub fn lighten(self, amount: f32, /): Self {
-        let amt: f32 = clamp_unit_f32(amount);
         var lch: Oklch = self.to_oklch();
-        lch.lightness = clamp_unit_f32(lch.lightness + (1.0_f32 - lch.lightness) * amt);
+        lch.lightness = clamp_unit_f32(
+            lch.lightness + (1.0_f32 - lch.lightness) * clamp_unit_f32(amount),
+        );
         return lch.to_color().with_alpha(self.alpha);
     }
 
     /| Darkens `self` toward perceptual black along [Oklch.lightness] (`amount` clamped to `[0.0, 1.0]`).
     @no_alloc @no_panic @must_use
     pub fn darken(self, amount: f32, /): Self {
-        let amt: f32 = clamp_unit_f32(amount);
         var lch: Oklch = self.to_oklch();
-        lch.lightness = clamp_unit_f32(lch.lightness * (1.0_f32 - amt));
+        lch.lightness = clamp_unit_f32(lch.lightness * (1.0_f32 - clamp_unit_f32(amount)));
         return lch.to_color().with_alpha(self.alpha);
     }
 
     /| Increases perceptual chroma in [Oklch] (`amount` clamped to `[0.0, 1.0]`).
     @no_alloc @no_panic @must_use
     pub fn saturate(self, amount: f32, /): Self {
-        let amt: f32 = clamp_unit_f32(amount);
         var lch: Oklch = self.to_oklch();
-        lch.chroma = math.clamp(lch.chroma + (0.37_f32 - lch.chroma) * amt, 0.0_f32, 0.40_f32);
+        lch.chroma = math.clamp(
+            lch.chroma + (0.37_f32 - lch.chroma) * clamp_unit_f32(amount),
+            0.0_f32,
+            0.40_f32,
+        );
         return lch.to_color().with_alpha(self.alpha);
     }
 
     /| Decreases perceptual chroma toward neutral gray in [Oklch] (`amount` clamped to `[0.0, 1.0]`).
     @no_alloc @no_panic @must_use
     pub fn desaturate(self, amount: f32, /): Self {
-        let amt: f32 = clamp_unit_f32(amount);
         var lch: Oklch = self.to_oklch();
-        lch.chroma = math.max(0.0_f32, lch.chroma * (1.0_f32 - amt));
+        lch.chroma = math.max(0.0_f32, lch.chroma * (1.0_f32 - clamp_unit_f32(amount)));
         return lch.to_color().with_alpha(self.alpha);
     }
 
@@ -862,8 +864,7 @@ impl Color {
         }
 
         let orig_lch: Oklch = self.to_oklch();
-        let bg_light: f32 = background.to_oklab().lightness;
-        let pole_light: f32 = if orig_lch.lightness <= bg_light {
+        let pole_light: f32 = if orig_lch.lightness <= background.to_oklab().lightness {
             if black_ok => 0.0_f32 else 1.0_f32
         } else {
             if white_ok => 1.0_f32 else 0.0_f32
@@ -977,9 +978,8 @@ impl Hsla {
             return Color { red: gray, green: gray, blue: gray, alpha: alpha_u8 };
         }
 
-        let hue_deg: f32 = wrap_hue_360(self.hue);
         let chroma: f32 = (1.0_f32 - math.abs(2.0_f32 * light - 1.0_f32)) * sat;
-        let sector: f32 = hue_deg / 60.0_f32;
+        let sector: f32 = wrap_hue_360(self.hue) / 60.0_f32;
         let mod_two: f32 = sector - math.floor(sector * 0.5_f32) * 2.0_f32;
         let second_x: f32 = chroma * (1.0_f32 - math.abs(mod_two - 1.0_f32));
         let match_m: f32 = light - 0.5_f32 * chroma;
@@ -1077,8 +1077,7 @@ impl Oklch {
     @no_alloc @no_panic @must_use
     pub fn to_oklab(self): Oklab {
         let safe_chroma: f32 = if self.chroma > 0.0_f32 => self.chroma else 0.0_f32;
-        let hue_rad: f32 = math.degrees_to_radians(wrap_hue_360(self.hue));
-        let (sin_h, cos_h) = math.sin_cos(hue_rad);
+        let (sin_h, cos_h) = math.sin_cos(math.degrees_to_radians(wrap_hue_360(self.hue)));
         return Oklab {
             lightness: self.lightness,
             lab_a: safe_chroma * cos_h,
@@ -1142,8 +1141,11 @@ pub fn sample_gradient(
             if not (span > 1.0e-7_f32) {
                 return right_stop.color;
             }
-            let local_t: f32 = (clamped_pos - left_stop.position) / span;
-            return left_stop.color.blend(right_stop.color, local_t, space: space);
+            return left_stop.color.blend(
+                right_stop.color,
+                (clamped_pos - left_stop.position) / span,
+                space: space,
+            );
         }
         idx += 1_usize;
     }
@@ -1173,7 +1175,7 @@ impl Display for Color {
 }
 
 impl Display for Ansi16 {
-    /| Formats `self` as its canonical `lower-kebab-case` palette name (`"black"` .. `"bright-white"`).
+    /| Formats `self` as its canonical `lower-kebab-case` palette name (`"black"`–`"bright-white"`).
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let label: str = match self.* {
@@ -1429,10 +1431,20 @@ test "color oklab oklch hsla roundtrip and perceptual lightness linearity" {
 
 test "color apca 0_0_98g_4g vectors wcag21 auto_fg ensure_contrast and redmean ansi256" {
     // Exact APCA-W3 `0.0.98G-4g` reference vectors (`#888/#FFF -> +63.0565`, `#def/#123 -> -93.0677`):
-    let lc_pos: f32 = Color.hex("#888888").contrast_apca(Color.WHITE);
-    assert(math.approx_eq_abs(lc_pos, 63.0565_f32, tol: 0.02_f32));
-    let lc_neg: f32 = Color.hex("#DDEEFF").contrast_apca(Color.hex("#112233"));
-    assert(math.approx_eq_abs(lc_neg, -93.0677_f32, tol: 0.02_f32));
+    assert(
+        math.approx_eq_abs(
+            Color.hex("#888888").contrast_apca(Color.WHITE),
+            63.0565_f32,
+            tol: 0.02_f32,
+        ),
+    );
+    assert(
+        math.approx_eq_abs(
+            Color.hex("#DDEEFF").contrast_apca(Color.hex("#112233")),
+            -93.0677_f32,
+            tol: 0.02_f32,
+        ),
+    );
 
     // WCAG 2.1 exact extremes (`21.0:1` black/white, `1.0:1` identical):
     assert(math.approx_eq_abs(Color.BLACK.contrast_wcag(Color.WHITE), 21.0_f32, tol: 0.01_f32));

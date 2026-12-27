@@ -1563,6 +1563,10 @@ pub const MirVm = struct {
     owned_spec_bodies: std.ArrayListUnmanaged(*MirBody) = .empty,
     /// Cache mapping mangled specialized `MirBody.name.asInt()` to `callables` table index (`STD-04`).
     spec_body_to_callable: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// $O(1)$ cache mapping `(ty.toU32() << 1) | @intFromBool(is_debug) -> ?callable_idx` for custom `Display`/`Debug`.
+    fmt_trait_callable_cache: std.AutoHashMapUnmanaged(u64, ?u32) = .empty,
+    /// Observed `callables.items.len` snapshot for invalidating misses in `fmt_trait_callable_cache`.
+    fmt_trait_cache_callables_len: usize = 0,
     /// Map `ComptimeAllocId.asInt() -> base_vaddr` for `.std_core` / oracle pointer tagging.
     vaddr_by_alloc: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Sorted virtual address ranges for `usize -> *mut T` pointer recovery.
@@ -1683,6 +1687,7 @@ pub const MirVm = struct {
         }
         self.owned_spec_bodies.deinit(self.allocator);
         self.spec_body_to_callable.deinit(self.allocator);
+        self.fmt_trait_callable_cache.deinit(self.allocator);
         self.callables.deinit(self.allocator);
         self.def_to_callable.deinit(self.allocator);
         self.sym_to_callable.deinit(self.allocator);
@@ -3933,6 +3938,12 @@ pub const MirVm = struct {
         if (self.call_stack.items[frame_idx].owned_stack_allocs[local_idx] != .none) return;
 
         const loc_decl = body.locals.items[local_idx];
+        const is_static_backing = loc_decl.flags().is_static_const_backing;
+        if (is_static_backing and
+            self.call_stack.items[frame_idx].local_ptrs[local_idx].alloc_id != .null_ptr)
+        {
+            return;
+        }
         const lay = type_system.computeTypeLayoutWithPool(
             self.pool,
             self.sym_table,
@@ -3950,13 +3961,15 @@ pub const MirVm = struct {
             lay.byte_size,
             lay.align_log2,
             true,
-            true,
+            !is_static_backing,
             false,
             soa_cap,
             loc_span,
         );
         self.call_stack.items[frame_idx].local_ptrs[local_idx] = .{ .alloc_id = fresh_id, .byte_offset = 0 };
-        self.call_stack.items[frame_idx].owned_stack_allocs[local_idx] = fresh_id;
+        if (!is_static_backing) {
+            self.call_stack.items[frame_idx].owned_stack_allocs[local_idx] = fresh_id;
+        }
     }
 
     /// Evaluates `place_id` inside `call_stack[frame_idx]`, enforcing `E0504` spatial bounds.
@@ -3969,7 +3982,8 @@ pub const MirVm = struct {
         const place = body.places.items[place_id.asInt()];
         if (place.base > body.param_count and
             place.base < self.call_stack.items[frame_idx].owned_stack_allocs.len and
-            self.call_stack.items[frame_idx].owned_stack_allocs[place.base] == .none)
+            self.call_stack.items[frame_idx].owned_stack_allocs[place.base] == .none and
+            self.call_stack.items[frame_idx].local_ptrs[place.base].alloc_id == .null_ptr)
         {
             try self.ensureLocalStackAllocation(frame_idx, place.base);
         }
@@ -5380,17 +5394,20 @@ pub const MirVm = struct {
             else
                 0;
             const loc_span = self.resolveTokenSpan(body.file_id, loc_decl.origin_token);
+            const is_static_backing = loc_decl.flags().is_static_const_backing;
             const stack_id = try self.allocMemory(
                 lay.byte_size,
                 lay.align_log2,
                 true,
-                true,
+                !is_static_backing,
                 false,
                 soa_cap,
                 loc_span,
             );
             local_ptrs[loc_i] = .{ .alloc_id = stack_id, .byte_offset = 0 };
-            owned_stack_allocs[loc_i] = stack_id;
+            if (!is_static_backing) {
+                owned_stack_allocs[loc_i] = stack_id;
+            }
 
             if (is_param and val_arg_cursor < arg_slots.len) {
                 if (loc_decl.mode() != .set_mode) {
@@ -5915,7 +5932,10 @@ pub const MirVm = struct {
             },
             .ghost_storage_deinit => {
                 const lid = inst.operands.lhs;
-                if (lid > body.param_count and lid < self.call_stack.items[frame_idx].local_ptrs.len) {
+                if (lid > body.param_count and
+                    lid < self.call_stack.items[frame_idx].local_ptrs.len and
+                    !body.locals.items[lid].flags().is_static_const_backing)
+                {
                     const old_aid = self.call_stack.items[frame_idx].owned_stack_allocs[lid];
                     if (old_aid != .none and old_aid.domain() == .vm_alloc and old_aid != .null_ptr) {
                         const slot_idx = old_aid.payloadIndex();
@@ -12456,6 +12476,19 @@ pub const MirVm = struct {
         const ty_node = self.pool.getNode(ty);
         if (ty_node.tag != .struct_ty and ty_node.tag != .enum_ty and ty_node.tag != .union_ty) return null;
         const is_debug_method = std.mem.eql(u8, method_name, "fmt_debug");
+        const cache_key: u64 = (@as(u64, ty.toU32()) << 1) | @intFromBool(is_debug_method);
+        if (self.fmt_trait_callable_cache.get(cache_key)) |cached_opt| {
+            if (cached_opt != null or self.callables.items.len == self.fmt_trait_cache_callables_len) {
+                return cached_opt;
+            }
+            self.fmt_trait_callable_cache.clearRetainingCapacity();
+            self.fmt_trait_cache_callables_len = self.callables.items.len;
+        } else if (self.callables.items.len != self.fmt_trait_cache_callables_len) {
+            self.fmt_trait_callable_cache.clearRetainingCapacity();
+            self.fmt_trait_cache_callables_len = self.callables.items.len;
+        }
+
+        const dot_suffix = if (is_debug_method) ".fmt_debug" else ".fmt";
         const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
         if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
             const nom_sym = self.sym_table.getSymbol(sym_idx).*;
@@ -12473,12 +12506,19 @@ pub const MirVm = struct {
                             const cand_body = cand.body orelse continue;
                             if (is_debug_method and cand_body.is_derived) continue;
                             if (cand_body.param_count != 3 or cand_body.locals.items.len < 2) continue;
+                            const fn_name = self.interner.get(cand_body.name);
+                            const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_i|
+                                fn_name[0..dollar_i]
+                            else
+                                fn_name;
+                            const has_exact_stem = std.mem.eql(u8, base_fn_name, method_name) or
+                                std.mem.endsWith(u8, base_fn_name, dot_suffix);
                             const is_same_member = (cand.symbol_index == mem_idx) or
                                 (cand_body.symbol_index == mem_idx) or
                                 (cand_body.sast_owner_symbol == mem_idx) or
                                 (!eff_def.isNone() and
                                     (cand.def_id == eff_def or cand_body.sast_owner_def_id == eff_def) and
-                                    std.mem.indexOf(u8, self.interner.get(cand_body.name), method_name) != null);
+                                    has_exact_stem);
                             if (!is_same_member) continue;
                             const self_param_ty = self.pool.unwrapUnderlyingType(cand_body.locals.items[1].type_id);
                             if (self_param_ty.isError()) continue;
@@ -12489,7 +12529,13 @@ pub const MirVm = struct {
                                 self.pool.unwrapUnderlyingType(TypeId.fromInt(self_param_node.lhs))
                             else
                                 self_param_ty;
-                            if (self_pointee_ty == ty) return @intCast(c_i);
+                            if (self_pointee_ty == ty) {
+                                const hit_idx: u32 = @intCast(c_i);
+                                self.fmt_trait_cache_callables_len = self.callables.items.len;
+                                self.fmt_trait_callable_cache.put(self.allocator, cache_key, hit_idx) catch
+                                    return error.OutOfMemory;
+                                return hit_idx;
+                            }
                         }
 
                         // [2] On-demand specialization via `CompilerDb` without poisoning `sym_to_callable`:
@@ -12546,6 +12592,12 @@ pub const MirVm = struct {
                                             }
                                         }
                                         if (self.spec_body_to_callable.get(prim_src.name.asInt())) |cached_cidx| {
+                                            self.fmt_trait_cache_callables_len = self.callables.items.len;
+                                            self.fmt_trait_callable_cache.put(
+                                                self.allocator,
+                                                cache_key,
+                                                cached_cidx,
+                                            ) catch return error.OutOfMemory;
                                             return cached_cidx;
                                         }
                                         var registered_prim: u32 = 0;
@@ -12581,6 +12633,12 @@ pub const MirVm = struct {
                                         ) catch return error.OutOfMemory;
                                         if (self.callables.items[registered_prim].body) |reg_body| {
                                             if (!(is_debug_method and reg_body.is_derived) and reg_body.param_count == 3) {
+                                                self.fmt_trait_cache_callables_len = self.callables.items.len;
+                                                self.fmt_trait_callable_cache.put(
+                                                    self.allocator,
+                                                    cache_key,
+                                                    registered_prim,
+                                                ) catch return error.OutOfMemory;
                                                 return registered_prim;
                                             }
                                         }
@@ -12597,12 +12655,19 @@ pub const MirVm = struct {
                     if (try self.tryResolveOrLoadCallable(mem_sym.def_id, mem_idx)) |found_idx| {
                         if (self.callables.items[found_idx].body) |cand_body| {
                             if (is_debug_method and cand_body.is_derived) continue;
-                            if (cand_body.param_count == 3) return found_idx;
+                            if (cand_body.param_count == 3) {
+                                self.fmt_trait_cache_callables_len = self.callables.items.len;
+                                self.fmt_trait_callable_cache.put(self.allocator, cache_key, found_idx) catch
+                                    return error.OutOfMemory;
+                                return found_idx;
+                            }
                         }
                     }
                 }
             }
         }
+        self.fmt_trait_cache_callables_len = self.callables.items.len;
+        self.fmt_trait_callable_cache.put(self.allocator, cache_key, null) catch return error.OutOfMemory;
         return null;
     }
 
@@ -12670,6 +12735,7 @@ pub const MirVm = struct {
         const write_body: ?*const MirBody = if (is_host_fmt_sink) null else self.callables.items[write_fn_idx].body.?;
         const write_fn_byte_off = write_fn_ptr.byte_offset;
 
+        // Stream non-empty UTF-8 byte `chunk` slices into the active `FmtWriter` or host buffer sink:
         const writeChunk = struct {
             /// Invokes `FmtWriter.write_fn` on `chunk` and returns `.Some(err_slot)` on early error exit.
             fn emit(
@@ -12722,9 +12788,13 @@ pub const MirVm = struct {
 
         const init_pieces_fat = try self.readFatSliceParts(fmt_args_slot.sym_ptr);
         const FatParts = @TypeOf(init_pieces_fat);
+        // Iterative `FmtArgs` traversal frame supporting nested zero-specifier `FmtArgs` expansion:
         const FmtStackFrame = struct {
+            /// Borrowed `(data_ptr, elem_len)` fat-slice view of `FmtArgs.pieces`.
             pieces_fat: FatParts,
+            /// Borrowed `(data_ptr, elem_len)` fat-slice view of `FmtArgs.args`.
             args_fat: FatParts,
+            /// Zero-based index of the next literal piece / argument slot to emit.
             next_piece_i: u64,
         };
         var fmt_stack: [8]FmtStackFrame = undefined;
@@ -12794,8 +12864,10 @@ pub const MirVm = struct {
                     }
                 }
 
-                const want_debug_fmt = (verb == 1 or is_debug_eq);
-                if (try self.lookupFmtTraitCallable(hole_ty, if (want_debug_fmt) "fmt_debug" else "fmt")) |fmt_fn_idx| {
+                if (try self.lookupFmtTraitCallable(
+                    hole_ty,
+                    if (verb == 1 or is_debug_eq) "fmt_debug" else "fmt",
+                )) |fmt_fn_idx| {
                     const fmt_body = self.callables.items[fmt_fn_idx].body.?;
                     const spec_snap = try self.allocSnapshotForType(.fmt_spec_ty, true);
                     try self.writeScalarBytes(spec_snap, 2, &spec_bytes);
@@ -13094,7 +13166,9 @@ pub const MirVm = struct {
                 loc_span,
             );
             local_ptrs[loc_i] = .{ .alloc_id = alloc_id, .byte_offset = 0 };
-            owned_local_allocs[loc_i] = alloc_id;
+            if (!loc_decl.flags().is_static_const_backing) {
+                owned_local_allocs[loc_i] = alloc_id;
+            }
 
             if (is_param and val_cursor < arg_slots.len) {
                 if (loc_decl.mode() != .set_mode) {
@@ -14884,8 +14958,10 @@ pub const MirVm = struct {
                 }
 
                 {
-                    const want_debug_fmt = (verb == 1 or is_debug_eq);
-                    if (try self.lookupFmtTraitCallable(hole_ty, if (want_debug_fmt) "fmt_debug" else "fmt")) |fmt_fn_idx| {
+                    if (try self.lookupFmtTraitCallable(
+                        hole_ty,
+                        if (verb == 1 or is_debug_eq) "fmt_debug" else "fmt",
+                    )) |fmt_fn_idx| {
                         const fmt_body = self.callables.items[fmt_fn_idx].body.?;
                         const stack_slot: u32 = @intCast(self.host_fmt_buf_stack.items.len);
                         self.host_fmt_buf_stack.append(self.allocator, out) catch return error.OutOfMemory;
@@ -17398,7 +17474,7 @@ pub const MirVm = struct {
                                 for (self.sym_table.getScopeMembers(schema_sym.target_scope)) |sf_idx| {
                                     const sf_sym = self.sym_table.getSymbol(sf_idx).*;
                                     if (sf_sym.kind != .field_sym) continue;
-                                    var field_cv: ComptimeValue = try convertAttrArgValue(
+                                    var field_cv: ComptimeValue = try hir.attrArgValueToComptimeValue(
                                         self.pool,
                                         store_ptr,
                                         .none_opt,
@@ -17406,7 +17482,7 @@ pub const MirVm = struct {
                                     );
                                     for (attr_inst.fields) |init_f| {
                                         if (init_f.field_ordinal == f_ord) {
-                                            field_cv = try convertAttrArgValue(
+                                            field_cv = try hir.attrArgValueToComptimeValue(
                                                 self.pool,
                                                 store_ptr,
                                                 init_f.value,
@@ -18513,6 +18589,7 @@ pub const MirVm = struct {
                     var elem_indices: std.ArrayListUnmanaged(u32) = .empty;
                     defer elem_indices.deinit(self.allocator);
 
+                    // Guard comptime scalar reification against pointer/relocation type-punning:
                     const rejectPointerPunnedScalar = struct {
                         /// Rejects extracting pointer/relocation-carrying bytes as raw integers (e.g., `String.from_static`).
                         fn check(
@@ -18627,110 +18704,6 @@ pub const MirVm = struct {
 };
 
 // ------------ HIR Comptime Evaluation Hook Adapter ------------
-
-/// Converts an `AttrArgValue` into a `hir.ComptimeValue`, wrapping `.optional_ty` `.Some(…)` payloads.
-fn convertAttrArgValue(
-    pool: *const InternPool,
-    store_ptr: *hir.HirStore,
-    arg_val: AttrArgValue,
-    field_ty: TypeId,
-) std.mem.Allocator.Error!ComptimeValue {
-    const unwrapped_f = pool.unwrapUnderlyingType(field_ty);
-    const f_node = pool.getNode(unwrapped_f);
-    if (f_node.tag == .optional_ty and arg_val != .none_opt) {
-        const inner_cv = try convertAttrArgValue(pool, store_ptr, arg_val, TypeId.fromInt(f_node.lhs));
-        const inner_idx = try store_ptr.appendConst(inner_cv);
-        return .{
-            .variant = .{
-                .type_id = field_ty,
-                .tag_ordinal = 1,
-                .payload_const_idx = inner_idx,
-            },
-        };
-    }
-    return switch (arg_val) {
-        .bool_val => |flag| .{ .bool_val = flag },
-        .char_val => |cp| .{ .char_val = cp },
-        .int_val => |int_v| .{ .int_val = int_v },
-        .float_val => |flt_v| .{ .float_val = flt_v },
-        .str_val => |sym_id| .{ .str_val = sym_id },
-        .enum_tag => |tag_ord| .{
-            .variant = .{
-                .type_id = field_ty,
-                .tag_ordinal = tag_ord,
-                .payload_const_idx = std.math.maxInt(u32),
-            },
-        },
-        .aggregate_vals => |agg_slice| blk_agg: {
-            if (agg_slice.len == 0) {
-                break :blk_agg .{
-                    .aggregate = .{
-                        .type_id = field_ty,
-                        .elem_start = 0,
-                        .elem_len = 0,
-                    },
-                };
-            }
-            const elem_consts = try store_ptr.allocator.alloc(u32, agg_slice.len);
-            defer store_ptr.allocator.free(elem_consts);
-            if (f_node.tag == .tuple_ty) {
-                const tup_elems = pool.getTupleElements(unwrapped_f);
-                for (agg_slice, 0..) |sub_val, idx| {
-                    const sub_ty = if (idx < tup_elems.len) TypeId.fromInt(tup_elems[idx]) else .err_ty;
-                    const sub_cv = try convertAttrArgValue(pool, store_ptr, sub_val, sub_ty);
-                    elem_consts[idx] = try store_ptr.appendConst(sub_cv);
-                }
-            } else {
-                var container_ty = unwrapped_f;
-                var container_node = f_node;
-                if (container_node.tag == .ref_ty or container_node.tag == .mut_ref_ty) {
-                    container_ty = pool.unwrapUnderlyingType(TypeId.fromInt(container_node.lhs));
-                    container_node = pool.getNode(container_ty);
-                }
-                const elem_ty: TypeId = switch (container_node.tag) {
-                    .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty => TypeId.fromInt(container_node.lhs),
-                    else => .err_ty,
-                };
-                for (agg_slice, 0..) |sub_val, idx| {
-                    const sub_cv = try convertAttrArgValue(pool, store_ptr, sub_val, elem_ty);
-                    elem_consts[idx] = try store_ptr.appendConst(sub_cv);
-                }
-            }
-            const elem_start: u32 = @intCast(store_ptr.const_elements.items.len);
-            try store_ptr.const_elements.appendSlice(store_ptr.allocator, elem_consts);
-            break :blk_agg .{
-                .aggregate = .{
-                    .type_id = field_ty,
-                    .elem_start = elem_start,
-                    .elem_len = @intCast(agg_slice.len),
-                },
-            };
-        },
-        .none_opt => blk_none: {
-            if (unwrapped_f == .bool_ty) break :blk_none .{ .bool_val = false };
-            if (unwrapped_f == .char_ty) break :blk_none .{ .char_val = 0 };
-            if (unwrapped_f == .f32_ty or unwrapped_f == .f64_ty) break :blk_none .{ .float_val = 0.0 };
-            if (unwrapped_f == .str_ty) break :blk_none .{ .str_val = .empty };
-            if (f_node.tag == .primitive) break :blk_none .{ .int_val = 0 };
-            if (f_node.tag == .ref_ty or f_node.tag == .slice_ty or f_node.tag == .soa_slice_ty) {
-                break :blk_none .{
-                    .aggregate = .{
-                        .type_id = field_ty,
-                        .elem_start = 0,
-                        .elem_len = 0,
-                    },
-                };
-            }
-            break :blk_none .{
-                .variant = .{
-                    .type_id = field_ty,
-                    .tag_ordinal = 0,
-                    .payload_const_idx = std.math.maxInt(u32),
-                },
-            };
-        },
-    };
-}
 
 /// Evaluates an arbitrary lowered `hir_id` subtree inside `source_store` using `MirVm` (`DR-05` §3).
 ///

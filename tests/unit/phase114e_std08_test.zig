@@ -126,9 +126,8 @@ fn mountStdCoreAndCxIntoDb(
         _ = try db.setInput(fid, norm_bytes, .high);
     }
 
-    const core_root_fid = bundle.storage[0];
     const cx_root_fid = bundle.storage[CORE_MODULE_COUNT];
-    try db.registerRootModule("core", core_root_fid);
+    try db.registerRootModule("core", bundle.storage[0]);
     try db.registerRootModule("cx", cx_root_fid);
     try db.registerCxStdlibPreludeRoot(cx_root_fid);
 
@@ -268,7 +267,7 @@ fn dumpDiagnostics(label: []const u8, sink: *const DiagnosticSink) void {
     }
 }
 
-/// Runs `runFourTierDiffOracleOnDb` (comparing Dev VM, Rel VM, C99, and LLVM `-O2`) and asserts exit code `0`.
+/// Verifies `source_text` under `--sast-strict` (`0` diagnostics) and across all 6 backend/opt combinations.
 fn assertFourTierDevAndReleasePass(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -277,6 +276,8 @@ fn assertFourTierDevAndReleasePass(
 ) !void {
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+    db.setSastStrict(true);
 
     var vfs_map = VfsSourceMap.init(allocator, &db.interner);
     defer vfs_map.deinit(io);
@@ -289,11 +290,12 @@ fn assertFourTierDevAndReleasePass(
     var check_sink = DiagnosticSink.init(allocator);
     defer check_sink.deinit();
     try collectReachableAndActiveDiagnostics(allocator, &db, app_fid, std_bundle.asSlice(), &check_sink);
-    if (check_sink.error_count > 0) {
+    if (check_sink.diagnostics.items.len > 0) {
         dumpDiagnostics(label, &check_sink);
     }
-    try std.testing.expectEqual(@as(u32, 0), check_sink.error_count);
+    try std.testing.expectEqual(@as(usize, 0), check_sink.diagnostics.items.len);
 
+    // [1] 4-tier oracle (`MirVm --dev`, `MirVm --release`, `--ofmt=c --dev`, and `LLVM --release`):
     var opt_sink = DiagnosticSink.init(allocator);
     defer opt_sink.deinit();
     var report = corex.runFourTierDiffOracleOnDb(allocator, &db, app_fid, .{
@@ -314,16 +316,122 @@ fn assertFourTierDevAndReleasePass(
     try std.testing.expect(!report.outcomes[0].has_trapped);
     try std.testing.expectEqual(@as(i32, 0), report.outcomes[0].exit_code);
     try std.testing.expectEqual(@as(i64, 0), report.outcomes[0].return_scalar_i64);
+
+    // [2] Compile and execute remaining 2 native modes (`--ofmt=c --release` and `LLVM --dev` `.debug_o0`):
+    const tmp_dir = try createIsolatedTmpDir(allocator, io, label);
+    defer cleanupIsolatedTmpDir(allocator, io, tmp_dir);
+    var env_map = try initIsolatedEnvMap(allocator, io, tmp_dir);
+    defer env_map.deinit();
+
+    const exe_ext = if (builtin.os.tag == .windows) ".exe" else "";
+    const c99_rel_exe = try std.fmt.allocPrint(allocator, "{s}/c99_rel{s}", .{ tmp_dir, exe_ext });
+    defer allocator.free(c99_rel_exe);
+    const llvm_dev_exe = try std.fmt.allocPrint(allocator, "{s}/llvm_dev{s}", .{ tmp_dir, exe_ext });
+    defer allocator.free(llvm_dev_exe);
+
+    var native_sink = DiagnosticSink.init(allocator);
+    defer native_sink.deinit();
+
+    var c99_rel_art = db.compileModuleArtifact(
+        app_fid,
+        .{
+            .tier_a_c99 = .{
+                .target = TargetSpec.host(),
+                .is_release_mode = true,
+                .has_line_directives = false,
+            },
+        },
+        .{
+            .artifact_kind = .executable,
+            .output_path = c99_rel_exe,
+            .extra_file_ids = std_bundle.asSlice(),
+            .io = io,
+            .diagnostic_sink = &native_sink,
+        },
+    ) catch |compile_err| {
+        dumpDiagnostics(label, &native_sink);
+        return compile_err;
+    };
+    defer c99_rel_art.deinit(allocator);
+
+    var llvm_dev_art = db.compileModuleArtifact(
+        app_fid,
+        .{
+            .tier_b_llvm = .{
+                .target = TargetSpec.host(),
+                .opt_level = .debug_o0,
+                .is_release_mode = false,
+            },
+        },
+        .{
+            .artifact_kind = .executable,
+            .output_path = llvm_dev_exe,
+            .extra_file_ids = std_bundle.asSlice(),
+            .io = io,
+            .diagnostic_sink = &native_sink,
+        },
+    ) catch |compile_err| {
+        dumpDiagnostics(label, &native_sink);
+        return compile_err;
+    };
+    defer llvm_dev_art.deinit(allocator);
+
+    for ([_][]const u8{ c99_rel_exe, llvm_dev_exe }) |bin_path| {
+        const run_res = try std.process.run(allocator, io, .{
+            .argv = &.{bin_path},
+            .environ_map = &env_map,
+        });
+        defer allocator.free(run_res.stdout);
+        defer allocator.free(run_res.stderr);
+        try std.testing.expect(run_res.term == .exited);
+        try std.testing.expectEqual(@as(u8, 0), run_res.term.exited);
+    }
 }
 
 /// Creates a fresh isolated `.zig-cache/phase114e_tmp_<label>_<seq>` directory on disk.
 fn createIsolatedTmpDir(allocator: std.mem.Allocator, io: std.Io, label: []const u8) ![]u8 {
-    const seq = next_tmp_seq.fetchAdd(1, .monotonic);
-    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/phase114e_tmp_{s}_{d}", .{ label, seq });
+    const dir_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/phase114e_tmp_{s}_{d}",
+        .{ label, next_tmp_seq.fetchAdd(1, .monotonic) },
+    );
     errdefer allocator.free(dir_path);
     std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
     return dir_path;
+}
+
+/// Deletes `dir_path` recursively and frees its heap-allocated path slice.
+fn cleanupIsolatedTmpDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []u8) void {
+    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    allocator.free(dir_path);
+}
+
+/// Populates an isolated `Environ.Map` rooted under `<scratch_dir>/home` so child runs never touch host `$HOME`.
+fn initIsolatedEnvMap(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    scratch_dir: []const u8,
+) !std.process.Environ.Map {
+    const home_dir = try std.fmt.allocPrint(allocator, "{s}/home", .{scratch_dir});
+    defer allocator.free(home_dir);
+    try std.Io.Dir.cwd().createDirPath(io, home_dir);
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    errdefer env_map.deinit();
+    try env_map.put("COREX_HOME", home_dir);
+    try env_map.put("HOME", home_dir);
+    try env_map.put("USERPROFILE", home_dir);
+    try env_map.put("LOCALAPPDATA", home_dir);
+    try env_map.put("APPDATA", home_dir);
+    try env_map.put("XDG_CACHE_HOME", home_dir);
+    try env_map.put("TMPDIR", home_dir);
+    try env_map.put("TEMP", home_dir);
+    try env_map.put("TMP", home_dir);
+    if (builtin.os.tag == .windows) {
+        try env_map.put("SystemRoot", "C:\\Windows");
+    }
+    return env_map;
 }
 
 /// Escapes `raw_text` as a JSON string literal (`"…"`) into `writer`.
@@ -346,6 +454,33 @@ fn writeEscapedJsonString(writer: *std.Io.Writer, raw_text: []const u8) !void {
         }
     }
     try writer.writeByte('"');
+}
+
+/// Appends a single-range `textDocument/didChange` notification frame onto `inbound_buf`.
+fn appendLspDidChangeRangeFrame(
+    allocator: std.mem.Allocator,
+    inbound_buf: *std.ArrayListUnmanaged(u8),
+    uri: []const u8,
+    version: u32,
+    start_line: u32,
+    start_char: u32,
+    end_line: u32,
+    end_char: u32,
+    new_text: []const u8,
+) !void {
+    var msg_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer msg_alloc.deinit();
+    try msg_alloc.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+    try writeEscapedJsonString(&msg_alloc.writer, uri);
+    try msg_alloc.writer.print(
+        ",\"version\":{d}}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+            "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":",
+        .{ version, start_line, start_char, end_line, end_char },
+    );
+    try writeEscapedJsonString(&msg_alloc.writer, new_text);
+    try msg_alloc.writer.writeAll("}]}");
+    try msg_alloc.writer.writeByte('}');
+    try appendLspFrame(allocator, inbound_buf, msg_alloc.written());
 }
 
 /// Appends a `Content-Length` framed JSON-RPC message onto `inbound_buf`.
@@ -665,8 +800,7 @@ test "test_phase114e_stage0_compiler_regressions_comptime_fmt_and_assoc_const" {
         .vfs_map = &vfs_map,
         .default_durability = .high,
     });
-    const serde_test_sink = try db.projectFileDiagnostics(serde_fid);
-    try std.testing.expectEqual(@as(u32, 0), serde_test_sink.error_count);
+    try std.testing.expectEqual(@as(u32, 0), (try db.projectFileDiagnostics(serde_fid)).error_count);
 
     // [4] `.std_core` `HirLowerer.findTopLevelDefAstNode` ordinal parity when a `test` precedes `@cfg` twin `fn`s:
     const std_cfg_fid = FileId.fromInt(920);
@@ -698,8 +832,7 @@ test "test_phase114e_stage0_compiler_regressions_comptime_fmt_and_assoc_const" {
     var lowered_twin_bodies: usize = 0;
     for (std_cfg_tree.entries) |entry| {
         if (entry.kind == .fn_decl and std.mem.eql(u8, entry.name_text, "probe_cfg_twin")) {
-            const mir_art = try db.buildDefMirArtifact(entry.def_id);
-            lowered_twin_bodies += mir_art.bundle.bodies.items.len;
+            lowered_twin_bodies += (try db.buildDefMirArtifact(entry.def_id)).bundle.bodies.items.len;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), lowered_twin_bodies);
@@ -882,8 +1015,13 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
     for (cases, 0..) |case_item, case_idx| {
         const fid = FileId.fromInt(300 + @as(u32, @intCast(case_idx)));
         var path_buf: [64]u8 = undefined;
-        const rel_path = try std.fmt.bufPrint(&path_buf, "src/fail_{d}.cx", .{case_idx});
-        try mountUserSourceIntoDb(&db, &vfs_map, fid, rel_path, case_item.source);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            fid,
+            try std.fmt.bufPrint(&path_buf, "src/fail_{d}.cx", .{case_idx}),
+            case_item.source,
+        );
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -899,6 +1037,508 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
         }
         try std.testing.expect(matched);
     }
+}
+
+test "test_phase114e_regressions_compile_fail_and_soundness" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Positive 6-way 4-tier execution (`S.BOLD(&heap_str)`, `&S.BOLD(42)`, closure `&x`, `CMD_ATTR.examples`):
+    const soundness_pos_src =
+        \\/# Phase 11.4e Soundness & 4-Tier Positive Regressions
+        \\/#
+        \\/# Verifies `S.BOLD(&heap_str)` and `&S.BOLD(42)` formatting, closure `&x` reference capture
+        \\/# without dangling stack-parameter UAF, and `CMD_ATTR.examples` `.rodata` slice returns.
+        \\
+        \\use cx/ansi.{S, TermCaps, format_string};
+        \\use cx/cli & .CliCommandAttr;
+        \\use cx/color.Color as PaletteColor;
+        \\use cx/io.println;
+        \\use cx/str.String;
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Schema fixture carrying static `.rodata` `examples` tuple slices.
+        \\@derive(Copy, Equatable)
+        \\@cli_command(name: "ex-tool", version: "0.1.0", about: "Examples probe", examples: &[
+        \\    ("{cmd} --fast", "Fast execution"),
+        \\    ("{cmd} --check", "Dry-run check"),
+        \\],)
+        \\struct ExampleRefCli {
+        \\    /| Check mode switch.
+        \\    @flag(long: "check", help: "Check mode")
+        \\    check: bool = false,
+        \\    /| Fast mode switch.
+        \\    @flag(long: "fast", help: "Fast mode")
+        \\    fast: bool = false,
+        \\}
+        \\
+        \\// --------------------------------------- CONSTS ----------------------------------------
+        \\/| Comptime-extracted `CliCommandAttr` constant holding `.rodata` `examples`.
+        \\const CMD_ATTR: CliCommandAttr = comptime (
+        \\    @type_info[ExampleRefCli]().get_attr[CliCommandAttr]()
+        \\        orelse CliCommandAttr { name: "fallback", .. }
+        \\);
+        \\
+        \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Overwrites call-stack scratch words between closure return and `&i32` dereference.
+        \\@inline(never)
+        \\fn scrub_stack_frame(seed: i64, /): i64 {
+        \\    let scratch: [i64; 8] = [
+        \\        seed ^ 0x1111_2222_3333_4444_i64,
+        \\        seed +% 0x5555_6666_7777_8888_i64,
+        \\        0x7FFF_EEEE_DDDD_CCCC_i64,
+        \\        0x1234_5678_9ABC_DEF0_i64,
+        \\        seed,
+        \\        seed -% 17_i64,
+        \\        99_999_i64,
+        \\        -77_777_i64,
+        \\    ];
+        \\    return scratch[0_usize] ^ scratch[7_usize];
+        \\}
+        \\
+        \\/| Returns `CMD_ATTR.examples` directly without triggering false-positive `E0306`.
+        \\fn const_cmd_examples(): &[(str, str)] => CMD_ATTR.examples;
+        \\
+        \\/| Returns `(comptime …).examples` from a local comptime binding without false-positive `E0306`.
+        \\fn local_comptime_examples(): &[(str, str)] {
+        \\    let local_attr: CliCommandAttr = comptime (
+        \\        @type_info[ExampleRefCli]().get_attr[CliCommandAttr]()
+        \\            orelse CliCommandAttr { name: "fallback", .. }
+        \\    );
+        \\    return local_attr.examples;
+        \\}
+        \\
+        \\// ---------------------------------------- MAIN -----------------------------------------
+        \\pub fn main(): i32 {
+        \\    let heap_str = String.from_str("heap-borrowed");
+        \\    let styled_heap = format_string(f"{S.BOLD(&heap_str)}", caps: TermCaps.FULL);
+        \\    if styled_heap.as_str() != "\x1b[1mheap-borrowed\x1b[22m" or heap_str.len() != 13_usize {
+        \\        return 1;
+        \\    }
+        \\    let r_styled = &S.BOLD(42_i32);
+        \\    if format_string(f"{r_styled}", caps: TermCaps.FULL).as_str() != "\x1b[1m42\x1b[22m" {
+        \\        return 2;
+        \\    }
+        \\    println(f"{r_styled}");
+        \\
+        \\    let outer_x = 42_i32;
+        \\    let borrow_x = ||: &i32 => &outer_x;
+        \\    let ref_x: &i32 = borrow_x();
+        \\    if scrub_stack_frame(ref_x.* as i64) == 0_i64 {
+        \\        return 3;
+        \\    }
+        \\    if ref_x.* != 42_i32 or borrow_x().* != 42_i32 or PaletteColor.rgb(10, 20, 30).red != 10_u8 {
+        \\        return 4;
+        \\    }
+        \\
+        \\    let ex_a: &[(str, str)] = const_cmd_examples();
+        \\    let ex_b: &[(str, str)] = local_comptime_examples();
+        \\    if ex_a.len() != 2_usize or ex_b.len() != 2_usize {
+        \\        return 5;
+        \\    }
+        \\    if ex_a.get_copy(0_usize) is .Some((cmd_ex, desc_ex)) {
+        \\        if cmd_ex != "{cmd} --fast" or desc_ex != "Fast execution" {
+        \\            return 6;
+        \\        }
+        \\    } else {
+        \\        return 7;
+        \\    }
+        \\    return 0;
+        \\}
+    ++ "\n";
+    try assertFourTierDevAndReleasePass(allocator, io, "phase114e_soundness_pos", soundness_pos_src);
+
+    // [2] Negative compile-fail soundness and `@cli_command` v2 casing/length checks:
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setSastStrict(true);
+
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    db.setVfsSourceMap(&vfs_map);
+
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1);
+
+    const strict_fail_cases = [_]CompileFailCase{
+        .{
+            .label = "generic_bare_value_non_copy_string_e0421",
+            .expected_code = .e0421_non_copy_value_parameter,
+            .source =
+            \\use cx/str.String;
+            \\fn id_val[T](val: T, /): T => val;
+            \\pub fn main(): i32 {
+            \\    let heap_str = String.from_str("non-copy");
+            \\    return id_val(heap_str).len() as% i32;
+            \\}
+            ++ "\n",
+        },
+        .{
+            .label = "holder_shared_ref_mut_callable_e0305",
+            .expected_code = .e0305_exclusivity_violation,
+            .source =
+            \\struct MutCallable {
+            \\    hits: u32,
+            \\}
+            \\impl MutCallable {
+            \\    pub fn call(&mut self): u32 {
+            \\        self.hits += 1_u32;
+            \\        return self.hits;
+            \\    }
+            \\}
+            \\struct Holder {
+            \\    cb: &MutCallable,
+            \\}
+            \\pub fn invoke_shared(target: &MutCallable, /): u32 {
+            \\    var holder = Holder { cb: target };
+            \\    return holder.cb();
+            \\}
+            \\pub fn main(): i32 => 0;
+            ++ "\n",
+        },
+        .{
+            .label = "cli_non_kebab_long_flag_e0510",
+            .expected_code = .e0510_compile_assertion_failed,
+            .source =
+            \\use cx/cli;
+            \\@cli_command(name: "bad-kebab", version: "0.1.0", about: "Non-kebab probe")
+            \\struct BadKebabCli {
+            \\    @flag(long: "CamelCase", help: "Must be lower-kebab-case")
+            \\    camel: bool = false,
+            \\}
+            \\pub fn main(): i32 {
+            \\    let argv: [str; 1] = ["bad-kebab"];
+            \\    return if cli.parse_from_slice[BadKebabCli](&argv) is .Ok(_) => 0 else 1;
+            \\}
+            ++ "\n",
+        },
+        .{
+            .label = "cli_single_letter_long_flag_e0510",
+            .expected_code = .e0510_compile_assertion_failed,
+            .source =
+            \\use cx/cli;
+            \\@cli_command(name: "bad-single-long", version: "0.1.0", about: "Single-letter long probe")
+            \\struct BadSingleLongCli {
+            \\    @flag(long: "x", help: "Single-letter flag must use short")
+            \\    x_flag: bool = false,
+            \\}
+            \\pub fn main(): i32 {
+            \\    let argv: [str; 1] = ["bad-single-long"];
+            \\    return if cli.parse_from_slice[BadSingleLongCli](&argv) is .Ok(_) => 0 else 1;
+            \\}
+            ++ "\n",
+        },
+    };
+
+    for (strict_fail_cases, 0..) |case_item, idx| {
+        const fid = FileId.fromInt(400 + @as(u32, @intCast(idx)));
+        var path_buf: [64]u8 = undefined;
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            fid,
+            try std.fmt.bufPrint(&path_buf, "src/reg_fail_{d}.cx", .{idx}),
+            case_item.source,
+        );
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, fid, std_bundle.asSlice(), &sink);
+        if (!sinkHasCode(&sink, case_item.expected_code)) {
+            dumpDiagnostics(case_item.label, &sink);
+        }
+        try std.testing.expect(sinkHasCode(&sink, case_item.expected_code));
+    }
+
+    // [3] Bare non-`Copy` `String` passed to `S.BOLD(heap_str)` is rejected (`E0421` / overload failure):
+    {
+        const bad_bold_fid = FileId.fromInt(420);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            bad_bold_fid,
+            "src/bad_bold_string.cx",
+            \\use cx/ansi.S;
+            \\use cx/str.String;
+            \\pub fn main(): i32 {
+            \\    let heap_str = String.from_str("non-copy");
+            \\    let bad = S.BOLD(heap_str);
+            \\    return bad.value.len() as% i32;
+            \\}
+            ++ "\n",
+        );
+        var bold_sink = DiagnosticSink.init(allocator);
+        defer bold_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, bad_bold_fid, std_bundle.asSlice(), &bold_sink);
+        try std.testing.expect(bold_sink.hasErrors());
+    }
+
+    // [4] `&self` callable field inside misaligned `@repr(C, packed: true)` struct is rejected:
+    {
+        const packed_fid = FileId.fromInt(421);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            packed_fid,
+            "src/packed_callable_field.cx",
+            \\struct RefCallable {
+            \\    code: u32,
+            \\}
+            \\impl RefCallable {
+            \\    pub fn call(&self): u32 => self.code;
+            \\}
+            \\@repr(C, packed: true)
+            \\struct PackedHolder {
+            \\    tag: u8,
+            \\    cb: RefCallable,
+            \\}
+            \\pub fn invoke_packed(holder: &PackedHolder, /): u32 => holder.cb();
+            \\pub fn main(): i32 => 0;
+            ++ "\n",
+        );
+        var packed_sink = DiagnosticSink.init(allocator);
+        defer packed_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, packed_fid, std_bundle.asSlice(), &packed_sink);
+        try std.testing.expect(!sinkHasCode(&packed_sink, .e0440_invalid_repr_or_inline_attribute));
+        const has_packed_err = sinkHasCode(&packed_sink, .e0441_unaligned_packed_field_borrow) or
+            sinkHasCode(&packed_sink, .e0312_unproven_ffi_slice_len);
+        if (!has_packed_err) dumpDiagnostics("packed_callable_field", &packed_sink);
+        try std.testing.expect(has_packed_err);
+    }
+
+    // [5] Nested `@attribute` array repeat `@my_attr([[[0; 4096]; 4096]; 4096])` terminates within bounded memory:
+    {
+        const bomb_fid = FileId.fromInt(422);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            bomb_fid,
+            "src/attr_repeat_bomb.cx",
+            \\@attribute_schema(targets: .Struct)
+            \\pub struct MyAttr {
+            \\    pub cube: &[[[i32; 4096]; 4096]] = &[],
+            \\}
+            \\@my_attr([[[0; 4096]; 4096]; 4096])
+            \\pub struct BombTarget {
+            \\    pub val: i32,
+            \\}
+            \\@unknown_attr([[[0; 4096]; 4096]; 4096])
+            \\pub struct RawBombTarget {
+            \\    pub val: i32,
+            \\}
+            \\pub fn main(): i32 => 0;
+            ++ "\n",
+        );
+        var bomb_sink = DiagnosticSink.init(allocator);
+        defer bomb_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, bomb_fid, std_bundle.asSlice(), &bomb_sink);
+        for ((try db.extractItemTree(bomb_fid)).entries) |entry| {
+            _ = db.getDefSideTables(entry.def_id) catch {};
+        }
+    }
+
+    // [6] Nursery `&mut T` ref-capture reborrow emits `E0309` on concurrent writers while allowing concurrent readers:
+    {
+        const race_fid = FileId.fromInt(423);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            race_fid,
+            "src/nursery_mut_reborrow_race.cx",
+            \\use cx/async.task_group;
+            \\pub async fn concurrent_writers(): i32 {
+            \\    var count: i32 = 0;
+            \\    return task_group(|grp| {
+            \\        let first_h = grp.spawn(async { count += 1; });
+            \\        let second_h = grp.spawn(async { count += 2; });
+            \\        first_h.join().await;
+            \\        second_h.join().await;
+            \\        count
+            \\    }).await;
+            \\}
+            ++ "\n",
+        );
+        var race_sink = DiagnosticSink.init(allocator);
+        defer race_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, race_fid, std_bundle.asSlice(), &race_sink);
+        if (!sinkHasCode(&race_sink, .e0309_concurrent_exclusivity_or_escape)) {
+            dumpDiagnostics("nursery_mut_reborrow_race", &race_sink);
+        }
+        try std.testing.expect(sinkHasCode(&race_sink, .e0309_concurrent_exclusivity_or_escape));
+
+        const read_fid = FileId.fromInt(424);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            read_fid,
+            "src/nursery_shared_reborrow_ok.cx",
+            \\use cx/async.task_group;
+            \\pub async fn concurrent_readers(): i32 {
+            \\    var count: i32 = 10;
+            \\    count += 5;
+            \\    return task_group(|grp| {
+            \\        let first_h = grp.spawn(async { count + 1 });
+            \\        let second_h = grp.spawn(async { count + 2 });
+            \\        let left_v = first_h.join().await;
+            \\        let right_v = second_h.join().await;
+            \\        left_v + right_v
+            \\    }).await;
+            \\}
+            ++ "\n",
+        );
+        var read_sink = DiagnosticSink.init(allocator);
+        defer read_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, read_fid, std_bundle.asSlice(), &read_sink);
+        if (read_sink.hasErrors()) dumpDiagnostics("nursery_shared_reborrow_ok", &read_sink);
+        try std.testing.expect(!read_sink.hasErrors());
+    }
+
+    // [7] Concrete and generic enum variant tuple constructors accept `Move` (`String`) payloads without false `E0421`:
+    {
+        const variant_fid = FileId.fromInt(425);
+        try mountUserSourceIntoDb(
+            &db,
+            &vfs_map,
+            variant_fid,
+            "src/enum_variant_move_payload_ok.cx",
+            \\use cx/str.String;
+            \\pub enum CowText {
+            \\    Borrowed(str),
+            \\    Owned(String),
+            \\}
+            \\pub enum GenericWrap[T] {
+            \\    Empty,
+            \\    Val(T),
+            \\}
+            \\pub fn build_variants(): i32 {
+            \\    let cow = CowText.Owned(String.from_str("owned"));
+            \\    let wrapped = GenericWrap[String].Val(String.from_str("generic"));
+            \\    let a_len: usize = match cow {
+            \\        .Borrowed(text) => text.len(),
+            \\        .Owned(buf) => buf.len(),
+            \\    };
+            \\    let b_len: usize = match wrapped {
+            \\        .Empty => 0,
+            \\        .Val(buf) => buf.len(),
+            \\    };
+            \\    return (a_len + b_len) as% i32;
+            \\}
+            ++ "\n",
+        );
+        var variant_sink = DiagnosticSink.init(allocator);
+        defer variant_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, variant_fid, std_bundle.asSlice(), &variant_sink);
+        if (variant_sink.hasErrors()) dumpDiagnostics("enum_variant_move_payload_ok", &variant_sink);
+        try std.testing.expect(!variant_sink.hasErrors());
+    }
+}
+
+test "test_phase114e_toml_v11_omitted_seconds_and_utc_offset_serde" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const serde_temporal_src =
+        \\/# TOML v1.1 Omitted-Second `DateTime`/`CivilTime` and `UtcOffset` Serde Verification
+        \\/#
+        \\/# Verifies `toml.from_str` unquoted TOML v1.1 `DateTime` (`2026-12-25 20:30Z`) and `CivilTime` (`07:32`)
+        \\/# deserialization plus `json` and `toml` `UtcOffset` (`"+05:30"`, `"Z"`, `"-00:00"` -> `UTC`) round-trips.
+        \\
+        \\use cx/mem.Arena;
+        \\use cx/serde/json;
+        \\use cx/serde/toml;
+        \\use cx/time.{CivilDate, CivilTime, DateTime, UtcOffset};
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Deployment schedule struct carrying typed `DateTime`, `CivilTime`, and `UtcOffset` fields.
+        \\@derive(Copy, Equatable, Serialize, Deserialize)
+        \\struct DeploySchedule {
+        \\    /| Release window UTC timestamp (parsed from unquoted TOML v1.1 `2026-12-25 20:30Z`).
+        \\    launch_at: DateTime,
+        \\    /| Daily maintenance wall-clock start time (parsed from unquoted TOML v1.1 `07:32`).
+        \\    daily_window: CivilTime,
+        \\    /| Operator timezone offset.
+        \\    tz_offset: UtcOffset,
+        \\}
+        \\
+        \\/| Wrapper struct testing `UtcOffset` serialization and deserialization across JSON and TOML.
+        \\@derive(Copy, Equatable, Serialize, Deserialize)
+        \\struct OffsetEnvelope {
+        \\    /| Primary offset (`+05:30`).
+        \\    india: UtcOffset,
+        \\    /| Canonical UTC (`Z`).
+        \\    zulu: UtcOffset,
+        \\    /| Signed negative zero (`-00:00` normalized to `UtcOffset.UTC`).
+        \\    neg_zero: UtcOffset,
+        \\}
+        \\
+        \\// ---------------------------------------- MAIN -----------------------------------------
+        \\pub fn main(): i32 {
+        \\    var arena = Arena.new();
+        \\    let raw_toml = "launch_at = 2026-12-25 20:30Z\ndaily_window = 07:32\ntz_offset = \"+05:30\"\n";
+        \\    let sched_res = toml.from_str[DeploySchedule](&mut arena, raw_toml);
+        \\    let india_off = UtcOffset.from_hms(1_i8, 5_u8, 30_u8) catch {
+        \\        (own arena).release();
+        \\        return 1;
+        \\    };
+        \\    if sched_res is .Ok(sched) {
+        \\        let exp_dt = DateTime {
+        \\            date: CivilDate { year: 2026, month: 12, day: 25 },
+        \\            offset: UtcOffset.UTC,
+        \\            time: CivilTime { hour: 20, minute: 30, second: 0, nanosecond: 0 },
+        \\        };
+        \\        let exp_tm = CivilTime { hour: 7, minute: 32, second: 0, nanosecond: 0 };
+        \\        if sched.launch_at != exp_dt or sched.daily_window != exp_tm or sched.tz_offset != india_off {
+        \\            (own arena).release();
+        \\            return 2;
+        \\        }
+        \\    } else {
+        \\        (own arena).release();
+        \\        return 3;
+        \\    }
+        \\
+        \\    let raw_json = "{\"india\":\"+05:30\",\"zulu\":\"Z\",\"neg_zero\":\"-00:00\"}";
+        \\    let j_env = json.from_str[OffsetEnvelope](&mut arena, raw_json) catch {
+        \\        (own arena).release();
+        \\        return 4;
+        \\    };
+        \\    if j_env.india != india_off or j_env.zulu != UtcOffset.UTC or j_env.neg_zero != UtcOffset.UTC {
+        \\        (own arena).release();
+        \\        return 5;
+        \\    }
+        \\    let j_encoded = json.to_string(&j_env) catch {
+        \\        (own arena).release();
+        \\        return 6;
+        \\    };
+        \\    let j_round = json.from_str[OffsetEnvelope](&mut arena, j_encoded.as_str()) catch {
+        \\        (own arena).release();
+        \\        return 7;
+        \\    };
+        \\    if j_round != j_env {
+        \\        (own arena).release();
+        \\        return 8;
+        \\    }
+        \\
+        \\    let raw_off_toml = "india = \"+05:30\"\nzulu = \"Z\"\nneg_zero = \"-00:00\"\n";
+        \\    let t_env = toml.from_str[OffsetEnvelope](&mut arena, raw_off_toml) catch {
+        \\        (own arena).release();
+        \\        return 9;
+        \\    };
+        \\    if t_env != j_env {
+        \\        (own arena).release();
+        \\        return 10;
+        \\    }
+        \\    let t_encoded = toml.to_string(&t_env) catch {
+        \\        (own arena).release();
+        \\        return 11;
+        \\    };
+        \\    let t_round = toml.from_str[OffsetEnvelope](&mut arena, t_encoded.as_str()) catch {
+        \\        (own arena).release();
+        \\        return 12;
+        \\    };
+        \\    (own arena).release();
+        \\    return if t_round == j_env => 0 else 13;
+        \\}
+    ++ "\n";
+
+    try assertFourTierDevAndReleasePass(allocator, io, "phase114e_toml_v11_temporal_serde", serde_temporal_src);
 }
 
 test "test_phase114e_lsp_document_color_and_color_presentation_all_13_ctors_and_interps" {
@@ -1012,7 +1652,7 @@ test "test_phase114e_lsp_document_color_and_color_presentation_all_13_ctors_and_
             "\"range\":{\"start\":{\"line\":33,\"character\":42},\"end\":{\"line\":33,\"character\":51}}}}",
     );
 
-    // Request `textDocument/colorPresentation` Case B on `Color.rgb(255_u8, 128_u8, 0_u8)` (`line 21`, alpha = 0.5 -> `rgba(...)` + `hex(...)`):
+    // Request `textDocument/colorPresentation` Case B on `Color.rgb(255_u8, 128_u8, 0_u8)` (`line 21`, alpha = 0.5 -> `rgba(…)` + `hex(…)`):
     try appendLspFrame(
         allocator,
         &inbound,
@@ -1063,15 +1703,352 @@ test "test_phase114e_lsp_document_color_and_color_presentation_all_13_ctors_and_
     const pres_interp_frame = findResponseFrameById(outcome.frames, 4) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, pres_interp_frame, "\\\"#FF0080\\\"") != null);
 
-    // [5] `colorPresentation` Case B on `Color.rgb(...)` offers `rgba(51, 102, 153, 128)` and `hex("#33669980")`:
+    // [5] `colorPresentation` Case B on `Color.rgb(…)` preserves `_u8` suffixes and offers `hex("#33669980")`:
     const pres_call_frame = findResponseFrameById(outcome.frames, 5) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, pres_call_frame, "rgba(51, 102, 153, 128)") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, pres_call_frame, "rgba(51_u8, 102_u8, 153_u8, 128_u8)") != null or
+            std.mem.indexOf(u8, pres_call_frame, "rgba(51, 102, 153, 128)") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, pres_call_frame, "hex(\\\"#33669980\\\")") != null);
 
     // [6] `hover` on `S.hex` renders `comptime literal: str` and `@no_panic` (`0` false `may panic` badges):
     const hover_hex_frame = findResponseFrameById(outcome.frames, 6) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, hover_hex_frame, "comptime literal: str") != null);
     try std.testing.expect(std.mem.indexOf(u8, hover_hex_frame, "may panic") == null);
+}
+
+test "test_phase114e_lsp_color_aliases_field_defaults_struct_literals_and_didchange_resilience" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    const doc_uri = "file:///workspace/src/colors_resilience.cx";
+    const doc_src =
+        \\/# LSP Color Alias, Field-Default, Struct-Literal & `didChange` Resilience Fixture
+        \\/#
+        \\/# Exercises `Color.rgb (…)`, `use cx/ansi.S as AnsiS`, struct field defaults, and `Color { … }`.
+        \\
+        \\use cx/ansi.S as AnsiS;
+        \\use cx/color.Color;
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Theme configuration carrying a `Color.hex` field-default expression (`getFileSideTables`).
+        \\pub struct ThemeSpec {
+        \\    /| Default accent color swatch.
+        \\    pub accent: Color = Color.hex("#6677FF"),
+        \\}
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\/| Exercises whitespace-before-paren `_u8` calls, import aliases, and `Color` struct literals.
+        \\pub fn build_palette(): usize {
+        \\    let spaced = Color.rgb (255_u8, 128_u8, 0_u8);
+        \\    let aliased = AnsiS.rgb(10, 20, 30);
+        \\    let lit = Color { red: 51_u8, green: 102_u8, blue: 153_u8, .. };
+        \\    let spec = ThemeSpec { .. };
+        \\    let styled = aliased(42_usize);
+        \\    return (spaced.red as usize) + styled.value
+        \\        + (lit.blue as usize) + (spec.accent.red as usize);
+        \\}
+    ++ "\n";
+
+    // [1] Turn 1: `initialize`, `initialized`, `didOpen`, and `documentColor` (`id = 2`):
+    var turn1_in: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn1_in.deinit(allocator);
+    try appendLspFrame(
+        allocator,
+        &turn1_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+            "{\"processId\":null,\"rootUri\":\"file:///workspace\",\"capabilities\":{}}}",
+    );
+    try appendLspFrame(allocator, &turn1_in, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    {
+        var open_msg = std.Io.Writer.Allocating.init(allocator);
+        defer open_msg.deinit();
+        try open_msg.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":");
+        try writeEscapedJsonString(&open_msg.writer, doc_uri);
+        try open_msg.writer.writeAll(",\"languageId\":\"corex\",\"version\":1,\"text\":");
+        try writeEscapedJsonString(&open_msg.writer, doc_src);
+        try open_msg.writer.writeAll("}}}");
+        try appendLspFrame(allocator, &turn1_in, open_msg.written());
+    }
+    try appendLspFrame(
+        allocator,
+        &turn1_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentColor\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}}}",
+    );
+
+    var turn1_out = try runLspTranscript(allocator, &session, turn1_in.items);
+    defer turn1_out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), turn1_out.exit_code);
+
+    const colors_t1 = findResponseFrameById(turn1_out.frames, 2) orelse return error.TestUnexpectedResult;
+    var parsed_t1 = try std.json.parseFromSlice(std.json.Value, allocator, colors_t1, .{});
+    defer parsed_t1.deinit();
+    const swatch_arr = parsed_t1.value.object.get("result").?.array.items;
+    if (swatch_arr.len != 4) {
+        std.debug.print("Expected 4 swatches in colors_resilience.cx, got {d}:\n{s}\n", .{ swatch_arr.len, colors_t1 });
+    }
+    try std.testing.expectEqual(@as(usize, 4), swatch_arr.len);
+
+    // Locate each swatch's reported `range` by its RGB signature so `colorPresentation` tests exact spans:
+    var spaced_range: ?std.json.Value = null;
+    var aliased_range: ?std.json.Value = null;
+    var lit_range: ?std.json.Value = null;
+    var default_range: ?std.json.Value = null;
+    for (swatch_arr) |sw_val| {
+        const col_obj = sw_val.object.get("color").?.object;
+        const r_val: f64 = switch (col_obj.get("red").?) {
+            .float => |flt| flt,
+            .integer => |int_v| @floatFromInt(int_v),
+            else => -1.0,
+        };
+        const b_val: f64 = switch (col_obj.get("blue").?) {
+            .float => |flt| flt,
+            .integer => |int_v| @floatFromInt(int_v),
+            else => -1.0,
+        };
+        const rng_val = sw_val.object.get("range").?;
+        if (r_val > 0.95 and b_val < 0.05) {
+            spaced_range = rng_val;
+        } else if (r_val < 0.06 and b_val < 0.15) {
+            aliased_range = rng_val;
+        } else if (r_val > 0.18 and r_val < 0.22 and b_val > 0.58 and b_val < 0.62) {
+            lit_range = rng_val;
+        } else if (r_val > 0.38 and r_val < 0.42 and b_val > 0.95) {
+            default_range = rng_val;
+        }
+    }
+    try std.testing.expect(spaced_range != null and aliased_range != null and lit_range != null and default_range != null);
+
+    // [2] Turn 2: `colorPresentation` on `Color.rgb (255_u8, …)` (`id=3`), `make_rgb(…)` (`id=4`), & `Color { … }` (`id=5`):
+    var turn2_in: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn2_in.deinit(allocator);
+    for ([_]struct { id: u32, rng: std.json.Value }{
+        .{ .id = 3, .rng = spaced_range.? },
+        .{ .id = 4, .rng = aliased_range.? },
+        .{ .id = 5, .rng = lit_range.? },
+    }) |req_spec| {
+        const start_obj = req_spec.rng.object.get("start").?.object;
+        const end_obj = req_spec.rng.object.get("end").?.object;
+        var req_alloc = std.Io.Writer.Allocating.init(allocator);
+        defer req_alloc.deinit();
+        try req_alloc.writer.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/colorPresentation\",\"params\":" ++
+                "{{\"textDocument\":{{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}}," ++
+                "\"color\":{{\"red\":0.2,\"green\":0.4,\"blue\":0.6,\"alpha\":1.0}}," ++
+                "\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}}}}}",
+            .{
+                req_spec.id,
+                start_obj.get("line").?.integer,
+                start_obj.get("character").?.integer,
+                end_obj.get("line").?.integer,
+                end_obj.get("character").?.integer,
+            },
+        );
+        try appendLspFrame(allocator, &turn2_in, req_alloc.written());
+    }
+
+    var turn2_out = try runLspTranscript(allocator, &session, turn2_in.items);
+    defer turn2_out.deinit(allocator);
+    const pres_spaced = findResponseFrameById(turn2_out.frames, 3) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, pres_spaced, "51_u8, 102_u8, 153_u8") != null);
+    const pres_alias = findResponseFrameById(turn2_out.frames, 4) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, pres_alias, "rgb(51, 102, 153)") != null);
+    const pres_struct = findResponseFrameById(turn2_out.frames, 5) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(
+        std.mem.indexOf(u8, pres_struct, "51_u8") != null and
+            std.mem.indexOf(u8, pres_struct, "153_u8") != null,
+    );
+
+    // [3] Turn 3: Ranged `didChange` breaking `line 18` (`AnsiS.rgb(10, 20, 30);` -> `AnsiS.rgb(10, @@@`) + 6 LSP queries:
+    var turn3_in: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn3_in.deinit(allocator);
+    try appendLspDidChangeRangeFrame(
+        allocator,
+        &turn3_in,
+        doc_uri,
+        2,
+        18,
+        18,
+        18,
+        40,
+        "AnsiS.rgb(10, @@@",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentColor\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}}}",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/colorPresentation\",\"params\":" ++
+            "{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}," ++
+            "\"color\":{\"red\":0.2,\"green\":0.4,\"blue\":0.6,\"alpha\":1.0}," ++
+            "\"range\":{\"start\":{\"line\":11,\"character\":34},\"end\":{\"line\":11,\"character\":43}}}}",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/semanticTokens/full\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}}}",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/hover\",\"params\":" ++
+            "{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}," ++
+            "\"position\":{\"line\":9,\"character\":12}}}",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/definition\",\"params\":" ++
+            "{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}," ++
+            "\"position\":{\"line\":20,\"character\":16}}}",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn3_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/prepareRename\",\"params\":" ++
+            "{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}," ++
+            "\"position\":{\"line\":17,\"character\":9}}}",
+    );
+
+    var turn3_out = try runLspTranscript(allocator, &session, turn3_in.items);
+    defer turn3_out.deinit(allocator);
+    var saw_non_empty_diag = false;
+    for (turn3_out.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+        if (std.mem.indexOf(u8, frame, "\"method\":\"textDocument/publishDiagnostics\"") != null and
+            std.mem.indexOf(u8, frame, "\"diagnostics\":[{") != null)
+        {
+            saw_non_empty_diag = true;
+        }
+    }
+    try std.testing.expect(saw_non_empty_diag);
+    for ([_]u32{ 10, 11, 12, 13, 14, 15 }) |req_id| {
+        const resp_frame = findResponseFrameById(turn3_out.frames, req_id) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, resp_frame, "\"result\":") != null);
+    }
+
+    // [4] Turn 4: Ranged `didChange` restoring `AnsiS.rgb(10, 20, 30);` -> `0` diagnostics & all `4` swatches restored:
+    var turn4_in: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn4_in.deinit(allocator);
+    try appendLspDidChangeRangeFrame(
+        allocator,
+        &turn4_in,
+        doc_uri,
+        3,
+        18,
+        18,
+        18,
+        35,
+        "AnsiS.rgb(10, 20, 30);",
+    );
+    try appendLspFrame(
+        allocator,
+        &turn4_in,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/documentColor\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/src/colors_resilience.cx\"}}}",
+    );
+    try appendLspFrame(allocator, &turn4_in, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn4_in, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var turn4_out = try runLspTranscript(allocator, &session, turn4_in.items);
+    defer turn4_out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), turn4_out.exit_code);
+    var saw_cleared_diag = false;
+    for (turn4_out.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+        if (std.mem.indexOf(u8, frame, "\"method\":\"textDocument/publishDiagnostics\"") != null and
+            std.mem.indexOf(u8, frame, "\"diagnostics\":[]") != null)
+        {
+            saw_cleared_diag = true;
+        }
+    }
+    try std.testing.expect(saw_cleared_diag);
+
+    const colors_t4 = findResponseFrameById(turn4_out.frames, 20) orelse return error.TestUnexpectedResult;
+    var parsed_t4 = try std.json.parseFromSlice(std.json.Value, allocator, colors_t4, .{});
+    defer parsed_t4.deinit();
+    try std.testing.expectEqual(@as(usize, 4), parsed_t4.value.object.get("result").?.array.items.len);
+}
+
+test "test_phase114e_stdlib_inline_cx_unit_suites_pass" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repo_root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(repo_root);
+    const shared_scratch = try std.fs.path.join(
+        allocator,
+        &.{ repo_root, ".zig-cache/phase114e_tmp_shared_stdlib_tests" },
+    );
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, shared_scratch) catch {};
+        allocator.free(shared_scratch);
+    }
+    try std.Io.Dir.cwd().createDirPath(io, shared_scratch);
+
+    var env_map = try initIsolatedEnvMap(allocator, io, shared_scratch);
+    defer env_map.deinit();
+
+    var out_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer out_alloc.deinit();
+    var err_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer err_alloc.deinit();
+
+    const rc = try router.runCli(
+        allocator,
+        io,
+        &env_map,
+        &.{
+            "--color=never",
+            "test",
+            "--internal-core",
+            "--format=ndjson",
+            "stdlib/cx/color.cx",
+            "stdlib/cx/ansi.cx",
+            "stdlib/cx/cli.cx",
+            "stdlib/cx/time.cx",
+        },
+        &out_alloc.writer,
+        &err_alloc.writer,
+    );
+    if (rc != 0) {
+        std.debug.print(
+            "stdlib inline tests failed (rc={d}):\nstdout:\n{s}\nstderr:\n{s}\n",
+            .{ rc, out_alloc.written(), err_alloc.written() },
+        );
+    }
+    try std.testing.expectEqual(@as(u8, 0), rc);
+
+    const ndjson_out = out_alloc.written();
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_out, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ndjson_out, "\"failed\":0") != null);
+
+    var passed_tests: i64 = 0;
+    var lines_it = std.mem.splitScalar(u8, ndjson_out, '\n');
+    while (lines_it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var parsed_line = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed_line.deinit();
+        if (parsed_line.value.object.get("k")) |k_val| {
+            if (k_val == .string and std.mem.eql(u8, k_val.string, "sum")) {
+                if (parsed_line.value.object.get("passed")) |passed_val| {
+                    passed_tests = passed_val.integer;
+                }
+            }
+        }
+    }
+    try std.testing.expect(passed_tests >= 20);
 }
 
 test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
@@ -1453,8 +2430,11 @@ test "test_phase114e_neri_schneider_full_7304484_day_proleptic_gregorian_bijecti
 
     const src_path = try std.fmt.allocPrint(allocator, "{s}/eaf_sweep.cx", .{tmp_dir});
     defer allocator.free(src_path);
-    const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
-    const exe_path = try std.fmt.allocPrint(allocator, "{s}/eaf_sweep{s}", .{ tmp_dir, exe_suffix });
+    const exe_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/eaf_sweep{s}",
+        .{ tmp_dir, if (builtin.os.tag == .windows) ".exe" else "" },
+    );
     defer allocator.free(exe_path);
 
     // Sweeps every single proleptic Gregorian day from `-9999-01-01` (`-4,371,587`) to `9999-12-31` (`2,932,896`):
@@ -1510,14 +2490,8 @@ test "test_phase114e_neri_schneider_full_7304484_day_proleptic_gregorian_bijecti
         ++ "\n",
     });
 
-    var env_map = std.process.Environ.Map.init(allocator);
+    var env_map = try initIsolatedEnvMap(allocator, io, tmp_dir);
     defer env_map.deinit();
-    try env_map.put("LOCALAPPDATA", tmp_dir);
-    try env_map.put("APPDATA", tmp_dir);
-    try env_map.put("HOME", tmp_dir);
-    try env_map.put("XDG_CACHE_HOME", tmp_dir);
-    try env_map.put("TMP", tmp_dir);
-    try env_map.put("TEMP", tmp_dir);
     var out_buf: [16 * 1024]u8 = undefined;
     var err_buf: [16 * 1024]u8 = undefined;
     var out_w = std.Io.Writer.fixed(&out_buf);
@@ -1533,7 +2507,10 @@ test "test_phase114e_neri_schneider_full_7304484_day_proleptic_gregorian_bijecti
     if (build_rc != 0) std.debug.print("eaf_sweep build stderr:\n{s}\n", .{err_w.buffered()});
     try std.testing.expectEqual(@as(u8, 0), build_rc);
 
-    const run_res = try std.process.run(allocator, io, .{ .argv = &.{exe_path} });
+    const run_res = try std.process.run(allocator, io, .{
+        .argv = &.{exe_path},
+        .environ_map = &env_map,
+    });
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
     try std.testing.expect(run_res.term == .exited);
@@ -1689,7 +2666,7 @@ test "test_phase114e_sim_determinism_live_progress_partial_print_prompts_and_utc
         \\    };
         \\    let scripted = b"\x1B[Aycorex\x08X\n42\n";
         \\    var k = 0_usize;
-        \\    while k < scripted.len() {
+        \\    while k < scripted.len() and k < 64_usize {
         \\        harness.in_buf[k] = scripted[k];
         \\        k += 1_usize;
         \\    }
@@ -1740,9 +2717,13 @@ test "test_phase114e_sim_determinism_live_progress_partial_print_prompts_and_utc
         \\        }
         \\    }
         \\
-        \\    let out_s: str = str.from_utf8((&harness.out_buf)[0..harness.out_len]) catch return 13;
+        \\    let out_view: &[u8] = &harness.out_buf;
+        \\    let out_s: str = str.from_utf8(out_view.get_range(0_usize, harness.out_len) orelse return 13)
+        \\        catch return 13;
         \\    if out_s != "half-line\nfull-line\n" { return 14; }
-        \\    let err_s: str = str.from_utf8((&harness.err_buf)[0..harness.err_len]) catch return 15;
+        \\    let err_view: &[u8] = &harness.err_buf;
+        \\    let err_s: str = str.from_utf8(err_view.get_range(0_usize, harness.err_len) orelse return 15)
+        \\        catch return 15;
         \\    if not err_s.contains("\x1B[?2026h") or not err_s.contains("diag-above\n") or not err_s.contains("Done") {
         \\        return 16;
         \\    }
@@ -1811,14 +2792,8 @@ test "test_phase114e_wasm32_freestanding_cli_v2_under_10kb_zero_host_imports" {
         ++ "\n",
     });
 
-    var env_map = std.process.Environ.Map.init(allocator);
+    var env_map = try initIsolatedEnvMap(allocator, io, tmp_dir);
     defer env_map.deinit();
-    try env_map.put("LOCALAPPDATA", tmp_dir);
-    try env_map.put("APPDATA", tmp_dir);
-    try env_map.put("HOME", tmp_dir);
-    try env_map.put("XDG_CACHE_HOME", tmp_dir);
-    try env_map.put("TMP", tmp_dir);
-    try env_map.put("TEMP", tmp_dir);
     var out_buf: [16 * 1024]u8 = undefined;
     var err_buf: [16 * 1024]u8 = undefined;
     var out_w = std.Io.Writer.fixed(&out_buf);
@@ -1848,4 +2823,11 @@ test "test_phase114e_wasm32_freestanding_cli_v2_under_10kb_zero_host_imports" {
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 }, wasm_bytes[0..8]);
     try std.testing.expect(wasm_bytes.len < 10 * 1024);
     try std.testing.expect(!wasmHasAnyHostImports(wasm_bytes));
+
+    for ([_][]const u8{ "Oklab", "oklab(", "ProgressBarGuard", "ThrobberGuard", "read_key", "TZif" }) |dead_sym| {
+        if (std.mem.indexOf(u8, wasm_bytes, dead_sym) != null) {
+            std.debug.print("Unreferenced symbol '{s}' leaked into linked cli_v2_wasm.wasm\n", .{dead_sym});
+        }
+        try std.testing.expect(std.mem.indexOf(u8, wasm_bytes, dead_sym) == null);
+    }
 }

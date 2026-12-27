@@ -2,7 +2,7 @@
 //!
 //! Aggregates all deterministic unit tests (`tests/unit/`), negative lint/safety tests
 //! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), and repository drift
-//! guards (`tests/drift/`) while deferring the 17 multi-million-iteration PRNG fuzz suites
+//! guards (`tests/drift/`) while deferring the 18 multi-million-iteration PRNG fuzz suites
 //! (`tests/fuzz/`) to the end-of-phase `zig build test` gate.
 //!
 //! Invoked via `zig build test-fast` in `ReleaseSafe` mode (preserving 100% of runtime bounds
@@ -82,7 +82,7 @@ pub const phase11_std02_gates_test = @import("unit/phase11_std02_gates_test.zig"
 pub const phase11_std03_step1_test = @import("unit/phase11_std03_step1_test.zig");
 /// Comprehensive Phase 11.2b (`STD-03` §4) 4-tier KATs, `SimReactor`, loopback TLS/HTTP, & negative safety suite.
 pub const phase11_std03_gates_test = @import("unit/phase11_std03_gates_test.zig");
-/// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1A) reflection, `@derive`, `@black_box`, `@no_fuzz_instrument`, & `384 B` TLS suite.
+/// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1A) reflection, `@derive`, `@black_box`, `@no_fuzz_instrument`, & `1024-byte` TLS suite.
 pub const phase11_std04_step1_test = @import("unit/phase11_std04_step1_test.zig");
 /// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1B) OS TTY/Winsize, `get_var_buf`, `AllocTelemetryTls`, & CLI runner suite.
 pub const phase11_std04_step1b_test = @import("unit/phase11_std04_step1b_test.zig");

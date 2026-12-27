@@ -1796,9 +1796,28 @@ const HirLowerer = struct {
                     if (self.findStructFieldInfo(recv_ty, f_name)) |f_info| {
                         break :blk self.concreteType(f_info.field_ty);
                     }
+                    if (self.computeBitFieldSpec(recv_ty, f_name)) |bf_info| {
+                        break :blk self.concreteType(bf_info.field_ty);
+                    }
                 }
                 break :blk .err_ty;
             },
+            .deref_expr => if (ast_node.lhs.tag == .node)
+                self.concreteType(self.unwrapRefType(self.nodeType(NodeIndex.fromInt(ast_node.lhs.payload))))
+            else
+                .err_ty,
+            .index_expr => if (ast_node.lhs.tag == .node) blk_idx: {
+                const base_ty = self.pool.unwrapUnderlyingType(
+                    self.unwrapRefType(self.nodeType(NodeIndex.fromInt(ast_node.lhs.payload))),
+                );
+                const base_node = self.pool.getNode(base_ty);
+                break :blk_idx switch (base_node.tag) {
+                    .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty, .soa_vec_ty => self.concreteType(
+                        TypeId.fromInt(base_node.lhs),
+                    ),
+                    else => .err_ty,
+                };
+            } else .err_ty,
             else => .err_ty,
         };
     }
@@ -2036,27 +2055,31 @@ const HirLowerer = struct {
                     const outer_tag = self.pool.getTag(outer_unw);
                     const is_outer_mut = outer_decl.is_mut or
                         outer_decl.mode == .inout_mode or outer_decl.mode == .set_mode;
+                    const is_move_from_ref_cap = frame.is_move_frame and outer_decl.is_ref_capture and
+                        (outer_tag == .ref_ty or outer_tag == .mut_ref_ty);
+                    const base_outer_ty = if (is_move_from_ref_cap)
+                        TypeId.fromInt(self.pool.getNode(outer_unw).lhs)
+                    else
+                        outer_decl.type_id;
                     const should_wrap_ref = !frame.is_move_frame and !outer_decl.is_ref_capture and
                         outer_tag != .ref_ty and outer_tag != .mut_ref_ty and outer_tag != .raw_ptr_ty and
-                        outer_tag != .slice_ty and outer_tag != .soa_slice_ty and outer_tag != .fn_ty and
-                        (is_outer_mut or
-                            type_system.classifyOwnershipTier(self.pool, self.sym_table, outer_decl.type_id) != .copy_tier);
+                        outer_tag != .slice_ty and outer_tag != .soa_slice_ty and outer_tag != .fn_ty;
                     const inner_ty = if (should_wrap_ref)
                         try self.pool.internRef(
-                            outer_decl.type_id,
+                            base_outer_ty,
                             is_outer_mut,
                         )
                     else
-                        outer_decl.type_id;
+                        base_outer_ty;
                     const inner_local = try self.store.appendLocal(.{
                         .name = outer_decl.name,
                         .type_id = inner_ty,
                         .decl_span = outer_decl.decl_span,
                         .mode = .let_mode,
-                        .is_mut = if (should_wrap_ref) false else outer_decl.is_mut,
+                        .is_mut = if (should_wrap_ref or is_move_from_ref_cap) false else outer_decl.is_mut,
                         .is_param = true,
                         .is_temp = false,
-                        .is_ref_capture = outer_decl.is_ref_capture or should_wrap_ref,
+                        .is_ref_capture = !is_move_from_ref_cap and (outer_decl.is_ref_capture or should_wrap_ref),
                     });
                     try frame.captures.append(self.allocator, cur_slot);
                     try frame.captures.append(self.allocator, inner_local);
@@ -6249,6 +6272,26 @@ const HirLowerer = struct {
         return found;
     }
 
+    /// Returns `true` if `raw_fn_sym_idx` declares an explicit leading `self` parameter.
+    fn hasExplicitSelfParam(self: *const HirLowerer, raw_fn_sym_idx: SymbolIndex) bool {
+        const fn_sym_idx = self.unwrapAliasSymbolIdx(raw_fn_sym_idx);
+        if (fn_sym_idx.isNone() or fn_sym_idx.asInt() >= self.sym_table.symbols.items.len) return false;
+        const param_specs = self.sym_table.getFnParamSpecs(fn_sym_idx);
+        if (param_specs.len > 0) {
+            return std.mem.eql(u8, param_specs[0].name_text, "self");
+        }
+        const fn_sym = self.sym_table.getSymbol(fn_sym_idx).*;
+        if (!fn_sym.target_scope.isNone()) {
+            for (self.sym_table.getScopeMembers(fn_sym.target_scope)) |mem_idx| {
+                const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                if (mem_sym.kind == .param_sym) {
+                    return std.mem.eql(u8, mem_sym.name_text, "self");
+                }
+            }
+        }
+        return false;
+    }
+
     /// Returns `true` if `hir_id` is a side-effect-free place expression (`var_ref`, `field_proj`, or `*deref`).
     fn isPurePlaceHir(self: *const HirLowerer, hir_id: HirIndex) bool {
         var cur_id = hir_id;
@@ -9645,7 +9688,22 @@ const HirLowerer = struct {
 
         // [2] Nominal `STD-08` `lhs |= rhs` (`merge` method seam) & compound assignment (`+=`, `-=`, `+%=`, `+|=`):
         if (op_kind == .pipe_eq) {
-            const merge_sym = self.nodeSymbol(stmt_id);
+            var merge_sym = self.nodeSymbol(stmt_id);
+            if (merge_sym.isNone()) {
+                const unref_lhs = self.pool.unwrapUnderlyingType(
+                    self.unwrapRefType(self.concreteType(self.nodeType(lhs_id))),
+                );
+                const lhs_tag = self.pool.getTag(unref_lhs);
+                if (lhs_tag == .struct_ty or lhs_tag == .enum_ty or lhs_tag == .bit_field_ty) {
+                    if (try self.lookupMethodOnType(unref_lhs, "merge")) |cand_merge| {
+                        if (self.hasExplicitSelfParam(cand_merge)) {
+                            if (self.pool.getFnSignatureView(self.sym_table.getSymbol(cand_merge).type_id)) |sv| {
+                                if (sv.paramCount() == 2) merge_sym = cand_merge;
+                            }
+                        }
+                    }
+                }
+            }
             if (!merge_sym.isNone() and self.sym_table.getSymbol(merge_sym).kind == .fn_sym) {
                 return self.lowerNominalPipeEqStmt(lhs_id, rhs_id, merge_sym, tok);
             }
@@ -9842,8 +9900,18 @@ const HirLowerer = struct {
     ) anyerror!HirIndex {
         const merge_sym = self.sym_table.getSymbol(merge_sym_idx).*;
         const sig_view = self.pool.getFnSignatureView(merge_sym.type_id);
+        const unref_lhs_hint = self.pool.unwrapUnderlyingType(
+            self.unwrapRefType(self.concreteType(self.nodeType(lhs_id))),
+        );
+        const nom_subst = if (!unref_lhs_hint.isError())
+            type_system.NominalTypeSubst.init(self.pool, self.sym_table, unref_lhs_hint)
+        else
+            type_system.NominalTypeSubst.EMPTY;
         const rhs_param_ty = if (sig_view) |sv|
-            (if (sv.paramCount() >= 2) self.concreteType(sv.getParamType(1)) else .err_ty)
+            (if (sv.paramCount() >= 2)
+                self.concreteType(try nom_subst.applyMut(self.allocator, self.pool, sv.getParamType(1)))
+            else
+                .err_ty)
         else
             .err_ty;
         const raw_rhs_hir = try self.lowerPlaceWithMutCtx(rhs_id, rhs_param_ty, false);
@@ -15990,12 +16058,38 @@ const HirLowerer = struct {
         // [2] Resolved operator trait call (`side_tables` or nominal `Equatable.eq` for `==` / `!=` or `STD-08` `merge` for `|`):
         const op_sym_idx = self.nodeSymbol(expr_id);
         if (!op_sym_idx.isNone() and self.sym_table.getSymbol(op_sym_idx).kind == .fn_sym) {
-            const lhs_hir = try self.lowerExpr(lhs_id, .err_ty);
-            const rhs_hir = try self.lowerExpr(rhs_id, .err_ty);
+            const op_sig = self.pool.getFnSignatureView(self.sym_table.getSymbol(op_sym_idx).type_id);
+            const is_mut_op_lhs = if (op_sig) |sv|
+                sv.paramCount() >= 1 and (sv.getParamMode(0) == .inout_mode or sv.getParamMode(0) == .set_mode or
+                    self.pool.getTag(sv.getParamType(0)) == .mut_ref_ty)
+            else
+                false;
+            const lhs_hir = try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, is_mut_op_lhs);
+            const unref_lhs_op = self.pool.unwrapUnderlyingType(
+                self.unwrapRefType(self.store.getNode(lhs_hir).type_id),
+            );
+            const op_nom_subst = if (!unref_lhs_op.isError())
+                type_system.NominalTypeSubst.init(self.pool, self.sym_table, unref_lhs_op)
+            else
+                type_system.NominalTypeSubst.EMPTY;
+            const rhs_param_ty = if (op_sig) |sv|
+                (if (sv.paramCount() >= 2)
+                    self.concreteType(try op_nom_subst.applyMut(self.allocator, self.pool, sv.getParamType(1)))
+                else
+                    .err_ty)
+            else
+                .err_ty;
+            const rhs_hir = try self.lowerExpr(rhs_id, rhs_param_ty);
+            const call_ret_ty = if (!target_ty.isError())
+                target_ty
+            else if (op_sig) |sv|
+                self.concreteType(try op_nom_subst.applyMut(self.allocator, self.pool, sv.ret_ty))
+            else
+                self.store.getNode(lhs_hir).type_id;
             const op_call = try self.emitDirectSymbolCall(
                 op_sym_idx,
                 &[2]HirIndex{ lhs_hir, rhs_hir },
-                if (!target_ty.isError()) target_ty else self.store.getNode(lhs_hir).type_id,
+                call_ret_ty,
                 tok,
             );
             if (op_kind == .bang_eq and std.mem.eql(u8, self.sym_table.getSymbol(op_sym_idx).name_text, "eq")) {
@@ -16010,8 +16104,56 @@ const HirLowerer = struct {
             return op_call;
         }
 
-        const lhs_hir = try self.lowerExpr(lhs_id, .err_ty);
+        const lhs_hir = if (op_kind == .pipe)
+            try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, false)
+        else
+            try self.lowerExpr(lhs_id, .err_ty);
         const lhs_ty = self.store.getNode(lhs_hir).type_id;
+        if (op_kind == .pipe) {
+            const unref_lhs = self.pool.unwrapUnderlyingType(self.unwrapRefType(lhs_ty));
+            const lhs_tag = self.pool.getTag(unref_lhs);
+            if (lhs_tag == .struct_ty or lhs_tag == .enum_ty or lhs_tag == .bit_field_ty) {
+                if (try self.lookupMethodOnType(unref_lhs, "merge")) |merge_sym_idx| {
+                    if (self.hasExplicitSelfParam(merge_sym_idx)) {
+                        const merge_sig = self.pool.getFnSignatureView(
+                            self.sym_table.getSymbol(merge_sym_idx).type_id,
+                        );
+                        if (merge_sig != null and merge_sig.?.paramCount() == 2) {
+                            const sv = merge_sig.?;
+                            const is_mut_merge = sv.getParamMode(0) == .inout_mode or
+                                sv.getParamMode(0) == .set_mode or
+                                self.pool.getTag(sv.getParamType(0)) == .mut_ref_ty;
+                            if (is_mut_merge and lhs_hir.asInt() < self.store.nodes.len) {
+                                var lhs_fl = self.store.getNode(lhs_hir).flags;
+                                lhs_fl.category = .place_mut;
+                                self.store.nodes.items(.flags)[lhs_hir.asInt()] = lhs_fl;
+                            }
+                            const pipe_subst = type_system.NominalTypeSubst.init(
+                                self.pool,
+                                self.sym_table,
+                                unref_lhs,
+                            );
+                            const rhs_p_ty = self.concreteType(
+                                try pipe_subst.applyMut(self.allocator, self.pool, sv.getParamType(1)),
+                            );
+                            const merge_ret_ty = if (!target_ty.isError())
+                                target_ty
+                            else
+                                self.concreteType(
+                                    try pipe_subst.applyMut(self.allocator, self.pool, sv.ret_ty),
+                                );
+                            const rhs_pipe_hir = try self.lowerExpr(rhs_id, rhs_p_ty);
+                            return self.emitDirectSymbolCall(
+                                merge_sym_idx,
+                                &[2]HirIndex{ lhs_hir, rhs_pipe_hir },
+                                merge_ret_ty,
+                                tok,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         const rhs_expected = if (op_kind == .kw_and or op_kind == .kw_or) .bool_ty else lhs_ty;
         const rhs_hir = try self.lowerExpr(rhs_id, rhs_expected);
 
@@ -19376,13 +19518,14 @@ const HirLowerer = struct {
         if (is_direct_sym) {
             const direct_fn_sym = self.sym_table.getSymbol(resolved_sym_idx).*;
             const is_nominal_call_op = std.mem.eql(u8, direct_fn_sym.name_text, "call") and
+                self.hasExplicitSelfParam(resolved_sym_idx) and
                 self.nodeSymbol(callee_ast_id) != resolved_sym_idx and
                 self.resolveStaticDotTargetAst(callee_ast_id) == .none and blk_nom_call: {
                 const raw_c_ty = self.nodeType(callee_ast_id);
                 if (raw_c_ty.isError()) break :blk_nom_call false;
                 const un_c_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(self.unwrapRefType(raw_c_ty)));
                 break :blk_nom_call un_c_tag == .struct_ty or un_c_tag == .enum_ty or
-                    un_c_tag == .union_ty or un_c_tag == .distinct_ty;
+                    un_c_tag == .union_ty or un_c_tag == .bit_field_ty or un_c_tag == .distinct_ty;
             };
             const has_implicit_builder = !is_nominal_call_op and (if (self.side_tables) |tables|
                 tables.getImplicitBuilderParamIndex(expr_id) != null
@@ -20392,7 +20535,7 @@ const HirLowerer = struct {
         const mangled_str = try std.fmt.allocPrint(
             self.allocator,
             "{s}$ct{x}",
-            .{ effective_sym.name_text, @as(u32, @truncate(spec_hash)) },
+            .{ effective_sym.name_text, spec_hash },
         );
         defer self.allocator.free(mangled_str);
         const mangled_name_id = try self.interner.intern(mangled_str);
@@ -24125,6 +24268,14 @@ const HirLowerer = struct {
                         .origin_token = tok,
                         .data = .{ .lhs = deref_owner.asInt(), .rhs = f_info.ordinal },
                     }, .none);
+                } else if (self.computeBitFieldSpec(owner_ty, member_name)) |bf_info| {
+                    raw_recv_hir = try self.emitNode(.{
+                        .tag = .hir_bitfield_read,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = self.concreteType(bf_info.field_ty),
+                        .origin_token = tok,
+                        .data = .{ .lhs = deref_owner.asInt(), .rhs = bf_info.spec.asU32() },
+                    }, .none);
                 }
             }
             const self_param_ty = if (!sig_self_ty.isError())
@@ -27302,21 +27453,28 @@ const HirLowerer = struct {
             const inner_slot = self.store.extra_data.items[fn_meta.capture_extra_start + cap_i * 2 + 1];
             if (outer_slot >= self.store.locals.items.len) continue;
             const outer_decl = self.store.locals.items[outer_slot];
-            const outer_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(outer_decl.type_id));
-            // Reference-typed captures (`&T` / `&mut T`) already propagate their NLL loan via `closure_make`:
-            if (outer_tag == .ref_ty or outer_tag == .mut_ref_ty) continue;
-            if (inner_slot < self.store.locals.items.len and self.store.locals.items[inner_slot].is_ref_capture) {
+            const outer_unw = self.pool.unwrapUnderlyingType(outer_decl.type_id);
+            const outer_tag = self.pool.getTag(outer_unw);
+            if (outer_tag == .ref_ty) continue;
+            const is_outer_mut_ref = outer_tag == .mut_ref_ty;
+            // Value locals captured by reference already mint a `place_addr` loan in `closure_make`, whereas
+            // `&mut T` outer slots copy the pointer SSA value and require a deref reborrow loan here:
+            if (!is_outer_mut_ref and
+                inner_slot < self.store.locals.items.len and
+                self.store.locals.items[inner_slot].is_ref_capture)
+            {
                 continue;
             }
             if (fn_meta.is_move_closure and !self.pool.getFlags(outer_decl.type_id).is_copy) continue;
 
             const is_mutated = self.isHirSlotMutatedInSubtree(fn_meta.body_hir, inner_slot);
-            if (!is_mutated and is_skip_immutable_copy and !outer_decl.is_mut) continue;
+            if (!is_mutated and is_skip_immutable_copy and !is_outer_mut_ref and !outer_decl.is_mut) continue;
 
             const var_ref_hir = try self.emitNode(.{
                 .tag = .hir_var_ref,
                 .flags = .{
-                    .category = if (outer_decl.is_mut or outer_decl.mode == .inout_mode or outer_decl.mode == .set_mode)
+                    .category = if (is_outer_mut_ref or outer_decl.is_mut or
+                        outer_decl.mode == .inout_mode or outer_decl.mode == .set_mode)
                         .place_mut
                     else
                         .place_imm,
@@ -27326,9 +27484,41 @@ const HirLowerer = struct {
                 .origin_token = tok,
                 .data = .{ .lhs = outer_slot, .rhs = 0 },
             }, .none);
-            const ref_ty = try self.pool.internRef(outer_decl.type_id, is_mutated);
-            const borrow_hir = try self.emitSyntheticAddrOf(var_ref_hir, ref_ty, is_mutated, tok);
-            try out_args.append(self.allocator, borrow_hir.asInt());
+            if (is_outer_mut_ref) {
+                const pointee_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(outer_unw).lhs));
+                const deref_hir = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{
+                        .category = if (is_mutated) .place_mut else .place_imm,
+                        .is_synthetic = true,
+                    },
+                    .type_id = pointee_ty,
+                    .origin_token = tok,
+                    .data = .{
+                        .lhs = @backingInt(HirUnaryOp.deref),
+                        .rhs = var_ref_hir.asInt(),
+                    },
+                }, .none);
+                try out_args.append(
+                    self.allocator,
+                    (try self.emitSyntheticAddrOf(
+                        deref_hir,
+                        try self.pool.internRef(pointee_ty, is_mutated),
+                        is_mutated,
+                        tok,
+                    )).asInt(),
+                );
+            } else {
+                try out_args.append(
+                    self.allocator,
+                    (try self.emitSyntheticAddrOf(
+                        var_ref_hir,
+                        try self.pool.internRef(outer_decl.type_id, is_mutated),
+                        is_mutated,
+                        tok,
+                    )).asInt(),
+                );
+            }
         }
     }
 
@@ -27563,7 +27753,248 @@ const HirLowerer = struct {
         return false;
     }
 
-    /// Downgrades unmutated `&mut T` synthesized closure captures in `cap_slice` to shared `&T` borrows.
+    /// Returns `true` if any reference, pointer, or array-slice borrow of `target_slot` occurs inside `root_hir`.
+    fn isHirSlotAddrTakenInSubtree(self: *const HirLowerer, root_hir: HirIndex, target_slot: u32) bool {
+        return self.isHirSlotAddrTakenInSubtreeDepth(root_hir, target_slot, 0);
+    }
+
+    /// Bounded recursive helper checking whether a reference or pointer to `target_slot` is taken in `root_hir`.
+    fn isHirSlotAddrTakenInSubtreeDepth(
+        self: *const HirLowerer,
+        root_hir: HirIndex,
+        target_slot: u32,
+        depth: u32,
+    ) bool {
+        if (depth >= 32 or root_hir.isNone() or root_hir.asInt() >= self.store.nodes.len) return false;
+        var visit_stack: std.ArrayListUnmanaged(u32) = .empty;
+        defer visit_stack.deinit(self.allocator);
+        visit_stack.append(self.allocator, root_hir.asInt()) catch return false;
+
+        while (visit_stack.pop()) |cur_raw| {
+            if (cur_raw == NONE_U32 or cur_raw >= self.store.nodes.len) continue;
+            const cur_node = self.store.getNode(HirIndex.fromInt(cur_raw));
+            switch (cur_node.tag) {
+                .hir_assign, .hir_bitfield_rmw => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    if (cur_node.tag == .hir_assign) {
+                        visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                    } else if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs + 1]) catch {};
+                    }
+                },
+                .hir_unary_op => {
+                    const un_op: HirUnaryOp = @fromBackingInt(@intCast(@as(u8, @truncate(cur_node.data.lhs))));
+                    if ((un_op == .addr_of or un_op == .addr_of_mut or
+                        un_op == .addr_of_raw or un_op == .addr_of_raw_mut) and
+                        self.extractRootHirSlot(HirIndex.fromInt(cur_node.data.rhs)) == target_slot)
+                    {
+                        return true;
+                    }
+                    visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                },
+                .hir_project_arg => {
+                    const mode: ParamMode = @fromBackingInt(@intCast(@as(u2, @truncate(cur_node.data.lhs))));
+                    if ((mode == .inout_mode or mode == .set_mode) and
+                        self.extractRootHirSlot(HirIndex.fromInt(cur_node.data.rhs)) == target_slot)
+                    {
+                        return true;
+                    }
+                    visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                },
+                .hir_block => {
+                    for (self.store.getLenPrefixedExtra(cur_node.data.lhs)) |stmt_raw| {
+                        visit_stack.append(self.allocator, stmt_raw) catch {};
+                    }
+                    visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                },
+                .hir_local_decl, .hir_const_decl, .hir_defer, .hir_ctx_set, .hir_ctx_region_push, .hir_break => {
+                    visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                },
+                .hir_field_proj, .hir_bitfield_read, .hir_cast, .hir_return, .hir_yield, .hir_loop, .hir_await => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                },
+                .hir_index_proj, .hir_orelse => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    visit_stack.append(self.allocator, cur_node.data.rhs) catch {};
+                },
+                .hir_soa_field_ptr => {
+                    if (self.extractRootHirSlot(HirIndex.fromInt(cur_node.data.lhs)) == target_slot) {
+                        return true;
+                    }
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs + 1]) catch {};
+                    }
+                },
+                .hir_slice_range => {
+                    const base_hir = HirIndex.fromInt(cur_node.data.lhs);
+                    if (base_hir.asInt() < self.store.nodes.len) {
+                        const base_tag = self.pool.getTag(
+                            self.pool.unwrapUnderlyingType(self.store.getNode(base_hir).type_id),
+                        );
+                        if ((base_tag == .array_ty or base_tag == .soa_array_ty) and
+                            self.extractRootHirSlot(base_hir) == target_slot)
+                        {
+                            return true;
+                        }
+                    }
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    if (cur_node.data.rhs + 3 <= self.store.extra_data.items.len) {
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs]) catch {};
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs + 1]) catch {};
+                    }
+                },
+                .hir_binary_op => {
+                    if (cur_node.data.lhs + 2 <= self.store.extra_data.items.len) {
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.lhs]) catch {};
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.lhs + 1]) catch {};
+                    }
+                },
+                .hir_if => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs]) catch {};
+                        visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs + 1]) catch {};
+                    }
+                },
+                .hir_cond_if, .hir_cond_while => {
+                    if (cur_node.data.lhs < self.store.extra_data.items.len) {
+                        const clause_count = self.store.extra_data.items[cur_node.data.lhs];
+                        var cursor: usize = cur_node.data.lhs + 1;
+                        var clause_i: u32 = 0;
+                        while (clause_i < clause_count and cursor < self.store.extra_data.items.len) : (clause_i += 1) {
+                            const clause_kind = self.store.extra_data.items[cursor];
+                            if (clause_kind == @backingInt(HirCondClauseKind.bool_pred) and
+                                cursor + 1 < self.store.extra_data.items.len)
+                            {
+                                visit_stack.append(self.allocator, self.store.extra_data.items[cursor + 1]) catch {};
+                                cursor += 2;
+                            } else if (clause_kind == @backingInt(HirCondClauseKind.is_match) and
+                                cursor + 2 < self.store.extra_data.items.len)
+                            {
+                                visit_stack.append(self.allocator, self.store.extra_data.items[cursor + 1]) catch {};
+                                cursor += 3;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (cursor < self.store.extra_data.items.len) {
+                            visit_stack.append(self.allocator, self.store.extra_data.items[cursor]) catch {};
+                        }
+                        if (cur_node.tag == .hir_cond_if and cursor + 1 < self.store.extra_data.items.len) {
+                            visit_stack.append(self.allocator, self.store.extra_data.items[cursor + 1]) catch {};
+                        }
+                    }
+                },
+                .hir_construct => {
+                    const ckind: HirConstructKind = @fromBackingInt(@intCast(@as(u8, @truncate(cur_node.data.lhs))));
+                    switch (ckind) {
+                        .struct_init,
+                        .tuple_init,
+                        .array_elements,
+                        .enum_variant,
+                        .optional_some,
+                        .result_ok,
+                        .result_err,
+                        .str_interp,
+                        => {
+                            for (self.store.getLenPrefixedExtra(cur_node.data.rhs)) |elem_raw| {
+                                visit_stack.append(self.allocator, elem_raw) catch {};
+                            }
+                        },
+                        .array_repeat => {
+                            if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                                visit_stack.append(
+                                    self.allocator,
+                                    self.store.extra_data.items[cur_node.data.rhs + 1],
+                                ) catch {};
+                            }
+                        },
+                        .fmt_value => {
+                            if (cur_node.data.rhs + 3 <= self.store.extra_data.items.len) {
+                                visit_stack.append(self.allocator, self.store.extra_data.items[cur_node.data.rhs]) catch {};
+                            }
+                        },
+                        .fmt_args, .fmt_args_dyn => {
+                            if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                                const piece_len = self.store.extra_data.items[cur_node.data.rhs];
+                                const hole_len = self.store.extra_data.items[cur_node.data.rhs + 1];
+                                const holes_start: usize = cur_node.data.rhs + 2 + piece_len;
+                                var hole_i: usize = 0;
+                                while (hole_i < hole_len) : (hole_i += 1) {
+                                    const hole_pos = holes_start + hole_i * 3;
+                                    if (hole_pos >= self.store.extra_data.items.len) break;
+                                    visit_stack.append(self.allocator, self.store.extra_data.items[hole_pos]) catch {};
+                                    if (ckind == .fmt_args_dyn and hole_pos + 2 < self.store.extra_data.items.len) {
+                                        visit_stack.append(self.allocator, self.store.extra_data.items[hole_pos + 1]) catch {};
+                                        visit_stack.append(self.allocator, self.store.extra_data.items[hole_pos + 2]) catch {};
+                                    }
+                                }
+                            }
+                        },
+                        .optional_none, .bitfield_zero => {},
+                    }
+                },
+                .hir_closure => {
+                    if (cur_node.data.lhs < self.store.functions.items.len) {
+                        const sub_fn_meta = self.store.functions.items[cur_node.data.lhs];
+                        if (!sub_fn_meta.is_move_closure) {
+                            for (0..sub_fn_meta.capture_len) |cap_i| {
+                                const pair_pos = sub_fn_meta.capture_extra_start + cap_i * 2;
+                                if (pair_pos + 1 >= self.store.extra_data.items.len) break;
+                                const outer_slot = self.store.extra_data.items[pair_pos];
+                                const sub_inner_slot = self.store.extra_data.items[pair_pos + 1];
+                                if (outer_slot == target_slot and
+                                    (sub_inner_slot < self.store.locals.items.len and
+                                        self.store.locals.items[sub_inner_slot].is_ref_capture or
+                                        self.isHirSlotAddrTakenInSubtreeDepth(
+                                            sub_fn_meta.body_hir,
+                                            sub_inner_slot,
+                                            depth + 1,
+                                        )))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                },
+                .hir_match => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                        const arm_start = self.store.extra_data.items[cur_node.data.rhs];
+                        const arm_len = self.store.extra_data.items[cur_node.data.rhs + 1];
+                        for (self.store.match_arms.items[arm_start .. arm_start + arm_len]) |arm| {
+                            visit_stack.append(self.allocator, arm.guard_hir.asInt()) catch {};
+                            visit_stack.append(self.allocator, arm.body_hir.asInt()) catch {};
+                        }
+                    }
+                },
+                .hir_call, .hir_subscript_call => {
+                    visit_stack.append(self.allocator, cur_node.data.lhs) catch {};
+                    for (self.store.getLenPrefixedExtra(cur_node.data.rhs)) |arg_raw| {
+                        visit_stack.append(self.allocator, arg_raw) catch {};
+                    }
+                },
+                .hir_intrinsic_call => {
+                    if (cur_node.data.rhs + 2 <= self.store.extra_data.items.len) {
+                        const type_len = self.store.extra_data.items[cur_node.data.rhs];
+                        const val_len = self.store.extra_data.items[cur_node.data.rhs + 1];
+                        const val_start = cur_node.data.rhs + 2 + type_len;
+                        if (val_start + val_len <= self.store.extra_data.items.len) {
+                            for (self.store.extra_data.items[val_start .. val_start + val_len]) |arg_raw| {
+                                visit_stack.append(self.allocator, arg_raw) catch {};
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Refines synthesized by-ref closure captures (`&mut T` -> `&T` or by-value `Copy` when unborrowed).
     fn refineClosureRefCaptures(self: *HirLowerer, body_hir: HirIndex, cap_slice: []const u32) !void {
         const node_floor = if (self.closure_frame_stack.items.len > 0)
             self.closure_frame_stack.items[self.closure_frame_stack.items.len - 1].node_floor
@@ -27576,8 +28007,10 @@ const HirLowerer = struct {
             const inner_decl = self.store.locals.items[inner_slot];
             if (!inner_decl.is_ref_capture) continue;
             const inner_node = self.pool.getNode(self.pool.unwrapUnderlyingType(inner_decl.type_id));
-            if (inner_node.tag != .mut_ref_ty) continue;
-            if (self.isHirSlotMutatedInSubtree(body_hir, inner_slot)) continue;
+            if (inner_node.tag != .mut_ref_ty and inner_node.tag != .ref_ty) continue;
+            const is_mutated = inner_node.tag == .mut_ref_ty and
+                self.isHirSlotMutatedInSubtree(body_hir, inner_slot);
+            if (is_mutated) continue;
 
             const pointee_ty = TypeId.fromInt(inner_node.lhs);
             var is_forwarded_to_nested_clos = false;
@@ -27591,15 +28024,21 @@ const HirLowerer = struct {
                         if (pair_off + 1 < self.store.extra_data.items.len and
                             self.store.extra_data.items[pair_off] == inner_slot)
                         {
-                            is_forwarded_to_nested_clos = true;
-                            break;
+                            const sub_inner = self.store.extra_data.items[pair_off + 1];
+                            if (sub_inner < self.store.locals.items.len and
+                                self.store.locals.items[sub_inner].is_ref_capture)
+                            {
+                                is_forwarded_to_nested_clos = true;
+                                break;
+                            }
                         }
                     }
                 }
                 if (is_forwarded_to_nested_clos) break;
             }
 
-            if (!is_forwarded_to_nested_clos and
+            const is_addr_taken = self.isHirSlotAddrTakenInSubtree(body_hir, inner_slot);
+            if (!is_forwarded_to_nested_clos and !is_addr_taken and
                 type_system.classifyOwnershipTier(self.pool, self.sym_table, pointee_ty) == .copy_tier)
             {
                 self.store.locals.items[inner_slot].type_id = pointee_ty;
@@ -27611,7 +28050,9 @@ const HirLowerer = struct {
                         self.store.nodes.items(.type_id)[n_i] = pointee_ty;
                         if (n_i + 1 < self.store.nodes.len) {
                             const nxt = self.store.getNode(HirIndex.fromInt(@intCast(n_i + 1)));
-                            if (nxt.tag == .hir_unary_op and nxt.flags.is_synthetic and nxt.data.rhs == n_i) {
+                            if (nxt.tag == .hir_unary_op and nxt.flags.is_synthetic and
+                                nxt.data.lhs == @backingInt(HirUnaryOp.deref) and nxt.data.rhs == n_i)
+                            {
                                 self.store.nodes.set(n_i + 1, .{
                                     .tag = .hir_var_ref,
                                     .flags = .{ .category = .place_imm, .is_synthetic = false },
@@ -27626,19 +28067,23 @@ const HirLowerer = struct {
                 continue;
             }
 
-            const shared_ref_ty = try self.pool.internRef(pointee_ty, false);
-            self.store.locals.items[inner_slot].type_id = shared_ref_ty;
-            var n_i: usize = node_floor;
-            while (n_i < self.store.nodes.len) : (n_i += 1) {
-                const cur = self.store.getNode(HirIndex.fromInt(@intCast(n_i)));
-                if (cur.tag == .hir_var_ref and cur.data.lhs == inner_slot) {
-                    self.store.nodes.items(.type_id)[n_i] = shared_ref_ty;
-                    if (n_i + 1 < self.store.nodes.len) {
-                        const nxt = self.store.getNode(HirIndex.fromInt(@intCast(n_i + 1)));
-                        if (nxt.tag == .hir_unary_op and nxt.flags.is_synthetic and nxt.data.rhs == n_i) {
-                            var fl = nxt.flags;
-                            fl.category = .place_imm;
-                            self.store.nodes.items(.flags)[n_i + 1] = fl;
+            if (inner_node.tag == .mut_ref_ty) {
+                const shared_ref_ty = try self.pool.internRef(pointee_ty, false);
+                self.store.locals.items[inner_slot].type_id = shared_ref_ty;
+                var n_i: usize = node_floor;
+                while (n_i < self.store.nodes.len) : (n_i += 1) {
+                    const cur = self.store.getNode(HirIndex.fromInt(@intCast(n_i)));
+                    if (cur.tag == .hir_var_ref and cur.data.lhs == inner_slot) {
+                        self.store.nodes.items(.type_id)[n_i] = shared_ref_ty;
+                        if (n_i + 1 < self.store.nodes.len) {
+                            const nxt = self.store.getNode(HirIndex.fromInt(@intCast(n_i + 1)));
+                            if (nxt.tag == .hir_unary_op and nxt.flags.is_synthetic and
+                                nxt.data.lhs == @backingInt(HirUnaryOp.deref) and nxt.data.rhs == n_i)
+                            {
+                                var fl = nxt.flags;
+                                fl.category = .place_imm;
+                                self.store.nodes.items(.flags)[n_i + 1] = fl;
+                            }
                         }
                     }
                 }
@@ -32943,101 +33388,7 @@ const HirLowerer = struct {
 
     /// Converts a validated `AttrArgValue` into a `ComptimeValue` in `HirStore.const_pool`.
     fn attrArgToComptimeVal(self: *HirLowerer, arg_val: AttrArgValue, field_ty: TypeId) !ComptimeValue {
-        const unwrapped_f = self.pool.unwrapUnderlyingType(field_ty);
-        const f_node = self.pool.getNode(unwrapped_f);
-        if (f_node.tag == .optional_ty and arg_val != .none_opt) {
-            const inner_cv = try self.attrArgToComptimeVal(arg_val, TypeId.fromInt(f_node.lhs));
-            const inner_idx = try self.store.appendConst(inner_cv);
-            return .{
-                .variant = .{
-                    .type_id = field_ty,
-                    .tag_ordinal = 1,
-                    .payload_const_idx = inner_idx,
-                },
-            };
-        }
-        return switch (arg_val) {
-            .bool_val => |bv| .{ .bool_val = bv },
-            .char_val => |cv| .{ .char_val = cv },
-            .int_val => |iv| .{ .int_val = iv },
-            .float_val => |fv| .{ .float_val = fv },
-            .str_val => |sv| .{ .str_val = sv },
-            .enum_tag => |tag| .{
-                .variant = .{
-                    .type_id = field_ty,
-                    .tag_ordinal = tag,
-                    .payload_const_idx = NONE_U32,
-                },
-            },
-            .aggregate_vals => |agg_slice| blk_agg: {
-                if (agg_slice.len == 0) {
-                    break :blk_agg .{
-                        .aggregate = .{
-                            .type_id = field_ty,
-                            .elem_start = 0,
-                            .elem_len = 0,
-                        },
-                    };
-                }
-                var elem_consts = try self.allocator.alloc(u32, agg_slice.len);
-                defer self.allocator.free(elem_consts);
-                if (f_node.tag == .tuple_ty) {
-                    const tup_elems = self.pool.getTupleElements(unwrapped_f);
-                    for (agg_slice, 0..) |sub_val, idx| {
-                        const sub_ty = if (idx < tup_elems.len) TypeId.fromInt(tup_elems[idx]) else .err_ty;
-                        const sub_cv = try self.attrArgToComptimeVal(sub_val, sub_ty);
-                        elem_consts[idx] = try self.store.appendConst(sub_cv);
-                    }
-                } else {
-                    var container_ty = unwrapped_f;
-                    var container_node = f_node;
-                    if (container_node.tag == .ref_ty or container_node.tag == .mut_ref_ty) {
-                        container_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(container_node.lhs));
-                        container_node = self.pool.getNode(container_ty);
-                    }
-                    const elem_ty: TypeId = switch (container_node.tag) {
-                        .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty => TypeId.fromInt(container_node.lhs),
-                        else => .err_ty,
-                    };
-                    for (agg_slice, 0..) |sub_val, idx| {
-                        const sub_cv = try self.attrArgToComptimeVal(sub_val, elem_ty);
-                        elem_consts[idx] = try self.store.appendConst(sub_cv);
-                    }
-                }
-                const elem_start: u32 = @intCast(self.store.const_elements.items.len);
-                try self.store.const_elements.appendSlice(self.allocator, elem_consts);
-                break :blk_agg .{
-                    .aggregate = .{
-                        .type_id = field_ty,
-                        .elem_start = elem_start,
-                        .elem_len = @intCast(agg_slice.len),
-                    },
-                };
-            },
-            .none_opt => {
-                if (unwrapped_f == .bool_ty) return .{ .bool_val = false };
-                if (unwrapped_f == .char_ty) return .{ .char_val = 0 };
-                if (unwrapped_f == .f32_ty or unwrapped_f == .f64_ty) return .{ .float_val = 0.0 };
-                if (unwrapped_f == .str_ty) return .{ .str_val = .empty };
-                if (f_node.tag == .primitive) return .{ .int_val = 0 };
-                if (f_node.tag == .ref_ty or f_node.tag == .slice_ty or f_node.tag == .soa_slice_ty) {
-                    return .{
-                        .aggregate = .{
-                            .type_id = field_ty,
-                            .elem_start = 0,
-                            .elem_len = 0,
-                        },
-                    };
-                }
-                return .{
-                    .variant = .{
-                        .type_id = field_ty,
-                        .tag_ordinal = 0,
-                        .payload_const_idx = NONE_U32,
-                    },
-                };
-            },
-        };
+        return attrArgValueToComptimeValue(self.pool, self.store, arg_val, field_ty);
     }
 
     /// Returns `true` if `raw_id` is a valid concrete `InternPool` `TypeId` for `@Type(id)` (`ADR-26C`).
@@ -34378,6 +34729,110 @@ fn renderHirNodeRecursive(
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
+
+/// Converts a validated `AttrArgValue` into a `ComptimeValue` in `store_ptr.const_pool`.
+pub fn attrArgValueToComptimeValue(
+    pool: *const InternPool,
+    store_ptr: *HirStore,
+    arg_val: AttrArgValue,
+    field_ty: TypeId,
+) std.mem.Allocator.Error!ComptimeValue {
+    const unwrapped_f = pool.unwrapUnderlyingType(field_ty);
+    const f_node = pool.getNode(unwrapped_f);
+    if (f_node.tag == .optional_ty and arg_val != .none_opt) {
+        const inner_cv = try attrArgValueToComptimeValue(pool, store_ptr, arg_val, TypeId.fromInt(f_node.lhs));
+        const inner_idx = try store_ptr.appendConst(inner_cv);
+        return .{
+            .variant = .{
+                .type_id = field_ty,
+                .tag_ordinal = 1,
+                .payload_const_idx = inner_idx,
+            },
+        };
+    }
+    return switch (arg_val) {
+        .bool_val => |flag| .{ .bool_val = flag },
+        .char_val => |cp| .{ .char_val = cp },
+        .int_val => |int_v| .{ .int_val = int_v },
+        .float_val => |flt_v| .{ .float_val = flt_v },
+        .str_val => |sym_id| .{ .str_val = sym_id },
+        .enum_tag => |tag_ord| .{
+            .variant = .{
+                .type_id = field_ty,
+                .tag_ordinal = tag_ord,
+                .payload_const_idx = NONE_U32,
+            },
+        },
+        .aggregate_vals => |agg_slice| blk_agg: {
+            if (agg_slice.len == 0) {
+                break :blk_agg .{
+                    .aggregate = .{
+                        .type_id = field_ty,
+                        .elem_start = 0,
+                        .elem_len = 0,
+                    },
+                };
+            }
+            const elem_consts = try store_ptr.allocator.alloc(u32, agg_slice.len);
+            defer store_ptr.allocator.free(elem_consts);
+            if (f_node.tag == .tuple_ty) {
+                const tup_elems = pool.getTupleElements(unwrapped_f);
+                for (agg_slice, 0..) |sub_val, idx| {
+                    const sub_ty = if (idx < tup_elems.len) TypeId.fromInt(tup_elems[idx]) else .err_ty;
+                    const sub_cv = try attrArgValueToComptimeValue(pool, store_ptr, sub_val, sub_ty);
+                    elem_consts[idx] = try store_ptr.appendConst(sub_cv);
+                }
+            } else {
+                var container_ty = unwrapped_f;
+                var container_node = f_node;
+                if (container_node.tag == .ref_ty or container_node.tag == .mut_ref_ty) {
+                    container_ty = pool.unwrapUnderlyingType(TypeId.fromInt(container_node.lhs));
+                    container_node = pool.getNode(container_ty);
+                }
+                const elem_ty: TypeId = switch (container_node.tag) {
+                    .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty => TypeId.fromInt(container_node.lhs),
+                    else => .err_ty,
+                };
+                for (agg_slice, 0..) |sub_val, idx| {
+                    const sub_cv = try attrArgValueToComptimeValue(pool, store_ptr, sub_val, elem_ty);
+                    elem_consts[idx] = try store_ptr.appendConst(sub_cv);
+                }
+            }
+            const elem_start: u32 = @intCast(store_ptr.const_elements.items.len);
+            try store_ptr.const_elements.appendSlice(store_ptr.allocator, elem_consts);
+            break :blk_agg .{
+                .aggregate = .{
+                    .type_id = field_ty,
+                    .elem_start = elem_start,
+                    .elem_len = @intCast(agg_slice.len),
+                },
+            };
+        },
+        .none_opt => blk_none: {
+            if (unwrapped_f == .bool_ty) break :blk_none .{ .bool_val = false };
+            if (unwrapped_f == .char_ty) break :blk_none .{ .char_val = 0 };
+            if (unwrapped_f == .f32_ty or unwrapped_f == .f64_ty) break :blk_none .{ .float_val = 0.0 };
+            if (unwrapped_f == .str_ty) break :blk_none .{ .str_val = .empty };
+            if (f_node.tag == .primitive) break :blk_none .{ .int_val = 0 };
+            if (f_node.tag == .ref_ty or f_node.tag == .slice_ty or f_node.tag == .soa_slice_ty) {
+                break :blk_none .{
+                    .aggregate = .{
+                        .type_id = field_ty,
+                        .elem_start = 0,
+                        .elem_len = 0,
+                    },
+                };
+            }
+            break :blk_none .{
+                .variant = .{
+                    .type_id = field_ty,
+                    .tag_ordinal = 0,
+                    .payload_const_idx = NONE_U32,
+                },
+            };
+        },
+    };
+}
 
 /// Self-contained pipeline bundle returned by `lowerSourceToHir` for testing and standalone tools.
 pub const HirSourceBundle = struct {

@@ -204,6 +204,10 @@ const CModuleEmitter = struct {
     fmt_type_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Topologically ordered `TypeId`s for synthesized `_cx_fmt_fn_ty_<id>` formatting thunks (`SE-12`).
     ordered_fmt_types: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Pre-indexed `(ty.toU32() << 1) | @intFromBool(is_debug) -> body_idx` map for $O(1)$ `@fmt_write` dispatch.
+    custom_fmt_body_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// `true` when `_cx_fmt_fn_ty_<id>` thunks emit zero-libc tag stubs (freestanding or SDK-less MSVC `.obj`).
+    is_freestanding_fmt_stubs: bool = false,
     /// Deduplicated `MirConst.source_loc` descriptors (`SE-17`) emitted as `_cx_loc_<k>`.
     source_loc_consts: std.ArrayListUnmanaged(mir.SourceLocConst) = .empty,
     /// Map packing `(file_sym, fn_sym, line, col)` into `u128 -> loc_idx`.
@@ -333,6 +337,7 @@ const CModuleEmitter = struct {
         self.ordered_eq_types.deinit(self.allocator);
         self.fmt_type_set.deinit(self.allocator);
         self.ordered_fmt_types.deinit(self.allocator);
+        self.custom_fmt_body_map.deinit(self.allocator);
         self.source_loc_consts.deinit(self.allocator);
         self.source_loc_map.deinit(self.allocator);
         self.def_to_body_idx.deinit(self.allocator);
@@ -7163,6 +7168,13 @@ fn emitFmtHelperDefinition(emitter: *CModuleEmitter, fmt_ty: TypeId) !void {
             "    (void)_out_b; (void)_val_p; (void)_spec_lo; (void)_spec_hi;\n",
         .{fmt_ty.toU32()},
     );
+    if (emitter.is_freestanding_fmt_stubs) {
+        try emitter.print(
+            "    if (_out_b != NULL) _out_b->cap = {d}u;\n}}\n",
+            .{fmt_ty.toU32() + 1},
+        );
+        return;
+    }
 
     if (fmt_ty == .unit_ty) {
         try emitter.writeAll(
@@ -7786,7 +7798,9 @@ fn lowerPlaceC(emitter: *CModuleEmitter, body: *const MirBody, place_id: PlaceId
         (base_decl.mode() == .inout_mode or base_decl.mode() == .set_mode);
     var cur_expr = blk_base: {
         if (emitter.active_coro_body_idx) |coro_b_idx| {
-            if (!(try isZeroSizedType(emitter, base_decl.type_id))) {
+            if (!base_decl.flags().is_static_const_backing and
+                !(try isZeroSizedType(emitter, base_decl.type_id)))
+            {
                 const plan = emitter.async_plan.?.getBodyPlan(coro_b_idx);
                 const frame_off = plan.getLocalOffset(place.base);
                 const base_c = try formatCType(emitter, base_decl.type_id);
@@ -8564,7 +8578,8 @@ fn emitMirBody(emitter: *CModuleEmitter, body_idx: u32, body: *const MirBody) !v
                 try emitter.print("    {s} *_loc_{d} = _arg_{d}; (void)_loc_{d};\n", .{ loc_c, loc_i, loc_i, loc_i });
             }
         } else if (try isZeroSizedType(emitter, loc_decl.type_id)) {
-            try emitter.print("    uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ loc_i, loc_i });
+            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
+            try emitter.print("    {s}uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ storage_pfx, loc_i, loc_i });
         } else if (is_param) {
             const loc_c = try formatCType(emitter, loc_decl.type_id);
             defer emitter.allocator.free(loc_c);
@@ -8578,9 +8593,10 @@ fn emitMirBody(emitter: *CModuleEmitter, body_idx: u32, body: *const MirBody) !v
         } else {
             const loc_c = try formatCType(emitter, loc_decl.type_id);
             defer emitter.allocator.free(loc_c);
+            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
             try emitter.print(
-                "    {s} _loc_{d}; memset(&_loc_{d}, 0, sizeof(_loc_{d})); (void)_loc_{d};\n",
-                .{ loc_c, loc_i, loc_i, loc_i, loc_i },
+                "    {s}{s} _loc_{d}; memset(&_loc_{d}, 0, sizeof(_loc_{d})); (void)_loc_{d};\n",
+                .{ storage_pfx, loc_c, loc_i, loc_i, loc_i, loc_i },
             );
         }
     }
@@ -8762,9 +8778,19 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
         .{body_idx},
     );
 
-    // [1] ZST dummy locals (`non-ZST` locals reside at `_frame + plan.getLocalOffset(loc_i)`):
+    // [1] ZST dummy locals & `'static` slice backing arrays (`non-ZST` frame locals reside at `_frame + off`):
     for (body.locals.items, 0..) |loc_decl, loc_i| {
-        if (!(try isZeroSizedType(emitter, loc_decl.type_id))) continue;
+        if (!(try isZeroSizedType(emitter, loc_decl.type_id))) {
+            if (loc_decl.flags().is_static_const_backing) {
+                const loc_c = try formatCType(emitter, loc_decl.type_id);
+                defer emitter.allocator.free(loc_c);
+                try emitter.print(
+                    "    static {s} _loc_{d}; memset(&_loc_{d}, 0, sizeof(_loc_{d})); (void)_loc_{d};\n",
+                    .{ loc_c, loc_i, loc_i, loc_i, loc_i },
+                );
+            }
+            continue;
+        }
         const is_param = loc_i >= 1 and loc_i <= body.param_count;
         const p_mode = loc_decl.mode();
         if (is_param and (p_mode == .inout_mode or p_mode == .set_mode)) {
@@ -8773,7 +8799,8 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
                 .{ loc_i, loc_i },
             );
         } else {
-            try emitter.print("    uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ loc_i, loc_i });
+            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
+            try emitter.print("    {s}uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ storage_pfx, loc_i, loc_i });
         }
     }
 
@@ -11197,13 +11224,42 @@ fn emitAggregateMakeC(
                     hole_node.tag == .raw_ptr_ty) and
                     !emitter.input.pool.isSliceRefType(hole_ref_ty) and
                     !emitter.input.pool.isDynTraitPointee(hole_ref_ty);
-                const hole_ty = if (is_ptr_arg)
+                var hole_ty = if (is_ptr_arg)
                     emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(hole_node.lhs))
                 else
                     hole_ref_ty;
-                const data_expr = if (is_ptr_arg)
-                    try std.fmt.allocPrint(emitter.allocator, "(const void *)_v_{d}", .{hole_ref_raw})
-                else if (try isZeroSizedType(emitter, hole_ty))
+                const can_peel_const_ref = if (extractConstUsizeFromBody(body, spec_lo_raw)) |slo|
+                    (((slo >> 27) & 0xF) != 9)
+                else
+                    false;
+                var extra_ref_peels: u32 = 0;
+                if (is_ptr_arg and can_peel_const_ref) {
+                    while (extra_ref_peels < 16) : (extra_ref_peels += 1) {
+                        const hn = emitter.input.pool.getNode(hole_ty);
+                        if ((hn.tag == .ref_ty or hn.tag == .mut_ref_ty) and
+                            !emitter.input.pool.isSliceRefType(hole_ty) and
+                            !emitter.input.pool.isDynTraitPointee(hole_ty))
+                        {
+                            hole_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(hn.lhs));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                const data_expr = if (is_ptr_arg) blk_ptr_d: {
+                    var cur_d = try std.fmt.allocPrint(emitter.allocator, "(const void *)_v_{d}", .{hole_ref_raw});
+                    var p_step: u32 = 0;
+                    while (p_step < extra_ref_peels) : (p_step += 1) {
+                        const next_d = try std.fmt.allocPrint(
+                            emitter.allocator,
+                            "(*((const void * const *)({s})))",
+                            .{cur_d},
+                        );
+                        emitter.allocator.free(cur_d);
+                        cur_d = next_d;
+                    }
+                    break :blk_ptr_d cur_d;
+                } else if (try isZeroSizedType(emitter, hole_ty))
                     try emitter.allocator.dupe(u8, "(const void *)((uintptr_t)1u)")
                 else blk_hspill: {
                     try emitter.print("    _fmt_h_{d}_{d} = _v_{d};\n", .{ dst_raw, hole_j, hole_ref_raw });
@@ -12787,55 +12843,64 @@ fn emitSoaVecEnsureCapC(
     );
 }
 
-/// Finds a 3-parameter `Display.fmt` (`is_debug == false`) or `Debug.fmt_debug` (`is_debug == true`) body for `ty`.
-fn lookupCustomFmtBodyIndexC(emitter: *const CModuleEmitter, ty: TypeId, is_debug: bool) ?u32 {
-    const target_method = if (is_debug) "fmt_debug" else "fmt";
-    const ty_node = emitter.input.pool.getNode(ty);
-    if (ty_node.tag == .struct_ty or ty_node.tag == .enum_ty or ty_node.tag == .union_ty or ty_node.tag == .distinct_ty) {
-        const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
-        if (!sym_idx.isNone() and sym_idx.asInt() < emitter.input.sym_table.symbols.items.len) {
-            const nom_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
-            if (!nom_sym.target_scope.isNone()) {
-                for (emitter.input.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
-                    const mem_sym = emitter.input.sym_table.getSymbol(mem_idx).*;
-                    if (mem_sym.kind == .fn_sym and std.mem.eql(u8, mem_sym.name_text, target_method)) {
-                        if (is_debug and mem_sym.is_derived) continue;
-                        if (resolveBodyIndex(emitter, mem_sym.def_id, mem_idx)) |found_b| {
-                            if (is_debug and emitter.input.bodies[found_b].is_derived) continue;
-                            if (emitter.input.bodies[found_b].param_count == 3) return found_b;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    const dot_suffix = if (is_debug) ".fmt_debug" else ".fmt";
+/// Pre-indexes all 3-parameter `Display.fmt` and non-derived `Debug.fmt_debug` bodies in $O(|bodies|)$.
+fn populateCustomFmtBodyMapC(emitter: *CModuleEmitter) !void {
     for (emitter.input.bodies, 0..) |*cand_b, b_idx| {
-        if (is_debug and cand_b.is_derived) continue;
         if (cand_b.param_count != 3 or cand_b.locals.items.len < 4) continue;
         const fn_name = emitter.input.interner.get(cand_b.name);
         const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_i|
             fn_name[0..dollar_i]
         else
             fn_name;
-        const owner_matches = !cand_b.sast_owner_symbol.isNone() and
-            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len and
-            std.mem.eql(u8, emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text, target_method);
-        if (!owner_matches and
-            !std.mem.eql(u8, base_fn_name, target_method) and
-            !std.mem.endsWith(u8, base_fn_name, dot_suffix))
-        {
-            continue;
-        }
+        const owner_name = if (!cand_b.sast_owner_symbol.isNone() and
+            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len)
+            emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text
+        else
+            "";
+        const is_disp = std.mem.eql(u8, owner_name, "fmt") or
+            std.mem.eql(u8, base_fn_name, "fmt") or
+            std.mem.endsWith(u8, base_fn_name, ".fmt");
+        const is_dbg = !cand_b.is_derived and (std.mem.eql(u8, owner_name, "fmt_debug") or
+            std.mem.eql(u8, base_fn_name, "fmt_debug") or
+            std.mem.endsWith(u8, base_fn_name, ".fmt_debug"));
+        if (!is_disp and !is_dbg) continue;
+
         const p1_ty = emitter.input.pool.unwrapUnderlyingType(cand_b.locals.items[1].type_id);
         const p1_node = emitter.input.pool.getNode(p1_ty);
         const recv_ty = if (p1_node.tag == .ref_ty or p1_node.tag == .mut_ref_ty or p1_node.tag == .raw_ptr_ty)
             emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(p1_node.lhs))
         else
             p1_ty;
-        if (recv_ty == ty) return @intCast(b_idx);
+        const key: u64 = (@as(u64, recv_ty.toU32()) << 1) | @intFromBool(is_dbg);
+        const gop = try emitter.custom_fmt_body_map.getOrPut(emitter.allocator, key);
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(b_idx);
     }
-    return null;
+    for (emitter.ordered_fmt_types.items) |fmt_ty| {
+        const ty_node = emitter.input.pool.getNode(fmt_ty);
+        if (ty_node.tag != .struct_ty and ty_node.tag != .enum_ty and
+            ty_node.tag != .union_ty and ty_node.tag != .distinct_ty)
+        {
+            continue;
+        }
+        const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+        if (sym_idx.isNone() or sym_idx.asInt() >= emitter.input.sym_table.symbols.items.len) continue;
+        const nom_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
+        if (nom_sym.target_scope.isNone()) continue;
+        for (emitter.input.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+            const mem_sym = emitter.input.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .fn_sym) continue;
+            const is_disp = std.mem.eql(u8, mem_sym.name_text, "fmt");
+            const is_dbg = std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived;
+            if (!is_disp and !is_dbg) continue;
+            if (resolveBodyIndex(emitter, mem_sym.def_id, mem_idx)) |found_b| {
+                if (is_dbg and emitter.input.bodies[found_b].is_derived) continue;
+                if (emitter.input.bodies[found_b].param_count == 3) {
+                    const key: u64 = (@as(u64, fmt_ty.toU32()) << 1) | @intFromBool(is_dbg);
+                    try emitter.custom_fmt_body_map.put(emitter.allocator, key, found_b);
+                }
+            }
+        }
+    }
 }
 
 /// Emits streaming `@fmt_write(out, fmt_args) -> unit!FmtError` in C99.
@@ -12916,111 +12981,162 @@ fn emitFmtWriteOpC(
         },
     );
 
-    if (!emitter.cfg.target.isFreestanding()) {
-        if (std.mem.indexOfScalar(TypeId, emitter.ordered_fmt_types.items, .fmt_args_ty) != null) {
+    if (emitter.fmt_type_set.contains(TypeId.fmt_args_ty.toU32())) {
+        try emitter.print(
+            "                if (!_handled_{d} && (_fa_{d}.spec.width_or_none == 0xFFFFu) && " ++
+                "(_fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) && (_fdep_{d} + 1u < 8u)) {{\n" ++
+                "                    _fdep_{d} += 1u;\n" ++
+                "                    memcpy(&_fstk_{d}[_fdep_{d}], _fa_{d}.data, sizeof(cx_fmt_args_t));\n" ++
+                "                    _pstk_{d}[_fdep_{d}] = 0u;\n" ++
+                "                    continue;\n" ++
+                "                }}\n",
+            .{
+                tmp_id, tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(), tmp_id,
+                tmp_id, tmp_id, tmp_id, tmp_id,                     tmp_id,
+                tmp_id,
+            },
+        );
+    }
+    for (emitter.ordered_fmt_types.items) |cand_ty| {
+        var peeled_ty = cand_ty;
+        var peel_depth: u32 = 0;
+        while (peel_depth < 16) {
+            const pn = emitter.input.pool.getNode(peeled_ty);
+            if ((pn.tag == .ref_ty or pn.tag == .mut_ref_ty) and
+                !emitter.input.pool.isSliceRefType(peeled_ty) and
+                !emitter.input.pool.isDynTraitPointee(peeled_ty))
+            {
+                peeled_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(pn.lhs));
+                peel_depth += 1;
+            } else {
+                break;
+            }
+        }
+        if (peel_depth > 0 and peeled_ty == .fmt_args_ty) {
             try emitter.print(
-                "                if (!_handled_{d} && (_fa_{d}.spec.width_or_none == 0xFFFFu) && " ++
+                "                if (!_handled_{d} && _vb_{d} != 9u && (_fa_{d}.spec.width_or_none == 0xFFFFu) && " ++
                     "(_fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) && (_fdep_{d} + 1u < 8u)) {{\n" ++
-                    "                    _fdep_{d} += 1u;\n" ++
-                    "                    memcpy(&_fstk_{d}[_fdep_{d}], _fa_{d}.data, sizeof(cx_fmt_args_t));\n" ++
+                    "                    const void *_fdp = _fa_{d}.data;\n",
+                .{
+                    tmp_id, tmp_id, tmp_id, tmp_id, cand_ty.toU32(), tmp_id, tmp_id,
+                },
+            );
+            for (0..peel_depth) |_| {
+                try emitter.writeAll("                    memcpy(&_fdp, _fdp, sizeof(_fdp));\n");
+            }
+            try emitter.print(
+                "                    _fdep_{d} += 1u;\n" ++
+                    "                    memcpy(&_fstk_{d}[_fdep_{d}], _fdp, sizeof(cx_fmt_args_t));\n" ++
                     "                    _pstk_{d}[_fdep_{d}] = 0u;\n" ++
                     "                    continue;\n" ++
                     "                }}\n",
-                .{
-                    tmp_id, tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(), tmp_id,
-                    tmp_id, tmp_id, tmp_id, tmp_id,                     tmp_id,
-                    tmp_id,
-                },
+                .{ tmp_id, tmp_id, tmp_id, tmp_id, tmp_id },
             );
+            continue;
         }
-        for (emitter.ordered_fmt_types.items) |cand_ty| {
-            const disp_b = lookupCustomFmtBodyIndexC(emitter, cand_ty, false);
-            const dbg_b = lookupCustomFmtBodyIndexC(emitter, cand_ty, true);
-            if (disp_b == null and dbg_b == null) continue;
+        const disp_b = emitter.custom_fmt_body_map.get((@as(u64, peeled_ty.toU32()) << 1) | 0);
+        const dbg_b = emitter.custom_fmt_body_map.get((@as(u64, peeled_ty.toU32()) << 1) | 1);
+        if (disp_b == null and dbg_b == null) continue;
+        if (peel_depth > 0) {
             try emitter.print(
-                "                if (!_handled_{d} && _fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) {{\n",
-                .{ tmp_id, tmp_id, cand_ty.toU32() },
+                "                if (!_handled_{d} && _vb_{d} != 9u && _fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) {{\n" ++
+                    "                    const void *_fdp = _fa_{d}.data;\n",
+                .{ tmp_id, tmp_id, tmp_id, cand_ty.toU32(), tmp_id },
             );
-            if (disp_b) |db_idx| {
-                const db_body = &emitter.input.bodies[db_idx];
-                const p1_ty = emitter.input.pool.unwrapUnderlyingType(db_body.locals.items[1].type_id);
-                const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
-                const is_ptr_self = db_body.locals.items[1].mode() == .inout_mode or
-                    ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
-                        !emitter.input.pool.isSliceRefType(p1_ty) and
-                        !emitter.input.pool.isDynTraitPointee(p1_ty));
-                const p2_ty = emitter.input.pool.unwrapUnderlyingType(db_body.locals.items[2].type_id);
-                const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
-                const out_arg_pfx: []const u8 = if (db_body.locals.items[2].mode() == .inout_mode and
-                    (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
-                    !emitter.input.pool.isSliceRefType(p2_ty) and
-                    !emitter.input.pool.isDynTraitPointee(p2_ty))
-                    "&"
-                else
-                    "";
-                const cand_c = try formatCType(emitter, cand_ty);
-                defer emitter.allocator.free(cand_c);
-                try emitter.print("                    if (_vb_{d} != 1u && _de_{d} == 0u) {{\n", .{ tmp_id, tmp_id });
-                if (is_ptr_self) {
-                    try emitter.print(
-                        "                        _v_{d} = {s}(({s} *)_fa_{d}.data, {s}_v_{d}, _fa_{d}.spec);\n",
-                        .{ dst_raw, emitter.body_c_names.items[db_idx], cand_c, tmp_id, out_arg_pfx, args[0], tmp_id },
-                    );
-                } else {
-                    try emitter.print(
-                        "                        {s} _self_v; memcpy(&_self_v, _fa_{d}.data, sizeof(_self_v));\n" ++
-                            "                        _v_{d} = {s}(_self_v, {s}_v_{d}, _fa_{d}.spec);\n",
-                        .{ cand_c, tmp_id, dst_raw, emitter.body_c_names.items[db_idx], out_arg_pfx, args[0], tmp_id },
-                    );
-                }
-                try emitter.print(
-                    "                        _handled_{d} = 1;\n" ++
-                        "                        if (({s}) != 0u) goto _fw_done_{d};\n" ++
-                        "                    }}\n",
-                    .{ tmp_id, discr_expr, tmp_id },
-                );
+            for (0..peel_depth) |_| {
+                try emitter.writeAll("                    memcpy(&_fdp, _fdp, sizeof(_fdp));\n");
             }
-            if (dbg_b) |gb_idx| {
-                const gb_body = &emitter.input.bodies[gb_idx];
-                const p1_ty = emitter.input.pool.unwrapUnderlyingType(gb_body.locals.items[1].type_id);
-                const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
-                const is_ptr_self = gb_body.locals.items[1].mode() == .inout_mode or
-                    ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
-                        !emitter.input.pool.isSliceRefType(p1_ty) and
-                        !emitter.input.pool.isDynTraitPointee(p1_ty));
-                const p2_ty = emitter.input.pool.unwrapUnderlyingType(gb_body.locals.items[2].type_id);
-                const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
-                const out_arg_pfx: []const u8 = if (gb_body.locals.items[2].mode() == .inout_mode and
-                    (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
-                    !emitter.input.pool.isSliceRefType(p2_ty) and
-                    !emitter.input.pool.isDynTraitPointee(p2_ty))
-                    "&"
-                else
-                    "";
-                const cand_c = try formatCType(emitter, cand_ty);
-                defer emitter.allocator.free(cand_c);
-                try emitter.print("                    if (!_handled_{d} && (_vb_{d} == 1u || _de_{d} != 0u)) {{\n", .{ tmp_id, tmp_id, tmp_id });
-                if (is_ptr_self) {
-                    try emitter.print(
-                        "                        _v_{d} = {s}(({s} *)_fa_{d}.data, {s}_v_{d}, _fa_{d}.spec);\n",
-                        .{ dst_raw, emitter.body_c_names.items[gb_idx], cand_c, tmp_id, out_arg_pfx, args[0], tmp_id },
-                    );
-                } else {
-                    try emitter.print(
-                        "                        {s} _self_v; memcpy(&_self_v, _fa_{d}.data, sizeof(_self_v));\n" ++
-                            "                        _v_{d} = {s}(_self_v, {s}_v_{d}, _fa_{d}.spec);\n",
-                        .{ cand_c, tmp_id, dst_raw, emitter.body_c_names.items[gb_idx], out_arg_pfx, args[0], tmp_id },
-                    );
-                }
-                try emitter.print(
-                    "                        _handled_{d} = 1;\n" ++
-                        "                        if (({s}) != 0u) goto _fw_done_{d};\n" ++
-                        "                    }}\n",
-                    .{ tmp_id, discr_expr, tmp_id },
-                );
-            }
-            try emitter.writeAll("                }\n");
+        } else {
+            try emitter.print(
+                "                if (!_handled_{d} && _fa_{d}.fmt_fn == _cx_fmt_fn_ty_{d}) {{\n" ++
+                    "                    const void *_fdp = _fa_{d}.data;\n",
+                .{ tmp_id, tmp_id, cand_ty.toU32(), tmp_id },
+            );
         }
+        if (disp_b) |db_idx| {
+            const db_body = &emitter.input.bodies[db_idx];
+            const p1_ty = emitter.input.pool.unwrapUnderlyingType(db_body.locals.items[1].type_id);
+            const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
+            const is_ptr_self = db_body.locals.items[1].mode() == .inout_mode or
+                ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
+                    !emitter.input.pool.isSliceRefType(p1_ty) and
+                    !emitter.input.pool.isDynTraitPointee(p1_ty));
+            const p2_ty = emitter.input.pool.unwrapUnderlyingType(db_body.locals.items[2].type_id);
+            const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
+            const out_arg_pfx: []const u8 = if (db_body.locals.items[2].mode() == .inout_mode and
+                (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
+                !emitter.input.pool.isSliceRefType(p2_ty) and
+                !emitter.input.pool.isDynTraitPointee(p2_ty))
+                "&"
+            else
+                "";
+            const cand_c = try formatCType(emitter, peeled_ty);
+            defer emitter.allocator.free(cand_c);
+            try emitter.print("                    if (_vb_{d} != 1u && _de_{d} == 0u) {{\n", .{ tmp_id, tmp_id });
+            if (is_ptr_self) {
+                try emitter.print(
+                    "                        _v_{d} = {s}(({s} *)_fdp, {s}_v_{d}, _fa_{d}.spec);\n",
+                    .{ dst_raw, emitter.body_c_names.items[db_idx], cand_c, out_arg_pfx, args[0], tmp_id },
+                );
+            } else {
+                try emitter.print(
+                    "                        {s} _self_v; memcpy(&_self_v, _fdp, sizeof(_self_v));\n" ++
+                        "                        _v_{d} = {s}(_self_v, {s}_v_{d}, _fa_{d}.spec);\n",
+                    .{ cand_c, dst_raw, emitter.body_c_names.items[db_idx], out_arg_pfx, args[0], tmp_id },
+                );
+            }
+            try emitter.print(
+                "                        _handled_{d} = 1;\n" ++
+                    "                        if (({s}) != 0u) goto _fw_done_{d};\n" ++
+                    "                    }}\n",
+                .{ tmp_id, discr_expr, tmp_id },
+            );
+        }
+        if (dbg_b) |gb_idx| {
+            const gb_body = &emitter.input.bodies[gb_idx];
+            const p1_ty = emitter.input.pool.unwrapUnderlyingType(gb_body.locals.items[1].type_id);
+            const p1_tag = emitter.input.pool.getNode(p1_ty).tag;
+            const is_ptr_self = gb_body.locals.items[1].mode() == .inout_mode or
+                ((p1_tag == .ref_ty or p1_tag == .mut_ref_ty or p1_tag == .raw_ptr_ty) and
+                    !emitter.input.pool.isSliceRefType(p1_ty) and
+                    !emitter.input.pool.isDynTraitPointee(p1_ty));
+            const p2_ty = emitter.input.pool.unwrapUnderlyingType(gb_body.locals.items[2].type_id);
+            const p2_tag = emitter.input.pool.getNode(p2_ty).tag;
+            const out_arg_pfx: []const u8 = if (gb_body.locals.items[2].mode() == .inout_mode and
+                (p2_tag == .ref_ty or p2_tag == .mut_ref_ty or p2_tag == .raw_ptr_ty) and
+                !emitter.input.pool.isSliceRefType(p2_ty) and
+                !emitter.input.pool.isDynTraitPointee(p2_ty))
+                "&"
+            else
+                "";
+            const cand_c = try formatCType(emitter, peeled_ty);
+            defer emitter.allocator.free(cand_c);
+            try emitter.print(
+                "                    if (!_handled_{d} && (_vb_{d} == 1u || _de_{d} != 0u)) {{\n",
+                .{ tmp_id, tmp_id, tmp_id },
+            );
+            if (is_ptr_self) {
+                try emitter.print(
+                    "                        _v_{d} = {s}(({s} *)_fdp, {s}_v_{d}, _fa_{d}.spec);\n",
+                    .{ dst_raw, emitter.body_c_names.items[gb_idx], cand_c, out_arg_pfx, args[0], tmp_id },
+                );
+            } else {
+                try emitter.print(
+                    "                        {s} _self_v; memcpy(&_self_v, _fdp, sizeof(_self_v));\n" ++
+                        "                        _v_{d} = {s}(_self_v, {s}_v_{d}, _fa_{d}.spec);\n",
+                    .{ cand_c, dst_raw, emitter.body_c_names.items[gb_idx], out_arg_pfx, args[0], tmp_id },
+                );
+            }
+            try emitter.print(
+                "                        _handled_{d} = 1;\n" ++
+                    "                        if (({s}) != 0u) goto _fw_done_{d};\n" ++
+                    "                    }}\n",
+                .{ tmp_id, discr_expr, tmp_id },
+            );
+        }
+        try emitter.writeAll("                }\n");
+    }
+    if (!emitter.cfg.target.isFreestanding()) {
         try emitter.print(
             "                if (!_handled_{d} && _fa_{d}.fmt_fn != NULL) {{\n" ++
                 "                    _cx_rt_buf_t _hb_{d} = {{ NULL, 0u, 0u }};\n" ++
@@ -16112,11 +16228,12 @@ pub fn emitModule(
     indexModuleEntities(&emitter) catch |err| {
         return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.BackendFailure;
     };
+    populateCustomFmtBodyMapC(&emitter) catch |err| {
+        return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.BackendFailure;
+    };
     const is_sdkless_msvc_obj = cfg.target.os == .windows and cfg.target.abi == .msvc and
         (input.artifact_kind == .object_file or input.artifact_kind == .static_library);
-    if (cfg.target.isFreestanding() or is_sdkless_msvc_obj) {
-        emitter.ordered_fmt_types.clearRetainingCapacity();
-    }
+    emitter.is_freestanding_fmt_stubs = cfg.target.isFreestanding() or is_sdkless_msvc_obj;
     emitTypeDeclarations(&emitter) catch |err| {
         return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.BackendFailure;
     };

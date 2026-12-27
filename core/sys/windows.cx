@@ -26,7 +26,7 @@ pub struct Win32SystemTime {
     pub year: u16 = 0,
     /| Month number (`1..=12`, or `0` when DST transitions are disabled).
     pub month: u16 = 0,
-    /| Day of week (`0` = Sunday .. `6` = Saturday).
+    /| Day of week (`0` = Sunday – `6` = Saturday).
     pub day_of_week: u16 = 0,
     /| Day of month (`1..=31`, or occurrence index `1..=5` when `year == 0`).
     pub day: u16 = 0,

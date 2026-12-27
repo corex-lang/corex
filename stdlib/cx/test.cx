@@ -3052,10 +3052,8 @@ pub fn run_unit_test(
     let leaked_sys: bool = was_off and after.live_system_blocks > before.live_system_blocks;
     let leaked_slab: bool = was_off and after.live_arena_slabs > before.live_arena_slabs;
     if leaked_sys or leaked_slab {
-        let delta_sys_u64: u64 = after.live_system_blocks -| before.live_system_blocks;
-        let delta_slab_u64: u64 = after.live_arena_slabs -| before.live_arena_slabs;
-        let delta_sys = delta_sys_u64 as| usize;
-        let delta_slab = delta_slab_u64 as| usize;
+        let delta_sys = (after.live_system_blocks -| before.live_system_blocks) as| usize;
+        let delta_slab = (after.live_arena_slabs -| before.live_arena_slabs) as| usize;
         if not has_reactor and not has_cleared_active_test_with_prior_evt() {
             let leak_msg = String.fmt(
                 f"memory leak: {plural(delta_sys, "System block")}, {plural(delta_slab, "Arena slab")}",
@@ -3319,12 +3317,15 @@ pub fn run_unit_test_fallible[E](
         record_runner_outcome(false, false);
         return false;
     }
-    if was_off
-        and (
-            after.live_system_blocks > before.live_system_blocks
-                or after.live_arena_slabs > before.live_arena_slabs
-        ) {
+    let leaked_sys: bool = was_off and after.live_system_blocks > before.live_system_blocks;
+    let leaked_slab: bool = was_off and after.live_arena_slabs > before.live_arena_slabs;
+    if leaked_sys or leaked_slab {
+        let delta_sys = (after.live_system_blocks -| before.live_system_blocks) as| usize;
+        let delta_slab = (after.live_arena_slabs -| before.live_arena_slabs) as| usize;
         if not has_reactor and not has_cleared_active_test_with_prior_evt() {
+            let leak_msg = String.fmt(
+                f"memory leak: {plural(delta_sys, "System block")}, {plural(delta_slab, "Arena slab")}",
+            );
             emit_test_fail_ipc_frame(
                 name,
                 false,
@@ -3333,7 +3334,7 @@ pub fn run_unit_test_fallible[E](
                 "<cli>",
                 1_u32,
                 1_u32,
-                "memory leak detected after test",
+                leak_msg.as_str(),
                 false,
                 "",
                 "",
@@ -3341,7 +3342,9 @@ pub fn run_unit_test_fallible[E](
             );
             _ = has_cleared_active_test_with_prior_evt();
         }
-        eprintln(f"  {glyphs.FAIL} {name} (memory leak detected after test)");
+        eprintln(
+            f"  {glyphs.FAIL} {name} (memory leak: {plural(delta_sys, "System block")}, {plural(delta_slab, "Arena slab")})",
+        );
         record_runner_outcome(false, false);
         return false;
     }

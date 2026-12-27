@@ -4680,6 +4680,8 @@ fn enqueueDropGlueGenericWorkItems(
 fn enqueueFmtGlueGenericWorkItems(
     allocator: std.mem.Allocator,
     raw_fmt_ty: TypeId,
+    need_display: bool,
+    need_debug: bool,
     caller_idx: usize,
     depth: u32,
     type_depth: u32,
@@ -4689,12 +4691,30 @@ fn enqueueFmtGlueGenericWorkItems(
     seen_fmt_types: ?*std.AutoHashMapUnmanaged(u32, void),
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
 ) anyerror!void {
-    if (type_depth >= 16) return;
-    const ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    if ((!need_display and !need_debug) or type_depth >= 16) return;
+    var ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    var peel_steps: u32 = 0;
+    while (peel_steps < 16 and !ty.isError() and !ty.isPrimitiveOrSentinel()) : (peel_steps += 1) {
+        const pnode = pool.getNode(ty);
+        if (pnode.tag == .ref_ty or pnode.tag == .mut_ref_ty or pnode.tag == .raw_ptr_ty) {
+            ty = pool.unwrapUnderlyingType(TypeId.fromInt(pnode.lhs));
+        } else {
+            break;
+        }
+    }
     if (ty.isError() or ty.isPrimitiveOrSentinel() or hasGenericVarsInType(pool, ty)) return;
+    var active_display = need_display;
+    var active_debug = need_debug;
     if (seen_fmt_types) |seen_map| {
-        const gop = try seen_map.getOrPut(allocator, ty.toU32());
-        if (gop.found_existing) return;
+        if (active_display) {
+            const gop_disp = try seen_map.getOrPut(allocator, (ty.toU32() << 1) | 0);
+            if (gop_disp.found_existing) active_display = false;
+        }
+        if (active_debug) {
+            const gop_dbg = try seen_map.getOrPut(allocator, (ty.toU32() << 1) | 1);
+            if (gop_dbg.found_existing) active_debug = false;
+        }
+        if (!active_display and !active_debug) return;
     }
     const node = pool.getNode(ty);
     switch (node.tag) {
@@ -4710,6 +4730,8 @@ fn enqueueFmtGlueGenericWorkItems(
             try enqueueFmtGlueGenericWorkItems(
                 allocator,
                 TypeId.fromInt(node.lhs),
+                active_display,
+                active_debug,
                 caller_idx,
                 depth,
                 type_depth + 1,
@@ -4724,6 +4746,8 @@ fn enqueueFmtGlueGenericWorkItems(
             try enqueueFmtGlueGenericWorkItems(
                 allocator,
                 TypeId.fromInt(node.lhs),
+                active_display,
+                active_debug,
                 caller_idx,
                 depth,
                 type_depth + 1,
@@ -4736,6 +4760,8 @@ fn enqueueFmtGlueGenericWorkItems(
             try enqueueFmtGlueGenericWorkItems(
                 allocator,
                 TypeId.fromInt(node.rhs),
+                active_display,
+                active_debug,
                 caller_idx,
                 depth,
                 type_depth + 1,
@@ -4751,6 +4777,8 @@ fn enqueueFmtGlueGenericWorkItems(
                 try enqueueFmtGlueGenericWorkItems(
                     allocator,
                     TypeId.fromInt(elem_raw),
+                    active_display,
+                    active_debug,
                     caller_idx,
                     depth,
                     type_depth + 1,
@@ -4771,8 +4799,8 @@ fn enqueueFmtGlueGenericWorkItems(
                 for (sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
                     const mem_sym = sym_table.getSymbol(mem_idx).*;
                     if (mem_sym.kind == .fn_sym and
-                        (std.mem.eql(u8, mem_sym.name_text, "fmt") or
-                            (std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived)))
+                        ((active_display and std.mem.eql(u8, mem_sym.name_text, "fmt")) or
+                            (active_debug and std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived)))
                     {
                         if (tmpl_map.lookup(mem_sym.def_id, mem_idx, sym_table)) |tmpl_idx| {
                             try worklist.append(allocator, .{
@@ -4793,6 +4821,8 @@ fn enqueueFmtGlueGenericWorkItems(
                     try enqueueFmtGlueGenericWorkItems(
                         allocator,
                         subst.lookupExisting(pool, mem_sym.type_id),
+                        active_display,
+                        active_debug,
                         caller_idx,
                         depth,
                         type_depth + 1,
@@ -4808,6 +4838,8 @@ fn enqueueFmtGlueGenericWorkItems(
                     try enqueueFmtGlueGenericWorkItems(
                         allocator,
                         subst.lookupExisting(pool, mem_sym.type_id),
+                        active_display,
+                        active_debug,
                         caller_idx,
                         depth,
                         type_depth + 1,
@@ -4864,9 +4896,30 @@ fn enqueueBodyGenericWorkItems(
                                 const hole_count: usize = (words.len - 1 - piece_count) / 3;
                                 for (0..hole_count) |hole_j| {
                                     const hole_ref_vid = MirValueId.fromInt(words[1 + piece_count + hole_j * 3]);
+                                    const spec_lo_vid = MirValueId.fromInt(words[1 + piece_count + hole_j * 3 + 1]);
+                                    var need_display = true;
+                                    var need_debug = true;
+                                    const spec_lo_inst = body.getInst(spec_lo_vid);
+                                    if (spec_lo_inst.op == .const_scalar and
+                                        spec_lo_inst.operands.lhs < body.consts.items.len)
+                                    {
+                                        if (constToI128(body.consts.items[spec_lo_inst.operands.lhs])) |raw_slo| {
+                                            const slo: u32 = @truncate(@as(u128, @bitCast(raw_slo)));
+                                            const raw_verb: u4 = @intCast((slo >> 27) & 0xF);
+                                            const is_debug_eq = ((slo >> 31) & 0x1) != 0;
+                                            const eff_verb: u4 = if (raw_verb == 0 and is_debug_eq) 1 else raw_verb;
+                                            if (eff_verb == 1 or is_debug_eq) {
+                                                need_display = false;
+                                            } else if (eff_verb == 0) {
+                                                need_debug = false;
+                                            }
+                                        }
+                                    }
                                     try enqueueFmtGlueGenericWorkItems(
                                         allocator,
                                         body.getInst(hole_ref_vid).type_id,
+                                        need_display,
+                                        need_debug,
                                         caller_idx,
                                         depth,
                                         0,
@@ -5990,6 +6043,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
     db: *query_db.CompilerDb,
     raw_fmt_ty: TypeId,
     type_depth: u32,
+    seen_types: *std.AutoHashMapUnmanaged(u32, void),
     templates: *std.ArrayListUnmanaged(MirBody),
     tmpl_map: *BodyDefMap,
     concrete_map: *const BodyDefMap,
@@ -5998,8 +6052,18 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
     config: MirOptConfig,
 ) !void {
     if (type_depth >= 16) return;
-    const ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    var ty = pool.unwrapUnderlyingType(raw_fmt_ty);
+    var peel_steps: u32 = 0;
+    while (peel_steps < 16 and !ty.isError() and !ty.isPrimitiveOrSentinel()) : (peel_steps += 1) {
+        const pnode = pool.getNode(ty);
+        if (pnode.tag == .ref_ty or pnode.tag == .mut_ref_ty or pnode.tag == .raw_ptr_ty) {
+            ty = pool.unwrapUnderlyingType(TypeId.fromInt(pnode.lhs));
+        } else {
+            break;
+        }
+    }
     if (ty.isError() or ty.isPrimitiveOrSentinel() or hasGenericVarsInType(pool, ty)) return;
+    if ((try seen_types.getOrPut(allocator, ty.toU32())).found_existing) return;
     const node = pool.getNode(ty);
     switch (node.tag) {
         .ref_ty,
@@ -6016,6 +6080,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                 db,
                 TypeId.fromInt(node.lhs),
                 type_depth + 1,
+                seen_types,
                 templates,
                 tmpl_map,
                 concrete_map,
@@ -6030,6 +6095,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                 db,
                 TypeId.fromInt(node.lhs),
                 type_depth + 1,
+                seen_types,
                 templates,
                 tmpl_map,
                 concrete_map,
@@ -6042,6 +6108,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                 db,
                 TypeId.fromInt(node.rhs),
                 type_depth + 1,
+                seen_types,
                 templates,
                 tmpl_map,
                 concrete_map,
@@ -6057,6 +6124,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                     db,
                     TypeId.fromInt(elem_raw),
                     type_depth + 1,
+                    seen_types,
                     templates,
                     tmpl_map,
                     concrete_map,
@@ -6112,6 +6180,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                         db,
                         subst.lookupExisting(pool, mem_sym.type_id),
                         type_depth + 1,
+                        seen_types,
                         templates,
                         tmpl_map,
                         concrete_map,
@@ -6127,6 +6196,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                         db,
                         subst.lookupExisting(pool, mem_sym.type_id),
                         type_depth + 1,
+                        seen_types,
                         templates,
                         tmpl_map,
                         concrete_map,
@@ -6161,6 +6231,8 @@ fn ensureCrossDefCalleesLoadedInD5(
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
     depth: u32,
 ) !void {
+    var seen_fmt_load_types: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen_fmt_load_types.deinit(allocator);
     for (0..caller_body.insts.len) |inst_i| {
         const inst = caller_body.insts.get(inst_i);
         if (inst.op != .aggregate_make) continue;
@@ -6185,6 +6257,7 @@ fn ensureCrossDefCalleesLoadedInD5(
                 db,
                 caller_body.getInst(hole_ref_vid).type_id,
                 0,
+                &seen_fmt_load_types,
                 templates,
                 tmpl_map,
                 concrete_map,

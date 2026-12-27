@@ -523,6 +523,8 @@ const LlvmModuleEmitter = struct {
     fmt_type_list: std.ArrayListUnmanaged(TypeId) = .empty,
     /// Membership set of `fmt_type_list`.
     fmt_type_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Pre-indexed `(ty.toU32() << 1) | @intFromBool(is_debug) -> body_idx` map for $O(1)$ `@fmt_write` dispatch.
+    custom_fmt_body_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Deduplication set of already-declared external C/WASI symbol names.
     declared_externs: std.StringHashMapUnmanaged(void) = .empty,
     /// Owned symbol name strings backing `declared_externs`.
@@ -629,6 +631,7 @@ const LlvmModuleEmitter = struct {
         self.source_loc_map.deinit(self.allocator);
         self.fmt_type_list.deinit(self.allocator);
         self.fmt_type_set.deinit(self.allocator);
+        self.custom_fmt_body_map.deinit(self.allocator);
         self.declared_externs.deinit(self.allocator);
         for (self.owned_declared_externs.items) |ext_s| self.allocator.free(ext_s);
         self.owned_declared_externs.deinit(self.allocator);
@@ -1429,7 +1432,9 @@ fn registerFmtTypeRecursive(emitter: *LlvmModuleEmitter, raw_ty: TypeId, depth: 
     if (ty.isError()) return;
     if ((try emitter.fmt_type_set.getOrPut(emitter.allocator, ty.toU32())).found_existing) return;
 
-    emitter.has_fmt_rt_helpers = true;
+    if (!emitter.cfg.target.isFreestanding()) {
+        emitter.has_fmt_rt_helpers = true;
+    }
     try collectCompositeType(emitter, ty, 0);
     if (!ty.isPrimitiveOrSentinel() and !isBuiltInRuntimeTypeLlvm(emitter.input.pool, ty)) {
         const node = emitter.input.pool.getNode(ty);
@@ -10316,6 +10321,23 @@ fn emitDropHelpersAndClosureThunks(emitter: *LlvmModuleEmitter) !void {
         for (emitter.fmt_type_list.items) |fmt_ty| {
             try emitFmtHelperForType(emitter, fmt_ty);
         }
+    } else if (emitter.fmt_type_list.items.len > 0) {
+        for (emitter.fmt_type_list.items) |raw_fmt_ty| {
+            const fmt_ty = try unwrapTransparentType(emitter, raw_fmt_ty);
+            try emitter.print(
+                "define internal void @_cx_fmt_ty_{d}(ptr %_out_b, ptr %_val_p, i32 %_spec_lo, i32 %_spec_hi) {s} {{\n" ++
+                    "entry:\n" ++
+                    "  %_nz = icmp ne ptr %_out_b, null\n" ++
+                    "  br i1 %_nz, label %_tag, label %_ret\n" ++
+                    "_tag:\n" ++
+                    "  %_cp = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %_out_b, i32 0, i32 2\n" ++
+                    "  store i64 {d}, ptr %_cp, align 8\n" ++
+                    "  br label %_ret\n" ++
+                    "_ret:\n" ++
+                    "  ret void\n}}\n\n",
+                .{ fmt_ty.toU32(), fn_attrs, @as(u64, fmt_ty.toU32()) + 1 },
+            );
+        }
     }
 }
 
@@ -16256,13 +16278,42 @@ fn emitAggregateMakeLlvm(
                         href_node.tag == .raw_ptr_ty) and
                         !emitter.input.pool.isSliceRefType(href_ty) and
                         !emitter.input.pool.isDynTraitPointee(href_ty);
-                    const hval_ty = try unwrapTransparentType(
+                    var hval_ty = try unwrapTransparentType(
                         emitter,
                         if (is_ptr_arg) TypeId.fromInt(href_node.lhs) else href_ty,
                     );
-                    const data_ptr_s = if (is_ptr_arg)
-                        try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{href_raw})
-                    else spill: {
+                    const can_peel_const_ref = if (extractConstU64FromMirBody(body, spec_lo_raw)) |slo|
+                        (((slo >> 27) & 0xF) != 9)
+                    else
+                        false;
+                    var extra_ref_peels: u32 = 0;
+                    if (is_ptr_arg and can_peel_const_ref) {
+                        while (extra_ref_peels < 16) : (extra_ref_peels += 1) {
+                            const hn = emitter.input.pool.getNode(hval_ty);
+                            if ((hn.tag == .ref_ty or hn.tag == .mut_ref_ty) and
+                                !emitter.input.pool.isSliceRefType(hval_ty) and
+                                !emitter.input.pool.isDynTraitPointee(hval_ty))
+                            {
+                                hval_ty = try unwrapTransparentType(emitter, TypeId.fromInt(hn.lhs));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    const data_ptr_s = if (is_ptr_arg) blk_ptr_s: {
+                        var cur_ptr_s = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{href_raw});
+                        var p_step: u32 = 0;
+                        while (p_step < extra_ref_peels) : (p_step += 1) {
+                            const peel_tmp = state.nextTmp();
+                            try state.print(
+                                "  %_faa_pr_{d} = load ptr, ptr {s}, align 1\n",
+                                .{ peel_tmp, cur_ptr_s },
+                            );
+                            emitter.allocator.free(cur_ptr_s);
+                            cur_ptr_s = try std.fmt.allocPrint(emitter.allocator, "%_faa_pr_{d}", .{peel_tmp});
+                        }
+                        break :blk_ptr_s cur_ptr_s;
+                    } else spill: {
                         const h_lay = try emitter.resolver.resolveType(hval_ty);
                         const h_slot = try state.allocEntryBytes(@max(h_lay.size_bytes, 1), h_lay.alignBytes());
                         if (!(try isZeroSizedType(emitter, hval_ty))) {
@@ -20205,55 +20256,65 @@ fn emitSoaVecEnsureCapLlvm(
     return std.fmt.allocPrint(emitter.allocator, "%_seg_ok1_{d}", .{tmp_id});
 }
 
-/// Finds a 3-parameter `Display.fmt` (`is_debug == false`) or `Debug.fmt_debug` (`is_debug == true`) body in LLVM.
-fn lookupCustomFmtBodyIndexLlvm(emitter: *const LlvmModuleEmitter, ty: TypeId, is_debug: bool) ?u32 {
-    const target_method = if (is_debug) "fmt_debug" else "fmt";
-    const ty_node = emitter.input.pool.getNode(ty);
-    if (ty_node.tag == .struct_ty or ty_node.tag == .enum_ty or ty_node.tag == .union_ty or ty_node.tag == .distinct_ty) {
-        const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
-        if (!sym_idx.isNone() and sym_idx.asInt() < emitter.input.sym_table.symbols.items.len) {
-            const nom_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
-            if (!nom_sym.target_scope.isNone()) {
-                for (emitter.input.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
-                    const mem_sym = emitter.input.sym_table.getSymbol(mem_idx).*;
-                    if (mem_sym.kind == .fn_sym and std.mem.eql(u8, mem_sym.name_text, target_method)) {
-                        if (is_debug and mem_sym.is_derived) continue;
-                        if (resolveBodyIndex(emitter, mem_sym.def_id, mem_idx)) |found_b| {
-                            if (is_debug and emitter.input.bodies[found_b].is_derived) continue;
-                            if (emitter.input.bodies[found_b].param_count == 3) return found_b;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    const dot_suffix = if (is_debug) ".fmt_debug" else ".fmt";
+/// Pre-indexes all 3-parameter `Display.fmt` and non-derived `Debug.fmt_debug` bodies in $O(|bodies|)$.
+fn populateCustomFmtBodyMapLlvm(emitter: *LlvmModuleEmitter) !void {
     for (emitter.input.bodies, 0..) |*cand_b, b_idx| {
-        if (is_debug and cand_b.is_derived) continue;
         if (cand_b.param_count != 3 or cand_b.locals.items.len < 4) continue;
         const fn_name = emitter.input.interner.get(cand_b.name);
         const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_i|
             fn_name[0..dollar_i]
         else
             fn_name;
-        const owner_matches = !cand_b.sast_owner_symbol.isNone() and
-            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len and
-            std.mem.eql(u8, emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text, target_method);
-        if (!owner_matches and
-            !std.mem.eql(u8, base_fn_name, target_method) and
-            !std.mem.endsWith(u8, base_fn_name, dot_suffix))
+        const owner_name = if (!cand_b.sast_owner_symbol.isNone() and
+            cand_b.sast_owner_symbol.asInt() < emitter.input.sym_table.symbols.items.len)
+            emitter.input.sym_table.getSymbol(cand_b.sast_owner_symbol).name_text
+        else
+            "";
+        const is_disp = std.mem.eql(u8, owner_name, "fmt") or
+            std.mem.eql(u8, base_fn_name, "fmt") or
+            std.mem.endsWith(u8, base_fn_name, ".fmt");
+        const is_dbg = !cand_b.is_derived and (std.mem.eql(u8, owner_name, "fmt_debug") or
+            std.mem.eql(u8, base_fn_name, "fmt_debug") or
+            std.mem.endsWith(u8, base_fn_name, ".fmt_debug"));
+        if (!is_disp and !is_dbg) continue;
+
+        const p1_ty = try unwrapTransparentType(emitter, cand_b.locals.items[1].type_id);
+        const p1_node = emitter.input.pool.getNode(p1_ty);
+        const recv_ty = if (p1_node.tag == .ref_ty or p1_node.tag == .mut_ref_ty or p1_node.tag == .raw_ptr_ty)
+            try unwrapTransparentType(emitter, TypeId.fromInt(p1_node.lhs))
+        else
+            p1_ty;
+        const key: u64 = (@as(u64, recv_ty.toU32()) << 1) | @intFromBool(is_dbg);
+        const gop = try emitter.custom_fmt_body_map.getOrPut(emitter.allocator, key);
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(b_idx);
+    }
+    for (emitter.fmt_type_list.items) |raw_fmt_ty| {
+        const fmt_ty = try unwrapTransparentType(emitter, raw_fmt_ty);
+        const ty_node = emitter.input.pool.getNode(fmt_ty);
+        if (ty_node.tag != .struct_ty and ty_node.tag != .enum_ty and
+            ty_node.tag != .union_ty and ty_node.tag != .distinct_ty)
         {
             continue;
         }
-        const p1_ty = emitter.input.pool.unwrapUnderlyingType(cand_b.locals.items[1].type_id);
-        const p1_node = emitter.input.pool.getNode(p1_ty);
-        const recv_ty = if (p1_node.tag == .ref_ty or p1_node.tag == .mut_ref_ty or p1_node.tag == .raw_ptr_ty)
-            emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(p1_node.lhs))
-        else
-            p1_ty;
-        if (recv_ty == ty) return @intCast(b_idx);
+        const sym_idx = SymbolIndex.fromInt(ty_node.rhs);
+        if (sym_idx.isNone() or sym_idx.asInt() >= emitter.input.sym_table.symbols.items.len) continue;
+        const nom_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
+        if (nom_sym.target_scope.isNone()) continue;
+        for (emitter.input.sym_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+            const mem_sym = emitter.input.sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .fn_sym) continue;
+            const is_disp = std.mem.eql(u8, mem_sym.name_text, "fmt");
+            const is_dbg = std.mem.eql(u8, mem_sym.name_text, "fmt_debug") and !mem_sym.is_derived;
+            if (!is_disp and !is_dbg) continue;
+            if (resolveBodyIndex(emitter, mem_sym.def_id, mem_idx)) |found_b| {
+                if (is_dbg and emitter.input.bodies[found_b].is_derived) continue;
+                if (emitter.input.bodies[found_b].param_count == 3) {
+                    const key: u64 = (@as(u64, fmt_ty.toU32()) << 1) | @intFromBool(is_dbg);
+                    try emitter.custom_fmt_body_map.put(emitter.allocator, key, found_b);
+                }
+            }
+        }
     }
-    return null;
 }
 
 /// Invokes `FmtWriter.write_fn(ctx, &chunk_slice)` with exact CoreX ABI (`swiftcc` + `swifterror` / `wasm_mvp`).
@@ -20769,29 +20830,92 @@ fn emitFmtWriteOpLlvm(
             const asv_ssa = try std.fmt.allocPrint(emitter.allocator, "%_fwo_asv_{d}", .{tmp_id});
             defer emitter.allocator.free(asv_ssa);
 
-            if (!emitter.cfg.target.isFreestanding()) {
-                if (std.mem.indexOfScalar(TypeId, emitter.fmt_type_list.items, .fmt_args_ty) != null) {
+            if (emitter.fmt_type_set.contains(TypeId.fmt_args_ty.toU32())) {
+                try state.print(
+                    "  %_fwo_mfa_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
+                        "  %_fwo_nwd_{d} = icmp eq i16 %_fwo_sw_{d}, -1\n" ++
+                        "  %_fwo_dlt_{d} = icmp ult i32 %_fwo_dep_{d}, 7\n" ++
+                        "  %_fwo_fc1_{d} = and i1 %_fwo_mfa_{d}, %_fwo_nwd_{d}\n" ++
+                        "  %_fwo_fok_{d} = and i1 %_fwo_fc1_{d}, %_fwo_dlt_{d}\n" ++
+                        "  br i1 %_fwo_fok_{d}, label %_fwo_fpu_{d}, label %_fwo_fnx_{d}\n" ++
+                        "_fwo_fpu_{d}:\n",
+                    .{
+                        tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(),
+                        tmp_id, tmp_id, tmp_id,
+                        tmp_id, tmp_id, tmp_id,
+                        tmp_id, tmp_id, tmp_id,
+                        tmp_id, tmp_id, tmp_id,
+                        tmp_id, tmp_id,
+                    },
+                );
+                try state.print(
+                    "  %_fwo_pdep_{d} = add i32 %_fwo_dep_{d}, 1\n" ++
+                        "  %_fwo_pfep_{d} = getelementptr inbounds {{ ptr, {s}, ptr, {s} }}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
+                        "  %_fwo_nfa_{d} = load {{ ptr, {s}, ptr, {s} }}, ptr %_fwo_ad_{d}, align 1\n" ++
+                        "  store {{ ptr, {s}, ptr, {s} }} %_fwo_nfa_{d}, ptr %_fwo_pfep_{d}, align {d}\n" ++
+                        "  %_fwo_piep_{d} = getelementptr inbounds {s}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
+                        "  store {s} 0, ptr %_fwo_piep_{d}, align {d}\n" ++
+                        "  store i32 %_fwo_pdep_{d}, ptr {s}, align 4\n" ++
+                        "  br label %_fwo_lp_{d}\n" ++
+                        "_fwo_fnx_{d}:\n",
+                    .{
+                        tmp_id,    tmp_id,    tmp_id,  ptr_int,   ptr_int,
+                        fstk_slot, tmp_id,    tmp_id,  ptr_int,   ptr_int,
+                        tmp_id,    ptr_int,   ptr_int, tmp_id,    tmp_id,
+                        ptr_bytes, tmp_id,    ptr_int, pstk_slot, tmp_id,
+                        ptr_int,   tmp_id,    ptr_bytes, tmp_id,  dep_slot,
+                        tmp_id,    tmp_id,
+                    },
+                );
+                state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_fnx_{d}", .{tmp_id}));
+            }
+            for (emitter.fmt_type_list.items) |raw_cand_ty| {
+                const cand_ty = try unwrapTransparentType(emitter, raw_cand_ty);
+                var peeled_ty = cand_ty;
+                var peel_depth: u32 = 0;
+                while (peel_depth < 16) {
+                    const pn = emitter.input.pool.getNode(peeled_ty);
+                    if ((pn.tag == .ref_ty or pn.tag == .mut_ref_ty) and
+                        !emitter.input.pool.isSliceRefType(peeled_ty) and
+                        !emitter.input.pool.isDynTraitPointee(peeled_ty))
+                    {
+                        peeled_ty = try unwrapTransparentType(emitter, TypeId.fromInt(pn.lhs));
+                        peel_depth += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (peel_depth > 0 and peeled_ty == .fmt_args_ty) {
+                    const fa_id = state.nextTmp();
                     try state.print(
                         "  %_fwo_mfa_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
+                            "  %_fwo_np9_{d} = icmp ne i32 %_fwo_vb_{d}, 9\n" ++
                             "  %_fwo_nwd_{d} = icmp eq i16 %_fwo_sw_{d}, -1\n" ++
                             "  %_fwo_dlt_{d} = icmp ult i32 %_fwo_dep_{d}, 7\n" ++
-                            "  %_fwo_fc1_{d} = and i1 %_fwo_mfa_{d}, %_fwo_nwd_{d}\n" ++
+                            "  %_fwo_fc0_{d} = and i1 %_fwo_mfa_{d}, %_fwo_np9_{d}\n" ++
+                            "  %_fwo_fc1_{d} = and i1 %_fwo_fc0_{d}, %_fwo_nwd_{d}\n" ++
                             "  %_fwo_fok_{d} = and i1 %_fwo_fc1_{d}, %_fwo_dlt_{d}\n" ++
                             "  br i1 %_fwo_fok_{d}, label %_fwo_fpu_{d}, label %_fwo_fnx_{d}\n" ++
                             "_fwo_fpu_{d}:\n",
                         .{
-                            tmp_id, tmp_id, TypeId.fmt_args_ty.toU32(),
-                            tmp_id, tmp_id, tmp_id,
-                            tmp_id, tmp_id, tmp_id,
-                            tmp_id, tmp_id, tmp_id,
-                            tmp_id, tmp_id, tmp_id,
-                            tmp_id, tmp_id,
+                            fa_id, tmp_id, cand_ty.toU32(), fa_id, tmp_id, fa_id, tmp_id,
+                            fa_id, tmp_id, fa_id,           fa_id, fa_id,  fa_id, fa_id,
+                            fa_id, fa_id,  fa_id,           fa_id, fa_id,  fa_id, fa_id,
+                            fa_id,
                         },
                     );
+                    var fa_dp = try emitter.allocator.dupe(u8, ad_ssa);
+                    defer emitter.allocator.free(fa_dp);
+                    for (0..peel_depth) |_| {
+                        const pt_id = state.nextTmp();
+                        try state.print("  %_fwo_fdp_{d} = load ptr, ptr {s}, align 1\n", .{ pt_id, fa_dp });
+                        emitter.allocator.free(fa_dp);
+                        fa_dp = try std.fmt.allocPrint(emitter.allocator, "%_fwo_fdp_{d}", .{pt_id});
+                    }
                     try state.print(
                         "  %_fwo_pdep_{d} = add i32 %_fwo_dep_{d}, 1\n" ++
                             "  %_fwo_pfep_{d} = getelementptr inbounds {{ ptr, {s}, ptr, {s} }}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
-                            "  %_fwo_nfa_{d} = load {{ ptr, {s}, ptr, {s} }}, ptr %_fwo_ad_{d}, align 1\n" ++
+                            "  %_fwo_nfa_{d} = load {{ ptr, {s}, ptr, {s} }}, ptr {s}, align 1\n" ++
                             "  store {{ ptr, {s}, ptr, {s} }} %_fwo_nfa_{d}, ptr %_fwo_pfep_{d}, align {d}\n" ++
                             "  %_fwo_piep_{d} = getelementptr inbounds {s}, ptr {s}, i32 %_fwo_pdep_{d}\n" ++
                             "  store {s} 0, ptr %_fwo_piep_{d}, align {d}\n" ++
@@ -20799,24 +20923,43 @@ fn emitFmtWriteOpLlvm(
                             "  br label %_fwo_lp_{d}\n" ++
                             "_fwo_fnx_{d}:\n",
                         .{
-                            tmp_id,    tmp_id,    tmp_id,  ptr_int,   ptr_int,
-                            fstk_slot, tmp_id,    tmp_id,  ptr_int,   ptr_int,
-                            tmp_id,    ptr_int,   ptr_int, tmp_id,    tmp_id,
-                            ptr_bytes, tmp_id,    ptr_int, pstk_slot, tmp_id,
-                            ptr_int,   tmp_id,    ptr_bytes, tmp_id,  dep_slot,
-                            tmp_id,    tmp_id,
+                            fa_id,     tmp_id,    fa_id,   ptr_int,   ptr_int,
+                            fstk_slot, fa_id,     fa_id,   ptr_int,   ptr_int,
+                            fa_dp,     ptr_int,   ptr_int, fa_id,     fa_id,
+                            ptr_bytes, fa_id,     ptr_int, pstk_slot, fa_id,
+                            ptr_int,   fa_id,     ptr_bytes, fa_id,   dep_slot,
+                            tmp_id,    fa_id,
                         },
                     );
-                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_fnx_{d}", .{tmp_id}));
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_fnx_{d}", .{fa_id}));
+                    continue;
                 }
-                for (emitter.fmt_type_list.items) |raw_cand_ty| {
-                    const cand_ty = try unwrapTransparentType(emitter, raw_cand_ty);
-                    const disp_b = lookupCustomFmtBodyIndexLlvm(emitter, cand_ty, false);
-                    const dbg_b = lookupCustomFmtBodyIndexLlvm(emitter, cand_ty, true);
-                    if (disp_b == null and dbg_b == null) continue;
+                const disp_b = emitter.custom_fmt_body_map.get((@as(u64, peeled_ty.toU32()) << 1) | 0);
+                const dbg_b = emitter.custom_fmt_body_map.get((@as(u64, peeled_ty.toU32()) << 1) | 1);
+                if (disp_b == null and dbg_b == null) continue;
 
-                    if (disp_b) |db_idx| {
-                        const ct_id = state.nextTmp();
+                if (disp_b) |db_idx| {
+                    const ct_id = state.nextTmp();
+                    if (peel_depth > 0) {
+                        try state.print(
+                            "  %_fwo_mfn_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
+                                "  %_fwo_np9_{d} = icmp ne i32 %_fwo_vb_{d}, 9\n" ++
+                                "  %_fwo_v0_{d} = icmp ne i32 %_fwo_vb_{d}, 1\n" ++
+                                "  %_fwo_d0_{d} = icmp eq i32 %_fwo_de_{d}, 0\n" ++
+                                "  %_fwo_c0_{d} = and i1 %_fwo_mfn_{d}, %_fwo_np9_{d}\n" ++
+                                "  %_fwo_c1_{d} = and i1 %_fwo_c0_{d}, %_fwo_v0_{d}\n" ++
+                                "  %_fwo_cd_{d} = and i1 %_fwo_c1_{d}, %_fwo_d0_{d}\n" ++
+                                "  br i1 %_fwo_cd_{d}, label %_fwo_cd_do_{d}, label %_fwo_cd_nx_{d}\n" ++
+                                "_fwo_cd_do_{d}:\n",
+                            .{
+                                ct_id,  tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
+                                ct_id,  tmp_id, ct_id,           tmp_id, ct_id,
+                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id,  ct_id,
+                            },
+                        );
+                    } else {
                         try state.print(
                             "  %_fwo_mfn_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
                                 "  %_fwo_v0_{d} = icmp ne i32 %_fwo_vb_{d}, 1\n" ++
@@ -20834,26 +20977,55 @@ fn emitFmtWriteOpLlvm(
                                 ct_id,  ct_id,
                             },
                         );
-                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cd_do_{d}", .{ct_id}));
-                        try emitInvokeCustomFmtBodyLlvm(
-                            emitter,
-                            state,
-                            db_idx,
-                            cand_ty,
-                            ad_ssa,
-                            w_ptr_s,
-                            asv_ssa,
-                            res_slot,
-                            res_ty,
-                            res_align,
-                            done_lbl,
-                            next_lbl,
-                        );
-                        try state.print("_fwo_cd_nx_{d}:\n", .{ct_id});
-                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cd_nx_{d}", .{ct_id}));
                     }
-                    if (dbg_b) |gb_idx| {
-                        const ct_id = state.nextTmp();
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cd_do_{d}", .{ct_id}));
+                    var eff_ad_ssa = try emitter.allocator.dupe(u8, ad_ssa);
+                    defer emitter.allocator.free(eff_ad_ssa);
+                    for (0..peel_depth) |_| {
+                        const pt_id = state.nextTmp();
+                        try state.print("  %_fwo_cdp_{d} = load ptr, ptr {s}, align 1\n", .{ pt_id, eff_ad_ssa });
+                        emitter.allocator.free(eff_ad_ssa);
+                        eff_ad_ssa = try std.fmt.allocPrint(emitter.allocator, "%_fwo_cdp_{d}", .{pt_id});
+                    }
+                    try emitInvokeCustomFmtBodyLlvm(
+                        emitter,
+                        state,
+                        db_idx,
+                        peeled_ty,
+                        eff_ad_ssa,
+                        w_ptr_s,
+                        asv_ssa,
+                        res_slot,
+                        res_ty,
+                        res_align,
+                        done_lbl,
+                        next_lbl,
+                    );
+                    try state.print("_fwo_cd_nx_{d}:\n", .{ct_id});
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cd_nx_{d}", .{ct_id}));
+                }
+                if (dbg_b) |gb_idx| {
+                    const ct_id = state.nextTmp();
+                    if (peel_depth > 0) {
+                        try state.print(
+                            "  %_fwo_mfn_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
+                                "  %_fwo_np9_{d} = icmp ne i32 %_fwo_vb_{d}, 9\n" ++
+                                "  %_fwo_v1_{d} = icmp eq i32 %_fwo_vb_{d}, 1\n" ++
+                                "  %_fwo_d1_{d} = icmp ne i32 %_fwo_de_{d}, 0\n" ++
+                                "  %_fwo_isd_{d} = or i1 %_fwo_v1_{d}, %_fwo_d1_{d}\n" ++
+                                "  %_fwo_c0_{d} = and i1 %_fwo_mfn_{d}, %_fwo_np9_{d}\n" ++
+                                "  %_fwo_cg_{d} = and i1 %_fwo_c0_{d}, %_fwo_isd_{d}\n" ++
+                                "  br i1 %_fwo_cg_{d}, label %_fwo_cg_do_{d}, label %_fwo_cg_nx_{d}\n" ++
+                                "_fwo_cg_do_{d}:\n",
+                            .{
+                                ct_id,  tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
+                                ct_id,  tmp_id, ct_id,           tmp_id, ct_id,
+                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id,  ct_id,
+                            },
+                        );
+                    } else {
                         try state.print(
                             "  %_fwo_mfn_{d} = icmp eq ptr %_fwo_afn_{d}, @_cx_fmt_ty_{d}\n" ++
                                 "  %_fwo_v1_{d} = icmp eq i32 %_fwo_vb_{d}, 1\n" ++
@@ -20871,26 +21043,36 @@ fn emitFmtWriteOpLlvm(
                                 ct_id,  ct_id,
                             },
                         );
-                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cg_do_{d}", .{ct_id}));
-                        try emitInvokeCustomFmtBodyLlvm(
-                            emitter,
-                            state,
-                            gb_idx,
-                            cand_ty,
-                            ad_ssa,
-                            w_ptr_s,
-                            asv_ssa,
-                            res_slot,
-                            res_ty,
-                            res_align,
-                            done_lbl,
-                            next_lbl,
-                        );
-                        try state.print("_fwo_cg_nx_{d}:\n", .{ct_id});
-                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cg_nx_{d}", .{ct_id}));
                     }
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cg_do_{d}", .{ct_id}));
+                    var eff_ad_ssa = try emitter.allocator.dupe(u8, ad_ssa);
+                    defer emitter.allocator.free(eff_ad_ssa);
+                    for (0..peel_depth) |_| {
+                        const pt_id = state.nextTmp();
+                        try state.print("  %_fwo_gdp_{d} = load ptr, ptr {s}, align 1\n", .{ pt_id, eff_ad_ssa });
+                        emitter.allocator.free(eff_ad_ssa);
+                        eff_ad_ssa = try std.fmt.allocPrint(emitter.allocator, "%_fwo_gdp_{d}", .{pt_id});
+                    }
+                    try emitInvokeCustomFmtBodyLlvm(
+                        emitter,
+                        state,
+                        gb_idx,
+                        peeled_ty,
+                        eff_ad_ssa,
+                        w_ptr_s,
+                        asv_ssa,
+                        res_slot,
+                        res_ty,
+                        res_align,
+                        done_lbl,
+                        next_lbl,
+                    );
+                    try state.print("_fwo_cg_nx_{d}:\n", .{ct_id});
+                    state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_fwo_cg_nx_{d}", .{ct_id}));
                 }
+            }
 
+            if (!emitter.cfg.target.isFreestanding()) {
                 // Fallback: format into `{ ptr, i64, i64 }` scratch buffer via `%_fwo_afn` and stream:
                 const hb_slot = try state.allocEntryBytes(24, 8);
                 defer emitter.allocator.free(hb_slot);
@@ -24021,7 +24203,12 @@ fn resolveSourceTokenCoords(
 /// Initializes `!DICompileUnit` (`emissionKind: LineTablesOnly`, DWARF v5) when `vfs_source_map` is set.
 fn ensureDwarfCompileUnit(emitter: *LlvmModuleEmitter) !void {
     if (emitter.di_cu_md != 0 or emitter.input.vfs_source_map == null) return;
-    if (emitter.cfg.is_release_mode and emitter.cfg.target.isFreestanding()) return;
+    if (emitter.cfg.is_release_mode and
+        emitter.cfg.target.isFreestanding() and
+        emitter.input.artifact_kind == .executable)
+    {
+        return;
+    }
     if (emitter.di_empty_tuple_md == 0) {
         emitter.di_empty_tuple_md = try emitter.addMetadataNode("!{}");
     }
@@ -25901,6 +26088,19 @@ fn emitMirBody(emitter: *LlvmModuleEmitter, body_idx: u32, body: *const MirBody)
         defer emitter.allocator.free(mem_ty);
         const eff_align = @max(lay.alignBytes(), 8);
         state.local_aligns[loc_i] = eff_align;
+        if (loc_decl.flags().is_static_const_backing) {
+            const synth_id = emitter.next_synth_id;
+            emitter.next_synth_id += 1;
+            const global_line = try std.fmt.allocPrint(
+                emitter.allocator,
+                "@_cx_scb_{d} = internal global {s} zeroinitializer, align {d}\n",
+                .{ synth_id, mem_ty, eff_align },
+            );
+            defer emitter.allocator.free(global_line);
+            try emitter.synth_globals.appendSlice(emitter.allocator, global_line);
+            state.local_ptrs[loc_i] = try std.fmt.allocPrint(emitter.allocator, "@_cx_scb_{d}", .{synth_id});
+            continue;
+        }
         const alloca_line = try std.fmt.allocPrint(
             emitter.allocator,
             "  %_loc_{d} = alloca {s}, align {d}\n",
@@ -26336,6 +26536,23 @@ fn emitAsyncCoroPollBodyLlvm(emitter: *LlvmModuleEmitter, body_idx: u32, body: *
         const lay = try emitter.resolver.resolveType(loc_decl.type_id);
         state.local_aligns[loc_i] = lay.alignBytes();
         if (is_zst) continue;
+        if (loc_decl.flags().is_static_const_backing) {
+            const mem_ty = try formatLlvmMemoryType(emitter, loc_decl.type_id);
+            defer emitter.allocator.free(mem_ty);
+            const eff_align = @max(lay.alignBytes(), 8);
+            state.local_aligns[loc_i] = eff_align;
+            const synth_id = emitter.next_synth_id;
+            emitter.next_synth_id += 1;
+            const global_line = try std.fmt.allocPrint(
+                emitter.allocator,
+                "@_cx_scb_{d} = internal global {s} zeroinitializer, align {d}\n",
+                .{ synth_id, mem_ty, eff_align },
+            );
+            defer emitter.allocator.free(global_line);
+            try emitter.synth_globals.appendSlice(emitter.allocator, global_line);
+            state.local_ptrs[loc_i] = try std.fmt.allocPrint(emitter.allocator, "@_cx_scb_{d}", .{synth_id});
+            continue;
+        }
 
         const frame_off = plan.getLocalOffset(@intCast(loc_i));
         const is_param = loc_i >= 1 and loc_i <= body.param_count;
@@ -27866,6 +28083,9 @@ pub fn emitModule(
     }
 
     indexModuleEntities(&emitter) catch |err| {
+        return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.BackendFailure;
+    };
+    populateCustomFmtBodyMapLlvm(&emitter) catch |err| {
         return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.BackendFailure;
     };
     emitCompositeTypeDeclarations(&emitter) catch |err| {

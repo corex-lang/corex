@@ -4,15 +4,6 @@
 /# and sparkline glyph constants (`AGENTS.md` §5, `STD-04` §1.1).
 
 // --------------------------------------- CONSTS ----------------------------------------
-/| Eight-step horizontal fractional block bar glyphs (`1/8` through `8/8` full block).
-pub const BLOCK_EIGHTHS: [str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
-
-/| Ten-frame monochrome Braille spinner sequence (`80 ms` cadence in `ThrobberGuard`).
-pub const BRAILLE_FRAMES: [str; 10] = [
-    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧",
-    "⠇", "⠏",
-];
-
 /| Monochrome bullet separator and note marker (`U+2022`).
 pub const BULLET: str = "•";
 
@@ -40,8 +31,11 @@ pub const ELLIPSIS_V: str = "⋮";
 /| Monochrome ballot-cross failure badge (`U+2717`).
 pub const FAIL: str = "✗";
 
-/| Canonical ten-frame Braille throbber sequence (`FRAMES_STANDARD`).
-pub const FRAMES_STANDARD: [str; 10] = BRAILLE_FRAMES;
+/| Canonical ten-frame monochrome Braille throbber sequence (`80 ms` cadence in `ThrobberGuard`).
+pub const FRAMES_STANDARD: [str; 10] = [
+    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧",
+    "⠇", "⠏",
+];
 
 /| Sixteen-frame monochrome Braille windmill throbber sequence (`FRAMES_WINDMILL`).
 pub const FRAMES_WINDMILL: [str; 16] = [

@@ -4,7 +4,7 @@
 //! `build/stage0/` and the standard `zig-out/bin/` prefix per `.agents/skills/build/SKILL.md`.
 //!
 //! Provides `zig build`, `zig build run`, `zig build test-fast` (fast `ReleaseSafe` inner-loop unit/drift
-//! runner), `zig build test` (full end-of-phase unit + 17-fuzzer gate), `zig build bench-quick`, and
+//! runner), `zig build test` (full end-of-phase unit + 18-fuzzer gate), `zig build bench-quick`, and
 //! `zig build bench` (executing `phase0_bench` through `phase10_bench`).
 
 const std = @import("std");
@@ -592,7 +592,7 @@ pub fn build(builder: *std.Build) void {
     });
     const test_fast_step = builder.step(
         "test-fast",
-        "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 17 heavy fuzzers)",
+        "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 18 heavy fuzzers)",
     );
     if (test_file_opt == null and test_filter_opt != null) {
         const fast_root_unit_tests = builder.addTest(.{

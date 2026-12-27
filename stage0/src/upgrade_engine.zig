@@ -1477,7 +1477,7 @@ const COREX_DOC_FENCE_LANG_SET = std.StaticStringMap(void).initComptime(.{
     .{ "cx", {} },
 });
 
-/// Canonical 55-file `core/` + `stdlib/cx/` disk relative paths for `Phase 11.4e` (`1 File == 1 Module`).
+/// Canonical `core/` and `stdlib/cx/` disk relative paths (`1 File == 1 Module`).
 const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
     "core/lib.cx",
     "core/async.cx",

@@ -1,9 +1,9 @@
 //! Repository-Wide Drift Guards (`tests/drift/drift_guard_test.zig`)
 //!
 //! Enforces zero colored emojis across the entire repository, 100% parity between `router.zig`
-//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4c IR/VM/
-//! SAST/ABI/Async/Pkg/DocAst struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-33` seams, enum contiguity, and
-//! diagnostic coverage, plus `< 150` column line length and 90-char dividers in `.zig`/`.cx` files.
+//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4e IR/VM/
+//! SAST/ABI/Async/Pkg/DocAst struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-33`/`STD-08` seams, enum
+//! contiguity, and diagnostic coverage, plus `<= 150` column line length and 90-char dividers in `.zig`/`.cx`.
 //!
 //! Prevents code/documentation drift and stylistic regressions automatically during `zig build test`.
 
@@ -383,7 +383,7 @@ fn walkDirectoryZeroRetiredHubFiles(
     }
 }
 
-/// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 53-module `CompilerDb`.
+/// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 55-module `CompilerDb`.
 var has_verified_phase114d_gate4_in_shared_db: bool = false;
 
 /// Splits a Markdown table row on unescaped `|` delimiters (preserving `\|` inside inline code spans).

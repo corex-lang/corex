@@ -46,7 +46,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`check_audit.zig` / `symbol_resolver.zig` skipped-test CST token-reference bitset).
 -   **Real Call-Site Evidence:**
-    -   Affects every `.cx` module combining production exports with inline `SE-16` `test` / `bench` blocks (`39` `stdlib/cx/**/*.cx` modules and all upcoming `Phase 12` `compiler/*.cx` modules).
+    -   Affects every `.cx` module combining production exports with inline `SE-16` `test` / `bench` blocks (`41` `stdlib/cx/**/*.cx` modules and all upcoming `Phase 12` `compiler/*.cx` modules).
 
 ### `SW-029` – Inline `@cfg` Conditional `type` & `const` Selection (`pub type T = if @cfg(…) => A else B;`)
 
@@ -95,7 +95,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure inherent methods in `core/primitives.cx` / `stdlib/cx/str.cx`, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
-    -   `62` raw ASCII range checks + `3` duplicate `ascii_to_lower` / `eq_ignore_ascii_case` helpers across `stdlib/cx/http.cx:462-520`, `stdlib/cx/net.cx:620-710`, `stdlib/cx/cli.cx:1410-1465`, `stdlib/cx/serde/json.cx:380-430`, and `stdlib/cx/serde/toml.cx:512-610`.
+    -   `374` raw ASCII byte-range endpoints + `7` private `ascii_to_lower` / `is_ascii_lt` / `is_ascii_eq_ignore_case` helpers across `stdlib/cx/serde/json.cx` (`73`: `1898-2305`), `stdlib/cx/cli.cx` (`62`: `1514-1605`), `stdlib/cx/serde/toml.cx` (`59`: `4406-4420`), `stdlib/cx/time.cx` (`52`: `732-1155`), `stdlib/cx/ansi.cx` (`44`: `472-479`), `stdlib/cx/net.cx` (`38`: `838-850`), `stdlib/cx/http.cx` (`36`: `484-496`), and `stdlib/cx/color.cx` (`10`).
 
 ### `SW-031` – Top-Level `@compile_assert(cond, "msg");` Item Without `comptime { … }` Wrapper
 
@@ -118,7 +118,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`Parser.parseTopLevelItem` `@compile_assert` dispatch to `AstTag.comptime_decl` / static assertion).
 -   **Real Call-Site Evidence:**
-    -   `15` module-level `comptime { @compile_assert(…); }` blocks across `stdlib/cx/mem.cx`, `stdlib/cx/async.cx`, `stdlib/cx/http.cx`, `stdlib/cx/cli.cx`, `stdlib/cx/bench.cx`, `stdlib/cx/serde.cx`, `stdlib/cx/serde/json.cx`, and `stdlib/cx/serde/toml.cx`.
+    -   `17` module-level `comptime { @compile_assert(…); }` blocks (plus `4` function-scoped blocks) across `stdlib/cx/mem.cx:2921`, `stdlib/cx/async.cx:482`, `stdlib/cx/io.cx:5013`, `stdlib/cx/http.cx:381`, `stdlib/cx/color.cx:1253`, `stdlib/cx/ansi.cx:4735`, `stdlib/cx/cli.cx:8296`, `stdlib/cx/time.cx:3966`, `stdlib/cx/test.cx:296`, `stdlib/cx/bench.cx:1938`, `stdlib/cx/serde.cx:159, 238, 314`, `stdlib/cx/serde/json.cx:82, 140`, and `stdlib/cx/serde/toml.cx:108, 193`.
 
 ### `SW-032` – Inherent `checked_add` / `checked_sub` / `checked_mul` (`: Self?`) and `div_ceil` on Integer Primitives
 
@@ -279,7 +279,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` inherent method resolution fallback coercing `[T; N]` receiver to `&[T]` / `&mut [T]`).
 -   **Real Call-Site Evidence:**
-    -   Surfaced in `stdlib/cx/test.cx:272, 1144, 1204` (`HEX_DIGITS_LOWER: [u8; 16]` hex encoder under `--sast-strict` `W0314`) and fixed-array lookup tables across `stdlib/cx/`.
+    -   `5` private `[T; N] → &[T]` forwarding wrappers (`read_b`, `read_ascii_byte`, `read_byte_opt`, `subslice_bytes`) + `154` call sites across `stdlib/cx/time.cx:553, 561, 584` (`82` call sites), `stdlib/cx/ansi.cx:458` (`68` call sites), and `stdlib/cx/cli.cx:755` (`4` call sites), alongside `stdlib/cx/test.cx:272, 1144, 1204` (`HEX_DIGITS_LOWER: [u8; 16]`).
 
 ### `SW-042` – Explicit Scoped Early-Drop Helper `mem.drop[T](value: own T, /)` in `core/mem` & `cx/mem`
 
@@ -375,7 +375,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure inherent `str` methods checking `start <= end <= self.len()` and `(byte as i8) >= -0x40_i8` UTF-8 lead/ASCII boundaries in $O(1)$, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
-    -   `3` private `@str_from_utf8_unchecked` sub-slice helpers + `55` call sites across `stdlib/cx/cli.cx:760-769, 1084-1092`, `stdlib/cx/time.cx:590-600`, and `stdlib/cx/ansi.cx` (`UAX #29` truncation/wrapping).
+    -   `3` private `@str_from_utf8_unchecked` sub-slice helpers (`subslice_str` in `stdlib/cx/cli.cx:760-769`, `subslice_utf8_safe` in `stdlib/cx/ansi.cx:1786-1807`, and `ascii_subslice_as_str` in `stdlib/cx/time.cx:589-600`) with `43` direct call sites across `cli.cx` (`30`), `ansi.cx` (`9`), and `time.cx` (`4`), plus `10` raw `@str_from_utf8_unchecked` slice reconstructions in `cli.cx:2370, 2399, 3442, 6116, 6134, 6253` and `ansi.cx:857, 1225, 3667, 3880`.
 
 ### `SW-046` – `ComptimeStrBuilder.push_utf8(bytes: &[u8], /): bool` for Stack Byte-Buffer → `.rodata` `str` Assembly
 
@@ -400,7 +400,40 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`2` `comptime` helper methods on `ComptimeStrBuilder` in `stdlib/cx/meta.cx`).
 -   **Real Call-Site Evidence:**
-    -   `4` byte-by-byte `push_char` loops across `stdlib/cx/ansi.cx:3462-3473` (`S.const_str` prefix & reset SGR buffers) and `stdlib/cx/cli.cx:1533-1542, 1600-1610` (`ct_spaces`, `ct_ident_sanitized`).
+    -   `6` byte-by-byte `push_char` loops across `stdlib/cx/ansi.cx:3463-3474` (`S.const_str` prefix & reset SGR buffers) and `stdlib/cx/cli.cx:1535-1602, 1759-1789` (`ct_spaces`, `ct_pad_right`, `ct_ident_sanitized`, and `ct_highlight_controls`).
+
+### `SW-047` – Inline Value/Type Sub-Modules (`pub mod S { pub mod BG { … } }`) Eliminating Empty Namespace ZST Structs
+
+-   **Category:** `New Syntax` / `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Under `DR-30` (`1 File == 1 Module`, retiring both `mod foo;` and inline `mod foo { … }` via `E0250`), hierarchical constant and helper namespaces inside a single cohesive `.cx` module – such as `STD-08`'s `S.BOLD`, `S.BR.RED`, `S.BG.BLACK`, and `S.BG.BR.BLUE` style groups in `stdlib/cx/ansi.cx` – must be modeled via dummy empty zero-sized `struct` types (`S`, `BrStyles`, `BgStyles`, `BgBrStyles`) paired with `pub const BR: BrStyles = BrStyles {};`, boilerplate `impl TrivialDrop` blocks, and special-case `TypeChecker.isStaticConstReceiverAst` (`stage0/src/type_system.zig:46241, 46313`) value-to-associated-`const` lookup.
+-   **Candidate CoreX Design(s):**
+    -   Permit purely lexical, file-local inline sub-modules `pub mod Name { … }` (while keeping file-loading `mod foo;` banned under `DR-30` so filesystem-to-module discovery remains a strict 1-to-1 bijection):
+
+        ```cx
+        // Before (4 dummy ZST structs + 4 TrivialDrop impls + 3 ZST consts in stdlib/cx/ansi.cx:296-308, 2351-2357, 3193-3286):
+        pub struct BrStyles {}
+        pub struct BgBrStyles {}
+        pub struct BgStyles {}
+        pub struct S {}
+        impl BgStyles { pub const BR: BgBrStyles = BgBrStyles {}; }
+        impl S { pub const BR: BrStyles = BrStyles {}; pub const BG: BgStyles = BgStyles {}; }
+
+        // After (zero dummy types, zero TrivialDrop impls, zero isStaticConstReceiverAst special cases):
+        pub mod S {
+            pub const BOLD: Style = …;
+            pub mod BR { pub const RED: Style = …; }
+            pub mod BG {
+                pub const BLACK: Style = …;
+                pub mod BR { pub const BLUE: Style = …; }
+            }
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`kw_mod` is already reserved in `TokenSet128`; `Parser` accepts braced `mod Name { … }` lexical `module_scope` containers while keeping `mod foo;` rejected via `E0250`; `corex fmt`, `corex doc`, and `corex lsp` reuse existing qualified `SymbolKind.module_sym` resolution without `isStaticConstReceiverAst`).
+-   **Real Call-Site Evidence:**
+    -   Eliminates `4` dummy empty ZST structs (`BrStyles`, `BgBrStyles`, `BgStyles`, `S` at `stdlib/cx/ansi.cx:296-308`) + `1` `Term` namespace ZST (`stdlib/cx/ansi.cx:312`), `5` `impl TrivialDrop` blocks (`stdlib/cx/ansi.cx:2351-2359`), `3` ZST value constants (`stdlib/cx/ansi.cx:3233, 3283, 3285`), and `TypeChecker.isStaticConstReceiverAst` (`stage0/src/type_system.zig:46241, 46313`).
 
 ---
 

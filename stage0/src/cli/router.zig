@@ -154,7 +154,7 @@ pub const FmtFlagDescriptor = struct {
 pub const BuildFlagId = enum(u8) {
     /// `--explain=<code_or_slug>` – display rule contract and bad/good `.cx` rewrite card (`0`).
     explain = 0,
-    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic and artifact wire format (`1`).
+    /// `--format=<fmt>` – select diagnostic and artifact wire format (`1`).
     format = 1,
 };
 
@@ -164,7 +164,7 @@ pub const BuildFlagDescriptor = struct {
     id: BuildFlagId,
     /// Canonical long flag token (e.g., `"--format"`).
     long_flag: []const u8,
-    /// Optional value placeholder suffix (e.g., `"=<pretty|ndjson|json|sarif>"`).
+    /// Optional value placeholder suffix (e.g., `"=<fmt>"`).
     value_suffix: ?[]const u8 = null,
     /// Concise one-line summary displayed in `corex build --help`.
     summary: []const u8,
@@ -188,7 +188,7 @@ pub const CheckFlagId = enum(u8) {
     fix_code = 6,
     /// `--fix-unsafe` – apply both machine-applicable and unsafe (`MaybeIncorrect`) autofixes (`7`).
     fix_unsafe = 7,
-    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic wire output format (`8`).
+    /// `--format=<fmt>` – select diagnostic wire output format (`8`).
     format = 8,
     /// `--only=<rule,…>` – run exclusively the specified lint rules (`9`).
     only = 9,
@@ -216,7 +216,7 @@ pub const UpgradeFlagId = enum(u8) {
     check = 1,
     /// `--explain=<rule_or_code>` – display rule rationale and before/after `.cx` examples (`2`).
     explain = 2,
-    /// `--format=<pretty|ndjson|json|sarif>` – select upgrade wire output format (`3`).
+    /// `--format=<fmt>` – select upgrade wire output format (`3`).
     format = 3,
     /// `--internal-core` – permit direct `core.*` kernel imports without `E0218` (`4`).
     internal_core = 4,
@@ -266,7 +266,7 @@ pub const TestFlagId = enum(u8) {
     explain = 1,
     /// `--filter=<pattern>` – run only `test` items whose name or module matches `<pattern>` (`2`).
     filter = 2,
-    /// `--format=<pretty|ndjson|json|sarif>` – select diagnostic and test failure wire format (`3`).
+    /// `--format=<fmt>` – select diagnostic and test failure wire format (`3`).
     format = 3,
     /// `--fuzz-input=<hex>` – deterministically replay a single hex-encoded counterexample (`4`).
     fuzz_input = 4,
@@ -1483,8 +1483,8 @@ pub const BUILD_FLAGS = [_]BuildFlagDescriptor{
     .{
         .id = .format,
         .long_flag = "--format",
-        .value_suffix = "=<pretty|ndjson|json|sarif>",
-        .summary = "Select diagnostic and artifact wire output format (default: pretty)",
+        .value_suffix = "=<fmt>",
+        .summary = "Select wire output format: pretty, ndjson, json, sarif (default: pretty)",
     },
 };
 
@@ -1537,8 +1537,8 @@ pub const CHECK_FLAGS = [_]CheckFlagDescriptor{
     .{
         .id = .format,
         .long_flag = "--format",
-        .value_suffix = "=<pretty|ndjson|json|sarif>",
-        .summary = "Select diagnostic wire output format (default: pretty)",
+        .value_suffix = "=<fmt>",
+        .summary = "Select wire output format: pretty, ndjson, json, sarif (default: pretty)",
     },
     .{
         .id = .only,
@@ -1575,8 +1575,8 @@ pub const UPGRADE_FLAGS = [_]UpgradeFlagDescriptor{
     .{
         .id = .format,
         .long_flag = "--format",
-        .value_suffix = "=<pretty|ndjson|json|sarif>",
-        .summary = "Select upgrade wire output format (default: pretty)",
+        .value_suffix = "=<fmt>",
+        .summary = "Select wire output format: pretty, ndjson, json, sarif (default: pretty)",
     },
     .{
         .id = .internal_core,
@@ -1686,8 +1686,8 @@ pub const TEST_FLAGS = [_]TestFlagDescriptor{
     .{
         .id = .format,
         .long_flag = "--format",
-        .value_suffix = "=<pretty|ndjson|json|sarif>",
-        .summary = "Select diagnostic and test failure wire output format (default: pretty)",
+        .value_suffix = "=<fmt>",
+        .summary = "Select wire output format: pretty, ndjson, json, sarif (default: pretty)",
     },
     .{
         .id = .fuzz_input,
@@ -2715,6 +2715,9 @@ fn mountSeedFileIntoDb(
 ) !bool {
     _ = source_map.getLineIndex(file_id) catch {};
     const src_bytes = source_map.getFileSource(file_id) orelse return false;
+    if (file_id.asInt() < source_map.entries.items.len) {
+        source_map.entries.items[file_id.asInt()].package_id = pkg_id;
+    }
     try db.setFilePackageId(file_id, pkg_id);
     if (is_core_kernel) {
         try db.symbol_table.markCoreKernelFile(file_id);
@@ -2774,6 +2777,17 @@ fn isCoreKernelTargetPath(path: []const u8) bool {
         std.mem.startsWith(u8, path, ".\\core\\") or
         std.mem.indexOf(u8, path, "/core/") != null or
         std.mem.indexOf(u8, path, "\\core\\") != null;
+}
+
+/// Returns `true` when `path` resolves inside the internal `core/` or `stdlib/cx/` source tree.
+fn isStdCoreTargetPath(path: []const u8) bool {
+    if (isCoreKernelTargetPath(path)) return true;
+    return std.mem.startsWith(u8, path, "stdlib/cx/") or
+        std.mem.startsWith(u8, path, "stdlib\\cx\\") or
+        std.mem.startsWith(u8, path, "./stdlib/cx/") or
+        std.mem.startsWith(u8, path, ".\\stdlib\\cx\\") or
+        std.mem.indexOf(u8, path, "/stdlib/cx/") != null or
+        std.mem.indexOf(u8, path, "\\stdlib\\cx\\") != null;
 }
 
 /// Returns `true` when `paths` is non-empty and every entry resolves inside `core/`.
@@ -5272,15 +5286,15 @@ fn executeCxTestOrBenchSuite(
                 if (item.is_fallible_result) {
                     const pfx = std.fmt.bufPrint(
                         &line_buf,
-                        "    if not cx_bench_rt.run_bench_item_fallible[{s}](\"",
+                        "    if not cx_bench_rt.run_bench_item_fallible[{s}](\n        \"",
                         .{err_alias_name},
                     ) catch unreachable;
                     try runner_body_src.appendSlice(allocator, pfx);
                 } else {
-                    try runner_body_src.appendSlice(allocator, "    if not cx_bench_rt.run_bench_item(\"");
+                    try runner_body_src.appendSlice(allocator, "    if not cx_bench_rt.run_bench_item(\n        \"");
                 }
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const arg_sep = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
+                const arg_sep = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{fn_alias_name}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, arg_sep);
                 const bench_kvs = [_]struct { key: []const u8, val: ?[]const u8 }{
                     .{ .key = "warmup_ms", .val = item.attr_meta.warmup_ms_expr },
@@ -5291,13 +5305,13 @@ fn executeCxTestOrBenchSuite(
                 };
                 for (bench_kvs) |kv| {
                     if (kv.val) |v_txt| {
-                        try runner_body_src.appendSlice(allocator, ", ");
+                        try runner_body_src.appendSlice(allocator, ",\n        ");
                         try runner_body_src.appendSlice(allocator, kv.key);
                         try runner_body_src.appendSlice(allocator, ": ");
                         try runner_body_src.appendSlice(allocator, v_txt);
                     }
                 }
-                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, ",\n    )");
                 try runner_body_src.appendSlice(allocator, fail_tail);
             } else {
                 const hdr_line = std.fmt.bufPrint(
@@ -5352,15 +5366,15 @@ fn executeCxTestOrBenchSuite(
                 if (item.is_fallible_result) {
                     const pfx = std.fmt.bufPrint(
                         &line_buf,
-                        "    if not cx_test_rt.run_unit_test_fallible[{s}](\"",
+                        "    if not cx_test_rt.run_unit_test_fallible[{s}](\n        \"",
                         .{err_alias_name},
                     ) catch unreachable;
                     try runner_body_src.appendSlice(allocator, pfx);
                 } else {
-                    try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_unit_test(\"");
+                    try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_unit_test(\n        \"");
                 }
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const arg_sep = std.fmt.bufPrint(&line_buf, "\", {s}", .{unit_callable}) catch unreachable;
+                const arg_sep = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{unit_callable}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, arg_sep);
                 const test_kvs = [_]struct { key: []const u8, val: ?[]const u8 }{
                     .{ .key = "should_panic", .val = item.attr_meta.should_panic_expr },
@@ -5370,13 +5384,13 @@ fn executeCxTestOrBenchSuite(
                 };
                 for (test_kvs) |kv| {
                     if (kv.val) |v_txt| {
-                        try runner_body_src.appendSlice(allocator, ", ");
+                        try runner_body_src.appendSlice(allocator, ",\n        ");
                         try runner_body_src.appendSlice(allocator, kv.key);
                         try runner_body_src.appendSlice(allocator, ": ");
                         try runner_body_src.appendSlice(allocator, v_txt);
                     }
                 }
-                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, ",\n    )");
                 try runner_body_src.appendSlice(allocator, fail_tail);
             } else if (std.mem.eql(u8, item.attr_meta.should_panic_expr orelse "false", "true")) {
                 try fallback_panic_aliases.append(allocator, idx);
@@ -5409,19 +5423,19 @@ fn executeCxTestOrBenchSuite(
             }
         } else if (item.is_raw_byte_slice_param) {
             if (!item.is_fallible_result and has_cx_fuzz_bytes) {
-                try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_fuzz_bytes(\"");
+                try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_fuzz_bytes(\n        \"");
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
+                const tail = std.fmt.bufPrint(&line_buf, "\",\n        {s},\n    ){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
                 try runner_body_src.appendSlice(allocator, tail);
             } else if (item.is_fallible_result and has_cx_fuzz_bytes_res and !item.err_ty.isError()) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx_test_rt.run_fuzz_bytes_fallible[{s}](\"",
+                    "    if not cx_test_rt.run_fuzz_bytes_fallible[{s}](\n        \"",
                     .{err_alias_name},
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
+                const tail = std.fmt.bufPrint(&line_buf, "\",\n        {s},\n    ){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
                 try runner_body_src.appendSlice(allocator, tail);
             } else if (exec_info.fuzz_input_hex) |replay_hex| {
                 const byte_count = replay_hex.len / 2;
@@ -5483,34 +5497,34 @@ fn executeCxTestOrBenchSuite(
             if (!item.is_fallible_result and has_cx_prop) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx_test_rt.run_prop_test[{s}](\"",
+                    "    if not cx_test_rt.run_prop_test[{s}](\n        \"",
                     .{ty_alias_name},
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const call_head = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
+                const call_head = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{fn_alias_name}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, call_head);
                 if (item.attr_meta.prop_runs_expr) |runs_txt| {
-                    try runner_body_src.appendSlice(allocator, ", prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs: ");
                     try runner_body_src.appendSlice(allocator, runs_txt);
                 }
-                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, ",\n    )");
                 try runner_body_src.appendSlice(allocator, fail_tail);
             } else if (item.is_fallible_result and has_cx_prop_res and !item.err_ty.isError()) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx_test_rt.run_prop_test_fallible[{s}, {s}](\"",
+                    "    if not cx_test_rt.run_prop_test_fallible[{s}, {s}](\n        \"",
                     .{ ty_alias_name, err_alias_name },
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const call_head = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
+                const call_head = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{fn_alias_name}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, call_head);
                 if (item.attr_meta.prop_runs_expr) |runs_txt| {
-                    try runner_body_src.appendSlice(allocator, ", prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs: ");
                     try runner_body_src.appendSlice(allocator, runs_txt);
                 }
-                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, ",\n    )");
                 try runner_body_src.appendSlice(allocator, fail_tail);
             } else if (item.is_fallible_result) {
                 const prop_line = std.fmt.bufPrint(
@@ -6889,7 +6903,11 @@ fn executePackageOrScriptWorkflow(
             node_root_fid = script_entry_fid.?;
             const s_path = script_entry_path.?;
             primary_stem = std.fs.path.stem(s_path);
-            const seed_pkg: vfs.PackageId = if (db.getFilePackageId(node_root_fid) == .std_core) .std_core else .root;
+            const seed_pkg: vfs.PackageId = if (db.getFilePackageId(node_root_fid) == .std_core or
+                (exec_info.is_internal_core and isStdCoreTargetPath(s_path)))
+                .std_core
+            else
+                .root;
             _ = try mountSeedFileIntoDb(source_map, &db, node_root_fid, s_path, .low, seed_pkg, isCoreKernelTargetPath(s_path));
             try graph_seed_fids.append(allocator, node_root_fid);
             pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(s_path) orelse ".");
@@ -12808,7 +12826,11 @@ pub fn runCli(
 
                 try db.setPackageSourceRoot(.root, embed_sandbox_root);
                 for (cx_file_ids.items, cx_file_paths.items) |cx_fid, cx_path| {
-                    const seed_pkg: vfs.PackageId = if (db.getFilePackageId(cx_fid) == .std_core) .std_core else .root;
+                    const seed_pkg: vfs.PackageId = if (db.getFilePackageId(cx_fid) == .std_core or
+                        (effective_exec_info.is_internal_core and isStdCoreTargetPath(cx_path)))
+                        .std_core
+                    else
+                        .root;
                     _ = try mountSeedFileIntoDb(
                         &source_map,
                         &db,

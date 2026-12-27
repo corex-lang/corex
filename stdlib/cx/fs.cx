@@ -10603,7 +10603,7 @@ impl File {
     @no_alloc @no_panic
     pub fn as_raw_fd(&self): RawOsFd => self.raw_fd;
 
-    /| Opens `path` with `options` (`OpenOptions.read_only()` by default; `FILE_SHARE_ALL` on Windows, `O_CLOEXEC` on POSIX).
+    /| Opens `path` with `options` (read-only mode by default; `FILE_SHARE_ALL` on Windows, `O_CLOEXEC` on POSIX).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
     pub fn open[P: str | Path](
         path: P,

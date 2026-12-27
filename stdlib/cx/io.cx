@@ -1581,10 +1581,12 @@ fn resolve_existing_live_slot_and_slab(): (*mut LiveIndicatorSlot, *mut StdioSla
     if slab_ptr.is_null() {
         return (.null, .null);
     }
-    let slot_ptr: *mut LiveIndicatorSlot = unsafe {
-        &raw mut slab_ptr.*.live_slot
-    };
-    return (slot_ptr, slab_ptr);
+    return (
+        unsafe {
+            &raw mut slab_ptr.*.live_slot
+        },
+        slab_ptr,
+    );
 }
 
 /| Coalesces `DECSET 2026` erase + `data` + redrawn live bar frame (`mid_line`-aware) and returns `.Ok(data.len())`.
@@ -1599,11 +1601,9 @@ fn write_intercepted_live_stdio(
 ): usize!IoError {
     if data.is_empty() {
         return .Ok(0_usize);
-    }
-    if slot_ptr.is_null() {
+    } else if slot_ptr.is_null() {
         return raw_stdio_write_once_unhooked(fd_num, data);
-    }
-    if hdr_ptr.is_null() {
+    } else if hdr_ptr.is_null() {
         return raw_stdio_write_once_unhooked(fd_num, data);
     }
     let lock_ptr: *mut u8 = unsafe {
@@ -1622,13 +1622,14 @@ fn write_intercepted_live_stdio(
     }
 
     let bar_fd: i32 = if slot.target_fd == 1_u8 => 1 else 2;
-    if fd_num != bar_fd {
-        let hdr_ref: &mut StdioTlsHeader = unsafe {
-            &mut hdr_ptr.*
-        };
-        if not is_stdio_fd_tty_cached(hdr_ref, fd_num) {
-            return raw_stdio_write_once_unhooked(fd_num, data);
-        }
+    if fd_num != bar_fd
+        and not is_stdio_fd_tty_cached(
+            unsafe {
+                &mut hdr_ptr.*
+            },
+            fd_num,
+        ) {
+        return raw_stdio_write_once_unhooked(fd_num, data);
     }
 
     let use_sync: bool = slot.sync_2026 != 0_u8;
@@ -1774,10 +1775,11 @@ fn stdio_active_live_slot_ptr(): *mut LiveIndicatorSlot {
     if hdr_ptr.is_null() {
         return .null;
     }
-    let hdr: &mut StdioTlsHeader = unsafe {
-        &mut hdr_ptr.*
-    };
-    let slab_ptr: *mut StdioSlab = ensure_stdio_slab(hdr);
+    let slab_ptr: *mut StdioSlab = ensure_stdio_slab(
+        unsafe {
+            &mut hdr_ptr.*
+        },
+    );
     if slab_ptr.is_null() {
         return .null;
     }
@@ -2016,8 +2018,7 @@ fn swap_active_stdio_fmt_tls(new_ctx: *mut opaque, new_fd: u8, /): (*mut opaque,
     };
     if ctx_slot.is_null() {
         return (.null, 0_u8);
-    }
-    if fd_slot.is_null() {
+    } else if fd_slot.is_null() {
         return (.null, 0_u8);
     }
     return unsafe {

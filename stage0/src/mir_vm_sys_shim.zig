@@ -692,6 +692,12 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn QueryPerformanceCounter(out: *i64) callconv(.winapi) i32;
     extern "kernel32" fn QueryPerformanceFrequency(out: *i64) callconv(.winapi) i32;
     extern "kernel32" fn GetSystemTimePreciseAsFileTime(out: *[2]u32) callconv(.winapi) void;
+    extern "kernel32" fn GetDynamicTimeZoneInformation(dtzi_out: *[432]u8) callconv(.winapi) u32;
+    extern "kernel32" fn GetTimeZoneInformationForYear(
+        utc_year: u16,
+        dtzi_ptr: ?*const [432]u8,
+        tzi_out: *[172]u8,
+    ) callconv(.winapi) i32;
     extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
     extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
     extern "kernel32" fn FreeEnvironmentStringsW(blk: [*]u16) callconv(.winapi) i32;
@@ -2597,10 +2603,23 @@ fn evalWindowsHostOp(
             return .{ .scalar_u64 = 0 };
         },
         .win_get_dynamic_time_zone_information => {
-            const dtzi_out = argPtr(vm, frame_idx, call_site, 0);
-            if (!dtzi_out.alloc_id.isNullOrNone()) {
-                var zero_dtzi: [432]u8 = @splat(0);
-                try vm.writeScalarBytes(dtzi_out, 0, &zero_dtzi);
+            if (call_site.args_len >= 1) {
+                const dtzi_out = argPtr(vm, frame_idx, call_site, 0);
+                if (builtin.os.tag == .windows) {
+                    if (dtzi_out.alloc_id.isNullOrNone()) {
+                        sys_st.win_last_error = 87;
+                        return try retUnsigned(vm, ret_ty, 0xFFFF_FFFF);
+                    }
+                    var dtzi_bytes: [432]u8 align(4) = @splat(0);
+                    const tz_id = win32.GetDynamicTimeZoneInformation(&dtzi_bytes);
+                    sys_st.win_last_error = win32.GetLastError();
+                    try vm.writeScalarBytes(dtzi_out, 0, &dtzi_bytes);
+                    return try retUnsigned(vm, ret_ty, tz_id);
+                }
+                if (!dtzi_out.alloc_id.isNullOrNone()) {
+                    var zero_dtzi: [432]u8 = @splat(0);
+                    try vm.writeScalarBytes(dtzi_out, 0, &zero_dtzi);
+                }
             }
             sys_st.win_last_error = 0;
             return try retUnsigned(vm, ret_ty, 0);
@@ -2608,6 +2627,24 @@ fn evalWindowsHostOp(
         .win_get_time_zone_information_for_year => {
             if (call_site.args_len >= 3) {
                 const tzi_out = argPtr(vm, frame_idx, call_site, 2);
+                if (builtin.os.tag == .windows) {
+                    if (tzi_out.alloc_id.isNullOrNone()) {
+                        sys_st.win_last_error = 87;
+                        return try retSigned(vm, ret_ty, 0);
+                    }
+                    const utc_year: u16 = @truncate(try argU64(vm, frame_idx, call_site, 0));
+                    const dtzi_in_ptr = argPtr(vm, frame_idx, call_site, 1);
+                    var dtzi_in_bytes: [432]u8 align(4) = @splat(0);
+                    const opt_dtzi: ?*const [432]u8 = if (!dtzi_in_ptr.alloc_id.isNullOrNone()) blk_dtzi: {
+                        try vm.readScalarBytes(dtzi_in_ptr, 0, &dtzi_in_bytes);
+                        break :blk_dtzi &dtzi_in_bytes;
+                    } else null;
+                    var tzi_bytes: [172]u8 align(4) = @splat(0);
+                    const ok = win32.GetTimeZoneInformationForYear(utc_year, opt_dtzi, &tzi_bytes);
+                    sys_st.win_last_error = win32.GetLastError();
+                    try vm.writeScalarBytes(tzi_out, 0, &tzi_bytes);
+                    return try retSigned(vm, ret_ty, ok);
+                }
                 if (!tzi_out.alloc_id.isNullOrNone()) {
                     var zero_tzi: [172]u8 = @splat(0);
                     try vm.writeScalarBytes(tzi_out, 0, &zero_tzi);

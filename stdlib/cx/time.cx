@@ -739,8 +739,11 @@ fn parse_2digits(bytes: &[u8], off: usize, /): u8!TimeParseError {
 
 /| Appends two zero-padded ASCII decimal digits for `val` (`0..=99`) into `out_buf` at `pos`.
 fn push_2digits_ascii(out_buf: &mut [u8], pos: usize, val: u8, /): usize {
-    let next_pos: usize = push_ascii_byte(out_buf, pos, b'0' +% ((val / 10_u8) % 10_u8));
-    return push_ascii_byte(out_buf, next_pos, b'0' +% (val % 10_u8));
+    return push_ascii_byte(
+        out_buf,
+        push_ascii_byte(out_buf, pos, b'0' +% ((val / 10_u8) % 10_u8)),
+        b'0' +% (val % 10_u8),
+    );
 }
 
 /| Appends ISO-8601 / RFC 3339 proleptic year `year` (`YYYY`, `-YYYY`, or `+-YYYYY`) into `out_buf` at `pos`.
@@ -904,9 +907,12 @@ fn parse_iso_date_prefix(
     let day: u8 = parse_2digits(bytes, pos)?;
     pos +%= 2_usize;
 
-    let signed_year: i32 = if is_negative => 0_i32 -% year_mag else year_mag;
-    let parsed_date: CivilDate = CivilDate.new(signed_year, month, day)?;
-    return .Ok((parsed_date, pos));
+    return .Ok(
+        (
+            CivilDate.new(if is_negative => 0_i32 -% year_mag else year_mag, month, day)?,
+            pos,
+        ),
+    );
 }
 
 /| Parses `HH:MM[:SS[.frac]]` at `bytes[start_pos..]`, returning `(time, next_pos, omitted_seconds)`.
@@ -962,8 +968,7 @@ fn parse_iso_time_prefix(
         }
     }
 
-    let parsed_time: CivilTime = CivilTime.new(hour, minute, second, nanosecond)?;
-    return .Ok((parsed_time, pos, omitted_secs));
+    return .Ok((CivilTime.new(hour, minute, second, nanosecond)?, pos, omitted_secs));
 }
 
 /| Parses a trailing RFC 3339 / TOML offset (`Z`, `z`, or 2-part `+-HH:MM`) at `bytes[start_pos..]`.
@@ -981,7 +986,6 @@ fn parse_rfc3339_offset_prefix(
         return .Ok((UtcOffset.UTC, start_pos +% 1_usize));
     }
     if lead_b == b'+' or lead_b == b'-' {
-        let sign: i8 = if lead_b == b'-' => -1_i8 else 1_i8;
         var pos: usize = start_pos +% 1_usize;
         let off_h: u8 = parse_2digits(bytes, pos)?;
         pos +%= 2_usize;
@@ -994,8 +998,12 @@ fn parse_rfc3339_offset_prefix(
         pos +%= 1_usize;
         let off_m: u8 = parse_2digits(bytes, pos)?;
         pos +%= 2_usize;
-        let parsed_off: UtcOffset = UtcOffset.from_hms(sign, off_h, off_m, 0_u8)?;
-        return .Ok((parsed_off, pos));
+        return .Ok(
+            (
+                UtcOffset.from_hms(if lead_b == b'-' => -1_i8 else 1_i8, off_h, off_m, 0_u8)?,
+                pos,
+            ),
+        );
     }
     return .Err(.InvalidSyntax);
 }
@@ -1035,7 +1043,7 @@ fn is_valid_ixdtf_tz_name(tag_body: &[u8], /): bool {
             let is_alpha: bool = (ch_b >= b'A' and ch_b <= b'Z') or (ch_b >= b'a' and ch_b <= b'z');
             let is_digit: bool = ch_b >= b'0' and ch_b <= b'9';
             let is_punct: bool = ch_b == b'_' or ch_b == b'-' or ch_b == b'+' or ch_b == b'.';
-            if seg_len == 0_usize and is_digit {
+            if seg_len == 0_usize and (is_digit or ch_b == b'-' or ch_b == b'+') {
                 return false;
             }
             if not (is_alpha or is_digit or is_punct) {
@@ -1180,9 +1188,9 @@ fn validate_rfc9557_suffixes(
                 if lead_tz == b'-' and hh == 0_u8 and mm == 0_u8 {
                     return .Err(.InvalidIxdtfSuffix);
                 }
-                let sign: i8 = if lead_tz == b'-' => -1_i8 else 1_i8;
-                let tz_off: UtcOffset = UtcOffset.from_hms(sign, hh, mm, 0_u8)?;
-                if tz_off != stated_offset and (is_critical or strict) {
+                if UtcOffset.from_hms(if lead_tz == b'-' => -1_i8 else 1_i8, hh, mm, 0_u8)?
+                    != stated_offset
+                    and (is_critical or strict) {
                     return .Err(.CriticalExtensionRejected);
                 }
             } else {
@@ -1397,9 +1405,9 @@ fn posix_rule_utc_secs(
     pre_off_secs: i32,
     /,
 ): i64? {
-    let epoch_day: i64 = resolve_posix_rule_epoch_day(year, rule_date)?;
     return .Some(
-        (epoch_day *% SECS_PER_DAY_I64) +% (time_secs as i64) -% (pre_off_secs as i64),
+        (resolve_posix_rule_epoch_day(year, rule_date)? *% SECS_PER_DAY_I64) +% (time_secs as i64)
+            -% (pre_off_secs as i64),
     );
 }
 
@@ -1412,8 +1420,7 @@ fn eval_posix_tz_rule(rule_bytes: &[u8], unix_secs: i64, /): i32? {
     if not consume_posix_tz_designator(rule_bytes, &mut pos) {
         return .None;
     }
-    let std_west_secs: i32 = parse_posix_tz_hms(rule_bytes, &mut pos, 23_u32)?;
-    let std_off_secs: i32 = 0_i32 -% std_west_secs;
+    let std_off_secs: i32 = 0_i32 -% parse_posix_tz_hms(rule_bytes, &mut pos, 23_u32)?;
     if std_off_secs < -MAX_UTC_OFFSET_SECS or std_off_secs > MAX_UTC_OFFSET_SECS {
         return .None;
     }
@@ -1426,8 +1433,7 @@ fn eval_posix_tz_rule(rule_bytes: &[u8], unix_secs: i64, /): i32? {
     }
     var dst_off_secs: i32 = std_off_secs +% 3_600_i32;
     if pos < rule_bytes.len() and read_ascii_byte(rule_bytes, pos) != b',' {
-        let dst_west_secs: i32 = parse_posix_tz_hms(rule_bytes, &mut pos, 23_u32)?;
-        dst_off_secs = 0_i32 -% dst_west_secs;
+        dst_off_secs = 0_i32 -% parse_posix_tz_hms(rule_bytes, &mut pos, 23_u32)?;
     }
     if dst_off_secs < -MAX_UTC_OFFSET_SECS or dst_off_secs > MAX_UTC_OFFSET_SECS {
         return .None;
@@ -1449,8 +1455,7 @@ fn eval_posix_tz_rule(rule_bytes: &[u8], unix_secs: i64, /): i32? {
 
     let eff_unix_secs: i64 = reduce_unix_secs_400yr_cycle(unix_secs);
     let (std_epoch_days, _) = split_unix_secs_floor(eff_unix_secs +% (std_off_secs as i64));
-    let std_date: CivilDate = CivilDate.from_epoch_days(std_epoch_days as% i32).ok()?;
-    let std_year = std_date.year as i32;
+    let std_year = CivilDate.from_epoch_days(std_epoch_days as% i32).ok()?.year as i32;
 
     let cur_start: i64 = posix_rule_utc_secs(
         std_year,
@@ -1519,7 +1524,7 @@ fn first_standard_ttinfo_utoff(raw_tzif: &[u8], ttinfo_off: usize, typecnt: usiz
 }
 
 /| Evaluates an RFC 8536 binary `TZif` (`v1`–`v4` + trailing POSIX `TZ` footer) image at `unix_secs`.
-fn resolve_tzif_offset_secs(raw_tzif: &[u8], unix_secs: i64, /): i32? {
+fn resolve_tzif_offset_secs_inner(raw_tzif: &[u8], unix_secs: i64, /): i32? {
     if raw_tzif.len() < 44_usize
         or not is_bytes_eq(subslice_bytes(raw_tzif, 0_usize, 4_usize), b"TZif") {
         return .None;
@@ -1583,8 +1588,12 @@ fn resolve_tzif_offset_secs(raw_tzif: &[u8], unix_secs: i64, /): i32? {
                 hi = mid;
             }
         }
-        let type_idx = read_byte_opt(raw_tzif, idx_off +% lo)? as usize;
-        return read_tzif_utoff(raw_tzif, ttinfo_off, v1_type_cnt, type_idx);
+        return read_tzif_utoff(
+            raw_tzif,
+            ttinfo_off,
+            v1_type_cnt,
+            read_byte_opt(raw_tzif, idx_off +% lo)? as usize,
+        );
     }
 
     // [2] Evaluate 64-bit `TZif v2`/`v3`/`v4` block + trailing `\n<POSIX-TZ>\n` footer:
@@ -1683,8 +1692,12 @@ fn resolve_tzif_offset_secs(raw_tzif: &[u8], unix_secs: i64, /): i32? {
             hi = mid;
         }
     }
-    let type_idx = read_byte_opt(raw_tzif, idx_off +% lo)? as usize;
-    return read_tzif_utoff(raw_tzif, ttinfo_off, v2_type_cnt, type_idx);
+    return read_tzif_utoff(
+        raw_tzif,
+        ttinfo_off,
+        v2_type_cnt,
+        read_byte_opt(raw_tzif, idx_off +% lo)? as usize,
+    );
 }
 
 /| Resolves a `Win32TzRuleDate` transition inside `std_year` (`active_off_secs`) to UTC epoch seconds.
@@ -1761,11 +1774,10 @@ fn eval_win32_tzi_offset_secs(
 
     let eff_unix_secs: i64 = reduce_unix_secs_400yr_cycle(unix_secs);
     let (std_epoch_days, _) = split_unix_secs_floor(eff_unix_secs +% (std_off_secs as i64));
-    let std_date: CivilDate = match CivilDate.from_epoch_days(std_epoch_days as% i32) {
-        .Ok(valid_date) => valid_date,
+    let std_year: i32 = match CivilDate.from_epoch_days(std_epoch_days as% i32) {
+        .Ok(valid_date) => valid_date.year as i32,
         .Err(_) => return std_off_secs,
     };
-    let std_year = std_date.year as i32;
 
     let daylight_start_utc: i64 = resolve_win32_rule_utc_secs(
         std_year,
@@ -2382,7 +2394,15 @@ fn resolve_zoneinfo_cpath_and_stat(
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
 @std_cap_boundary(clears: [unsafe_op])
 fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
-    let raw_tz_opt: (&[u8])? = posix_cstr_bounded_slice(posix_getenv_cstr(b"TZ\0"), 256_usize);
+    let tz_ptr: *u8 = posix_getenv_cstr(b"TZ\0");
+    var raw_tz_opt: (&[u8])? = .None;
+    if not tz_ptr.is_null() {
+        if posix_cstr_bounded_slice(tz_ptr, 256_usize) is .Some(bounded_tz) {
+            raw_tz_opt = .Some(bounded_tz);
+        } else {
+            return UtcOffset.UTC;
+        }
+    }
     var zone_file_query: (&[u8])? = .None;
     if raw_tz_opt is .Some(raw_tz) {
         if raw_tz.is_empty() or is_bytes_eq(raw_tz, b":") {
@@ -2420,7 +2440,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                 0_usize,
                 cache.tzif_len as usize,
             );
-            if resolve_tzif_offset_secs(cached_slice, unix_secs) is .Some(off_secs) {
+            if resolve_tzif_offset_secs_inner(cached_slice, unix_secs) is .Some(off_secs) {
                 return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
             }
         }
@@ -2441,7 +2461,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                     0_usize,
                     cache.tzif_len as usize,
                 );
-                if resolve_tzif_offset_secs(cached_slice, unix_secs) is .Some(off_secs) {
+                if resolve_tzif_offset_secs_inner(cached_slice, unix_secs) is .Some(off_secs) {
                     return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
                 }
             }
@@ -2471,7 +2491,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                     cache.tz_env_len = 0_u16;
                 }
                 let fresh_slice: &[u8] = subslice_bytes(&cache.tzif_bytes, 0_usize, read_len);
-                if resolve_tzif_offset_secs(fresh_slice, unix_secs) is .Some(off_secs) {
+                if resolve_tzif_offset_secs_inner(fresh_slice, unix_secs) is .Some(off_secs) {
                     return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
                 }
             }
@@ -2488,7 +2508,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
         var stack_tzif: [u8; 4_096] = [0_u8; 4_096];
         if posix_read_tzif_bytes(stack_cpath.as_ptr(), &mut stack_tzif) is .Some(read_len) {
             let stack_slice: &[u8] = subslice_bytes(&stack_tzif, 0_usize, read_len);
-            if resolve_tzif_offset_secs(stack_slice, unix_secs) is .Some(off_secs) {
+            if resolve_tzif_offset_secs_inner(stack_slice, unix_secs) is .Some(off_secs) {
                 return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
             }
         }
@@ -3417,8 +3437,7 @@ impl Display for CivilDate {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 12] = [0_u8; 12];
-        let text: str = self.*.format_iso_into(&mut raw_buf);
-        return out.write_padded(text.as_bytes(), spec);
+        return out.write_padded(self.*.format_iso_into(&mut raw_buf).as_bytes(), spec);
     }
 }
 
@@ -3519,11 +3538,12 @@ impl Display for CivilTime {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 18] = [0_u8; 18];
-        let text: str = self.*.format_iso_into(
-            &mut raw_buf,
-            frac_digits: fmt_spec_frac_digits(spec.precision()),
+        return out.write_padded(
+            self.*
+                .format_iso_into(&mut raw_buf, frac_digits: fmt_spec_frac_digits(spec.precision()))
+                .as_bytes(),
+            spec,
         );
-        return out.write_padded(text.as_bytes(), spec);
     }
 }
 
@@ -3599,6 +3619,43 @@ impl UtcOffset {
         return host_local_offset_at(unix_secs);
     }
 
+    /| Parses an ISO-8601 / RFC 3339 UTC offset (`"Z"`, `"z"`, `"±HH:MM"`, or `"±HH:MM:SS"`, mapping `"-00:00"` to [UtcOffset.UTC]).
+    @no_alloc @no_panic @must_use
+    pub fn parse_iso(input: str, /): Self!TimeParseError {
+        let bytes: &[u8] = input.as_bytes();
+        let total_len: usize = bytes.len();
+        if total_len == 0_usize {
+            return .Err(.UnexpectedEof);
+        }
+        let lead_b: u8 = read_ascii_byte(bytes, 0_usize);
+        if lead_b == b'Z' or lead_b == b'z' {
+            if total_len != 1_usize {
+                return .Err(.InvalidSyntax);
+            }
+            return .Ok(Self.UTC);
+        } else if lead_b != b'+' and lead_b != b'-' {
+            return .Err(.InvalidSyntax);
+        }
+        let off_h: u8 = parse_2digits(bytes, 1_usize)?;
+        if total_len <= 3_usize {
+            return .Err(.UnexpectedEof);
+        } else if read_ascii_byte(bytes, 3_usize) != b':' {
+            return .Err(.InvalidSyntax);
+        }
+        let off_m: u8 = parse_2digits(bytes, 4_usize)?;
+        var off_s = 0_u8;
+        if total_len > 6_usize {
+            if read_ascii_byte(bytes, 6_usize) != b':' {
+                return .Err(.InvalidSyntax);
+            }
+            off_s = parse_2digits(bytes, 7_usize)?;
+            if total_len != 9_usize {
+                return .Err(.InvalidSyntax);
+            }
+        }
+        return Self.from_hms(if lead_b == b'-' => -1_i8 else 1_i8, off_h, off_m, off_s);
+    }
+
     /| Formats `self` into `buf` (`"Z"` or `"+00:00"`, `"+-HH:MM"`, or `"+-HH:MM:SS"`, `<= 9 B`).
     @no_alloc @no_panic
     pub fn format_into(
@@ -3618,8 +3675,10 @@ impl Display for UtcOffset {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 9] = [0_u8; 9];
-        let text: str = self.*.format_into(&mut raw_buf, use_z_for_utc: not spec.has_alt_prefix());
-        return out.write_padded(text.as_bytes(), spec);
+        return out.write_padded(
+            self.*.format_into(&mut raw_buf, use_z_for_utc: not spec.has_alt_prefix()).as_bytes(),
+            spec,
+        );
     }
 }
 
@@ -3853,11 +3912,15 @@ impl Display for DateTime {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 40] = [0_u8; 40];
-        let text: str = self.*.format_rfc3339_into(
-            &mut raw_buf,
-            frac_digits: fmt_spec_frac_digits(spec.precision()),
+        return out.write_padded(
+            self.*
+                .format_rfc3339_into(
+                    &mut raw_buf,
+                    frac_digits: fmt_spec_frac_digits(spec.precision()),
+                )
+                .as_bytes(),
+            spec,
         );
-        return out.write_padded(text.as_bytes(), spec);
     }
 }
 
@@ -3888,6 +3951,18 @@ impl Display for TimeParseError {
 impl TrivialDrop for TimeParseError {}
 
 impl TrivialDrop for ParsedTomlTemporal {}
+
+/| Evaluates an RFC 8536 binary `TZif` (`v1`–`v4` + trailing POSIX `TZ` footer) image at `unix_secs`.
+@expect(unused-pkg-visibility, reason: "fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
+@must_use
+pub(pkg) fn resolve_tzif_offset_secs(raw_tzif: &[u8], unix_secs: i64, /): i32? =>
+    resolve_tzif_offset_secs_inner(raw_tzif, unix_secs);
+
+/| Evaluates a POSIX.1 / RFC 8536 §3.3.1 `$TZ` rule string at `unix_secs` (`-86_399..=86_399`).
+@expect(unused-pkg-visibility, reason: "fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
+@must_use
+pub(pkg) fn eval_posix_tz_str_offset_secs(rule: str, unix_secs: i64, /): i32? =>
+    eval_posix_tz_rule(rule.as_bytes(), unix_secs);
 
 /| Returns `true` iff `bytes[0..10]` is a valid unsigned 4-digit `YYYY-MM-DD` proleptic Gregorian date.
 @no_alloc @no_panic @must_use
@@ -4465,6 +4540,15 @@ test "CivilTime zero-pad struct literal, UtcOffset, and DateTime Euclidean pre-1
     assert(neg_off.format_into(&mut off_buf) == "-04:45:12");
     assert(UtcOffset.UTC.format_into(&mut off_buf) == "Z");
     assert(UtcOffset.UTC.format_into(&mut off_buf, use_z_for_utc: false) == "+00:00");
+    assert(UtcOffset.parse_iso("Z") == .Ok(UtcOffset.UTC));
+    assert(UtcOffset.parse_iso("z") == .Ok(UtcOffset.UTC));
+    assert(UtcOffset.parse_iso("-00:00") == .Ok(UtcOffset.UTC));
+    assert(UtcOffset.parse_iso("-00:00:00") == .Ok(UtcOffset.UTC));
+    assert(UtcOffset.parse_iso("+05:30") == .Ok(india_off));
+    assert(UtcOffset.parse_iso("-04:45:12") == .Ok(neg_off));
+    assert(UtcOffset.parse_iso("+24:00") == .Err(.OffsetOutOfRange));
+    assert(UtcOffset.parse_iso("") == .Err(.UnexpectedEof));
+    assert(UtcOffset.parse_iso("UTC") == .Err(.InvalidSyntax));
 
     // [3] Euclidean negative Unix timestamps (`unix_secs = -1` -> `1969-12-31T23:59:59Z`):
     let pre_epoch_1s = DateTime.from_unix_timestamp(-1_i64, 250_000_000_u32)
@@ -4600,6 +4684,12 @@ test "RFC 3339 / RFC 9557 IXDTF critical tags, 5-digit signed years, and Display
         DateTime.parse_rfc3339("2026-12-25T20:30:19Z[u-ca=iso8601][Europe/Zurich]")
             == .Err(.InvalidIxdtfSuffix),
     );
+    assert(
+        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[Area/-foo]") == .Err(.InvalidIxdtfSuffix),
+    );
+    assert(
+        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[Area/+foo]") == .Err(.InvalidIxdtfSuffix),
+    );
 
     // [4] `Display` formatting for `CivilDate`, `CivilTime`, `UtcOffset`, `DateTime`, and `TimeParseError`:
     var disp_buf: [u8; 96] = [0_u8; 96];
@@ -4634,6 +4724,10 @@ test "TZif v1/v2/v3 binary images, slim POSIX TZ footers, Win32 rules, and --sim
     let au_sydney: &[u8] = b"AEST-10AEDT,M10.1.0,M4.1.0/3";
     assert(eval_posix_tz_rule(au_sydney, 1_767_225_600_i64) == .Some(39_600_i32));
     assert(eval_posix_tz_rule(au_sydney, 1_782_864_000_i64) == .Some(36_000_i32));
+    assert(
+        eval_posix_tz_str_offset_secs("AEST-10AEDT,M10.1.0,M4.1.0/3", 1_767_225_600_i64)
+            == .Some(39_600_i32),
+    );
 
     assert(eval_posix_tz_rule(b"<+0530>-5:30", 0_i64) == .Some(19_800_i32));
     assert(eval_posix_tz_rule(b"TST-2TDT,J60/26,300/-1", 1_775_000_000_i64) == .Some(10_800_i32));
@@ -4742,6 +4836,103 @@ test "TZif v1/v2/v3 binary images, slim POSIX TZ footers, Win32 rules, and --sim
         -60_i32,
         win_dst_start,
         false,
+    );
+
+    // Southern-Hemisphere `Australia/Sydney` (`StandardDate.month = 4 < DaylightDate.month = 10`, `wDay = 1` & `wDay = 5`):
+    let syd_std_w1 = Win32TzRuleDate {
+        year: 0,
+        month: 4,
+        day_of_week: 0,
+        day: 1,
+        hour: 3,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    let syd_dst_w1 = Win32TzRuleDate {
+        year: 0,
+        month: 10,
+        day_of_week: 0,
+        day: 1,
+        hour: 2,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_767_225_600_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w1,
+            -60_i32,
+            syd_dst_w1,
+            false,
+        )
+            == 39_600_i32,
+    );
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_775_318_399_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w1,
+            -60_i32,
+            syd_dst_w1,
+            false,
+        )
+            == 39_600_i32,
+    );
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_775_318_400_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w1,
+            -60_i32,
+            syd_dst_w1,
+            false,
+        )
+            == 36_000_i32,
+    );
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_791_043_200_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w1,
+            -60_i32,
+            syd_dst_w1,
+            false,
+        )
+            == 39_600_i32,
+    );
+
+    let syd_std_w5 = Win32TzRuleDate { day: 5, ..syd_std_w1 };
+    let syd_dst_w5 = Win32TzRuleDate { day: 5, ..syd_dst_w1 };
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_791_043_200_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w5,
+            -60_i32,
+            syd_dst_w5,
+            false,
+        )
+            == 36_000_i32,
+    );
+    assert(
+        eval_win32_tzi_offset_secs(
+            1_792_857_600_i64,
+            -600_i32,
+            0_i32,
+            syd_std_w5,
+            -60_i32,
+            syd_dst_w5,
+            false,
+        )
+            == 39_600_i32,
     );
 
     // [5] Host `now_utc`/`now_local` smoke check and `--sim` `context.reactor` deterministic `UTC+0`:

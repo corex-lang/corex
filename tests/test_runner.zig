@@ -5,10 +5,11 @@
 //! Phase 9 (`DR-11`, `DR-16`, `DR-17`), Phase 10 (`DR-12`, `DR-14`, `DR-17`), Phase 10.6 (`DR-23`),
 //! Phase 11.1 (`STD-01`), Phase 11.1b (`DR-24`), Phase 11.1c (`DR-25`), Phase 11.2a (`STD-02`),
 //! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), Phase 11.4a (`DR-26`, `DR-29`–`DR-32`),
-//! Phase 11.4b (`DR-26`, `DR-31`), Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`), and
-//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`) isolated unit tests (`tests/unit/`), negative lint/safety tests
-//! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), deterministic PRNG fuzzers
-//! (`tests/fuzz/`), and drift guards (`tests/drift/`).
+//! Phase 11.4b (`DR-26`, `DR-31`), Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`),
+//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), and Phase 11.4e (`STD-08`, `SW-034`, `SW-005`)
+//! isolated unit tests (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`),
+//! golden snapshot tests (`tests/snapshots/`), deterministic PRNG fuzzers (`tests/fuzz/`), and
+//! drift guards (`tests/drift/`).
 //!
 //! Invoked automatically by `zig build test` alongside internal `stage0/src/` module tests.
 
@@ -86,7 +87,7 @@ pub const phase11_std02_gates_test = @import("unit/phase11_std02_gates_test.zig"
 pub const phase11_std03_step1_test = @import("unit/phase11_std03_step1_test.zig");
 /// Comprehensive Phase 11.2b (`STD-03` §4) 4-tier KATs, `SimReactor`, loopback TLS/HTTP, & negative safety suite.
 pub const phase11_std03_gates_test = @import("unit/phase11_std03_gates_test.zig");
-/// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1A) reflection, `@derive`, `@black_box`, `@no_fuzz_instrument`, & `384 B` TLS suite.
+/// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1A) reflection, `@derive`, `@black_box`, `@no_fuzz_instrument`, & `1024-byte` TLS suite.
 pub const phase11_std04_step1_test = @import("unit/phase11_std04_step1_test.zig");
 /// Comprehensive Phase 11.3 (`STD-04` Mandatory Step 1B) OS TTY/Winsize, `get_var_buf`, `AllocTelemetryTls`, & CLI runner suite.
 pub const phase11_std04_step1b_test = @import("unit/phase11_std04_step1b_test.zig");
@@ -148,7 +149,7 @@ pub const phase11_std04_fuzz = @import("fuzz/phase11_std04_fuzz.zig");
 pub const phase114d_cxd_ndjson_doc_fuzz = @import("fuzz/phase114d_cxd_ndjson_doc_fuzz.zig");
 /// Phase 11.4e (`STD-08`) deterministic PRNG fuzzing suite (`Color.parse_hex`, `ansi` UAX #29/CSI/OSC, `cli` v2, & EAF `time`).
 pub const phase114e_std08_fuzz = @import("fuzz/phase114e_std08_fuzz.zig");
-/// Repository-wide drift guards (zero colored emojis, CLI parity, diagnostic catalog, `< 150` col format).
+/// Repository-wide drift guards (zero colored emojis, CLI parity, diagnostic catalog, `<= 150` col format).
 pub const drift_guard_test = @import("drift/drift_guard_test.zig");
 
 test "test_runner_references_all_phase0_to_phase11_verification_suites" {

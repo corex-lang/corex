@@ -35,9 +35,9 @@ const type_system = corex.type_system;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `cx/std04_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `54` mounted standard-library `FileId`s (`53` `STD_CORE_MODULES` + `1` probe).
+    /// Fixed storage for up to `56` mounted standard-library `FileId`s (`55` `STD_CORE_MODULES` + `1` probe).
     storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
-    /// Active count (`53` without probe, `54` with `cx/std04_probe`).
+    /// Active count (`55` without probe, `56` with `cx/std04_probe`).
     count: usize = 0,
     /// Optional `FileId` of the mounted `cx/std04_probe` submodule.
     probe_fid: FileId = .none,
@@ -50,7 +50,7 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..55`) module paths (`55` files).
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
@@ -94,7 +94,7 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all `53` canonical `core/` + `stdlib/cx/` files (plus optional `cx/std04_probe`) into `db`.
+/// Mounts all `55` canonical `core/` + `stdlib/cx/` files (plus optional `cx/std04_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3310,9 +3310,28 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\        return false;
         \\    }
         \\    let rendered: str = str.from_utf8(written) catch return false;
-        \\    return rendered.contains("éab\x1B[0m…")
-        \\        and rendered.contains("╭──\x1B[0m…")
-        \\        and rendered.contains("\x1B(Bhel\x1B[0m…");
+        \\    if rendered.contains("\x1B")
+        \\        or not rendered.contains("│ éab… │")
+        \\        or not rendered.contains("│ ╭──… │")
+        \\        or not rendered.contains("│ hel… │") {
+        \\        return false;
+        \\    }
+        \\    let color_caps = TermCaps {
+        \\        color_depth: .Ansi16,
+        \\        is_tty: true,
+        \\        sync_output_2026: false,
+        \\        width_cols: 80,
+        \\        ..
+        \\    };
+        \\    let color_row: [str; 1] = ["\x1B[31méabcdef"];
+        \\    let color_rows: [&[str]; 1] = [&color_row];
+        \\    var color_sw = SliceWriter.new(&mut scratch);
+        \\    var color_writer: Writer = color_sw.as_writer();
+        \\    if cli.render_box_table(&mut color_writer, &cols, &color_rows, caps: color_caps) is .Err(_) {
+        \\        return false;
+        \\    }
+        \\    let color_rendered: str = str.from_utf8(color_sw.written()) catch return false;
+        \\    return color_rendered.contains("\x1B[31méab\x1B[0m…");
         \\}
         \\
         \\/| Verifies `[T1-02]`: lossless `125`-digit, `324`-digit subnormal, and `1100`-digit TOML floats.

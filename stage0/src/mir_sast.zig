@@ -7031,6 +7031,8 @@ fn computeBodyProvenanceAndNllHorizonExt(
                 .min_target_depth = param_depth,
                 .raw_ptr_state = if (is_raw_ptr) .maybe_null else .unknown_or_non_ptr,
             };
+        } else if (loc.flags().is_static_const_backing) {
+            local_decl_depth[loc_i] = DEPTH_STATIC;
         } else {
             var decl_d: u16 = DEPTH_FN_FRAME;
             if (has_exact_scope_depths) {

@@ -172,8 +172,10 @@ pub const LocalFlags = packed struct(u8) {
     is_local_closure: bool = false,
     /// `true` if this local is the `_0` return slot.
     is_return_slot: bool = false,
-    /// Reserved zero padding bits.
-    _pad: u2 = 0,
+    /// `true` if this synthetic local backs a `'static` comptime slice/array constant aggregate.
+    is_static_const_backing: bool = false,
+    /// Reserved zero padding bit.
+    _pad: u1 = 0,
 };
 
 /// 16-byte local slot descriptor in `MirBody.locals` (`DR-13` §3.2).
@@ -3323,8 +3325,8 @@ const MirLowerer = struct {
                         const inner_slot = self.hir_store.extra_data.items[pair_off + 1];
                         if (outer_slot < self.hir_store.locals.items.len and
                             inner_slot < self.hir_store.locals.items.len and
-                            self.hir_store.locals.items[inner_slot].is_ref_capture and
-                            !self.hir_store.locals.items[outer_slot].is_ref_capture)
+                            self.hir_store.locals.items[inner_slot].is_ref_capture !=
+                                self.hir_store.locals.items[outer_slot].is_ref_capture)
                         {
                             const lid = self.mapHirLocal(outer_slot);
                             if (!lid.isNone()) {
@@ -3709,7 +3711,7 @@ const MirLowerer = struct {
         tok: TokenIndex,
     ) !void {
         const decl = self.body.locals.items[local_id.asInt()];
-        if (decl.flags().is_return_slot or decl.flags().is_arg) return;
+        if (decl.flags().is_return_slot or decl.flags().is_arg or decl.flags().is_static_const_backing) return;
         if (self.active_fsm_arm_storage) |arm_list| {
             for (arm_list.items) |existing_lid| {
                 if (existing_lid == local_id) return;
@@ -5679,6 +5681,9 @@ const MirLowerer = struct {
                         .operands = .{ .lhs = arr_extra, .rhs = agg.elem_len },
                     }, tok);
                     const arr_slot = try self.allocTempLocal(arr_ty, tok, true, false);
+                    var arr_flags = self.body.locals.items[arr_slot.asInt()].flags();
+                    arr_flags.is_static_const_backing = true;
+                    self.body.locals.items[arr_slot.asInt()].setFlags(arr_flags);
                     const arr_place = try self.makePlace(arr_slot, &.{});
                     try self.markStorageInit(arr_slot, tok);
                     _ = try self.ssa.emitInst(self.cur_bb, .{
@@ -8539,6 +8544,10 @@ const MirLowerer = struct {
                         inner_hir_local < self.hir_store.locals.items.len and
                         self.hir_store.locals.items[inner_hir_local].is_ref_capture and
                         !self.hir_store.locals.items[outer_hir_local].is_ref_capture;
+                    const is_deref_ref_cap = outer_hir_local < self.hir_store.locals.items.len and
+                        inner_hir_local < self.hir_store.locals.items.len and
+                        !self.hir_store.locals.items[inner_hir_local].is_ref_capture and
+                        self.hir_store.locals.items[outer_hir_local].is_ref_capture;
                     if (is_addr_ref_cap) {
                         const inner_ty = self.hir_store.locals.items[inner_hir_local].type_id;
                         const is_mut_ref = self.pool.getNode(self.pool.unwrapUnderlyingType(inner_ty)).tag == .mut_ref_ty;
@@ -8550,6 +8559,14 @@ const MirLowerer = struct {
                             .operands = .{ .lhs = place.asInt(), .rhs = @intFromBool(is_mut_ref) },
                         }, tok);
                         try cap_vals.append(self.allocator, addr_val.asInt());
+                    } else if (is_deref_ref_cap) {
+                        const deref_val = try self.loadPlaceValue(
+                            try self.makePlace(lid, &[1]MirProjection{.{ .kind = .deref }}),
+                            self.hir_store.locals.items[inner_hir_local].type_id,
+                            tok,
+                            false,
+                        );
+                        try cap_vals.append(self.allocator, deref_val.asInt());
                     } else if (self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                         const place = try self.makePlace(lid, &.{});
                         const val = try self.loadPlaceValue(
