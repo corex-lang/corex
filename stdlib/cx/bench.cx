@@ -23,6 +23,7 @@ use ./mem.{
     ALLOC_MODE_SIM_FAULT,
     AllocStats,
     Arena,
+    FixedBuffer,
     System,
     disable_alloc_telemetry,
     enable_alloc_telemetry,
@@ -31,7 +32,7 @@ use ./mem.{
     reset_alloc_telemetry,
     snapshot_alloc_telemetry,
 };
-use ./path.Path;
+use ./path.{Path, PathBuf};
 use ./serde.SerdeError;
 use ./serde/json;
 use ./str.{String, format_into, from_utf8, parse_int};
@@ -913,11 +914,26 @@ fn is_valid_baseline_name(name: str, /): bool {
 
 /| Formats `<dir>/<name>.json` into `path_buf` after validating `name`.
 fn build_baseline_file_path(dir: str, name: str, path_buf: &mut [u8; 512], /): str!BenchError {
-    if not is_valid_baseline_name(name) or dir.is_empty() {
+    if not is_valid_baseline_name(name) or dir.is_empty() or dir.len() > path_buf.len() {
         return .Err(.InvalidBaselineName);
     }
-    let trimmed_dir: str = if dir.ends_with("/") or dir.ends_with("\\") => dir[..$-1_usize] else dir;
-    return match format_into(path_buf, f"{trimmed_dir}/{name}.json") {
+    var stack_mem: [u8; 2_048] = [0_u8; 2_048];
+    var fba = FixedBuffer.init(&mut stack_mem);
+    var out_len = 0_usize;
+    with context.allocator = fba.as_handle() {
+        let full_pb: PathBuf = (Path(dir) / name).as_path().with_added_suffix(".json");
+        let raw: &[u8] = full_pb.as_os_bytes();
+        if raw.is_empty() or raw.len() > path_buf.len() {
+            return .Err(.InvalidBaselineName);
+        }
+        out_len = raw.len();
+        var i = 0_usize;
+        while i < out_len {
+            path_buf[i] = raw[i];
+            i += 1_usize;
+        }
+    }
+    return match from_utf8(path_buf[0..out_len]) {
         .Ok(path_str) => .Ok(path_str),
         .Err(_) => .Err(.InvalidBaselineName),
     };

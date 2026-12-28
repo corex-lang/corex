@@ -666,8 +666,7 @@ fn resolveCrossModuleImplOrReexportIndex(
             const cand_fqn = view.symbolFqn(sym_i);
             const last_dot = std.mem.lastIndexOfScalar(u8, cand_fqn, '.') orelse continue;
             const owner_fqn = cand_fqn[0..last_dot];
-            const owner_short = extractSymbolTailView(owner_fqn);
-            if (!std.mem.eql(u8, owner_short, lead_type_name)) continue;
+            if (!std.mem.eql(u8, extractSymbolTailView(owner_fqn), lead_type_name)) continue;
 
             if (rest_tail.len == 0) {
                 if (view.findSymbolIndex(owner_fqn)) |owner_idx| return owner_idx;
@@ -2681,8 +2680,14 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
         if (top_kind == .impl_item) {
             try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
             // Identify inherent `impl TargetType` (skip `impl Trait for TargetType` for inherent method lists):
+            const ImplTargetSpec = struct {
+                /// Optional module-alias prefix before `.` (`"path"` in `impl path.Path`).
+                mod_alias: []const u8 = "",
+                /// Unqualified target nominal or primitive type name (`"Path"` in `impl path.Path`).
+                type_name: []const u8,
+            };
             var has_for_kw = false;
-            var target_names: std.ArrayListUnmanaged([]const u8) = .empty;
+            var impl_targets: std.ArrayListUnmanaged(ImplTargetSpec) = .empty;
             for (item_children.items) |ic_id| {
                 const ic = cst_arena.getNode(ic_id);
                 if (ic.subtree_size == 1 and !ic.token.isNone()) {
@@ -2696,6 +2701,7 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
             var past_impl_kw = false;
             var bracket_depth: u32 = 0;
             var paren_depth: u32 = 0;
+            var pending_mod_alias: []const u8 = "";
             const first_impl_tok = firstRealTokenInCst(&cst_arena, &token_buffer, top_id);
             const last_impl_tok = lastRealTokenInCst(&cst_arena, &token_buffer, top_id);
             if (!first_impl_tok.isNone() and !last_impl_tok.isNone()) {
@@ -2718,6 +2724,7 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
                     }
                     // Skip `@attr` / `@attr(…)` annotations appearing inside `impl` headers:
                     if (rec.kind == .at) {
+                        pending_mod_alias = "";
                         var skip_u32 = tok_u32 + 1;
                         while (skip_u32 <= impl_end_u32) : (skip_u32 += 1) {
                             const skip_rec = token_buffer.getToken(TokenIndex.fromInt(skip_u32));
@@ -2760,7 +2767,7 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
                     } else if (bracket_depth == 0 and paren_depth == 0 and
                         (rec.kind.isIdentifier() or rec.kind == .prim_type))
                     {
-                        // Skip module-path qualifiers preceding `.` (`alias.TargetType`):
+                        // Record module-path qualifiers preceding `.` (`impl alias.TargetType`):
                         var next_real_kind: TokenKind = .eof;
                         var peek_u32 = tok_u32 + 1;
                         while (peek_u32 <= impl_end_u32) : (peek_u32 += 1) {
@@ -2769,25 +2776,40 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
                             next_real_kind = peek_rec.kind;
                             break;
                         }
-                        if (next_real_kind == .dot) continue;
+                        const tok_lex = tokenLexeme(source, &token_buffer, tid);
+                        if (next_real_kind == .dot) {
+                            pending_mod_alias = if (pending_mod_alias.len == 0)
+                                tok_lex
+                            else
+                                try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ pending_mod_alias, tok_lex });
+                            continue;
+                        }
 
-                        const t_name = tokenLexeme(source, &token_buffer, tid);
-                        if (t_name.len > 0) {
+                        const cur_alias = pending_mod_alias;
+                        pending_mod_alias = "";
+                        if (tok_lex.len > 0) {
                             var is_dup_target = false;
-                            for (target_names.items) |existing_target| {
-                                if (std.mem.eql(u8, existing_target, t_name)) {
+                            for (impl_targets.items) |existing_target| {
+                                if (std.mem.eql(u8, existing_target.mod_alias, cur_alias) and
+                                    std.mem.eql(u8, existing_target.type_name, tok_lex))
+                                {
                                     is_dup_target = true;
                                     break;
                                 }
                             }
                             if (!is_dup_target) {
-                                try target_names.append(arena_alloc, t_name);
+                                try impl_targets.append(arena_alloc, .{
+                                    .mod_alias = cur_alias,
+                                    .type_name = tok_lex,
+                                });
                             }
                         }
+                    } else if (bracket_depth == 0 and paren_depth == 0 and rec.kind != .dot) {
+                        pending_mod_alias = "";
                     }
                 }
             }
-            if (has_for_kw or target_names.items.len == 0) continue;
+            if (has_for_kw or impl_targets.items.len == 0) continue;
 
             for (item_children.items) |member_wrap_id| {
                 const wrap_kind = cst_arena.getNode(member_wrap_id).kind;
@@ -2830,17 +2852,34 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
                     .type_alias_item => .type_alias,
                     else => .method,
                 };
-                for (target_names.items) |target_ty_name| {
-                    const is_cross_file_target = !local_types.contains(target_ty_name) and
-                        imported_types.contains(target_ty_name);
-                    const owner_fqn = if (is_cross_file_target)
-                        imported_types.get(target_ty_name).?
-                    else
-                        try std.fmt.allocPrint(
-                            arena_alloc,
-                            "{s}.{s}",
-                            .{ module_fqn, target_ty_name },
-                        );
+                for (impl_targets.items) |target_spec| {
+                    const target_ty_name = target_spec.type_name;
+                    const cross_owner_fqn: ?[]const u8 = if (!local_types.contains(target_ty_name)) blk_cross: {
+                        if (imported_types.get(target_ty_name)) |imp_fqn| break :blk_cross imp_fqn;
+                        if (target_spec.mod_alias.len > 0) {
+                            if (imported_mod_aliases.get(target_spec.mod_alias)) |alias_mod_fqn| {
+                                break :blk_cross try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "{s}.{s}",
+                                    .{ alias_mod_fqn, target_ty_name },
+                                );
+                            }
+                            if (std.mem.indexOfScalar(u8, target_spec.mod_alias, '/') != null) {
+                                break :blk_cross try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "{s}.{s}",
+                                    .{ target_spec.mod_alias, target_ty_name },
+                                );
+                            }
+                        }
+                        break :blk_cross null;
+                    } else null;
+                    const is_cross_file_target = cross_owner_fqn != null;
+                    const owner_fqn = cross_owner_fqn orelse try std.fmt.allocPrint(
+                        arena_alloc,
+                        "{s}.{s}",
+                        .{ module_fqn, target_ty_name },
+                    );
                     const base_ord: u32 = if (is_cross_file_target)
                         (module_ordinal +| 1) *| 1024
                     else
@@ -5303,11 +5342,10 @@ fn renderModuleSignatures(
             "";
         if (owner_fqn.len > 0 and !std.mem.eql(u8, owner_fqn, active_cross_owner)) {
             active_cross_owner = owner_fqn;
-            const owner_short = extractSymbolTailView(owner_fqn);
             if (format == .pretty and row_count >= MAX_PRETTY_SIGNATURE_ROWS) {
                 extra_rows += 1;
             } else {
-                try writer.print("impl {s}\n", .{owner_short});
+                try writer.print("impl {s}\n", .{extractSymbolTailView(owner_fqn)});
                 row_count += 1;
             }
         }

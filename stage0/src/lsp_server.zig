@@ -4606,7 +4606,7 @@ fn discoverStdCoreRepoPrefix(session: *LspSession) !void {
     }
 }
 
-/// Mounts the 53-file `STD_CORE_CANONICAL_MODULES` (`core/lib.cx`, `stdlib/cx/lib.cx`, & submodules) once on first demand.
+/// Mounts all `STD_CORE_CANONICAL_MODULES` (`core/lib.cx`, `stdlib/cx/lib.cx`, & submodules) once on first demand.
 fn ensureWorkspaceCoreStdlibMounted(session: *LspSession) !void {
     if (session.has_mounted_std_core) return;
     if (!session.db.cx_stdlib_root_fid.isNone() or session.db.root_module_files.count() > 0) {
@@ -18465,6 +18465,75 @@ fn hasExplicitFileAliasForTarget(
     return false;
 }
 
+/// Appends non-imported same-name `@constructor` symbols (and overload groups/members) in `scope_id` into `out_syms`.
+fn appendSameNameConstructorsInScope(
+    sym_table: *const SymbolTable,
+    alloc: std.mem.Allocator,
+    scope_id: ScopeId,
+    skip_sym: SymbolIndex,
+    target_name: SymbolId,
+    out_syms: *std.ArrayListUnmanaged(SymbolIndex),
+) !void {
+    if (scope_id.isNone()) return;
+    const appendUnique = struct {
+        /// Appends `cand_idx` to `list` when distinct from `skip_idx` and not already recorded.
+        fn run(
+            list_alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(SymbolIndex),
+            cand_idx: SymbolIndex,
+            skip_idx: SymbolIndex,
+        ) !void {
+            if (cand_idx.isNone() or cand_idx == skip_idx) return;
+            for (list.items) |existing_idx| {
+                if (existing_idx == cand_idx) return;
+            }
+            try list.append(list_alloc, cand_idx);
+        }
+    }.run;
+
+    for (sym_table.getScopeMembers(scope_id)) |mem_idx| {
+        const mem_sym = sym_table.getSymbol(mem_idx).*;
+        if (!isConstructorCallableSymbol(sym_table, mem_sym) or
+            mem_sym.sym_extra_flags.is_tuple_struct_ctor or
+            mem_sym.flags.is_imported or mem_sym.name != target_name)
+        {
+            continue;
+        }
+        try appendUnique(alloc, out_syms, mem_idx, skip_sym);
+        if (mem_sym.kind == .overload_group_sym) {
+            const ov_idx = mem_sym.target_symbol.asInt();
+            if (ov_idx < sym_table.overload_sets.items.len) {
+                for (sym_table.overload_sets.items[ov_idx].members.items) |ov_mem_idx| {
+                    try appendUnique(alloc, out_syms, ov_mem_idx, skip_sym);
+                }
+            }
+        }
+    }
+
+    const direct_val_idx = sym_table.lookupInScopeDirect(
+        scope_id,
+        target_name,
+        symbol_resolver.NamespaceMask.VALUE_ONLY,
+    );
+    if (!direct_val_idx.isNone()) {
+        const direct_sym = sym_table.getSymbol(direct_val_idx).*;
+        if (isConstructorCallableSymbol(sym_table, direct_sym) and
+            !direct_sym.sym_extra_flags.is_tuple_struct_ctor and
+            !direct_sym.flags.is_imported)
+        {
+            try appendUnique(alloc, out_syms, direct_val_idx, skip_sym);
+            if (direct_sym.kind == .overload_group_sym) {
+                const ov_idx = direct_sym.target_symbol.asInt();
+                if (ov_idx < sym_table.overload_sets.items.len) {
+                    for (sym_table.overload_sets.items[ov_idx].members.items) |ov_mem_idx| {
+                        try appendUnique(alloc, out_syms, ov_mem_idx, skip_sym);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Collects `canonical_sym` plus any co-located multi-target `impl T1 | T2` sibling symbol slots sharing its exact declaration span (`DR-26B`).
 fn collectColocatedImplSiblingSymbols(
     session: *LspSession,
@@ -18504,36 +18573,7 @@ fn collectColocatedImplSiblingSymbols(
         }
     }
 
-    // [1b] Co-locate nominal type (`struct`/`enum`/`union`) and same-name `@constructor` `.fn_sym` for atomic `F2` rename:
-    const appendSameNameConstructorsInScope = struct {
-        fn run(
-            sym_table: *const SymbolTable,
-            alloc: std.mem.Allocator,
-            scope_id: ScopeId,
-            skip_sym: SymbolIndex,
-            target_name: SymbolId,
-            list: *std.ArrayListUnmanaged(SymbolIndex),
-        ) !void {
-            if (scope_id.isNone()) return;
-            for (sym_table.getScopeMembers(scope_id)) |mem_idx| {
-                if (mem_idx == skip_sym) continue;
-                const mem_sym = sym_table.getSymbol(mem_idx).*;
-                if (mem_sym.kind == .fn_sym and mem_sym.extra_flags.is_constructor and
-                    !mem_sym.sym_extra_flags.is_tuple_struct_ctor and
-                    !mem_sym.flags.is_imported and mem_sym.name == target_name)
-                {
-                    var already_present = false;
-                    for (list.items) |ex_idx| {
-                        if (ex_idx == mem_idx) {
-                            already_present = true;
-                            break;
-                        }
-                    }
-                    if (!already_present) try list.append(alloc, mem_idx);
-                }
-            }
-        }
-    }.run;
+    // [1b] Co-locate nominal type (`struct`/`enum`/`union`) and same-name `@constructor` symbols for atomic `F2` rename:
     const is_nominal_type = switch (base_sym.kind) {
         .struct_sym, .enum_sym, .union_sym => true,
         else => false,
@@ -18555,10 +18595,18 @@ fn collectColocatedImplSiblingSymbols(
             base_sym.name,
             out_syms,
         );
-    } else if (base_sym.kind == .fn_sym and base_sym.extra_flags.is_constructor and
+    } else if (isConstructorCallableSymbol(&session.db.symbol_table, base_sym) and
         !base_sym.scope_id.isNone() and
         base_sym.scope_id.asInt() < session.db.symbol_table.scope_arena.countScopes())
     {
+        try appendSameNameConstructorsInScope(
+            &session.db.symbol_table,
+            arena_alloc,
+            base_sym.scope_id,
+            canonical_sym,
+            base_sym.name,
+            out_syms,
+        );
         const sc_rec = session.db.symbol_table.scope_arena.getScope(base_sym.scope_id);
         var owner_nom_idx: SymbolIndex = .none;
         if (sc_rec.kind == .nominal_type_scope) {
@@ -25906,7 +25954,11 @@ fn validateRenamableSymbolAtCursor(
 }
 
 /// Validates `new_name` against `DR-03` identifier syntax and casing rules for `sym`.
-fn isValidDr03RenameIdentifier(sym: SymbolRecord, new_name: []const u8) bool {
+fn isValidDr03RenameIdentifier(
+    sym_table: *const SymbolTable,
+    sym: SymbolRecord,
+    new_name: []const u8,
+) bool {
     if (new_name.len == 0 or NON_RENAMABLE_IDENT_SET.has(new_name)) return false;
     // Verify every byte is valid ASCII identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`):
     if (!std.ascii.isAlphabetic(new_name[0]) and new_name[0] != '_') return false;
@@ -25945,7 +25997,11 @@ fn isValidDr03RenameIdentifier(sym: SymbolRecord, new_name: []const u8) bool {
     } else if (is_expecting_screaming) {
         return classified.kind == .const_ident and classified.is_canonical;
     }
-    if (sym.kind == .fn_sym and sym.extra_flags.is_constructor) {
+    if (isConstructorCallableSymbol(sym_table, sym) or
+        (sym.kind == .use_alias_sym and !sym.target_symbol.isNone() and
+            sym.target_symbol.asInt() < sym_table.countSymbols() and
+            isConstructorCallableSymbol(sym_table, sym_table.getSymbol(sym.target_symbol).*)))
+    {
         return classified.kind == .type_ident and classified.is_canonical;
     }
     if (sym.kind == .fn_sym and sym.extra_flags.is_builder) {
@@ -26660,7 +26716,7 @@ fn handleRenameRequest(
     };
 
     const target_sym = session.db.symbol_table.getSymbol(validated.target_sym_idx).*;
-    if (!isValidDr03RenameIdentifier(target_sym, new_name)) {
+    if (!isValidDr03RenameIdentifier(&session.db.symbol_table, target_sym, new_name)) {
         return sendJsonRpcError(
             session,
             out_writer,

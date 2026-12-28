@@ -749,6 +749,8 @@ struct WalkFrame {
 struct WalkEngineState {
     /| Active ancestor directory stack (`len <= MAX_WALK_DEPTH`).
     frames: Vec[WalkFrame],
+    /| Jumped-prefix ancestor `(dev_id, ino_id)` pairs recorded before the walk root frame (`follow_symlinks`).
+    root_ancestors: Vec[(u64, u64)],
     /| Directory most recently yielded by `next()`, opened on the following `next()` unless pruned by `skip_current_dir()`.
     pending_dir: WalkPendingDir?,
     /| Maximum 1-based depth bound (`1..=MAX_WALK_DEPTH`).
@@ -1489,16 +1491,33 @@ fn try_reactor_fs_submit(
     return .Some(sim_rc);
 }
 
+/| Returns `true` when an attached `context.reactor` actively intercepts `SIM_OP_FS_*` operations (`SimVfs`).
+fn is_sim_fs_reactor_active(): bool {
+    if context.reactor.vtable.is_null() {
+        return false;
+    }
+    return try_reactor_fs_submit(
+        SIM_OP_FS_STAT,
+        0_u8,
+        -1,
+        0_u64,
+        .null,
+        0_usize,
+        0_u32,
+    ) is .Some(_);
+}
+
 /| Converts a negative `SimReactor` fault return code into `FsError` (`ErrDomain.SimFault`).
 fn sim_rc_to_fs_error(sim_rc: i64, op: IoOp, path_bytes: &[u8], /): FsError {
-    let fault_code = (0_i64 -% sim_rc) as% i32;
-    return attach_failed_path(FsError.from_raw_os(fault_code, domain: .SimFault, op: op), path_bytes);
+    return attach_failed_path(
+        FsError.from_raw_os((0_i64 -% sim_rc) as% i32, domain: .SimFault, op: op),
+        path_bytes,
+    );
 }
 
 /| Converts a negative `SimReactor` fault return code into `IoError` (`ErrDomain.SimFault`).
 fn sim_rc_to_io_error(sim_rc: i64, op: IoOp, /): IoError {
-    let fault_code = (0_i64 -% sim_rc) as% i32;
-    return IoError.from_raw_os(fault_code, domain: .SimFault, op: op);
+    return IoError.from_raw_os((0_i64 -% sim_rc) as% i32, domain: .SimFault, op: op);
 }
 
 /| Constructs a simulated `FileLock` from `sim_fd`.
@@ -1913,10 +1932,75 @@ fn win32_filetime_to_systime(ft: sys.windows.Win32FileTime, /): SystemTime? {
 @cfg(target.os == "windows")
 fn is_win32_name_surrogate(attrs: u32, reparse_tag: u32, /): bool {
     return (attrs & sys.windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0_u32
-        and (
-            reparse_tag == 0_u32
-                or (reparse_tag & sys.windows.IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0_u32
-        );
+        and (reparse_tag & sys.windows.IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0_u32;
+}
+
+/| Queries `WIN32_FIND_DATAW.dwReserved0` (`reparse_tag`) for `wpath_ptr` via `FindFirstFileExW` -> `FindClose`.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn win32_query_reparse_tag_w(wpath_ptr: *u16, /): u32 {
+    var find_data = @default_init[sys.windows.Win32FindDataW]();
+    let find_h: *mut opaque = unsafe {
+        sys.windows.win32_find_first_file_ex_w(
+            wpath_ptr,
+            sys.windows.FIND_INFO_BASIC,
+            &raw mut find_data,
+            0,
+            .null,
+            0_u32,
+        )
+    };
+    if is_invalid_win_handle(find_h) {
+        return 0_u32;
+    }
+    unsafe {
+        _ = sys.windows.win32_find_close(find_h);
+    }
+    if (find_data.file_attributes & sys.windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0_u32 {
+        return find_data.reserved0;
+    }
+    return 0_u32;
+}
+
+/| Queries `reparse_tag` via `GetFinalPathNameByHandleW` -> `FindFirstFileExW` when `FileAttributeTagInfo` fails.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn win32_query_handle_reparse_tag(raw_fd: *mut opaque, /): u32 {
+    var stack_u16: [u16; 520] = [0_u16; 520];
+    let len1: u32 = unsafe {
+        sys.windows.win32_get_final_path_name_by_handle_w(
+            raw_fd,
+            &raw mut stack_u16[0],
+            520_u32,
+            0_u32,
+        )
+    };
+    if len1 == 0_u32 {
+        return 0_u32;
+    }
+    if len1 < 520_u32 {
+        return win32_query_reparse_tag_w(&raw stack_u16[0]);
+    }
+    let cap_u16 = (len1 as usize) +% 4_usize;
+    let dyn_mem: *mut u8 = System
+        .handle()
+        .alloc(Layout { size: cap_u16 * 2_usize, alignment: 2_usize }) catch {
+        return 0_u32;
+    };
+    let dyn_u16 = dyn_mem.cast[u16]();
+    let len2: u32 = unsafe {
+        sys.windows.win32_get_final_path_name_by_handle_w(
+            raw_fd,
+            dyn_u16,
+            cap_u16 as% u32,
+            0_u32,
+        )
+    };
+    let tag: u32 = if len2 > 0_u32 and (len2 as usize) < cap_u16 {
+        win32_query_reparse_tag_w(dyn_u16 as *u16)
+    } else {
+        0_u32
+    };
+    System.handle().dealloc(dyn_mem, Layout { size: cap_u16 * 2_usize, alignment: 2_usize });
+    return tag;
 }
 
 /| Classifies Win32 `file_attributes` + optional `reparse_tag` + `GetFileType` into `FileType`.
@@ -2374,6 +2458,8 @@ fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
         };
         if tag_ok != 0 {
             reparse_tag = tag_info.reparse_tag;
+        } else {
+            reparse_tag = win32_query_handle_reparse_tag(raw_fd);
         }
     }
     let ftype: FileType = classify_win32_attrs(info.file_attributes, reparse_tag, win_ftype);
@@ -3454,15 +3540,20 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsErr
     let ex_ok: i32 = unsafe {
         sys.windows.win32_get_file_attributes_ex_w(wpath.as_ptr(), 0, &raw mut attr_data)
     };
-    let last_err: FsError = win32_last_fs_error(.Stat, path_bytes);
-    wpath.deinit();
     if ex_ok == 0 {
+        let last_err: FsError = win32_last_fs_error(.Stat, path_bytes);
+        wpath.deinit();
         return .Err(last_err);
     }
+    var reparse_tag = 0_u32;
+    if (attr_data.file_attributes & sys.windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0_u32 {
+        reparse_tag = win32_query_reparse_tag_w(wpath.as_ptr());
+    }
+    wpath.deinit();
     let is_dir: bool = (attr_data.file_attributes & sys.windows.FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
     let ftype: FileType = classify_win32_attrs(
         attr_data.file_attributes,
-        0_u32,
+        reparse_tag,
         sys.windows.FILE_TYPE_DISK,
     );
     return .Ok(
@@ -3543,7 +3634,8 @@ fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     if attrs != sys.windows.INVALID_FILE_ATTRIBUTES {
         if (attrs & sys.windows.FILE_ATTRIBUTE_DIRECTORY) != 0_u32 {
             // Directory symlink / junction cannot be removed by `DeleteFileW`:
-            if (attrs & sys.windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0_u32 {
+            if (attrs & sys.windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0_u32
+                and is_win32_name_surrogate(attrs, win32_query_reparse_tag_w(wpath.as_ptr())) {
                 let rm_junc: i32 = unsafe {
                     sys.windows.win32_remove_directory_w(wpath.as_ptr())
                 };
@@ -3551,6 +3643,9 @@ fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
                     wpath.deinit();
                     return .Ok(());
                 }
+                let junc_err: FsError = win32_last_fs_error(.Unlink, path_bytes);
+                wpath.deinit();
+                return .Err(junc_err);
             }
             wpath.deinit();
             return .Err(
@@ -3706,9 +3801,10 @@ fn win32_publish_handle_to_dst(
     dst_bytes: &[u8],
     perms: FilePermissions,
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
-    if durability != .FastLocal {
+    if durability != .FastLocal and not already_synced_file {
         let flush_ok: i32 = unsafe {
             sys.windows.win32_flush_file_buffers(tmp_handle)
         };
@@ -3925,6 +4021,7 @@ fn os_staged_atomic_publish(
         dst_path.as_os_bytes(),
         perms,
         durability,
+        false,
     );
 }
 
@@ -3948,13 +4045,20 @@ fn os_publish_staged_path(
     staged_bytes: &[u8],
     dst_bytes: &[u8],
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
     var wstaged: Win32PathBuf = Win32PathBuf.encode(staged_bytes, .AutoPromote, .Rename)?;
+    var desired_access: u32 = sys.windows.DELETE_ACCESS | sys.windows.FILE_READ_ATTRIBUTES;
+    if already_synced_file {
+        desired_access |= sys.windows.FILE_WRITE_ATTRIBUTES;
+    } else {
+        desired_access |= sys.windows.GENERIC_WRITE;
+    }
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
             wstaged.as_ptr(),
-            sys.windows.GENERIC_WRITE | sys.windows.DELETE_ACCESS | sys.windows.FILE_READ_ATTRIBUTES,
+            desired_access,
             sys.windows.FILE_SHARE_ALL,
             .null,
             sys.windows.OPEN_EXISTING,
@@ -3985,6 +4089,7 @@ fn os_publish_staged_path(
         dst_bytes,
         cur_meta.permissions,
         durability,
+        already_synced_file,
     );
 }
 
@@ -4145,7 +4250,12 @@ fn os_materialize_file(
         wsrc.deinit();
         wtmp.deinit();
         if hl_ok != 0 {
-            if os_publish_staged_path(link_tmp.as_os_bytes(), dst_bytes, .FastLocal) is .Ok(_) {
+            if os_publish_staged_path(
+                link_tmp.as_os_bytes(),
+                dst_bytes,
+                .FastLocal,
+                false,
+            ) is .Ok(_) {
                 return .Ok(.Hardlinked);
             }
             os_remove_file(link_tmp.as_os_bytes()) catch {};
@@ -5293,7 +5403,8 @@ fn os_rename_path(
     replace_existing: bool,
     /,
 ): unit!FsError {
-    if replace_existing and os_publish_staged_path(src_bytes, dst_bytes, .FastLocal) is .Ok(_) {
+    if replace_existing
+        and os_publish_staged_path(src_bytes, dst_bytes, .FastLocal, false) is .Ok(_) {
         return .Ok(());
     }
     var wsrc: Win32PathBuf = Win32PathBuf.encode(src_bytes, .AutoPromote, .Rename)?;
@@ -7132,9 +7243,10 @@ fn os_publish_staged_path(
     staged_bytes: &[u8],
     dst_bytes: &[u8],
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
-    if durability != .FastLocal {
+    if durability != .FastLocal and not already_synced_file {
         var f_staged = File {
             raw_fd: bits_to_raw_fd(
                 os_file_open(
@@ -8024,13 +8136,27 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
         };
         match next_opt {
             .Some(item) => {
-                if PosixCStrBuf.encode(item.name.as_os_bytes(), .Unlink) is .Ok(var cname) {
-                    if item.file_type != .Directory {
-                        let ul_rc: i32 = unsafe {
-                            sys.linux.linux_unlinkat(top_fd, cname.as_ptr(), 0)
-                        };
-                        if ul_rc < 0 {
-                            let ul_err: i32 = linux_errno();
+                var cname: PosixCStrBuf = match PosixCStrBuf.encode(
+                    item.name.as_os_bytes(),
+                    .Unlink,
+                ) {
+                    .Ok(encoded) => encoded,
+                    .Err(enc_err) => {
+                        fatal_err = .Some(enc_err);
+                        break;
+                    },
+                };
+                var should_descend_dir: bool = item.file_type == .Directory
+                    or item.file_type == .Unknown;
+                if not should_descend_dir {
+                    let ul_rc: i32 = unsafe {
+                        sys.linux.linux_unlinkat(top_fd, cname.as_ptr(), 0)
+                    };
+                    if ul_rc < 0 {
+                        let ul_err: i32 = linux_errno();
+                        if ul_err == sys.linux.EISDIR or ul_err == sys.linux.EPERM {
+                            should_descend_dir = true;
+                        } else {
                             if ul_err != sys.linux.ENOENT {
                                 fatal_err = .Some(
                                     attach_failed_path(
@@ -8043,75 +8169,78 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
                                     ),
                                 );
                             }
+                            cname.deinit();
+                        }
+                    } else {
+                        cname.deinit();
+                    }
+                }
+                if should_descend_dir {
+                    let child_fd: i32 = unsafe {
+                        sys.linux.linux_openat_mode(top_fd, cname.as_ptr(), dir_flags, 0_u32)
+                    };
+                    if child_fd >= 0 {
+                        cname.deinit();
+                        if stack_fds.len() >= MAX_WALK_DEPTH {
+                            unsafe {
+                                _ = sys.linux.linux_close(child_fd);
+                            }
+                            fatal_err = .Some(
+                                attach_failed_path(
+                                    FsError.from_kind(.FilesystemLoop, op: .Unlink),
+                                    path_bytes,
+                                ),
+                            );
+                        } else {
+                            match os_walk_dir_entries_open(child_fd as isize) {
+                                .Ok(child_iter) => {
+                                    stack_fds.push(child_fd);
+                                    stack_parents.push(top_fd);
+                                    stack_names.push(own item.name);
+                                    stack_iters.push(child_iter);
+                                },
+                                .Err(cie) => {
+                                    unsafe {
+                                        _ = sys.linux.linux_close(child_fd);
+                                    }
+                                    fatal_err = .Some(cie);
+                                },
+                            }
+                        }
+                    } else {
+                        let c_err: i32 = linux_errno();
+                        if c_err == sys.linux.ELOOP or c_err == sys.linux.ENOTDIR {
+                            let fb_rc: i32 = unsafe {
+                                sys.linux.linux_unlinkat(top_fd, cname.as_ptr(), 0)
+                            };
+                            if fb_rc < 0 {
+                                let fb_err: i32 = linux_errno();
+                                if fb_err != sys.linux.ENOENT {
+                                    fatal_err = .Some(
+                                        attach_failed_path(
+                                            FsError.from_raw_os(
+                                                fb_err,
+                                                domain: .PosixErrno,
+                                                op: .Unlink,
+                                            ),
+                                            path_bytes,
+                                        ),
+                                    );
+                                }
+                            }
+                        } else if c_err != sys.linux.ENOENT {
+                            fatal_err = .Some(
+                                attach_failed_path(
+                                    FsError.from_raw_os(
+                                        c_err,
+                                        domain: .PosixErrno,
+                                        op: .Unlink,
+                                    ),
+                                    path_bytes,
+                                ),
+                            );
                         }
                         cname.deinit();
-                    } else {
-                        let child_fd: i32 = unsafe {
-                            sys.linux.linux_openat_mode(top_fd, cname.as_ptr(), dir_flags, 0_u32)
-                        };
-                        if child_fd >= 0 {
-                            cname.deinit();
-                            if stack_fds.len() >= MAX_WALK_DEPTH {
-                                unsafe {
-                                    _ = sys.linux.linux_close(child_fd);
-                                }
-                                fatal_err = .Some(
-                                    attach_failed_path(
-                                        FsError.from_kind(.FilesystemLoop, op: .Unlink),
-                                        path_bytes,
-                                    ),
-                                );
-                            } else {
-                                match os_walk_dir_entries_open(child_fd as isize) {
-                                    .Ok(child_iter) => {
-                                        stack_fds.push(child_fd);
-                                        stack_parents.push(top_fd);
-                                        stack_names.push(own item.name);
-                                        stack_iters.push(child_iter);
-                                    },
-                                    .Err(cie) => {
-                                        unsafe {
-                                            _ = sys.linux.linux_close(child_fd);
-                                        }
-                                        fatal_err = .Some(cie);
-                                    },
-                                }
-                            }
-                        } else {
-                            let c_err: i32 = linux_errno();
-                            if c_err == sys.linux.ELOOP or c_err == sys.linux.ENOTDIR {
-                                let fb_rc: i32 = unsafe {
-                                    sys.linux.linux_unlinkat(top_fd, cname.as_ptr(), 0)
-                                };
-                                if fb_rc < 0 {
-                                    let fb_err: i32 = linux_errno();
-                                    if fb_err != sys.linux.ENOENT {
-                                        fatal_err = .Some(
-                                            attach_failed_path(
-                                                FsError.from_raw_os(
-                                                    fb_err,
-                                                    domain: .PosixErrno,
-                                                    op: .Unlink,
-                                                ),
-                                                path_bytes,
-                                            ),
-                                        );
-                                    }
-                                }
-                            } else if c_err != sys.linux.ENOENT {
-                                fatal_err = .Some(
-                                    attach_failed_path(
-                                        FsError.from_raw_os(
-                                            c_err,
-                                            domain: .PosixErrno,
-                                            op: .Unlink,
-                                        ),
-                                        path_bytes,
-                                    ),
-                                );
-                            }
-                            cname.deinit();
-                        }
                     }
                 }
             },
@@ -8126,8 +8255,17 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
                         _ = sys.linux.linux_close(done_fd);
                     }
                 }
-                if par_fd >= 0
-                    and PosixCStrBuf.encode(done_name.as_os_bytes(), .Unlink) is .Ok(var cdone) {
+                if par_fd >= 0 {
+                    var cdone: PosixCStrBuf = match PosixCStrBuf.encode(
+                        done_name.as_os_bytes(),
+                        .Unlink,
+                    ) {
+                        .Ok(encoded) => encoded,
+                        .Err(enc_err) => {
+                            fatal_err = .Some(enc_err);
+                            break;
+                        },
+                    };
                     let rmd_rc: i32 = unsafe {
                         sys.linux.linux_unlinkat(par_fd, cdone.as_ptr(), sys.linux.AT_REMOVEDIR)
                     };
@@ -9596,9 +9734,10 @@ fn os_publish_staged_path(
     staged_bytes: &[u8],
     dst_bytes: &[u8],
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
-    if durability != .FastLocal {
+    if durability != .FastLocal and not already_synced_file {
         var f_staged = File {
             raw_fd: bits_to_raw_fd(
                 os_file_open(
@@ -10445,13 +10584,27 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
         };
         match next_opt {
             .Some(item) => {
-                if PosixCStrBuf.encode(item.name.as_os_bytes(), .Unlink) is .Ok(var cname) {
-                    if item.file_type != .Directory {
-                        let ul_rc: i32 = unsafe {
-                            sys.macos.darwin_unlinkat(top_fd, cname.as_ptr(), 0)
-                        };
-                        if ul_rc < 0 {
-                            let ul_err: i32 = darwin_errno();
+                var cname: PosixCStrBuf = match PosixCStrBuf.encode(
+                    item.name.as_os_bytes(),
+                    .Unlink,
+                ) {
+                    .Ok(encoded) => encoded,
+                    .Err(enc_err) => {
+                        fatal_err = .Some(enc_err);
+                        break;
+                    },
+                };
+                var should_descend_dir: bool = item.file_type == .Directory
+                    or item.file_type == .Unknown;
+                if not should_descend_dir {
+                    let ul_rc: i32 = unsafe {
+                        sys.macos.darwin_unlinkat(top_fd, cname.as_ptr(), 0)
+                    };
+                    if ul_rc < 0 {
+                        let ul_err: i32 = darwin_errno();
+                        if ul_err == sys.macos.EISDIR or ul_err == sys.macos.EPERM {
+                            should_descend_dir = true;
+                        } else {
                             if ul_err != sys.macos.ENOENT {
                                 fatal_err = .Some(
                                     attach_failed_path(
@@ -10464,75 +10617,78 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
                                     ),
                                 );
                             }
+                            cname.deinit();
+                        }
+                    } else {
+                        cname.deinit();
+                    }
+                }
+                if should_descend_dir {
+                    let child_fd: i32 = unsafe {
+                        sys.macos.darwin_openat_mode(top_fd, cname.as_ptr(), dir_flags, 0_u32)
+                    };
+                    if child_fd >= 0 {
+                        cname.deinit();
+                        if stack_fds.len() >= MAX_WALK_DEPTH {
+                            unsafe {
+                                _ = sys.macos.darwin_close(child_fd);
+                            }
+                            fatal_err = .Some(
+                                attach_failed_path(
+                                    FsError.from_kind(.FilesystemLoop, op: .Unlink),
+                                    path_bytes,
+                                ),
+                            );
+                        } else {
+                            match os_walk_dir_entries_open(child_fd as isize) {
+                                .Ok(child_iter) => {
+                                    stack_fds.push(child_fd);
+                                    stack_parents.push(top_fd);
+                                    stack_names.push(own item.name);
+                                    stack_iters.push(child_iter);
+                                },
+                                .Err(cie) => {
+                                    unsafe {
+                                        _ = sys.macos.darwin_close(child_fd);
+                                    }
+                                    fatal_err = .Some(cie);
+                                },
+                            }
+                        }
+                    } else {
+                        let c_err: i32 = darwin_errno();
+                        if c_err == sys.macos.ELOOP or c_err == sys.macos.ENOTDIR {
+                            let fb_rc: i32 = unsafe {
+                                sys.macos.darwin_unlinkat(top_fd, cname.as_ptr(), 0)
+                            };
+                            if fb_rc < 0 {
+                                let fb_err: i32 = darwin_errno();
+                                if fb_err != sys.macos.ENOENT {
+                                    fatal_err = .Some(
+                                        attach_failed_path(
+                                            FsError.from_raw_os(
+                                                fb_err,
+                                                domain: .PosixErrno,
+                                                op: .Unlink,
+                                            ),
+                                            path_bytes,
+                                        ),
+                                    );
+                                }
+                            }
+                        } else if c_err != sys.macos.ENOENT {
+                            fatal_err = .Some(
+                                attach_failed_path(
+                                    FsError.from_raw_os(
+                                        c_err,
+                                        domain: .PosixErrno,
+                                        op: .Unlink,
+                                    ),
+                                    path_bytes,
+                                ),
+                            );
                         }
                         cname.deinit();
-                    } else {
-                        let child_fd: i32 = unsafe {
-                            sys.macos.darwin_openat_mode(top_fd, cname.as_ptr(), dir_flags, 0_u32)
-                        };
-                        if child_fd >= 0 {
-                            cname.deinit();
-                            if stack_fds.len() >= MAX_WALK_DEPTH {
-                                unsafe {
-                                    _ = sys.macos.darwin_close(child_fd);
-                                }
-                                fatal_err = .Some(
-                                    attach_failed_path(
-                                        FsError.from_kind(.FilesystemLoop, op: .Unlink),
-                                        path_bytes,
-                                    ),
-                                );
-                            } else {
-                                match os_walk_dir_entries_open(child_fd as isize) {
-                                    .Ok(child_iter) => {
-                                        stack_fds.push(child_fd);
-                                        stack_parents.push(top_fd);
-                                        stack_names.push(own item.name);
-                                        stack_iters.push(child_iter);
-                                    },
-                                    .Err(cie) => {
-                                        unsafe {
-                                            _ = sys.macos.darwin_close(child_fd);
-                                        }
-                                        fatal_err = .Some(cie);
-                                    },
-                                }
-                            }
-                        } else {
-                            let c_err: i32 = darwin_errno();
-                            if c_err == sys.macos.ELOOP or c_err == sys.macos.ENOTDIR {
-                                let fb_rc: i32 = unsafe {
-                                    sys.macos.darwin_unlinkat(top_fd, cname.as_ptr(), 0)
-                                };
-                                if fb_rc < 0 {
-                                    let fb_err: i32 = darwin_errno();
-                                    if fb_err != sys.macos.ENOENT {
-                                        fatal_err = .Some(
-                                            attach_failed_path(
-                                                FsError.from_raw_os(
-                                                    fb_err,
-                                                    domain: .PosixErrno,
-                                                    op: .Unlink,
-                                                ),
-                                                path_bytes,
-                                            ),
-                                        );
-                                    }
-                                }
-                            } else if c_err != sys.macos.ENOENT {
-                                fatal_err = .Some(
-                                    attach_failed_path(
-                                        FsError.from_raw_os(
-                                            c_err,
-                                            domain: .PosixErrno,
-                                            op: .Unlink,
-                                        ),
-                                        path_bytes,
-                                    ),
-                                );
-                            }
-                            cname.deinit();
-                        }
                     }
                 }
             },
@@ -10547,8 +10703,17 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
                         _ = sys.macos.darwin_close(done_fd);
                     }
                 }
-                if par_fd >= 0
-                    and PosixCStrBuf.encode(done_name.as_os_bytes(), .Unlink) is .Ok(var cdone) {
+                if par_fd >= 0 {
+                    var cdone: PosixCStrBuf = match PosixCStrBuf.encode(
+                        done_name.as_os_bytes(),
+                        .Unlink,
+                    ) {
+                        .Ok(encoded) => encoded,
+                        .Err(enc_err) => {
+                            fatal_err = .Some(enc_err);
+                            break;
+                        },
+                    };
                     let rmd_rc: i32 = unsafe {
                         sys.macos.darwin_unlinkat(par_fd, cdone.as_ptr(), sys.macos.AT_REMOVEDIR)
                     };
@@ -10790,9 +10955,10 @@ fn wasi_ns_to_systime(ns: u64, /): SystemTime? {
     if ns == 0_u64 {
         return .None;
     }
-    let secs = (ns / 1_000_000_000_u64) as% i64;
-    let sub_ns = (ns % 1_000_000_000_u64) as% u32;
-    return SystemTime.from_unix_timestamp(secs, sub_ns);
+    return SystemTime.from_unix_timestamp(
+        (ns / 1_000_000_000_u64) as% i64,
+        (ns % 1_000_000_000_u64) as% u32,
+    );
 }
 
 /| Converts `WasiFilestat` (`64 B`) into `Metadata`.
@@ -11812,9 +11978,10 @@ fn os_publish_staged_path(
     staged_bytes: &[u8],
     dst_bytes: &[u8],
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
-    if durability != .FastLocal {
+    if durability != .FastLocal and not already_synced_file {
         var f_staged = File {
             raw_fd: bits_to_raw_fd(os_file_open(staged_bytes, OpenOptions.read_only())?),
         };
@@ -11870,7 +12037,12 @@ fn os_materialize_file(
                 )
             };
             if lrc == sys.wasi.WASI_ERRNO_SUCCESS {
-                if os_publish_staged_path(tmp_link.as_os_bytes(), dst_bytes, .FastLocal) is .Ok(_) {
+                if os_publish_staged_path(
+                    tmp_link.as_os_bytes(),
+                    dst_bytes,
+                    .FastLocal,
+                    false,
+                ) is .Ok(_) {
                     return .Ok(.Hardlinked);
                 }
                 os_remove_file(tmp_link.as_os_bytes()) catch {};
@@ -12256,7 +12428,9 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
         match next_opt {
             .Some(item) => {
                 let item_bytes: &[u8] = item.name.as_os_bytes();
-                if item.file_type != .Directory {
+                var should_descend_dir: bool = item.file_type == .Directory
+                    or item.file_type == .Unknown;
+                if not should_descend_dir {
                     let ul_rc: u16 = unsafe {
                         sys.wasi.wasi_path_unlink_file(
                             top_fd,
@@ -12264,10 +12438,14 @@ fn os_remove_tree(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
                             item_bytes.len(),
                         )
                     };
-                    if ul_rc != sys.wasi.WASI_ERRNO_SUCCESS and ul_rc != sys.wasi.WASI_ERRNO_NOENT {
+                    if ul_rc == sys.wasi.WASI_ERRNO_ISDIR or ul_rc == sys.wasi.WASI_ERRNO_PERM {
+                        should_descend_dir = true;
+                    } else if ul_rc != sys.wasi.WASI_ERRNO_SUCCESS
+                        and ul_rc != sys.wasi.WASI_ERRNO_NOENT {
                         fatal_err = .Some(wasi_err_to_fs(ul_rc, .Unlink, path_bytes));
                     }
-                } else {
+                }
+                if should_descend_dir {
                     match os_walk_open_child_dir(top_fd as isize, item_bytes, false) {
                         .Ok((child_bits, _, _)) => {
                             let child_fd = child_bits as% i32;
@@ -12834,11 +13012,13 @@ fn os_publish_staged_path(
     staged_bytes: &[u8],
     dst_bytes: &[u8],
     durability: DurabilityMode,
+    already_synced_file: bool,
     /,
 ): unit!FsError {
     _ = staged_bytes;
     _ = dst_bytes;
     _ = durability;
+    _ = already_synced_file;
     return .Err(FsError.from_kind(.Unsupported, op: .Rename));
 }
 
@@ -13504,6 +13684,7 @@ fn walk_open_with_display_impl(
             state_ptr,
             WalkEngineState {
                 frames,
+                root_ancestors: Vec[(u64, u64)].new(),
                 pending_dir: .None,
                 max_depth: eff_max_depth,
                 follow_symlinks,
@@ -13513,6 +13694,31 @@ fn walk_open_with_display_impl(
         );
     }
     return .Ok(WalkIter { state_ptr: state_ptr as *mut opaque });
+}
+
+/| Returns `true` when `(dev_id, ino_id)` matches any jumped-prefix or active-frame directory ancestor.
+fn has_walk_cycle_ancestor(state: &WalkEngineState, dev_id: u64, ino_id: u64, /): bool {
+    if dev_id == 0_u64 and ino_id == 0_u64 {
+        return false;
+    }
+    let root_ancs: &[(u64, u64)] = state.root_ancestors.as_slice();
+    var root_i = 0_usize;
+    while root_i < root_ancs.len() {
+        let (anc_dev, anc_ino) = root_ancs[root_i];
+        if anc_dev == dev_id and anc_ino == ino_id {
+            return true;
+        }
+        root_i +%= 1_usize;
+    }
+    let anc_frames: &[WalkFrame] = state.frames.as_slice();
+    var frame_i = 0_usize;
+    while frame_i < anc_frames.len() {
+        if anc_frames[frame_i].dev_id == dev_id and anc_frames[frame_i].ino_id == ino_id {
+            return true;
+        }
+        frame_i +%= 1_usize;
+    }
+    return false;
 }
 
 /| Opens any queued `pending_dir` beneath the current top `WalkFrame` unless pruned or beyond `max_depth`.
@@ -13614,34 +13820,27 @@ fn descend_walk_pending_dir(state: &mut WalkEngineState, /): unit!FsError {
         }
     }
 
-    // Cycle check against active ancestor frames when `follow_symlinks` is enabled:
-    if state.follow_symlinks and child_ino != 0_u64 {
-        let anc_slice: &[WalkFrame] = state.frames.as_slice();
-        var anc_i = 0_usize;
-        while anc_i < anc_slice.len() {
-            if anc_slice[anc_i].dev_id == child_dev and anc_slice[anc_i].ino_id == child_ino {
-                if is_sim {
-                    _ = try_reactor_fs_submit(
-                        SIM_OP_FS_CLOSE,
-                        1_u8,
-                        child_bits as% i32,
-                        0_u64,
-                        .null,
-                        0_usize,
-                        0_u32,
-                    );
-                } else {
-                    os_close_fd(child_bits) catch {};
-                }
-                return .Err(
-                    attach_failed_path(
-                        FsError.from_kind(.FilesystemLoop, op: .Open),
-                        pend.full_path.as_os_bytes(),
-                    ),
-                );
-            }
-            anc_i +%= 1_usize;
+    // Cycle check against jumped-prefix and active ancestor frames when `follow_symlinks` is enabled:
+    if state.follow_symlinks and has_walk_cycle_ancestor(state, child_dev, child_ino) {
+        if is_sim {
+            _ = try_reactor_fs_submit(
+                SIM_OP_FS_CLOSE,
+                1_u8,
+                child_bits as% i32,
+                0_u64,
+                .null,
+                0_usize,
+                0_u32,
+            );
+        } else {
+            os_close_fd(child_bits) catch {};
         }
+        return .Err(
+            attach_failed_path(
+                FsError.from_kind(.FilesystemLoop, op: .Open),
+                pend.full_path.as_os_bytes(),
+            ),
+        );
     }
 
     let child_frame: WalkFrame = make_walk_frame(
@@ -13828,6 +14027,7 @@ fn walk_close_impl(raw_ptr: *mut opaque, /) {
         var frame: WalkFrame = popped_frame;
         close_walk_frame_handles(&mut frame);
     }
+    state.root_ancestors.clear();
     unsafe {
         @drop_in_place(state_ptr);
     }
@@ -13915,19 +14115,31 @@ fn walk_open_jumped_prefix_impl(
         }
     }
 
-    var seen_devs: [u64; 64] = [0_u64; 64];
-    var seen_inos: [u64; 64] = [0_u64; 64];
-    var seen_len = 0_usize;
-    if cur_ino != 0_u64 {
-        seen_devs[0] = cur_dev;
-        seen_inos[0] = cur_ino;
-        seen_len = 1_usize;
+    var root_ancestors = Vec[(u64, u64)].new();
+    if follow_symlinks and (cur_dev != 0_u64 or cur_ino != 0_u64) {
+        root_ancestors.push((cur_dev, cur_ino));
     }
 
     var cur_depth = 0_u16;
     let jump_raw: &[u8] = jump_sub.as_os_bytes();
     var cursor = 0_usize;
     while cursor < jump_raw.len() {
+        if (cur_depth as usize) >= eff_max_depth {
+            if is_sim {
+                _ = try_reactor_fs_submit(
+                    SIM_OP_FS_CLOSE,
+                    1_u8,
+                    cur_bits as% i32,
+                    0_u64,
+                    .null,
+                    0_usize,
+                    0_u32,
+                );
+            } else {
+                os_close_fd(cur_bits) catch {};
+            }
+            return .Ok(WalkIter { state_ptr: .null });
+        }
         while cursor < jump_raw.len()
             and (byte_at(jump_raw, cursor) == b'/' or byte_at(jump_raw, cursor) == b'\\') {
             cursor +%= 1_usize;
@@ -14042,10 +14254,12 @@ fn walk_open_jumped_prefix_impl(
             os_close_fd(cur_bits) catch {};
         }
 
-        if follow_symlinks and next_ino != 0_u64 {
+        if follow_symlinks and (next_dev != 0_u64 or next_ino != 0_u64) {
+            let seen_slice: &[(u64, u64)] = root_ancestors.as_slice();
             var chk_i = 0_usize;
-            while chk_i < seen_len and chk_i < 64_usize {
-                if seen_devs[chk_i] == next_dev and seen_inos[chk_i] == next_ino {
+            while chk_i < seen_slice.len() {
+                let (seen_dev, seen_ino) = seen_slice[chk_i];
+                if seen_dev == next_dev and seen_ino == next_ino {
                     if is_sim {
                         _ = try_reactor_fs_submit(
                             SIM_OP_FS_CLOSE,
@@ -14068,11 +14282,7 @@ fn walk_open_jumped_prefix_impl(
                 }
                 chk_i +%= 1_usize;
             }
-            if seen_len < 64_usize {
-                seen_devs[seen_len] = next_dev;
-                seen_inos[seen_len] = next_ino;
-                seen_len +%= 1_usize;
-            }
+            root_ancestors.push((next_dev, next_ino));
         }
 
         cur_bits = next_bits;
@@ -14098,10 +14308,9 @@ fn walk_open_jumped_prefix_impl(
         return .Ok(WalkIter { state_ptr: .null });
     }
 
-    let jumped_display: PathBuf = display_base / jump_sub;
     let root_frame: WalkFrame = make_walk_frame(
         cur_bits,
-        own jumped_display,
+        own display_base.join(jump_sub),
         cur_dev,
         cur_ino,
         cur_depth,
@@ -14127,6 +14336,7 @@ fn walk_open_jumped_prefix_impl(
             state_ptr,
             WalkEngineState {
                 frames,
+                root_ancestors,
                 pending_dir: .None,
                 max_depth: eff_max_depth,
                 follow_symlinks,
@@ -14166,6 +14376,14 @@ fn glob_open_impl(
             );
         },
     };
+    if compiled.is_rooted() {
+        return .Err(
+            attach_failed_path(
+                FsError.from_kind(.InvalidInput, op: .Open),
+                base_path.as_os_bytes(),
+            ),
+        );
+    }
     let active_glob: CompiledGlob = compiled.with_external_bytes(long_pattern.as_slice());
 
     let root_prefix_len: usize = (base_path / "x").len() -% 1_usize;
@@ -14256,7 +14474,7 @@ fn is_executable_regular_file(candidate: Path, /): bool {
         if (meta.permissions.posix_mode & 0o111_u16) == 0_u16 {
             return false;
         }
-        if not context.reactor.vtable.is_null() {
+        if is_sim_fs_reactor_active() {
             return true;
         }
         return can_os_faccessat_eaccess_xok(candidate.as_os_bytes());
@@ -14288,7 +14506,11 @@ fn probe_windows_pathext(candidate_base: Path, allow_scripts: bool, /): PathBuf?
     } else {
         String.from_str(".exe;.com")
     };
-    let pathext_slice: str = env_pathext.as_str();
+    let pathext_slice: str = if env_pathext.as_str().trim(chars: " ;").is_empty() {
+        ".com;.exe;.bat;.cmd"
+    } else {
+        env_pathext.as_str()
+    };
 
     if ends_with_any_pathext(leaf_name, pathext_slice)
         and is_executable_regular_file(candidate_base) {
@@ -14376,7 +14598,16 @@ fn which_impl(
 /| Encodes 128 bits (`16 B`) from `csprng.fill` (`Context.rng` under `--sim`) into a 26-char lowercase Base32 slug.
 fn draw_temp_rng_slug_26(out: &mut [u8; 26], /) {
     var raw16: [u8; 16] = [0_u8; 16];
-    csprng.fill(&mut raw16) catch {};
+    csprng.fill(&mut raw16) catch {
+        let seed_lo: [u8; 8] = @to_le_bytes(@ctx_next_rng_seed());
+        let seed_hi: [u8; 8] = @to_le_bytes(@ctx_next_rng_seed());
+        var seed_i = 0_usize;
+        while seed_i < 8_usize {
+            raw16[seed_i] = seed_lo[seed_i];
+            raw16[8_usize +% seed_i] = seed_hi[seed_i];
+            seed_i +%= 1_usize;
+        }
+    };
     var lo = 0_u64;
     var hi = 0_u64;
     var i = 0_usize;
@@ -14478,8 +14709,7 @@ fn path_open_impl(path_bytes: &[u8], options: OpenOptions, /): File!FsError {
         }
         return .Ok(File { raw_fd: sim_i32_to_raw_fd(sim_rc as% i32) });
     }
-    let fd_bits: isize = os_file_open(path_bytes, options)?;
-    return .Ok(File { raw_fd: bits_to_raw_fd(fd_bits) });
+    return .Ok(File { raw_fd: bits_to_raw_fd(os_file_open(path_bytes, options)?) });
 }
 
 /| Monomorphic `Path.open_dir` implementation shared across `Path` and `PathBuf`.
@@ -14506,8 +14736,7 @@ fn path_open_dir_impl(path_bytes: &[u8], /): Dir!FsError {
         }
         return .Ok(Dir { raw_fd: sim_i32_to_raw_fd(sim_rc as% i32) });
     }
-    let fd_bits: isize = os_dir_open(path_bytes)?;
-    return .Ok(Dir { raw_fd: bits_to_raw_fd(fd_bits) });
+    return .Ok(Dir { raw_fd: bits_to_raw_fd(os_dir_open(path_bytes)?) });
 }
 
 /| Monomorphic `Path.lock` implementation shared across `Path` and `PathBuf`.
@@ -15082,7 +15311,7 @@ fn path_copy_tree_to_impl(
         let dst_entry: PathBuf = dst_root / Path(rel_bytes);
 
         if entry.info.is_symlink() and not options.flags.follow_symlinks {
-            if context.reactor.vtable.is_null() {
+            if not is_sim_fs_reactor_active() {
                 let replicated: bool = match os_replicate_symlink_if_supported(
                     entry_bytes,
                     dst_entry.as_os_bytes(),
@@ -17628,7 +17857,7 @@ impl TempFile {
             }
             return .Ok(());
         }
-        if os_publish_staged_path(src_bytes, dst_bytes, durability) is .Err(ren_err) {
+        if os_publish_staged_path(src_bytes, dst_bytes, durability, true) is .Err(ren_err) {
             os_remove_file(src_bytes) catch {};
             return .Err(ren_err);
         }
@@ -17723,8 +17952,7 @@ impl FsWatcher {
             }
             return .Ok(FsWatcher { backend_state: (*mut opaque).from_addr(sim_rc as% usize) });
         }
-        let backend_state: *mut opaque = os_watcher_new()?;
-        return .Ok(FsWatcher { backend_state });
+        return .Ok(FsWatcher { backend_state: os_watcher_new()? });
     }
 
     /| Subscribes to filesystem notifications on `path` and returns its `WatchId`.

@@ -170,6 +170,7 @@ const ShimOp = enum(u16) {
     posix_fcntl,
     posix_close,
     posix_renameat,
+    posix_renameatx_np,
     posix_unlinkat,
     posix_mkdirat,
     posix_linkat,
@@ -854,6 +855,7 @@ const darwin_c = if (builtin.os.tag == .macos) struct {
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn renameat(old_fd: c_int, old_p: [*:0]const u8, new_fd: c_int, new_p: [*:0]const u8) c_int;
+    extern "c" fn renameatx_np(old_fd: c_int, old_p: [*:0]const u8, new_fd: c_int, new_p: [*:0]const u8, flags: c_uint) c_int;
     extern "c" fn unlinkat(dir_fd: c_int, path: [*:0]const u8, flags: c_int) c_int;
     extern "c" fn mkdirat(dir_fd: c_int, path: [*:0]const u8, mode: u16) c_int;
     extern "c" fn linkat(old_fd: c_int, old_p: [*:0]const u8, new_fd: c_int, new_p: [*:0]const u8, flags: c_int) c_int;
@@ -1175,6 +1177,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "recv", .net_recv },
     .{ "recvfrom", .net_recvfrom },
     .{ "renameat", .posix_renameat },
+    .{ "renameatx_np", .posix_renameatx_np },
     .{ "sched_yield", .posix_sched_yield },
     .{ "send", .net_send },
     .{ "sendto", .net_sendto },
@@ -1323,6 +1326,47 @@ fn readVmUsize(vm: *MirVm, ptr: SymbolicPtr) VmEvalError!u64 {
     var buf: [8]u8 = undefined;
     try vm.readScalarBytes(ptr, 0, &buf);
     return std.mem.readInt(u64, &buf, .little);
+}
+
+/// Returns `true` when `[ptr .. ptr + byte_len)` is a live, initialized, in-bounds readable slice in `vm`.
+fn canReadVmSlice(vm: *const MirVm, ptr: SymbolicPtr, byte_len: usize) bool {
+    if (ptr.alloc_id.isNullOrNone() or ptr.alloc_id.isFnAddr()) return false;
+    const end_off = std.math.add(u64, ptr.byte_offset, byte_len) catch return false;
+    switch (ptr.alloc_id.domain()) {
+        .vm_alloc => {
+            const alloc_idx = ptr.alloc_id.payloadIndex();
+            if (alloc_idx == 0 or alloc_idx >= vm.allocations.items.len) return false;
+            const alloc_rec = &vm.allocations.items[alloc_idx];
+            if (!alloc_rec.is_live) return false;
+            if (byte_len == 0 and ptr.alloc_id == vm.dangling_empty_alloc) return true;
+            if (end_off > alloc_rec.bytes.len) return false;
+            const start_off: usize = ptr.byte_offset;
+            for (0..byte_len) |off_i| {
+                const byte_idx = start_off + off_i;
+                if (((alloc_rec.init_mask[byte_idx >> 6] >> @intCast(byte_idx & 63)) & 1) == 0) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .rodata_blob => {
+            const blob = vm.rodata_pool.getBlob(ptr.alloc_id.payloadIndex()) orelse return false;
+            if (end_off > blob.bytes.len) return false;
+            const ptr_width: u32 = vm.options.target_layout.ptr_byte_size;
+            for (blob.relocs) |reloc| {
+                const rel_start: u64 = reloc.byte_offset;
+                if (rel_start < end_off and @as(u64, ptr.byte_offset) < rel_start + ptr_width) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .string_lit => {
+            const str_slice = vm.interner.get(mem_foundation.SymbolId.fromInt(ptr.alloc_id.payloadIndex()));
+            return end_off <= str_slice.len + 1;
+        },
+        .fn_or_none => return false,
+    }
 }
 
 /// Reads a NUL-terminated UTF-8 C string from `ptr` in `MirVm` memory (`<= MAX_SHIM_PATH_UNITS`).
@@ -1775,44 +1819,95 @@ fn evalWindowsHostOp(
             };
             const root_os_h = if (root_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, root_vm_h);
             const sec_desc_vm_ptr = try vm.readPointerAt(try vm.advanceSymbolicPtr(oa_ptr, 32), ptr_align);
-            var host_sd_buf: [512]u8 align(8) = @splat(0);
-            var has_host_sd = false;
+            var host_sd_stack_buf: [512]u8 align(8) = @splat(0);
+            var host_sd_heap_buf: ?[]align(8) u8 = null;
+            defer if (host_sd_heap_buf) |heap_sd| vm.allocator.free(heap_sd);
+            var host_sd_ptr: ?*anyopaque = null;
             if (!sec_desc_vm_ptr.alloc_id.isNullOrNone()) {
-                var sd_hdr: [20]u8 = undefined;
-                try vm.readScalarBytes(sec_desc_vm_ptr, 0, &sd_hdr);
-                const sd_rev = sd_hdr[0];
-                const sd_ctrl = std.mem.readInt(u16, sd_hdr[2..4], .little);
-                if (sd_rev == 1 and (sd_ctrl & 0x8000) != 0) {
-                    var total_sd_len: usize = 20;
-                    const owner_off = std.mem.readInt(u32, sd_hdr[4..8], .little);
-                    const group_off = std.mem.readInt(u32, sd_hdr[8..12], .little);
-                    const sacl_off = std.mem.readInt(u32, sd_hdr[12..16], .little);
-                    const dacl_off = std.mem.readInt(u32, sd_hdr[16..20], .little);
-                    if (dacl_off >= 20 and dacl_off + 8 <= host_sd_buf.len) {
-                        var acl_hdr: [8]u8 = undefined;
-                        try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, dacl_off), 0, &acl_hdr);
-                        const acl_sz = std.mem.readInt(u16, acl_hdr[2..4], .little);
-                        total_sd_len = @max(total_sd_len, @as(usize, dacl_off) + @as(usize, acl_sz));
-                    }
-                    if (sacl_off >= 20 and sacl_off + 8 <= host_sd_buf.len) {
-                        var sacl_hdr: [8]u8 = undefined;
-                        try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, sacl_off), 0, &sacl_hdr);
-                        const sacl_sz = std.mem.readInt(u16, sacl_hdr[2..4], .little);
-                        total_sd_len = @max(total_sd_len, @as(usize, sacl_off) + @as(usize, sacl_sz));
-                    }
-                    inline for ([_]u32{ owner_off, group_off }) |sid_off| {
-                        if (sid_off >= 20 and sid_off + 8 <= host_sd_buf.len) {
-                            var sid_hdr: [2]u8 = undefined;
-                            try vm.readScalarBytes(try vm.advanceSymbolicPtr(sec_desc_vm_ptr, sid_off), 0, &sid_hdr);
-                            if (sid_hdr[0] == 1 and sid_hdr[1] <= 15) {
-                                total_sd_len = @max(total_sd_len, @as(usize, sid_off) + 8 + @as(usize, sid_hdr[1]) * 4);
+                var is_sd_valid = canReadVmSlice(vm, sec_desc_vm_ptr, 20);
+                var total_sd_len: usize = 20;
+                if (is_sd_valid) {
+                    var sd_hdr: [20]u8 = undefined;
+                    try vm.readScalarBytes(sec_desc_vm_ptr, 0, &sd_hdr);
+                    const sd_rev = sd_hdr[0];
+                    const sd_ctrl = std.mem.readInt(u16, sd_hdr[2..4], .little);
+                    if (sd_rev != 1 or (sd_ctrl & 0x8000) == 0) {
+                        is_sd_valid = false;
+                    } else {
+                        const owner_off = std.mem.readInt(u32, sd_hdr[4..8], .little);
+                        const group_off = std.mem.readInt(u32, sd_hdr[8..12], .little);
+                        const sacl_off = std.mem.readInt(u32, sd_hdr[12..16], .little);
+                        const dacl_off = std.mem.readInt(u32, sd_hdr[16..20], .little);
+                        inline for ([_]u32{ dacl_off, sacl_off }) |acl_off| {
+                            if (is_sd_valid and acl_off != 0) {
+                                if (acl_off < 20 or acl_off > 65_536 or
+                                    @as(usize, acl_off) + 8 > 65_536 or
+                                    !canReadVmSlice(vm, sec_desc_vm_ptr, @as(usize, acl_off) + 8))
+                                {
+                                    is_sd_valid = false;
+                                } else {
+                                    var acl_hdr: [8]u8 = undefined;
+                                    try vm.readScalarBytes(
+                                        try vm.advanceSymbolicPtr(sec_desc_vm_ptr, acl_off),
+                                        0,
+                                        &acl_hdr,
+                                    );
+                                    const acl_sz: usize = std.mem.readInt(u16, acl_hdr[2..4], .little);
+                                    if (acl_sz < 8 or @as(usize, acl_off) + acl_sz > 65_536) {
+                                        is_sd_valid = false;
+                                    } else {
+                                        total_sd_len = @max(total_sd_len, @as(usize, acl_off) + acl_sz);
+                                    }
+                                }
                             }
                         }
+                        inline for ([_]u32{ owner_off, group_off }) |sid_off| {
+                            if (is_sd_valid and sid_off != 0) {
+                                if (sid_off < 20 or sid_off > 65_536 or
+                                    @as(usize, sid_off) + 8 > 65_536 or
+                                    !canReadVmSlice(vm, sec_desc_vm_ptr, @as(usize, sid_off) + 8))
+                                {
+                                    is_sd_valid = false;
+                                } else {
+                                    var sid_hdr: [2]u8 = undefined;
+                                    try vm.readScalarBytes(
+                                        try vm.advanceSymbolicPtr(sec_desc_vm_ptr, sid_off),
+                                        0,
+                                        &sid_hdr,
+                                    );
+                                    const sid_rev = sid_hdr[0];
+                                    const sub_cnt: usize = sid_hdr[1];
+                                    if (sid_rev != 1 or sub_cnt > 15 or
+                                        @as(usize, sid_off) + 8 + sub_cnt * 4 > 65_536)
+                                    {
+                                        is_sd_valid = false;
+                                    } else {
+                                        total_sd_len = @max(total_sd_len, @as(usize, sid_off) + 8 + sub_cnt * 4);
+                                    }
+                                }
+                            }
+                        }
+                        if (is_sd_valid and !canReadVmSlice(vm, sec_desc_vm_ptr, total_sd_len)) {
+                            is_sd_valid = false;
+                        }
                     }
-                    if (total_sd_len <= host_sd_buf.len) {
-                        try vm.readScalarBytes(sec_desc_vm_ptr, 0, host_sd_buf[0..total_sd_len]);
-                        has_host_sd = true;
+                }
+                if (!is_sd_valid) {
+                    if (!handle_out_ptr.alloc_id.isNullOrNone()) {
+                        try vm.writePointerAt(handle_out_ptr, ptr_align, SymbolicPtr.NULL);
                     }
+                    return try retSigned(vm, ret_ty, @as(i32, @bitCast(@as(u32, 0xC000_0079))));
+                }
+                if (total_sd_len <= host_sd_stack_buf.len) {
+                    try vm.readScalarBytes(sec_desc_vm_ptr, 0, host_sd_stack_buf[0..total_sd_len]);
+                    host_sd_ptr = @ptrCast(&host_sd_stack_buf);
+                } else {
+                    const heap_sd = vm.allocator.alignedAlloc(u8, .@"8", total_sd_len) catch
+                        return error.OutOfMemory;
+                    host_sd_heap_buf = heap_sd;
+                    @memset(heap_sd, 0);
+                    try vm.readScalarBytes(sec_desc_vm_ptr, 0, heap_sd);
+                    host_sd_ptr = @ptrCast(heap_sd.ptr);
                 }
             }
             var host_oa = ntdll.ObjectAttributes{
@@ -1820,7 +1915,7 @@ fn evalWindowsHostOp(
                 .root_dir = root_os_h,
                 .obj_name = &host_us,
                 .attrs = oa_attrs,
-                .sec_desc = if (has_host_sd) @ptrCast(&host_sd_buf) else null,
+                .sec_desc = host_sd_ptr,
                 .sec_qos = null,
             };
             var host_iosb = ntdll.IoStatusBlock{ .status = 0, .info = 0 };
@@ -2026,7 +2121,7 @@ fn evalWindowsHostOp(
             const out_ptr = argPtr(vm, frame_idx, call_site, 2);
             const buf_bytes: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
             if (buf_bytes > 65_536) return error.ResourceLimitExceeded;
-            const host_buf = vm.allocator.alloc(u8, @max(buf_bytes, 1)) catch return error.OutOfMemory;
+            const host_buf = vm.allocator.alignedAlloc(u8, .@"8", @max(buf_bytes, 1)) catch return error.OutOfMemory;
             defer vm.allocator.free(host_buf);
             @memset(host_buf, 0);
             const ok = win32.GetFileInformationByHandleEx(os_h, cls, host_buf.ptr, buf_bytes);
@@ -2043,7 +2138,7 @@ fn evalWindowsHostOp(
             const in_ptr = argPtr(vm, frame_idx, call_site, 2);
             const buf_bytes: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
             if (buf_bytes > 131_072) return error.ResourceLimitExceeded;
-            const host_buf = vm.allocator.alloc(u8, @max(buf_bytes, 1)) catch return error.OutOfMemory;
+            const host_buf = vm.allocator.alignedAlloc(u8, .@"8", @max(buf_bytes, 1)) catch return error.OutOfMemory;
             defer vm.allocator.free(host_buf);
             @memset(host_buf, 0);
             if ((cls == 3 or cls == 22) and buf_bytes >= 20) {
@@ -2953,7 +3048,17 @@ fn evalWindowsHostOp(
             const ok = advapi32.OpenProcessToken(host_proc_h, desired_access, &opened_token);
             sys_st.win_last_error = win32.GetLastError();
             if (ok != 0 and opened_token != null and !token_out.alloc_id.isNullOrNone()) {
-                const vm_tok = try registerWinHandle(vm, .os_handle, @intFromPtr(opened_token.?));
+                const vm_tok = registerWinHandle(vm, .os_handle, @intFromPtr(opened_token.?)) catch |err| {
+                    _ = win32.CloseHandle(opened_token.?);
+                    return err;
+                };
+                errdefer {
+                    const slot_idx: usize = vm_tok.byte_offset - HANDLE_SLOT_BASE;
+                    if (slot_idx < sys_st.win_handles.items.len) {
+                        sys_st.win_handles.items[slot_idx] = .{};
+                    }
+                    _ = win32.CloseHandle(opened_token.?);
+                }
                 try vm.writePointerAt(token_out, vm.options.target_layout.ptr_align_log2, vm_tok);
             } else if (ok != 0 and opened_token != null) {
                 _ = win32.CloseHandle(opened_token.?);
@@ -2987,7 +3092,7 @@ fn evalWindowsHostOp(
             if (!ret_len_out.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_len_out, ret_len);
             if (ok != 0 and ret_len > 0 and ret_len <= info_cap) {
                 try vm.writeScalarBytes(info_out, 0, host_buf[0..ret_len]);
-                // Relocate `TOKEN_USER` (`1`), `TOKEN_GROUPS` (`11`), & `TOKEN_APPCONTAINER_INFORMATION` (`31`) `PSID`s:
+                // Relocate `TOKEN_USER` (`1`), `TOKEN_GROUPS` (`2`), `TOKEN_RESTRICTED_SIDS` (`11`), & `TOKEN_APPCONTAINER_INFORMATION` (`31`):
                 const ptr_size = @sizeOf(usize);
                 const host_base = @intFromPtr(host_buf.ptr);
                 if ((info_class == 1 and ret_len >= ptr_size * 2) or
@@ -3003,7 +3108,7 @@ fn evalWindowsHostOp(
                             try vm.advanceSymbolicPtr(info_out, host_sid - host_base),
                         );
                     }
-                } else if (info_class == 11 and ret_len >= ptr_size) {
+                } else if ((info_class == 2 or info_class == 11) and ret_len >= ptr_size) {
                     const group_count = std.mem.readInt(u32, host_buf[0..4], .little);
                     var grp_i: usize = 0;
                     while (grp_i < group_count) : (grp_i += 1) {
@@ -4709,7 +4814,21 @@ fn evalPosixHostOp(
     ret_ty: TypeId,
     span: Span,
 ) VmEvalError!?RegSlot {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) {
+        const sys_st_win = ensureSysState(vm);
+        if (op == .posix_errno_location) {
+            if (sys_st_win.errno_alloc == .none) {
+                _ = try setVmErrno(vm, 0, span);
+            }
+            return retPtr(.{ .alloc_id = sys_st_win.errno_alloc, .byte_offset = 0 });
+        }
+        if (op == .posix_renameatx_np) {
+            const win_enosys: i32 = if (vm.options.target_layout.cache_line_align_log2 == 7) 78 else 40;
+            _ = try setVmErrno(vm, win_enosys, span);
+            return try retSigned(vm, ret_ty, -1);
+        }
+        return null;
+    }
     const sys_st = ensureSysState(vm);
 
     switch (op) {
@@ -4933,6 +5052,41 @@ fn evalPosixHostOp(
                 break :blk res;
             };
             return try retSigned(vm, ret_ty, rc);
+        },
+        .posix_renameatx_np => {
+            const old_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const old_path = try readVmCStringZ(vm, argPtr(vm, frame_idx, call_site, 1));
+            defer vm.allocator.free(old_path);
+            const new_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const new_path = try readVmCStringZ(vm, argPtr(vm, frame_idx, call_site, 3));
+            defer vm.allocator.free(new_path);
+            const flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            if (builtin.os.tag == .macos) {
+                const res = darwin_c.renameatx_np(old_fd, old_path.ptr, new_fd, new_path.ptr, flags);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                return try retSigned(vm, ret_ty, res);
+            } else if (builtin.os.tag == .linux) {
+                if ((flags & ~@as(u32, 0x0000_0006)) != 0) {
+                    _ = try setVmErrno(vm, 22, span);
+                    return try retSigned(vm, ret_ty, -1);
+                }
+                var linux_flags: u32 = 0;
+                if ((flags & 0x0000_0004) != 0) linux_flags |= 0x0000_0001;
+                if ((flags & 0x0000_0002) != 0) linux_flags |= 0x0000_0002;
+                return try retSigned(
+                    vm,
+                    ret_ty,
+                    try finishLinuxSyscall(
+                        vm,
+                        std.os.linux.renameat2(old_fd, old_path.ptr, new_fd, new_path.ptr, linux_flags),
+                        span,
+                    ),
+                );
+            } else {
+                const win_enosys: i32 = if (vm.options.target_layout.cache_line_align_log2 == 7) 78 else 40;
+                _ = try setVmErrno(vm, win_enosys, span);
+                return try retSigned(vm, ret_ty, -1);
+            }
         },
         .posix_unlinkat => {
             const dir_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
@@ -5261,26 +5415,28 @@ fn evalPosixHostOp(
                 const dir_fd_u: usize = @bitCast(@as(isize, dir_fd));
                 const mode_u: usize = @bitCast(@as(isize, mode));
                 const flags_u: usize = @bitCast(@as(isize, flags));
-                const faccessat2_nr: i64 = 439;
                 var raw_rc = std.os.linux.syscall4(
-                    @fromBackingInt(@intCast(faccessat2_nr)),
+                    std.os.linux.SYS.faccessat2,
                     dir_fd_u,
                     @intFromPtr(path_z.ptr),
                     mode_u,
                     flags_u,
                 );
-                const signed_rc: isize = @bitCast(raw_rc);
-                if (signed_rc == -38 and flags == 0) {
-                    const legacy_nr: i64 = if (builtin.cpu.arch == .aarch64) 48 else 269;
+                const can_fallback_legacy = flags == 0 or
+                    (flags == 0x200 and
+                        std.os.linux.getuid() == std.os.linux.geteuid() and
+                        std.os.linux.getgid() == std.os.linux.getegid());
+                if (@hasField(std.os.linux.SYS, "faccessat") and
+                    @as(isize, @bitCast(raw_rc)) == -38 and can_fallback_legacy)
+                {
                     raw_rc = std.os.linux.syscall3(
-                        @fromBackingInt(@intCast(legacy_nr)),
+                        std.os.linux.SYS.faccessat,
                         dir_fd_u,
                         @intFromPtr(path_z.ptr),
                         mode_u,
                     );
                 }
-                const rc = try finishLinuxSyscall(vm, raw_rc, span);
-                return try retSigned(vm, ret_ty, rc);
+                return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, raw_rc, span));
             } else {
                 const res = darwin_c.faccessat(dir_fd, path_z.ptr, mode, flags);
                 if (res < 0) {

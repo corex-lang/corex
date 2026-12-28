@@ -4183,9 +4183,8 @@ fn resolveMonomorphizedTraitMethodCall(
         }
 
         if (fn_param_count > 0 and old_len == 0) {
-            // Method-level generic args were inferred without turbofish (e.g., `TokenKey[T].hash[H]`):
-            // infer `fn_param_vals` so `[owner_params..., fn_params...]` stays aligned, or leave `type_args_len = 0`
-            // so `D5` unifies both owner and method params from `(arg_tys, ret_ty)` without misbinding `fn_param[0]`.
+            // Method-level generic args were inferred without turbofish (e.g., `TokenKey[T].hash[H]`); infer `fn_param_vals`
+            // so `[owner_params…, fn_params…]` stays aligned, or keep `type_args_len = 0` so `D5` unifies from `(arg_tys, ret_ty)`:
             var has_all_fn_params = !has_const_fn_param and fn_param_count <= fn_param_keys.len;
             if (has_all_fn_params) {
                 if (impl_sig_opt) |impl_sig| {

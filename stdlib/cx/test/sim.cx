@@ -496,8 +496,7 @@ const SIM_FAULT_ETIMEDOUT: i64 = -110_i64;
 /| Rotates `val` left by `shift` bits (`shift & 63`).
 fn rotl64(val: u64, shift: u32, /): u64 {
     let lo_s: u64 = (shift as u64) & 63_u64;
-    let hi_s: u64 = (64_u64 -% lo_s) & 63_u64;
-    return (val << lo_s) | (val >> hi_s);
+    return (val << lo_s) | (val >> ((64_u64 -% lo_s) & 63_u64));
 }
 
 /| Returns `true` when `byte_val` is a POSIX or Windows path separator (`'/'` or `'\\'`).

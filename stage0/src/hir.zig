@@ -10012,9 +10012,67 @@ const HirLowerer = struct {
         return cur;
     }
 
+    /// Extracts `val_args[0]` when `expr_id` is a `.call_expr` / `.generic_call` to `@field(target, spec)`.
+    fn unwrapFieldIntrinsicTargetHirAst(self: *const HirLowerer, expr_id: NodeIndex) ?NodeIndex {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return null;
+        const ast_node = self.ast_arena.getNode(expr_id);
+        if ((ast_node.tag != .call_expr and ast_node.tag != .generic_call) or ast_node.lhs.tag != .node) {
+            return null;
+        }
+        const callee_id = NodeIndex.fromInt(ast_node.lhs.payload);
+        if (callee_id.isNone() or callee_id.asInt() >= self.ast_arena.countNodes()) return null;
+        const callee_node = self.ast_arena.getNode(callee_id);
+        if (callee_node.tag != .ident_expr or callee_node.main_token.isNone() or
+            callee_node.main_token.asInt() >= self.tokens.countTokens() or
+            self.tokens.getToken(callee_node.main_token).kind != .at)
+        {
+            return null;
+        }
+        const intr_tok = if (callee_node.lhs.tag == .token)
+            TokenIndex.fromInt(callee_node.lhs.payload)
+        else
+            callee_node.main_token;
+        if (!std.mem.eql(u8, symbol_resolver.extractTokenSlice(self.source, self.tokens, intr_tok), "field")) {
+            return null;
+        }
+        const raw_items = self.getAstExtraSlice(expr_id, true);
+        for (raw_items) |raw_item| {
+            const item_id = NodeIndex.fromInt(raw_item);
+            if (item_id.isNone() or item_id.asInt() >= self.ast_arena.countNodes()) continue;
+            if (isTypeAstTag(self.ast_arena.getNode(item_id).tag)) continue;
+            return self.unwrapCallArgAst(item_id);
+        }
+        if (raw_items.len == 0 and ast_node.rhs.tag == .node) {
+            const single_rhs = NodeIndex.fromInt(ast_node.rhs.payload);
+            if (!single_rhs.isNone() and single_rhs.asInt() < self.ast_arena.countNodes() and
+                !isTypeAstTag(self.ast_arena.getNode(single_rhs).tag))
+            {
+                return self.unwrapCallArgAst(single_rhs);
+            }
+        }
+        return null;
+    }
+
     /// Returns `true` if `expr_id` is an assignable lvalue place AST node (mirroring `TypeChecker.isAssignablePlace`).
     fn isAssignablePlaceHirAst(self: *const HirLowerer, expr_id: NodeIndex) bool {
         if (expr_id.isNone() or expr_id.asInt() >= self.ast_arena.countNodes()) return true;
+        if (self.unwrapFieldIntrinsicTargetHirAst(expr_id)) |field_target_id| {
+            if (!field_target_id.isNone() and field_target_id.asInt() < self.ast_arena.countNodes()) {
+                const target_node = self.ast_arena.getNode(field_target_id);
+                if (target_node.tag == .unary_expr and !target_node.main_token.isNone() and
+                    target_node.main_token.asInt() < self.tokens.countTokens() and
+                    self.tokens.getToken(target_node.main_token).kind == .amp)
+                {
+                    return true;
+                }
+            }
+            const base_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(field_target_id)));
+            if (!base_ty.isError()) {
+                const base_tag = self.pool.getTag(base_ty);
+                if (base_tag == .ref_ty or base_tag == .mut_ref_ty or base_tag == .raw_ptr_ty) return true;
+            }
+            return self.isAssignablePlaceHirAst(field_target_id);
+        }
         const node = self.ast_arena.getNode(expr_id);
         return switch (node.tag) {
             .wildcard_pat, .expr_hole, .stmt_hole, .incomplete_member_access => true,
@@ -10082,6 +10140,7 @@ const HirLowerer = struct {
         const unwrapped_lhs = self.peelGroupingParensHirAst(lhs_id);
         if (unwrapped_lhs.isNone() or unwrapped_lhs.asInt() >= self.ast_arena.countNodes()) return false;
         if (self.isAssignablePlaceHirAst(unwrapped_lhs)) return false;
+        if (self.unwrapFieldIntrinsicTargetHirAst(unwrapped_lhs) != null) return false;
         const tag = self.ast_arena.getNode(unwrapped_lhs).tag;
         return tag != .field_access and tag != .index_expr;
     }
@@ -10172,6 +10231,10 @@ const HirLowerer = struct {
     ) anyerror!HirIndex {
         if (raw_hir.isNone() or self.isPurePlaceHir(raw_hir)) return raw_hir;
         const node = self.store.getNode(raw_hir);
+        const ast_origin = if (raw_hir.asInt() < self.store.origin_ast.items.len)
+            self.store.origin_ast.items[raw_hir.asInt()]
+        else
+            .none;
         if (node.flags.category == .rvalue) {
             const tmp_slot = try self.allocTempLocal(node.type_id, tok, false);
             try outer_stmts.append(
@@ -10184,13 +10247,98 @@ const HirLowerer = struct {
             const old_base = HirIndex.fromInt(node.data.lhs);
             const hoisted_base = try self.hoistRvalueRootForOuterLifetime(old_base, tok, outer_stmts);
             if (hoisted_base == old_base) return raw_hir;
+            var cloned_flags = node.flags;
+            cloned_flags.is_synthetic = true;
             return self.emitNode(.{
                 .tag = .hir_field_proj,
-                .flags = .{ .category = node.flags.category, .is_synthetic = true },
+                .flags = cloned_flags,
                 .type_id = node.type_id,
-                .origin_token = tok,
+                .origin_token = node.origin_token,
                 .data = .{ .lhs = hoisted_base.asInt(), .rhs = node.data.rhs },
+            }, ast_origin);
+        }
+        if (node.tag == .hir_index_proj) {
+            const old_base = HirIndex.fromInt(node.data.lhs);
+            const hoisted_base = try self.hoistRvalueRootForOuterLifetime(old_base, tok, outer_stmts);
+            if (hoisted_base == old_base) return raw_hir;
+            var cloned_flags = node.flags;
+            cloned_flags.is_synthetic = true;
+            return self.emitNode(.{
+                .tag = .hir_index_proj,
+                .flags = cloned_flags,
+                .type_id = node.type_id,
+                .origin_token = node.origin_token,
+                .data = .{ .lhs = hoisted_base.asInt(), .rhs = node.data.rhs },
+            }, ast_origin);
+        }
+        if (node.tag == .hir_block and node.flags.is_synthetic) {
+            const old_tail = HirIndex.fromInt(node.data.rhs);
+            if (old_tail.isNone()) return raw_hir;
+            const saved_outer_len = outer_stmts.items.len;
+            try outer_stmts.appendSlice(self.allocator, self.store.getLenPrefixedExtra(node.data.lhs));
+            const after_blk_len = outer_stmts.items.len;
+            const hoisted_tail = try self.hoistRvalueRootForOuterLifetime(old_tail, tok, outer_stmts);
+            if (hoisted_tail == old_tail and outer_stmts.items.len == after_blk_len) {
+                outer_stmts.shrinkRetainingCapacity(saved_outer_len);
+                return raw_hir;
+            }
+            return hoisted_tail;
+        }
+        if (node.tag == .hir_subscript_call) {
+            const initial_args = self.store.getLenPrefixedExtra(node.data.rhs);
+            if (initial_args.len == 0) return raw_hir;
+            const arg0_id = HirIndex.fromInt(initial_args[0]);
+            if (arg0_id.isNone()) return raw_hir;
+            const arg0_node = self.store.getNode(arg0_id);
+            if (arg0_node.tag != .hir_project_arg) return raw_hir;
+            const inner_id = HirIndex.fromInt(arg0_node.data.rhs);
+            if (inner_id.isNone()) return raw_hir;
+            const inner_node = self.store.getNode(inner_id);
+            var new_inner_id = inner_id;
+            if (inner_node.tag == .hir_unary_op) {
+                const un_op: HirUnaryOp = @fromBackingInt(@intCast(@as(u8, @truncate(inner_node.data.lhs))));
+                if (un_op == .addr_of or un_op == .addr_of_mut) {
+                    const old_recv = HirIndex.fromInt(inner_node.data.rhs);
+                    const hoisted_recv = try self.hoistRvalueRootForOuterLifetime(old_recv, tok, outer_stmts);
+                    if (hoisted_recv == old_recv) return raw_hir;
+                    new_inner_id = try self.emitNode(.{
+                        .tag = .hir_unary_op,
+                        .flags = inner_node.flags,
+                        .type_id = inner_node.type_id,
+                        .origin_token = inner_node.origin_token,
+                        .data = .{ .lhs = inner_node.data.lhs, .rhs = hoisted_recv.asInt() },
+                    }, .none);
+                } else {
+                    new_inner_id = try self.hoistRvalueRootForOuterLifetime(inner_id, tok, outer_stmts);
+                    if (new_inner_id == inner_id) return raw_hir;
+                }
+            } else {
+                new_inner_id = try self.hoistRvalueRootForOuterLifetime(inner_id, tok, outer_stmts);
+                if (new_inner_id == inner_id) return raw_hir;
+            }
+            const new_arg0 = try self.emitNode(.{
+                .tag = .hir_project_arg,
+                .flags = arg0_node.flags,
+                .type_id = arg0_node.type_id,
+                .origin_token = arg0_node.origin_token,
+                .data = .{ .lhs = arg0_node.data.lhs, .rhs = new_inner_id.asInt() },
             }, .none);
+            var new_args: std.ArrayListUnmanaged(u32) = .empty;
+            defer new_args.deinit(self.allocator);
+            const live_args = self.store.getLenPrefixedExtra(node.data.rhs);
+            try new_args.ensureTotalCapacity(self.allocator, live_args.len);
+            new_args.appendAssumeCapacity(new_arg0.asInt());
+            if (live_args.len > 1) new_args.appendSliceAssumeCapacity(live_args[1..]);
+            const new_extra = try self.store.appendLenPrefixedExtra(new_args.items);
+            var cloned_flags = node.flags;
+            cloned_flags.is_synthetic = true;
+            return self.emitNode(.{
+                .tag = .hir_subscript_call,
+                .flags = cloned_flags,
+                .type_id = node.type_id,
+                .origin_token = node.origin_token,
+                .data = .{ .lhs = node.data.lhs, .rhs = new_extra },
+            }, ast_origin);
         }
         return raw_hir;
     }
@@ -10258,15 +10406,15 @@ const HirLowerer = struct {
         );
     }
 
-    /// Evaluates `seg_id` and converts it to `cx/path.Path`, binding any temporary `PathBuf` / `String` in `outer_stmts`.
-    fn emitSealedSegmentAsPath(
+    /// Converts an already-lowered place/value `raw_seg_hir` into `cx/path.Path`, hoisting temporaries into `outer_stmts`.
+    fn emitSealedLoweredPlaceAsPath(
         self: *HirLowerer,
+        raw_seg_hir: HirIndex,
         seg_id: NodeIndex,
         ctx: HirSealedPathContext,
         tok: TokenIndex,
         outer_stmts: *std.ArrayListUnmanaged(u32),
     ) anyerror!HirIndex {
-        const raw_seg_hir = try self.lowerPlaceWithMutCtx(seg_id, .err_ty, false);
         const seg_ty = self.store.getNode(raw_seg_hir).type_id;
         return switch (self.classifySealedPathOperandHirType(seg_ty)) {
             .cx_path => self.autoDerefPlace(raw_seg_hir, tok),
@@ -10324,6 +10472,18 @@ const HirLowerer = struct {
         };
     }
 
+    /// Evaluates `seg_id` and converts it to `cx/path.Path`, binding any temporary `PathBuf` / `String` in `outer_stmts`.
+    fn emitSealedSegmentAsPath(
+        self: *HirLowerer,
+        seg_id: NodeIndex,
+        ctx: HirSealedPathContext,
+        tok: TokenIndex,
+        outer_stmts: *std.ArrayListUnmanaged(u32),
+    ) anyerror!HirIndex {
+        const raw_seg_hir = try self.lowerPlaceWithMutCtx(seg_id, .err_ty, false);
+        return self.emitSealedLoweredPlaceAsPath(raw_seg_hir, seg_id, ctx, tok, outer_stmts);
+    }
+
     /// Lowers sealed `buf /= rhs;` (`ADR-STD09-A`), evaluating `rhs` into `rhs_local` before borrowing `&mut buf`.
     fn tryLowerSealedPathSlashEqStmt(
         self: *HirLowerer,
@@ -10368,15 +10528,40 @@ const HirLowerer = struct {
         lhs_id: NodeIndex,
         rhs_id: NodeIndex,
         tok: TokenIndex,
+        pre_lowered_lhs_out: *?HirIndex,
     ) anyerror!?HirIndex {
-        const lhs_hint_ty = self.concreteType(self.nodeType(lhs_id));
+        var lhs_hint_ty = self.concreteType(self.nodeType(lhs_id));
+        var pre_lhs_place: ?HirIndex = null;
+        const is_concrete_spec = !self.is_in_unspecialized_generic_fn and
+            (self.generic_subst != null or self.is_in_comptime_for or self.comptime_spec_depth > 0);
+        if (lhs_hint_ty.isError() and is_concrete_spec) {
+            const probed_lhs = try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, false);
+            lhs_hint_ty = self.concreteType(self.store.getNode(probed_lhs).type_id);
+            pre_lhs_place = probed_lhs;
+        }
         const lhs_kind = self.classifySealedPathOperandHirType(lhs_hint_ty);
-        if (lhs_kind != .cx_path and lhs_kind != .cx_path_buf) return null;
+        if (lhs_kind != .cx_path and lhs_kind != .cx_path_buf) {
+            if (pre_lhs_place) |probed| {
+                pre_lowered_lhs_out.* = try self.autoDerefPlace(probed, tok);
+            }
+            return null;
+        }
         const rhs_hint_ty = self.concreteType(self.nodeType(rhs_id));
-        const rhs_kind = self.classifySealedPathOperandHirType(rhs_hint_ty);
-        if (rhs_kind == .other) return null;
+        if (!(rhs_hint_ty.isError() and is_concrete_spec) and
+            self.classifySealedPathOperandHirType(rhs_hint_ty) == .other)
+        {
+            if (pre_lhs_place) |probed| {
+                pre_lowered_lhs_out.* = try self.autoDerefPlace(probed, tok);
+            }
+            return null;
+        }
 
-        const ctx = (try self.resolveHirSealedPathContext(lhs_hint_ty, rhs_hint_ty)) orelse return null;
+        const ctx = (try self.resolveHirSealedPathContext(lhs_hint_ty, rhs_hint_ty)) orelse {
+            if (pre_lhs_place) |probed| {
+                pre_lowered_lhs_out.* = try self.autoDerefPlace(probed, tok);
+            }
+            return null;
+        };
         const recorded_sym = self.unwrapAliasSymbolIdx(self.nodeSymbol(expr_id));
         const is_owned_join = if (!recorded_sym.isNone() and !ctx.join_owned_method.isNone() and
             recorded_sym == ctx.join_owned_method)
@@ -10390,7 +10575,10 @@ const HirLowerer = struct {
         defer outer_stmts.deinit(self.allocator);
 
         if (is_owned_join and !ctx.join_owned_method.isNone()) {
-            const raw_lhs_hir = try self.lowerExpr(lhs_id, ctx.path_buf_ty);
+            const raw_lhs_hir = if (pre_lhs_place) |probed|
+                try self.autoDerefPlace(probed, tok)
+            else
+                try self.lowerExpr(lhs_id, ctx.path_buf_ty);
             const lhs_local = try self.allocTempLocal(ctx.path_buf_ty, tok, true);
             try outer_stmts.append(
                 self.allocator,
@@ -10414,8 +10602,16 @@ const HirLowerer = struct {
             return try self.emitSyntheticBlock(outer_stmts.items, join_owned_call, ctx.path_buf_ty, tok);
         }
 
-        if (ctx.join_path_fn.isNone()) return null;
-        const lhs_path_hir = try self.emitSealedSegmentAsPath(lhs_id, ctx, tok, &outer_stmts);
+        if (ctx.join_path_fn.isNone()) {
+            if (pre_lhs_place) |probed| {
+                pre_lowered_lhs_out.* = try self.autoDerefPlace(probed, tok);
+            }
+            return null;
+        }
+        const lhs_path_hir = if (pre_lhs_place) |probed|
+            try self.emitSealedLoweredPlaceAsPath(probed, lhs_id, ctx, tok, &outer_stmts)
+        else
+            try self.emitSealedSegmentAsPath(lhs_id, ctx, tok, &outer_stmts);
         const lhs_local = try self.allocTempLocal(ctx.path_ty, tok, false);
         try outer_stmts.append(
             self.allocator,
@@ -16645,8 +16841,15 @@ const HirLowerer = struct {
         }
 
         // [1b] Sealed `PackageId.std_core` `Path` / `PathBuf` `/` join seam (`ADR-STD09-A`):
+        var pre_lowered_slash_lhs: ?HirIndex = null;
         if (op_kind == .slash) {
-            if (try self.tryLowerSealedPathSlashExpr(expr_id, lhs_id, rhs_id, tok)) |slash_hir| {
+            if (try self.tryLowerSealedPathSlashExpr(
+                expr_id,
+                lhs_id,
+                rhs_id,
+                tok,
+                &pre_lowered_slash_lhs,
+            )) |slash_hir| {
                 return slash_hir;
             }
         }
@@ -16660,7 +16863,7 @@ const HirLowerer = struct {
                     self.pool.getTag(sv.getParamType(0)) == .mut_ref_ty)
             else
                 false;
-            const lhs_hir = try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, is_mut_op_lhs);
+            const lhs_hir = pre_lowered_slash_lhs orelse try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, is_mut_op_lhs);
             const unref_lhs_op = self.pool.unwrapUnderlyingType(
                 self.unwrapRefType(self.store.getNode(lhs_hir).type_id),
             );
@@ -16700,7 +16903,7 @@ const HirLowerer = struct {
             return op_call;
         }
 
-        const lhs_hir = if (op_kind == .pipe)
+        const lhs_hir = pre_lowered_slash_lhs orelse if (op_kind == .pipe)
             try self.lowerPlaceWithMutCtx(lhs_id, .err_ty, false)
         else
             try self.lowerExpr(lhs_id, .err_ty);

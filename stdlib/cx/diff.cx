@@ -99,13 +99,30 @@ struct MiddleSnake {
 
 /| Fine-grained single-line edit step used while partitioning unified `@@` hunks.
 @derive(Copy)
-struct HunkLineStep {
+pub(pkg) struct HunkLineStep {
     /| Line operation kind (`Equal`, `Delete`, or `Insert`).
-    kind: DiffOpKind,
+    pub(pkg) kind: DiffOpKind,
     /| Zero-based line index in `old_lines`.
-    old_idx: usize,
+    pub(pkg) old_idx: usize,
     /| Zero-based line index in `new_lines`.
-    new_idx: usize,
+    pub(pkg) new_idx: usize,
+}
+
+/| Resolved unified-diff hunk range `[start_step..end_step]` and 1-based `@@` header coordinates.
+@derive(Copy)
+pub(pkg) struct UnifiedHunkRange {
+    /| Inclusive start index inside `steps`.
+    pub(pkg) start_step: usize,
+    /| Exclusive end index inside `steps`.
+    pub(pkg) end_step: usize,
+    /| 1-based `old` starting line number (`0` when `old_count == 0` at BOF).
+    pub(pkg) old_start_1: usize,
+    /| Total `Equal` + `Delete` lines inside this hunk.
+    pub(pkg) old_count: usize,
+    /| 1-based `new` starting line number (`0` when `new_count == 0` at BOF).
+    pub(pkg) new_start_1: usize,
+    /| Total `Equal` + `Insert` lines inside this hunk.
+    pub(pkg) new_count: usize,
 }
 
 /| Arena-backed `Writer` byte sink backing [unified_diff_in].
@@ -117,6 +134,12 @@ struct ArenaDiffSink {
 // --------------------------------------- CONSTS ----------------------------------------
 /| Maximum occurrence count (`64`) considered when selecting a Git Histogram anchor (`xhistogram.c`).
 const MAX_HISTOGRAM_CHAIN: u32 = 64_u32;
+
+/| Maximum recursion depth (`64`) using Git Histogram anchoring before balanced Myers handover (`xhistogram.c`).
+const MAX_HISTOGRAM_DEPTH: usize = 64_usize;
+
+/| Hard recursion depth ceiling (`128`) bounding `collect_lcs_matches` stack frames on arbitrary inputs.
+const MAX_DIFF_DEPTH: usize = 128_usize;
 
 /| Canonical unified-diff marker emitted after an unterminated final file line.
 const NO_NEWLINE_MARKER: &[u8] = b"\\ No newline at end of file\n";
@@ -212,13 +235,9 @@ impl[T: Equatable] Equatable for TokenKey[T] {
         if self.ptr.is_null() or other.ptr.is_null() {
             return false;
         }
-        let lhs_ref: &T = unsafe {
-            &self.ptr.*
+        return unsafe {
+            self.ptr.* == other.ptr.*
         };
-        let rhs_ref: &T = unsafe {
-            &other.ptr.*
-        };
-        return lhs_ref.* == rhs_ref.*;
     }
 }
 
@@ -593,6 +612,7 @@ fn collect_lcs_matches(
     new_ids: &[u32],
     var b0: usize,
     var b1: usize,
+    depth: usize,
     use_histogram: bool,
     max_d_cap: usize,
     counts: &mut [u32],
@@ -618,10 +638,10 @@ fn collect_lcs_matches(
         tail_count +%= 1_usize;
     }
 
-    // [2] Solve remaining interior `[a0..a1] x [b0..b1]`:
+    // [2] Solve remaining interior `[a0..a1] x [b0..b1]` within `MAX_DIFF_DEPTH`:
     let rem_a: usize = a1 -| a0;
     let rem_b: usize = b1 -| b0;
-    if rem_a > 0_usize and rem_b > 0_usize {
+    if rem_a > 0_usize and rem_b > 0_usize and depth < MAX_DIFF_DEPTH {
         if rem_a == 1_usize {
             let target_tok: u32 = read_u32_at(old_ids, a0);
             var scan_b: usize = b0;
@@ -642,32 +662,88 @@ fn collect_lcs_matches(
                 }
                 scan_a +%= 1_usize;
             }
+        } else if use_histogram
+            and depth < MAX_HISTOGRAM_DEPTH
+            and find_histogram_anchor(
+                old_ids,
+                a0,
+                a1,
+                new_ids,
+                b0,
+                b1,
+                counts,
+                first_pos,
+                next_chain,
+            ) is .Some(anc) {
+            collect_lcs_matches(
+                old_ids,
+                a0,
+                anc.old_start,
+                new_ids,
+                b0,
+                anc.new_start,
+                depth +% 1_usize,
+                true,
+                max_d_cap,
+                counts,
+                first_pos,
+                next_chain,
+                vf,
+                vb,
+                matches,
+            );
+            var step = 0_usize;
+            let anc_len: usize = anc.old_end -| anc.old_start;
+            while step < anc_len {
+                matches.push(((anc.old_start +% step) as% u32, (anc.new_start +% step) as% u32));
+                step +%= 1_usize;
+            }
+            collect_lcs_matches(
+                old_ids,
+                anc.old_end,
+                a1,
+                new_ids,
+                anc.new_end,
+                b1,
+                depth +% 1_usize,
+                true,
+                max_d_cap,
+                counts,
+                first_pos,
+                next_chain,
+                vf,
+                vb,
+                matches,
+            );
         } else {
-            let anchor_opt: AnchorBlock? = if use_histogram {
-                find_histogram_anchor(
-                    old_ids,
-                    a0,
-                    a1,
-                    new_ids,
-                    b0,
-                    b1,
-                    counts,
-                    first_pos,
-                    next_chain,
-                )
-            } else {
-                .None
-            };
-
-            if anchor_opt is .Some(anc) {
+            let snake: MiddleSnake = myers_middle_snake(
+                old_ids.get_range(a0, a1) orelse &[],
+                new_ids.get_range(b0, b1) orelse &[],
+                vf,
+                vb,
+                max_d_cap,
+            );
+            if snake.edit_dist > 0_usize {
+                var sx: usize = snake.x_start;
+                var sy: usize = snake.y_start;
+                var ux: usize = snake.u_end;
+                var vy: usize = snake.v_end;
+                if (sx == 0_usize and sy == 0_usize and ux == 0_usize and vy == 0_usize)
+                    or (sx == rem_a and sy == rem_b) {
+                    sx = rem_a / 2_usize;
+                    sy = rem_b / 2_usize;
+                    ux = sx;
+                    vy = sy;
+                }
                 collect_lcs_matches(
                     old_ids,
                     a0,
-                    anc.old_start,
+                    a0 +% sx,
                     new_ids,
                     b0,
-                    anc.new_start,
-                    true,
+                    b0 +% sy,
+                    depth +% 1_usize,
+                    false,
                     max_d_cap,
                     counts,
                     first_pos,
@@ -677,19 +753,20 @@ fn collect_lcs_matches(
                     matches,
                 );
                 var step = 0_usize;
-                let anc_len: usize = anc.old_end -| anc.old_start;
-                while step < anc_len {
-                    matches.push(((anc.old_start +% step) as% u32, (anc.new_start +% step) as% u32));
+                let snake_len: usize = ux -| sx;
+                while step < snake_len {
+                    matches.push(((a0 +% sx +% step) as% u32, (b0 +% sy +% step) as% u32));
                     step +%= 1_usize;
                 }
                 collect_lcs_matches(
                     old_ids,
-                    anc.old_end,
+                    a0 +% ux,
                     a1,
                     new_ids,
-                    anc.new_end,
+                    b0 +% vy,
                     b1,
-                    true,
+                    depth +% 1_usize,
+                    false,
                     max_d_cap,
                     counts,
                     first_pos,
@@ -698,67 +775,6 @@ fn collect_lcs_matches(
                     vb,
                     matches,
                 );
-            } else {
-                let sub_old: &[u32] = old_ids.get_range(a0, a1) orelse &[];
-                let sub_new: &[u32] = new_ids.get_range(b0, b1) orelse &[];
-                let snake: MiddleSnake = myers_middle_snake(
-                    sub_old,
-                    sub_new,
-                    vf,
-                    vb,
-                    max_d_cap,
-                );
-                if snake.edit_dist > 0_usize {
-                    var sx: usize = snake.x_start;
-                    var sy: usize = snake.y_start;
-                    var ux: usize = snake.u_end;
-                    var vy: usize = snake.v_end;
-                    if (sx == 0_usize and sy == 0_usize and ux == 0_usize and vy == 0_usize)
-                        or (sx == rem_a and sy == rem_b) {
-                        sx = rem_a / 2_usize;
-                        sy = rem_b / 2_usize;
-                        ux = sx;
-                        vy = sy;
-                    }
-                    collect_lcs_matches(
-                        old_ids,
-                        a0,
-                        a0 +% sx,
-                        new_ids,
-                        b0,
-                        b0 +% sy,
-                        false,
-                        max_d_cap,
-                        counts,
-                        first_pos,
-                        next_chain,
-                        vf,
-                        vb,
-                        matches,
-                    );
-                    var step = 0_usize;
-                    let snake_len: usize = ux -| sx;
-                    while step < snake_len {
-                        matches.push(((a0 +% sx +% step) as% u32, (b0 +% sy +% step) as% u32));
-                        step +%= 1_usize;
-                    }
-                    collect_lcs_matches(
-                        old_ids,
-                        a0 +% ux,
-                        a1,
-                        new_ids,
-                        b0 +% vy,
-                        b1,
-                        false,
-                        max_d_cap,
-                        counts,
-                        first_pos,
-                        next_chain,
-                        vf,
-                        vb,
-                        matches,
-                    );
-                }
             }
         }
     }
@@ -819,7 +835,6 @@ fn measure_line_indent(line: str, /): i32 {
 
 /| Scores a single hunk split boundary `split` in `0..=lines.len()` using Michael Haggerty's Git `xdiffi.c` weights.
 fn score_hunk_split_boundary(lines: &[str], split: usize, /): i32 {
-    let end_of_file: bool = split >= lines.len();
     var total_blanks: i32 = 0;
     var pre_blanks: i32 = 0;
 
@@ -864,7 +879,7 @@ fn score_hunk_split_boundary(lines: &[str], split: usize, /): i32 {
     if split == 0_usize {
         score_bonus += START_OF_FILE_PENALTY;
     }
-    if end_of_file {
+    if split >= lines.len() {
         score_bonus += END_OF_FILE_PENALTY;
     }
     score_bonus += TOTAL_BLANK_WEIGHT * total_blanks;
@@ -1102,7 +1117,7 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
         fp_i += 1_usize;
     }
     let next_chain: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed: false);
-    let diag_buf_len: usize = 2_usize *% (mid_a +% mid_b) +% 4_usize;
+    let diag_buf_len: usize = mid_a +% mid_b +% 4_usize;
     let vf: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed: false);
     let vb: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed: false);
 
@@ -1114,6 +1129,7 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
         new_ids,
         0_usize,
         mid_b,
+        0_usize,
         algorithm == .Histogram,
         max_myers_d as usize,
         counts,
@@ -1275,7 +1291,7 @@ fn append_diff_ops_with_scratch[T: Equatable & Hash](
 }
 
 /| Computes line-level [DiffOp] runs (with optional Haggerty sliding) into `out_ops` using `scratch` directly.
-fn compute_line_diff_ops_with_scratch(
+pub(pkg) fn compute_line_diff_ops_with_scratch(
     out_ops: &mut Vec[DiffOp],
     scratch: &mut Arena,
     old_lines: &[str],
@@ -1379,39 +1395,198 @@ pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool)
     return (out_lines, has_trailing_nl);
 }
 
-/| Computes coalesced line-level [DiffOp] runs between `old_lines` and `new_lines` inside `arena`, optionally applying Haggerty's slider.
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
-pub(pkg) fn compute_line_diff_ops_in(
+/| Expands `body_ops` and unterminated-EOF newline adjustments into arena-backed [HunkLineStep] items (`&[]` when unchanged).
+@std_cap_boundary(clears: [unsafe_op])
+pub(pkg) fn expand_hunk_line_steps_in(
     arena: &mut Arena,
     old_lines: &[str],
+    old_has_nl: bool,
     new_lines: &[str],
+    new_has_nl: bool,
+    body_ops: &[DiffOp],
     /,
-    *,
-    options: UnifiedDiffOptions = UnifiedDiffOptions { .. },
-): &[DiffOp] {
-    if not options.indent_heuristic {
-        return diff_slices_in[str](
-            arena,
-            old_lines,
-            new_lines,
-            algorithm: options.algorithm,
-            max_myers_d: options.max_myers_d,
+): &[HunkLineStep] {
+    let old_missing_nl: bool = not old_lines.is_empty() and not old_has_nl;
+    let new_missing_nl: bool = not new_lines.is_empty() and not new_has_nl;
+    let old_body_len: usize = if old_missing_nl => old_lines.len() -% 1_usize else old_lines.len();
+    let new_body_len: usize = if new_missing_nl => new_lines.len() -% 1_usize else new_lines.len();
+
+    var shared_unterm_tail = false;
+    var isolated_old_unterm = false;
+    var isolated_new_unterm = false;
+    if old_missing_nl and new_missing_nl {
+        if read_line_at(old_lines, old_body_len) == read_line_at(new_lines, new_body_len) {
+            shared_unterm_tail = true;
+        } else {
+            isolated_old_unterm = true;
+            isolated_new_unterm = true;
+        }
+    } else if old_missing_nl {
+        isolated_old_unterm = true;
+    } else if new_missing_nl {
+        isolated_new_unterm = true;
+    }
+
+    var steps = Vec[HunkLineStep].in_arena(arena, old_lines.len() +% new_lines.len() +% 2_usize);
+    var has_any_edit = false;
+    var emit_ops_limit: usize = body_ops.len();
+    var deferred_tail_ins: DiffOp? = .None;
+    if isolated_old_unterm
+        and not body_ops.is_empty()
+        and body_ops.get_copy(body_ops.len() -% 1_usize) is .Some(tail_op)
+        and tail_op.kind == .Insert {
+        deferred_tail_ins = .Some(tail_op);
+        emit_ops_limit -%= 1_usize;
+    }
+
+    var op_i = 0_usize;
+    while op_i < emit_ops_limit {
+        if body_ops.get_copy(op_i) is .Some(op) {
+            if op.kind != .Equal {
+                has_any_edit = true;
+            }
+            var k = 0_usize;
+            let count = op.len as usize;
+            while k < count {
+                steps.push(
+                    HunkLineStep {
+                        kind: op.kind,
+                        old_idx: (op.old_idx as usize) +% (if op.kind == .Insert => 0_usize else k),
+                        new_idx: (op.new_idx as usize) +% (if op.kind == .Delete => 0_usize else k),
+                    },
+                );
+                k += 1_usize;
+            }
+        }
+        op_i += 1_usize;
+    }
+
+    if isolated_old_unterm {
+        has_any_edit = true;
+        steps.push(
+            HunkLineStep {
+                kind: .Delete,
+                old_idx: old_body_len,
+                new_idx: if deferred_tail_ins is .Some(ins_op) => ins_op.new_idx as usize
+                    else new_body_len,
+            },
         );
     }
-    var out_ops = Vec[DiffOp].in_arena(arena, 8_usize);
-    with_scratch[unit](
-        arena.as_handle(),
-        |scratch: &mut Arena| {
-            compute_line_diff_ops_with_scratch(&mut out_ops, scratch, old_lines, new_lines, options);
-        },
-    );
-    if out_ops.is_empty() {
+    if deferred_tail_ins is .Some(ins_op) {
+        has_any_edit = true;
+        var k = 0_usize;
+        let count = ins_op.len as usize;
+        while k < count {
+            steps.push(
+                HunkLineStep {
+                    kind: .Insert,
+                    old_idx: old_lines.len(),
+                    new_idx: (ins_op.new_idx as usize) +% k,
+                },
+            );
+            k += 1_usize;
+        }
+    }
+    if isolated_new_unterm {
+        has_any_edit = true;
+        steps.push(
+            HunkLineStep {
+                kind: .Insert,
+                old_idx: old_lines.len(),
+                new_idx: new_body_len,
+            },
+        );
+    }
+    if shared_unterm_tail {
+        steps.push(
+            HunkLineStep {
+                kind: .Equal,
+                old_idx: old_body_len,
+                new_idx: new_body_len,
+            },
+        );
+    }
+
+    if not has_any_edit or steps.is_empty() {
         return &[];
     }
-    let (raw_ptr, final_len, _, _) = (own out_ops).into_raw_parts();
+    let (raw_ptr, final_len, _, _) = (own steps).into_raw_parts();
     return unsafe {
-        @slice_from_raw_parts(raw_ptr as *DiffOp, final_len)
+        @slice_from_raw_parts(raw_ptr as *HunkLineStep, final_len)
     };
+}
+
+/| Partitions the next unified `@@` hunk at or after `start_cursor`, merging edits separated by `<= 2 * ctx_lines` equal lines.
+pub(pkg) fn next_unified_hunk(
+    steps: &[HunkLineStep],
+    ctx_lines: usize,
+    start_cursor: usize,
+    /,
+): UnifiedHunkRange? {
+    var cursor: usize = start_cursor;
+    while cursor < steps.len() {
+        if steps.get_copy(cursor) is .Some(cur_step) and cur_step.kind == .Equal {
+            cursor += 1_usize;
+            continue;
+        }
+        break;
+    }
+    if cursor >= steps.len() {
+        return .None;
+    }
+
+    let hunk_start: usize = if cursor > ctx_lines => cursor -% ctx_lines else 0_usize;
+    var last_change: usize = cursor;
+    var scan: usize = cursor +% 1_usize;
+    while scan < steps.len() {
+        if steps.get_copy(scan) is .Some(scan_step) and scan_step.kind != .Equal {
+            if (scan -% last_change) -% 1_usize <= (2_usize *| ctx_lines) {
+                last_change = scan;
+            } else {
+                break;
+            }
+        }
+        scan += 1_usize;
+    }
+    let after_change: usize = (last_change +% 1_usize) +| ctx_lines;
+    let hunk_end: usize = if after_change < steps.len() => after_change else steps.len();
+
+    var old_count = 0_usize;
+    var new_count = 0_usize;
+    var h_i: usize = hunk_start;
+    while h_i < hunk_end {
+        if steps.get_copy(h_i) is .Some(st) {
+            if st.kind != .Insert {
+                old_count += 1_usize;
+            }
+            if st.kind != .Delete {
+                new_count += 1_usize;
+            }
+        }
+        h_i += 1_usize;
+    }
+
+    let first_step: HunkLineStep = steps.get_copy(hunk_start)
+        orelse HunkLineStep {
+            kind: .Equal,
+            old_idx: 0_usize,
+            new_idx: 0_usize,
+        };
+    let old_start_1: usize = if old_count == 0_usize => first_step.old_idx
+        else first_step.old_idx +% 1_usize;
+    let new_start_1: usize = if new_count == 0_usize => first_step.new_idx
+        else first_step.new_idx +% 1_usize;
+
+    return .Some(
+        UnifiedHunkRange {
+            start_step: hunk_start,
+            end_step: hunk_end,
+            old_start_1,
+            old_count,
+            new_start_1,
+            new_count,
+        },
+    );
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -1618,36 +1793,15 @@ pub fn write_unified_diff(
         let (new_lines, new_has_nl) = split_diff_lines_in(scratch, new_text);
         let old_missing_nl: bool = not old_lines.is_empty() and not old_has_nl;
         let new_missing_nl: bool = not new_lines.is_empty() and not new_has_nl;
+        let old_body_len: usize = if old_missing_nl => old_lines.len() -% 1_usize
+            else old_lines.len();
+        let new_body_len: usize = if new_missing_nl => new_lines.len() -% 1_usize
+            else new_lines.len();
 
-        // [1] Guard unterminated EOF lines so a `\n`-missing line only ever pairs with an identical `\n`-missing EOF line:
-        var old_body_len: usize = old_lines.len();
-        var new_body_len: usize = new_lines.len();
-        var shared_unterm_tail = false;
-        var isolated_old_unterm = false;
-        var isolated_new_unterm = false;
-
-        if old_missing_nl and new_missing_nl {
-            let last_old: str = read_line_at(old_lines, old_lines.len() -% 1_usize);
-            let last_new: str = read_line_at(new_lines, new_lines.len() -% 1_usize);
-            if last_old == last_new {
-                old_body_len -%= 1_usize;
-                new_body_len -%= 1_usize;
-                shared_unterm_tail = true;
-            } else {
-                old_body_len -%= 1_usize;
-                new_body_len -%= 1_usize;
-                isolated_old_unterm = true;
-                isolated_new_unterm = true;
-            }
-        } else if old_missing_nl {
-            old_body_len -%= 1_usize;
-            isolated_old_unterm = true;
-        } else if new_missing_nl {
-            new_body_len -%= 1_usize;
-            isolated_new_unterm = true;
-        }
-
-        var body_ops_vec = Vec[DiffOp].in_arena(scratch, 8_usize);
+        var body_ops_vec = Vec[DiffOp].in_arena(
+            scratch,
+            old_body_len +% new_body_len +% 1_usize,
+        );
         compute_line_diff_ops_with_scratch(
             &mut body_ops_vec,
             scratch,
@@ -1655,165 +1809,31 @@ pub fn write_unified_diff(
             new_lines.get_range(0_usize, new_body_len) orelse &[],
             options,
         );
-        let body_ops: &[DiffOp] = body_ops_vec.as_slice();
-
-        // [2] Expand `body_ops` + EOF newline adjustments into line steps, reordering trailing `Delete` before trailing `Insert`:
-        var steps = Vec[HunkLineStep].in_arena(
+        let step_slice: &[HunkLineStep] = expand_hunk_line_steps_in(
             scratch,
-            old_lines.len() +% new_lines.len() +% 2_usize,
+            old_lines,
+            old_has_nl,
+            new_lines,
+            new_has_nl,
+            body_ops_vec.as_slice(),
         );
-        var has_any_edit = false;
-
-        var emit_ops_limit: usize = body_ops.len();
-        var deferred_tail_ins: DiffOp? = .None;
-        if isolated_old_unterm
-            and not body_ops.is_empty()
-            and body_ops.get_copy(body_ops.len() -% 1_usize) is .Some(tail_op)
-            and tail_op.kind == .Insert {
-            deferred_tail_ins = .Some(tail_op);
-            emit_ops_limit -%= 1_usize;
-        }
-
-        var op_i = 0_usize;
-        while op_i < emit_ops_limit {
-            if body_ops.get_copy(op_i) is .Some(op) {
-                if op.kind != .Equal {
-                    has_any_edit = true;
-                }
-                var k = 0_usize;
-                let count = op.len as usize;
-                while k < count {
-                    steps.push(
-                        HunkLineStep {
-                            kind: op.kind,
-                            old_idx: (op.old_idx as usize)
-                                +% (if op.kind == .Insert => 0_usize else k),
-                            new_idx: (op.new_idx as usize)
-                                +% (if op.kind == .Delete => 0_usize else k),
-                        },
-                    );
-                    k += 1_usize;
-                }
-            }
-            op_i += 1_usize;
-        }
-
-        if isolated_old_unterm {
-            has_any_edit = true;
-            steps.push(
-                HunkLineStep {
-                    kind: .Delete,
-                    old_idx: old_body_len,
-                    new_idx: if deferred_tail_ins is .Some(ins_op) => ins_op.new_idx as usize
-                        else new_body_len,
-                },
-            );
-        }
-        if deferred_tail_ins is .Some(ins_op) {
-            has_any_edit = true;
-            var k = 0_usize;
-            let count = ins_op.len as usize;
-            while k < count {
-                steps.push(
-                    HunkLineStep {
-                        kind: .Insert,
-                        old_idx: old_lines.len(),
-                        new_idx: (ins_op.new_idx as usize) +% k,
-                    },
-                );
-                k += 1_usize;
-            }
-        }
-        if isolated_new_unterm {
-            has_any_edit = true;
-            steps.push(
-                HunkLineStep {
-                    kind: .Insert,
-                    old_idx: old_lines.len(),
-                    new_idx: new_body_len,
-                },
-            );
-        }
-        if shared_unterm_tail {
-            steps.push(
-                HunkLineStep {
-                    kind: .Equal,
-                    old_idx: old_body_len,
-                    new_idx: new_body_len,
-                },
-            );
-        }
-
-        if not has_any_edit {
+        if step_slice.is_empty() {
             return .Ok(false);
         }
 
-        // [3] Stream `---` / `+++` file headers and `@@ -old_start,old_count +new_start,new_count @@` hunks:
+        // Stream `---` / `+++` file headers and `@@ -old_start,old_count +new_start,new_count @@` hunks:
         out.print(f"--- {old_label}\n+++ {new_label}\n")?;
 
         let ctx_lines = options.context_lines as usize;
-        let step_slice: &[HunkLineStep] = steps.as_slice();
         var cursor = 0_usize;
 
-        while cursor < step_slice.len() {
-            while cursor < step_slice.len() {
-                if step_slice.get_copy(cursor) is .Some(cur_step) and cur_step.kind == .Equal {
-                    cursor += 1_usize;
-                    continue;
-                }
-                break;
-            }
-            if cursor >= step_slice.len() {
-                break;
-            }
+        while next_unified_hunk(step_slice, ctx_lines, cursor) is .Some(hunk) {
+            out.print(
+                f"@@ -{hunk.old_start_1},{hunk.old_count} +{hunk.new_start_1},{hunk.new_count} @@\n",
+            )?;
 
-            let hunk_start: usize = if cursor > ctx_lines => cursor -% ctx_lines else 0_usize;
-            var last_change: usize = cursor;
-            var scan: usize = cursor +% 1_usize;
-            while scan < step_slice.len() {
-                if step_slice.get_copy(scan) is .Some(scan_step) and scan_step.kind != .Equal {
-                    if scan -% last_change <= 2_usize *% ctx_lines {
-                        last_change = scan;
-                    } else {
-                        break;
-                    }
-                }
-                scan += 1_usize;
-            }
-            let after_change: usize = last_change +% 1_usize +% ctx_lines;
-            let hunk_end: usize = if after_change < step_slice.len() => after_change
-                else step_slice.len();
-
-            var old_count = 0_usize;
-            var new_count = 0_usize;
-            var h_i: usize = hunk_start;
-            while h_i < hunk_end {
-                if step_slice.get_copy(h_i) is .Some(st) {
-                    if st.kind != .Insert {
-                        old_count += 1_usize;
-                    }
-                    if st.kind != .Delete {
-                        new_count += 1_usize;
-                    }
-                }
-                h_i += 1_usize;
-            }
-
-            let first_step: HunkLineStep = step_slice.get_copy(hunk_start)
-                orelse HunkLineStep {
-                    kind: .Equal,
-                    old_idx: 0_usize,
-                    new_idx: 0_usize,
-                };
-            let old_start_1: usize = if old_count == 0_usize => first_step.old_idx
-                else first_step.old_idx +% 1_usize;
-            let new_start_1: usize = if new_count == 0_usize => first_step.new_idx
-                else first_step.new_idx +% 1_usize;
-
-            out.print(f"@@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@\n")?;
-
-            var render_i: usize = hunk_start;
-            while render_i < hunk_end {
+            var render_i: usize = hunk.start_step;
+            while render_i < hunk.end_step {
                 if step_slice.get_copy(render_i) is .Some(st) {
                     match st.kind {
                         .Equal => {
@@ -1845,7 +1865,7 @@ pub fn write_unified_diff(
                 }
                 render_i += 1_usize;
             }
-            cursor = hunk_end;
+            cursor = hunk.end_step;
         }
         return .Ok(true);
     });
@@ -2158,4 +2178,71 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
     assert(
         shared_unterm_diff.contains("-old_head\n+new_head\n tail\n\\ No newline at end of file\n"),
     );
+
+    // [4] Hunk-merging off-by-one boundaries (`context_lines: 0` & `2 * context_lines` = `6` vs `7` equal lines):
+    let ctx0_diff: str = unified_diff_in(
+        &mut arena,
+        "a\nb\nc\n",
+        "x\ny\nc\n",
+        options: UnifiedDiffOptions { context_lines: 0_u16, .. },
+    );
+    assert(ctx0_diff == "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n-b\n+x\n+y\n");
+
+    let gap6_diff: str = unified_diff_in(
+        &mut arena,
+        "e0_old\nk1\nk2\nk3\nk4\nk5\nk6\ne1_old\n",
+        "e0_new\nk1\nk2\nk3\nk4\nk5\nk6\ne1_new\n",
+        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+    );
+    assert(gap6_diff.contains("@@ -1,8 +1,8 @@\n"));
+    assert(not gap6_diff.contains("@@ -6,"));
+
+    let gap7_diff: str = unified_diff_in(
+        &mut arena,
+        "e0_old\nk1\nk2\nk3\nk4\nk5\nk6\nk7\ne1_old\n",
+        "e0_new\nk1\nk2\nk3\nk4\nk5\nk6\nk7\ne1_new\n",
+        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+    );
+    assert(gap7_diff.contains("@@ -1,4 +1,4 @@\n"));
+    assert(gap7_diff.contains("@@ -6,4 +6,4 @@\n"));
+    assert(not gap7_diff.contains(" k4\n"));
+}
+
+test "diff_slices_in bounds adversarial K = 2048 unbalanced freq == 1 Histogram chain recursion" {
+    var old_arena = Arena.new();
+    defer old_arena.release();
+    var new_arena = Arena.new();
+    defer new_arena.release();
+    var arena = Arena.new();
+    defer arena.release();
+
+    let k_anchors = 2_048_usize;
+    let seq_len: usize = 2_usize *% k_anchors +% 1_usize;
+    let old_seq: &mut [u32] = old_arena.alloc_slice[u32](seq_len, zeroed: false);
+    let new_seq: &mut [u32] = new_arena.alloc_slice[u32](seq_len, zeroed: false);
+
+    var i = 0_usize;
+    while i < seq_len {
+        let half = (i / 2_usize) as% u32;
+        if (i & 1_usize) == 1_usize {
+            write_u32_at(old_seq, i, half);
+            write_u32_at(new_seq, i, half);
+        } else {
+            write_u32_at(old_seq, i, 0x1000_0000_u32 +% half);
+            write_u32_at(new_seq, i, 0x2000_0000_u32 +% half);
+        }
+        i += 1_usize;
+    }
+
+    let ops = diff_slices_in(&mut arena, old_seq, new_seq, algorithm: .Histogram);
+    assert(verify_edit_script_and_count_lcs(old_seq, new_seq, ops) == k_anchors);
+
+    let low_d_ops = diff_slices_in(
+        &mut arena,
+        old_seq,
+        new_seq,
+        algorithm: .Histogram,
+        max_myers_d: 16_u16,
+    );
+    assert(verify_edit_script_and_count_lcs(old_seq, new_seq, low_d_ops) >= MAX_HISTOGRAM_DEPTH);
 }

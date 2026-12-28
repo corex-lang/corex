@@ -34048,9 +34048,11 @@ pub const TypeChecker = struct {
         else
             false;
         if (!rejected_extern_let and (!lhs_ty.isError() or has_field_intr_lhs)) {
-            const is_sealed_path_view_slash_eq = assign_op_kind == .slash_eq and
-                self.classifySealedPathOperandType(lhs_ty) == .cx_path;
-            if (!is_sealed_path_view_slash_eq) {
+            const lhs_path_kind = self.classifySealedPathOperandType(lhs_ty);
+            if (!(assign_op_kind == .slash_eq and (lhs_path_kind == .cx_path or
+                (lhs_path_kind == .cx_path_buf and
+                    self.pool.getTag(self.pool.unwrapUnderlyingType(lhs_ty)) == .ref_ty))))
+            {
                 if (!self.isAssignablePlace(lhs_id)) {
                     try self.emitDiagnosticSimple(
                         .e0434_invalid_parallel_assign_target,
@@ -44198,6 +44200,7 @@ pub const TypeChecker = struct {
         const unwrapped_lhs = self.peelGroupingParensAst(lhs_id);
         if (unwrapped_lhs.isNone() or unwrapped_lhs.asInt() >= self.ast_arena.countNodes()) return false;
         if (self.isAssignablePlace(unwrapped_lhs)) return false;
+        if (self.unwrapFieldIntrinsicTargetAst(unwrapped_lhs) != null) return false;
         const tag = self.ast_arena.getNode(unwrapped_lhs).tag;
         return tag != .field_access and tag != .index_expr;
     }
@@ -44482,9 +44485,46 @@ pub const TypeChecker = struct {
 
         const ctx = try self.resolveSealedPathModuleContext(lhs_ty, rhs_ty);
         if (!self.isValidSealedPathSegmentType(rhs_ty)) {
+            const rhs_span = self.getAstSubtreeSpan(rhs_id);
+            const unwrapped_rhs = self.pool.unwrapUnderlyingType(self.unwrapSingleRefForSealedPath(rhs_ty));
+            if (self.pool.getTag(self.pool.unwrapUnderlyingType(rhs_ty)) == .type_param or
+                self.pool.getTag(unwrapped_rhs) == .type_param)
+            {
+                if (self.diagnostic_sink) |sink| {
+                    const path_qual = self.resolveScopeValidPathQualifier(ctx.path_sym_idx);
+                    const seg_sample = if (rhs_span.file_id == self.file_id and
+                        rhs_span.end_byte > rhs_span.start_byte and
+                        rhs_span.end_byte - rhs_span.start_byte <= 48 and
+                        @as(usize, rhs_span.end_byte) <= self.source.len)
+                        self.source[rhs_span.start_byte..rhs_span.end_byte]
+                    else
+                        "seg";
+                    var help_buf: [224]u8 = undefined;
+                    const help_note = std.fmt.bufPrint(
+                        &help_buf,
+                        "help: convert or wrap the generic segment in `{s}({s})` (or accept `Path` / `str` directly)",
+                        .{ path_qual, seg_sample },
+                    ) catch "help: convert or wrap the generic segment in `Path(seg)`";
+                    const labels = [1]LabeledSpan{.{
+                        .span = rhs_span,
+                        .label = "generic type parameter cannot be joined directly with `/`; wrap in `Path(…)`",
+                        .style = .primary,
+                    }};
+                    const notes = [1][]const u8{help_note};
+                    try sink.emit(.{
+                        .code = .e0405_distinct_type_mixing,
+                        .severity = .err,
+                        .primary_span = rhs_span,
+                        .message = "sealed path `/` requires a concrete `str`, `Path`, `PathBuf`, or `String` segment",
+                        .labels = &labels,
+                        .notes = &notes,
+                    });
+                }
+                return .err_ty;
+            }
             try self.emitDiagnosticSimple(
                 .e0401_type_mismatch,
-                self.getAstSubtreeSpan(rhs_id),
+                rhs_span,
                 "path `/` segment must be `str`, `Path`, `PathBuf`, or `String`",
                 "expected `str`, `Path`, `PathBuf`, or `String` path segment",
             );
@@ -44494,16 +44534,20 @@ pub const TypeChecker = struct {
         const is_owned_join = self.isUnaliasedOwnedPathBufRvalue(lhs_id, lhs_ty);
         if (!is_owned_join and lhs_kind == .cx_path_buf) {
             const lhs_under_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(lhs_ty));
-            if (lhs_under_tag != .ref_ty and lhs_under_tag != .mut_ref_ty and self.isAssignablePlace(lhs_id)) {
-                _ = try self.rejectExternVarSafeBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+            if (lhs_under_tag != .ref_ty and lhs_under_tag != .mut_ref_ty) {
+                if (self.isAssignablePlace(lhs_id)) {
+                    _ = try self.rejectExternVarSafeBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
+                }
                 try self.checkAlignedPlaceBorrow(lhs_id, self.getAstNodeSpan(lhs_id));
             }
         }
         const rhs_kind = self.classifySealedPathOperandType(rhs_ty);
         if (rhs_kind == .cx_path_buf or rhs_kind == .cx_string) {
             const rhs_under_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(rhs_ty));
-            if (rhs_under_tag != .ref_ty and rhs_under_tag != .mut_ref_ty and self.isAssignablePlace(rhs_id)) {
-                _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+            if (rhs_under_tag != .ref_ty and rhs_under_tag != .mut_ref_ty) {
+                if (self.isAssignablePlace(rhs_id)) {
+                    _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+                }
                 try self.checkAlignedPlaceBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
             }
         }
@@ -44582,8 +44626,10 @@ pub const TypeChecker = struct {
         const rhs_kind = self.classifySealedPathOperandType(rhs_ty);
         if (rhs_kind == .cx_path_buf or rhs_kind == .cx_string) {
             const rhs_under_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(rhs_ty));
-            if (rhs_under_tag != .ref_ty and rhs_under_tag != .mut_ref_ty and self.isAssignablePlace(rhs_id)) {
-                _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+            if (rhs_under_tag != .ref_ty and rhs_under_tag != .mut_ref_ty) {
+                if (self.isAssignablePlace(rhs_id)) {
+                    _ = try self.rejectExternVarSafeBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
+                }
                 try self.checkAlignedPlaceBorrow(rhs_id, self.getAstNodeSpan(rhs_id));
             }
         }

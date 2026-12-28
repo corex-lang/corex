@@ -2588,6 +2588,12 @@ pub fn assert_str_eq(expected: str, actual: str, /, *, loc: SourceLoc = @caller_
         expected,
     );
     let diff_txt: String = format_unified_diff_string("assert_str_eq", expected, actual);
+    if diff_txt.is_empty() {
+        panic(
+            f"assertion `expected == actual` (str) failed\n  expected: {expected:?}\n  actual:   {actual:?}",
+            loc: loc,
+        );
+    }
     panic(
         f"assertion `expected == actual` (str) failed\n{diff_txt.as_str()}",
         loc: loc,
@@ -2719,11 +2725,8 @@ pub fn assert_snapshot(
         panic(bad_msg.as_str(), loc: loc);
     }
     let norm_actual: String = normalize_lf_string(actual);
-    let snap_leaf: String = if name.ends_with(".snap") => String.from_str(name)
-        else String.fmt(f"{name}.snap");
-    let snap_pb: PathBuf = Path(snap_dir) / snap_leaf.as_str();
-    let snap_path: String = if name.ends_with(".snap") => String.fmt(f"{snap_dir}/{name}")
-        else String.fmt(f"{snap_dir}/{name}.snap");
+    let snap_pb: PathBuf = if name.ends_with(".snap") => Path(snap_dir) / name
+        else (Path(snap_dir) / name).as_path().with_added_suffix(".snap");
 
     var upd_buf: [u8; 32] = [0_u8; 32];
     var is_update_mode = false;
@@ -2739,7 +2742,7 @@ pub fn assert_snapshot(
     if is_update_mode {
         if is_ci_env {
             let ci_msg = String.fmt(
-                f"assert_snapshot: refusing `COREX_UPDATE_SNAPSHOTS=1` while `CI` is active (`{snap_path.as_str()}`)",
+                f"assert_snapshot: refusing `COREX_UPDATE_SNAPSHOTS=1` while `CI` is active (`{snap_pb}`)",
             );
             emit_assertion_ipc_event(loc, ci_msg.as_str(), false, "", "", "");
             panic(ci_msg.as_str(), loc: loc);
@@ -2756,7 +2759,7 @@ pub fn assert_snapshot(
             durability: .CrashSafe,
         ) catch |write_err| {
             let write_msg = String.fmt(
-                f"assert_snapshot: failed atomic write to `{snap_path.as_str()}`: {write_err}",
+                f"assert_snapshot: failed atomic write to `{snap_pb}`: {write_err}",
             );
             emit_assertion_ipc_event(loc, write_msg.as_str(), false, "", "", "");
             panic(write_msg.as_str(), loc: loc);
@@ -2765,9 +2768,7 @@ pub fn assert_snapshot(
     }
 
     let raw_expected: String = snap_pb.read_text() catch {
-        let missing_msg = String.fmt(
-            f"assert_snapshot: missing golden snapshot `{snap_path.as_str()}`",
-        );
+        let missing_msg = String.fmt(f"assert_snapshot: missing golden snapshot `{snap_pb}`");
         emit_assertion_ipc_event(loc, missing_msg.as_str(), false, "", "", "");
         panic(
             f"{missing_msg.as_str()}\n  help: re-run locally with `corex test --update-snapshots`",
@@ -2778,7 +2779,7 @@ pub fn assert_snapshot(
     if norm_expected.as_str() == norm_actual.as_str() {
         return;
     }
-    let mismatch_hdr = String.fmt(f"golden snapshot mismatch in `{snap_path.as_str()}`");
+    let mismatch_hdr = String.fmt(f"golden snapshot mismatch in `{snap_pb}`");
     emit_assertion_ipc_event(
         loc,
         mismatch_hdr.as_str(),
@@ -2788,7 +2789,7 @@ pub fn assert_snapshot(
         norm_expected.as_str(),
     );
     var diff_txt: String = format_unified_diff_string(
-        snap_path.as_str(),
+        snap_pb.as_str() orelse name,
         norm_expected.as_str(),
         norm_actual.as_str(),
     );

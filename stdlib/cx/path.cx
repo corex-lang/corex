@@ -201,7 +201,7 @@ pub struct CompiledGlob {
     segment_count: u16,
     /| 0-based index of the first `**` segment (`0xFFFF` when pattern has no `**`).
     first_globstar_seg: u16,
-    /| Packed flags (`bit 0 = uses_inline_buf`, `bit 1 = dirs_only`, `bit 2 = ignore_ascii_case`, `bits 8..15 = inline_len`).
+    /| Packed flags (`bit 0 = inline`, `bit 1 = dirs_only`, `bit 2 = ignore_ascii_case`, `bit 3 = rooted`, `bits 8..15 = len`).
     flags: u16,
 }
 
@@ -218,6 +218,8 @@ struct GlobCompileMeta {
     first_globstar_seg: u16,
     /| `true` when the input pattern terminated with `/`.
     dirs_only: bool,
+    /| `true` when the input pattern started with `/` (rooted anchor).
+    is_rooted: bool,
 }
 
 /| Validation or capacity error returned when transcoding WTF-8 path bytes into UTF-16LE.
@@ -303,6 +305,9 @@ const GLOB_FLAG_DIRS_ONLY: u16 = 0x0002_u16;
 
 /| Bit 2 in `CompiledGlob.flags` enabling ASCII case-insensitive matching.
 const GLOB_FLAG_IGNORE_CASE: u16 = 0x0004_u16;
+
+/| Bit 3 in `CompiledGlob.flags` indicating pattern started with `/` (match rooted paths only).
+const GLOB_FLAG_ROOTED: u16 = 0x0008_u16;
 
 /| UTF-8 encoding of `U+FFFD` (`REPLACEMENT CHARACTER`) used in lossy display and conversion.
 const UTF8_REPLACEMENT_BYTES: [u8; 3] = [0xEF_u8, 0xBF_u8, 0xBD_u8];
@@ -1207,50 +1212,9 @@ fn paths_cmp_with_flavor(lhs: Path, rhs: Path, flavor: PathFlavor, /): Ordering 
     return .Equal;
 }
 
-/| Advances `iter` past any leading `.CurDir` component, returning the next significant [Component].
-fn next_non_cur_component(iter: &mut ComponentsIter, /): Component? {
-    while iter.next() is .Some(comp) {
-        if not (comp is .CurDir) {
-            return .Some(comp);
-        }
-    }
-    return .None;
-}
-
 /| Returns `true` if `base` is a component-wise prefix of `path` under `flavor`.
-fn starts_with_with_flavor(path: Path, base: Path, flavor: PathFlavor, /): bool {
-    let base_is_rel_dot: bool = not has_root_with_flavor(base, flavor)
-        and parse_prefix_for_flavor(base.bytes, flavor) is .None;
-    let path_is_rel_dot: bool = not has_root_with_flavor(path, flavor)
-        and parse_prefix_for_flavor(path.bytes, flavor) is .None;
-    if base_is_rel_dot != path_is_rel_dot and not base.is_empty() {
-        var raw_self: ComponentsIter = components_with_flavor(path, flavor);
-        var raw_base: ComponentsIter = components_with_flavor(base, flavor);
-        while raw_base.next() is .Some(b_comp) {
-            if raw_self.next() is .Some(s_comp) {
-                if not are_components_eq(s_comp, b_comp) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    var self_it: ComponentsIter = components_with_flavor(path, flavor);
-    var base_it: ComponentsIter = components_with_flavor(base, flavor);
-    while next_non_cur_component(&mut base_it) is .Some(base_comp) {
-        if next_non_cur_component(&mut self_it) is .Some(self_comp) {
-            if not are_components_eq(self_comp, base_comp) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
+fn starts_with_with_flavor(path: Path, base: Path, flavor: PathFlavor, /): bool =>
+    strip_prefix_with_flavor(path, base, flavor) is .Some(_);
 
 /| Returns `true` if `child` is a component-wise suffix of `path` under `flavor`.
 fn ends_with_with_flavor(path: Path, child: Path, flavor: PathFlavor, /): bool {
@@ -1271,11 +1235,43 @@ fn ends_with_with_flavor(path: Path, child: Path, flavor: PathFlavor, /): bool {
 /| Strips component-wise `base` from `path` under `flavor`, returning `.Some(rest)` or `.None`.
 @expect(unused-pkg-visibility, reason: "used by cross-OS flavor verification tests")
 pub(pkg) fn strip_prefix_with_flavor(path: Path, base: Path, flavor: PathFlavor, /): Path? {
-    let is_rel_unprefixed: bool = not has_root_with_flavor(path, flavor)
-        and parse_prefix_for_flavor(path.bytes, flavor) is .None;
+    if base.bytes.is_empty() {
+        return .Some(Path { bytes: trim_trailing_non_root_seps(path.bytes, flavor) });
+    }
+    if path.bytes.is_empty() {
+        return .None;
+    }
     var self_it: ComponentsIter = components_with_flavor(path, flavor);
     var base_it: ComponentsIter = components_with_flavor(base, flavor);
-    if is_rel_unprefixed {
+    if base_it.has_prefix_left != self_it.has_prefix_left {
+        return .None;
+    }
+    if base_it.has_prefix_left {
+        let base_pref_comp: Component = base_it.next() orelse return .None;
+        let self_pref_comp: Component = self_it.next() orelse return .None;
+        if not are_components_eq(self_pref_comp, base_pref_comp) {
+            return .None;
+        }
+    }
+    if (base_it.start_dir_left == 1_u8) != (self_it.start_dir_left == 1_u8) {
+        return .None;
+    }
+    if base_it.start_dir_left == 1_u8 {
+        base_it.start_dir_left = 0_u8;
+        self_it.start_dir_left = 0_u8;
+    } else if base_it.start_dir_left == 2_u8 and base_it.front_idx >= base_it.back_idx {
+        let self_had_cur_dir: bool = self_it.start_dir_left == 2_u8;
+        base_it.start_dir_left = 0_u8;
+        self_it.start_dir_left = 0_u8;
+        if self_it.front_idx < self_it.back_idx {
+            var peek_it: ComponentsIter = self_it;
+            if not (peek_it.next() is .Some(.Normal(_))) {
+                return .None;
+            }
+        } else if not self_had_cur_dir {
+            return .None;
+        }
+    } else if base_it.front_idx < base_it.back_idx {
         if self_it.start_dir_left == 2_u8 {
             self_it.start_dir_left = 0_u8;
         }
@@ -1453,6 +1449,11 @@ fn assign_normalized_raw_with_flavor(out: &mut PathBuf, raw: &[u8], flavor: Path
         }
         let root_floor: usize = out.len();
         append_clean_rel_segments(out, body_slice, root_floor, is_verb, .Windows);
+        if has_phys_root
+            and out.len() == root_floor
+            and (out.is_empty() or byte_at(out.as_os_bytes(), out.len() -% 1) != b'\\') {
+            out.push_raw_byte(b'\\');
+        }
         return;
     }
 
@@ -1499,6 +1500,12 @@ fn push_with_flavor_non_aliasing(buf: &mut PathBuf, rhs: Path, flavor: PathFlavo
     let rhs_raw: &[u8] = rhs.bytes;
     if rhs_raw.is_empty() {
         trim_buf_trailing_non_root_seps(buf, flavor);
+        if flavor == .Windows {
+            let (_, lhs_is_verb) = non_root_trim_floor(buf.as_bytes(), .Windows);
+            if not lhs_is_verb {
+                normalize_win_prefix_slashes_in_place(buf, buf.len());
+            }
+        }
         return;
     }
     if buf.is_empty() {
@@ -1551,7 +1558,9 @@ fn push_with_flavor_non_aliasing(buf: &mut PathBuf, rhs: Path, flavor: PathFlavo
             return;
         }
         trim_buf_trailing_non_root_seps(buf, .Windows);
-        normalize_win_prefix_slashes_in_place(buf, lhs_floor);
+        if not lhs_is_verb {
+            normalize_win_prefix_slashes_in_place(buf, buf.len());
+        }
         let rhs_tail: &[u8] = subslice_u8(rhs_raw, rhs_pref_len, rhs_raw.len());
         buf.reserve(1_usize +% rhs_tail.len());
         append_clean_rel_segments(buf, rhs_tail, lhs_floor, lhs_is_verb, .Windows);
@@ -1579,6 +1588,10 @@ fn push_with_flavor_non_aliasing(buf: &mut PathBuf, rhs: Path, flavor: PathFlavo
             let root_floor: usize = buf.len();
             buf.reserve(1_usize +% rhs_tail.len());
             append_clean_rel_segments(buf, rhs_tail, root_floor, lhs_is_verb, .Windows);
+            if buf.len() == root_floor
+                and (buf.is_empty() or byte_at(buf.as_os_bytes(), buf.len() -% 1) != b'\\') {
+                buf.push_raw_byte(b'\\');
+            }
             return;
         }
         assign_normalized_raw_with_flavor(buf, rhs_raw, .Windows);
@@ -1588,7 +1601,9 @@ fn push_with_flavor_non_aliasing(buf: &mut PathBuf, rhs: Path, flavor: PathFlavo
     // [4] Ordinary relative `rhs` (`bar` or `bar/baz/../qux`):
     let (lhs_floor, lhs_is_verb) = non_root_trim_floor(buf.as_bytes(), .Windows);
     trim_buf_trailing_non_root_seps(buf, .Windows);
-    normalize_win_prefix_slashes_in_place(buf, lhs_floor);
+    if not lhs_is_verb {
+        normalize_win_prefix_slashes_in_place(buf, buf.len());
+    }
     buf.reserve(1_usize +% rhs_raw.len());
     append_clean_rel_segments(buf, rhs_raw, lhs_floor, lhs_is_verb, .Windows);
 }
@@ -1758,7 +1773,12 @@ fn join_beneath_with_flavor(base: Path, subpath: Path, flavor: PathFlavor, /): P
         if not is_jailed_segment_safe(seg) {
             return .None;
         }
-        if out.len() > 0 and byte_at(out.as_bytes(), out.len() -% 1) != sep_byte {
+        let is_bare_win_disk: bool = flavor == .Windows
+            and out.len() == 2
+            and byte_at(out.as_os_bytes(), 1) == b':';
+        if out.len() > 0
+            and not is_bare_win_disk
+            and byte_at(out.as_os_bytes(), out.len() -% 1) != sep_byte {
             out.push_raw_byte(sep_byte);
         }
         out.push_raw_slice(seg);
@@ -1841,8 +1861,77 @@ pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): Pa
         }
     }
 
+    if has_root
+        and not root_emitted
+        and (out.is_empty() or byte_at(out.as_os_bytes(), out.len() -% 1) != sep_byte) {
+        out.push_raw_byte(sep_byte);
+    }
     if out.is_empty() {
         out.push_raw_byte(b'.');
+    }
+    return out;
+}
+
+/| Returns a copy of `path` keeping its final suffix while replacing `stem` with `new_stem` under `flavor`.
+fn with_stem_with_flavor(path: Path, new_stem: str, flavor: PathFlavor, /): PathBuf {
+    let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
+    let trimmed_view = Path { bytes: trimmed };
+    let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
+    let cur_name: &[u8] = name_bytes_with_flavor(trimmed_view, flavor);
+    if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
+        return join_with_flavor(
+            trimmed_view,
+            Path { bytes: trim_trailing_non_root_seps(new_stem.as_bytes(), flavor) },
+            flavor,
+        );
+    }
+    let (_, _, cur_suffix, _) = dissect_filename_bytes(cur_name);
+    let prefix_slice: &[u8] = subslice_u8(trimmed, 0, comps.back_idx -% cur_name.len());
+    let stem_raw: &[u8] = new_stem.as_bytes();
+    var out = PathBuf.with_capacity(prefix_slice.len() +% stem_raw.len() +% cur_suffix.len());
+    out.push_raw_slice(prefix_slice);
+    if flavor == .Windows and not comps.is_verbatim {
+        var idx: usize = 0;
+        while idx < stem_raw.len() {
+            let ch_b: u8 = byte_at(stem_raw, idx);
+            out.push_raw_byte(if ch_b == b'/' => b'\\' else ch_b);
+            idx +%= 1;
+        }
+    } else {
+        out.push_raw_slice(stem_raw);
+    }
+    out.push_raw_slice(cur_suffix);
+    if stem_raw.is_empty() and cur_suffix.is_empty() {
+        trim_buf_trailing_non_root_seps(&mut out, flavor);
+    }
+    return out;
+}
+
+/| Returns a copy of `path` with its final suffix replaced under `flavor` (`".o"` or `"o"` -> `".o"`; `""` removes suffix).
+fn with_suffix_with_flavor(path: Path, new_suffix: str, flavor: PathFlavor, /): PathBuf {
+    let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
+    let trimmed_view = Path { bytes: trimmed };
+    let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
+    let cur_name: &[u8] = name_bytes_with_flavor(trimmed_view, flavor);
+    if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
+        return path_buf_from_slice(trimmed);
+    }
+    let (cur_stem, _, _, _) = dissect_filename_bytes(cur_name);
+    let raw_ext: &[u8] = new_suffix.as_bytes();
+    let clean_ext: &[u8] = if not raw_ext.is_empty() and byte_at(raw_ext, 0) == b'.' {
+        subslice_u8(raw_ext, 1, raw_ext.len())
+    } else {
+        raw_ext
+    };
+    let prefix_slice: &[u8] = subslice_u8(trimmed, 0, comps.back_idx -% cur_name.len());
+    var out = PathBuf.with_capacity(
+        prefix_slice.len() +% cur_stem.len() +% 1_usize +% clean_ext.len(),
+    );
+    out.push_raw_slice(prefix_slice);
+    out.push_raw_slice(cur_stem);
+    if not clean_ext.is_empty() {
+        out.push_raw_byte(b'.');
+        out.push_raw_slice(clean_ext);
     }
     return out;
 }
@@ -2049,16 +2138,28 @@ pub(pkg) fn is_dos_reserved_wtf16(comp: &[u16], /): bool {
             write_byte_at(&mut ascii_buf, out_len, ch16 as% u8);
             out_len +%= 1_usize;
         } else if ch16 == 0x00B9_u16 or ch16 == 0x00B2_u16 or ch16 == 0x00B3_u16 {
-            write_byte_at(&mut ascii_buf, out_len, 0xC2_u8);
-            out_len +%= 1_usize;
-            if out_len < 16_usize {
-                write_byte_at(&mut ascii_buf, out_len, ch16 as% u8);
-                out_len +%= 1_usize;
+            if out_len +% 2_usize > 16_usize {
+                return false;
             }
+            write_byte_at(&mut ascii_buf, out_len, 0xC2_u8);
+            write_byte_at(&mut ascii_buf, out_len +% 1_usize, ch16 as% u8);
+            out_len +%= 2_usize;
         } else {
             return false;
         }
         i +%= 1_usize;
+    }
+    if out_len == 16_usize {
+        while i < comp.len() {
+            let tail16: u16 = u16_at(comp, i);
+            if tail16 == 0x002E_u16 or tail16 == 0x003A_u16 {
+                break;
+            }
+            if tail16 != 0x0020_u16 {
+                return false;
+            }
+            i +%= 1_usize;
+        }
     }
     return is_dos_reserved_bytes(subslice_u8(&ascii_buf, 0_usize, out_len));
 }
@@ -2615,8 +2716,7 @@ fn decode_glob_scalar(bytes: &[u8], pos: usize, /): (u32, usize) {
     if b0 >= 0xC2_u8 and b0 <= 0xDF_u8 and total -| pos >= 2_usize {
         let b1: u8 = byte_at(bytes, pos +% 1);
         if (b1 & 0xC0_u8) == 0x80_u8 {
-            let cp: u32 = (((b0 & 0x1F_u8) as u32) << 6_u32) | ((b1 & 0x3F_u8) as u32);
-            return (cp, 2_usize);
+            return ((((b0 & 0x1F_u8) as u32) << 6_u32) | ((b1 & 0x3F_u8) as u32), 2_usize);
         }
     } else if b0 >= 0xE0_u8 and b0 <= 0xEF_u8 and total -| pos >= 3_usize {
         let b1: u8 = byte_at(bytes, pos +% 1);
@@ -2652,18 +2752,18 @@ fn decode_glob_scalar(bytes: &[u8], pos: usize, /): (u32, usize) {
 fn fold_glob_scalar(scalar: u32, ignore_case: bool, /): u32 =>
     if ignore_case and scalar >= 0x41_u32 and scalar <= 0x5A_u32 => scalar +% 32_u32 else scalar;
 
-/| Evaluates `[abc]`, `[a-z]`, `[α-ω]`, `[!a-z]`, or `[^a-z]` at `pat[px] == b'['` (unclosed `'['` matches literally).
+/| Evaluates `[abc]`, `[a-z]`, `[α-ω]`, `[!a-z]`, or `[^a-z]` at `pat[px] == b'['`, returning `(matched, after_px, is_unclosed)`.
 fn matches_char_class_scalar(
     pat: &[u8],
     px: usize,
     target_cp: u32,
     ignore_case: bool,
     /,
-): (bool, usize) {
+): (bool, usize, bool) {
     let n: usize = pat.len();
     var idx: usize = px +% 1;
     if idx >= n {
-        return (target_cp == (b'[' as u32), px +% 1);
+        return (target_cp == (b'[' as u32), px +% 1, true);
     }
     var negate = false;
     if byte_at(pat, idx) == b'!' or byte_at(pat, idx) == b'^' {
@@ -2677,7 +2777,7 @@ fn matches_char_class_scalar(
 
     while idx < n {
         if byte_at(pat, idx) == b']' and not is_first {
-            return (if negate => not matched else matched, idx +% 1);
+            return (if negate => not matched else matched, idx +% 1, false);
         }
         is_first = false;
         if byte_at(pat, idx) == b'\\' and idx +% 1 < n {
@@ -2711,7 +2811,7 @@ fn matches_char_class_scalar(
             matched = true;
         }
     }
-    return (target_cp == (b'[' as u32), px +% 1);
+    return (target_cp == (b'[' as u32), px +% 1, true);
 }
 
 /| Finds the exclusive end offset of a closed `[…]` class starting at `seg[px] == b'['`, or `.None` if unclosed.
@@ -2802,6 +2902,7 @@ fn analyze_and_normalize_glob(
         scan_nul +%= 1;
     }
 
+    let is_rooted: bool = byte_at(raw_pat, 0) == b'/';
     let dirs_only: bool = byte_at(raw_pat, raw_pat.len() -% 1) == b'/';
     var norm_len: usize = 0;
     var seg_count: usize = 0;
@@ -2883,6 +2984,7 @@ fn analyze_and_normalize_glob(
             segment_count: seg_count as% u16,
             first_globstar_seg: first_globstar,
             dirs_only,
+            is_rooted,
         },
     );
 }
@@ -2893,6 +2995,7 @@ fn matches_segment_cox(pat: &[u8], name: &[u8], ignore_case: bool, /): bool {
     var nx: usize = 0;
     var next_px: usize = 0;
     var next_nx: usize = 0;
+    var unclosed_from: usize = pat.len();
 
     while px < pat.len() or nx < name.len() {
         if px < pat.len() {
@@ -2920,16 +3023,27 @@ fn matches_segment_cox(pat: &[u8], name: &[u8], ignore_case: bool, /): bool {
                 },
                 b'[' => if nx < name.len() {
                     let (target_cp, target_w) = decode_glob_scalar(name, nx);
-                    let (class_ok, after_px) = matches_char_class_scalar(
-                        pat,
-                        px,
-                        target_cp,
-                        ignore_case,
-                    );
-                    if class_ok {
-                        px = after_px;
-                        nx +%= target_w;
-                        continue;
+                    if px >= unclosed_from {
+                        if target_cp == 0x5B_u32 {
+                            px +%= 1;
+                            nx +%= target_w;
+                            continue;
+                        }
+                    } else {
+                        let (class_ok, after_px, is_unclosed) = matches_char_class_scalar(
+                            pat,
+                            px,
+                            target_cp,
+                            ignore_case,
+                        );
+                        if is_unclosed and px < unclosed_from {
+                            unclosed_from = px;
+                        }
+                        if class_ok {
+                            px = after_px;
+                            nx +%= target_w;
+                            continue;
+                        }
                     }
                 },
                 _ => {
@@ -3077,6 +3191,32 @@ fn matches_path_glob_cursors(pat: &[u8], cand: &[u8], ignore_case: bool, /): boo
         return false;
     }
     return false;
+}
+
+/| Checks Python 3.13 `PurePath.full_match` rooted-vs-relative anchor compatibility before cursor matching.
+fn is_glob_root_anchor_compatible(
+    pat_is_rooted: bool,
+    first_globstar_seg: u16,
+    candidate: Path,
+    /,
+): bool {
+    let raw: &[u8] = candidate.bytes;
+    var cand_is_rooted: bool = not raw.is_empty() and byte_at(raw, 0) == b'/';
+    @cfg(target.os == "windows")
+    {
+        if not cand_is_rooted and not raw.is_empty() {
+            cand_is_rooted = byte_at(raw, 0) == b'\\'
+                or (
+                    raw.len() >= 2
+                        and byte_at(raw, 1) == b':'
+                        and ((byte_at(raw, 0) | 0x20_u8) -% b'a') < 26_u8
+                );
+        }
+    }
+    if pat_is_rooted {
+        return cand_is_rooted;
+    }
+    return not (cand_is_rooted and first_globstar_seg != 0_u16);
 }
 
 /| Cursor-based pre-`openat` directory feasibility pruner (`false` when no descendant beneath `rel_dir` can match `pat`).
@@ -3347,55 +3487,13 @@ impl Path {
 
     /| Returns a copy of `self` keeping its final suffix while replacing `stem` with `new_stem`.
     @must_use
-    pub fn with_stem(self, new_stem: str, /): PathBuf {
-        let cur_name: &[u8] = self.name_bytes();
-        if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
-            return join_with_flavor(self, Path(new_stem), ACTIVE_FLAVOR);
-        }
-        let cur_suffix: &[u8] = self.suffix_bytes();
-        let par: Path = self.parent() orelse Path { bytes: empty_u8_slice() };
-        var combined = PathBuf.with_capacity(
-            par.len() +% 1_usize +% new_stem.len() +% cur_suffix.len(),
-        );
-        assign_normalized_raw_with_flavor(&mut combined, par.bytes, ACTIVE_FLAVOR);
-        var name_tmp = PathBuf.with_capacity(new_stem.len() +% cur_suffix.len());
-        name_tmp.push_raw_slice(new_stem.as_bytes());
-        name_tmp.push_raw_slice(cur_suffix);
-        push_with_flavor_non_aliasing(
-            &mut combined,
-            Path { bytes: name_tmp.as_bytes() },
-            ACTIVE_FLAVOR,
-        );
-        return combined;
-    }
+    pub fn with_stem(self, new_stem: str, /): PathBuf =>
+        with_stem_with_flavor(self, new_stem, ACTIVE_FLAVOR);
 
     /| Returns a copy of `self` with its final suffix replaced (`".o"` or `"o"` -> `".o"`; `""` removes suffix).
     @must_use
-    pub fn with_suffix(self, new_suffix: str, /): PathBuf {
-        let cur_name: &[u8] = self.name_bytes();
-        if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
-            return self.to_path_buf();
-        }
-        let cur_stem: &[u8] = self.stem_bytes();
-        let par: Path = self.parent() orelse Path { bytes: empty_u8_slice() };
-        let raw_ext: &[u8] = new_suffix.as_bytes();
-        let clean_ext: &[u8] = if not raw_ext.is_empty() and byte_at(raw_ext, 0) == b'.' {
-            subslice_u8(raw_ext, 1, raw_ext.len())
-        } else {
-            raw_ext
-        };
-
-        var name_tmp = PathBuf.with_capacity(cur_stem.len() +% 1_usize +% clean_ext.len());
-        name_tmp.push_raw_slice(cur_stem);
-        if not clean_ext.is_empty() {
-            name_tmp.push_raw_byte(b'.');
-            name_tmp.push_raw_slice(clean_ext);
-        }
-        var out = PathBuf.with_capacity(par.len() +% 1_usize +% name_tmp.len());
-        assign_normalized_raw_with_flavor(&mut out, par.bytes, ACTIVE_FLAVOR);
-        push_with_flavor_non_aliasing(&mut out, Path { bytes: name_tmp.as_bytes() }, ACTIVE_FLAVOR);
-        return out;
-    }
+    pub fn with_suffix(self, new_suffix: str, /): PathBuf =>
+        with_suffix_with_flavor(self, new_suffix, ACTIVE_FLAVOR);
 
     /| Appends an additional suffix without removing the existing suffix (`"corex.lock"` -> `"corex.lock.tmp"`).
     @must_use
@@ -3440,7 +3538,15 @@ impl Path {
     pub fn matches_glob(self, pattern: str, /, *, ignore_ascii_case: bool = false): bool {
         let pat_bytes: &[u8] = pattern.as_bytes();
         var dummy_buf: [u8; 0] = [];
-        if analyze_and_normalize_glob(pat_bytes, &mut dummy_buf, false) is .Err(_) {
+        let meta: GlobCompileMeta = match analyze_and_normalize_glob(
+            pat_bytes,
+            &mut dummy_buf,
+            false,
+        ) {
+            .Ok(compiled_meta) => compiled_meta,
+            .Err(_) => return false,
+        };
+        if not is_glob_root_anchor_compatible(meta.is_rooted, meta.first_globstar_seg, self) {
             return false;
         }
         return matches_path_glob_cursors(pat_bytes, self.bytes, ignore_ascii_case);
@@ -3948,6 +4054,7 @@ impl CompiledGlob {
         let packed_flags: u16 = GLOB_FLAG_INLINE
             | (if meta.dirs_only => GLOB_FLAG_DIRS_ONLY else 0_u16)
             | (if ignore_ascii_case => GLOB_FLAG_IGNORE_CASE else 0_u16)
+            | (if meta.is_rooted => GLOB_FLAG_ROOTED else 0_u16)
             | ((meta.norm_len as% u16) << 8_u16);
         return .Ok(
             CompiledGlob {
@@ -3994,7 +4101,8 @@ impl CompiledGlob {
         };
         _ = analyze_and_normalize_glob(raw_pat, dst_mut, true)?;
         let packed_flags: u16 = (if meta.dirs_only => GLOB_FLAG_DIRS_ONLY else 0_u16)
-            | (if ignore_ascii_case => GLOB_FLAG_IGNORE_CASE else 0_u16);
+            | (if ignore_ascii_case => GLOB_FLAG_IGNORE_CASE else 0_u16)
+            | (if meta.is_rooted => GLOB_FLAG_ROOTED else 0_u16);
         return .Ok(
             CompiledGlob {
                 pattern_ref: unsafe {
@@ -4032,7 +4140,8 @@ impl CompiledGlob {
         }
         _ = analyze_and_normalize_glob(raw_pat, out_norm.as_mut_slice(), true)?;
         let packed_flags: u16 = (if meta.dirs_only => GLOB_FLAG_DIRS_ONLY else 0_u16)
-            | (if ignore_ascii_case => GLOB_FLAG_IGNORE_CASE else 0_u16);
+            | (if ignore_ascii_case => GLOB_FLAG_IGNORE_CASE else 0_u16)
+            | (if meta.is_rooted => GLOB_FLAG_ROOTED else 0_u16);
         return .Ok(
             CompiledGlob {
                 pattern_ref: empty_u8_slice(),
@@ -4064,21 +4173,37 @@ impl CompiledGlob {
     /| Evaluates `candidate` against `self` in non-backtracking linear `O(|P| + |S|)` time.
     @no_alloc @no_panic @must_use
     pub fn is_match(&self, candidate: Path, /): bool {
-        let ignore_case: bool = (self.flags & GLOB_FLAG_IGNORE_CASE) != 0_u16;
-        return matches_path_glob_cursors(self.pattern_bytes(), candidate.bytes, ignore_case);
+        if not is_glob_root_anchor_compatible(
+            self.is_rooted(),
+            self.first_globstar_seg,
+            candidate,
+        ) {
+            return false;
+        }
+        return matches_path_glob_cursors(
+            self.pattern_bytes(),
+            candidate.bytes,
+            (self.flags & GLOB_FLAG_IGNORE_CASE) != 0_u16,
+        );
     }
 
     /| Returns `false` when no descendant beneath `rel_dir` can possibly match `self` (pre-`openat` subtree pruner).
     @no_alloc @no_panic @must_use
-    pub fn can_descend_dir(&self, rel_dir: Path, /): bool {
-        let ignore_case: bool = (self.flags & GLOB_FLAG_IGNORE_CASE) != 0_u16;
-        return can_descend_glob_dir_cursors(self.pattern_bytes(), rel_dir.bytes, ignore_case);
-    }
+    pub fn can_descend_dir(&self, rel_dir: Path, /): bool =>
+        can_descend_glob_dir_cursors(
+            self.pattern_bytes(),
+            rel_dir.bytes,
+            (self.flags & GLOB_FLAG_IGNORE_CASE) != 0_u16,
+        );
 
     /| Returns the leading wildcard-free directory prefix strictly before the final segment (`"src/mir"` for `"src/mir/**/*.cx"`).
     @no_alloc @no_panic @must_use
     pub fn literal_prefix(&self): Path =>
         Path { bytes: subslice_u8(self.pattern_bytes(), 0, self.literal_prefix_len as usize) };
+
+    /| Returns `true` when the original pattern started with `/` (match rooted paths only).
+    @no_alloc @no_panic @must_use
+    pub fn is_rooted(&self): bool => (self.flags & GLOB_FLAG_ROOTED) != 0_u16;
 
     /| Returns `true` when the original pattern ended with `/` (match directories only).
     @no_alloc @no_panic @must_use
@@ -4243,7 +4368,7 @@ impl Equatable for CompiledGlob {
     /| Compares two [CompiledGlob] descriptors by normalized pattern bytes and compile flags.
     @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
-        let mask: u16 = GLOB_FLAG_DIRS_ONLY | GLOB_FLAG_IGNORE_CASE;
+        let mask: u16 = GLOB_FLAG_DIRS_ONLY | GLOB_FLAG_IGNORE_CASE | GLOB_FLAG_ROOTED;
         return (self.flags & mask) == (other.flags & mask)
             and is_bytes_equal(self.pattern_bytes(), other.pattern_bytes());
     }
@@ -4714,6 +4839,21 @@ test "all 17 cross-OS POSIX and Windows algebraic join rules" {
         ).as_str()
             == .Some("\\\\?\\C:\\qux"),
     );
+
+    // [3] UNC root trailing backslash preservation & `/=` LHS slash normalization parity:
+    var unc_root_buf = PathBuf.new();
+    assign_normalized_raw_with_flavor(&mut unc_root_buf, b"\\\\srv\\share\\\\", .Windows);
+    assert(unc_root_buf.as_str() == .Some("\\\\srv\\share\\"));
+    assert(
+        normalize_lexical_with_flavor(
+            test_flavor_path("\\\\srv\\share\\", .Windows),
+            .Windows,
+        ).as_str()
+            == .Some("\\\\srv\\share\\"),
+    );
+    var mixed_lhs = PathBuf.from("C:\\foo/bar");
+    push_with_flavor(&mut mixed_lhs, test_flavor_path("baz", .Windows), .Windows);
+    assert(mixed_lhs.as_str() == .Some("C:\\foo\\bar\\baz"));
 }
 
 test "join_beneath CWE-22 lexical jail and Windows DOS reserved device rejection" {
@@ -4727,6 +4867,16 @@ test "join_beneath CWE-22 lexical jail and Windows DOS reserved device rejection
             ) orelse PathBuf.new()
         ).as_str()
             == .Some("/srv/sandbox/assets/logo.svg"),
+    );
+    assert(
+        (
+            join_beneath_with_flavor(
+                test_flavor_path("C:", .Windows),
+                Path { bytes: b"sub/mod.cx" },
+                .Windows,
+            ) orelse PathBuf.new()
+        ).as_str()
+            == .Some("C:sub\\mod.cx"),
     );
     assert(join_beneath_with_flavor(jail, Path { bytes: b"../etc/passwd" }, .Posix) is .None);
     assert(join_beneath_with_flavor(jail, Path { bytes: b"a/../../etc/passwd" }, .Posix) is .None);
@@ -4746,6 +4896,16 @@ test "join_beneath CWE-22 lexical jail and Windows DOS reserved device rejection
     defer arena.release();
     assert(Path("pkg").join_beneath_in(&mut arena, "sub/mod.cx") is .Some(_));
     assert(Path("pkg").join_beneath_in(&mut arena, "../../escape.cx") is .None);
+
+    // `is_dos_reserved_wtf16` `>= 13`-space continuation before non-reserved tail vs `.txt`:
+    var wtf16_non_dos: [u16; 32] = [0_u16; 32];
+    let non_dos_n: usize = encode_wtf8_to_wtf16(b"NUL             report.txt", &mut wtf16_non_dos)
+        catch 0_usize;
+    assert(not is_dos_reserved_wtf16(wtf16_non_dos.get_range(0, non_dos_n) orelse &[]));
+    var wtf16_dos: [u16; 32] = [0_u16; 32];
+    let dos_n: usize = encode_wtf8_to_wtf16(b"NUL               .txt", &mut wtf16_dos)
+        catch 0_usize;
+    assert(is_dos_reserved_wtf16(wtf16_dos.get_range(0, dos_n) orelse &[]));
 }
 
 test "lexical dissection matrix, suffix mutations, join_in, and relative_to(walk_up)" {
@@ -4810,6 +4970,33 @@ test "lexical dissection matrix, suffix mutations, join_in, and relative_to(walk
     assert(Path("sast.cx").with_suffix("").as_str() == .Some("sast"));
     assert(Path("corex.lock").with_added_suffix(".tmp").as_str() == .Some("corex.lock.tmp"));
     assert(Path("corex.lock").with_added_suffix("tmp").as_str() == .Some("corex.lock.tmp"));
+    assert(
+        with_suffix_with_flavor(
+            test_flavor_path("dir\\C:file.txt", .Windows),
+            ".o",
+            .Windows,
+        ).as_str()
+            == .Some("dir\\C:file.o"),
+    );
+    assert(
+        with_stem_with_flavor(
+            test_flavor_path("dir\\C:file.txt", .Windows),
+            "C:bundle",
+            .Windows,
+        ).as_str()
+            == .Some("dir\\C:bundle.txt"),
+    );
+
+    // `starts_with` / `strip_prefix` with `"."` against `""`, `"."`, `"a/b"`, and `"../a"`:
+    assert(not starts_with_with_flavor(Path(""), Path("."), .Posix));
+    assert(strip_prefix_with_flavor(Path(""), Path("."), .Posix) is .None);
+    assert(starts_with_with_flavor(Path("."), Path("."), .Posix));
+    assert(strip_prefix_with_flavor(Path("."), Path("."), .Posix) == .Some(Path("")));
+    assert(starts_with_with_flavor(Path("a/b"), Path("."), .Posix));
+    assert(strip_prefix_with_flavor(Path("a/b"), Path("."), .Posix) == .Some(Path("a/b")));
+    assert(not starts_with_with_flavor(Path(".."), Path("."), .Posix));
+    assert(not starts_with_with_flavor(Path("../a"), Path("."), .Posix));
+    assert(strip_prefix_with_flavor(Path("../a"), Path("."), .Posix) is .None);
 
     var arena = Arena.new();
     defer arena.release();
@@ -4943,4 +5130,33 @@ test "Russ Cox two-level linear-time glob, >70-deep paths, UTF-8 classes, and su
     assert(CompiledGlob.compile("src/foo**bar/a.cx") == .Err(.MalformedGlobstar));
     assert(CompiledGlob.compile("src/***.cx") == .Err(.MalformedGlobstar));
     assert(CompiledGlob.compile("src/foo\\**bar/a.cx") is .Ok(_));
+
+    // [6] Linear-time unclosed-`[` guard & Python 3.13 `full_match` rooted-vs-relative anchors:
+    var unclosed_pat = String.with_capacity(105_usize);
+    var unclosed_hit = String.with_capacity(110_usize);
+    unclosed_pat.push_str("*[");
+    unclosed_hit.push_str("prefix[");
+    var unclosed_i: usize = 0;
+    while unclosed_i < 100_usize {
+        unclosed_pat.push_char('a');
+        unclosed_hit.push_char('a');
+        unclosed_i +%= 1;
+    }
+    let compiled_unclosed: CompiledGlob = CompiledGlob.compile_in(
+        &mut arena,
+        unclosed_pat.as_str(),
+    ) catch {
+        panic("compile_in unclosed char class failed");
+    };
+    assert(not compiled_unclosed.is_match(Path(hundred_buf.as_str())));
+    assert(compiled_unclosed.is_match(Path(unclosed_hit.as_str())));
+
+    assert(not Path("etc/passwd").matches_glob("/etc/passwd"));
+    assert(Path("/etc/passwd").matches_glob("/etc/passwd"));
+    assert(Path("/a/b.cx").matches_glob("/**/*.cx"));
+    assert(not Path("a/b.cx").matches_glob("/**/*.cx"));
+    assert(not Path("/etc/passwd").matches_glob("etc/passwd"));
+    assert(not Path("/src/a.cx").matches_glob("src/*.cx"));
+    assert(Path("src/a.cx").matches_glob("**/*.cx"));
+    assert(Path("/abs/src/a.cx").matches_glob("**/*.cx"));
 }

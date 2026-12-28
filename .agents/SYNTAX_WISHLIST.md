@@ -46,7 +46,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`check_audit.zig` / `symbol_resolver.zig` skipped-test CST token-reference bitset).
 -   **Real Call-Site Evidence:**
-    -   Affects every `.cx` module combining production exports with inline `SE-16` `test` / `bench` blocks (`41` `stdlib/cx/**/*.cx` modules and all upcoming `Phase 12` `compiler/*.cx` modules).
+    -   Affects every `.cx` module combining production exports with inline `SE-16` `test` / `bench` blocks (`44` `stdlib/cx/**/*.cx` modules and all upcoming `Phase 12` `compiler/*.cx` modules).
 
 ### `SW-029` – Inline `@cfg` Conditional `type` & `const` Selection (`pub type T = if @cfg(…) => A else B;`)
 
@@ -456,6 +456,39 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/io.cx` writer adapter, tree-shaken when unused).
 -   **Real Call-Site Evidence:**
     -   `2` duplicate `WriterVTable` byte-accumulator structs (`ArenaDiffSink` in `stdlib/cx/diff.cx:214-273` and `UriVecSink` in `stdlib/cx/uri.cx:268-304`, `~95` savable LOC).
+
+### `SW-050` – Scoped `for`-Loop Auto-Finalization Protocol for `@linear` Fallible Iterators (`WalkIter` / `GlobIter` / `DirIter`)
+
+-   **Category:** `New Syntax` / `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Descriptor-holding filesystem iterators (`WalkIter` in `stdlib/cx/fs.cx:621-624`, `GlobIter` in `stdlib/cx/fs.cx:627-639`, and `DirIter` in `stdlib/cx/fs.cx:269-273`) are `@linear` so open directory descriptors cannot leak (`E0304`) on early `break`, `return`, or `?` error propagation. However, because CoreX `for entry in iter` currently expects non-`@linear` `Option[Item]` progression without an automatic loop-exit `.close(own self)` hook or fallible `Item?!E` unpacking, every traversal loop must manually pair `var it = root.walk()?; defer it.close();` with a manual `while` + `match` / `catch` loop.
+-   **Candidate CoreX Design(s):**
+    -   Extend `for` desugaring with a zero-overhead scoped `@linear` fallible iterator protocol (`ScopedLinearIterator`: `fn next(&mut self): Item?!Err` + `fn close(own self)`), automatically wrapping the loop body in `defer iter.close();` so `break`, `return`, and `?` discharge the `@linear` obligation on every exit edge:
+
+        ```cx
+        // Before (stdlib/cx/fs.cx:18219-18259 & docs/COMPARISONS.md:738-743):
+        var walker: WalkIter = tree_src.walk(skip_hidden: true, sort_entries: true)?;
+        defer walker.close();
+        while walker.next()? is .Some(w_entry) {
+            if w_entry.info.is_dir() and w_entry.path.as_path().name() == .Some("pruned_sub") {
+                walker.skip_current_dir();
+                continue;
+            }
+            if w_entry.info.is_file() {
+                walked_files +%= 1_usize;
+            }
+        }
+
+        // After (deterministic `defer` descriptor close on normal exit, `break`, `return`, and `?`):
+        for entry in own? tree_src.rglob("*.cx", skip_hidden: true)? {
+            walked_files +%= 1_usize;
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (reuses `for`, `in`, `own`, and `?`; `HIR` desugars `for pat in [own?] expr` on `@linear` `T?!E` iterators into a block-scoped binding with `defer __iter.close();` verified by existing Pass-2 `@linear` CFG checking).
+-   **Real Call-Site Evidence:**
+    -   `3` `@linear` fallible OS-descriptor iterators defined in `stdlib/cx/fs.cx` (`DirIter` at `269-273, 16655-16714`, `WalkIter` at `621-624, 15984-16002`, and `GlobIter` at `627-639, 16004-16050`), exercised across `11` manual `while … next() … close()` loops in `stdlib/cx/fs.cx:18176-18184, 18219-18260`, `docs/COMPARISONS.md:738-743`, and `tests/unit/phase114f_std09_test.zig:1951-2055, 2248-2266`.
 
 ---
 

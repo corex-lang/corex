@@ -18,6 +18,7 @@ use core/async.{
     SIM_UNHANDLED_SENTINEL,
 };
 
+use ./mem.FixedBuffer;
 use ./path.{Path, PathBuf};
 
 // ---------------------------------------- TYPES ----------------------------------------
@@ -2167,22 +2168,26 @@ fn join_nul_zoneinfo_path(
     rel_bytes: &[u8],
     /,
 ): bool {
-    if rel_bytes.is_empty() {
+    if rel_bytes.is_empty() or dir_bytes.len() > 512_usize or rel_bytes.len() > 512_usize {
         return false;
     }
-    let joined_pb: PathBuf = if dir_bytes.is_empty() => Path(rel_bytes).normalize_lexical()
-        else Path(dir_bytes).join_beneath(Path(rel_bytes)) orelse return false;
-    let joined_bytes: &[u8] = joined_pb.as_os_bytes();
-    if joined_bytes.is_empty() or joined_bytes.len() +% 1_usize > out_buf.len() {
-        return false;
+    var stack_mem: [u8; 1_536] = [0_u8; 1_536];
+    var fba = FixedBuffer.init(&mut stack_mem);
+    with context.allocator = fba.as_handle() {
+        let joined_pb: PathBuf = if dir_bytes.is_empty() => Path(rel_bytes).normalize_lexical()
+            else Path(dir_bytes).join_beneath(Path(rel_bytes)) orelse return false;
+        let joined_bytes: &[u8] = joined_pb.as_os_bytes();
+        if joined_bytes.is_empty() or joined_bytes.len() +% 1_usize > out_buf.len() {
+            return false;
+        }
+        var pos = 0_usize;
+        var i = 0_usize;
+        while i < joined_bytes.len() {
+            pos = push_ascii_byte(&mut out_buf.*, pos, read_ascii_byte(joined_bytes, i));
+            i += 1_usize;
+        }
+        _ = push_ascii_byte(&mut out_buf.*, pos, 0_u8);
     }
-    var pos = 0_usize;
-    var i = 0_usize;
-    while i < joined_bytes.len() {
-        pos = push_ascii_byte(&mut out_buf.*, pos, read_ascii_byte(joined_bytes, i));
-        i += 1_usize;
-    }
-    _ = push_ascii_byte(&mut out_buf.*, pos, 0_u8);
     return true;
 }
 

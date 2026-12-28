@@ -3356,10 +3356,12 @@ fn emitRodataAndRuntimeHelpers(
             _ = try emitter.markExternDeclared("snprintf");
             try emitter.print("declare i32 @snprintf(ptr, {s}, ptr, ...) nounwind\n", .{ptr_int});
         }
-        _ = try emitter.markExternDeclared("memcmp");
-        _ = try emitter.markExternDeclared("memcpy");
-        _ = try emitter.markExternDeclared("memmove");
-        _ = try emitter.markExternDeclared("memset");
+        if (emitter.cfg.target.isFreestandingWasm()) {
+            _ = try emitter.markExternDeclared("memcmp");
+            _ = try emitter.markExternDeclared("memcpy");
+            _ = try emitter.markExternDeclared("memmove");
+            _ = try emitter.markExternDeclared("memset");
+        }
         try emitter.writeAll("declare void @llvm.trap() cold noreturn nounwind\n\n");
         try emitter.print(
             "define internal void @_cx_rt_init() {s} {{\nentry:\n  ret void\n}}\n\n" ++
@@ -20704,11 +20706,11 @@ fn emitFmtWriteOpLlvm(
                     "  br label %_fwo_lp_{d}\n" ++
                     "_fwo_lp_{d}:\n",
                 .{
-                    ptr_int, ptr_int,   args[1],   fstk_slot, ptr_bytes,
-                    ptr_int, pstk_slot, ptr_bytes, dep_slot,  tmp_id,
-                    args[0], ptr_int,   ctx_off,   tmp_id,    tmp_id,
-                    ptr_bytes, tmp_id,  args[0],   ptr_int,   wfn_off,
-                    tmp_id,  tmp_id,    ptr_bytes, tmp_id,    tmp_id,
+                    ptr_int,   ptr_int,   args[1],   fstk_slot, ptr_bytes,
+                    ptr_int,   pstk_slot, ptr_bytes, dep_slot,  tmp_id,
+                    args[0],   ptr_int,   ctx_off,   tmp_id,    tmp_id,
+                    ptr_bytes, tmp_id,    args[0],   ptr_int,   wfn_off,
+                    tmp_id,    tmp_id,    ptr_bytes, tmp_id,    tmp_id,
                 },
             );
             try state.print(
@@ -20720,11 +20722,11 @@ fn emitFmtWriteOpLlvm(
                     "  %_fwo_ap_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 2\n" ++
                     "  %_fwo_al_{d} = extractvalue {{ ptr, {s}, ptr, {s} }} %_fwo_fr_{d}, 3\n",
                 .{
-                    tmp_id,  dep_slot,  tmp_id,  ptr_int, ptr_int, fstk_slot,
-                    tmp_id,  tmp_id,    ptr_int, ptr_int, tmp_id,  ptr_bytes,
-                    tmp_id,  ptr_int,   ptr_int, tmp_id,  tmp_id,  ptr_int,
-                    ptr_int, tmp_id,    tmp_id,  ptr_int, ptr_int, tmp_id,
-                    tmp_id,  ptr_int,   ptr_int, tmp_id,
+                    tmp_id,  dep_slot, tmp_id,  ptr_int, ptr_int, fstk_slot,
+                    tmp_id,  tmp_id,   ptr_int, ptr_int, tmp_id,  ptr_bytes,
+                    tmp_id,  ptr_int,  ptr_int, tmp_id,  tmp_id,  ptr_int,
+                    ptr_int, tmp_id,   tmp_id,  ptr_int, ptr_int, tmp_id,
+                    tmp_id,  ptr_int,  ptr_int, tmp_id,
                 },
             );
             try state.print(
@@ -20736,10 +20738,10 @@ fn emitFmtWriteOpLlvm(
                     "  %_fwo_dz_{d} = icmp eq i32 %_fwo_dep_{d}, 0\n" ++
                     "  br i1 %_fwo_dz_{d}, label %{s}, label %_fwo_pdec_{d}\n",
                 .{
-                    tmp_id, ptr_int,   pstk_slot, tmp_id,   tmp_id,
-                    ptr_int, tmp_id,   ptr_bytes, tmp_id,   ptr_int,
-                    tmp_id, tmp_id,    tmp_id,    tmp_id,   tmp_id,
-                    tmp_id, tmp_id,    tmp_id,    tmp_id,   done_lbl,
+                    tmp_id,  ptr_int, pstk_slot, tmp_id, tmp_id,
+                    ptr_int, tmp_id,  ptr_bytes, tmp_id, ptr_int,
+                    tmp_id,  tmp_id,  tmp_id,    tmp_id, tmp_id,
+                    tmp_id,  tmp_id,  tmp_id,    tmp_id, done_lbl,
                     tmp_id,
                 },
             );
@@ -20753,10 +20755,10 @@ fn emitFmtWriteOpLlvm(
                     "  store {s} %_fwo_ni_{d}, ptr %_fwo_iep_{d}, align {d}\n" ++
                     "  %_fwo_pep_{d} = getelementptr inbounds {{ ptr, {s} }}, ptr %_fwo_pp_{d}, {s} %_fwo_i_{d}\n",
                 .{
-                    tmp_id,  tmp_id,  tmp_id,  tmp_id,    dep_slot,
-                    tmp_id,  tmp_id,  tmp_id,  ptr_int,   tmp_id,
-                    ptr_int, tmp_id,  tmp_id,  ptr_bytes, tmp_id,
-                    ptr_int, tmp_id,  ptr_int, tmp_id,
+                    tmp_id,  tmp_id, tmp_id,  tmp_id,    dep_slot,
+                    tmp_id,  tmp_id, tmp_id,  ptr_int,   tmp_id,
+                    ptr_int, tmp_id, tmp_id,  ptr_bytes, tmp_id,
+                    ptr_int, tmp_id, ptr_int, tmp_id,
                 },
             );
             try state.print(
@@ -20869,11 +20871,11 @@ fn emitFmtWriteOpLlvm(
                         "  br label %_fwo_lp_{d}\n" ++
                         "_fwo_fnx_{d}:\n",
                     .{
-                        tmp_id,    tmp_id,    tmp_id,  ptr_int,   ptr_int,
-                        fstk_slot, tmp_id,    tmp_id,  ptr_int,   ptr_int,
-                        tmp_id,    ptr_int,   ptr_int, tmp_id,    tmp_id,
-                        ptr_bytes, tmp_id,    ptr_int, pstk_slot, tmp_id,
-                        ptr_int,   tmp_id,    ptr_bytes, tmp_id,  dep_slot,
+                        tmp_id,    tmp_id,  tmp_id,    ptr_int,   ptr_int,
+                        fstk_slot, tmp_id,  tmp_id,    ptr_int,   ptr_int,
+                        tmp_id,    ptr_int, ptr_int,   tmp_id,    tmp_id,
+                        ptr_bytes, tmp_id,  ptr_int,   pstk_slot, tmp_id,
+                        ptr_int,   tmp_id,  ptr_bytes, tmp_id,    dep_slot,
                         tmp_id,    tmp_id,
                     },
                 );
@@ -20933,11 +20935,11 @@ fn emitFmtWriteOpLlvm(
                             "  br label %_fwo_lp_{d}\n" ++
                             "_fwo_fnx_{d}:\n",
                         .{
-                            fa_id,     tmp_id,    fa_id,   ptr_int,   ptr_int,
-                            fstk_slot, fa_id,     fa_id,   ptr_int,   ptr_int,
-                            fa_dp,     ptr_int,   ptr_int, fa_id,     fa_id,
-                            ptr_bytes, fa_id,     ptr_int, pstk_slot, fa_id,
-                            ptr_int,   fa_id,     ptr_bytes, fa_id,   dep_slot,
+                            fa_id,     tmp_id,  fa_id,     ptr_int,   ptr_int,
+                            fstk_slot, fa_id,   fa_id,     ptr_int,   ptr_int,
+                            fa_dp,     ptr_int, ptr_int,   fa_id,     fa_id,
+                            ptr_bytes, fa_id,   ptr_int,   pstk_slot, fa_id,
+                            ptr_int,   fa_id,   ptr_bytes, fa_id,     dep_slot,
                             tmp_id,    fa_id,
                         },
                     );
@@ -20962,11 +20964,11 @@ fn emitFmtWriteOpLlvm(
                                 "  br i1 %_fwo_cd_{d}, label %_fwo_cd_do_{d}, label %_fwo_cd_nx_{d}\n" ++
                                 "_fwo_cd_do_{d}:\n",
                             .{
-                                ct_id,  tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
-                                ct_id,  tmp_id, ct_id,           tmp_id, ct_id,
-                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
-                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
-                                ct_id,  ct_id,
+                                ct_id, tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
+                                ct_id, tmp_id, ct_id,           tmp_id, ct_id,
+                                ct_id, ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id, ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id, ct_id,
                             },
                         );
                     } else {
@@ -21028,11 +21030,11 @@ fn emitFmtWriteOpLlvm(
                                 "  br i1 %_fwo_cg_{d}, label %_fwo_cg_do_{d}, label %_fwo_cg_nx_{d}\n" ++
                                 "_fwo_cg_do_{d}:\n",
                             .{
-                                ct_id,  tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
-                                ct_id,  tmp_id, ct_id,           tmp_id, ct_id,
-                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
-                                ct_id,  ct_id,  ct_id,           ct_id,  ct_id,
-                                ct_id,  ct_id,
+                                ct_id, tmp_id, cand_ty.toU32(), ct_id,  tmp_id,
+                                ct_id, tmp_id, ct_id,           tmp_id, ct_id,
+                                ct_id, ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id, ct_id,  ct_id,           ct_id,  ct_id,
+                                ct_id, ct_id,
                             },
                         );
                     } else {

@@ -4633,6 +4633,9 @@ impl Term {
     /| Notifies the terminal emulator of the active working directory via `OSC 7` (`file://<host>/<percent-encoded-path>`).
     @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
     pub fn notify_cwd_osc7(out: &mut Writer, host: str, abs_path: Path, /): unit!IoError {
+        if uri.validate_file_uri_target(abs_path, host) is .Err(_) {
+            return .Err(IoError.from_kind(.InvalidInput, op: .Write));
+        }
         out.write_all(b"\x1b]7;")?;
         match abs_path.write_file_uri(&mut out.*, host: host) {
             .Ok(_) => {},
@@ -5046,6 +5049,19 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
 
     assert(truncate_in(&mut arena, "ab\x1b[31m你好\x1b[0m", 4_usize) == "ab…");
     assert(truncate_in(&mut arena, "abcd\x1b]8;;https://evil.dev", 3_usize) == "ab…");
+
+    var osc7_buf: [u8; 64] = [0_u8; 64];
+    var osc7_sw = SliceWriter.new(&mut osc7_buf);
+    {
+        var osc7_w: Writer = osc7_sw.as_writer();
+        assert(Term.notify_cwd_osc7(&mut osc7_w, "localhost", Path("relative_not_abs")) is .Err(_));
+    }
+    assert(osc7_sw.written().is_empty());
+    {
+        var osc7_w: Writer = osc7_sw.as_writer();
+        assert(Term.notify_cwd_osc7(&mut osc7_w, "bad\\host", Path("/tmp")) is .Err(_));
+    }
+    assert(osc7_sw.written().is_empty());
 
     (own strip_arena).release();
     (own arena).release();

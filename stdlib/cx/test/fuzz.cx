@@ -1364,8 +1364,7 @@ pub fn save_crash_artifact(
     let slug: String = sanitize_artifact_slug(target_name);
     let dir_pb: PathBuf = Path(corpus_root) / slug.as_str();
     dir_pb.mkdir(parents: true)?;
-    let file_name = String.fmt(f"crash-{hex16_str}.cxfuzz");
-    let artifact_pb: PathBuf = dir_pb.as_path() / file_name.as_str();
+    let artifact_pb: PathBuf = dir_pb.as_path() / f"crash-{hex16_str}.cxfuzz";
     artifact_pb.write_atomic(minimized, durability: .CrashSafe)?;
     var out_str = String.new();
     if artifact_pb.as_str() is .Some(valid_path) {

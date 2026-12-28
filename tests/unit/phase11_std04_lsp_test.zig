@@ -629,7 +629,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
     }
 
-    // Confirm all `53` canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
+    // Confirm all canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
     for (corex.query_db.STD_CORE_CANONICAL_MODULES) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);
         try std.testing.expect(session.mounted_file_set.contains(std_fid.asInt()));

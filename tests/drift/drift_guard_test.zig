@@ -1,8 +1,8 @@
 //! Repository-Wide Drift Guards (`tests/drift/drift_guard_test.zig`)
 //!
 //! Enforces zero colored emojis across the entire repository, 100% parity between `router.zig`
-//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4e IR/VM/
-//! SAST/ABI/Async/Pkg/DocAst struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-33`/`STD-08` seams, enum
+//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4f IR/VM/
+//! SAST/ABI/Async/Pkg/DocAst struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-33`/`STD-08`–`STD-09` seams, enum
 //! contiguity, and diagnostic coverage, plus `<= 150` column line length and 90-char dividers in `.zig`/`.cx`.
 //!
 //! Prevents code/documentation drift and stylistic regressions automatically during `zig build test`.
@@ -1372,7 +1372,7 @@ test "test_drift_guard_phase7_abi_codegen_seam_layouts_and_core" {
 
     // [4] Verify all `core/**/*.cx` and `stdlib/cx/**/*.cx` files obey `< 150` cols, 90/65-char dividers, and `corex fmt --check`:
     try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "core", 14);
-    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 41);
+    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 44);
 
     // [5] Verify Phase 7 diagnostics (`E0006`, `E0007`, `E0008`) and test-suite references:
     const phase7_specs = [_]struct {
@@ -2620,7 +2620,7 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
             if (proj_sink.diagnostics.items.len > 0) {
                 for (proj_sink.diagnostics.items) |diag_item| {
                     std.debug.print(
-                        "Phase 11.4c zero-warning drift in `{s}` [{s}]: {s}\n",
+                        "Canonical std_core zero-warning drift in `{s}` [{s}]: {s}\n",
                         .{ path_label, diag_item.code.asCodeStr(), diag_item.message },
                     );
                 }
@@ -3436,4 +3436,82 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         defer parsed_json.deinit();
         try std.testing.expectEqual(@as(i64, 1), parsed_json.value.object.get("v").?.integer);
     }
+}
+
+test "test_drift_fuzz_suite_bijection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const runner_full_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/test_runner.zig",
+        allocator,
+        .limited(1024 * 1024),
+    );
+    defer allocator.free(runner_full_bytes);
+
+    const runner_fast_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/test_runner_fast.zig",
+        allocator,
+        .limited(1024 * 1024),
+    );
+    defer allocator.free(runner_fast_bytes);
+
+    const build_zig_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "build.zig",
+        allocator,
+        .limited(2 * 1024 * 1024),
+    );
+    defer allocator.free(build_zig_bytes);
+
+    var fuzz_dir = try std.Io.Dir.cwd().openDir(io, "tests/fuzz", .{ .iterate = true });
+    defer fuzz_dir.close(io);
+
+    var fuzz_count: usize = 0;
+    var iter = fuzz_dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        fuzz_count += 1;
+
+        var needle_buf: [256]u8 = undefined;
+        const import_needle = try std.fmt.bufPrint(&needle_buf, "\"fuzz/{s}\"", .{entry.name});
+        if (std.mem.indexOf(u8, runner_full_bytes, import_needle) == null) {
+            std.debug.print(
+                "Fuzz suite `tests/fuzz/{s}` is missing from `tests/test_runner.zig`\n",
+                .{entry.name},
+            );
+        }
+        try std.testing.expect(std.mem.indexOf(u8, runner_full_bytes, import_needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, runner_fast_bytes, import_needle) == null);
+        try std.testing.expect(std.mem.indexOf(u8, runner_fast_bytes, entry.name) == null);
+    }
+
+    try std.testing.expectEqual(@as(usize, 19), fuzz_count);
+
+    var runner_fuzz_imports: usize = 0;
+    var scan_pos: usize = 0;
+    while (std.mem.indexOfPos(u8, runner_full_bytes, scan_pos, "@import(\"fuzz/")) |hit_idx| {
+        runner_fuzz_imports += 1;
+        scan_pos = hit_idx + "@import(\"fuzz/".len;
+    }
+    try std.testing.expectEqual(fuzz_count, runner_fuzz_imports);
+    try std.testing.expect(std.mem.indexOf(u8, runner_fast_bytes, "@import(\"fuzz/") == null);
+
+    var step_desc_buf: [64]u8 = undefined;
+    const step_needle = try std.fmt.bufPrint(&step_desc_buf, "skipping {d} heavy fuzzers", .{fuzz_count});
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_bytes, step_needle) != null);
+
+    var gate_hdr_buf: [64]u8 = undefined;
+    const gate_needle = try std.fmt.bufPrint(&gate_hdr_buf, "{d}-fuzzer gate", .{fuzz_count});
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_bytes, gate_needle) != null);
+
+    var fast_hdr_buf: [64]u8 = undefined;
+    const fast_needle = try std.fmt.bufPrint(
+        &fast_hdr_buf,
+        "deferring the {d} multi-million-iteration",
+        .{fuzz_count},
+    );
+    try std.testing.expect(std.mem.indexOf(u8, runner_fast_bytes, fast_needle) != null);
 }

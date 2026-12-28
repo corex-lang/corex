@@ -24,7 +24,7 @@ const VfsSourceMap = corex.VfsSourceMap;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+/// Canonical `core/` and `stdlib/cx/` module paths from `STD_CORE_CANONICAL_MODULES`.
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.

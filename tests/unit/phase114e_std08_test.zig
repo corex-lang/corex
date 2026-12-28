@@ -73,7 +73,7 @@ const LspTranscriptOutcome = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..55`) module paths (`55` files).
+/// Canonical Stage-1 `core/` and `stdlib/cx/` module paths from `STD_CORE_CANONICAL_MODULES`.
 const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
 /// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.

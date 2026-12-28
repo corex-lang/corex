@@ -15592,6 +15592,7 @@ pub const CompilerDb = struct {
         if (pending_files.items.len == 0) return;
 
         std.mem.sort(FileId, pending_files.items, {}, struct {
+            /// Orders mounted `FileId` handles deterministically in ascending numeric order.
             fn lessThan(_: void, lhs_fid: FileId, rhs_fid: FileId) bool {
                 return lhs_fid.asInt() < rhs_fid.asInt();
             }

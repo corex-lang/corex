@@ -27,9 +27,11 @@ use ./ansi & .{
 use ./col.Vec;
 use ./diff.{
     DiffOp,
-    DiffOpKind,
+    HunkLineStep,
     UnifiedDiffOptions,
-    compute_line_diff_ops_in,
+    compute_line_diff_ops_with_scratch,
+    expand_hunk_line_steps_in,
+    next_unified_hunk,
     split_diff_lines_in,
 };
 use ./env;
@@ -46,7 +48,7 @@ use ./io.{
     stdio_update_live_frame,
     stdout_locked,
 };
-use ./mem.Arena;
+use ./mem.{Arena, with_scratch};
 use ./net.SocketAddr;
 use ./path.Path;
 use ./str & .String;
@@ -353,19 +355,6 @@ pub struct TransactionalPatcher {
     arena_ptr: *mut Arena,
     /| Ordered list of staged per-file edit sets.
     staged: Vec[StagedFileEdits],
-}
-
-/| Single line-level edit step in a materialized diff script.
-@derive(Copy)
-struct DiffStep {
-    /| Operation kind (`Equal`, `Delete`, or `Insert`).
-    kind: DiffOpKind,
-    /| Zero-based line index in `old_lines` (valid for `Equal` and `Delete`).
-    old_idx: usize,
-    /| Zero-based line index in `new_lines` (valid for `Equal` and `Insert`).
-    new_idx: usize,
-    /| Line text slice borrowed from `old_src` or `new_src`.
-    text: str,
 }
 
 /| Horizontal cell alignment mode for `ColumnSpec` in `render_box_table`.
@@ -5975,165 +5964,127 @@ pub fn render_unified_diff(
         return .Ok(());
     }
 
-    var old_line_arena = Arena.new();
-    defer old_line_arena.release();
-    var new_line_arena = Arena.new();
-    defer new_line_arena.release();
-    let (old_lines, _) = split_diff_lines_in(&mut old_line_arena, old_src);
-    let (new_lines, _) = split_diff_lines_in(&mut new_line_arena, new_src);
-    var ops_arena = Arena.new();
-    defer ops_arena.release();
-    let ops: &[DiffOp] = compute_line_diff_ops_in(
-        &mut ops_arena,
-        old_lines,
-        new_lines,
-        options: UnifiedDiffOptions {
-            context_lines: context_lines as| u16,
-            max_myers_d: MAX_DIFF_COST as| u16,
-            ..
-        },
-    );
+    return with_scratch(|scratch: &mut Arena|: unit!IoError {
+        let (old_lines, old_has_nl) = split_diff_lines_in(scratch, old_src);
+        let (new_lines, new_has_nl) = split_diff_lines_in(scratch, new_src);
+        let old_missing_nl: bool = not old_lines.is_empty() and not old_has_nl;
+        let new_missing_nl: bool = not new_lines.is_empty() and not new_has_nl;
+        let old_body_len: usize = if old_missing_nl => old_lines.len() -% 1_usize
+            else old_lines.len();
+        let new_body_len: usize = if new_missing_nl => new_lines.len() -% 1_usize
+            else new_lines.len();
 
-    var steps = Vec[DiffStep].new();
-    var has_any_edit = false;
-    var op_i = 0_usize;
-    while op_i < ops.len() {
-        let op: DiffOp = ops[op_i];
-        let run_len = op.len as usize;
-        let base_old = op.old_idx as usize;
-        let base_new = op.new_idx as usize;
-        if op.kind != .Equal and run_len > 0_usize {
-            has_any_edit = true;
+        var ops_vec = Vec[DiffOp].in_arena(
+            scratch,
+            old_body_len +% new_body_len +% 1_usize,
+        );
+        compute_line_diff_ops_with_scratch(
+            &mut ops_vec,
+            scratch,
+            old_lines.get_range(0_usize, old_body_len) orelse &[],
+            new_lines.get_range(0_usize, new_body_len) orelse &[],
+            UnifiedDiffOptions {
+                context_lines: context_lines as| u16,
+                max_myers_d: MAX_DIFF_COST as| u16,
+                ..
+            },
+        );
+        let steps: &[HunkLineStep] = expand_hunk_line_steps_in(
+            scratch,
+            old_lines,
+            old_has_nl,
+            new_lines,
+            new_has_nl,
+            ops_vec.as_slice(),
+        );
+        if steps.is_empty() {
+            return .Ok(());
         }
-        var k = 0_usize;
-        while k < run_len {
-            let old_pos: usize = base_old +% k;
-            let new_pos: usize = base_new +% k;
-            let line_txt: str = match op.kind {
-                .Equal => if old_pos < old_lines.len() => old_lines[old_pos] else "",
-                .Delete => if old_pos < old_lines.len() => old_lines[old_pos] else "",
-                .Insert => if new_pos < new_lines.len() => new_lines[new_pos] else "",
-            };
-            steps.push(
-                DiffStep {
-                    kind: op.kind,
-                    old_idx: if op.kind == .Insert => base_old else old_pos,
-                    new_idx: if op.kind == .Delete => base_new else new_pos,
-                    text: line_txt,
-                },
-            );
-            k += 1_usize;
-        }
-        op_i += 1_usize;
-    }
 
-    if not has_any_edit or steps.is_empty() {
-        return .Ok(());
-    }
+        let border_style: Style = S.BR.BLACK;
+        let title_style: Style = S.BOLD | S.CYAN;
+        let del_style: Style = S.RED;
+        let add_style: Style = S.GREEN;
 
-    let border_style: Style = S.BR.BLACK;
-    let title_style: Style = S.BOLD | S.CYAN;
-    let del_style: Style = S.RED;
-    let add_style: Style = S.GREEN;
+        // [1] Header frame `╭─ ▸ Diff │ <file_path>`:
+        let vert_glyph: str = glyphs.VERT;
+        let ellipsis_v_glyph: str = glyphs.ELLIPSIS_V;
+        border_style.write_styled(&mut out.*, glyphs.CORNER_TL, caps)?;
+        border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
+        out.write_byte(b' ')?;
+        title_style.write_styled(&mut out.*, glyphs.POINTER, caps)?;
+        out.print(f" Diff {vert_glyph} {file_path}\n")?;
 
-    // [3] Header frame `╭─ ▸ Diff │ <file_path>`:
-    let vert_glyph: str = glyphs.VERT;
-    let ellipsis_v_glyph: str = glyphs.ELLIPSIS_V;
-    border_style.write_styled(&mut out.*, glyphs.CORNER_TL, caps)?;
-    border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
-    out.write_byte(b' ')?;
-    title_style.write_styled(&mut out.*, glyphs.POINTER, caps)?;
-    out.print(f" Diff {vert_glyph} {file_path}\n")?;
+        // [2] Partition `steps` into hunks separated by `> 2 * context_lines` unchanged lines:
+        var cursor = 0_usize;
+        var hunk_seq = 0_usize;
 
-    // [4] Partition `steps` into hunks separated by `> 2 * context_lines` unchanged lines:
-    var cursor = 0_usize;
-    var hunk_seq = 0_usize;
-
-    while cursor < steps.len() {
-        while cursor < steps.len() and steps[cursor].kind == .Equal {
-            cursor += 1_usize;
-        }
-        if cursor >= steps.len() {
-            break;
-        }
-        let hunk_start: usize = if cursor > context_lines => cursor - context_lines else 0_usize;
-        var last_change: usize = cursor;
-        var scan: usize = cursor + 1_usize;
-        while scan < steps.len() {
-            if steps[scan].kind != .Equal {
-                if scan - last_change <= 2_usize * context_lines {
-                    last_change = scan;
-                } else {
-                    break;
-                }
+        while next_unified_hunk(steps, context_lines, cursor) is .Some(hunk) {
+            if hunk_seq > 0_usize {
+                border_style.write_styled(&mut out.*, glyphs.TEE_RIGHT, caps)?;
+                border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
+                out.print(f" {ellipsis_v_glyph}\n")?;
             }
-            scan += 1_usize;
-        }
-        let after_change: usize = last_change + 1_usize + context_lines;
-        let hunk_end: usize = if after_change < steps.len() => after_change else steps.len();
-
-        var old_count = 0_usize;
-        var new_count = 0_usize;
-        var h_idx: usize = hunk_start;
-        while h_idx < hunk_end and h_idx < steps.len() {
-            if steps[h_idx].kind != .Insert {
-                old_count += 1_usize;
-            }
-            if steps[h_idx].kind != .Delete {
-                new_count += 1_usize;
-            }
-            h_idx += 1_usize;
-        }
-
-        let start_old_idx: usize = if hunk_start < steps.len() => steps[hunk_start].old_idx
-            else 0_usize;
-        let start_new_idx: usize = if hunk_start < steps.len() => steps[hunk_start].new_idx
-            else 0_usize;
-        let old_start_1: usize = if old_count == 0_usize => start_old_idx
-            else start_old_idx + 1_usize;
-        let new_start_1: usize = if new_count == 0_usize => start_new_idx
-            else start_new_idx + 1_usize;
-
-        if hunk_seq > 0_usize {
             border_style.write_styled(&mut out.*, glyphs.TEE_RIGHT, caps)?;
             border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
-            out.print(f" {ellipsis_v_glyph}\n")?;
-        }
-        border_style.write_styled(&mut out.*, glyphs.TEE_RIGHT, caps)?;
-        border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
-        out.print(f" @@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@\n")?;
+            out.print(
+                f" @@ -{hunk.old_start_1},{hunk.old_count} +{hunk.new_start_1},{hunk.new_count} @@\n",
+            )?;
 
-        var render_i: usize = hunk_start;
-        while render_i < hunk_end and render_i < steps.len() {
-            let step: DiffStep = steps[render_i];
-            border_style.write_styled(&mut out.*, glyphs.VERT, caps)?;
-            out.write_byte(b' ')?;
-            match step.kind {
-                .Equal => out.print(f"  {step.text}\n")?,
-                .Delete => {
-                    del_style.write_prefix(&mut out.*, caps)?;
-                    out.print(f"- {step.text}")?;
-                    del_style.write_reset(&mut out.*, caps)?;
-                    out.write_byte(b'\n')?;
-                },
-                .Insert => {
-                    add_style.write_prefix(&mut out.*, caps)?;
-                    out.print(f"+ {step.text}")?;
-                    add_style.write_reset(&mut out.*, caps)?;
-                    out.write_byte(b'\n')?;
-                },
+            var render_i: usize = hunk.start_step;
+            while render_i < hunk.end_step {
+                if steps.get_copy(render_i) is .Some(st) {
+                    border_style.write_styled(&mut out.*, glyphs.VERT, caps)?;
+                    out.write_byte(b' ')?;
+                    match st.kind {
+                        .Equal => {
+                            let line_txt: str = old_lines.get_copy(st.old_idx) orelse "";
+                            out.print(f"  {line_txt}\n")?;
+                        },
+                        .Delete => {
+                            let line_txt: str = old_lines.get_copy(st.old_idx) orelse "";
+                            del_style.write_prefix(&mut out.*, caps)?;
+                            out.print(f"- {line_txt}")?;
+                            del_style.write_reset(&mut out.*, caps)?;
+                            out.write_byte(b'\n')?;
+                        },
+                        .Insert => {
+                            let line_txt: str = new_lines.get_copy(st.new_idx) orelse "";
+                            add_style.write_prefix(&mut out.*, caps)?;
+                            out.print(f"+ {line_txt}")?;
+                            add_style.write_reset(&mut out.*, caps)?;
+                            out.write_byte(b'\n')?;
+                        },
+                    }
+                    let emit_no_nl: bool = match st.kind {
+                        .Equal => (old_missing_nl and st.old_idx +% 1_usize == old_lines.len())
+                            or (new_missing_nl and st.new_idx +% 1_usize == new_lines.len()),
+                        .Delete => old_missing_nl and st.old_idx +% 1_usize == old_lines.len(),
+                        .Insert => new_missing_nl and st.new_idx +% 1_usize == new_lines.len(),
+                    };
+                    if emit_no_nl {
+                        border_style.write_styled(&mut out.*, glyphs.VERT, caps)?;
+                        out.write_byte(b' ')?;
+                        border_style.write_styled(
+                            &mut out.*,
+                            "\\ No newline at end of file",
+                            caps,
+                        )?;
+                        out.write_byte(b'\n')?;
+                    }
+                }
+                render_i += 1_usize;
             }
-            render_i += 1_usize;
+
+            hunk_seq += 1_usize;
+            cursor = hunk.end_step;
         }
 
-        hunk_seq += 1_usize;
-        cursor = hunk_end;
-    }
-
-    border_style.write_styled(&mut out.*, glyphs.CORNER_BL, caps)?;
-    border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
-    border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
-    return out.write_byte(b'\n');
+        border_style.write_styled(&mut out.*, glyphs.CORNER_BL, caps)?;
+        border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
+        border_style.write_styled(&mut out.*, glyphs.HORIZ, caps)?;
+        return out.write_byte(b'\n');
+    });
 }
 
 impl TransactionalPatcher {
@@ -8842,6 +8793,21 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
     assert(diff_text.contains("- old_val = 1"));
     assert(diff_text.contains("+ new_val = 2"));
 
+    var eof_nl_sw = cx.io.SliceWriter.new(&mut scratch);
+    var eof_nl_writer: Writer = eof_nl_sw.as_writer();
+    assert(
+        render_unified_diff(
+            &mut eof_nl_writer,
+            "eof.cx",
+            "hello",
+            "hello\n",
+            caps: TermCaps.NONE,
+        ) is .Ok(_),
+    );
+    let eof_nl_text: str = str.from_utf8(eof_nl_sw.written()) catch "";
+    assert(eof_nl_text.contains("@@ -1,1 +1,1 @@"));
+    assert(eof_nl_text.contains("\\ No newline at end of file"));
+
     let bad_overlap: [ByteTextEdit; 2] = [
         ByteTextEdit { start_byte: 5, end_byte: 10, replacement: "a" },
         ByteTextEdit { start_byte: 8, end_byte: 12, replacement: "b" },
@@ -9051,13 +9017,19 @@ test "cli red_team regressions myers lazy_trace diag u32_max and arena env prece
         li += 1_usize;
     }
     var diff_arena = Arena.new();
+    var ops_arena = Arena.new();
+    defer ops_arena.release();
+    var ops_vec = Vec[DiffOp].in_arena(&mut ops_arena, 16_usize);
     cx.mem.enable_alloc_telemetry();
     cx.mem.reset_alloc_telemetry();
-    let ops: &[DiffOp] = compute_line_diff_ops_in(
+    compute_line_diff_ops_with_scratch(
+        &mut ops_vec,
         &mut diff_arena,
         mid_old.as_slice(),
         mid_new.as_slice(),
+        UnifiedDiffOptions { .. },
     );
+    let ops: &[DiffOp] = ops_vec.as_slice();
     let myers_snap = cx.mem.snapshot_alloc_telemetry();
     cx.mem.disable_alloc_telemetry();
 

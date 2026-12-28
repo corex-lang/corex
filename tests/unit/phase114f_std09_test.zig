@@ -768,7 +768,7 @@ fn runLspTranscript(
 ) !LspTranscriptOutcome {
     var in_reader = std.Io.Reader.fixed(inbound_wire);
     var out_alloc = std.Io.Writer.Allocating.init(allocator);
-    errdefer out_alloc.deinit();
+    defer out_alloc.deinit();
 
     const exit_code = try session.feedStream(&in_reader, &out_alloc.writer);
     const raw_wire = try out_alloc.toOwnedSlice();
@@ -1033,9 +1033,9 @@ test "test_phase114f_gate1_compile_fail_slash_seam_linear_leaks_and_quickfix_con
             .source =
             \\use cx/path.Path;
             \\pub fn bad_path_view_slash_eq(): usize {
-            \\    var p = Path("a");
-            \\    p /= "b";
-            \\    return p.len();
+            \\    var path_view = Path("a");
+            \\    path_view /= "b";
+            \\    return path_view.len();
             \\}
             ++ "\n",
         },
@@ -1044,9 +1044,29 @@ test "test_phase114f_gate1_compile_fail_slash_seam_linear_leaks_and_quickfix_con
             .expected_code = .e0401_type_mismatch,
             .source =
             \\pub fn bad_str_slash_eq(): usize {
-            \\    var s = "a";
-            \\    s /= "b";
-            \\    return s.len();
+            \\    var str_val = "a";
+            \\    str_val /= "b";
+            \\    return str_val.len();
+            \\}
+            ++ "\n",
+        },
+        .{
+            .label = "e0441_rvalue_packed_struct_field_slash",
+            .expected_code = .e0441_unaligned_packed_field_borrow,
+            .source =
+            \\use cx/path.PathBuf;
+            \\@repr(C, packed: 1)
+            \\pub struct PackedPathBox {
+            \\    pub pad_byte: u8,
+            \\    pub buf: PathBuf,
+            \\}
+            \\fn make_packed(): PackedPathBox => PackedPathBox {
+            \\    pad_byte: 1_u8,
+            \\    buf: PathBuf.from("very_long_heap_allocated_packed_root_dir"),
+            \\};
+            \\pub fn bad_packed_rvalue_field_join(): usize {
+            \\    let joined = make_packed().buf / "a.cx";
+            \\    return joined.len();
             \\}
             ++ "\n",
         },
@@ -1143,6 +1163,33 @@ test "test_phase114f_gate1_compile_fail_slash_seam_linear_leaks_and_quickfix_con
             neg_case.source,
             neg_case.expected_code,
         );
+    }
+
+    // [3] Slice A regression: `let ref_pb: &PathBuf = &buf; ref_pb /= "seg";` must emit strictly `1` `E0305`:
+    {
+        const shared_ref_slash_eq_src =
+            \\use cx/path.PathBuf;
+            \\pub fn bad_shared_ref_pathbuf_slash_eq(): usize {
+            \\    let buf = PathBuf.from("root");
+            \\    let ref_pb: &PathBuf = &buf;
+            \\    ref_pb /= "seg";
+            \\    return buf.len();
+            \\}
+        ++ "\n";
+        try mountUserSourceIntoDb(&db, &vfs_map, probe_fid, "src/probe.cx", shared_ref_slash_eq_src);
+        var ref_sink = DiagnosticSink.init(allocator);
+        defer ref_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, probe_fid, &.{}, &ref_sink);
+        var e0305_count: usize = 0;
+        for (ref_sink.diagnostics.items) |diag_item| {
+            if (diag_item.code == .e0305_exclusivity_violation) {
+                e0305_count += 1;
+            }
+        }
+        if (e0305_count != 1) {
+            dumpDiagnostics("e0305_single_shared_ref_pathbuf_slash_eq", &ref_sink);
+        }
+        try std.testing.expectEqual(@as(usize, 1), e0305_count);
     }
 }
 
@@ -1267,7 +1314,7 @@ test "test_phase114f_gate1_stage0_regressions_cond_ref_loan_w0404_and_e0420_span
         \\    owned_env.clear();
         \\    return borrowed_str.len();
         \\}
-        ++ "\n",
+    ++ "\n",
         .e0305_exclusivity_violation,
     );
     try assertCompileFailCodeOnDb(
@@ -1287,7 +1334,7 @@ test "test_phase114f_gate1_stage0_regressions_cond_ref_loan_w0404_and_e0420_span
         \\    owned_env.clear();
         \\    return borrowed_str.len();
         \\}
-        ++ "\n",
+    ++ "\n",
         .e0305_exclusivity_violation,
     );
 
@@ -1339,7 +1386,7 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] Run all inline `stdlib/cx/{path,diff,encoding,uri}.cx` `test` blocks (including all 17 cross-OS
+    // [1] Run all inline `stdlib/cx/{path,fs,diff,encoding,uri}.cx` `test` blocks (including all 17 cross-OS
     // POSIX + Windows join cases, cross-OS `file://` codecs, and zero-leak tracking) via `corex test`:
     {
         const tmp_dir = try createIsolatedTmpDir(allocator, io, "stdlib_inline_4tier");
@@ -1357,6 +1404,7 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
                 "--internal-core",
                 "--format=ndjson",
                 "stdlib/cx/path.cx",
+                "stdlib/cx/fs.cx",
                 "stdlib/cx/diff.cx",
                 "stdlib/cx/encoding.cx",
                 "stdlib/cx/uri.cx",
@@ -1392,7 +1440,23 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\use cx/str.String;
         \\use cx/uri.Uri;
         \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Holder record testing non-consuming `@field` path joins across concrete and generic receivers.
+        \\struct RootCfg {
+        \\    /| Heap-backed workspace root (`> 23 B`).
+        \\    root: PathBuf,
+        \\}
+        \\
         \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Returns a 1-element array holding a `> 23 B` heap-backed `PathBuf` rvalue.
+        \\fn make_paths(): [PathBuf; 1] => [PathBuf.from("very_long_heap_allocated_directory_root")];
+        \\
+        \\/| Returns a 1-element array holding a `> 23 B` heap-backed `String` rvalue.
+        \\fn make_strings(): [String; 1] => [String.from_str("very_long_heap_allocated_leaf_module.cx")];
+        \\
+        \\/| Joins `"a.cx"` onto `@field(holder.*, "root")` without moving `holder.root`.
+        \\fn join_field[T](holder: &T, /): PathBuf => @field(holder.*, "root") / "a.cx";
+        \\
         \\/| Verifies `<= 23 B` SSO zero-alloc joins, `<= 1`-alloc rvalue chains, lvalues, and `f"…"` temporaries.
         \\fn is_seam_and_sso_alloc_ok(): bool {
         \\    enable_alloc_telemetry();
@@ -1443,7 +1507,23 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\    while comps.next() is .Some(_) {
         \\        comp_count += 1_usize;
         \\    }
-        \\    return comp_count == 4_usize;
+        \\    if comp_count != 4_usize {
+        \\        return false;
+        \\    }
+        \\
+        \\    // Slice A regressions: indexed rvalue container joins (`> 23 B` heap-backed) & `@field` non-moving joins:
+        \\    let idx_lhs_join: PathBuf = make_paths()[0] / "main.cx";
+        \\    let idx_rhs_join: PathBuf = Path("dir") / make_strings()[0];
+        \\    if idx_lhs_join.as_path() != (Path("very_long_heap_allocated_directory_root") / "main.cx").as_path()
+        \\        or idx_rhs_join.as_path() != (Path("dir") / "very_long_heap_allocated_leaf_module.cx").as_path() {
+        \\        return false;
+        \\    }
+        \\    let cfg = RootCfg { root: PathBuf.from("very_long_heap_allocated_workspace_root") };
+        \\    let direct_field: PathBuf = @field(cfg, "root") / "a.cx";
+        \\    let generic_field: PathBuf = join_field(&cfg);
+        \\    return cfg.root.as_str() == .Some("very_long_heap_allocated_workspace_root")
+        \\        and direct_field.as_path() == generic_field.as_path()
+        \\        and direct_field.as_path().name() == .Some("a.cx");
         \\}
         \\
         \\/| Verifies `CWE-22` `join_beneath` rejections and lexical dissection (`name`, `stem`, `suffixes`, `relative_to`).
@@ -1522,7 +1602,23 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\        .as_path()
         \\        .relative_to(base_sib.as_path(), walk_up: true)
         \\        orelse return false;
-        \\    return walked_up.as_path().name() == .Some("sast.cx");
+        \\    if walked_up.as_path().name() != .Some("sast.cx") {
+        \\        return false;
+        \\    }
+        \\
+        \\    // Slice B regressions: `Path("")` / `Path("../a")` vs `Path(".")`, `dir/C:file.txt`, & `C:\foo/bar` `/=`:
+        \\    if Path("").is_relative_to(Path("."))
+        \\        or Path("../a").is_relative_to(Path("."))
+        \\        or Path("").relative_to(Path(".")) is .Some(_)
+        \\        or Path("../a").relative_to(Path(".")) is .Some(_) {
+        \\        return false;
+        \\    }
+        \\    if Path("dir/C:file.txt").with_suffix(".o").as_path().parent() != .Some(Path("dir")) {
+        \\        return false;
+        \\    }
+        \\    var win_mix = PathBuf.from("C:\\foo/bar");
+        \\    win_mix /= "baz";
+        \\    return win_mix == (Path("C:\\foo/bar") / "baz");
         \\}
         \\
         \\/| Verifies two-level Russ Cox globbing: `(a*)^8 b` on `a^100`, `> 70` segments, `[A-_]`, `..`, & pruning.
@@ -1582,7 +1678,30 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\    deep_pat.push_str("*.cx");
         \\    deep_cand.push_str("leaf.cx");
         \\    let deep_glob = CompiledGlob.compile_in(&mut arena, deep_pat.as_str()) catch return false;
-        \\    return deep_glob.segment_len() == 74_usize and deep_glob.is_match(Path(deep_cand.as_str()));
+        \\    if deep_glob.segment_len() != 74_usize or not deep_glob.is_match(Path(deep_cand.as_str())) {
+        \\        return false;
+        \\    }
+        \\
+        \\    // Slice B regressions: linear-time unclosed `[` after `*` (`"*[" ++ "a"^60` vs `"["^60`) & rooted globs:
+        \\    var unclosed_pat = String.with_capacity(64_usize);
+        \\    unclosed_pat.push_str("*[");
+        \\    var sixty_brackets = String.with_capacity(60_usize);
+        \\    var br_i = 0_usize;
+        \\    while br_i < 60_usize {
+        \\        unclosed_pat.push_char('a');
+        \\        sixty_brackets.push_char('[');
+        \\        br_i += 1_usize;
+        \\    }
+        \\    let unclosed_glob = CompiledGlob.compile_in(&mut arena, unclosed_pat.as_str()) catch return false;
+        \\    if unclosed_glob.is_match(Path(sixty_brackets.as_str()))
+        \\        or Path(sixty_brackets.as_str()).matches_glob(unclosed_pat.as_str()) {
+        \\        return false;
+        \\    }
+        \\    return not Path("/etc/passwd").matches_glob("etc/passwd")
+        \\        and not Path("etc/passwd").matches_glob("/etc/passwd")
+        \\        and Path("/etc/passwd").matches_glob("/etc/*")
+        \\        and Path("/abs/src/main.cx").matches_glob("**/*.cx")
+        \\        and not Path("src/main.cx").matches_glob("/**/*.cx");
         \\}
         \\
         \\// ---------------------------------------- MAIN -----------------------------------------
@@ -1613,6 +1732,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\/# Exercises Histogram/Myers/Haggerty diffing, constant-time `RFC 4648` §10 & §3.5 Hex/Base64,
         \\/# `CVE-2025-0938` & `RFC 3986` §3.2.2 `Uri`/`file://`, `str` dedent/partition, and `col` combinators.
         \\
+        \\use cx/ansi.Term;
         \\use cx/col.{Map, Vec, binary_search_by_key, chunk_by, dedup_by, zip};
         \\use cx/diff.{DiffAlgorithm, UnifiedDiffOptions, diff_slices_in, unified_diff_in};
         \\use cx/encoding.{Base64, Hex};
@@ -1658,6 +1778,24 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\}
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Counts non-overlapping occurrences of `needle` inside `haystack`.
+        \\fn count_substr(haystack: str, needle: str, /): usize {
+        \\    if needle.is_empty() {
+        \\        return 0_usize;
+        \\    }
+        \\    var hits = 0_usize;
+        \\    var rem: str = haystack;
+        \\    while true {
+        \\        let (_, sep, after) = rem.partition(needle);
+        \\        if sep.is_empty() {
+        \\            break;
+        \\        }
+        \\        hits += 1_usize;
+        \\        rem = after;
+        \\    }
+        \\    return hits;
+        \\}
+        \\
         \\/| Verifies Histogram brace alignment, `.MyersMinimal` exact LCS, `max_myers_d: 0`, slider, and EOF marker.
         \\fn is_diff_ok(): bool {
         \\    var arena = Arena.new();
@@ -1711,9 +1849,31 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\            ..
         \\        },
         \\    );
-        \\    return patch.contains("--- a/mod.cx\n+++ b/mod.cx\n@@")
-        \\        and patch.contains("+fn beta() {\n+    step_two();\n+}")
-        \\        and patch.contains("\\ No newline at end of file\n");
+        \\    if not patch.contains("--- a/mod.cx\n+++ b/mod.cx\n@@")
+        \\        or not patch.contains("+fn beta() {\n+    step_two();\n+}")
+        \\        or not patch.contains("\\ No newline at end of file\n") {
+        \\        return false;
+        \\    }
+        \\
+        \\    // Slice C regressions: `context_lines: 0` single `@@ -1,2 +1,2 @@` hunk & `context_lines: 3` 6-line merge:
+        \\    let patch_ctx0: str = unified_diff_in(
+        \\        &mut arena,
+        \\        "a\nb\nc\n",
+        \\        "x\ny\nc\n",
+        \\        options: UnifiedDiffOptions { context_lines: 0_u16, .. },
+        \\    );
+        \\    if not patch_ctx0.contains("@@ -1,2 +1,2 @@\n")
+        \\        or count_substr(patch_ctx0, "@@ -") != 1_usize
+        \\        or count_substr(patch_ctx0, "@@") != 2_usize {
+        \\        return false;
+        \\    }
+        \\    let patch_ctx3: str = unified_diff_in(
+        \\        &mut arena,
+        \\        "e1\n1\n2\n3\n4\n5\n6\ne2\n",
+        \\        "f1\n1\n2\n3\n4\n5\n6\nf2\n",
+        \\        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+        \\    );
+        \\    return count_substr(patch_ctx3, "@@ -") == 1_usize;
         \\}
         \\
         \\/| Verifies `Hex` and `Base64` `RFC 4648` §10 vectors plus §3.5 `NonCanonicalPaddingBits` across all 4 variants.
@@ -1789,8 +1949,8 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        return false;
         \\    }
         \\
-        \\    // `CVE-2025-0938` bracket spoofing + `RFC 3986` §3.2.2 strict IPv6 rejections:
-        \\    let bad_uris: [str; 8] = [
+        \\    // `CVE-2025-0938` bracket spoofing + `RFC 3986` §3.2.2 strict IPv6 & authority rejections:
+        \\    let bad_uris: [str; 12] = [
         \\        "http://[evil.com]/",
         \\        "http://[spoof]@good.com/",
         \\        "http://[::1/",
@@ -1799,6 +1959,10 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        "http://[1:2:3]/",
         \\        "http://[12345::1]/",
         \\        "http://[..::..]/",
+        \\        "http://evil.com\\@trusted.com/path",
+        \\        "http://trusted.com\\evil/",
+        \\        "http://evil<script>.com/",
+        \\        "http://host%ZZ/",
         \\    ];
         \\    for bad_u in bad_uris {
         \\        if Uri.parse(bad_u) != .Err(.InvalidAuthority) {
@@ -1838,7 +2002,16 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\    var writer: Writer = sw.as_writer();
         \\    write_percent_encoded(&mut writer, b"a b/c") catch return false;
         \\    let dec = percent_decode_in(&mut arena, "a%20b%2Fc") catch return false;
-        \\    return sw.written() == b"a%20b%2Fc" and dec == b"a b/c";
+        \\    if sw.written() != b"a%20b%2Fc" or dec != b"a b/c" {
+        \\        return false;
+        \\    }
+        \\
+        \\    // Slice C regression: `Term.notify_cwd_osc7` on a relative path must fail while writing `0` bytes:
+        \\    var osc_buf: [u8; 64] = [0_u8; 64];
+        \\    var osc_sw = SliceWriter.new(&mut osc_buf);
+        \\    var osc_writer: Writer = osc_sw.as_writer();
+        \\    return Term.notify_cwd_osc7(&mut osc_writer, "", Path("relative/path")) is .Err(_)
+        \\        and osc_sw.written().is_empty();
         \\}
         \\
         \\/| Verifies `cx/str` (`partition`, `rpartition`, ASCII case, `dedent_in` 0-alloc fast path, `write_indented`).
@@ -1988,6 +2161,18 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
     const glob_link_dir = try std.fmt.allocPrint(allocator, "{s}/glob_root/link_src", .{fixture_dir});
     defer allocator.free(glob_link_dir);
     try createDirLinkOrJunction(allocator, io, glob_real_dir, glob_link_dir);
+
+    const cycle_root_dir = try std.fmt.allocPrint(allocator, "{s}/glob_cycle_root", .{fixture_dir});
+    defer allocator.free(cycle_root_dir);
+    const cycle_ab_dir = try std.fmt.allocPrint(allocator, "{s}/glob_cycle_root/a/b", .{fixture_dir});
+    defer allocator.free(cycle_ab_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cycle_ab_dir);
+    const cycle_leaf_file = try std.fmt.allocPrint(allocator, "{s}/glob_cycle_root/a/b/leaf.cx", .{fixture_dir});
+    defer allocator.free(cycle_leaf_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cycle_leaf_file, .data = "pub fn leaf(): i32 => 1;\n" });
+    const cycle_back_link = try std.fmt.allocPrint(allocator, "{s}/glob_cycle_root/a/b/back", .{fixture_dir});
+    defer allocator.free(cycle_back_link);
+    try createDirLinkOrJunction(allocator, io, cycle_root_dir, cycle_back_link);
 
     var slot_idx: usize = 0;
     while (slot_idx < 8) : (slot_idx += 1) {
@@ -2154,6 +2339,28 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    let follow_hit: bool = (follow_it.next() catch .None) is .Some(_);
         \\    follow_it.close();
         \\    if not follow_hit {{
+        \\        return false;
+        \\    }}
+        \\
+        \\    // Slice B regression: `glob("a/b/**", follow_symlinks: true)` with `a/b/back` -> glob root terminates cleanly:
+        \\    let cycle_base: PathBuf = Path(FIXTURE_ROOT) / "glob_cycle_root";
+        \\    var cycle_it: GlobIter = cycle_base.as_path().glob("a/b/**", follow_symlinks: true)
+        \\        catch return false;
+        \\    var cycle_steps = 0_usize;
+        \\    var cycle_leaf_hits = 0_usize;
+        \\    var reentered_root = false;
+        \\    while cycle_steps < 16_usize and (cycle_it.next() catch .None) is .Some(c_entry) {{
+        \\        cycle_steps += 1_usize;
+        \\        let entry_text: str = c_entry.path.as_str() orelse "";
+        \\        if entry_text.contains("back/a") or entry_text.contains("back\\a") {{
+        \\            reentered_root = true;
+        \\        }}
+        \\        if c_entry.path.as_path().name() == .Some("leaf.cx") {{
+        \\            cycle_leaf_hits += 1_usize;
+        \\        }}
+        \\    }}
+        \\    cycle_it.close();
+        \\    if cycle_steps >= 16_usize or reentered_root or cycle_leaf_hits > 1_usize {{
         \\        return false;
         \\    }}
         \\
@@ -2746,6 +2953,51 @@ test "test_phase114f_gate4_wasm32_freestanding_under_10kb_pure_caps_and_doc_pari
                 \\}
                 ++ "\n",
             },
+            .{
+                .name = "p6_col_and_str_batteries_under_10kb",
+                .fid_raw = 306,
+                .max_bytes = 10_240,
+                .source =
+                \\/# Profile P6: Freestanding `wasm32` `STD-09` `cx/col` + `cx/str` Batteries `< 10 KB` Gate
+                \\/#
+                \\/# Exercises `chunk_by`, `dedup_by`, `binary_search_by_key`, `zip`, `partition`, `rpartition`,
+                \\/# and `write_indented` with `0` host/WASI imports under `< 10,240 B`.
+                \\
+                \\use cx/col.{binary_search_by_key, chunk_by, dedup_by, zip};
+                \\use cx/io.{SliceWriter, Writer};
+                \\use cx/str.write_indented;
+                \\
+                \\// ------------------------------------- PUBLIC API --------------------------------------
+                \\/| Freestanding `cx/col` and `cx/str` batteries probe.
+                \\@export
+                \\pub fn run_p6_col_str(seed: u32): usize {
+                \\    var nums: [u32; 4] = [seed, seed, seed +% 2_u32, seed +% 4_u32];
+                \\    let uniq_n: usize = dedup_by(&mut nums[0..4], |cand: &u32, kept: &mut u32|: bool => cand.* == kept.*);
+                \\    let active: &[u32] = nums[0..uniq_n];
+                \\    var chunks = chunk_by(active, |lhs: &u32, rhs: &u32|: bool => (lhs.* & 1_u32) == (rhs.* & 1_u32));
+                \\    let first_run: usize = (chunks.next() orelse &[]).len();
+                \\    let key_target: u32 = seed +% 2_u32;
+                \\    let found_idx: usize = binary_search_by_key(active, &key_target, |val: &u32|: u32 => val.*)
+                \\        catch 0_usize;
+                \\    let weights: [u32; 3] = [1_u32, 2_u32, 3_u32];
+                \\    var zipped = zip(active, weights[0..3]);
+                \\    var acc = 0_usize;
+                \\    while zipped.next() is .Some((lv, rw)) {
+                \\        acc +%= (lv.* +% rw.*) as usize;
+                \\    }
+                \\    let (head, sep1, tail) = "k=v=2".partition("=");
+                \\    let (rhead, sep2, rtail) = tail.rpartition("=");
+                \\    var out_buf: [u8; 32] = [0_u8; 32];
+                \\    var sw = SliceWriter.new(&mut out_buf);
+                \\    var writer: Writer = sw.as_writer();
+                \\    if write_indented(&mut writer, "a\nb", "> ") is .Err(_) {
+                \\        return 0_usize;
+                \\    }
+                \\    return first_run +% found_idx +% acc +% head.len() +% sep1.len()
+                \\        +% rhead.len() +% sep2.len() +% rtail.len() +% sw.written().len();
+                \\}
+                ++ "\n",
+            },
         };
 
         for (oz_profiles) |prof| {
@@ -2970,6 +3222,188 @@ test "test_phase114f_gate4_wasm32_freestanding_under_10kb_pure_caps_and_doc_pari
         }
         try std.testing.expectEqual(@as(u8, 0), caps_cli.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, caps_cli.stdout, "(pure)") != null);
+
+        // [2b] `[D-02]` `DR-17` `PURE` package capability gate (`allow_caps = []`, denying `fs` and `env`):
+        // Compiles `cx/{path,diff,encoding,uri}` with `0` diagnostics, while rejecting `read_text`, `walk`,
+        // `TempDir.create`, `Path.cwd`, and `Path.which` with `E0324`:
+        db.setPackageGraphMounted(true);
+        const sandbox_pkg = corex.PackageId.fromInt(2);
+        const sandbox_fid = FileId.fromInt(900);
+        try db.setFilePackageId(sandbox_fid, sandbox_pkg);
+        try db.setFilePath(sandbox_fid, "deps/pure_std09_pkg/src/lib.cx");
+        try db.registerPackageRootFile(sandbox_pkg, sandbox_fid);
+
+        const pure_dep_allow_bits: u16 = 0x0FFF & ~EffectCapabilityMask.LOCKFILE_CAP_BITS;
+        try db.setPackageCapPolicy(sandbox_pkg, .{
+            .package_name = "pure-std09-dep@1.0.0",
+            .policy_span = corex.Span.init(sandbox_fid, 0, 16),
+            .allowed_caps = EffectCapabilityMask.fromBits(pure_dep_allow_bits),
+            .is_third_party_dependency = true,
+            .enforcement_scope = .surface,
+        });
+
+        var pkg_files_map: std.AutoHashMapUnmanaged(corex.PackageId, []const FileId) = .empty;
+        defer pkg_files_map.deinit(allocator);
+        try pkg_files_map.put(allocator, sandbox_pkg, &.{sandbox_fid});
+
+        const pure_pkg_ok_src =
+            \\/# Sandboxed `allow_caps = []` (`PURE`) Third-Party Package Using `cx/{path,diff,encoding,uri}`
+            \\
+            \\use cx/diff.diff_slices_in;
+            \\use cx/encoding.Base64;
+            \\use cx/mem.Arena;
+            \\use cx/path.{CompiledGlob, Path};
+            \\use cx/uri.Uri;
+            \\
+            \\/| Exercises pure lexical path, glob, diff, Base64, and URI APIs under `allow_caps = []`.
+            \\pub fn run_pure_dep(): bool {
+            \\    var arena = Arena.new();
+            \\    defer arena.release();
+            \\    let joined = Path("a") / "b";
+            \\    let glob_m = CompiledGlob.compile("*.cx") catch return false;
+            \\    let jailed = Path("a").join_beneath("b") orelse return false;
+            \\    let s1: &[u8] = b"ab";
+            \\    let s2: &[u8] = b"ac";
+            \\    let ops = diff_slices_in(&mut arena, s1, s2);
+            \\    let b64 = Base64.encode(b"cx");
+            \\    let parsed = Uri.parse("https://corex.dev/std09") catch return false;
+            \\    return joined.as_path() == jailed.as_path()
+            \\        and glob_m.is_match(Path("lib.cx"))
+            \\        and not ops.is_empty()
+            \\        and b64.as_str() == "Y3g="
+            \\        and parsed.scheme() == .Some("https");
+            \\}
+        ++ "\n";
+
+        _ = try db.setInput(sandbox_fid, pure_pkg_ok_src, .low);
+        try db.discoverAndMountReachableUseGraph(&.{sandbox_fid}, .{
+            .io = null,
+            .vfs_map = &vfs_map,
+        });
+        var pure_body_sink = DiagnosticSink.init(allocator);
+        defer pure_body_sink.deinit();
+        try collectReachableAndActiveDiagnostics(allocator, &db, sandbox_fid, std_bundle.asSlice(), &pure_body_sink);
+        if (pure_body_sink.diagnostics.items.len != 0) {
+            dumpDiagnostics("d02_pure_pkg_ok_body", &pure_body_sink);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pure_body_sink.diagnostics.items.len);
+
+        var pure_cap_sink = DiagnosticSink.init(allocator);
+        defer pure_cap_sink.deinit();
+        const pure_cap_reports = try db.verifyWorkspaceCapabilitySandbox(
+            allocator,
+            &.{sandbox_pkg},
+            &pkg_files_map,
+            &.{},
+            &pure_cap_sink,
+        );
+        defer allocator.free(pure_cap_reports);
+        if (pure_cap_sink.diagnostics.items.len != 0) {
+            dumpDiagnostics("d02_pure_pkg_ok_caps", &pure_cap_sink);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pure_cap_sink.diagnostics.items.len);
+
+        const denied_fs_env_cases = [_]struct {
+            label: []const u8,
+            source: []const u8,
+        }{
+            .{
+                .label = "e0324_deny_path_read_text",
+                .source =
+                \\/# Denied `fs` read probe
+                \\use cx/fs.{FsError, Path};
+                \\use cx/str.String;
+                \\/| Reads text without `fs` capability.
+                \\pub fn bad_read_text(): String!FsError => Path("a").read_text();
+                ++ "\n",
+            },
+            .{
+                .label = "e0324_deny_path_walk",
+                .source =
+                \\/# Denied `fs` walk probe
+                \\use cx/fs.Path;
+                \\/| Walks a directory without `fs` capability.
+                \\pub fn bad_walk() {
+                \\    match Path("a").walk() {
+                \\        .Ok(walker) => walker.close(),
+                \\        .Err(_) => {},
+                \\    }
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "e0324_deny_temp_dir_create",
+                .source =
+                \\/# Denied `fs` + `env` `TempDir` probe
+                \\use cx/fs.TempDir;
+                \\/| Creates a temporary directory without `fs`/`env` capabilities.
+                \\pub fn bad_tempdir() {
+                \\    match TempDir.create() {
+                \\        .Ok(td) => td.cleanup_silent(),
+                \\        .Err(_) => {},
+                \\    }
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "e0324_deny_path_cwd",
+                .source =
+                \\/# Denied `env` + `fs` `Path.cwd` probe
+                \\use cx/fs.{FsError, Path, PathBuf};
+                \\/| Queries current directory without `env`/`fs` capabilities.
+                \\pub fn bad_cwd(): PathBuf!FsError => Path.cwd();
+                ++ "\n",
+            },
+            .{
+                .label = "e0324_deny_path_which",
+                .source =
+                \\/# Denied `env` + `fs` `Path.which` probe
+                \\use cx/fs.{Path, PathBuf};
+                \\/| Resolves executable on `$PATH` without `env`/`fs` capabilities.
+                \\pub fn bad_which(): PathBuf? => Path.which("lld");
+                ++ "\n",
+            },
+        };
+
+        for (denied_fs_env_cases) |denied_case| {
+            _ = try db.setInput(sandbox_fid, denied_case.source, .low);
+            try db.discoverAndMountReachableUseGraph(&.{sandbox_fid}, .{
+                .io = io,
+                .vfs_map = &vfs_map,
+            });
+            var body_check_sink = DiagnosticSink.init(allocator);
+            defer body_check_sink.deinit();
+            try collectReachableAndActiveDiagnostics(
+                allocator,
+                &db,
+                sandbox_fid,
+                std_bundle.asSlice(),
+                &body_check_sink,
+            );
+            if (body_check_sink.diagnostics.items.len != 0) {
+                dumpDiagnostics(denied_case.label, &body_check_sink);
+            }
+            try std.testing.expectEqual(@as(usize, 0), body_check_sink.diagnostics.items.len);
+
+            var denied_sink = DiagnosticSink.init(allocator);
+            defer denied_sink.deinit();
+            const denied_reports = try db.verifyWorkspaceCapabilitySandbox(
+                allocator,
+                &.{sandbox_pkg},
+                &pkg_files_map,
+                &.{},
+                &denied_sink,
+            );
+            defer allocator.free(denied_reports);
+            if (!sinkHasCode(&denied_sink, .e0324_package_capability_violation)) {
+                std.debug.print("[{s}] missing E0324 (diag_count={d})\n", .{
+                    denied_case.label,
+                    denied_sink.diagnostics.items.len,
+                });
+                dumpDiagnostics(denied_case.label, &denied_sink);
+            }
+            try std.testing.expect(sinkHasCode(&denied_sink, .e0324_package_capability_violation));
+        }
     }
 
     // [3] `corex doc` parity across `cx/path.Path` (cross-file `uri.cx` + `fs.cx` `impl` methods & `@constructor`),
@@ -3169,7 +3603,7 @@ test "test_phase114f_lsp_path_constructor_slash_hover_def_completion_colocated_r
         }
     }
 
-    // Verify `SEM_TOK_STRUCT` (`2`) on `Path("src")`, `path.Path`, `cx.path.Path`, `f"{Path(...)}"`, & `Route(...)`:
+    // Verify `SEM_TOK_STRUCT` (`2`) on `Path("src")`, `path.Path`, `cx.path.Path`, `f"{Path(…)}"`, & `Route(…)`:
     const sem_frame = findLspResponseFrameById(turn1_out.frames, 2) orelse return error.TestUnexpectedResult;
     var parsed_sem = try std.json.parseFromSlice(std.json.Value, allocator, sem_frame, .{});
     defer parsed_sem.deinit();
@@ -3508,6 +3942,26 @@ test "test_phase114f_lsp_path_constructor_slash_hover_def_completion_colocated_r
         defer allocator.free(def_broken);
         try appendLspFrame(allocator, &turn4_in, def_broken);
     }
+    {
+        const hover_broken = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/hover\",\"params\":" ++
+                "{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ doc_uri, mod_path_pos.line, mod_path_pos.character },
+        );
+        defer allocator.free(hover_broken);
+        try appendLspFrame(allocator, &turn4_in, hover_broken);
+    }
+    {
+        const prep_rename_broken = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"textDocument/prepareRename\",\"params\":" ++
+                "{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ doc_uri, route_call_pos.line, route_call_pos.character },
+        );
+        defer allocator.free(prep_rename_broken);
+        try appendLspFrame(allocator, &turn4_in, prep_rename_broken);
+    }
 
     var turn4_out = try runLspTranscript(allocator, &session, turn4_in.items);
     defer turn4_out.deinit(allocator);
@@ -3523,6 +3977,8 @@ test "test_phase114f_lsp_path_constructor_slash_hover_def_completion_colocated_r
     try std.testing.expect(saw_broken_diag);
     try std.testing.expect(std.mem.indexOf(u8, findLspResponseFrameById(turn4_out.frames, 40).?, "\"result\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, findLspResponseFrameById(turn4_out.frames, 41).?, "stdlib/cx/path.cx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findLspResponseFrameById(turn4_out.frames, 42).?, "\"result\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findLspResponseFrameById(turn4_out.frames, 43).?, "\"result\":") != null);
 
     var turn5_in: std.ArrayListUnmanaged(u8) = .empty;
     defer turn5_in.deinit(allocator);
