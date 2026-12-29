@@ -906,8 +906,15 @@ pub fn runFourTierDiffOracleOnDb(
         }
     }
 
-    var vm_options = options;
-    vm_options.diagnostic_sink = null;
+    var dev_vm_trap_sink = DiagnosticSink.init(allocator);
+    defer dev_vm_trap_sink.deinit();
+    var rel_vm_trap_sink = DiagnosticSink.init(allocator);
+    defer rel_vm_trap_sink.deinit();
+
+    var dev_vm_options = options;
+    dev_vm_options.diagnostic_sink = &dev_vm_trap_sink;
+    var rel_vm_options = options;
+    rel_vm_options.diagnostic_sink = &rel_vm_trap_sink;
 
     // [1] Execute Tier 1 post-SAST `--dev` (`D1`–`D5`) `MirVm`:
     outcomes[0] = try executeVmTierOnDb(
@@ -917,7 +924,7 @@ pub fn runFourTierDiffOracleOnDb(
         reachable_files.items,
         false,
         host_spec,
-        vm_options,
+        dev_vm_options,
         options.diagnostic_sink,
     );
     completed_tiers = 1;
@@ -930,7 +937,7 @@ pub fn runFourTierDiffOracleOnDb(
         reachable_files.items,
         true,
         host_spec,
-        vm_options,
+        rel_vm_options,
         options.diagnostic_sink,
     );
     completed_tiers = 2;
@@ -972,10 +979,60 @@ pub fn runFourTierDiffOracleOnDb(
     completed_tiers = 4;
 
     const cmp_res = try compareOutcomesAndRenderTable(allocator, &outcomes);
+    var rendered_table = cmp_res.rendered_table;
+    if (!cmp_res.is_all_matching and
+        (dev_vm_trap_sink.asSlice().len > 0 or rel_vm_trap_sink.asSlice().len > 0))
+    {
+        var aug_buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer aug_buf.deinit(allocator);
+        try aug_buf.appendSlice(allocator, rendered_table);
+        for (dev_vm_trap_sink.asSlice()) |diag_item| {
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "[Tier 1 Dev VM Trap] fid={d} {d}..{d} {s}: {s}\n",
+                .{
+                    diag_item.primary_span.file_id.asInt(),
+                    diag_item.primary_span.start_byte,
+                    diag_item.primary_span.end_byte,
+                    @tagName(diag_item.code),
+                    diag_item.message,
+                },
+            );
+            defer allocator.free(line);
+            try aug_buf.appendSlice(allocator, line);
+            for (diag_item.labels) |lbl| {
+                const lbl_line = try std.fmt.allocPrint(
+                    allocator,
+                    "  -> fid={d} {d}..{d}: {s}\n",
+                    .{ lbl.span.file_id.asInt(), lbl.span.start_byte, lbl.span.end_byte, lbl.label },
+                );
+                defer allocator.free(lbl_line);
+                try aug_buf.appendSlice(allocator, lbl_line);
+            }
+        }
+        for (rel_vm_trap_sink.asSlice()) |diag_item| {
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "[Tier 2 Rel VM Trap] fid={d} {d}..{d} {s}: {s}\n",
+                .{
+                    diag_item.primary_span.file_id.asInt(),
+                    diag_item.primary_span.start_byte,
+                    diag_item.primary_span.end_byte,
+                    @tagName(diag_item.code),
+                    diag_item.message,
+                },
+            );
+            defer allocator.free(line);
+            try aug_buf.appendSlice(allocator, line);
+        }
+        const new_rendered = try aug_buf.toOwnedSlice(allocator);
+        allocator.free(rendered_table);
+        rendered_table = new_rendered;
+    }
     return .{
         .outcomes = outcomes,
         .is_all_matching = cmp_res.is_all_matching,
-        .rendered_diff_table = cmp_res.rendered_table,
+        .rendered_diff_table = rendered_table,
     };
 }
 
@@ -1155,12 +1212,12 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
     // [2] Direct `async fn main()` + `with context.cancel_token` isolation across sibling tasks:
     const async_main_src =
         \\fn make_tok(flag_ref: &u64): CancelToken {
-        \\    CancelToken { flag_ptr: &raw (flag_ref.*) }
+        \\    return CancelToken { flag_ptr: &raw (flag_ref.*) };
         \\}
         \\fn read_tok_val(tok: CancelToken): i32 {
         \\    let fp = tok.flag_ptr;
         \\    if fp.is_null() { return 0; }
-        \\    unsafe { fp.* as i32 }
+        \\    return unsafe { fp.* as% i32 };
         \\}
         \\pub async fn main(): i32 {
         \\    let total: i32 = cx.async.task_group(|grp| {
@@ -1184,7 +1241,7 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
         \\        let j2 = t2.join();
         \\        j1.await + j2.await + read_tok_val(context.cancel_token)
         \\    }).await;
-        \\    total
+        \\    return total;
         \\}
     ;
 

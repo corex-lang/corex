@@ -1,6 +1,6 @@
 //! Unit Tests for Lossless CST, TokenBuffer & AST Arenas (`tests/unit/syntax_arenas_test.zig`)
 //!
-//! Verifies the 123-variant `TokenKind` table, 9-variant `TriviaKind` table, 100-variant `AstTag`
+//! Verifies the 123-variant `TokenKind` table, 9-variant `TriviaKind` table, 101-variant `AstTag`
 //! table, SoA `TokenBuffer`, `LosslessCstArena` source reconstruction, and `AstArena`.
 //!
 //! Enforces zero memory leaks and tests resource caps (`MAX_PARSE_DEPTH`) and semantic hole nodes.
@@ -25,13 +25,13 @@ const AstStore = corex.AstStore;
 // ----------------- TokenBuffer & Trivia Tests -----------------
 
 test "test_token_kind_taxonomy_and_soa_token_buffer" {
-    // [1] Verify 123-variant `TokenKind` (`0..122`), 9-variant `TriviaKind`, 100-variant `AstTag`, and `Phase 11.4a`–`11.4b` ordinals:
+    // [1] Verify 123-variant `TokenKind` (`0..122`), 9-variant `TriviaKind`, 101-variant `AstTag`, and `Phase 11.4a`–`11.4g` ordinals:
     try std.testing.expectEqual(@as(usize, 123), @typeInfo(TokenKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 9), @typeInfo(syntax.TriviaKind).@"enum".field_names.len);
     try std.testing.expect(!@hasField(syntax.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(syntax.TriviaKind, "doc_comment"));
     try std.testing.expect(@hasField(syntax.TriviaKind, "module_doc_comment"));
-    try std.testing.expectEqual(@as(usize, 100), @typeInfo(syntax.AstTag).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 101), @typeInfo(syntax.AstTag).@"enum".field_names.len);
     try std.testing.expect(!@hasField(syntax.AstTag, "refined_type"));
     try std.testing.expect(@hasField(syntax.AstTag, "reified_type"));
     try std.testing.expect(@hasField(syntax.AstTag, "bit_field_subwidth_type"));

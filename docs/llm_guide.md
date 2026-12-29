@@ -6,14 +6,13 @@
 
 -   `corex check --format=ndjson --max-errors=10` (`corex check --fix`, `corex check --fix-unsafe`, `corex check --fix-code=E0446`, `corex check --explain E0321`).
 -   `corex doc cx/path.Path.write_atomic` (`corex doc --format=json`, `corex doc --signatures cx/fs`, `corex doc --search atomic`).
--   `corex test --format=ndjson` (`corex test --sim --seed=1`, `corex test --fuzz`, `corex test --fuzz-input=2d30`).
--   `corex fmt`: `100`-col formatter.
+-   `corex test --format=ndjson` (`corex test --sim --seed=1`, `corex test --fuzz`, `corex test --fuzz-input=2d30`); `corex fmt` (`100` cols).
 
 ## 2. Negative-Transfer Contrast Table
 
 | Domain | NEVER Write | ALWAYS Write |
 | :- | :- | :- |
-| Modules | `mod m;`, `std::col`, `use a.{B}`, `use a as a.{B, C}`, `{self, *}` | `1 file = 1 mod`, `use cx/fs.File`, `use ./fs & .{A, B}`, `pkg/a` |
+| Modules | `mod m;`, `std::col`, `use a.{B}`, `use a as a.{B, C}`, `{self, *}` | `1 file = 1 mod`, `mod M { … }`, `use cx/fs.File`, `use ./fs & .{A, B}`, `pkg/a` |
 | Generics | `Vec<u8>`, `any P` | `Vec[u8]`, `[T: Copy & Hash]`, `&dyn P` |
 | Booleans | `a && b`, `a \|\| b`, `!ok`, `^m` | `a and b`, `a or b`, `not ok`, `~m` |
 | Bindings | `let mut x = 1`, `let _ = f()` | `let x = 1`, `var x = 1`, `const MAX: u32 = 8`, `_ = f()` |
@@ -21,29 +20,31 @@
 | Params | `mut x: &T`, `sink x` | `x: T`, `var x: T`, `&T`, `&mut T`, `own T` (`own v`), `&out T` |
 | Pointers | `*ptr`, `p as usize` | `ptr.*`, `.null`, `as`, `as%`, `as\|`, `as?` |
 | Errors | `Result<T, E>`, `x?: T`, `try x` | `T!E`, `T?`, `.Ok(v)`/`.Err(e)`, `.Some(v)`/`.None`, `res?`, `catch`, `orelse` |
-| Control | `if let`, `P if c =>` | `if x is .Some(v) and (n := f()) > 0`, `P where c =>`, `^lbl` |
+| Control | `if let`, `P if c =>` | `if x is .Some(v) and (n := f()) > 0`, `with r := f()? { … }`, `for x in own? it`, `P where c =>`, `^lbl` |
 | Strings | `"x={x}"`, `/* … */`, `///`, `/\| ->`, `"a" / "b"` | `f"x={x}"`, `//`, `/#`, `/\|`, `Path("a") / "b"` |
-| Layout | `pub impl`, `#soa`, `distinct` | `impl Hash for u8 \| u32`, `@soa`, `bit_field`, `struct Id(u32);` |
+| Layout | `pub impl`, `#soa`, `distinct` | `impl Hash for u8 \| u32`, `@soa`, `bit_field`, `struct Id(u32);`, `@compile_assert(…);` |
 
 ## 3. Lexical, MVS & `/|` Rules
 
--   **Style:** `4` spaces (no `\t`), `<= 100` cols; `PascalCase` types/traits/variants/`@constructor`, `snake_case` fns/vars/fields/mods/`@attrs` (`1`-char: `i`, `j`, `k`, `n`, `x`, `y`, `z`, `w`; `bool` fns: `is_`/`has_`/`can_`/`should_`), `SCREAMING_SNAKE_CASE` `const`s; braced `{ … }` value `fn`s need `return`, `1`-liners `=>`.
+-   **Style:** 4 spaces, `<= 100` cols; `PascalCase` types/traits/variants, `snake_case` fns/vars/fields/mods/`@attrs` (`i`, `j`, `k`, `n`, `x`, `y`, `z`, `w`; `bool` fns: `is_`/`has_`/`can_`/`should_`), `SCREAMING_SNAKE_CASE` `const`s; block `fn`s need `return`, 1-liners `=>`.
 -   **Types:** Scalars: `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, `bool`, `char`, `str`, `unit`, `never`, `opaque`. Groups: `Number`, `Integer`, `Signed`, `Unsigned`, `Float`, `Scalar`, `Bytes`, `Equatable`, `Comparable`, `Copy`, `FromBytes`, `IntoBytes`, `TrivialDrop`. `MemoryOrder`: `Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`.
--   **MVS & `/|`:** `Copy`, `AutoDrop` (`Vec[T]`, `String`), `@linear` (`File`, `Arena`, `TaskHandle[T]` – `own`/`errdefer`); `as_*`/`to_*`/`into_*`; `get(i)`. Non-barrel files start with `/#`; items/fields/variants need type-free `/|` outer docs (`W0214`). `/|` sigils: `: param:`, `=>`, `! Variant:`, `?`, `unsafe:` (links: `[SymbolPath]`).
+-   **MVS & `/|`:** `Copy`, `AutoDrop` (`Vec[T]`, `String`), `@linear` (`File`, `Arena`, `TaskHandle[T]` – `with`/`own`/`errdefer`); `as_*`/`to_*`/`into_*`; `get(i)`. Start files with `/#`; items/members need type-free `/|` docs. `/|` sigils: `: param:`, `=>`, `! Variant:`, `?`, `unsafe:` (links: `[SymbolPath]`).
 
 ## 4. Canonical CoreX v1.0 Exemplars
 
 ```cx
 /# Durable Save, MVS `match`, `impl` Union, `@Type` & `async`
 /#
-/# Exercises MVS, `@linear` `errdefer`, `/|`, `@Type`, and `task_group`.
+/# Exercises MVS, `with`, `/|`, `@Type`, and `task_group`.
 
 use cx/async.task_group;
-use cx/fs.{DurabilityMode, FsError};
+use cx/fs.FsError;
 use cx/io.IoError;
 use cx/mem.Arena;
 use cx/path.Path;
 use cx/str.String;
+
+@compile_assert(@size_of[usize]() >= 4_usize, "32b+");
 
 /| Errors from [`save_file`].
 @derive(Copy, Equatable, Debug, From)
@@ -63,15 +64,14 @@ pub enum SaveError {
 /| ! Empty: `buf` empty.
 /| ! Fs: Open/sync error.
 /| ! Io: Write error.
-pub fn save_file(dst: Path, buf: &[u8], /, *, mode: DurabilityMode = .CrashSafe): unit!SaveError {
+pub fn save_file(dst: Path, buf: &[u8], /): unit!SaveError {
     if buf.is_empty() {
         return .Err(.Empty);
     }
-    var file = dst.create()?;
-    errdefer file.close();
-    file.write_all(buf)?;
-    file.sync(mode)?;
-    file.close();
+    with mut file := dst.create()? {
+        file.write_all(buf)?;
+        file.sync(.CrashSafe)?;
+    }
     return .Ok(());
 }
 
@@ -115,9 +115,7 @@ async fn file_len(path: Path, /): u64!FsError => .Ok(path.metadata()?.len());
 
 /| Sums two file sizes.
 pub async fn sum_pair(lhs: Path, rhs: Path, /): u64!FsError {
-    var arena = Arena.new();
-    defer arena.release();
-    with context.allocator = arena.as_handle() {
+    with mut arena := Arena.new(), context.allocator = arena.as_handle() {
         return task_group(|grp|: u64!FsError {
             let lhs_job = grp.spawn(own file_len(lhs));
             let rhs_job = grp.spawn(own file_len(rhs));

@@ -105,9 +105,7 @@ pub struct TomlToken {
     pub byte_offset: u32,
 }
 
-comptime {
-    @compile_assert(@size_of[TomlToken]() == 8_usize, "TomlToken must be exactly 8 bytes");
-}
+@compile_assert(@size_of[TomlToken]() == 8_usize, "TomlToken must be exactly 8 bytes");
 
 /| Structure-of-Arrays (`@soa`) lossless token buffer partitioning `source` 100% (`sum(len) == source.len()`).
 pub struct TomlTokenBuffer {
@@ -190,9 +188,7 @@ pub struct TomlCstNode {
     pub next_sibling: u32,
 }
 
-comptime {
-    @compile_assert(@size_of[TomlCstNode]() == 16_usize, "TomlCstNode must be exactly 16 bytes");
-}
+@compile_assert(@size_of[TomlCstNode]() == 16_usize, "TomlCstNode must be exactly 16 bytes");
 
 /| Arena-backed `@soa` lossless TOML concrete syntax tree (`8 B` tokens + `16 B` nodes + `4 B` `first_child`).
 pub struct TomlCstArena {
@@ -1506,14 +1502,10 @@ fn parse_toml_u128_digits(bytes: &[u8], /): u128? {
             i += 1_usize;
             continue;
         }
-        if cb < b'0' or cb > b'9' {
+        if not cb.is_ascii_digit() {
             return .None;
         }
-        let dv = (cb - b'0') as u128;
-        if acc > (u128.MAX - dv) / 10_u128 {
-            return .None;
-        }
-        acc = (acc * 10_u128) + dv;
+        acc = acc.checked_mul(10_u128)?.checked_add((cb - b'0') as u128)?;
         i += 1_usize;
     }
     return .Some(acc);
@@ -1578,13 +1570,15 @@ fn parse_toml_scalar_atom(
                     i += 1_usize;
                     continue;
                 }
-                let dv: u64 = if cb >= b'0' and cb <= b'9' => (cb - b'0') as u64
+                let dv: u64 = if cb.is_ascii_digit() => (cb - b'0') as u64
                     else if cb >= b'a' and cb <= b'f' => ((cb - b'a') + 10_u8) as u64
                     else ((cb - b'A') + 10_u8) as u64;
-                if acc > (u64.MAX - dv) / (radix as u64) {
+                let mul_acc: u64 = acc.checked_mul(radix as u64) orelse {
                     return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, cb));
-                }
-                acc = (acc * (radix as u64)) + dv;
+                };
+                acc = mul_acc.checked_add(dv) orelse {
+                    return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, cb));
+                };
                 i += 1_usize;
             }
             if spec == .V1_0 and acc > (i64.MAX as% u64) {
@@ -1640,11 +1634,13 @@ fn parse_toml_scalar_atom(
                 continue;
             }
             let dv = (cb - b'0') as u64;
-            if acc > (u64.MAX - dv) / 10_u64 {
+            if acc.checked_mul(10_u64) is .Some(mul_acc)
+                and mul_acc.checked_add(dv) is .Some(next_acc) {
+                acc = next_acc;
+            } else {
                 overflow_u64 = true;
                 break;
             }
-            acc = (acc * 10_u64) + dv;
             i += 1_usize;
         }
         if overflow_u64 {
@@ -1767,7 +1763,7 @@ fn alloc_dom_node(
     /,
 ): u32 {
     let idx = dom.nodes.len() as% u32;
-    let entries_vec = Vec[(TomlSpan, u32)].in_arena(&mut arena.*);
+    let entries_vec = Vec[(TomlSpan, u32)].in_arena(arena);
     let items_vec = Vec[u32].in_arena(arena);
     dom.nodes.push(
         TomlDomNode {

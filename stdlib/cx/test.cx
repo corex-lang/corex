@@ -16,12 +16,13 @@ use ./cli.render_unified_diff;
 use ./cli/glyphs;
 use ./col.{Map, Set, SmallVec, Vec};
 use ./crypto/wyhash;
+use ./diff.write_unified_diff;
 use ./encoding.Hex;
 use ./env;
 use ./fs.Dir;
 use ./io.{SliceWriter, Writer, eprintln, println};
 use ./math;
-use ./mem.{
+use ./mem & .{
     AllocStats,
     Arena,
     Layout,
@@ -288,32 +289,35 @@ const MAX_FUZZ_REPLAY_BYTES: usize = 65_536_usize;
 /| Maximum hexadecimal character length accepted in `COREX_FUZZ_INPUT_HEX` (`131,072`).
 const MAX_FUZZ_REPLAY_HEX_CHARS: usize = MAX_FUZZ_REPLAY_BYTES * 2_usize;
 
-comptime {
-    @compile_assert(
-        @size_of[ChoiceSpan]() == 12_usize,
-        "ChoiceSpan must remain exactly 12 bytes (STD-04 §3.3, §3.5)",
-    );
-    @compile_assert(
-        TEST_HARNESS_TLS_OFFSET == 344_usize,
-        "TestHarnessTlsHeader must remain anchored at @tls_alloc_state() byte offset 344",
-    );
-    @compile_assert(
-        TEST_HARNESS_TLS_OFFSET + @size_of[TestHarnessTlsHeader]() <= 352_usize,
-        "TestHarnessTlsHeader must fit within @tls_alloc_state() bytes 344..352 ahead of cx.bench (376..384)",
-    );
-    @compile_assert(
-        @type_info[TestHarnessSlab]().as_struct().fields[0].byte_offset == 0_usize,
-        "TestHarnessSlab.magic must remain at byte offset 0",
-    );
-    @compile_assert(
-        @type_info[TestHarnessSlab]().as_struct().fields[1].byte_offset == @size_of[u64](),
-        "TestHarnessSlab.on_panic_hook must remain at byte offset 8",
-    );
-    @compile_assert(
-        @size_of[TestHarnessSlab]() <= 65_536_usize,
-        "TestHarnessSlab must fit within a single 64 KiB OS virtual page",
-    );
-}
+@compile_assert(
+    @size_of[ChoiceSpan]() == 12_usize,
+    "ChoiceSpan must remain exactly 12 bytes (STD-04 §3.3, §3.5)",
+);
+
+@compile_assert(
+    TEST_HARNESS_TLS_OFFSET == 344_usize,
+    "TestHarnessTlsHeader must remain anchored at @tls_alloc_state() byte offset 344",
+);
+
+@compile_assert(
+    TEST_HARNESS_TLS_OFFSET + @size_of[TestHarnessTlsHeader]() <= 352_usize,
+    "TestHarnessTlsHeader must fit within @tls_alloc_state() bytes 344..352 ahead of cx.bench (376..384)",
+);
+
+@compile_assert(
+    @type_info[TestHarnessSlab]().as_struct().fields[0].byte_offset == 0_usize,
+    "TestHarnessSlab.magic must remain at byte offset 0",
+);
+
+@compile_assert(
+    @type_info[TestHarnessSlab]().as_struct().fields[1].byte_offset == @size_of[u64](),
+    "TestHarnessSlab.on_panic_hook must remain at byte offset 8",
+);
+
+@compile_assert(
+    @size_of[TestHarnessSlab]() <= 65_536_usize,
+    "TestHarnessSlab must fit within a single 64 KiB OS virtual page",
+);
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- TLS Harness & SanCov Helpers ----------------
@@ -734,6 +738,31 @@ fn format_unified_diff_string(label: str, expected: str, actual: str, /): String
     return own out;
 }
 
+/| Renders a unified diff with explicit `--- {old_label}` and `+++ {new_label}` headers into an owned `String`.
+fn format_labeled_unified_diff_string(
+    old_label: str,
+    new_label: str,
+    left_txt: str,
+    right_txt: str,
+    /,
+): String {
+    var diff_buf: [u8; 8_192] = [0_u8; 8_192];
+    var slice_cursor = SliceWriter.new(&mut diff_buf);
+    var writer = Writer.over_slice(&mut slice_cursor);
+    _ = write_unified_diff(
+        &mut writer,
+        left_txt,
+        right_txt,
+        old_label: old_label,
+        new_label: new_label,
+    ) catch false;
+    var out = String.new();
+    if str_from_valid_utf8(slice_cursor.written()) is .Some(valid_txt) {
+        out.push_str(valid_txt);
+    }
+    return own out;
+}
+
 /| Validates UTF-8 across `bytes` and returns a borrowed `str` view when valid.
 @std_cap_boundary(clears: [unsafe_op])
 pub(super) fn str_from_valid_utf8(bytes: &[u8], /): str? {
@@ -1067,18 +1096,12 @@ fn read_env_fuzz_input_hex(): (u8, Vec[u8]) {
     };
 }
 
-/| Consumes `buf` immediately so its `AutoDrop` runs inside the caller's active exemption scope.
-@no_fuzz_instrument
-fn consume_exempt_fuzz_bytes_inner(buf: own Vec[u8], /) {
-    _ = buf;
-}
-
 /| Releases `buf` inside an allocation-telemetry exemption scope to keep `AllocTelemetryTls` balanced.
 @no_fuzz_instrument
 fn drop_exempt_fuzz_bytes(buf: own Vec[u8], /) {
     enter_alloc_exempt();
     defer exit_alloc_exempt();
-    consume_exempt_fuzz_bytes_inner(own buf);
+    mem.drop(own buf);
 }
 
 /| Appends 16 uppercase hexadecimal digits (`0x` prefix included) for `val` into `dst`.
@@ -1660,7 +1683,7 @@ fn load_committed_corpus_inputs(target_name: str, /): Vec[Vec[u8]] {
             break;
         };
         if next_opt is .Some(entry) {
-            if entry.name.as_path().suffix() == ".cxfuzz" {
+            if entry.name.suffix() == ".cxfuzz" {
                 let full_pb: PathBuf = dir_pb.as_path() / entry.name.as_path();
                 if full_pb.read_bytes() is .Ok(raw_vec) {
                     inputs.push(own raw_vec);
@@ -2298,7 +2321,7 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
         }
         is_complete = true;
         let out_arr: [T; N] = unsafe {
-            @ptr_read((base_ptr.cast_const().cast[u8]()).cast[[T; N]]())
+            @ptr_read(base_ptr.cast_const[[T; N]]())
         };
         return .Ok(own out_arr);
     }
@@ -2494,40 +2517,48 @@ pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /): T!ArbitraryError {
 }
 
 // -------- Rich Assertions & Myers Diff Golden `.snap` ---------
-/| Asserts `*left == *right`, rendering `{left:?}` vs `{right:?}` (and multi-line diff) on failure.
-pub fn assert_eq[T: Equatable & Debug](
-    left: &T,
-    right: &T,
+/| Formats and panics on a failed `assert_eq` (`"=="`) or `assert_ne` (`"!="`) comparison.
+fn record_eq_or_ne_failure(
+    op_label: str,
+    left_fmt: FmtArgs,
+    right_fmt: FmtArgs,
+    msg: FmtArgs,
+    loc: SourceLoc,
     /,
-    msg: FmtArgs = "",
-    *,
-    loc: SourceLoc = @caller_location(),
-) {
-    if left.* == right.* {
-        return;
-    }
-    let left_dbg = String.fmt(f"{left:?}");
-    let right_dbg = String.fmt(f"{right:?}");
-    let msg_txt = String.fmt(f"{msg}");
-    let prefix_note: String = if msg_txt.is_empty() => String.new()
-        else String.fmt(f": {msg_txt.as_str()}");
-    let fail_hdr = String.fmt(f"assertion `left == right` failed{prefix_note.as_str()}");
+): never {
+    let left_dbg_buf = String.fmt(left_fmt);
+    let right_dbg_buf = String.fmt(right_fmt);
+    let left_dbg: str = left_dbg_buf.as_str();
+    let right_dbg: str = right_dbg_buf.as_str();
+    let msg_txt = String.fmt(msg);
+    let fail_hdr: String = if msg_txt.is_empty() {
+        String.fmt(f"assertion `left {op_label} right` failed")
+    } else {
+        String.fmt(f"assertion `left {op_label} right` failed: {msg_txt.as_str()}")
+    };
     emit_assertion_ipc_event(
         loc,
         fail_hdr.as_str(),
         true,
-        "==",
-        left_dbg.as_str(),
-        right_dbg.as_str(),
+        op_label,
+        left_dbg,
+        right_dbg,
     );
+    if op_label == "!=" {
+        panic(
+            f"{fail_hdr.as_str()}\n  both equal: {left_dbg}",
+            loc: loc,
+        );
+    }
     let has_newline: bool = contains_substr_bytes(left_dbg.as_bytes(), b"\n")
         or contains_substr_bytes(right_dbg.as_bytes(), b"\n");
-    let sides_txt = String.fmt(f"  left:  {left_dbg.as_str()}\n  right: {right_dbg.as_str()}");
-    if has_newline and left_dbg.as_str() != right_dbg.as_str() {
-        let diff_txt: String = format_unified_diff_string(
-            "assert_eq",
-            left_dbg.as_str(),
-            right_dbg.as_str(),
+    let sides_txt = String.fmt(f"  left:  {left_dbg}\n  right: {right_dbg}");
+    if has_newline and left_dbg != right_dbg {
+        let diff_txt: String = format_labeled_unified_diff_string(
+            "left",
+            "right",
+            left_dbg,
+            right_dbg,
         );
         panic(
             f"{fail_hdr.as_str()}\n{sides_txt.as_str()}\n{diff_txt.as_str()}",
@@ -2540,102 +2571,112 @@ pub fn assert_eq[T: Equatable & Debug](
     );
 }
 
-/| Asserts `*left != *right`, formatting `{left:?}` at `loc` when both sides compare equal.
-pub fn assert_ne[T: Equatable & Debug](
-    left: &T,
-    right: &T,
+/| Asserts `left == right`, failing the current test with formatted values when unequal.
+/|
+/| : left: Left-hand value (pass scalars, slices, or `&U` directly).
+/| : right: Right-hand value compared against `left`.
+/| : msg: Optional failure context message.
+pub fn assert_eq[T: Copy & Equatable & Debug](
+    left: T,
+    right: T,
     /,
     msg: FmtArgs = "",
     *,
     loc: SourceLoc = @caller_location(),
 ) {
-    if left.* != right.* {
+    if left == right {
         return;
     }
-    let left_dbg = String.fmt(f"{left:?}");
-    let right_dbg = String.fmt(f"{right:?}");
-    let msg_txt = String.fmt(f"{msg}");
-    let fail_hdr: String = if msg_txt.is_empty() {
-        String.from_str("assertion `left != right` failed")
-    } else {
-        String.fmt(f"assertion `left != right` failed: {msg_txt.as_str()}")
-    };
-    emit_assertion_ipc_event(
-        loc,
-        fail_hdr.as_str(),
-        true,
-        "!=",
-        left_dbg.as_str(),
-        right_dbg.as_str(),
-    );
-    panic(
-        f"{fail_hdr.as_str()}\n  both equal: {left_dbg.as_str()}",
-        loc: loc,
-    );
+    record_eq_or_ne_failure("==", f"{left:?}", f"{right:?}", msg, loc);
 }
 
-/| Asserts `expected == actual`, rendering a Myers `O(ND)` unified diff on mismatch (`STD-04` §3.1).
-pub fn assert_str_eq(expected: str, actual: str, /, *, loc: SourceLoc = @caller_location()) {
-    if expected == actual {
+/| Asserts `left != right`, failing the current test when both values compare equal.
+/|
+/| : left: Left-hand value (pass scalars, slices, or `&U` directly).
+/| : right: Right-hand value compared against `left`.
+/| : msg: Optional failure context message.
+pub fn assert_ne[T: Copy & Equatable & Debug](
+    left: T,
+    right: T,
+    /,
+    msg: FmtArgs = "",
+    *,
+    loc: SourceLoc = @caller_location(),
+) {
+    if left != right {
+        return;
+    }
+    record_eq_or_ne_failure("!=", f"{left:?}", f"{right:?}", msg, loc);
+}
+
+/| Asserts `left == right`, rendering a unified line diff (`--- left` / `+++ right`) on mismatch.
+/|
+/| : left: Left-hand text slice.
+/| : right: Right-hand text slice compared against `left`.
+pub fn assert_str_eq(left: str, right: str, /, *, loc: SourceLoc = @caller_location()) {
+    if left == right {
         return;
     }
     emit_assertion_ipc_event(
         loc,
-        "assertion `expected == actual` (str) failed",
+        "assertion `left == right` (str) failed",
         true,
         "==",
-        actual,
-        expected,
+        left,
+        right,
     );
-    let diff_txt: String = format_unified_diff_string("assert_str_eq", expected, actual);
+    let diff_txt: String = format_labeled_unified_diff_string("left", "right", left, right);
     if diff_txt.is_empty() {
         panic(
-            f"assertion `expected == actual` (str) failed\n  expected: {expected:?}\n  actual:   {actual:?}",
+            f"assertion `left == right` (str) failed\n  left:  {left:?}\n  right: {right:?}",
             loc: loc,
         );
     }
     panic(
-        f"assertion `expected == actual` (str) failed\n{diff_txt.as_str()}",
+        f"assertion `left == right` (str) failed\n{diff_txt.as_str()}",
         loc: loc,
     );
 }
 
-/| Asserts `expected == actual`, rendering an aligned hex + ASCII window around the first mismatch.
-pub fn assert_bytes_eq(expected: &[u8], actual: &[u8], /, *, loc: SourceLoc = @caller_location()) {
-    if expected == actual {
+/| Asserts byte-for-byte equality between `left` and `right`, rendering an aligned hex and ASCII window on mismatch.
+/|
+/| : left: Left-hand byte slice.
+/| : right: Right-hand byte slice compared against `left`.
+pub fn assert_bytes_eq(left: &[u8], right: &[u8], /, *, loc: SourceLoc = @caller_location()) {
+    if left == right {
         return;
     }
-    let min_len: usize = if expected.len() < actual.len() => expected.len() else actual.len();
+    let min_len: usize = if left.len() < right.len() => left.len() else right.len();
     var mismatch_idx: usize = min_len;
     var i: usize = 0;
     while i < min_len {
-        if i < expected.len() and i < actual.len() and expected[i] != actual[i] {
+        if i < left.len() and i < right.len() and left[i] != right[i] {
             mismatch_idx = i;
             break;
         }
         i += 1;
     }
-    let max_len: usize = if expected.len() > actual.len() => expected.len() else actual.len();
+    let max_len: usize = if left.len() > right.len() => left.len() else right.len();
     let win_start: usize = (mismatch_idx & ~15_usize) -| 16_usize;
     let raw_end: usize = (mismatch_idx & ~15_usize) +% 48_usize;
     let win_end: usize = if raw_end < max_len => raw_end else max_len;
-    let exp_dump: String = format_hex_ascii_window("  expected:", expected, win_start, win_end);
-    let act_dump: String = format_hex_ascii_window("  actual:", actual, win_start, win_end);
+    let left_dump: String = format_hex_ascii_window("  left:", left, win_start, win_end);
+    let right_dump: String = format_hex_ascii_window("  right:", right, win_start, win_end);
     let hdr_txt = String.fmt(
-        f"bytes mismatch at index {mismatch_idx} (expected len {expected.len()}, actual len {actual.len()})",
+        f"bytes mismatch at index {mismatch_idx} (left len {left.len()}, right len {right.len()})",
     );
-    let act_hex = format_bytes_hex_summary(actual);
-    let exp_hex = format_bytes_hex_summary(expected);
+    let left_hex = format_bytes_hex_summary(left);
+    let right_hex = format_bytes_hex_summary(right);
     emit_assertion_ipc_event(
         loc,
         hdr_txt.as_str(),
         true,
         "==",
-        act_hex.as_str(),
-        exp_hex.as_str(),
+        left_hex.as_str(),
+        right_hex.as_str(),
     );
     panic(
-        f"assertion `expected == actual` failed: {hdr_txt.as_str()}\n{exp_dump.as_str()}{act_dump.as_str()}",
+        f"assertion `left == right` (bytes) failed: {hdr_txt.as_str()}\n{left_dump.as_str()}{right_dump.as_str()}",
         loc: loc,
     );
 }
@@ -2726,7 +2767,7 @@ pub fn assert_snapshot(
     }
     let norm_actual: String = normalize_lf_string(actual);
     let snap_pb: PathBuf = if name.ends_with(".snap") => Path(snap_dir) / name
-        else (Path(snap_dir) / name).as_path().with_added_suffix(".snap");
+        else (Path(snap_dir) / name).with_added_suffix(".snap");
 
     var upd_buf: [u8; 32] = [0_u8; 32];
     var is_update_mode = false;
@@ -3940,8 +3981,22 @@ test "rich assertions: assert_eq, assert_ne, assert_str_eq, assert_bytes_eq, ass
     let left_val: i32 = 42;
     let right_val: i32 = 42;
     let other_val: i32 = -7;
-    assert_eq(&left_val, &right_val, "integers must match");
-    assert_ne(&left_val, &other_val, "integers must differ");
+    assert_eq(left_val, right_val, "integers must match");
+    assert_ne(left_val, other_val, "integers must differ");
+    assert_eq("corex-sw043", "corex-sw043", "str slices compare by value");
+    assert_ne(true, false);
+
+    var vec_a = Vec[i32].new();
+    vec_a.push(10);
+    vec_a.push(20);
+    var vec_b = Vec[i32].new();
+    vec_b.push(10);
+    vec_b.push(20);
+    var vec_c = Vec[i32].new();
+    vec_c.push(10);
+    assert_eq(&vec_a, &vec_b, "borrowed ~Copy containers must match");
+    assert_ne(&vec_a, &vec_c, "borrowed ~Copy containers must differ");
+
     assert_str_eq("alpha\nbeta\ngamma\n", "alpha\nbeta\ngamma\n");
     assert_bytes_eq(b"corex-std04", b"corex-std04");
     assert_matches(
@@ -3960,6 +4015,17 @@ test "rich assertions: assert_eq, assert_ne, assert_str_eq, assert_bytes_eq, ass
     assert(contains_substr_bytes(diff_out.as_bytes(), b"sample.txt"));
     assert(contains_substr_bytes(diff_out.as_bytes(), b"- old"));
     assert(contains_substr_bytes(diff_out.as_bytes(), b"+ new"));
+
+    let labeled_diff: String = format_labeled_unified_diff_string(
+        "left",
+        "right",
+        "line1\nold\nline3\n",
+        "line1\nnew\nline3\n",
+    );
+    assert(contains_substr_bytes(labeled_diff.as_bytes(), b"--- left\n"));
+    assert(contains_substr_bytes(labeled_diff.as_bytes(), b"+++ right\n"));
+    assert(contains_substr_bytes(labeled_diff.as_bytes(), b"-old\n"));
+    assert(contains_substr_bytes(labeled_diff.as_bytes(), b"+new\n"));
 }
 
 test "ChoiceSpan 12B layout, ChoiceCursor 0x00 defaults, and @derive(Arbitrary) structs & enums" {

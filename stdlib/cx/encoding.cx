@@ -48,14 +48,6 @@ pub enum Base64Error: u8 {
     OutputBufferTooSmall = 4,
 }
 
-/| Namespace unit struct for constant-time `RFC 4648` §8 hexadecimal codecs.
-@derive(Copy, Equatable, Clone, Debug)
-pub struct Hex {}
-
-/| Namespace unit struct for constant-time `RFC 4648` §4–5 Base64 codecs.
-@derive(Copy, Equatable, Clone, Debug)
-pub struct Base64 {}
-
 // -------------------------------------- INTERNALS --------------------------------------
 // --------------- Branchless ALU Mask Primitives ---------------
 /| Returns `0xFF_u32` when `lhs == rhs` (for `lhs, rhs` in `0..=255`), or `0x00_u32` otherwise.
@@ -107,11 +99,15 @@ fn read_byte_at(slice: &[u8], idx: usize, /): u8 {
     return 0_u8;
 }
 
-/| Writes `byte_val` to `slice[idx]` under an explicit dominating bounds check for `--sast-strict`.
-fn write_byte_at(slice: &mut [u8], idx: usize, byte_val: u8, /) {
-    if idx < slice.len() {
-        slice[idx] = byte_val;
+/| Computes the checked Base64 output byte count for `raw_len` input bytes under `variant`, or `.None` on `usize` overflow.
+fn checked_b64_encoded_len(raw_len: usize, variant: Base64Variant, /): usize? {
+    if variant is (.Standard | .UrlSafe) {
+        return raw_len.checked_div_ceil(3_usize)?.checked_mul(4_usize);
     }
+    let full_bytes: usize = (raw_len / 3_usize).checked_mul(4_usize)?;
+    let rem: usize = raw_len % 3_usize;
+    let tail_len: usize = if rem == 0_usize => 0_usize else rem +% 1_usize;
+    return full_bytes.checked_add(tail_len);
 }
 
 /| Allocates an exact-capacity `Vec[u8]` of length `byte_len` from `context.allocator` for single-pass fill.
@@ -134,12 +130,9 @@ impl TrivialDrop for Base64Variant {}
 
 impl TrivialDrop for Base64Error {}
 
-impl TrivialDrop for Hex {}
-
-impl TrivialDrop for Base64 {}
-
 // --------------------- Hexadecimal Codec ----------------------
-impl Hex {
+/| Constant-time `RFC 4648` §8 hexadecimal codecs.
+pub mod Hex {
     /| Encodes `src` into `dst` (`dst.len() >= src.len() * 2`) in branchless constant time.
     /|
     /| : src: Input binary byte slice.
@@ -149,10 +142,9 @@ impl Hex {
     /| ! OutputBufferTooSmall: `src.len() > usize.MAX / 2` or `dst.len() < src.len() * 2`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
     pub fn encode_into(src: &[u8], dst: &mut [u8], /, *, upper: bool = false): str!HexError {
-        if src.len() > usize.MAX / 2_usize {
+        let req_len: usize = src.len().checked_mul(2_usize) orelse {
             return .Err(.OutputBufferTooSmall);
-        }
-        let req_len: usize = src.len() *% 2_usize;
+        };
         if dst.len() < req_len {
             return .Err(.OutputBufferTooSmall);
         }
@@ -167,8 +159,8 @@ impl Hex {
             let hi_ascii: u32 = alpha_base +% hi +% (((hi -% 10_u32) >> 8_u32) & alpha_neg_step);
             let lo_ascii: u32 = alpha_base +% lo +% (((lo -% 10_u32) >> 8_u32) & alpha_neg_step);
             let out_pos: usize = idx *% 2_usize;
-            write_byte_at(dst, out_pos, hi_ascii as% u8);
-            write_byte_at(dst, out_pos +% 1_usize, lo_ascii as% u8);
+            _ = dst.set(out_pos, hi_ascii as% u8);
+            _ = dst.set(out_pos +% 1_usize, lo_ascii as% u8);
             idx += 1_usize;
         }
         return .Ok(
@@ -191,8 +183,9 @@ impl Hex {
             };
             return String.from_str(view);
         }
-        assert(src.len() <= usize.MAX / 2_usize, "Hex.encode length overflow");
-        let req_len: usize = src.len() *% 2_usize;
+        let req_len: usize = src.len().checked_mul(2_usize) orelse {
+            return panic("Hex.encode length overflow");
+        };
         var out_vec: Vec[u8] = alloc_exact_byte_vec(req_len);
         _ = Hex.encode_into(src, out_vec.as_mut_slice(), upper: upper) catch {
             return panic("Hex.encode buffer mismatch");
@@ -208,8 +201,9 @@ impl Hex {
         if src.is_empty() {
             return "";
         }
-        assert(src.len() <= usize.MAX / 2_usize, "Hex.encode_in length overflow");
-        let req_len: usize = src.len() *% 2_usize;
+        let req_len: usize = src.len().checked_mul(2_usize) orelse {
+            return panic("Hex.encode_in length overflow");
+        };
         let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed: false);
         return Hex.encode_into(src, dst, upper: upper) catch {
             return panic("Hex.encode_in buffer mismatch");
@@ -251,7 +245,7 @@ impl Hex {
                     | (((num_mask & num) | (alpha_mask & alpha)) & 0x0F_u32);
                 nib_k += 1_usize;
             }
-            write_byte_at(dst, idx, pair_byte as% u8);
+            _ = dst.set(idx, pair_byte as% u8);
             idx += 1_usize;
         }
         if invalid_acc != 0_u32 {
@@ -269,7 +263,8 @@ impl Hex {
     /| ! InvalidHexByte: Non-hexadecimal byte encountered in `hex_text`.
     @no_alloc @no_panic
     pub fn decode_exact[const N: usize](hex_text: str, /): ([u8; N])!HexError {
-        if N > usize.MAX / 2_usize or hex_text.len() != N *% 2_usize {
+        let expected_len: usize = N.checked_mul(2_usize) orelse return .Err(.OddLength);
+        if hex_text.len() != expected_len {
             return .Err(.OddLength);
         }
         var out: [u8; N] = [0_u8; N];
@@ -279,23 +274,18 @@ impl Hex {
 }
 
 // ------------------------ Base64 Codec ------------------------
-impl Base64 {
+/| Constant-time `RFC 4648` §4–5 Base64 codecs.
+pub mod Base64 {
     /| Computes the exact encoded ASCII byte length for `raw_len` input bytes under `variant`.
     @inline @no_alloc @no_panic @must_use
     pub fn encoded_len(raw_len: usize, /, *, variant: Base64Variant = .Standard): usize {
-        let padded: bool = variant is (.Standard | .UrlSafe);
-        let full_triples: usize = raw_len / 3_usize;
-        let rem: usize = raw_len % 3_usize;
-        let tail_len: usize = if rem == 0_usize => 0_usize
-            else if padded => 4_usize
-            else rem +% 1_usize;
-        return (full_triples *| 4_usize) +| tail_len;
+        return checked_b64_encoded_len(raw_len, variant) orelse usize.MAX;
     }
 
     /| Computes a conservative upper bound (`(enc_len / 4) * 3 + 2`) on decoded bytes for `enc_len`.
     @inline @no_alloc @no_panic @must_use
     pub fn max_decoded_len(enc_len: usize, /): usize {
-        return ((enc_len / 4_usize) *| 3_usize) +| 2_usize;
+        return ((enc_len / 4_usize).checked_mul(3_usize) orelse usize.MAX) +| 2_usize;
     }
 
     /| Encodes `src` into `dst` in branchless constant time across all four [Base64Variant] modes.
@@ -313,20 +303,16 @@ impl Base64 {
         *,
         variant: Base64Variant = .Standard,
     ): str!Base64Error {
+        let req_len: usize = checked_b64_encoded_len(src.len(), variant) orelse {
+            return .Err(.OutputBufferTooSmall);
+        };
+        if dst.len() < req_len {
+            return .Err(.OutputBufferTooSmall);
+        }
         let url_safe: bool = variant is (.UrlSafe | .UrlSafeUnpadded);
         let padded: bool = variant is (.Standard | .UrlSafe);
         let full_triples: usize = src.len() / 3_usize;
         let rem: usize = src.len() % 3_usize;
-        let tail_len: usize = if rem == 0_usize => 0_usize
-            else if padded => 4_usize
-            else rem +% 1_usize;
-        if full_triples > (usize.MAX -% tail_len) / 4_usize {
-            return .Err(.OutputBufferTooSmall);
-        }
-        let req_len: usize = full_triples *% 4_usize +% tail_len;
-        if dst.len() < req_len {
-            return .Err(.OutputBufferTooSmall);
-        }
 
         var s_idx = 0_usize;
         var d_idx = 0_usize;
@@ -335,50 +321,45 @@ impl Base64 {
             let b0 = read_byte_at(src, s_idx) as u32;
             let b1 = read_byte_at(src, s_idx +% 1_usize) as u32;
             let b2 = read_byte_at(src, s_idx +% 2_usize) as u32;
-            write_byte_at(dst, d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
-            write_byte_at(
-                dst,
+            _ = dst.set(d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
+            _ = dst.set(
                 d_idx +% 1_usize,
                 b64_idx_to_ascii_ct(((b0 & 0x03_u32) << 4_u32) | (b1 >> 4_u32), url_safe),
             );
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 d_idx +% 2_usize,
                 b64_idx_to_ascii_ct(((b1 & 0x0F_u32) << 2_u32) | (b2 >> 6_u32), url_safe),
             );
-            write_byte_at(dst, d_idx +% 3_usize, b64_idx_to_ascii_ct(b2 & 0x3F_u32, url_safe));
+            _ = dst.set(d_idx +% 3_usize, b64_idx_to_ascii_ct(b2 & 0x3F_u32, url_safe));
             s_idx +%= 3_usize;
             d_idx +%= 4_usize;
         }
 
         if rem == 1_usize {
             let b0 = read_byte_at(src, s_idx) as u32;
-            write_byte_at(dst, d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
-            write_byte_at(
-                dst,
+            _ = dst.set(d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
+            _ = dst.set(
                 d_idx +% 1_usize,
                 b64_idx_to_ascii_ct((b0 & 0x03_u32) << 4_u32, url_safe),
             );
             if padded {
-                write_byte_at(dst, d_idx +% 2_usize, b'=');
-                write_byte_at(dst, d_idx +% 3_usize, b'=');
+                _ = dst.set(d_idx +% 2_usize, b'=');
+                _ = dst.set(d_idx +% 3_usize, b'=');
             }
         } else if rem == 2_usize {
             let b0 = read_byte_at(src, s_idx) as u32;
             let b1 = read_byte_at(src, s_idx +% 1_usize) as u32;
-            write_byte_at(dst, d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
-            write_byte_at(
-                dst,
+            _ = dst.set(d_idx, b64_idx_to_ascii_ct(b0 >> 2_u32, url_safe));
+            _ = dst.set(
                 d_idx +% 1_usize,
                 b64_idx_to_ascii_ct(((b0 & 0x03_u32) << 4_u32) | (b1 >> 4_u32), url_safe),
             );
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 d_idx +% 2_usize,
                 b64_idx_to_ascii_ct((b1 & 0x0F_u32) << 2_u32, url_safe),
             );
             if padded {
-                write_byte_at(dst, d_idx +% 3_usize, b'=');
+                _ = dst.set(d_idx +% 3_usize, b'=');
             }
         }
         return .Ok(
@@ -394,11 +375,9 @@ impl Base64 {
         if src.is_empty() {
             return String.new();
         }
-        assert(
-            src.len() / 3_usize <= (usize.MAX -% 4_usize) / 4_usize,
-            "Base64.encode output length overflow",
-        );
-        let req_len: usize = Base64.encoded_len(src.len(), variant: variant);
+        let req_len: usize = checked_b64_encoded_len(src.len(), variant) orelse {
+            return panic("Base64.encode output length overflow");
+        };
         if req_len <= 23_usize {
             var inline_buf: [u8; 24] = [0_u8; 24];
             let view: str = Base64.encode_into(src, &mut inline_buf, variant: variant) catch {
@@ -421,11 +400,9 @@ impl Base64 {
         if src.is_empty() {
             return "";
         }
-        assert(
-            src.len() / 3_usize <= (usize.MAX -% 4_usize) / 4_usize,
-            "Base64.encode_in output length overflow",
-        );
-        let req_len: usize = Base64.encoded_len(src.len(), variant: variant);
+        let req_len: usize = checked_b64_encoded_len(src.len(), variant) orelse {
+            return panic("Base64.encode_in output length overflow");
+        };
         let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed: false);
         return Base64.encode_into(src, dst, variant: variant) catch {
             return panic("Base64.encode_in buffer mismatch");
@@ -500,18 +477,15 @@ impl Base64 {
             let v2: u32 = b64_ascii_to_idx_ct(read_byte_at(raw, r_idx +% 2_usize), url_safe);
             let v3: u32 = b64_ascii_to_idx_ct(read_byte_at(raw, r_idx +% 3_usize), url_safe);
             err_bits |= (v0 | v1 | v2 | v3) >> 6_u32;
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx,
                 (((v0 & 0x3F_u32) << 2_u32) | ((v1 & 0x3F_u32) >> 4_u32)) as% u8,
             );
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx +% 1_usize,
                 (((v1 & 0x0F_u32) << 4_u32) | ((v2 & 0x3F_u32) >> 2_u32)) as% u8,
             );
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx +% 2_usize,
                 (((v2 & 0x03_u32) << 6_u32) | (v3 & 0x3F_u32)) as% u8,
             );
@@ -525,8 +499,7 @@ impl Base64 {
             let v1: u32 = b64_ascii_to_idx_ct(read_byte_at(raw, r_idx +% 1_usize), url_safe);
             err_bits |= (v0 | v1) >> 6_u32;
             non_canonical = v1 & 0x0F_u32;
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx,
                 (((v0 & 0x3F_u32) << 2_u32) | ((v1 & 0x3F_u32) >> 4_u32)) as% u8,
             );
@@ -536,13 +509,11 @@ impl Base64 {
             let v2: u32 = b64_ascii_to_idx_ct(read_byte_at(raw, r_idx +% 2_usize), url_safe);
             err_bits |= (v0 | v1 | v2) >> 6_u32;
             non_canonical = v2 & 0x03_u32;
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx,
                 (((v0 & 0x3F_u32) << 2_u32) | ((v1 & 0x3F_u32) >> 4_u32)) as% u8,
             );
-            write_byte_at(
-                dst,
+            _ = dst.set(
                 w_idx +% 1_usize,
                 (((v1 & 0x0F_u32) << 4_u32) | ((v2 & 0x3F_u32) >> 2_u32)) as% u8,
             );
@@ -590,14 +561,12 @@ impl Base64 {
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[HexError]() == 1_usize and @align_of[HexError]() == 1_usize);
-    @compile_assert(@size_of[Base64Variant]() == 1_usize and @align_of[Base64Variant]() == 1_usize);
-    @compile_assert(@size_of[Base64Error]() == 1_usize and @align_of[Base64Error]() == 1_usize);
-    @compile_assert(Base64.encoded_len(57_usize) == 76_usize);
-    @compile_assert(Base64.encoded_len(1_usize, variant: .UrlSafeUnpadded) == 2_usize);
-    @compile_assert(Base64.max_decoded_len(4_usize) == 5_usize);
-}
+@compile_assert(@size_of[HexError]() == 1_usize and @align_of[HexError]() == 1_usize);
+@compile_assert(@size_of[Base64Variant]() == 1_usize and @align_of[Base64Variant]() == 1_usize);
+@compile_assert(@size_of[Base64Error]() == 1_usize and @align_of[Base64Error]() == 1_usize);
+@compile_assert(Base64.encoded_len(57_usize) == 76_usize);
+@compile_assert(Base64.encoded_len(1_usize, variant: .UrlSafeUnpadded) == 2_usize);
+@compile_assert(Base64.max_decoded_len(4_usize) == 5_usize);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "Hex constant-time full 256-byte sweep, case modes, arena encoding, and error guards" {
@@ -642,9 +611,7 @@ test "Hex constant-time full 256-byte sweep, case modes, arena encoding, and err
     var ch_code = 0_usize;
     while ch_code < 128_usize {
         let b_val = ch_code as% u8;
-        let is_hex_digit: bool = (b_val >= b'0' and b_val <= b'9')
-            or (b_val >= b'a' and b_val <= b'f')
-            or (b_val >= b'A' and b_val <= b'F');
+        let is_hex_digit: bool = b_val.is_ascii_hexdigit();
         let pair_arr: [u8; 2] = [b'0', b_val];
         let pair_str: str = str.from_utf8(&pair_arr) catch "";
         let res = Hex.decode_into(pair_str, &mut single_out);

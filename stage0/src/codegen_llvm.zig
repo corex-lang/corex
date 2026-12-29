@@ -466,6 +466,8 @@ const LlvmModuleEmitter = struct {
     def_to_body: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Map `SymbolIndex.asInt() -> body_idx`.
     sym_to_body: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Pass-1 revision-invariant map resolving backdated Early-Cutoff `impl` / `@derive` method `SymbolIndex` handles in $O(1)$.
+    impl_method_to_body: std.AutoHashMapUnmanaged(symbol_resolver.ImplMethodLookupKey, u32) = .empty,
     /// Optional index of CoreX `main` inside `input.bodies`.
     entry_main_body_idx: ?u32 = null,
 
@@ -597,6 +599,7 @@ const LlvmModuleEmitter = struct {
         self.body_recipes.deinit(self.allocator);
         self.def_to_body.deinit(self.allocator);
         self.sym_to_body.deinit(self.allocator);
+        self.impl_method_to_body.deinit(self.allocator);
         self.ordered_composites.deinit(self.allocator);
         self.composite_set.deinit(self.allocator);
         self.drop_type_list.deinit(self.allocator);
@@ -1221,6 +1224,9 @@ fn resolveBodyIndex(
             const sym_rec = emitter.input.sym_table.getSymbol(sym_idx).*;
             if (!sym_rec.def_id.isNone()) {
                 if (emitter.def_to_body.get(sym_rec.def_id.asInt())) |found_def| return found_def;
+            }
+            if (emitter.input.sym_table.computeImplMethodLookupKey(sym_idx)) |method_key| {
+                if (emitter.impl_method_to_body.get(method_key)) |found_method| return found_method;
             }
         }
     }
@@ -1919,6 +1925,11 @@ fn indexModuleEntities(emitter: *LlvmModuleEmitter) !void {
         }
         if (!body_ptr.symbol_index.isNone()) {
             try emitter.sym_to_body.put(emitter.allocator, body_ptr.symbol_index.asInt(), b_idx);
+            if (emitter.input.sym_table.computeImplMethodLookupKey(body_ptr.symbol_index)) |method_key| {
+                if (!emitter.impl_method_to_body.contains(method_key)) {
+                    try emitter.impl_method_to_body.put(emitter.allocator, method_key, b_idx);
+                }
+            }
         }
 
         const raw_name = emitter.input.interner.get(body_ptr.name);
@@ -8107,8 +8118,15 @@ fn lookupDropBodyIndexForType(emitter: *const LlvmModuleEmitter, drop_ty: TypeId
             fn_name;
         if (!std.mem.eql(u8, base_fn_name, "drop") and
             !std.mem.endsWith(u8, base_fn_name, ".drop")) continue;
-        const raw_param_ty = emitter.input.pool.unwrapUnderlyingType(cand_body.locals.items[1].type_id);
+        const param_decl = cand_body.locals.items[1];
+        const raw_param_ty = emitter.input.pool.unwrapUnderlyingType(param_decl.type_id);
         const param_node = emitter.input.pool.getNode(raw_param_ty);
+        const is_ptr_self = param_decl.mode() == .inout_mode or
+            param_decl.mode() == .set_mode or
+            param_node.tag == .ref_ty or
+            param_node.tag == .mut_ref_ty or
+            param_node.tag == .raw_ptr_ty;
+        if (!is_ptr_self) continue;
         const self_ty = if (param_node.tag == .ref_ty or
             param_node.tag == .mut_ref_ty or
             param_node.tag == .raw_ptr_ty)
@@ -17206,34 +17224,33 @@ fn resolveLlvmAtomicOrderKeyword(ord_val: u64, op_class: AtomicOpClass) ?[]const
     };
 }
 
-/// Maps 5-variant `(succ_ord, fail_ord)` (`0..4`, `ADR-26F`) to the canonical 0..8 LLVM `cmpxchg` ordering pair index.
+/// Maps 5-variant `(succ_ord, fail_ord)` (`0..4`, `ADR-26F`) to the canonical `0..14` LLVM `cmpxchg` ordering pair index.
 fn resolveLlvmCmpxchgPairIndex(succ_ord: u64, fail_ord: u64) ?u8 {
     if (succ_ord > 4 or fail_ord > 4) return null;
-    if (fail_ord == 4) return 8;
-    if (fail_ord == 1 or fail_ord == 3) {
-        if (succ_ord == 4) return 7;
-        if (succ_ord >= 2) return 6;
-        return 5;
-    }
-    return @intCast(switch (succ_ord) {
-        0 => @as(u8, 0),
-        1 => @as(u8, 1),
-        2 => @as(u8, 2),
-        3 => @as(u8, 3),
-        else => @as(u8, 4),
-    });
+    const fail_grp: u8 = switch (fail_ord) {
+        0, 2 => 0,
+        1, 3 => 1,
+        else => 2,
+    };
+    return fail_grp * 5 + @as(u8, @intCast(succ_ord));
 }
 
-/// Canonical `(succ_kw, fail_kw)` table indexed by `resolveLlvmCmpxchgPairIndex` (`0..8`).
-const CMPXCHG_ORDER_PAIRS: [9]struct { succ_kw: []const u8, fail_kw: []const u8 } = .{
+/// Canonical `(succ_kw, fail_kw)` table across all 15 valid LLVM `cmpxchg` `(succ, clamped_fail)` pairs (`0..14`).
+const CMPXCHG_ORDER_PAIRS: [15]struct { succ_kw: []const u8, fail_kw: []const u8 } = .{
     .{ .succ_kw = "monotonic", .fail_kw = "monotonic" },
     .{ .succ_kw = "acquire", .fail_kw = "monotonic" },
     .{ .succ_kw = "release", .fail_kw = "monotonic" },
     .{ .succ_kw = "acq_rel", .fail_kw = "monotonic" },
     .{ .succ_kw = "seq_cst", .fail_kw = "monotonic" },
+    .{ .succ_kw = "monotonic", .fail_kw = "acquire" },
     .{ .succ_kw = "acquire", .fail_kw = "acquire" },
+    .{ .succ_kw = "release", .fail_kw = "acquire" },
     .{ .succ_kw = "acq_rel", .fail_kw = "acquire" },
     .{ .succ_kw = "seq_cst", .fail_kw = "acquire" },
+    .{ .succ_kw = "monotonic", .fail_kw = "seq_cst" },
+    .{ .succ_kw = "acquire", .fail_kw = "seq_cst" },
+    .{ .succ_kw = "release", .fail_kw = "seq_cst" },
+    .{ .succ_kw = "acq_rel", .fail_kw = "seq_cst" },
     .{ .succ_kw = "seq_cst", .fail_kw = "seq_cst" },
 };
 
@@ -18103,7 +18120,16 @@ fn emitIntrinsicOpLlvm(
             try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
         },
 
-        .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg => {
+        .atomic_rmw_add,
+        .atomic_rmw_sub,
+        .atomic_rmw_xchg,
+        .atomic_rmw_and,
+        .atomic_rmw_nand,
+        .atomic_rmw_or,
+        .atomic_rmw_xor,
+        .atomic_rmw_min,
+        .atomic_rmw_max,
+        => {
             if (args.len < 2 or (try isZeroSizedType(emitter, inst.type_id))) {
                 try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
                 return;
@@ -18111,9 +18137,16 @@ fn emitIntrinsicOpLlvm(
             const dst_ty = try unwrapTransparentType(emitter, inst.type_id);
             const lay = try emitter.resolver.resolveType(dst_ty);
             const val_align = @max(lay.alignBytes(), 1);
+            const is_signed_int = if (resolveIntegerInfo(emitter, dst_ty)) |int_info| int_info.is_signed else false;
             const rmw_op = switch (ikind) {
                 .atomic_rmw_add => "add",
                 .atomic_rmw_sub => "sub",
+                .atomic_rmw_and => "and",
+                .atomic_rmw_nand => "nand",
+                .atomic_rmw_or => "or",
+                .atomic_rmw_xor => "xor",
+                .atomic_rmw_min => if (is_signed_int) "min" else "umin",
+                .atomic_rmw_max => if (is_signed_int) "max" else "umax",
                 else => "xchg",
             };
             const maybe_ord = if (args.len >= 3) args[2] else null;
@@ -19998,6 +20031,7 @@ fn emitIntrinsicOpLlvm(
         .dyn_coerce,
         .dyn_call,
         .comptime_str_builder_op,
+        .int_arith_overflow,
         => try emitStd01IntrinsicOpLlvm(emitter, state, body, dst_raw, ikind, inst, args),
     }
     _ = access_grp;
@@ -23697,6 +23731,38 @@ fn emitStd01IntrinsicOpLlvm(
                 );
             }
         },
+        .int_arith_overflow => {
+            if (args.len < 3) {
+                try state.print("  %_v_{d} = icmp eq i8 1, 0\n", .{dst_raw});
+                return;
+            }
+            const op_code = extractConstU64FromMirBody(body, args[0]) orelse 0;
+            const val_ty = try unwrapTransparentType(
+                emitter,
+                body.getInst(MirValueId.fromInt(args[1])).type_id,
+            );
+            const info = resolveIntegerInfo(emitter, val_ty) orelse
+                IntScalarInfo{ .bits = 64, .is_signed = false };
+            const bits = info.bits;
+            const intr_stem = switch (op_code) {
+                0 => if (info.is_signed) "sadd" else "uadd",
+                1 => if (info.is_signed) "ssub" else "usub",
+                else => if (info.is_signed) "smul" else "umul",
+            };
+            const decl = try std.fmt.allocPrint(
+                emitter.allocator,
+                "declare {{ i{d}, i1 }} @llvm.{s}.with.overflow.i{d}(i{d}, i{d})",
+                .{ bits, intr_stem, bits, bits, bits },
+            );
+            defer emitter.allocator.free(decl);
+            try emitter.requireIntrinsicDecl(decl);
+            const tmp_id = state.nextTmp();
+            try state.print(
+                "  %_iaop_{d} = call {{ i{d}, i1 }} @llvm.{s}.with.overflow.i{d}(i{d} %_v_{d}, i{d} %_v_{d})\n" ++
+                    "  %_v_{d} = extractvalue {{ i{d}, i1 }} %_iaop_{d}, 1\n",
+                .{ tmp_id, bits, intr_stem, bits, bits, args[1], bits, args[2], dst_raw, bits, tmp_id },
+            );
+        },
         else => {
             try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
         },
@@ -25644,8 +25710,16 @@ fn isMvsAliasScopedParam(
 ) bool {
     const mode = loc_decl.mode();
     if (mode == .inout_mode or mode == .set_mode) return true;
-    if (p_rec.pass_mode == .indirect_by_ref) return true;
     const unwrapped = emitter.input.pool.unwrapUnderlyingType(loc_decl.type_id);
+    if (!unwrapped.isPrimitiveOrSentinel() and emitter.input.pool.getNode(unwrapped).tag == .mut_ref_ty) {
+        return true;
+    }
+    if (emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table) or
+        emitter.input.pool.pointeeHasInteriorMut(loc_decl.type_id, emitter.input.sym_table))
+    {
+        return false;
+    }
+    if (p_rec.pass_mode == .indirect_by_ref) return true;
     if (unwrapped.isPrimitiveOrSentinel()) return false;
     return switch (emitter.input.pool.getNode(unwrapped).tag) {
         .ref_ty, .mut_ref_ty, .slice_ty, .soa_slice_ty => true,
@@ -26100,7 +26174,9 @@ fn emitMirBody(emitter: *LlvmModuleEmitter, body_idx: u32, body: *const MirBody)
         defer emitter.allocator.free(mem_ty);
         const eff_align = @max(lay.alignBytes(), 8);
         state.local_aligns[loc_i] = eff_align;
-        if (loc_decl.flags().is_static_const_backing) {
+        if (loc_decl.flags().is_static_const_backing and
+            !emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table))
+        {
             const synth_id = emitter.next_synth_id;
             emitter.next_synth_id += 1;
             const global_line = try std.fmt.allocPrint(
@@ -26548,7 +26624,9 @@ fn emitAsyncCoroPollBodyLlvm(emitter: *LlvmModuleEmitter, body_idx: u32, body: *
         const lay = try emitter.resolver.resolveType(loc_decl.type_id);
         state.local_aligns[loc_i] = lay.alignBytes();
         if (is_zst) continue;
-        if (loc_decl.flags().is_static_const_backing) {
+        if (loc_decl.flags().is_static_const_backing and
+            !emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table))
+        {
             const mem_ty = try formatLlvmMemoryType(emitter, loc_decl.type_id);
             defer emitter.allocator.free(mem_ty);
             const eff_align = @max(lay.alignBytes(), 8);
@@ -28399,10 +28477,10 @@ test "test_codegen_llvm_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: core.atomic.MemoryOrder): u32 {
+        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_rmw_add((&raw self.val).cast_mut(), delta, order) };
         \\    }
-        \\    pub fn load(&self, order: core.atomic.MemoryOrder): u32 {
+        \\    pub fn load(&self, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_load(&raw self.val, order) };
         \\    }
         \\}
@@ -28447,7 +28525,7 @@ test "test_codegen_llvm_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    };
         \\    let dyn_fa: FmtArgs = f"k={num:02x},{sk:?}";
         \\    _ = dyn_fa;
-        \\    let formatted: str = render_exec_banner();
+        \\    let formatted: str = comptime render_exec_banner();
         \\    let _written: isize = @sys_write(1, formatted);
         \\    let total: u32 = p0 + p1 + p2 + cur + scratch + (b_lit[0] as u32) + (inv[0] as u32) + sk_tag;
         \\    if total == 162 and loc_score > 200 {
@@ -28557,7 +28635,7 @@ test "test_codegen_llvm_zero_env_own_closure_enum128_and_float_fmt" {
         \\        .Low => 1,
         \\        .High => 2,
         \\    };
-        \\    let rendered: str = render_float_parity(5.0);
+        \\    let rendered: str = comptime render_float_parity(5.0);
         \\    let _wrote: isize = @sys_write(1, rendered);
         \\    if niche_sum == 49 and (cx_res == 35 or cx_res == 10) and m_tag == 2 {
         \\        return 0;
@@ -28852,7 +28930,7 @@ test "test_dr24_codegen_llvm_packed_cap_align_inline_and_transparent_abi" {
         \\@repr(transparent)
         \\pub struct F64Handle {
         \\    pub val: f64,
-        \\    pub marker: (),
+        \\    pub marker: unit,
         \\}
         \\@export
         \\pub extern "C" fn bounce_f64_handle(handle_in: F64Handle): F64Handle {

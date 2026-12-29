@@ -553,6 +553,10 @@ pub const CstNodeKind = enum(u8) {
     use_tree,
     /// Complete `use` declaration item.
     use_item,
+    /// Complete inline `mod Name { … }` sub-module declaration item (`SW-047`).
+    mod_item,
+    /// Top-level `@compile_assert(…);` declaration item (`SW-031`).
+    compile_assert_item,
     /// Constant declaration introducer (`const`).
     const_introducer,
     /// Complete `const` declaration item.
@@ -825,10 +829,12 @@ pub const CstNodeKind = enum(u8) {
     struct_lit_expr,
     /// View block expression.
     view_block_expr,
-    /// Lexical context override expression (`with context.<slot> = expr { … }`).
+    /// Lexical context override or scoped resource expression (`with clause, … { … }`).
     with_expr,
     /// Single `context.<slot> = expr` binding clause inside `with`.
     context_binding,
+    /// Single `[mut] [name [: Type] :=] expr` scoped resource clause inside `with`.
+    with_resource_binding,
     /// Explicit modal type cast expression (`expr as Type`, `expr as% Type`, `expr as| Type`, `expr as? Type`).
     cast_expr,
     /// Expression-position diverging construct (`return`, `break`, `continue`, `for`, `while`).
@@ -884,6 +890,7 @@ pub const CstNodeKind = enum(u8) {
     /// Returns `true` if this CST node represents a declaration item or member that accepts `/|` outer docstrings (`DR-24` §2.2).
     pub fn isDocumentable(self: CstNodeKind) bool {
         return switch (self) {
+            .mod_item,
             .const_item,
             .type_alias_item,
             .struct_item,
@@ -1034,6 +1041,8 @@ pub const AstTag = enum(u8) {
     /// Header `use` import (`main_token = use_tok`, `lhs = Token(mod_alias_tok_or_none)`, `rhs = .NONE`;
     /// `ast_to_cst` maps to `.use_item` wrapping `.use_module_spec` and optional `.use_symbol_tree`).
     use_decl,
+    /// File-local inline module declaration (`main_token = name_tok`, `lhs = Extra(items_start)`, `rhs = Extra(items_len)`).
+    mod_decl,
     /// Compile-time constant declaration (`const`).
     const_decl,
     /// Type alias declaration (`type`).
@@ -1196,7 +1205,7 @@ pub const AstTag = enum(u8) {
     context_expr,
     /// Diverging `unreachable` expression (`main_token = kw_unreachable`, `lhs = .NONE`, `rhs = .NONE`).
     unreachable_expr,
-    /// Lexical `with` block (`main_token = kw_with`, `lhs = extra[count, slot_tok, val, …]`, `rhs = body_block`).
+    /// Lexical `with` block (`main_token = kw_with`, `lhs = extra[count, (flags, tok, ty, val) × count]`, `rhs = body_block`).
     with_expr,
     /// Named call argument `label: expr` (`main_token = label_ident_tok`, `lhs = val_expr`, `rhs = .NONE`).
     named_arg,
@@ -1425,6 +1434,28 @@ pub const ImplDeclView = struct {
     }
 };
 
+/// Discriminant of a `with` header clause (`SE-08` context slot vs. `Phase 11.4g` scoped resource).
+pub const WithClauseKind = enum(u1) {
+    /// Lexical context-slot override (`context.<slot> = expr`).
+    context_slot = 0,
+    /// Scoped RAII / `@linear` resource (`[mut] [name [: Type] :=] expr`).
+    scoped_resource = 1,
+};
+
+/// Bit-packed 32-bit `flags` word stored at `word 0` of each 4-word `AstTag.with_expr` clause entry.
+pub const WithClauseFlags = packed struct(u32) {
+    /// Clause classification (`.context_slot` or `.scoped_resource`).
+    kind: WithClauseKind,
+    /// `true` when prefixed with `mut` (`with mut name := expr`).
+    is_mut: bool = false,
+    /// `true` when an explicit `name :=` or `_ :=` binding is present.
+    has_binding: bool = false,
+    /// `true` when the explicit binding token is `_`.
+    is_wildcard: bool = false,
+    /// Reserved zero padding (`0`).
+    _reserved: u28 = 0,
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
 /// Number of leading `u32` header words (`[trait_node_or_none, target_count]`) in extended `AstTag.impl_decl` payloads.
@@ -1435,6 +1466,8 @@ pub const EXTERN_BLOCK_HEADER_WORDS: usize = 4;
 pub const EXTERN_STATIC_EXTRA_WORDS: usize = 5;
 /// Number of `u32` words (`[name_or_underscore_tok, type_or_width_node, pad_val_node]`) per `bit_field` member.
 pub const BIT_FIELD_MEMBER_EXTRA_WORDS: usize = 3;
+/// Number of `u32` words (`[flags, name_or_slot_tok, type_node, val_node]`) per `AstTag.with_expr` clause.
+pub const WITH_CLAUSE_EXTRA_WORDS: usize = 4;
 
 /// Maximum number of lexical tokens allowed in a single source file (`4,194,304`, `E0104`).
 pub const MAX_TOKENS_PER_FILE: usize = 4 * 1024 * 1024;
@@ -1523,8 +1556,9 @@ comptime {
     std.debug.assert(@backingInt(TokenKind.invalid_token) == 121);
     std.debug.assert(@backingInt(TokenKind.eof) == 122);
     std.debug.assert(@typeInfo(TriviaKind).@"enum".field_names.len == 9);
-    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 158);
-    std.debug.assert(@typeInfo(AstTag).@"enum".field_names.len == 100);
+    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 161);
+    std.debug.assert(@typeInfo(AstTag).@"enum".field_names.len == 101);
+    std.debug.assert(@sizeOf(WithClauseFlags) == 4);
     std.debug.assert(@sizeOf(CastMode) == 1);
     std.debug.assert(@sizeOf(TokenKind) == 1);
     std.debug.assert(@sizeOf(TokenFlags) == 1);
@@ -2143,6 +2177,10 @@ pub fn computeAstNodeExtraEnds(allocator: std.mem.Allocator, ast: *const AstAren
                     const count: usize = ast.extra_data.items[node.lhs.payload];
                     const tuple_end: usize = @as(usize, node.lhs.payload) +| 1 +| count;
                     if (tuple_end < extra_len) has_slice_start[tuple_end] = true;
+                } else if (node.tag == .with_expr) {
+                    const count: usize = ast.extra_data.items[node.lhs.payload];
+                    const with_end: usize = @as(usize, node.lhs.payload) +| 1 +| (count *| WITH_CLAUSE_EXTRA_WORDS);
+                    if (with_end < extra_len) has_slice_start[with_end] = true;
                 }
             }
         } else if (node.rhs.tag == .extra) {
@@ -2181,6 +2219,12 @@ pub fn computeAstNodeExtraEnds(allocator: std.mem.Allocator, ast: *const AstAren
             if (node.tag == .struct_decl and node.rhs.tag == .token and node.lhs.payload < extra_len) {
                 const count: usize = ast.extra_data.items[node.lhs.payload];
                 extra_end_table[node_idx] = @intCast(@min(@as(usize, node.lhs.payload) +| 1 +| count, extra_len));
+            } else if (node.tag == .with_expr and node.lhs.payload < extra_len) {
+                const count: usize = ast.extra_data.items[node.lhs.payload];
+                extra_end_table[node_idx] = @intCast(@min(
+                    @as(usize, node.lhs.payload) +| 1 +| (count *| WITH_CLAUSE_EXTRA_WORDS),
+                    extra_len,
+                ));
             } else {
                 extra_end_table[node_idx] = if (node.lhs.payload < extra_len)
                     end_for_start[node.lhs.payload]

@@ -116,6 +116,8 @@ const CACHE_GITIGNORE_CONTENT: []const u8 = "# Automatically created by CoreX.\n
 const CACHE_TAG_CONTENT: []const u8 =
     "Signature: 8a477f597d28d172789f06886806bc55\n" ++
     "# This file is a cache directory tag created by CoreX.\n";
+/// Number of module-grouped parallel test shards spawned for unfiltered `test` / `test-fast` runs.
+const PARALLEL_TEST_SHARD_COUNT: usize = 26;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -188,7 +190,9 @@ fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
                     &index_by_name,
                     entry.path[0..sep_idx],
                 ) orelse continue;
-                if (std.mem.endsWith(u8, entry.path, ".exe") or std.mem.endsWith(u8, entry.path, ".pdb")) {
+                if ((std.mem.endsWith(u8, entry.path, ".exe") or std.mem.endsWith(u8, entry.path, ".pdb")) and
+                    std.mem.indexOf(u8, entry.path, "gen_llm_guide_deflate") == null)
+                {
                     record.has_linked_binary = true;
                 }
                 if (obj_dir.openFile(io, entry.path, .{ .mode = .read_only })) |opened| {
@@ -212,6 +216,7 @@ fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
     std.mem.sort(CacheObjectDir, entries.items, {}, isEvictedBefore);
     var remaining_dirs = entries.items.len;
     var remaining_bytes = grand_total_bytes;
+    var did_evict_any = false;
     for (entries.items) |victim| {
         if (remaining_dirs <= TARGET_ZIG_CACHE_OBJECT_DIRS and remaining_bytes <= TARGET_ZIG_CACHE_BYTES) {
             break;
@@ -219,6 +224,19 @@ fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
         if (obj_dir.deleteTree(io, victim.name)) |_| {
             remaining_dirs -= 1;
             remaining_bytes -|= victim.total_bytes;
+            did_evict_any = true;
+        } else |_| {}
+    }
+    if (did_evict_any) {
+        if (std.Io.Dir.cwd().openDir(io, ".zig-cache/h", .{ .iterate = true })) |h_val| {
+            var h_dir = h_val;
+            defer h_dir.close(io);
+            var h_it = h_dir.iterate();
+            while (h_it.next(io) catch null) |h_ent| {
+                if (h_ent.kind == .file) {
+                    h_dir.deleteFile(io, h_ent.name) catch {};
+                }
+            }
         } else |_| {}
     }
 }
@@ -227,7 +245,7 @@ fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
 fn parseCommaSeparatedTestFilters(
     allocator: std.mem.Allocator,
     raw_filter_opt: ?[]const u8,
-    include_runner_ref: bool,
+    ref_anchor_opt: ?[]const u8,
 ) []const []const u8 {
     const raw_filter = raw_filter_opt orelse return &.{};
     var list: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -239,8 +257,8 @@ fn parseCommaSeparatedTestFilters(
         }
     }
     if (list.items.len == 0) return &.{};
-    if (include_runner_ref) {
-        list.append(allocator, "test_runner_references_all") catch @panic("OOM");
+    if (ref_anchor_opt) |anchor| {
+        list.append(allocator, anchor) catch @panic("OOM");
     }
     return list.items;
 }
@@ -466,6 +484,25 @@ fn unlockRunningWindowsToolchainBinaries(io: std.Io) void {
     }
 }
 
+/// Attaches either a single surgical `Step.Run` or `PARALLEL_TEST_SHARD_COUNT` parallel shard runs.
+fn attachParallelTestRuns(
+    builder: *std.Build,
+    target_step: *std.Build.Step,
+    test_exe: *std.Build.Step.Compile,
+    is_surgical: bool,
+) void {
+    if (is_surgical) {
+        target_step.dependOn(&builder.addRunArtifact(test_exe).step);
+        return;
+    }
+    var shard_idx: usize = 0;
+    while (shard_idx < PARALLEL_TEST_SHARD_COUNT) : (shard_idx += 1) {
+        const shard_run = builder.addRunArtifact(test_exe);
+        shard_run.addArg(builder.fmt("--shard={d}/{d}", .{ shard_idx, PARALLEL_TEST_SHARD_COUNT }));
+        target_step.dependOn(&shard_run.step);
+    }
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 
 /// Configures the CoreX Stage 0 build graph, artifacts, verification suites, and benchmark steps.
@@ -490,11 +527,15 @@ pub fn build(builder: *std.Build) void {
         "test-file",
         "Optional single test file path (e.g., tests/unit/cli_router_test.zig) for fast surgical runs",
     );
-    const test_filters = parseCommaSeparatedTestFilters(builder.allocator, test_filter_opt, false);
+    const test_filters = parseCommaSeparatedTestFilters(
+        builder.allocator,
+        test_filter_opt,
+        "test_root_module_references_all_phase0_submodules",
+    );
     const ext_test_filters = parseCommaSeparatedTestFilters(
         builder.allocator,
         test_filter_opt,
-        test_file_opt == null,
+        if (test_file_opt == null) "test_runner_references_all" else null,
     );
 
     const build_options = builder.addOptions();
@@ -546,6 +587,16 @@ pub fn build(builder: *std.Build) void {
         test_step.dependOn(&builder.addRunArtifact(root_unit_tests).step);
     }
 
+    const is_surgical_test = test_file_opt != null or test_filter_opt != null;
+    const is_root_inline_test = test_file_opt != null and std.mem.eql(u8, test_file_opt.?, "stage0/src/root.zig");
+    const shard_runner_opt: ?std.Build.Step.Compile.TestRunner = if (is_surgical_test)
+        null
+    else
+        .{
+            .path = builder.path("tests/shard_test_runner.zig"),
+            .mode = .server,
+        };
+
     const external_test_mod = builder.createModule(.{
         .root_source_file = builder.path(test_file_opt orelse "tests/test_runner.zig"),
         .target = target,
@@ -558,10 +609,10 @@ pub fn build(builder: *std.Build) void {
         .name = "corex-test-runner",
         .root_module = external_test_mod,
         .filters = ext_test_filters,
+        .test_runner = shard_runner_opt,
     });
-    test_step.dependOn(&builder.addRunArtifact(external_tests).step);
+    attachParallelTestRuns(builder, test_step, external_tests, is_surgical_test);
 
-    const is_surgical_test = test_file_opt != null or test_filter_opt != null;
     const fast_test_optimize: std.builtin.Optimize = if (optimize == .debug and !is_surgical_test)
         .safe
     else
@@ -577,32 +628,36 @@ pub fn build(builder: *std.Build) void {
         configureCorexRootModule(builder, created_mod, build_options, llm_guide_deflate, llvm_prefix_opt);
         break :blk_fast created_mod;
     };
-    const fast_test_mod = builder.createModule(.{
-        .root_source_file = builder.path(test_file_opt orelse "tests/test_runner_fast.zig"),
-        .target = target,
-        .optimize = fast_test_optimize,
-        .imports = &.{
-            .{ .name = "corex", .module = fast_corex_mod },
-        },
-    });
+    const fast_test_mod = if (is_root_inline_test)
+        corex_mod
+    else
+        builder.createModule(.{
+            .root_source_file = builder.path(test_file_opt orelse "tests/test_runner_fast.zig"),
+            .target = target,
+            .optimize = fast_test_optimize,
+            .imports = &.{
+                .{ .name = "corex", .module = fast_corex_mod },
+            },
+        });
     const fast_tests = builder.addTest(.{
         .name = "corex-test-fast",
         .root_module = fast_test_mod,
-        .filters = ext_test_filters,
+        .filters = if (is_root_inline_test) test_filters else ext_test_filters,
+        .test_runner = shard_runner_opt,
     });
     const test_fast_step = builder.step(
         "test-fast",
         "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 19 heavy fuzzers)",
     );
-    if (test_file_opt == null and test_filter_opt != null) {
+    if (test_file_opt == null) {
         const fast_root_unit_tests = builder.addTest(.{
             .name = "corex-stage0-unit-fast",
-            .root_module = fast_corex_mod,
+            .root_module = corex_mod,
             .filters = test_filters,
         });
         test_fast_step.dependOn(&builder.addRunArtifact(fast_root_unit_tests).step);
     }
-    test_fast_step.dependOn(&builder.addRunArtifact(fast_tests).step);
+    attachParallelTestRuns(builder, test_fast_step, fast_tests, is_surgical_test);
 
     // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`; omit COFF `-fstrip` on Windows):
     const bench_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;

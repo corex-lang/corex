@@ -1418,28 +1418,28 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
             \\use cx/test.assert_eq;
             \\
             \\test "passes_cleanly" {
-            \\    assert_eq(&(2_i32 + 2_i32), &4_i32);
+            \\    assert_eq(2_i32 + 2_i32, 4_i32);
             \\}
             \\
             \\test "telemetry_balance_step1" (data: &[u8]) {
             \\    enable_alloc_telemetry();
             \\    let snap = snapshot_alloc_telemetry();
-            \\    assert_eq(&snap.live_system_blocks, &0_u64);
-            \\    assert_eq(&data.len(), &1_usize);
-            \\    assert_eq(&data[0_usize], &0x2A_u8);
+            \\    assert_eq(snap.live_system_blocks, 0_u64);
+            \\    assert_eq(data.len(), 1_usize);
+            \\    assert_eq(data[0_usize], 0x2A_u8);
             \\}
             \\
             \\test "telemetry_balance_step2" (data: &[u8]) {
             \\    let snap = snapshot_alloc_telemetry();
             \\    disable_alloc_telemetry();
-            \\    assert_eq(&snap.live_system_blocks, &0_u64);
-            \\    assert_eq(&snap.live_arena_slabs, &0_u64);
-            \\    assert_eq(&data[0_usize], &0x2A_u8);
+            \\    assert_eq(snap.live_system_blocks, 0_u64);
+            \\    assert_eq(snap.live_arena_slabs, 0_u64);
+            \\    assert_eq(data[0_usize], 0x2A_u8);
             \\}
             \\
             \\test "rejects_bang_byte" (data: &[u8]) {
             \\    if data.len() == 1_usize and data[0_usize] == 0x21_u8 {
-            \\        assert_eq(&data[0_usize], &0x2A_u8);
+            \\        assert_eq(data[0_usize], 0x2A_u8);
             \\    }
             \\}
             ++ "\n",
@@ -1645,20 +1645,20 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\    let owned = CowStr.Owned(String.from_str("owned-mvs"));
             \\    assert_str_eq("corex-v1", borrowed.as_str());
             \\    assert_str_eq("owned-mvs", owned.as_str());
-            \\    assert_eq(&(7_u8).mix(11_u64), &(7_u32).mix(11_u64));
-            \\    assert_eq(&(7_u16).mix(11_u64), &(7_u32).mix(11_u64));
-            \\    assert_eq(&count_units[SaveError](), &1_u32);
+            \\    assert_eq((7_u8).mix(11_u64), (7_u32).mix(11_u64));
+            \\    assert_eq((7_u16).mix(11_u64), (7_u32).mix(11_u64));
+            \\    assert_eq(count_units[SaveError](), 1_u32);
             \\    let empty_res = save_file(Path("build/tmp_phase114d_diff_backends/unused.bin"), &[]);
-            \\    assert_eq(&(empty_res is .Err(.EmptyPayload)), &true);
+            \\    assert_eq(empty_res is .Err(.EmptyPayload), true);
             \\}
             \\
             \\test "choice_cursor_and_arbitrary_four_tier_parity" {
             \\    let zero_bytes: [u8; 16] = [0_u8; 16];
             \\    var zero_cur = ChoiceCursor.fast(&zero_bytes);
             \\    if SmallPacket.arbitrary(&mut zero_cur) is .Ok(pkt_zero) {
-            \\        assert_eq(&pkt_zero.tag, &0_u8);
-            \\        assert_eq(&pkt_zero.delta, &0_i16);
-            \\        assert_eq(&pkt_zero.ok, &false);
+            \\        assert_eq(pkt_zero.tag, 0_u8);
+            \\        assert_eq(pkt_zero.delta, 0_i16);
+            \\        assert_eq(pkt_zero.ok, false);
             \\    } else {
             \\        unreachable;
             \\    }
@@ -1668,10 +1668,10 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\    var cur_b = ChoiceCursor.fast(&seed_bytes);
             \\    let res_a = SmallPacket.arbitrary(&mut cur_a);
             \\    let res_b = SmallPacket.arbitrary(&mut cur_b);
-            \\    assert_eq(&(res_a == res_b), &true);
+            \\    assert_eq(res_a == res_b, true);
             \\
             \\    let snap = snapshot_alloc_telemetry();
-            \\    assert_eq(&snap.live_system_blocks, &0_u64);
+            \\    assert_eq(snap.live_system_blocks, 0_u64);
             \\}
             ++ "\n",
         });

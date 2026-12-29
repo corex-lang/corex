@@ -152,29 +152,8 @@ struct HeapRepr32 {
     flagged_cap: u32,
 }
 
-/| Active 24-byte [PathBuf] heap/arena/rodata overlay (`HeapRepr64` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-type HeapRepr = HeapRepr64;
-
-/| Active 24-byte [PathBuf] heap/arena/rodata overlay (`HeapRepr32` on `wasm32` targets).
-@cfg(target.ptr_width == 32)
-type HeapRepr = HeapRepr32;
-
-/| Zero-sized 64-bit `HeapRepr` packer (`target.ptr_width == 64`).
-@cfg(target.ptr_width == 64) @derive(Copy)
-struct PtrWidthOps64 {}
-
-/| Zero-sized 32-bit `HeapRepr` packer (`target.ptr_width == 32`).
-@cfg(target.ptr_width == 32) @derive(Copy)
-struct PtrWidthOps32 {}
-
-/| Active pointer-width `HeapRepr` packer (`PtrWidthOps64` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-type ActivePtrOps = PtrWidthOps64;
-
-/| Active pointer-width `HeapRepr` packer (`PtrWidthOps32` on `wasm32` targets).
-@cfg(target.ptr_width == 32)
-type ActivePtrOps = PtrWidthOps32;
+/| Active 24-byte [PathBuf] heap/arena/rodata overlay (`HeapRepr64` on 64-bit targets, `HeapRepr32` on `wasm32`).
+type HeapRepr = if @cfg(target.ptr_width == 64) => HeapRepr64 else HeapRepr32;
 
 // ---------------- Russ Cox Glob & WTF-8 Types -----------------
 /| Syntax errors reported when compiling a glob pattern into [CompiledGlob].
@@ -235,45 +214,21 @@ pub(pkg) enum Wtf8Error: u8 {
 
 // --------------------------------------- CONSTS ----------------------------------------
 // ------------------ Platform Path Separators ------------------
-/| Active target lexical [PathFlavor] (`.Windows` on Windows targets).
-@cfg(target.os == "windows")
-pub(pkg) const ACTIVE_FLAVOR: PathFlavor = PathFlavor.Windows;
-
-/| Active target lexical [PathFlavor] (`.Posix` on Unix and WASI targets).
-@cfg(target.os != "windows")
-pub(pkg) const ACTIVE_FLAVOR: PathFlavor = PathFlavor.Posix;
+/| Active target lexical [PathFlavor] (`.Windows` on Windows targets, `.Posix` on Unix and WASI).
+pub(pkg) const ACTIVE_FLAVOR: PathFlavor = if @cfg(target.os == "windows") => PathFlavor.Windows
+    else PathFlavor.Posix;
 
 /| Native primary path separator character (`'\\'` on Windows, `'/'` on POSIX and WASI).
-@cfg(target.os == "windows")
-pub const MAIN_SEPARATOR: char = '\\';
-
-/| Native primary path separator character (`'/'` on POSIX and WASI, `'\\'` on Windows).
-@cfg(target.os != "windows")
-pub const MAIN_SEPARATOR: char = '/';
+pub const MAIN_SEPARATOR: char = if @cfg(target.os == "windows") => '\\' else '/';
 
 /| Native primary path separator byte (`b'\\'` on Windows, `b'/'` on POSIX and WASI).
-@cfg(target.os == "windows")
-pub const MAIN_SEPARATOR_BYTE: u8 = b'\\';
-
-/| Native primary path separator byte (`b'/'` on POSIX and WASI, `b'\\'` on Windows).
-@cfg(target.os != "windows")
-pub const MAIN_SEPARATOR_BYTE: u8 = b'/';
+pub const MAIN_SEPARATOR_BYTE: u8 = if @cfg(target.os == "windows") => b'\\' else b'/';
 
 /| Native primary path separator string (`"\\"` on Windows, `"/"` on POSIX and WASI).
-@cfg(target.os == "windows")
-pub const MAIN_SEPARATOR_STR: str = "\\";
-
-/| Native primary path separator string (`"/"` on POSIX and WASI, `"\\"` on Windows).
-@cfg(target.os != "windows")
-pub const MAIN_SEPARATOR_STR: str = "/";
+pub const MAIN_SEPARATOR_STR: str = if @cfg(target.os == "windows") => "\\" else "/";
 
 /| Native `PATH` environment search-list delimiter byte (`b';'` on Windows, `b':'` on POSIX and WASI).
-@cfg(target.os == "windows")
-pub const PATH_LIST_SEPARATOR: u8 = b';';
-
-/| Native `PATH` environment search-list delimiter byte (`b':'` on POSIX and WASI, `b';'` on Windows).
-@cfg(target.os != "windows")
-pub const PATH_LIST_SEPARATOR: u8 = b':';
+pub const PATH_LIST_SEPARATOR: u8 = if @cfg(target.os == "windows") => b';' else b':';
 
 // --------------- SSO, Glob & Transcoding Limits ---------------
 /| Bit 7 marker in `PathBuf.raw_bytes[23]` identifying non-inline `HeapRepr`.
@@ -318,77 +273,53 @@ const HEX_UPPER_DIGITS: [u8; 16] = [
     b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
 ];
 
-/| Expected byte size of [Path] (`16 B` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-const EXPECTED_PATH_SIZE: usize = 16_usize;
+/| Expected byte size of [Path] (`16 B` on 64-bit targets, `8 B` on 32-bit targets).
+const EXPECTED_PATH_SIZE: usize = if @cfg(target.ptr_width == 64) => 16_usize else 8_usize;
 
-/| Expected byte size of [Path] (`8 B` on 32-bit targets).
-@cfg(target.ptr_width == 32)
-const EXPECTED_PATH_SIZE: usize = 8_usize;
+/| Expected byte size of [CompiledGlob] (`64 B` on 64-bit targets, `56 B` on 32-bit targets).
+const EXPECTED_GLOB_SIZE: usize = if @cfg(target.ptr_width == 64) => 64_usize else 56_usize;
 
-/| Expected byte size of [CompiledGlob] (`64 B` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-const EXPECTED_GLOB_SIZE: usize = 64_usize;
-
-/| Expected byte size of [CompiledGlob] (`56 B` on 32-bit targets).
-@cfg(target.ptr_width == 32)
-const EXPECTED_GLOB_SIZE: usize = 56_usize;
-
-/| Expected byte alignment of [CompiledGlob] (`8 B` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-const EXPECTED_GLOB_ALIGN: usize = 8_usize;
-
-/| Expected byte alignment of [CompiledGlob] (`4 B` on 32-bit targets).
-@cfg(target.ptr_width == 32)
-const EXPECTED_GLOB_ALIGN: usize = 4_usize;
+/| Expected byte alignment of [CompiledGlob] (`8 B` on 64-bit targets, `4 B` on 32-bit targets).
+const EXPECTED_GLOB_ALIGN: usize = if @cfg(target.ptr_width == 64) => 8_usize else 4_usize;
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ------------------- Pointer & Byte Helpers -------------------
 /| Returns non-null sentinel byte pointer `1` for zero-capacity `HeapRepr` instances.
 fn dangling_u8_ptr(): *mut u8 => (*mut u8).from_addr(1_usize);
 
-@cfg(target.ptr_width == 64)
-impl PtrWidthOps64 {
+/| Target pointer-width `HeapRepr` packer (`64`-bit vs. `32`-bit `wasm32`).
+mod PtrWidthOps {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte 64-bit `HeapRepr64` overlay.
-    fn pack_heap(
-        self,
+    @cfg(target.ptr_width == 64)
+    pub(super) fn pack_heap(
         ptr: *mut u8,
         alloc: AllocatorHandle,
         len: u32,
         flagged_cap: u32,
         /,
-    ): HeapRepr {
-        _ = self;
-        return HeapRepr64 {
-            ptr,
-            alloc,
-            len,
-            flagged_cap,
-        };
-    }
-}
+    ): HeapRepr => HeapRepr64 {
+        ptr,
+        alloc,
+        len,
+        flagged_cap,
+    };
 
-@cfg(target.ptr_width == 32)
-impl PtrWidthOps32 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte `wasm32` `HeapRepr32` overlay (`_pad0 = 0`, `_pad1 = 0`).
-    fn pack_heap(
-        self,
+    @cfg(target.ptr_width == 32)
+    pub(super) fn pack_heap(
         ptr: *mut u8,
         alloc: AllocatorHandle,
         len: u32,
         flagged_cap: u32,
         /,
-    ): HeapRepr {
-        _ = self;
-        return HeapRepr32 {
-            ptr,
-            _pad0: 0_u32,
-            alloc,
-            _pad1: 0_u32,
-            len,
-            flagged_cap,
-        };
-    }
+    ): HeapRepr => HeapRepr32 {
+        ptr,
+        _pad0: 0_u32,
+        alloc,
+        _pad1: 0_u32,
+        len,
+        flagged_cap,
+    };
 }
 
 /| Bounds-checked byte read returning `slice[idx]` when `idx < slice.len()`, or `0` out of bounds.
@@ -400,16 +331,6 @@ fn byte_at(slice: &[u8], idx: usize, /): u8 {
         };
     }
     return 0_u8;
-}
-
-/| Bounds-checked byte write storing `val` at `slice[idx]` when `idx < slice.len()`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_byte_at(slice: &mut [u8], idx: usize, val: u8, /) {
-    if idx < slice.len() {
-        unsafe {
-            slice.as_mut_ptr().add(idx).write(val);
-        }
-    }
 }
 
 /| Bounds-checked sub-slice projection returning `slice[start..end_idx]` when valid, or `b""[0..0]`.
@@ -442,26 +363,6 @@ fn u16_at(slice: &[u16], idx: usize, /): u16 {
     }
     return 0_u16;
 }
-
-/| Bounds-checked `u16` write storing `val` at `slice[idx]` when `idx < slice.len()`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_u16_at(slice: &mut [u16], idx: usize, val: u16, /) {
-    if idx < slice.len() {
-        unsafe {
-            slice.as_mut_ptr().add(idx).write(val);
-        }
-    }
-}
-
-/| Returns `true` if `byte_val` is an ASCII letter (`A..=Z` or `a..=z`).
-fn is_ascii_alpha(byte_val: u8, /): bool {
-    let lower: u8 = byte_val | 0x20_u8;
-    return lower >= b'a' and lower <= b'z';
-}
-
-/| Converts an ASCII letter `byte_val` to uppercase (`a..=z` -> `A..=Z`).
-fn ascii_to_upper(byte_val: u8, /): u8 =>
-    if byte_val >= b'a' and byte_val <= b'z' => byte_val & ~0x20_u8 else byte_val;
 
 /| Returns `true` if `byte_val` is either `/` or `\` under non-verbatim Windows rules.
 fn is_win_sep_byte(byte_val: u8, /): bool => byte_val == b'/' or byte_val == b'\\';
@@ -703,15 +604,13 @@ fn parse_prefix_win32(raw: &[u8], /): (PathPrefix, usize, bool)? {
         and byte_at(raw, 2) == b'?'
         and byte_at(raw, 3) == b'\\' {
         if total >= 6
-            and is_ascii_alpha(byte_at(raw, 4))
+            and byte_at(raw, 4).is_ascii_alphabetic()
             and byte_at(raw, 5) == b':'
             and (total == 6 or byte_at(raw, 6) == b'\\') {
-            return .Some((.VerbatimDisk(ascii_to_upper(byte_at(raw, 4))), 6_usize, true));
+            return .Some((.VerbatimDisk(byte_at(raw, 4).to_ascii_uppercase()), 6_usize, true));
         }
         if total >= 8
-            and (byte_at(raw, 4) | 0x20_u8) == b'u'
-            and (byte_at(raw, 5) | 0x20_u8) == b'n'
-            and (byte_at(raw, 6) | 0x20_u8) == b'c'
+            and subslice_u8(raw, 4, 7).eq_ignore_ascii_case(b"UNC")
             and byte_at(raw, 7) == b'\\' {
             var srv_end: usize = 8;
             while srv_end < total and byte_at(raw, srv_end) != b'\\' {
@@ -774,8 +673,8 @@ fn parse_prefix_win32(raw: &[u8], /): (PathPrefix, usize, bool)? {
     }
 
     // [3] Standard DOS drive prefix (`C:`):
-    if total >= 2 and is_ascii_alpha(byte_at(raw, 0)) and byte_at(raw, 1) == b':' {
-        return .Some((.Disk(ascii_to_upper(byte_at(raw, 0))), 2_usize, false));
+    if total >= 2 and byte_at(raw, 0).is_ascii_alphabetic() and byte_at(raw, 1) == b':' {
+        return .Some((.Disk(byte_at(raw, 0).to_ascii_uppercase()), 2_usize, false));
     }
     return .None;
 }
@@ -1404,7 +1303,7 @@ fn append_clean_rel_segments(
             let is_bare_win_disk: bool = flavor == .Windows
                 and not fold_dots
                 and cur_len == 2
-                and is_ascii_alpha(byte_at(cur_bytes, 0))
+                and byte_at(cur_bytes, 0).is_ascii_alphabetic()
                 and last_byte == b':';
             if not is_bare_win_disk and not is_sep_for_flavor(last_byte, flavor, fold_dots) {
                 out.push_raw_byte(sep_byte);
@@ -2076,9 +1975,9 @@ fn is_dos_reserved_bytes(comp: &[u8], /): bool {
         return false;
     }
 
-    let c0: u8 = ascii_to_upper(byte_at(comp, 0));
-    let c1: u8 = ascii_to_upper(byte_at(comp, 1));
-    let c2: u8 = ascii_to_upper(byte_at(comp, 2));
+    let c0: u8 = byte_at(comp, 0).to_ascii_uppercase();
+    let c1: u8 = byte_at(comp, 1).to_ascii_uppercase();
+    let c2: u8 = byte_at(comp, 2).to_ascii_uppercase();
     if stem_end == 3 {
         return (c0 == b'C' and c1 == b'O' and c2 == b'N')
             or (c0 == b'P' and c1 == b'R' and c2 == b'N')
@@ -2088,8 +1987,7 @@ fn is_dos_reserved_bytes(comp: &[u8], /): bool {
     if stem_end == 4 {
         let is_com_or_lpt: bool = (c0 == b'C' and c1 == b'O' and c2 == b'M')
             or (c0 == b'L' and c1 == b'P' and c2 == b'T');
-        let d_byte: u8 = byte_at(comp, 3);
-        return is_com_or_lpt and d_byte >= b'0' and d_byte <= b'9';
+        return is_com_or_lpt and byte_at(comp, 3).is_ascii_digit();
     }
     if stem_end == 5 {
         // UTF-8 Latin-1 superscripts `¹` (`0xC2 0xB9`), `²` (`0xC2 0xB2`), `³` (`0xC2 0xB3`):
@@ -2103,17 +2001,17 @@ fn is_dos_reserved_bytes(comp: &[u8], /): bool {
         return c0 == b'C'
             and c1 == b'O'
             and c2 == b'N'
-            and ascii_to_upper(byte_at(comp, 3)) == b'I'
-            and ascii_to_upper(byte_at(comp, 4)) == b'N'
+            and byte_at(comp, 3).to_ascii_uppercase() == b'I'
+            and byte_at(comp, 4).to_ascii_uppercase() == b'N'
             and byte_at(comp, 5) == b'$';
     }
     if stem_end == 7 {
         return c0 == b'C'
             and c1 == b'O'
             and c2 == b'N'
-            and ascii_to_upper(byte_at(comp, 3)) == b'O'
-            and ascii_to_upper(byte_at(comp, 4)) == b'U'
-            and ascii_to_upper(byte_at(comp, 5)) == b'T'
+            and byte_at(comp, 3).to_ascii_uppercase() == b'O'
+            and byte_at(comp, 4).to_ascii_uppercase() == b'U'
+            and byte_at(comp, 5).to_ascii_uppercase() == b'T'
             and byte_at(comp, 6) == b'$';
     }
     return false;
@@ -2135,14 +2033,14 @@ pub(pkg) fn is_dos_reserved_wtf16(comp: &[u16], /): bool {
             break;
         }
         if ch16 <= 0x007F_u16 {
-            write_byte_at(&mut ascii_buf, out_len, ch16 as% u8);
+            _ = ascii_buf.set(out_len, ch16 as% u8);
             out_len +%= 1_usize;
         } else if ch16 == 0x00B9_u16 or ch16 == 0x00B2_u16 or ch16 == 0x00B3_u16 {
             if out_len +% 2_usize > 16_usize {
                 return false;
             }
-            write_byte_at(&mut ascii_buf, out_len, 0xC2_u8);
-            write_byte_at(&mut ascii_buf, out_len +% 1_usize, ch16 as% u8);
+            _ = ascii_buf.set(out_len, 0xC2_u8);
+            _ = ascii_buf.set(out_len +% 1_usize, ch16 as% u8);
             out_len +%= 2_usize;
         } else {
             return false;
@@ -2472,7 +2370,7 @@ pub(pkg) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!Wtf
             if out_idx >= dst_cap {
                 return .Err(.BufferTooSmall);
             }
-            write_u16_at(out_u16, out_idx, b0 as u16);
+            _ = out_u16.set(out_idx, b0 as u16);
             out_idx +%= 1;
             prev_was_high_surrogate = false;
             i +%= 1;
@@ -2491,7 +2389,7 @@ pub(pkg) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!Wtf
             if out_idx >= dst_cap {
                 return .Err(.BufferTooSmall);
             }
-            write_u16_at(out_u16, out_idx, cp16);
+            _ = out_u16.set(out_idx, cp16);
             out_idx +%= 1;
             prev_was_high_surrogate = false;
             i +%= 2;
@@ -2518,7 +2416,7 @@ pub(pkg) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!Wtf
             if out_idx >= dst_cap {
                 return .Err(.BufferTooSmall);
             }
-            write_u16_at(out_u16, out_idx, cp16);
+            _ = out_u16.set(out_idx, cp16);
             out_idx +%= 1;
             prev_was_high_surrogate = is_high;
             i +%= 3;
@@ -2543,8 +2441,8 @@ pub(pkg) fn encode_wtf8_to_wtf16(wtf8: &[u8], out_u16: &mut [u16], /): usize!Wtf
                 return .Err(.BufferTooSmall);
             }
             let adj: u32 = cp32 -% 0x1_0000_u32;
-            write_u16_at(out_u16, out_idx, (0xD800_u32 | (adj >> 10_u32)) as% u16);
-            write_u16_at(out_u16, out_idx +% 1, (0xDC00_u32 | (adj & 0x3FF_u32)) as% u16);
+            _ = out_u16.set(out_idx, (0xD800_u32 | (adj >> 10_u32)) as% u16);
+            _ = out_u16.set(out_idx +% 1, (0xDC00_u32 | (adj & 0x3FF_u32)) as% u16);
             out_idx +%= 2;
             prev_was_high_surrogate = false;
             i +%= 4;
@@ -2947,14 +2845,14 @@ fn analyze_and_normalize_glob(
 
         if seg_count > 0 {
             if write_output {
-                write_byte_at(mut_dst, norm_len, b'/');
+                _ = mut_dst.set(norm_len, b'/');
             }
             norm_len +%= 1;
         }
         if write_output {
             var copy_i: usize = 0;
             while copy_i < seg.len() {
-                write_byte_at(mut_dst, norm_len +% copy_i, byte_at(seg, copy_i));
+                _ = mut_dst.set(norm_len +% copy_i, byte_at(seg, copy_i));
                 copy_i +%= 1;
             }
         }
@@ -3209,7 +3107,7 @@ fn is_glob_root_anchor_compatible(
                 or (
                     raw.len() >= 2
                         and byte_at(raw, 1) == b':'
-                        and ((byte_at(raw, 0) | 0x20_u8) -% b'a') < 26_u8
+                        and byte_at(raw, 0).is_ascii_alphabetic()
                 );
         }
     }
@@ -3281,9 +3179,9 @@ impl Path {
     @must_use
     pub(pkg) fn as_bytes(self): &[u8] => self.bytes;
 
-    /| Identity [Path] projection supporting uniform `.as_path()` receiver lowering in `HIR` and `cx/fs`.
-    @must_use
-    pub(pkg) fn as_path(self): Path => self;
+    /| Identity [Path] projection supporting uniform `.as_path()` receiver lowering across `Path | PathBuf`.
+    @no_alloc @no_panic @must_use
+    pub fn as_path(self): Path => self;
 
     /| Views `self` as a valid UTF-8 `str` slice without allocating.
     /|
@@ -3316,18 +3214,6 @@ impl Path {
     /| Returns `true` when `self` contains zero bytes.
     @no_alloc @no_panic @must_use
     pub fn is_empty(self): bool => self.bytes.is_empty();
-
-    /| Returns `true` when `self` resolves independently of the current working directory.
-    @no_alloc @no_panic @must_use
-    pub fn is_absolute(self): bool => is_absolute_with_flavor(self, ACTIVE_FLAVOR);
-
-    /| Returns `true` when `self` is not fully absolute (including `C:rel` and `\rel` on Windows).
-    @no_alloc @no_panic @must_use
-    pub fn is_relative(self): bool => not self.is_absolute();
-
-    /| Returns `true` when `self` includes a root directory (`/` on POSIX, `\` or UNC on Windows).
-    @no_alloc @no_panic @must_use
-    pub fn has_root(self): bool => has_root_with_flavor(self, ACTIVE_FLAVOR);
 
     /| Extracts any Windows drive, UNC, or verbatim prefix (`.None` on POSIX and WASI).
     @no_alloc @no_panic @must_use
@@ -3401,26 +3287,6 @@ impl Path {
         return SuffixesIter { rem: bytes_to_str_opt(all_suf_b) orelse "" };
     }
 
-    /| Returns `true` when `base` is a whole-component prefix of `self`.
-    @no_alloc @no_panic @must_use
-    pub fn is_relative_to(self, base: Path, /): bool =>
-        starts_with_with_flavor(self, base, ACTIVE_FLAVOR);
-
-    /| Returns `true` when `child` matches the trailing whole components of `self`.
-    @no_alloc @no_panic @must_use
-    pub fn ends_with_path(self, child: Path, /): bool =>
-        ends_with_with_flavor(self, child, ACTIVE_FLAVOR);
-
-    /| Computes `self` relative to `base` (`walk_up: false` strips prefix; `walk_up: true` emits `..` hops).
-    /|
-    /| : base: Anchor path against which `self` is relativized.
-    /| : walk_up: When `true`, climbs shared ancestors with `..` (`.None` across distinct roots or drives).
-    /| => Relativized [PathBuf].
-    /| ? `self` is not under `base` (when `walk_up` is `false`) or roots/drives cannot be bridged.
-    @must_use
-    pub fn relative_to(self, base: Path, /, *, walk_up: bool = false): PathBuf? =>
-        relative_to_with_flavor(self, base, walk_up, ACTIVE_FLAVOR);
-
     /| Arena-backed counterpart to [Path.relative_to].
     /|
     /| : arena: Destination bump arena receiving the relativized path bytes.
@@ -3446,25 +3312,10 @@ impl Path {
         return .Some(copy_bytes_to_arena_path(arena, rel_buf.as_bytes()));
     }
 
-    /| Joins `rhs` onto `self` using cross-OS algebraic rules (backing `lhs / rhs` via sealed compiler seam).
-    @must_use
-    pub fn join[S: str | Path | &PathBuf](self, rhs: S, /): PathBuf =>
-        join_path(self, Path(rhs.as_bytes()));
-
     /| Joins `segments` onto `self` directly inside `arena` with zero general-heap traffic.
     @must_use
     pub fn join_in(self, arena: &mut Arena, segments: &[Path], /): Path =>
         join_in_with_flavor(arena, self, segments, ACTIVE_FLAVOR);
-
-    /| Joins untrusted `subpath` strictly beneath `self`, rejecting roots, drives, DOS devices, and `..` escapes.
-    /|
-    /| : S: Untrusted input path slice type (`str` or [Path]).
-    /| : subpath: Untrusted relative path from network, archive, or user input (`CWE-22` guard).
-    /| => Lexically normalized [PathBuf] guaranteed to stay within `self`.
-    /| ? `subpath` is rooted, prefixed, contains `NUL`/illegal bytes, names a DOS device, or climbs above `self` via `..`.
-    @must_use
-    pub fn join_beneath[S: str | Path](self, subpath: S, /): PathBuf? =>
-        join_beneath_with_flavor(self, Path { bytes: subpath.as_bytes() }, ACTIVE_FLAVOR);
 
     /| Arena-backed counterpart to [Path.join_beneath].
     @must_use
@@ -3477,29 +3328,86 @@ impl Path {
         return .Some(copy_bytes_to_arena_path(arena, jailed_buf.as_bytes()));
     }
 
+    /| Arena-backed counterpart to [Path.normalize_lexical].
+    @must_use
+    pub fn normalize_lexical_in(self, arena: &mut Arena, /): Path =>
+        normalize_lexical_in_with_flavor(arena, self, ACTIVE_FLAVOR);
+}
+
+// ----------- Shared Path | PathBuf Pure Transforms ------------
+impl Path | PathBuf {
+    /| Returns `true` when `self` resolves independently of the current working directory.
+    @no_alloc @no_panic @must_use
+    pub fn is_absolute(&self): bool => is_absolute_with_flavor(self.as_path(), ACTIVE_FLAVOR);
+
+    /| Returns `true` when `self` is not fully absolute (including `C:rel` and `\rel` on Windows).
+    @no_alloc @no_panic @must_use
+    pub fn is_relative(&self): bool => not self.is_absolute();
+
+    /| Returns `true` when `self` includes a root directory (`/` on POSIX, `\` or UNC on Windows).
+    @no_alloc @no_panic @must_use
+    pub fn has_root(&self): bool => has_root_with_flavor(self.as_path(), ACTIVE_FLAVOR);
+
+    /| Returns `true` when `base` is a whole-component prefix of `self`.
+    @no_alloc @no_panic @must_use
+    pub fn is_relative_to(&self, base: Path, /): bool =>
+        starts_with_with_flavor(self.as_path(), base, ACTIVE_FLAVOR);
+
+    /| Returns `true` when `child` matches the trailing whole components of `self`.
+    @no_alloc @no_panic @must_use
+    pub fn ends_with_path(&self, child: Path, /): bool =>
+        ends_with_with_flavor(self.as_path(), child, ACTIVE_FLAVOR);
+
+    /| Computes `self` relative to `base` (`walk_up: false` strips prefix; `walk_up: true` emits `..` hops).
+    /|
+    /| : base: Anchor path against which `self` is relativized.
+    /| : walk_up: When `true`, climbs shared ancestors with `..` (`.None` across distinct roots or drives).
+    /| => Relativized [PathBuf].
+    /| ? `self` is not under `base` (when `walk_up` is `false`) or roots/drives cannot be bridged.
+    @must_use
+    pub fn relative_to(&self, base: Path, /, *, walk_up: bool = false): PathBuf? =>
+        relative_to_with_flavor(self.as_path(), base, walk_up, ACTIVE_FLAVOR);
+
+    /| Joins `rhs` onto `self` using cross-OS algebraic rules (backing `lhs / rhs` via sealed compiler seam).
+    @must_use
+    pub fn join[S: str | Path | &PathBuf](&self, rhs: S, /): PathBuf =>
+        join_path(self.as_path(), Path(rhs.as_bytes()));
+
+    /| Joins untrusted `subpath` strictly beneath `self`, rejecting roots, drives, DOS devices, and `..` escapes.
+    /|
+    /| : S: Untrusted input path slice type (`str` or [Path]).
+    /| : subpath: Untrusted relative path from network, archive, or user input (`CWE-22` guard).
+    /| => Lexically normalized [PathBuf] guaranteed to stay within `self`.
+    /| ? `subpath` is rooted, prefixed, contains `NUL`/illegal bytes, names a DOS device, or climbs above `self` via `..`.
+    @must_use
+    pub fn join_beneath[S: str | Path](&self, subpath: S, /): PathBuf? =>
+        join_beneath_with_flavor(self.as_path(), Path { bytes: subpath.as_bytes() }, ACTIVE_FLAVOR);
+
     /| Returns a copy of `self` with its final filename replaced by `new_name`.
     @must_use
-    pub fn with_name(self, new_name: str, /): PathBuf {
-        let base_dir: Path = if self.name_bytes().is_empty() => self
-            else (self.parent() orelse Path { bytes: empty_u8_slice() });
+    pub fn with_name(&self, new_name: str, /): PathBuf {
+        let view: Path = self.as_path();
+        let base_dir: Path = if view.name_bytes().is_empty() => view
+            else (view.parent() orelse Path { bytes: empty_u8_slice() });
         return join_with_flavor(base_dir, Path(new_name), ACTIVE_FLAVOR);
     }
 
     /| Returns a copy of `self` keeping its final suffix while replacing `stem` with `new_stem`.
     @must_use
-    pub fn with_stem(self, new_stem: str, /): PathBuf =>
-        with_stem_with_flavor(self, new_stem, ACTIVE_FLAVOR);
+    pub fn with_stem(&self, new_stem: str, /): PathBuf =>
+        with_stem_with_flavor(self.as_path(), new_stem, ACTIVE_FLAVOR);
 
     /| Returns a copy of `self` with its final suffix replaced (`".o"` or `"o"` -> `".o"`; `""` removes suffix).
     @must_use
-    pub fn with_suffix(self, new_suffix: str, /): PathBuf =>
-        with_suffix_with_flavor(self, new_suffix, ACTIVE_FLAVOR);
+    pub fn with_suffix(&self, new_suffix: str, /): PathBuf =>
+        with_suffix_with_flavor(self.as_path(), new_suffix, ACTIVE_FLAVOR);
 
     /| Appends an additional suffix without removing the existing suffix (`"corex.lock"` -> `"corex.lock.tmp"`).
     @must_use
-    pub fn with_added_suffix(self, extra_suffix: str, /): PathBuf {
-        let cur_name: &[u8] = self.name_bytes();
-        let trimmed: &[u8] = trim_trailing_non_root_seps(self.bytes, ACTIVE_FLAVOR);
+    pub fn with_added_suffix(&self, extra_suffix: str, /): PathBuf {
+        let view: Path = self.as_path();
+        let cur_name: &[u8] = view.name_bytes();
+        let trimmed: &[u8] = trim_trailing_non_root_seps(view.bytes, ACTIVE_FLAVOR);
         if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") or extra_suffix.is_empty() {
             return path_buf_from_slice(trimmed);
         }
@@ -3521,13 +3429,8 @@ impl Path {
 
     /| Collapses redundant separators, `.`, and non-escaping `..` lexically (`0` OS syscalls, `PURE`).
     @must_use
-    pub fn normalize_lexical(self): PathBuf =>
-        normalize_lexical_with_flavor(self, ACTIVE_FLAVOR);
-
-    /| Arena-backed counterpart to [Path.normalize_lexical].
-    @must_use
-    pub fn normalize_lexical_in(self, arena: &mut Arena, /): Path =>
-        normalize_lexical_in_with_flavor(arena, self, ACTIVE_FLAVOR);
+    pub fn normalize_lexical(&self): PathBuf =>
+        normalize_lexical_with_flavor(self.as_path(), ACTIVE_FLAVOR);
 
     /| Matches `self` against `pattern` (`*`, `?`, `[!a-z]`, whole-segment `**`) in guaranteed `O(|P| + |S|)` time.
     /|
@@ -3535,7 +3438,8 @@ impl Path {
     /| : ignore_ascii_case: Enables ASCII case-insensitive matching when `true`.
     /| => `true` if the entire path matches `pattern` (`false` if `pattern` is malformed).
     @no_alloc @no_panic @must_use
-    pub fn matches_glob(self, pattern: str, /, *, ignore_ascii_case: bool = false): bool {
+    pub fn matches_glob(&self, pattern: str, /, *, ignore_ascii_case: bool = false): bool {
+        let view: Path = self.as_path();
         let pat_bytes: &[u8] = pattern.as_bytes();
         var dummy_buf: [u8; 0] = [];
         let meta: GlobCompileMeta = match analyze_and_normalize_glob(
@@ -3546,19 +3450,20 @@ impl Path {
             .Ok(compiled_meta) => compiled_meta,
             .Err(_) => return false,
         };
-        if not is_glob_root_anchor_compatible(meta.is_rooted, meta.first_globstar_seg, self) {
+        if not is_glob_root_anchor_compatible(meta.is_rooted, meta.first_globstar_seg, view) {
             return false;
         }
-        return matches_path_glob_cursors(pat_bytes, self.bytes, ignore_ascii_case);
+        return matches_path_glob_cursors(pat_bytes, view.bytes, ignore_ascii_case);
     }
 
     /| Returns `true` if any non-verbatim normal component of `self` carries a Windows DOS reserved stem (`CON`, `NUL`, `COM1..³`, etc.).
     @no_alloc @no_panic @must_use
-    pub fn has_dos_reserved_stem(self): bool {
-        if parse_prefix_win32(self.bytes) is .Some((_, _, is_verb)) and is_verb {
+    pub fn has_dos_reserved_stem(&self): bool {
+        let view: Path = self.as_path();
+        if parse_prefix_win32(view.bytes) is .Some((_, _, is_verb)) and is_verb {
             return false;
         }
-        var comps: ComponentsIter = components_with_flavor(self, .Windows);
+        var comps: ComponentsIter = components_with_flavor(view, .Windows);
         while comps.next() is .Some(comp) {
             if comp is .Normal(seg) and is_dos_reserved_bytes(seg) {
                 return true;
@@ -3567,14 +3472,15 @@ impl Path {
         return false;
     }
 
-    /| Promotes borrowed `self` into an owned `24 B` inline-SSO [PathBuf] (`0` heap allocs when `self.len() <= 23`).
+    /| Promotes `self` into an owned `24 B` inline-SSO [PathBuf] (`0` heap allocs when `self.len() <= 23`).
     @must_use
-    pub fn to_path_buf(self): PathBuf => path_buf_from_slice(self.bytes);
+    pub fn to_path_buf(&self): PathBuf => path_buf_from_slice(self.as_path().bytes);
 
     /| Copies `self` into a [PathBuf] backed by `arena` (`0`-instruction drop on scope exit).
     @std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
-    pub fn to_path_buf_in(self, arena: &mut Arena, /): PathBuf {
-        let init_len: usize = self.bytes.len();
+    pub fn to_path_buf_in(&self, arena: &mut Arena, /): PathBuf {
+        let view: Path = self.as_path();
+        let init_len: usize = view.bytes.len();
         if init_len > (PATH_CAP_MASK_U32 as usize) {
             panic("Path.to_path_buf_in length exceeds 2 GiB PathBuf max");
         }
@@ -3585,14 +3491,14 @@ impl Path {
         };
         if init_len > 0 {
             unsafe {
-                @memcpy(raw_buf as *mut opaque, self.bytes.as_ptr() as *opaque, init_len);
+                @memcpy(raw_buf as *mut opaque, view.bytes.as_ptr() as *opaque, init_len);
             }
         }
         var out = PathBuf { raw_bytes: [0_u8; 24] };
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     raw_buf,
                     handle,
                     init_len as% u32,
@@ -3630,7 +3536,7 @@ impl PathBuf {
             unsafe {
                 @ptr_write(
                     (&raw mut static_out.raw_bytes).cast[HeapRepr](),
-                    (ActivePtrOps {}).pack_heap(
+                    PtrWidthOps.pack_heap(
                         static_bytes.as_ptr().cast_mut(),
                         AllocatorHandle { raw_tagged_ptr: 2_usize },
                         static_bytes.len() as% u32,
@@ -3649,7 +3555,7 @@ impl PathBuf {
             unsafe {
                 @ptr_write(
                     (&raw mut arena_empty.raw_bytes).cast[HeapRepr](),
-                    (ActivePtrOps {}).pack_heap(
+                    PtrWidthOps.pack_heap(
                         dangling_u8_ptr(),
                         alloc,
                         0_u32,
@@ -3674,7 +3580,7 @@ impl PathBuf {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     ptr,
                     alloc,
                     len as% u32,
@@ -3703,7 +3609,7 @@ impl PathBuf {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     init_ptr,
                     handle,
                     0_u32,
@@ -3731,7 +3637,7 @@ impl PathBuf {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     ptr,
                     target_alloc,
                     0_u32,
@@ -3767,7 +3673,7 @@ impl PathBuf {
             unsafe {
                 @ptr_write(
                     (&raw mut self.raw_bytes).cast[HeapRepr](),
-                    (ActivePtrOps {}).pack_heap(
+                    PtrWidthOps.pack_heap(
                         new_ptr,
                         target_alloc,
                         cur_len as% u32,
@@ -3812,7 +3718,7 @@ impl PathBuf {
         unsafe {
             @ptr_write(
                 (&raw mut self.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     new_ptr,
                     target_alloc,
                     heap.len,
@@ -3852,6 +3758,93 @@ impl PathBuf {
     /| Views `self` as a UTF-8 `str` slice when valid.
     @no_alloc @no_panic @must_use
     pub fn as_str(&self): str? => bytes_to_str_opt(self.as_os_bytes());
+
+    /| Converts `self` to valid UTF-8 inside `arena`, replacing ill-formed bytes with `U+FFFD`.
+    @must_use
+    pub fn to_str_lossy_in(&self, arena: &mut Arena, /): str =>
+        self.as_path().to_str_lossy_in(arena);
+
+    /| Converts separators to POSIX `/` inside `arena` (`0`-alloc borrow on POSIX and WASI).
+    @must_use
+    pub fn to_posix_in(&self, arena: &mut Arena, /): str? => self.as_path().to_posix_in(arena);
+
+    /| Extracts any Windows drive, UNC, or verbatim prefix (`.None` on POSIX and WASI).
+    @no_alloc @no_panic @must_use
+    pub fn prefix(&self): PathPrefix? => self.as_path().prefix();
+
+    /| Returns the parent directory slice borrowing `self` without allocating.
+    @no_alloc @no_panic @must_use
+    pub fn parent(&self): Path? => self.as_path().parent();
+
+    /| Returns a zero-allocation iterator yielding `self.as_path()` followed by its successive parents.
+    @no_alloc @no_panic @must_use
+    pub fn ancestors(&self): AncestorsIter => self.as_path().ancestors();
+
+    /| Returns a double-ended zero-allocation iterator over structured [Component] items in `self`.
+    @no_alloc @no_panic @must_use
+    pub fn components(&self): ComponentsIter => self.as_path().components();
+
+    /| Returns the final non-root filename component bytes borrowing `self`.
+    @no_alloc @no_panic @must_use
+    pub fn name_bytes(&self): &[u8] => self.as_path().name_bytes();
+
+    /| Returns the final non-root filename component when valid UTF-8.
+    @no_alloc @no_panic @must_use
+    pub fn name(&self): str? => self.as_path().name();
+
+    /| Returns the filename without its final suffix borrowing `self`.
+    @no_alloc @no_panic @must_use
+    pub fn stem_bytes(&self): &[u8] => self.as_path().stem_bytes();
+
+    /| Returns [PathBuf.stem_bytes] when valid UTF-8.
+    @no_alloc @no_panic @must_use
+    pub fn stem(&self): str? => self.as_path().stem();
+
+    /| Returns the filename before its first non-leading dot borrowing `self`.
+    @no_alloc @no_panic @must_use
+    pub fn stem_prefix_bytes(&self): &[u8] => self.as_path().stem_prefix_bytes();
+
+    /| Returns [PathBuf.stem_prefix_bytes] when valid UTF-8.
+    @no_alloc @no_panic @must_use
+    pub fn stem_prefix(&self): str? => self.as_path().stem_prefix();
+
+    /| Returns the final leading-dot file suffix bytes borrowing `self`.
+    @no_alloc @no_panic @must_use
+    pub fn suffix_bytes(&self): &[u8] => self.as_path().suffix_bytes();
+
+    /| Returns the final leading-dot UTF-8 file suffix (`""` if none, dotfile, or non-UTF-8).
+    @no_alloc @no_panic @must_use
+    pub fn suffix(&self): str => self.as_path().suffix();
+
+    /| Returns a zero-allocation iterator over all leading-dot UTF-8 suffixes borrowing `self`.
+    @no_alloc @no_panic @must_use
+    pub fn suffixes(&self): SuffixesIter => self.as_path().suffixes();
+
+    /| Arena-backed counterpart to [Path.relative_to].
+    @must_use
+    pub fn relative_to_in(
+        &self,
+        arena: &mut Arena,
+        base: Path,
+        /,
+        *,
+        walk_up: bool = false,
+    ): Path? => self.as_path().relative_to_in(arena, base, walk_up: walk_up);
+
+    /| Joins `segments` onto `self` directly inside `arena` with zero general-heap traffic.
+    @must_use
+    pub fn join_in(&self, arena: &mut Arena, segments: &[Path], /): Path =>
+        self.as_path().join_in(arena, segments);
+
+    /| Arena-backed counterpart to [Path.join_beneath].
+    @must_use
+    pub fn join_beneath_in[S: str | Path](&self, arena: &mut Arena, subpath: S, /): Path? =>
+        self.as_path().join_beneath_in(arena, subpath);
+
+    /| Arena-backed counterpart to [Path.normalize_lexical].
+    @must_use
+    pub fn normalize_lexical_in(&self, arena: &mut Arena, /): Path =>
+        self.as_path().normalize_lexical_in(arena);
 
     /| Returns the initialized path byte length of `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @must_use
@@ -4327,7 +4320,8 @@ impl SuffixesIter {
     /| Yields the next leading-dot UTF-8 suffix (`".tar"`, `".zst"`), or `.None` when exhausted.
     @no_alloc @no_panic
     pub fn next(&mut self): str? {
-        let raw: &[u8] = self.rem.as_bytes();
+        let cur_rem: str = self.rem;
+        let raw: &[u8] = cur_rem.as_bytes();
         let total: usize = raw.len();
         var start: usize = 0;
         while start < total {
@@ -4344,8 +4338,8 @@ impl SuffixesIter {
             while end_idx < total and byte_at(raw, end_idx) != b'.' {
                 end_idx +%= 1;
             }
-            self.rem = unchecked_utf8_str(subslice_u8(raw, end_idx, total));
-            return .Some(unchecked_utf8_str(subslice_u8(raw, start, end_idx)));
+            self.rem = cur_rem.get_range(end_idx, total) orelse "";
+            return cur_rem.get_range(start, end_idx);
         }
         self.rem = "";
         return .None;
@@ -4613,16 +4607,14 @@ impl Debug for PathBuf {
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[PathBuf]() == 24_usize, "PathBuf must be 24 B");
-    @compile_assert(@size_of[PathBuf?]() == 24_usize, "PathBuf? must be 24 B via 0x7F niche");
-    @compile_assert(@align_of[PathBuf]() == 8_usize, "PathBuf must be 8-byte aligned");
-    @compile_assert(@size_of[GlobError]() == 1_usize, "GlobError must be 1 B");
-    @compile_assert(@size_of[Path]() == EXPECTED_PATH_SIZE, "Path size mismatch");
-    @compile_assert(@size_of[Path?]() == EXPECTED_PATH_SIZE, "Path? niche size mismatch");
-    @compile_assert(@size_of[CompiledGlob]() == EXPECTED_GLOB_SIZE, "CompiledGlob size mismatch");
-    @compile_assert(@align_of[CompiledGlob]() == EXPECTED_GLOB_ALIGN, "CompiledGlob align mismatch");
-}
+@compile_assert(@size_of[PathBuf]() == 24_usize, "PathBuf must be 24 B");
+@compile_assert(@size_of[PathBuf?]() == 24_usize, "PathBuf? must be 24 B via 0x7F niche");
+@compile_assert(@align_of[PathBuf]() == 8_usize, "PathBuf must be 8-byte aligned");
+@compile_assert(@size_of[GlobError]() == 1_usize, "GlobError must be 1 B");
+@compile_assert(@size_of[Path]() == EXPECTED_PATH_SIZE, "Path size mismatch");
+@compile_assert(@size_of[Path?]() == EXPECTED_PATH_SIZE, "Path? niche size mismatch");
+@compile_assert(@size_of[CompiledGlob]() == EXPECTED_GLOB_SIZE, "CompiledGlob size mismatch");
+@compile_assert(@align_of[CompiledGlob]() == EXPECTED_GLOB_ALIGN, "CompiledGlob align mismatch");
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Helper wrapping raw un-trimmed bytes as a `Path` view under explicit `flavor` for cross-OS algebraic join tests.
@@ -4643,19 +4635,19 @@ test "PathBuf 24 B SSO niche, / and /= seam joining, and self-aliasing push safe
     let joined: PathBuf = Path("src") / "mir" / "sast.cx";
     assert(joined.len() <= PathBuf.INLINE_CAP);
     assert(joined.capacity() == PathBuf.INLINE_CAP);
-    assert(joined.as_path().name() == .Some("sast.cx"));
+    assert(joined.name() == .Some("sast.cx"));
 
     var acc = PathBuf.from("compiler");
     acc /= "types";
     acc /= Path("layout.cx");
-    assert(acc.as_path().ends_with_path((Path("types") / "layout.cx").as_path()));
+    assert(acc.ends_with_path((Path("types") / "layout.cx").as_path()));
 
     let base_keep = PathBuf.from("stdlib");
     let left_branch: PathBuf = base_keep / "cx" / "path.cx";
     let right_branch: PathBuf = base_keep / "cx" / "fs.cx";
     assert(base_keep.as_str() == .Some("stdlib"));
-    assert(left_branch.as_path().name() == .Some("path.cx"));
-    assert(right_branch.as_path().name() == .Some("fs.cx"));
+    assert(left_branch.name() == .Some("path.cx"));
+    assert(right_branch.name() == .Some("fs.cx"));
 
     // [2] Self-aliasing `push_with_flavor` (`unsafe` raw-slice alias across inline -> heap transition):
     var self_buf = PathBuf.from("alpha_beta_1234");
@@ -4963,7 +4955,7 @@ test "lexical dissection matrix, suffix mutations, join_in, and relative_to(walk
     assert(Path("..").parent() == .Some(Path("")));
 
     // [4] `with_name`, `with_stem`, `with_suffix`, `with_added_suffix`, and `join_in`:
-    assert(p_mod.with_name("borrow.cx").as_path().name() == .Some("borrow.cx"));
+    assert(p_mod.with_name("borrow.cx").name() == .Some("borrow.cx"));
     assert(p_arch.with_stem("bundle").as_str() == .Some("bundle.zst"));
     assert(Path("sast.cx").with_suffix(".o").as_str() == .Some("sast.o"));
     assert(Path("sast.cx").with_suffix("o").as_str() == .Some("sast.o"));
@@ -5159,4 +5151,28 @@ test "Russ Cox two-level linear-time glob, >70-deep paths, UTF-8 classes, and su
     assert(not Path("/src/a.cx").matches_glob("src/*.cx"));
     assert(Path("src/a.cx").matches_glob("**/*.cx"));
     assert(Path("/abs/src/a.cx").matches_glob("**/*.cx"));
+
+    // [7] `PathBuf` direct pure-transform & view parity (`impl Path | PathBuf` + `PathBuf` forwarders):
+    let pb_item: PathBuf = Path("stdlib") / "cx" / "archive.tar.zst";
+    assert(pb_item.is_relative());
+    assert(not pb_item.is_absolute());
+    assert(not pb_item.has_root());
+    assert(pb_item.is_relative_to(Path("stdlib")));
+    assert(pb_item.ends_with_path(Path("archive.tar.zst")));
+    assert(pb_item.name() == .Some("archive.tar.zst"));
+    assert(pb_item.stem() == .Some("archive.tar"));
+    assert(pb_item.stem_prefix() == .Some("archive"));
+    assert(pb_item.suffix() == ".zst");
+    let expected_parent: PathBuf = Path("stdlib") / "cx";
+    assert(pb_item.parent() == .Some(expected_parent.as_path()));
+    assert(pb_item.with_stem("bundle").name() == .Some("bundle.zst"));
+    assert(pb_item.with_suffix(".cx").suffix() == ".cx");
+    assert(pb_item.with_added_suffix(".bak").suffix() == ".bak");
+    assert(pb_item.join("sub").name() == .Some("sub"));
+    assert(pb_item.join_beneath("inner/mod.cx") is .Some(_));
+    assert(pb_item.matches_glob("stdlib/**/*.zst"));
+    assert(not pb_item.has_dos_reserved_stem());
+    assert(pb_item.normalize_lexical() == pb_item);
+    assert(pb_item.to_posix_in(&mut arena) == .Some("stdlib/cx/archive.tar.zst"));
+    assert(pb_item.to_str_lossy_in(&mut arena) == (pb_item.as_str() orelse ""));
 }

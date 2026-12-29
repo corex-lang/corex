@@ -2231,10 +2231,10 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
     try std.testing.expect(hasCstKind(&cst, .bit_field_subwidth_type));
     try std.testing.expect(hasCstKind(&cst, .tuple_struct_field));
 
-    // Verify locked `Phase 11.4c` arena & catalog invariants and `AstArena` helpers:
+    // Verify locked `Phase 11.4g` arena & catalog invariants and `AstArena` helpers:
     try std.testing.expectEqual(@as(usize, 123), @typeInfo(TokenKind).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(usize, 158), @typeInfo(CstNodeKind).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(usize, 100), @typeInfo(AstTag).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 161), @typeInfo(CstNodeKind).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 101), @typeInfo(AstTag).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(syntax.AstNode));
     try std.testing.expectEqual(@as(usize, 247), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 64), corex.diagnostic.RuleId.COUNT);
@@ -2247,7 +2247,7 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
         const nid = NodeIndex.fromInt(@intCast(node_i));
         const node = ast.getNode(nid);
         if (node.tag == .cast_expr) {
-            saw_modes[@intFromEnum(ast.getCastMode(&tok_buf, nid))] = true;
+            saw_modes[@backingInt(ast.getCastMode(&tok_buf, nid))] = true;
             try std.testing.expectEqual(TokenKind.kw_as, tok_buf.getToken(ast.getCastAsToken(&tok_buf, nid)).kind);
         } else if (node.tag == .struct_decl) {
             if (ast.isTupleStructDecl(nid)) saw_tuple_struct_decl = true;

@@ -311,10 +311,6 @@ pub struct BgStyles {}
 @derive(Copy, Equatable, Clone, Debug)
 pub struct S {}
 
-/| Zero-sized terminal control, cursor, `OSC 2/7/52`, and `@linear` mode-guard namespace.
-@derive(Copy, Equatable, Clone, Debug)
-pub struct Term {}
-
 /| `@linear` guard guaranteeing cursor restoration (`\x1b[?25h`) via `.restore()` or `.discard_on_err()`.
 @linear
 pub struct CursorHideGuard {
@@ -445,18 +441,12 @@ fn read_b(buf: &[u8], idx: usize, /): u8 => buf.get_copy(idx) orelse 0_u8;
 
 /| Writes `val` into `buf[idx]` when `idx < buf.len()` without emitting runtime bounds-check traps.
 fn write_b(buf: &mut [u8], idx: usize, val: u8, /) {
-    if buf.get_mut(idx) is .Some(slot) {
-        slot.* = val;
-    }
+    _ = buf.set(idx, val);
 }
 
 /| Slices `buf[start..end]` (`b""` when out of bounds) without emitting runtime bounds-check traps.
 fn slice_b(buf: &[u8], start: usize, end: usize, /): &[u8] =>
     buf.get_range(start, end) orelse b"";
-
-/| Compares `lhs` and `rhs` for ASCII case-insensitive equality (`@no_alloc @no_panic`).
-fn is_ascii_eq_ignore_case(lhs: str, rhs: str, /): bool =>
-    lhs.equals(rhs, ignore_ascii_case: true);
 
 /| Returns `true` when `haystack` contains `needle` (ASCII case-insensitive).
 fn has_ascii_ignore_case(haystack: str, needle: str, /): bool =>
@@ -466,12 +456,12 @@ fn has_ascii_ignore_case(haystack: str, needle: str, /): bool =>
 fn parse_major_minor_version(ver_text: str, /): (u16, u16) {
     let bytes: &[u8] = ver_text.as_bytes();
     var idx = 0_usize;
-    while idx < bytes.len() and (bytes[idx] < b'0' or bytes[idx] > b'9') {
+    while idx < bytes.len() and not bytes[idx].is_ascii_digit() {
         idx += 1_usize;
     }
     var major = 0_u16;
     var saw_major = false;
-    while idx < bytes.len() and bytes[idx] >= b'0' and bytes[idx] <= b'9' {
+    while idx < bytes.len() and bytes[idx].is_ascii_digit() {
         saw_major = true;
         major = major *| 10_u16 +| ((bytes[idx] -% b'0') as u16);
         idx += 1_usize;
@@ -481,7 +471,7 @@ fn parse_major_minor_version(ver_text: str, /): (u16, u16) {
     }
     idx += 1_usize;
     var minor = 0_u16;
-    while idx < bytes.len() and bytes[idx] >= b'0' and bytes[idx] <= b'9' {
+    while idx < bytes.len() and bytes[idx].is_ascii_digit() {
         minor = minor *| 10_u16 +| ((bytes[idx] -% b'0') as u16);
         idx += 1_usize;
     }
@@ -495,16 +485,16 @@ fn append_u8_dec_sgr(buf: &mut [u8; 96], len: &mut usize, val: u8, /) {
         return;
     }
     if val >= 100_u8 {
-        write_b(&mut buf.*, pos, b'0' +% (val / 100_u8));
-        write_b(&mut buf.*, pos +% 1_usize, b'0' +% ((val / 10_u8) % 10_u8));
-        write_b(&mut buf.*, pos +% 2_usize, b'0' +% (val % 10_u8));
+        _ = buf.set(pos, b'0' +% (val / 100_u8));
+        _ = buf.set(pos +% 1_usize, b'0' +% ((val / 10_u8) % 10_u8));
+        _ = buf.set(pos +% 2_usize, b'0' +% (val % 10_u8));
         len.* = pos +% 3_usize;
     } else if val >= 10_u8 {
-        write_b(&mut buf.*, pos, b'0' +% (val / 10_u8));
-        write_b(&mut buf.*, pos +% 1_usize, b'0' +% (val % 10_u8));
+        _ = buf.set(pos, b'0' +% (val / 10_u8));
+        _ = buf.set(pos +% 1_usize, b'0' +% (val % 10_u8));
         len.* = pos +% 2_usize;
     } else {
-        write_b(&mut buf.*, pos, b'0' +% val);
+        _ = buf.set(pos, b'0' +% val);
         len.* = pos +% 1_usize;
     }
 }
@@ -514,7 +504,7 @@ fn append_sgr_code(buf: &mut [u8; 96], len: &mut usize, first: &mut bool, code: 
     if not first.* {
         let pos: usize = len.*;
         if pos < 96_usize {
-            write_b(&mut buf.*, pos, b';');
+            _ = buf.set(pos, b';');
             len.* = pos +% 1_usize;
         }
     }
@@ -684,14 +674,14 @@ fn emit_sgr_transition_buf(
             append_sgr_code(buf, &mut len, &mut first, 4_u8);
         } else {
             if not first and len < 96_usize {
-                write_b(&mut buf.*, len, b';');
+                _ = buf.set(len, b';');
                 len +%= 1_usize;
             }
             first = false;
             if len +% 3_usize <= 96_usize {
-                write_b(&mut buf.*, len, b'4');
-                write_b(&mut buf.*, len +% 1_usize, b':');
-                write_b(&mut buf.*, len +% 2_usize, b'0' +% next_ul);
+                _ = buf.set(len, b'4');
+                _ = buf.set(len +% 1_usize, b':');
+                _ = buf.set(len +% 2_usize, b'0' +% next_ul);
                 len +%= 3_usize;
             }
         }
@@ -721,7 +711,7 @@ fn emit_sgr_transition_buf(
     if first or len >= 96_usize {
         return 0_usize;
     }
-    write_b(&mut buf.*, len, b'm');
+    _ = buf.set(len, b'm');
     return len +% 1_usize;
 }
 
@@ -1304,7 +1294,7 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     }
     var winsize = sys.linux.PosixWinsize.default();
     let ioctl_rc: i32 = unsafe {
-        sys.linux.linux_ioctl_ptr(fd, sys.linux.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
+        sys.linux.linux_ioctl_ptr(fd, sys.linux.TIOCGWINSZ, &raw mut winsize)
     };
     let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
     let rows: u16 = if ioctl_rc == 0 and winsize.ws_row > 0_u16 => winsize.ws_row else 0_u16;
@@ -1332,7 +1322,7 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
     }
     var winsize = sys.macos.PosixWinsize.default();
     let ioctl_rc: i32 = unsafe {
-        sys.macos.darwin_ioctl_ptr(fd, sys.macos.TIOCGWINSZ, (&raw mut winsize).cast[opaque]())
+        sys.macos.darwin_ioctl_ptr(fd, sys.macos.TIOCGWINSZ, &raw mut winsize)
     };
     let cols: u16 = if ioctl_rc == 0 and winsize.ws_col > 0_u16 => winsize.ws_col else 0_u16;
     let rows: u16 = if ioctl_rc == 0 and winsize.ws_row > 0_u16 => winsize.ws_row else 0_u16;
@@ -1844,28 +1834,10 @@ fn os_restore_raw_mode(
 
 // ---------------- ANSI Escape & Layout Helpers ----------------
 /| Slices `text[start..end_idx]`, advancing/clamping to valid UTF-8 scalar boundaries.
-@std_cap_boundary(clears: [unsafe_op, may_panic])
-fn subslice_utf8_safe(text: str, var start: usize, var end_idx: usize, /): str {
-    let bytes: &[u8] = text.as_bytes();
-    let total: usize = bytes.len();
-    if start > total {
-        start = total;
-    }
-    if end_idx > total {
-        end_idx = total;
-    }
-    while start < total and (bytes[start] & 0xC0_u8) == 0x80_u8 {
-        start += 1_usize;
-    }
-    while end_idx > start and end_idx < total and (bytes[end_idx] & 0xC0_u8) == 0x80_u8 {
-        end_idx -= 1_usize;
-    }
-    if start >= end_idx {
-        return "";
-    }
-    return unsafe {
-        @str_from_utf8_unchecked(@slice_from_raw_parts(bytes.as_ptr().add(start), end_idx -% start))
-    };
+fn subslice_utf8_safe(text: str, start: usize, end_idx: usize, /): str {
+    let lo: usize = text.ceil_char_boundary(start);
+    let hi: usize = text.floor_char_boundary(end_idx);
+    return text.get_range(lo, hi) orelse "";
 }
 
 /| Non-backtracking ECMA-48 escape sequence length scanner (`CSI`, `OSC`/`DCS`/`APC` `BEL` or `ST`, `nF` `\x1b(B`, `Fp`/`Fe`).
@@ -2400,11 +2372,11 @@ fn append_u16_dec(buf: &mut [u8; 24], var pos: usize, val: u16, /): usize {
     var count = 0_usize;
     var rem: u16 = val;
     if rem == 0_u16 {
-        write_b(&mut digits, 0_usize, b'0');
+        _ = digits.set(0_usize, b'0');
         count = 1_usize;
     } else {
         while rem > 0_u16 and count < 5_usize {
-            write_b(&mut digits, count, b'0' +% ((rem % 10_u16) as% u8));
+            _ = digits.set(count, b'0' +% ((rem % 10_u16) as% u8));
             rem /= 10_u16;
             count += 1_usize;
         }
@@ -2412,7 +2384,7 @@ fn append_u16_dec(buf: &mut [u8; 24], var pos: usize, val: u16, /): usize {
     while count > 0_usize {
         count -%= 1_usize;
         if pos < 24_usize {
-            write_b(&mut buf.*, pos, read_b(&digits, count));
+            _ = buf.set(pos, digits.get_copy(count) orelse 0_u8);
             pos +%= 1_usize;
         }
     }
@@ -2457,25 +2429,23 @@ impl TrivialDrop for BgStyles {}
 
 impl TrivialDrop for S {}
 
-impl TrivialDrop for Term {}
-
 impl ColorChoice {
     /| Parses `"auto"`, `"always"`/`"true"`/`"1"`/`"yes"`, or `"never"`/`"false"`/`"0"`/`"no"` (ASCII case-insensitive).
     @no_alloc @no_panic @must_use
     pub fn parse(raw: str, /): Self? {
-        if is_ascii_eq_ignore_case(raw, "auto") {
+        if raw.eq_ignore_ascii_case("auto") {
             return .Some(.Auto);
-        } else if is_ascii_eq_ignore_case(raw, "always")
-            or is_ascii_eq_ignore_case(raw, "true")
+        } else if raw.eq_ignore_ascii_case("always")
+            or raw.eq_ignore_ascii_case("true")
             or raw == "1"
-            or is_ascii_eq_ignore_case(raw, "yes")
-            or is_ascii_eq_ignore_case(raw, "on") {
+            or raw.eq_ignore_ascii_case("yes")
+            or raw.eq_ignore_ascii_case("on") {
             return .Some(.Always);
-        } else if is_ascii_eq_ignore_case(raw, "never")
-            or is_ascii_eq_ignore_case(raw, "false")
+        } else if raw.eq_ignore_ascii_case("never")
+            or raw.eq_ignore_ascii_case("false")
             or raw == "0"
-            or is_ascii_eq_ignore_case(raw, "no")
-            or is_ascii_eq_ignore_case(raw, "off") {
+            or raw.eq_ignore_ascii_case("no")
+            or raw.eq_ignore_ascii_case("off") {
             return .Some(.Never);
         }
         return .None;
@@ -2693,7 +2663,7 @@ impl TermCaps {
         var force_color_off = false;
         var forced_depth: ColorDepth? = .None;
         if env.get_var_buf("FORCE_COLOR", &mut env_buf) is .Ok(fc_val) {
-            if fc_val == "0" or is_ascii_eq_ignore_case(fc_val, "false") {
+            if fc_val == "0" or fc_val.eq_ignore_ascii_case("false") {
                 force_color_off = true;
             } else if fc_val == "1" {
                 forced_depth = .Some(.Ansi16);
@@ -2718,7 +2688,7 @@ impl TermCaps {
         var is_modern_term = false;
         var is_xterm_family = false;
         if env.get_var_buf("TERM", &mut env_buf) is .Ok(term_val) {
-            is_dumb_term = is_ascii_eq_ignore_case(term_val, "dumb");
+            is_dumb_term = term_val.eq_ignore_ascii_case("dumb");
             has_256_term = has_ascii_ignore_case(term_val, "256color");
             is_kitty = has_ascii_ignore_case(term_val, "kitty");
             is_xterm_family = has_ascii_ignore_case(term_val, "xterm");
@@ -2737,9 +2707,9 @@ impl TermCaps {
         var is_iterm_or_vscode = false;
         var is_tmux_prog = false;
         if env.get_var_buf("TERM_PROGRAM", &mut env_buf) is .Ok(prog_val) {
-            if is_ascii_eq_ignore_case(prog_val, "Apple_Terminal") {
+            if prog_val.eq_ignore_ascii_case("Apple_Terminal") {
                 is_apple_terminal = true;
-            } else if is_ascii_eq_ignore_case(prog_val, "tmux") {
+            } else if prog_val.eq_ignore_ascii_case("tmux") {
                 is_tmux_prog = true;
             } else if has_ascii_ignore_case(prog_val, "ghostty")
                 or has_ascii_ignore_case(prog_val, "WezTerm")
@@ -2772,14 +2742,14 @@ impl TermCaps {
         let force_sync_2026: bool = if env.get_var_buf("COREX_FORCE_SYNC_OUTPUT", &mut env_buf) is .Ok(
             fs_val,
         ) {
-            fs_val == "1" or is_ascii_eq_ignore_case(fs_val, "true")
+            fs_val == "1" or fs_val.eq_ignore_ascii_case("true")
         } else {
             false
         };
 
         var force_link: bool? = .None;
         if env.get_var_buf("FORCE_HYPERLINK", &mut env_buf) is .Ok(fl_val) {
-            if fl_val == "0" or is_ascii_eq_ignore_case(fl_val, "false") {
+            if fl_val == "0" or fl_val.eq_ignore_ascii_case("false") {
                 force_link = .Some(false);
             } else if not fl_val.is_empty() {
                 force_link = .Some(true);
@@ -2787,7 +2757,7 @@ impl TermCaps {
         }
 
         let is_ci: bool = if env.get_var_buf("CI", &mut env_buf) is .Ok(ci_val) {
-            not ci_val.is_empty() and ci_val != "0" and not is_ascii_eq_ignore_case(ci_val, "false")
+            not ci_val.is_empty() and ci_val != "0" and not ci_val.eq_ignore_ascii_case("false")
         } else {
             false
         };
@@ -3561,17 +3531,9 @@ impl S {
             TermCaps.FULL,
         );
         var builder = ComptimeStrBuilder.with_capacity(open_len +% text.len() +% close_len);
-        var open_idx = 0_usize;
-        while open_idx < open_len {
-            builder.push_char(read_b(&open_buf, open_idx) as char);
-            open_idx += 1_usize;
-        }
+        _ = builder.push_utf8(open_buf.get_range(0_usize, open_len) orelse b"");
         builder.push_str(text);
-        var close_idx = 0_usize;
-        while close_idx < close_len {
-            builder.push_char(read_b(&close_buf, close_idx) as char);
-            close_idx += 1_usize;
-        }
+        _ = builder.push_utf8(close_buf.get_range(0_usize, close_len) orelse b"");
         return builder.finish();
     }
 }
@@ -3591,7 +3553,7 @@ pub fn emit_sgr_transition(
     if len == 0_usize {
         return .Ok(());
     }
-    return out.write_all(slice_b(&buf, 0_usize, len));
+    return out.write_all(buf.get_range(0_usize, len) orelse b"");
 }
 
 /| Streams `args` into `out` bound explicitly to `caps` (`0` heap allocations, `512 B` stack coalescing).
@@ -4478,7 +4440,8 @@ pub fn write_gradient(
 }
 
 // -------------- Terminal Control & Linear Guards --------------
-impl Term {
+/| Terminal control, cursor movement, `OSC 2/7/52`, and `@linear` mode-guard namespace.
+pub mod Term {
     /| Maximum raw UTF-8 byte count permitted in an `OSC 52` clipboard write (`74,994 B` = `100,000` base64 bytes).
     pub const MAX_OSC52_RAW_BYTES: usize = 74_994_usize;
 
@@ -4527,8 +4490,8 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         let pos: usize = append_u16_dec(&mut buf, 2_usize, rows);
-        write_b(&mut buf, pos, b'A');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'A');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Moves cursor down by `rows` lines (`CSI <rows> B`; no-op when `rows == 0`).
@@ -4541,8 +4504,8 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         let pos: usize = append_u16_dec(&mut buf, 2_usize, rows);
-        write_b(&mut buf, pos, b'B');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'B');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Moves cursor right by `cols` columns (`CSI <cols> C`; no-op when `cols == 0`).
@@ -4555,8 +4518,8 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         let pos: usize = append_u16_dec(&mut buf, 2_usize, cols);
-        write_b(&mut buf, pos, b'C');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'C');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Moves cursor left by `cols` columns (`CSI <cols> D`; no-op when `cols == 0`).
@@ -4569,8 +4532,8 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         let pos: usize = append_u16_dec(&mut buf, 2_usize, cols);
-        write_b(&mut buf, pos, b'D');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'D');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Moves cursor to 1-based `(row_1based, col_1based)` (`CSI <row>;<col> H`; `0` clamped to `1`).
@@ -4582,10 +4545,10 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         var pos: usize = append_u16_dec(&mut buf, 2_usize, row);
-        write_b(&mut buf, pos, b';');
+        _ = buf.set(pos, b';');
         pos = append_u16_dec(&mut buf, pos +% 1_usize, col);
-        write_b(&mut buf, pos, b'H');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'H');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Moves cursor horizontally to 1-based `col_1based` (`CSI <col> G`; `0` clamped to `1`).
@@ -4596,8 +4559,8 @@ impl Term {
         buf[0] = 0x1B_u8;
         buf[1] = b'[';
         let pos: usize = append_u16_dec(&mut buf, 2_usize, col);
-        write_b(&mut buf, pos, b'G');
-        return out.write_all(slice_b(&buf, 0_usize, pos +% 1_usize));
+        _ = buf.set(pos, b'G');
+        return out.write_all(buf.get_range(0_usize, pos +% 1_usize) orelse b"");
     }
 
     /| Updates hardware cursor appearance via `DECSCUSR` (`CSI <shape> SP q`).
@@ -4637,7 +4600,7 @@ impl Term {
             return .Err(IoError.from_kind(.InvalidInput, op: .Write));
         }
         out.write_all(b"\x1b]7;")?;
-        match abs_path.write_file_uri(&mut out.*, host: host) {
+        match abs_path.write_file_uri(out, host: host) {
             .Ok(_) => {},
             .Err(uri.UriError.Io(io_err)) => return .Err(io_err),
             .Err(_) => return .Err(IoError.from_kind(.InvalidInput, op: .Write)),
@@ -4649,7 +4612,7 @@ impl Term {
     /|
     /| : out: Target terminal output sink.
     /| : text: UTF-8 payload to copy (`<= 74,994` bytes; empty `""` is an intentional no-op avoiding Ghostty `#8018` warnings).
-    /| ! PayloadTooLarge: `text.len()` exceeds [Term.MAX_OSC52_RAW_BYTES] (`74,994` bytes).
+    /| ! PayloadTooLarge: `text.len()` exceeds [MAX_OSC52_RAW_BYTES] (`74,994` bytes).
     /| ! Io: Underlying write or flush failed.
     @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
     pub fn copy_clipboard_osc52(out: &mut Writer, text: str, /): unit!Osc52Error {
@@ -4657,11 +4620,11 @@ impl Term {
             return .Ok(());
         }
         let bytes: &[u8] = text.as_bytes();
-        if bytes.len() > Self.MAX_OSC52_RAW_BYTES {
+        if bytes.len() > MAX_OSC52_RAW_BYTES {
             return .Err(
                 .PayloadTooLarge {
                     byte_len: bytes.len(),
-                    max_bytes: Self.MAX_OSC52_RAW_BYTES,
+                    max_bytes: MAX_OSC52_RAW_BYTES,
                 },
             );
         }
@@ -4702,7 +4665,7 @@ impl Term {
     ): CursorHideGuard!IoError {
         let active: bool = caps.is_tty;
         if active {
-            out.write_all(Self.CUR_HIDE.as_bytes())?;
+            out.write_all(CUR_HIDE.as_bytes())?;
         }
         return .Ok(CursorHideGuard { out, active });
     }
@@ -4717,7 +4680,7 @@ impl Term {
     ): AltScreenGuard!IoError {
         let active: bool = caps.is_tty;
         if active {
-            out.write_all(Self.ALT_SCREEN_ENTER.as_bytes())?;
+            out.write_all(ALT_SCREEN_ENTER.as_bytes())?;
         }
         return .Ok(AltScreenGuard { out, active });
     }
@@ -4732,7 +4695,7 @@ impl Term {
     ): SyncUpdateGuard!IoError {
         let active: bool = caps.is_tty and caps.sync_output_2026;
         if active {
-            out.write_all(Self.SYNC_BEGIN.as_bytes())?;
+            out.write_all(SYNC_BEGIN.as_bytes())?;
         }
         return .Ok(SyncUpdateGuard { out, active });
     }
@@ -4777,6 +4740,14 @@ impl CursorHideGuard {
     }
 }
 
+impl Scoped for CursorHideGuard {
+    /| Restores hardware cursor visibility (`\x1b[?25h`) and flushes `self.out` at `with` scope exit.
+    @no_alloc
+    pub fn close_scoped(own self) {
+        (own self).restore() catch {};
+    }
+}
+
 impl AltScreenGuard {
     /| Borrows the underlying output [Writer] exclusively while this guard remains active.
     @no_alloc @no_panic
@@ -4801,6 +4772,14 @@ impl AltScreenGuard {
     }
 }
 
+impl Scoped for AltScreenGuard {
+    /| Exits the alternate screen buffer (`\x1b[?1049l`) and flushes `self.out` at `with` scope exit.
+    @no_alloc
+    pub fn close_scoped(own self) {
+        (own self).restore() catch {};
+    }
+}
+
 impl SyncUpdateGuard {
     /| Borrows the underlying output [Writer] exclusively while this guard remains active.
     @no_alloc @no_panic
@@ -4822,6 +4801,14 @@ impl SyncUpdateGuard {
     pub fn discard_on_err(own self) {
         let SyncUpdateGuard { active, .. } = self;
         _ = active;
+    }
+}
+
+impl Scoped for SyncUpdateGuard {
+    /| Ends the `DECSET 2026` synchronized frame (`\x1b[?2026l`) and flushes `self.out` at `with` scope exit.
+    @no_alloc
+    pub fn close_scoped(own self) {
+        (own self).end_frame() catch {};
     }
 }
 
@@ -4856,25 +4843,31 @@ impl RawModeGuard {
     }
 }
 
-// ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[ColorChoice]() == 1_usize and @align_of[ColorChoice]() == 1_usize);
-    @compile_assert(@size_of[ColorDepth]() == 1_usize and @align_of[ColorDepth]() == 1_usize);
-    @compile_assert(@size_of[TermColorKind]() == 1_usize and @align_of[TermColorKind]() == 1_usize);
-    @compile_assert(@size_of[TermColor]() == 4_usize and @align_of[TermColor]() == 4_usize);
-    @compile_assert(@implements[TermColor, IntoBytes]());
-    @compile_assert(@size_of[AttrMask]() == 2_usize and @align_of[AttrMask]() == 2_usize);
-    @compile_assert(@implements[AttrMask, IntoBytes]());
-    @compile_assert(@size_of[ResetMask]() == 2_usize and @align_of[ResetMask]() == 2_usize);
-    @compile_assert(@implements[ResetMask, IntoBytes]());
-    @compile_assert(@size_of[Style]() == 16_usize and @align_of[Style]() == 4_usize);
-    @compile_assert(@implements[Style, IntoBytes]());
-    @compile_assert(@size_of[StyleStack]() == 132_usize and @align_of[StyleStack]() == 4_usize);
-    @compile_assert(@size_of[TermCaps]() == 12_usize and @align_of[TermCaps]() == 2_usize);
-    @compile_assert(@implements[TermCaps, IntoBytes]());
-    @compile_assert(@size_of[[u64; 9]]() == 72_usize);
-    @compile_assert(ANSI_FMT_TLS_OFFSET + @size_of[AnsiFmtTlsState]() <= 1024_usize);
+impl Scoped for RawModeGuard {
+    /| Restores saved OS `termios` / Win32 Console attributes (and pops Kitty mode) at `with` scope exit.
+    @no_alloc @no_panic
+    pub fn close_scoped(own self) {
+        (own self).restore() catch {};
+    }
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[ColorChoice]() == 1_usize and @align_of[ColorChoice]() == 1_usize);
+@compile_assert(@size_of[ColorDepth]() == 1_usize and @align_of[ColorDepth]() == 1_usize);
+@compile_assert(@size_of[TermColorKind]() == 1_usize and @align_of[TermColorKind]() == 1_usize);
+@compile_assert(@size_of[TermColor]() == 4_usize and @align_of[TermColor]() == 4_usize);
+@compile_assert(@implements[TermColor, IntoBytes]());
+@compile_assert(@size_of[AttrMask]() == 2_usize and @align_of[AttrMask]() == 2_usize);
+@compile_assert(@implements[AttrMask, IntoBytes]());
+@compile_assert(@size_of[ResetMask]() == 2_usize and @align_of[ResetMask]() == 2_usize);
+@compile_assert(@implements[ResetMask, IntoBytes]());
+@compile_assert(@size_of[Style]() == 16_usize and @align_of[Style]() == 4_usize);
+@compile_assert(@implements[Style, IntoBytes]());
+@compile_assert(@size_of[StyleStack]() == 132_usize and @align_of[StyleStack]() == 4_usize);
+@compile_assert(@size_of[TermCaps]() == 12_usize and @align_of[TermCaps]() == 2_usize);
+@compile_assert(@implements[TermCaps, IntoBytes]());
+@compile_assert(@size_of[[u64; 9]]() == 72_usize);
+@compile_assert(ANSI_FMT_TLS_OFFSET + @size_of[AnsiFmtTlsState]() <= 800_usize);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "ansi style algebra nested sgr 22 restoration fmtspec forwarding and const_str" {

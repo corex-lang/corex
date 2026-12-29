@@ -379,6 +379,8 @@ pub const HirInternalIntrinsic = enum(u8) {
     dyn_call = 47,
     /// `cx.meta.ComptimeStrBuilder` intrinsic operation (`extra = [0, 1 + N, op_code_const, args…]`).
     comptime_str_builder_op = 48,
+    /// Checked integer `{add,sub,mul}` overflow predicate (`extra = [0, 3, op_kind_const, lhs_hir, rhs_hir]`).
+    int_arith_overflow = 49,
 };
 
 /// Canonical binary operators in `HIR` (short-circuiting `and`/`or` remain explicit until `MIR` CFG lowering).
@@ -515,6 +517,8 @@ pub const HirLocalDecl = struct {
     is_cond_binding: bool = false,
     /// `true` if this closure/async capture slot stores a synthesized `&T` / `&mut T` reference to an outer non-`Copy` local.
     is_ref_capture: bool = false,
+    /// `true` if this synthetic temp holds immutable compile-time constant aggregate data eligible for `.rodata` backing.
+    is_static_const_backing: bool = false,
     /// Originating `SymbolIndex` in `SymbolTable` (`.none` for synthetic temporaries).
     symbol_index: SymbolIndex = .none,
 };
@@ -1831,6 +1835,144 @@ const HirLowerer = struct {
         return .none;
     }
 
+    /// Extracts the child item `NodeIndex` slice of an inline `.mod_decl` AST node (`SW-047`).
+    fn getModDeclItemsSlice(self: *const HirLowerer, mod_ast: NodeIndex) []const u32 {
+        if (mod_ast.isNone() or mod_ast.asInt() >= self.ast_arena.countNodes()) return &.{};
+        const mod_node = self.ast_arena.getNode(mod_ast);
+        if (mod_node.lhs.tag == .extra and mod_node.rhs.tag == .extra) {
+            if (mod_node.rhs.payload == 0) return &.{};
+            return self.ast_arena.getExtraSlice(
+                ExtraIndex.fromInt(mod_node.lhs.payload),
+                mod_node.rhs.payload,
+            );
+        }
+        return self.getAstExtraSlice(mod_ast, true);
+    }
+
+    /// Resolves a `Scoped.close_scoped(own self)` or `@linear` `close(own self)` finalizer `SymbolIndex` when `side_tables` is absent.
+    fn resolveScopedFinalizerFallback(self: *HirLowerer, raw_val_ty: TypeId) !?SymbolIndex {
+        const concrete_ty = self.concreteType(raw_val_ty);
+        const unwrapped = self.pool.unwrapUnderlyingType(concrete_ty);
+        if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return null;
+
+        // [1] Prefer concrete `impl Scoped for T` `close_scoped(own self)`:
+        if (self.interner.lookup("Scoped")) |scoped_id| {
+            switch (self.sym_table.lookupLexical(self.current_scope, scoped_id, NamespaceMask.TYPE_ONLY)) {
+                .found => |trait_sym_idx| {
+                    const trait_sym = self.sym_table.getSymbol(self.unwrapAliasSymbolIdx(trait_sym_idx)).*;
+                    if (trait_sym.kind == .trait_sym and !trait_sym.target_scope.isNone()) {
+                        if (self.interner.lookup("close_scoped")) |close_scoped_id| {
+                            const proto_idx = self.sym_table.lookupInScopeDirect(
+                                trait_sym.target_scope,
+                                close_scoped_id,
+                                NamespaceMask.VALUE_ONLY,
+                            );
+                            if (!proto_idx.isNone()) {
+                                var dummy_targs: [16]TypeId = @splat(.err_ty);
+                                const call_tys = [1]TypeId{concrete_ty};
+                                if (type_system.resolveConcreteTraitMethodImpl(
+                                    self.pool,
+                                    self.sym_table,
+                                    proto_idx,
+                                    &call_tys,
+                                    .unit_ty,
+                                    &dummy_targs,
+                                )) |resolved_impl| {
+                                    return resolved_impl.impl_sym_idx;
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        // [2] Fallback to inherent `close_scoped(own self): unit` or `@linear` `close(own self): unit`:
+        const candidate_names = [2][]const u8{ "close_scoped", "close" };
+        for (candidate_names, 0..) |cand_name, cand_i| {
+            if (cand_i == 1 and type_system.classifyOwnershipTier(self.pool, self.sym_table, unwrapped) != .linear_tier) {
+                continue;
+            }
+            if (try self.lookupMethodOnType(unwrapped, cand_name)) |cand_sym_idx| {
+                const cand_sym = self.sym_table.getSymbol(cand_sym_idx).*;
+                if (self.pool.getFnSignatureView(cand_sym.type_id)) |sig_view| {
+                    if (sig_view.paramCount() == 1 and
+                        sig_view.getParamMode(0) == .sink_mode and
+                        self.pool.unwrapUnderlyingType(self.concreteType(sig_view.ret_ty)) == .unit_ty)
+                    {
+                        return cand_sym_idx;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Queries `side_tables.getWithClauseFinalizer` with standalone `resolveScopedFinalizerFallback` recovery.
+    fn resolveWithClauseFinalizer(
+        self: *HirLowerer,
+        with_id: NodeIndex,
+        clause_ord: u32,
+        val_ty: TypeId,
+    ) !?SymbolIndex {
+        if (self.side_tables) |tables| {
+            if (tables.getWithClauseFinalizer(with_id, clause_ord)) |recorded_sym| {
+                if (!recorded_sym.isNone()) return recorded_sym;
+            }
+        }
+        return self.resolveScopedFinalizerFallback(val_ty);
+    }
+
+    /// Queries `side_tables.getForCloseFinalizer` with standalone `resolveScopedFinalizerFallback` recovery.
+    fn resolveForCloseFinalizer(
+        self: *HirLowerer,
+        for_id: NodeIndex,
+        iter_val_ty: TypeId,
+    ) !?SymbolIndex {
+        if (self.side_tables) |tables| {
+            if (tables.getForCloseFinalizer(for_id)) |recorded_sym| {
+                if (!recorded_sym.isNone()) return recorded_sym;
+            }
+        }
+        return self.resolveScopedFinalizerFallback(iter_val_ty);
+    }
+
+    /// Emits a synthetic `hir_defer` invoking `finalizer_sym(own local_slot)` in LIFO cleanup order.
+    fn emitScopedFinalizerDefer(
+        self: *HirLowerer,
+        finalizer_sym: SymbolIndex,
+        local_slot: u32,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const local_ref = try self.emitVarRef(local_slot, tok, .none);
+        const sink_arg = try self.wrapArgProjection(local_ref, .sink_mode, tok);
+        const fn_sym = self.sym_table.getSymbol(finalizer_sym).*;
+        const callee_hir = try self.emitNode(.{
+            .tag = .hir_global_ref,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = fn_sym.type_id,
+            .origin_token = tok,
+            .data = .{ .lhs = fn_sym.def_id.asInt(), .rhs = finalizer_sym.asInt() },
+        }, .none);
+        const call_extra = try self.store.appendLenPrefixedExtra(&[1]u32{sink_arg.asInt()});
+        const close_call = try self.emitNode(.{
+            .tag = .hir_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = callee_hir.asInt(), .rhs = call_extra },
+        }, .none);
+        const cleanup_blk = try self.emitSyntheticBlock(&[1]u32{close_call.asInt()}, .none, .unit_ty, tok);
+        return self.emitNode(.{
+            .tag = .hir_defer,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = 0, .rhs = cleanup_blk.asInt() },
+        }, .none);
+    }
+
     /// Computes a `Span` for `node_id` using `ast_arena` and `tokens`.
     fn astSpan(self: *const HirLowerer, node_id: NodeIndex) Span {
         if (self.interp_override_span) |ov_span| return ov_span;
@@ -2272,9 +2414,9 @@ const HirLowerer = struct {
             {
                 const anchor_ast = fresh_override orelse sym.ast_node;
                 if (!anchor_ast.isNone() and anchor_ast.asInt() < self.ast_arena.countNodes() and
-                    self.ast_arena.getNode(anchor_ast).rhs.tag == .extra)
+                    self.isCstNodeCfgEnabled(self.ast_arena.getCstOrigin(anchor_ast)))
                 {
-                    const sub_slice = self.getAstExtraSlice(anchor_ast, true);
+                    const sub_slice = self.getModDeclItemsSlice(anchor_ast);
                     self.inline_mod_ast_overrides.clearRetainingCapacity();
                     var mem_cursor: usize = 0;
                     try self.syncInlineModAstNodes(
@@ -2726,9 +2868,10 @@ const HirLowerer = struct {
                 .module_sym => {
                     const mod_ast = self.inline_mod_ast_overrides.get(sym_idx.asInt()) orelse sym.ast_node;
                     if (!sym.target_scope.isNone() and !mod_ast.isNone() and
-                        self.sym_table.scope_arena.getScope(sym.target_scope).file_id == self.store.file_id)
+                        self.sym_table.scope_arena.getScope(sym.target_scope).file_id == self.store.file_id and
+                        self.isCstNodeCfgEnabled(self.ast_arena.getCstOrigin(mod_ast)))
                     {
-                        const sub_slice = self.getAstExtraSlice(mod_ast, true);
+                        const sub_slice = self.getModDeclItemsSlice(mod_ast);
                         try self.lowerItemSlice(sym.target_scope, sub_slice, out_items);
                     }
                 },
@@ -2861,6 +3004,35 @@ const HirLowerer = struct {
                         owner_members,
                         mem_cursor,
                     );
+                },
+                .mod_decl => {
+                    const name_tok = symbol_resolver.findItemNameToken(
+                        self.tokens,
+                        self.cst_arena,
+                        item_cst,
+                        item_ast.main_token,
+                    );
+                    const name_str = symbol_resolver.extractTokenSlice(self.source, self.tokens, name_tok);
+                    if (self.interner.lookup(name_str)) |name_id| {
+                        const child_mod_idx = self.sym_table.lookupInScopeDirect(
+                            mod_scope,
+                            name_id,
+                            symbol_resolver.NamespaceMask.VALUE_ONLY,
+                        );
+                        if (!child_mod_idx.isNone()) {
+                            try self.inline_mod_ast_overrides.put(self.allocator, child_mod_idx.asInt(), item_ast_idx);
+                            const child_mod_sym = self.sym_table.getSymbol(child_mod_idx).*;
+                            if (!child_mod_sym.target_scope.isNone()) {
+                                try self.syncInlineModAstNodes(
+                                    mod_def_id,
+                                    child_mod_sym.target_scope,
+                                    self.getModDeclItemsSlice(item_ast_idx),
+                                    owner_members,
+                                    mem_cursor,
+                                );
+                            }
+                        }
+                    }
                 },
                 else => {},
             }
@@ -3854,23 +4026,23 @@ const HirLowerer = struct {
         return self.isCstNodeCfgEnabled(sym.cst_node);
     }
 
-    /// Returns `true` unless statement `stmt_id` was pruned by `@cfg(…)` (`SE-18`).
+    /// Returns `true` unless statement or tail expression `stmt_id` was pruned by `@cfg(…)` (`SE-18`).
     fn isAstStmtCfgEnabled(self: *const HirLowerer, stmt_id: NodeIndex) bool {
         if (stmt_id.isNone() or stmt_id.asInt() >= self.ast_arena.countNodes()) return false;
         const stmt_cst = self.ast_arena.getCstOrigin(stmt_id);
         if (!self.hasAttrNamedInCst(stmt_cst, "cfg")) return true;
-        if (self.side_tables != null) {
+        if (self.side_tables) |tables| {
             const stmt_node = self.ast_arena.getNode(stmt_id);
             if (stmt_node.lhs.tag == .node) {
                 const lhs_id = NodeIndex.fromInt(stmt_node.lhs.payload);
                 if (!lhs_id.isNone() and lhs_id.asInt() < self.ast_arena.countNodes()) {
-                    return !self.nodeType(lhs_id).isError();
+                    return !tables.getNodeType(lhs_id).isError();
                 }
             }
             if (stmt_node.rhs.tag == .node) {
                 const rhs_id = NodeIndex.fromInt(stmt_node.rhs.payload);
                 if (!rhs_id.isNone() and rhs_id.asInt() < self.ast_arena.countNodes()) {
-                    return !self.nodeType(rhs_id).isError();
+                    return !tables.getNodeType(rhs_id).isError();
                 }
             }
         }
@@ -3958,6 +4130,111 @@ const HirLowerer = struct {
         return self.evalCfgOrTokens(attr_tokens[0..tok_count], &pos);
     }
 
+    /// Evaluates `@cfg(…)` call `call_id` against `self.cfg_env` by scanning its CST argument tokens (`SW-029`).
+    fn evalCfgCallAst(self: *const HirLowerer, call_id: NodeIndex) ?bool {
+        if (call_id.isNone() or call_id.asInt() >= self.ast_arena.countNodes()) return null;
+        const call_cst = self.ast_arena.getCstOrigin(call_id);
+        if (call_cst.isNone() or call_cst.asInt() >= self.cst_arena.countNodes()) return null;
+        const start_idx: usize = call_cst.asInt();
+        const root_rec = self.cst_arena.getNode(call_cst);
+        const end_idx: usize = @min(
+            start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+            self.cst_arena.countNodes(),
+        );
+
+        var cfg_tokens: [128]TokenIndex = undefined;
+        var tok_count: usize = 0;
+        var has_lparen = false;
+        var paren_depth: u32 = 0;
+        var cur = start_idx + 1;
+        while (cur < end_idx) : (cur += 1) {
+            const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (leaf.subtree_size > 1 or leaf.flags.is_missing_or_injected or
+                leaf.token.isNone() or leaf.token.asInt() >= self.tokens.countTokens())
+            {
+                continue;
+            }
+            const leaf_tok = leaf.token;
+            const kind = self.tokens.getToken(leaf_tok).kind;
+            if (!has_lparen) {
+                if (kind == .lparen) {
+                    has_lparen = true;
+                    paren_depth = 1;
+                }
+                continue;
+            }
+            if (kind == .lparen) {
+                paren_depth += 1;
+            } else if (kind == .rparen) {
+                if (paren_depth == 1) break;
+                if (paren_depth > 0) paren_depth -= 1;
+            }
+            if (tok_count < cfg_tokens.len) {
+                cfg_tokens[tok_count] = leaf_tok;
+                tok_count += 1;
+            }
+        }
+        if (!has_lparen or tok_count == 0) return null;
+        var pos: usize = 0;
+        return self.evalCfgOrTokens(cfg_tokens[0..tok_count], &pos);
+    }
+
+    /// Returns `true` iff `cond_id` is composed exclusively of `@cfg(…)` atoms combined with `not`, `!`, `and`, `or`, and parens (`SW-029`).
+    fn isPureCfgConditionAst(self: *const HirLowerer, cond_id: NodeIndex, depth: u32) bool {
+        if (depth >= 64 or cond_id.isNone() or cond_id.asInt() >= self.ast_arena.countNodes()) return false;
+        const node = self.ast_arena.getNode(cond_id);
+        switch (node.tag) {
+            .tuple_lit => {
+                const elems = self.getAstExtraSlice(cond_id, false);
+                const is_grouping = elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.tokens,
+                    self.ast_arena.getCstOrigin(cond_id),
+                );
+                return is_grouping and self.isPureCfgConditionAst(NodeIndex.fromInt(elems[0]), depth + 1);
+            },
+            .unary_expr => {
+                if (node.lhs.tag != .node or node.main_token.isNone() or
+                    node.main_token.asInt() >= self.tokens.countTokens())
+                {
+                    return false;
+                }
+                const op_kind = self.tokens.getToken(node.main_token).kind;
+                if (op_kind != .kw_not and op_kind != .bang) return false;
+                return self.isPureCfgConditionAst(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+            },
+            .binary_expr => {
+                if (node.lhs.tag != .node or node.rhs.tag != .node or
+                    node.main_token.isNone() or node.main_token.asInt() >= self.tokens.countTokens())
+                {
+                    return false;
+                }
+                const op_kind = self.tokens.getToken(node.main_token).kind;
+                if (op_kind != .kw_and and op_kind != .kw_or) return false;
+                return self.isPureCfgConditionAst(NodeIndex.fromInt(node.lhs.payload), depth + 1) and
+                    self.isPureCfgConditionAst(NodeIndex.fromInt(node.rhs.payload), depth + 1);
+            },
+            .call_expr => {
+                if (node.lhs.tag != .node) return false;
+                const callee_node = self.ast_arena.getNode(NodeIndex.fromInt(node.lhs.payload));
+                if (callee_node.tag != .ident_expr or callee_node.main_token.isNone() or
+                    callee_node.main_token.asInt() >= self.tokens.countTokens() or
+                    self.tokens.getToken(callee_node.main_token).kind != .at)
+                {
+                    return false;
+                }
+                const intr_tok = if (callee_node.lhs.tag == .token)
+                    TokenIndex.fromInt(callee_node.lhs.payload)
+                else
+                    callee_node.main_token;
+                if (intr_tok.isNone() or intr_tok.asInt() >= self.tokens.countTokens()) return false;
+                const intr_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, intr_tok);
+                return parseIntrinsicName(intr_name) == .cfg;
+            },
+            else => return false,
+        }
+    }
+
     /// Evaluates `OrExpr = AndExpr { "or" AndExpr }` over `@cfg` tokens (`SE-18`).
     fn evalCfgOrTokens(self: *const HirLowerer, cfg_tokens: []const TokenIndex, pos: *usize) bool {
         var lhs = self.evalCfgAndTokens(cfg_tokens, pos);
@@ -3983,7 +4260,8 @@ const HirLowerer = struct {
     /// Evaluates `UnaryExpr = "not" UnaryExpr | AtomExpr` over `@cfg` tokens (`SE-18`).
     fn evalCfgUnaryTokens(self: *const HirLowerer, cfg_tokens: []const TokenIndex, pos: *usize) bool {
         if (pos.* >= cfg_tokens.len) return true;
-        if (self.tokens.getToken(cfg_tokens[pos.*]).kind == .kw_not) {
+        const tok_kind = self.tokens.getToken(cfg_tokens[pos.*]).kind;
+        if (tok_kind == .kw_not or tok_kind == .bang) {
             pos.* += 1;
             return !self.evalCfgUnaryTokens(cfg_tokens, pos);
         }
@@ -4046,7 +4324,11 @@ const HirLowerer = struct {
         }
         if (eff_segs.len != 1) return true;
         const key = eff_segs[0];
-        if (std.mem.eql(u8, key, "feature") or std.mem.eql(u8, key, "cpu_has")) {
+        if (std.mem.eql(u8, key, "feature") or std.mem.eql(u8, key, "cpu_has") or
+            std.mem.eql(u8, key, "target_feature"))
+        {
+            var item_name_opt: ?[]const u8 = null;
+            var is_neg_cmp = false;
             if (pos.* + 2 < cfg_tokens.len and
                 self.tokens.getToken(cfg_tokens[pos.*]).kind == .lparen and
                 self.tokens.getToken(cfg_tokens[pos.* + 1]).kind == .string_lit and
@@ -4054,23 +4336,41 @@ const HirLowerer = struct {
             {
                 const raw_lit = symbol_resolver.extractTokenSlice(self.source, self.tokens, cfg_tokens[pos.* + 1]);
                 pos.* += 3;
-                const item_name = if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "";
+                item_name_opt = if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "";
+            } else if (pos.* + 1 < cfg_tokens.len and
+                (self.tokens.getToken(cfg_tokens[pos.*]).kind == .eqeq or
+                    self.tokens.getToken(cfg_tokens[pos.*]).kind == .bang_eq) and
+                self.tokens.getToken(cfg_tokens[pos.* + 1]).kind == .string_lit)
+            {
+                is_neg_cmp = self.tokens.getToken(cfg_tokens[pos.*]).kind == .bang_eq;
+                const raw_lit = symbol_resolver.extractTokenSlice(self.source, self.tokens, cfg_tokens[pos.* + 1]);
+                pos.* += 2;
+                item_name_opt = if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "";
+            }
+            if (item_name_opt) |item_name| {
+                var is_found = false;
                 if (std.mem.eql(u8, key, "feature")) {
                     if (self.sym_table.has_package_feature_manifest.contains(self.cfg_env.owner_pkg_id)) {
-                        return self.sym_table.isPackageFeatureEnabled(self.cfg_env.owner_pkg_id, item_name);
+                        is_found = self.sym_table.isPackageFeatureEnabled(self.cfg_env.owner_pkg_id, item_name);
+                        return if (is_neg_cmp) !is_found else is_found;
                     }
                     if (self.sym_table.isPackageFeatureEnabled(self.cfg_env.owner_pkg_id, item_name)) {
-                        return true;
+                        is_found = true;
                     }
                 }
-                const slice = if (std.mem.eql(u8, key, "feature"))
-                    self.cfg_env.enabled_features
-                else
-                    self.cfg_env.enabled_cpu_features;
-                for (slice) |entry| {
-                    if (std.mem.eql(u8, entry, item_name)) return true;
+                if (!is_found) {
+                    const slice = if (std.mem.eql(u8, key, "feature"))
+                        self.cfg_env.enabled_features
+                    else
+                        self.cfg_env.enabled_cpu_features;
+                    for (slice) |entry| {
+                        if (std.mem.eql(u8, entry, item_name)) {
+                            is_found = true;
+                            break;
+                        }
+                    }
                 }
-                return false;
+                return if (is_neg_cmp) !is_found else is_found;
             }
             return false;
         }
@@ -6292,7 +6592,7 @@ const HirLowerer = struct {
         return false;
     }
 
-    /// Returns `true` if `hir_id` is a side-effect-free place expression (`var_ref`, `field_proj`, or `*deref`).
+    /// Returns `true` if `hir_id` is a side-effect-free place expression (`var_ref`, `field_proj`, pure `index_proj`, or `*deref`).
     fn isPurePlaceHir(self: *const HirLowerer, hir_id: HirIndex) bool {
         var cur_id = hir_id;
         var depth: u32 = 0;
@@ -6301,6 +6601,13 @@ const HirLowerer = struct {
             switch (node.tag) {
                 .hir_var_ref => return true,
                 .hir_field_proj => cur_id = HirIndex.fromInt(node.data.lhs),
+                .hir_index_proj => {
+                    const idx_id = HirIndex.fromInt(node.data.rhs);
+                    if (idx_id.isNone() or idx_id.asInt() >= self.store.nodes.len) return false;
+                    const idx_tag = self.store.getNode(idx_id).tag;
+                    if (idx_tag != .hir_var_ref and idx_tag != .hir_const_val) return false;
+                    cur_id = HirIndex.fromInt(node.data.lhs);
+                },
                 .hir_unary_op => {
                     const uop: HirUnaryOp = @fromBackingInt(@intCast(@as(u8, @truncate(node.data.lhs))));
                     if (uop != .deref) return false;
@@ -6310,6 +6617,247 @@ const HirLowerer = struct {
             }
         }
         return false;
+    }
+
+    /// Returns `true` if `hir_id` is an addressable `&mut` place expression (including synthetic index-temp blocks).
+    fn isReborrowablePlaceHir(self: *const HirLowerer, hir_id: HirIndex) bool {
+        var cur_id = hir_id;
+        var depth: u32 = 0;
+        while (!cur_id.isNone() and cur_id.asInt() < self.store.nodes.len and depth < 32) : (depth += 1) {
+            const node = self.store.getNode(cur_id);
+            if (node.tag == .hir_block and node.flags.is_synthetic) {
+                cur_id = HirIndex.fromInt(node.data.rhs);
+                continue;
+            }
+            if (node.tag == .hir_var_ref and
+                node.data.lhs < self.store.locals.items.len and
+                self.store.locals.items[node.data.lhs].is_temp)
+            {
+                return false;
+            }
+            return self.isPurePlaceHir(cur_id);
+        }
+        return false;
+    }
+
+    /// Returns `true` if `hir_id` is an immutable, non-dereferencing `&mut` place safe to defer across sibling call args.
+    fn isImmutableDirectReborrowPlaceHir(self: *const HirLowerer, hir_id: HirIndex) bool {
+        var cur_id = hir_id;
+        var depth: u32 = 0;
+        while (!cur_id.isNone() and cur_id.asInt() < self.store.nodes.len and depth < 32) : (depth += 1) {
+            const node = self.store.getNode(cur_id);
+            if (node.tag == .hir_block and node.flags.is_synthetic) {
+                cur_id = HirIndex.fromInt(node.data.rhs);
+                continue;
+            }
+            switch (node.tag) {
+                .hir_var_ref => {
+                    if (node.data.lhs >= self.store.locals.items.len) return false;
+                    const loc = self.store.locals.items[node.data.lhs];
+                    return !loc.is_temp and !loc.is_mut and loc.mode == .let_mode;
+                },
+                .hir_field_proj => cur_id = HirIndex.fromInt(node.data.lhs),
+                .hir_index_proj => {
+                    const idx_id = HirIndex.fromInt(node.data.rhs);
+                    if (idx_id.isNone() or idx_id.asInt() >= self.store.nodes.len) return false;
+                    const idx_node = self.store.getNode(idx_id);
+                    if (idx_node.tag == .hir_const_val) {
+                        cur_id = HirIndex.fromInt(node.data.lhs);
+                        continue;
+                    }
+                    if (idx_node.tag == .hir_var_ref and idx_node.data.lhs < self.store.locals.items.len) {
+                        const idx_loc = self.store.locals.items[idx_node.data.lhs];
+                        if (!idx_loc.is_mut and idx_loc.mode == .let_mode) {
+                            cur_id = HirIndex.fromInt(node.data.lhs);
+                            continue;
+                        }
+                    }
+                    return false;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    /// Returns `true` when `arg_hir` is an immutable `&mut T` place whose reborrow can safely defer past sibling args.
+    fn shouldDeferMutRefPlaceReborrow(
+        self: *HirLowerer,
+        arg_hir: HirIndex,
+        target_param_ty: TypeId,
+    ) bool {
+        if (arg_hir.isNone() or target_param_ty.isError()) return false;
+        if (!self.isImmutableDirectReborrowPlaceHir(arg_hir)) return false;
+
+        const arg_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.store.getNode(arg_hir).type_id));
+        if (arg_ty.isError() or self.pool.isOutRef(arg_ty)) return false;
+        const arg_ty_node = self.pool.getNode(arg_ty);
+        if (arg_ty_node.tag != .mut_ref_ty) return false;
+
+        const param_ty = self.pool.unwrapUnderlyingType(self.concreteType(target_param_ty));
+        if (param_ty.isError() or self.pool.isOutRef(param_ty)) return false;
+        return switch (self.pool.getNode(param_ty).tag) {
+            .mut_ref_ty, .ref_ty, .slice_ty, .soa_slice_ty => true,
+            else => false,
+        };
+    }
+
+    /// Returns `true` when `sig_view` has any `.let_mode` `&mut` / `&` / slice parameter that may trigger a two-phase reborrow.
+    fn canSigHaveMutRefReborrow(
+        self: *HirLowerer,
+        sig_view_opt: ?type_system.FnSignatureView,
+        param_offset: usize,
+    ) bool {
+        const sv = sig_view_opt orelse return false;
+        if (param_offset >= sv.paramCount()) return false;
+        for (param_offset..sv.paramCount()) |p_idx| {
+            if (sv.getParamMode(p_idx) != .let_mode) continue;
+            const p_ty = self.pool.unwrapUnderlyingType(self.concreteType(sv.getParamType(p_idx)));
+            if (p_ty.isError() or self.pool.isOutRef(p_ty)) continue;
+            switch (self.pool.getNode(p_ty).tag) {
+                .mut_ref_ty, .ref_ty, .slice_ty, .soa_slice_ty => return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Extracts the root local lexeme when `raw_arg_id` is an immutable `.let_mode` `&mut T` place expression.
+    fn extractDirectMutRefPlaceRootName(self: *const HirLowerer, raw_arg_id: NodeIndex) ?[]const u8 {
+        var cur_id = self.unwrapCallArgAst(raw_arg_id);
+        var saw_proj = false;
+        var depth: u32 = 0;
+        while (!cur_id.isNone() and cur_id.asInt() < self.ast_arena.countNodes() and depth < 32) : (depth += 1) {
+            const cur_node = self.ast_arena.getNode(cur_id);
+            switch (cur_node.tag) {
+                .tuple_lit => {
+                    const elems = self.getAstExtraSlice(cur_id, false);
+                    const is_grouping = elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                        self.cst_arena,
+                        self.tokens,
+                        self.ast_arena.getCstOrigin(cur_id),
+                    );
+                    if (!is_grouping) return null;
+                    cur_id = NodeIndex.fromInt(elems[0]);
+                },
+                .field_access, .index_expr => {
+                    if (cur_node.lhs.tag != .node) return null;
+                    saw_proj = true;
+                    cur_id = NodeIndex.fromInt(cur_node.lhs.payload);
+                },
+                .ident_expr, .self_val => {
+                    const lexeme = if (cur_node.tag == .self_val)
+                        "self"
+                    else
+                        symbol_resolver.extractTokenSlice(self.source, self.tokens, cur_node.main_token);
+                    const name_id = self.interner.lookup(lexeme) orelse return null;
+                    const local_id = self.active_name_to_local.get(name_id.asInt()) orelse return null;
+                    if (local_id >= self.store.locals.items.len) return null;
+                    const loc = self.store.locals.items[local_id];
+                    if (loc.is_temp or loc.is_mut or loc.mode != .let_mode) return null;
+                    if (!saw_proj) {
+                        const loc_ty = self.pool.unwrapUnderlyingType(self.concreteType(loc.type_id));
+                        if (loc_ty.isError() or self.pool.isOutRef(loc_ty) or
+                            self.pool.getNode(loc_ty).tag != .mut_ref_ty)
+                        {
+                            return null;
+                        }
+                    } else {
+                        const proj_ty = self.pool.unwrapUnderlyingType(
+                            self.concreteType(self.nodeType(self.unwrapCallArgAst(raw_arg_id))),
+                        );
+                        if (!proj_ty.isError() and
+                            (self.pool.isOutRef(proj_ty) or self.pool.getNode(proj_ty).tag != .mut_ref_ty))
+                        {
+                            return null;
+                        }
+                    }
+                    return lexeme;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Returns `true` when `provided_slots` (`len >= 2`) contains at least one immutable `&mut T` place argument.
+    fn hasTwoPhaseProvidedSlotReborrow(
+        self: *HirLowerer,
+        provided_slots: []const type_system.CallArgSlot,
+        sig_view_opt: ?type_system.FnSignatureView,
+        param_offset: usize,
+    ) bool {
+        if (provided_slots.len < 2 or !self.canSigHaveMutRefReborrow(sig_view_opt, param_offset)) return false;
+        for (provided_slots) |slot_item| {
+            if (self.extractDirectMutRefPlaceRootName(slot_item.arg_ast_node) != null) return true;
+        }
+        return false;
+    }
+
+    /// Returns `true` when `raw_val_args` (`len >= 2`) contains at least one immutable `&mut T` place argument.
+    fn hasTwoPhaseRawArgReborrow(
+        self: *HirLowerer,
+        raw_val_args: []const NodeIndex,
+        sig_view_opt: ?type_system.FnSignatureView,
+        param_offset: usize,
+    ) bool {
+        if (raw_val_args.len < 2 or !self.canSigHaveMutRefReborrow(sig_view_opt, param_offset)) return false;
+        for (raw_val_args) |arg_item| {
+            if (self.extractDirectMutRefPlaceRootName(arg_item) != null) return true;
+        }
+        return false;
+    }
+
+    /// Emits a synthetic mutable dereference `*ptr_hir` (`.category = .place_mut`).
+    fn emitSyntheticDerefMut(
+        self: *HirLowerer,
+        ptr_hir: HirIndex,
+        pointee_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        return self.emitNode(.{
+            .tag = .hir_unary_op,
+            .flags = .{ .category = .place_mut, .is_synthetic = true },
+            .type_id = self.concreteType(pointee_ty),
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(HirUnaryOp.deref), .rhs = ptr_hir.asInt() },
+        }, .none);
+    }
+
+    /// Synthesizes `&mut (*place)` or `&(*place)` when passing a place of type `&mut T` to a `&mut U` or `&U` parameter (`SW-051`).
+    fn reborrowMutRefPlaceArg(
+        self: *HirLowerer,
+        arg_hir: HirIndex,
+        target_param_ty: TypeId,
+        tok: TokenIndex,
+    ) anyerror!HirIndex {
+        if (arg_hir.isNone() or target_param_ty.isError()) return arg_hir;
+        if (!self.isReborrowablePlaceHir(arg_hir)) return arg_hir;
+
+        const arg_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.store.getNode(arg_hir).type_id));
+        if (arg_ty.isError() or self.pool.isOutRef(arg_ty)) return arg_hir;
+        const arg_ty_node = self.pool.getNode(arg_ty);
+        if (arg_ty_node.tag != .mut_ref_ty) return arg_hir;
+
+        const param_ty = self.pool.unwrapUnderlyingType(self.concreteType(target_param_ty));
+        if (param_ty.isError() or self.pool.isOutRef(param_ty)) return arg_hir;
+        const param_ty_node = self.pool.getNode(param_ty);
+
+        if (param_ty_node.tag == .mut_ref_ty) {
+            const pointee_ty = self.concreteType(TypeId.fromInt(arg_ty_node.lhs));
+            const deref_mut = try self.emitSyntheticDerefMut(arg_hir, pointee_ty, tok);
+            const fresh_mut_ty = try self.pool.internRef(pointee_ty, true);
+            const reborrowed = try self.emitSyntheticAddrOf(deref_mut, fresh_mut_ty, true, tok);
+            return self.applyImplicitCoercionIfNeeded(reborrowed, target_param_ty, tok);
+        }
+        if (param_ty_node.tag == .ref_ty or param_ty_node.tag == .slice_ty or param_ty_node.tag == .soa_slice_ty) {
+            const pointee_ty = self.concreteType(TypeId.fromInt(arg_ty_node.lhs));
+            const deref_imm = try self.emitSyntheticDeref(arg_hir, pointee_ty, tok);
+            const fresh_imm_ty = try self.pool.internRef(pointee_ty, false);
+            const reborrowed = try self.emitSyntheticAddrOf(deref_imm, fresh_imm_ty, false, tok);
+            return self.applyImplicitCoercionIfNeeded(reborrowed, target_param_ty, tok);
+        }
+        return arg_hir;
     }
 
     /// Emits a synthetic dereference `*ptr_hir`.
@@ -6591,11 +7139,13 @@ const HirLowerer = struct {
         var tail_hir: HirIndex = .none;
         if (block_node.rhs.tag == .node and self.comptime_loop_state == .normal) {
             const tail_ast_id = NodeIndex.fromInt(block_node.rhs.payload);
-            tail_hir = try self.lowerExpr(tail_ast_id, expected_ty);
-            if (!tail_hir.isNone() and self.store.getNode(tail_hir).type_id == .never_ty) {
-                try stmts.append(self.allocator, tail_hir.asInt());
-                tail_hir = .none;
-                has_diverged = true;
+            if (self.isAstStmtCfgEnabled(tail_ast_id)) {
+                tail_hir = try self.lowerExpr(tail_ast_id, expected_ty);
+                if (!tail_hir.isNone() and self.store.getNode(tail_hir).type_id == .never_ty) {
+                    try stmts.append(self.allocator, tail_hir.asInt());
+                    tail_hir = .none;
+                    has_diverged = true;
+                }
             }
         }
 
@@ -6784,14 +7334,37 @@ const HirLowerer = struct {
                 has_diverged.* = true;
             },
             .yield_stmt => {
+                const raw_ret_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.current_fn_ret_ty));
+                const ret_node = if (!raw_ret_ty.isError()) self.pool.getNode(raw_ret_ty) else null;
+                const base_elem_ty = if (ret_node) |rn|
+                    (if (rn.tag == .ref_ty or rn.tag == .mut_ref_ty) TypeId.fromInt(rn.lhs) else self.current_fn_ret_ty)
+                else
+                    self.current_fn_ret_ty;
+                var expected_yield_ty = base_elem_ty;
+                if (stmt_node.lhs.tag == .node) {
+                    const y_ast_id = NodeIndex.fromInt(stmt_node.lhs.payload);
+                    if (!y_ast_id.isNone() and y_ast_id.asInt() < self.ast_arena.countNodes()) {
+                        const y_ast = self.ast_arena.getNode(y_ast_id);
+                        if (y_ast.tag == .unary_expr and !y_ast.main_token.isNone() and
+                            self.tokens.getToken(y_ast.main_token).kind == .amp)
+                        {
+                            expected_yield_ty = try self.pool.internRef(base_elem_ty, self.is_in_subscript_inout_arm);
+                        }
+                    }
+                }
                 var val_hir = if (stmt_node.lhs.tag == .node)
                     try self.lowerPlaceWithMutCtx(
                         NodeIndex.fromInt(stmt_node.lhs.payload),
-                        self.current_fn_ret_ty,
+                        expected_yield_ty,
                         self.is_in_subscript_inout_arm,
                     )
                 else
                     try self.emitUnitConst(stmt_node.main_token, .none);
+                while (!val_hir.isNone() and self.store.getNode(val_hir).tag == .hir_cast and
+                    self.store.getNode(val_hir).flags.is_synthetic)
+                {
+                    val_hir = HirIndex.fromInt(self.store.getNode(val_hir).data.lhs);
+                }
                 if (!val_hir.isNone()) {
                     const val_node = self.store.getNode(val_hir);
                     if (val_node.tag == .hir_unary_op) {
@@ -7910,7 +8483,9 @@ const HirLowerer = struct {
         tok: TokenIndex,
     ) !struct { val_hir: HirIndex, val_ty: TypeId } {
         const concrete_elem = self.concreteType(elem_ty);
-        if (ref_mode == 0 or ref_mode == 3) return .{ .val_hir = elem_hir, .val_ty = concrete_elem };
+        if (ref_mode == 0 or ref_mode == 3 or ref_mode == 4) {
+            return .{ .val_hir = elem_hir, .val_ty = concrete_elem };
+        }
         if (!pat_id.isNone() and pat_id.asInt() < self.ast_arena.countNodes() and
             self.ast_arena.getNode(pat_id).tag == .bind_pat)
         {
@@ -8247,7 +8822,8 @@ const HirLowerer = struct {
             const iter_fn = self.sym_table.getSymbol(iter_method_sym).*;
             const iter_sig = self.pool.getFnSignatureView(iter_fn.type_id);
             if (std.mem.eql(u8, iter_fn.name_text, "next")) {
-                const raw_iter_hir = if (ref_mode == 3)
+                const is_consuming_for = ref_mode == 3 or ref_mode == 4;
+                const raw_iter_hir = if (is_consuming_for)
                     try self.lowerExpr(iter_id, .err_ty)
                 else
                     try self.lowerPlaceWithMutCtx(iter_id, .err_ty, true);
@@ -8257,6 +8833,12 @@ const HirLowerer = struct {
                     self.allocator,
                     (try self.emitLocalDeclNode(iter_slot, raw_iter_hir, tok)).asInt(),
                 );
+                if (is_consuming_for) {
+                    if (try self.resolveForCloseFinalizer(stmt_id, iter_val_ty)) |close_sym| {
+                        const close_defer = try self.emitScopedFinalizerDefer(close_sym, iter_slot, tok);
+                        try outer_stmts.append(self.allocator, close_defer.asInt());
+                    }
+                }
                 const idx_local_it = try self.allocTempLocal(.usize_ty, tok, true);
                 const zero_it = try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
                 try outer_stmts.append(
@@ -8300,7 +8882,12 @@ const HirLowerer = struct {
                     .data = .{ .lhs = callee_it.asInt(), .rhs = next_extra },
                 }, .none);
 
-                const opt_unwrapped = self.pool.unwrapUnderlyingType(opt_elem_ty);
+                var step_opt_hir = next_call;
+                var opt_unwrapped = self.pool.unwrapUnderlyingType(opt_elem_ty);
+                if (ref_mode == 4 and self.pool.getTag(opt_unwrapped) == .result_ty) {
+                    step_opt_hir = try self.lowerTryUnwrapValue(next_call, stmt_id, .err_ty, tok);
+                    opt_unwrapped = self.pool.unwrapUnderlyingType(self.store.getNode(step_opt_hir).type_id);
+                }
                 const it_elem_ty = if (self.pool.getTag(opt_unwrapped) == .optional_ty)
                     self.concreteType(TypeId.fromInt(self.pool.getNode(opt_unwrapped).lhs))
                 else
@@ -8362,7 +8949,7 @@ const HirLowerer = struct {
                     .flags = .{ .category = .rvalue, .is_synthetic = true },
                     .type_id = it_elem_ty,
                     .origin_token = tok,
-                    .data = .{ .lhs = next_call.asInt(), .rhs = m_extra },
+                    .data = .{ .lhs = step_opt_hir.asInt(), .rhs = m_extra },
                 }, .none);
 
                 const cur_idx_it = try self.allocTempLocal(.usize_ty, tok, false);
@@ -12124,24 +12711,85 @@ const HirLowerer = struct {
         }, expr_id);
     }
 
-    /// Lowers `with context.slot = val { body }` with `hir_defer` LIFO restoration and region push/pop (`SE-08`).
+    /// Lowers `with` context-slot overrides and scoped resource bindings with reverse-LIFO `hir_defer` cleanup (`SE-08`, `SW-042`).
     fn lowerWithExpr(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) anyerror!HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
         const tok = ast_node.main_token;
         const extra = self.getAstExtraSlice(expr_id, false);
-        const override_count: usize = if (extra.len >= 1) extra[0] else 0;
+        const clause_count: usize = if (extra.len >= 1) extra[0] else 0;
         const body_id = if (ast_node.rhs.tag == .node) NodeIndex.fromInt(ast_node.rhs.payload) else .none;
-        if (override_count == 0) {
+        if (clause_count == 0) {
             return self.lowerBlockExpr(body_id, target_ty, false);
         }
 
+        const local_checkpoint = self.local_shadow_log.items.len;
+        defer self.popLexicalLocalsTo(local_checkpoint);
+
         var with_stmts: std.ArrayListUnmanaged(u32) = .empty;
         defer with_stmts.deinit(self.allocator);
+        var clause_offsets: std.ArrayListUnmanaged(usize) = .empty;
+        defer clause_offsets.deinit(self.allocator);
+        var clause_tokens: std.ArrayListUnmanaged(TokenIndex) = .empty;
+        defer clause_tokens.deinit(self.allocator);
 
-        var ov_i: usize = 0;
-        while (ov_i < override_count and 1 + 2 * ov_i + 1 < extra.len) : (ov_i += 1) {
-            const slot_tok = TokenIndex.fromInt(extra[1 + 2 * ov_i]);
-            const val_ast_id = NodeIndex.fromInt(extra[1 + 2 * ov_i + 1]);
+        var clause_i: usize = 0;
+        while (clause_i < clause_count and
+            1 + (clause_i + 1) * syntax_arenas.WITH_CLAUSE_EXTRA_WORDS <= extra.len) : (clause_i += 1)
+        {
+            const base = 1 + clause_i * syntax_arenas.WITH_CLAUSE_EXTRA_WORDS;
+            const clause_flags: syntax_arenas.WithClauseFlags = @bitCast(extra[base]);
+            const clause_tok = TokenIndex.fromInt(extra[base + 1]);
+            try clause_offsets.append(self.allocator, with_stmts.items.len);
+            try clause_tokens.append(self.allocator, if (!clause_tok.isNone()) clause_tok else tok);
+            const type_ast_id = NodeIndex.fromInt(extra[base + 2]);
+            const val_ast_id = NodeIndex.fromInt(extra[base + 3]);
+
+            if (clause_flags.kind == .scoped_resource) {
+                var expected_res_ty: TypeId = .err_ty;
+                if (!type_ast_id.isNone()) {
+                    const recorded_ty = self.nodeType(type_ast_id);
+                    expected_res_ty = if (!recorded_ty.isError())
+                        self.concreteType(recorded_ty)
+                    else
+                        self.concreteType(self.resolveSimpleTypeAstFallback(type_ast_id));
+                }
+                const init_hir = try self.lowerExpr(val_ast_id, expected_res_ty);
+                const init_ty = self.store.getNode(init_hir).type_id;
+                const res_ty = self.concreteType(if (!expected_res_ty.isError()) expected_res_ty else init_ty);
+
+                var res_local: u32 = NONE_U32;
+                if (clause_flags.has_binding and !clause_flags.is_wildcard and !clause_tok.isNone()) {
+                    const bind_lex = symbol_resolver.extractTokenSlice(self.source, self.tokens, clause_tok);
+                    const bind_name = try self.interner.intern(bind_lex);
+                    const decl_span = if (clause_tok.asInt() < self.tokens.countTokens())
+                        self.tokens.getTokenSpan(self.store.file_id, clause_tok)
+                    else
+                        Span.init(self.store.file_id, 0, 0);
+                    res_local = try self.store.appendLocal(.{
+                        .name = bind_name,
+                        .type_id = res_ty,
+                        .decl_span = decl_span,
+                        .mode = .let_mode,
+                        .is_mut = clause_flags.is_mut,
+                        .is_param = false,
+                        .is_temp = false,
+                    });
+                    try self.pushLexicalLocal(bind_name, res_local);
+                } else {
+                    res_local = try self.allocTempLocal(res_ty, clause_tok, clause_flags.is_mut);
+                }
+                try with_stmts.append(
+                    self.allocator,
+                    (try self.emitLocalDeclNode(res_local, init_hir, clause_tok)).asInt(),
+                );
+                if (try self.resolveWithClauseFinalizer(expr_id, @intCast(clause_i), res_ty)) |finalizer_sym| {
+                    const close_defer = try self.emitScopedFinalizerDefer(finalizer_sym, res_local, clause_tok);
+                    try with_stmts.append(self.allocator, close_defer.asInt());
+                }
+                continue;
+            }
+
+            const slot_tok = clause_tok;
             const slot_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, slot_tok);
             const maybe_layout = type_system.ContextFieldLayout.fromFieldName(slot_name);
             const is_privileged_rng_seed = maybe_layout != null and
@@ -12309,7 +12957,33 @@ const HirLowerer = struct {
         const body_hir = try self.lowerBlockExpr(body_id, target_ty, false);
         const body_ty = self.store.getNode(body_hir).type_id;
         const final_ty = if (!target_ty.isError()) self.concreteType(target_ty) else body_ty;
-        return self.emitSyntheticBlock(with_stmts.items, body_hir, final_ty, tok);
+        if (clause_offsets.items.len == 0) {
+            return self.emitSyntheticBlock(with_stmts.items, body_hir, final_ty, tok);
+        }
+
+        // Nest each `with` clause in its own lexical `hir_block` (`is_synthetic = false`) so mixed
+        // `Scoped` defers and `AutoDrop` locals finalize in strict reverse-LIFO order at `with` exit (`E0306`):
+        var inner_hir = body_hir;
+        var rev_idx: usize = clause_offsets.items.len;
+        while (rev_idx > 0) {
+            rev_idx -= 1;
+            const start_off = clause_offsets.items[rev_idx];
+            const end_off = if (rev_idx + 1 < clause_offsets.items.len)
+                clause_offsets.items[rev_idx + 1]
+            else
+                with_stmts.items.len;
+            const c_stmts = with_stmts.items[start_off..end_off];
+            const extra_start = try self.store.appendLenPrefixedExtra(c_stmts);
+            const blk_cat: ValueCategory = if (final_ty == .never_ty) .diverging else .rvalue;
+            inner_hir = try self.emitNode(.{
+                .tag = .hir_block,
+                .flags = .{ .category = blk_cat, .is_synthetic = false },
+                .type_id = final_ty,
+                .origin_token = if (rev_idx == 0) tok else clause_tokens.items[rev_idx],
+                .data = .{ .lhs = extra_start, .rhs = inner_hir.asInt() },
+            }, if (rev_idx == 0) expr_id else .none);
+        }
+        return inner_hir;
     }
 
     /// Inserts an explicit `hir_cast` or zero-hole `fmt_args` node when `expected_ty` requires implicit coercion.
@@ -12339,7 +13013,7 @@ const HirLowerer = struct {
         const exp_node = self.pool.getNode(concrete_exp);
 
         if (act_node.tag == .mut_ref_ty and exp_node.tag == .ref_ty and act_node.lhs == exp_node.lhs) {
-            if (self.isPurePlaceHir(hir_id)) {
+            if (self.isReborrowablePlaceHir(hir_id)) {
                 const deref_pt = try self.emitSyntheticDeref(
                     hir_id,
                     self.concreteType(TypeId.fromInt(act_node.lhs)),
@@ -12354,6 +13028,38 @@ const HirLowerer = struct {
                 .origin_token = tok,
                 .data = .{ .lhs = hir_id.asInt(), .rhs = @backingInt(HirCastKind.ref_coerce) },
             }, .none);
+        }
+        if ((act_node.tag == .raw_ptr_ty or act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty) and
+            exp_node.tag == .raw_ptr_ty)
+        {
+            const is_exp_mut_ptr = exp_node.rhs != 0;
+            const is_act_mut_ptr = (act_node.tag == .raw_ptr_ty and act_node.rhs != 0) or
+                (act_node.tag == .mut_ref_ty and !self.pool.isOutRef(actual_ty));
+            if ((!is_exp_mut_ptr or is_act_mut_ptr) and !self.pool.isDynTraitPointee(concrete_exp)) {
+                var src_ptr_hir = hir_id;
+                if (act_node.tag == .mut_ref_ty and !self.pool.isOutRef(actual_ty) and
+                    self.isReborrowablePlaceHir(hir_id))
+                {
+                    const pt_ty = self.concreteType(TypeId.fromInt(act_node.lhs));
+                    const deref_pt = if (is_exp_mut_ptr)
+                        try self.emitSyntheticDerefMut(hir_id, pt_ty, tok)
+                    else
+                        try self.emitSyntheticDeref(hir_id, pt_ty, tok);
+                    src_ptr_hir = try self.emitSyntheticAddrOf(
+                        deref_pt,
+                        try self.pool.internRef(pt_ty, is_exp_mut_ptr),
+                        is_exp_mut_ptr,
+                        tok,
+                    );
+                }
+                return self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = concrete_exp,
+                    .origin_token = tok,
+                    .data = .{ .lhs = src_ptr_hir.asInt(), .rhs = @backingInt(HirCastKind.ptr_cast) },
+                }, .none);
+            }
         }
         if (act_node.tag == .mut_ref_ty and exp_node.tag == .mut_ref_ty and
             act_node.lhs == exp_node.lhs and act_node.rhs != exp_node.rhs)
@@ -12415,18 +13121,52 @@ const HirLowerer = struct {
                 {
                     return self.emitConstVal(.{ .bytes_val = .empty }, concrete_exp, tok, .none, true);
                 }
+                var arr_ref_src = hir_id;
+                if (act_node.tag == .mut_ref_ty and !self.pool.isOutRef(actual_ty) and
+                    self.isReborrowablePlaceHir(hir_id))
+                {
+                    const pt_ty = self.concreteType(act_inner_ty);
+                    const want_mut_reborrow = exp_node.tag == .mut_ref_ty;
+                    const deref_pt = if (want_mut_reborrow)
+                        try self.emitSyntheticDerefMut(hir_id, pt_ty, tok)
+                    else
+                        try self.emitSyntheticDeref(hir_id, pt_ty, tok);
+                    arr_ref_src = try self.emitSyntheticAddrOf(
+                        deref_pt,
+                        try self.pool.internRef(pt_ty, want_mut_reborrow),
+                        want_mut_reborrow,
+                        tok,
+                    );
+                }
                 return self.emitNode(.{
                     .tag = .hir_cast,
                     .flags = .{ .category = .rvalue, .is_synthetic = true },
                     .type_id = concrete_exp,
                     .origin_token = tok,
-                    .data = .{ .lhs = hir_id.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
+                    .data = .{ .lhs = arr_ref_src.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
                 }, .none);
             }
         }
         if (self.pool.getDynTraitInner(concrete_exp)) |exp_dyn_inner| {
             if (self.pool.getDynTraitInner(actual_ty)) |act_dyn_inner| {
                 if (act_dyn_inner == exp_dyn_inner) {
+                    var dyn_src = hir_id;
+                    if (act_node.tag == .mut_ref_ty and !self.pool.isOutRef(actual_ty) and
+                        self.isReborrowablePlaceHir(hir_id))
+                    {
+                        const pt_ty = self.concreteType(TypeId.fromInt(act_node.lhs));
+                        const want_mut_dyn = exp_node.tag == .mut_ref_ty;
+                        const deref_pt = if (want_mut_dyn)
+                            try self.emitSyntheticDerefMut(hir_id, pt_ty, tok)
+                        else
+                            try self.emitSyntheticDeref(hir_id, pt_ty, tok);
+                        dyn_src = try self.emitSyntheticAddrOf(
+                            deref_pt,
+                            try self.pool.internRef(pt_ty, want_mut_dyn),
+                            want_mut_dyn,
+                            tok,
+                        );
+                    }
                     const cast_kind: HirCastKind = if (act_node.tag == .mut_ref_ty and exp_node.tag == .ref_ty)
                         .ref_coerce
                     else if (act_node.tag == .raw_ptr_ty and exp_node.tag == .raw_ptr_ty)
@@ -12438,12 +13178,28 @@ const HirLowerer = struct {
                         .flags = .{ .category = .rvalue, .is_synthetic = true },
                         .type_id = concrete_exp,
                         .origin_token = tok,
-                        .data = .{ .lhs = hir_id.asInt(), .rhs = @backingInt(cast_kind) },
+                        .data = .{ .lhs = dyn_src.asInt(), .rhs = @backingInt(cast_kind) },
                     }, .none);
                 }
             } else if (act_node.tag == .ref_ty or act_node.tag == .mut_ref_ty or act_node.tag == .raw_ptr_ty) {
                 const concrete_ty = self.concreteType(TypeId.fromInt(act_node.lhs));
-                return self.emitDynCoerceIntrinsic(hir_id, concrete_ty, exp_dyn_inner, concrete_exp, tok);
+                var dyn_src = hir_id;
+                if (act_node.tag == .mut_ref_ty and !self.pool.isOutRef(actual_ty) and
+                    self.isReborrowablePlaceHir(hir_id))
+                {
+                    const want_mut_dyn = exp_node.tag == .mut_ref_ty or (exp_node.tag == .raw_ptr_ty and exp_node.rhs != 0);
+                    const deref_pt = if (want_mut_dyn)
+                        try self.emitSyntheticDerefMut(hir_id, concrete_ty, tok)
+                    else
+                        try self.emitSyntheticDeref(hir_id, concrete_ty, tok);
+                    dyn_src = try self.emitSyntheticAddrOf(
+                        deref_pt,
+                        try self.pool.internRef(concrete_ty, want_mut_dyn),
+                        want_mut_dyn,
+                        tok,
+                    );
+                }
+                return self.emitDynCoerceIntrinsic(dyn_src, concrete_ty, exp_dyn_inner, concrete_exp, tok);
             }
         }
         if (act_node.tag == .struct_ty and exp_node.tag == .struct_ty) {
@@ -14186,11 +14942,31 @@ const HirLowerer = struct {
 
         // [2] `yield place_expr` inside `subscript` (`DR-02` §2.2):
         if (op_kind == .ident and std.mem.eql(u8, op_lex, "yield")) {
+            const raw_ret_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.current_fn_ret_ty));
+            const ret_node = if (!raw_ret_ty.isError()) self.pool.getNode(raw_ret_ty) else null;
+            const base_elem_ty = if (ret_node) |rn|
+                (if (rn.tag == .ref_ty or rn.tag == .mut_ref_ty) TypeId.fromInt(rn.lhs) else self.current_fn_ret_ty)
+            else
+                self.current_fn_ret_ty;
+            var expected_yield_ty = base_elem_ty;
+            if (!inner_id.isNone() and inner_id.asInt() < self.ast_arena.countNodes()) {
+                const y_ast = self.ast_arena.getNode(inner_id);
+                if (y_ast.tag == .unary_expr and !y_ast.main_token.isNone() and
+                    self.tokens.getToken(y_ast.main_token).kind == .amp)
+                {
+                    expected_yield_ty = try self.pool.internRef(base_elem_ty, self.is_in_subscript_inout_arm);
+                }
+            }
             var yielded_hir = try self.lowerPlaceWithMutCtx(
                 inner_id,
-                self.current_fn_ret_ty,
+                expected_yield_ty,
                 self.is_in_subscript_inout_arm,
             );
+            while (!yielded_hir.isNone() and self.store.getNode(yielded_hir).tag == .hir_cast and
+                self.store.getNode(yielded_hir).flags.is_synthetic)
+            {
+                yielded_hir = HirIndex.fromInt(self.store.getNode(yielded_hir).data.lhs);
+            }
             if (!yielded_hir.isNone()) {
                 const yn = self.store.getNode(yielded_hir);
                 if (yn.tag == .hir_unary_op) {
@@ -16182,6 +16958,9 @@ const HirLowerer = struct {
                 &lowered_call_args,
             );
         } else {
+            const deferred_indirect_tys = try self.allocator.alloc(TypeId, pipe_val_args.items.len);
+            defer self.allocator.free(deferred_indirect_tys);
+            @memset(deferred_indirect_tys, .err_ty);
             for (pipe_val_args.items, 0..) |val_item_id, i| {
                 const param_ty: TypeId = if (sig_view) |sv|
                     (if (i < sv.paramCount()) sv.getParamType(i) else .err_ty)
@@ -16192,6 +16971,14 @@ const HirLowerer = struct {
                 else
                     .let_mode;
                 var arg_hir = try self.lowerExpr(self.unwrapCallArgAst(val_item_id), param_ty);
+                if (param_mode_pre != .inout_mode and param_mode_pre != .set_mode) {
+                    if (pipe_val_args.items.len >= 2 and self.shouldDeferMutRefPlaceReborrow(arg_hir, param_ty)) {
+                        deferred_indirect_tys[i] = param_ty;
+                        try lowered_call_args.append(self.allocator, arg_hir);
+                        continue;
+                    }
+                    arg_hir = try self.reborrowMutRefPlaceArg(arg_hir, param_ty, tok);
+                }
                 arg_hir = try self.applyCVariadicPromotionIfNeeded(arg_hir, sig_view, i, tok);
                 if (param_mode_pre != .inout_mode and param_mode_pre != .set_mode) {
                     const tmp_slot = try self.allocTempLocal(self.store.getNode(arg_hir).type_id, tok, false);
@@ -16199,6 +16986,14 @@ const HirLowerer = struct {
                     arg_hir = try self.emitVarRef(tmp_slot, tok, .none);
                 }
                 try lowered_call_args.append(self.allocator, arg_hir);
+            }
+            for (deferred_indirect_tys, 0..) |def_ty, i| {
+                if (def_ty.isError()) continue;
+                var reb_hir = try self.reborrowMutRefPlaceArg(lowered_call_args.items[i], def_ty, tok);
+                reb_hir = try self.applyCVariadicPromotionIfNeeded(reb_hir, sig_view, i, tok);
+                const tmp_slot = try self.allocTempLocal(self.store.getNode(reb_hir).type_id, tok, false);
+                try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(tmp_slot, reb_hir, tok)).asInt());
+                lowered_call_args.items[i] = try self.emitVarRef(tmp_slot, tok, .none);
             }
         }
 
@@ -16433,7 +17228,20 @@ const HirLowerer = struct {
         const inner_id = NodeIndex.fromInt(ast_node.lhs.payload);
         const concrete_fn_ret = self.concreteType(self.current_fn_ret_ty);
         const propagated_inner_ty = try self.computePropagatedCarrierExpectation(inner_id, target_ty, concrete_fn_ret);
-        var inner_hir = try self.lowerExpr(inner_id, propagated_inner_ty);
+        const raw_inner_hir = try self.lowerExpr(inner_id, propagated_inner_ty);
+        return self.lowerTryUnwrapValue(raw_inner_hir, expr_id, target_ty, tok);
+    }
+
+    /// Unwraps an evaluated `Option` or `Result` `raw_inner_hir`, returning early on `.None` / `.Err` with `@from` conversion.
+    fn lowerTryUnwrapValue(
+        self: *HirLowerer,
+        raw_inner_hir: HirIndex,
+        expr_id: NodeIndex,
+        target_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const concrete_fn_ret = self.concreteType(self.current_fn_ret_ty);
+        var inner_hir = raw_inner_hir;
         const raw_inner_ty = self.store.getNode(inner_hir).type_id;
         const inner_ty = self.pool.unwrapUnderlyingType(raw_inner_ty);
         if (inner_ty != raw_inner_ty) {
@@ -18195,12 +19003,16 @@ const HirLowerer = struct {
             .with_expr => {
                 const extra = self.getAstExtraSlice(node_id, false);
                 if (extra.len >= 1) {
-                    const pair_count: usize = extra[0];
-                    var pair_idx: usize = 0;
-                    while (pair_idx < pair_count and 2 + pair_idx * 2 < extra.len) : (pair_idx += 1) {
-                        if (self.hasDollarAstDepth(NodeIndex.fromInt(extra[2 + pair_idx * 2]), depth + 1)) {
-                            return true;
-                        }
+                    const clause_count: usize = extra[0];
+                    var clause_idx: usize = 0;
+                    while (clause_idx < clause_count and
+                        1 + (clause_idx + 1) * syntax_arenas.WITH_CLAUSE_EXTRA_WORDS <= extra.len) : (clause_idx += 1)
+                    {
+                        const base = 1 + clause_idx * syntax_arenas.WITH_CLAUSE_EXTRA_WORDS;
+                        const type_node = NodeIndex.fromInt(extra[base + 2]);
+                        const val_node = NodeIndex.fromInt(extra[base + 3]);
+                        if (!type_node.isNone() and self.hasDollarAstDepth(type_node, depth + 1)) return true;
+                        if (!val_node.isNone() and self.hasDollarAstDepth(val_node, depth + 1)) return true;
                     }
                 }
                 return node.rhs.tag == .node and
@@ -18514,7 +19326,14 @@ const HirLowerer = struct {
                         (if (param_ord < sv.paramCount()) self.concreteType(sv.getParamType(param_ord)) else .usize_ty)
                     else
                         .usize_ty;
-                    const idx_hir = try self.lowerExpr(NodeIndex.fromInt(raw_idx), param_ty);
+                    const param_mode = if (sig_view) |sv|
+                        (if (param_ord < sv.paramCount()) sv.getParamMode(param_ord) else .let_mode)
+                    else
+                        .let_mode;
+                    var idx_hir = try self.lowerExpr(NodeIndex.fromInt(raw_idx), param_ty);
+                    if (param_mode != .inout_mode and param_mode != .set_mode) {
+                        idx_hir = try self.reborrowMutRefPlaceArg(idx_hir, param_ty, tok);
+                    }
                     idx_slots[i] = try self.allocTempLocal(self.store.getNode(idx_hir).type_id, tok, false);
                     try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_slots[i], idx_hir, tok)).asInt());
                 }
@@ -18525,7 +19344,14 @@ const HirLowerer = struct {
                         (if (param_ord < sv.paramCount()) self.concreteType(sv.getParamType(param_ord)) else .usize_ty)
                     else
                         .usize_ty;
-                    const idx_hir = try self.lowerExpr(NodeIndex.fromInt(raw_idx), param_ty);
+                    const param_mode = if (sig_view) |sv|
+                        (if (param_ord < sv.paramCount()) sv.getParamMode(param_ord) else .let_mode)
+                    else
+                        .let_mode;
+                    var idx_hir = try self.lowerExpr(NodeIndex.fromInt(raw_idx), param_ty);
+                    if (param_mode != .inout_mode and param_mode != .set_mode) {
+                        idx_hir = try self.reborrowMutRefPlaceArg(idx_hir, param_ty, tok);
+                    }
                     idx_slots[i] = try self.allocTempLocal(self.store.getNode(idx_hir).type_id, tok, false);
                     try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_slots[i], idx_hir, tok)).asInt());
                 }
@@ -18642,7 +19468,12 @@ const HirLowerer = struct {
             if ((base_ty_node.tag == .array_ty or base_ty_node.tag == .soa_array_ty) and
                 base_node.flags.category == .rvalue)
             {
+                const is_const_rodata = !is_mut_slice_needed and base_node.tag == .hir_const_val and
+                    !self.pool.hasInteriorMut(base_node.type_id, self.sym_table);
                 const arr_tmp = try self.allocTempLocal(base_node.type_id, tok, is_mut_slice_needed);
+                if (is_const_rodata) {
+                    self.store.locals.items[arr_tmp].is_static_const_backing = true;
+                }
                 try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(arr_tmp, seq_base, tok)).asInt());
                 seq_base = try self.emitVarRef(arr_tmp, tok, .none);
                 base_node = self.store.getNode(seq_base);
@@ -18790,14 +19621,20 @@ const HirLowerer = struct {
                 const bound = try self.bindIndexReceiverForDollar(base_ast_id, is_mut_sub_needed, tok, &seq_stmts);
                 base_hir = bound.base_hir;
                 try self.dollar_len_stack.append(self.allocator, bound.len_slot);
-                const idx_hir = blk_sub_idx: {
+                var idx_hir = blk_sub_idx: {
                     defer _ = self.dollar_len_stack.pop();
                     break :blk_sub_idx try self.lowerExpr(idx_ast_id, idx_param_ty);
                 };
+                if (idx_mode != .inout_mode and idx_mode != .set_mode) {
+                    idx_hir = try self.reborrowMutRefPlaceArg(idx_hir, idx_param_ty, tok);
+                }
                 idx_slot = try self.allocTempLocal(self.store.getNode(idx_hir).type_id, tok, false);
                 try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_slot, idx_hir, tok)).asInt());
             } else {
-                const idx_hir = try self.lowerExpr(idx_ast_id, idx_param_ty);
+                var idx_hir = try self.lowerExpr(idx_ast_id, idx_param_ty);
+                if (idx_mode != .inout_mode and idx_mode != .set_mode) {
+                    idx_hir = try self.reborrowMutRefPlaceArg(idx_hir, idx_param_ty, tok);
+                }
                 idx_slot = try self.allocTempLocal(self.store.getNode(idx_hir).type_id, tok, false);
                 try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_slot, idx_hir, tok)).asInt());
                 base_hir = try self.lowerPlaceWithMutCtx(base_ast_id, .err_ty, is_mut_sub_needed);
@@ -19454,8 +20291,20 @@ const HirLowerer = struct {
                 defer self.allocator.free(slot_locals);
                 @memset(slot_locals, NONE_U32);
 
+                const deferred_reborrow_tys = try self.allocator.alloc(TypeId, total_non_self);
+                defer self.allocator.free(deferred_reborrow_tys);
+                @memset(deferred_reborrow_tys, .err_ty);
+
                 const has_omitted_default = mapping.provided_slots.len < formal_non_self;
-                const must_sequence = has_self_receiver or mapping.has_reordered_or_default or has_omitted_default;
+                const can_two_phase_reborrow = self.hasTwoPhaseProvidedSlotReborrow(
+                    mapping.provided_slots,
+                    sig_view,
+                    param_offset,
+                );
+                const must_sequence = has_self_receiver or
+                    mapping.has_reordered_or_default or
+                    has_omitted_default or
+                    can_two_phase_reborrow;
                 for (mapping.provided_slots) |slot| {
                     if (slot.param_index >= total_non_self) continue;
                     const full_idx = param_offset + @as(usize, slot.param_index);
@@ -19491,7 +20340,15 @@ const HirLowerer = struct {
                         try self.lowerPlaceWithMutCtx(unwrapped_arg_ast, eff_arg_target_ty, is_mut_arg);
                     if (is_mut_arg) {
                         arg_hir = self.unwrapPlaceProjectionArg(arg_hir, p_mode);
+                    } else if (can_two_phase_reborrow and self.shouldDeferMutRefPlaceReborrow(arg_hir, p_ty)) {
+                        slot_hirs[slot.param_index] = arg_hir;
+                        deferred_reborrow_tys[slot.param_index] = p_ty;
+                        if (self.store.getNode(arg_hir).tag == .hir_var_ref) {
+                            slot_locals[slot.param_index] = self.store.getNode(arg_hir).data.lhs;
+                        }
+                        continue;
                     } else {
+                        arg_hir = try self.reborrowMutRefPlaceArg(arg_hir, p_ty, tok);
                         arg_hir = try self.applyCVariadicPromotionIfNeeded(arg_hir, sig_view, full_idx, tok);
                     }
                     if (!must_sequence) {
@@ -19566,6 +20423,19 @@ const HirLowerer = struct {
                     slot_hirs[rel_idx] = try self.emitVarRef(tmp_slot, tok, .none);
                 }
 
+                for (deferred_reborrow_tys, 0..) |def_ty, rel_idx| {
+                    if (def_ty.isError()) continue;
+                    var reb_hir = try self.reborrowMutRefPlaceArg(slot_hirs[rel_idx], def_ty, tok);
+                    reb_hir = try self.applyCVariadicPromotionIfNeeded(reb_hir, sig_view, param_offset + rel_idx, tok);
+                    const tmp_slot = try self.allocTempLocal(self.store.getNode(reb_hir).type_id, tok, false);
+                    try out_seq_stmts.append(
+                        self.allocator,
+                        (try self.emitLocalDeclNode(tmp_slot, reb_hir, tok)).asInt(),
+                    );
+                    slot_locals[rel_idx] = tmp_slot;
+                    slot_hirs[rel_idx] = try self.emitVarRef(tmp_slot, tok, .none);
+                }
+
                 for (slot_hirs) |sh| {
                     if (!sh.isNone()) try out_arg_hirs.append(self.allocator, sh);
                 }
@@ -19599,8 +20469,12 @@ const HirLowerer = struct {
                 break;
             }
         }
+        const deferred_fb_tys = try self.allocator.alloc(TypeId, total_non_self);
+        defer self.allocator.free(deferred_fb_tys);
+        @memset(deferred_fb_tys, .err_ty);
+        const can_two_phase_fb = self.hasTwoPhaseRawArgReborrow(raw_val_args, sig_view, param_offset);
         const has_omitted_fallback = raw_val_args.len < formal_non_self_fb;
-        const is_seq_fallback_required = has_self_receiver or has_any_named or has_omitted_fallback;
+        const is_seq_fallback_required = has_self_receiver or has_any_named or has_omitted_fallback or can_two_phase_fb;
 
         for (raw_val_args, 0..) |raw_arg, call_i| {
             if (raw_arg != pipe_lhs_ast and bounded_args_cp == null) {
@@ -19651,7 +20525,15 @@ const HirLowerer = struct {
                 try self.lowerPlaceWithMutCtx(unwrapped_arg_ast, eff_arg_target_ty, is_mut_arg);
             if (is_mut_arg) {
                 arg_hir = self.unwrapPlaceProjectionArg(arg_hir, p_mode);
+            } else if (can_two_phase_fb and self.shouldDeferMutRefPlaceReborrow(arg_hir, p_ty)) {
+                slot_hirs[target_rel] = arg_hir;
+                deferred_fb_tys[target_rel] = p_ty;
+                if (self.store.getNode(arg_hir).tag == .hir_var_ref) {
+                    slot_locals[target_rel] = self.store.getNode(arg_hir).data.lhs;
+                }
+                continue;
             } else {
+                arg_hir = try self.reborrowMutRefPlaceArg(arg_hir, p_ty, tok);
                 arg_hir = try self.applyCVariadicPromotionIfNeeded(arg_hir, sig_view, full_idx, tok);
             }
             if (is_seq_fallback_required and !is_mut_arg) {
@@ -19700,6 +20582,18 @@ const HirLowerer = struct {
             try out_seq_stmts.append(
                 self.allocator,
                 (try self.emitLocalDeclNode(tmp_slot, def_hir, tok)).asInt(),
+            );
+            slot_locals[rel_idx] = tmp_slot;
+            slot_hirs[rel_idx] = try self.emitVarRef(tmp_slot, tok, .none);
+        }
+        for (deferred_fb_tys, 0..) |def_ty, rel_idx| {
+            if (def_ty.isError()) continue;
+            var reb_hir = try self.reborrowMutRefPlaceArg(slot_hirs[rel_idx], def_ty, tok);
+            reb_hir = try self.applyCVariadicPromotionIfNeeded(reb_hir, sig_view, param_offset + rel_idx, tok);
+            const tmp_slot = try self.allocTempLocal(self.store.getNode(reb_hir).type_id, tok, false);
+            try out_seq_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(tmp_slot, reb_hir, tok)).asInt(),
             );
             slot_locals[rel_idx] = tmp_slot;
             slot_hirs[rel_idx] = try self.emitVarRef(tmp_slot, tok, .none);
@@ -20449,6 +21343,14 @@ const HirLowerer = struct {
                 tables.getBuilderBlockStateType(expr_id)
             else
                 null;
+            const raw_indirect_hirs = try self.allocator.alloc(HirIndex, val_args.len);
+            defer self.allocator.free(raw_indirect_hirs);
+            @memset(raw_indirect_hirs, .none);
+            const deferred_ind_tys = try self.allocator.alloc(TypeId, val_args.len);
+            defer self.allocator.free(deferred_ind_tys);
+            @memset(deferred_ind_tys, .err_ty);
+            const ind_modes = try self.allocator.alloc(ParamMode, val_args.len);
+            defer self.allocator.free(ind_modes);
             for (val_args, 0..) |arg_id, i| {
                 const unwrapped_arg = self.unwrapCallArgAst(arg_id);
                 const p_ty = if (sig_view) |sv|
@@ -20459,6 +21361,7 @@ const HirLowerer = struct {
                     (if (i < fixed_arity) sv.getParamMode(i) else .let_mode)
                 else
                     .let_mode;
+                ind_modes[i] = p_mode;
                 var arg_hir: HirIndex = .none;
                 if (builder_state_ty != null and i + 1 == val_args.len and
                     self.ast_arena.getNode(unwrapped_arg).tag == .block)
@@ -20473,6 +21376,16 @@ const HirLowerer = struct {
                     const is_mut_arg = p_mode == .inout_mode or p_mode == .set_mode;
                     arg_hir = try self.lowerPlaceWithMutCtx(unwrapped_arg, p_ty, is_mut_arg);
                     arg_hir = self.unwrapPlaceProjectionArg(arg_hir, p_mode);
+                    if (!is_mut_arg) {
+                        if (val_args.len >= 2 and p_mode == .let_mode and
+                            self.shouldDeferMutRefPlaceReborrow(arg_hir, p_ty))
+                        {
+                            raw_indirect_hirs[i] = arg_hir;
+                            deferred_ind_tys[i] = p_ty;
+                            continue;
+                        }
+                        arg_hir = try self.reborrowMutRefPlaceArg(arg_hir, p_ty, tok);
+                    }
                     if (is_c_variadic and i >= fixed_arity) {
                         arg_hir = try self.applyCVariadicPromotionIfNeeded(arg_hir, sig_view, i, tok);
                     }
@@ -20482,7 +21395,23 @@ const HirLowerer = struct {
                     try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(tmp_slot, arg_hir, tok)).asInt());
                     arg_hir = try self.emitVarRef(tmp_slot, tok, .none);
                 }
-                try wrapped_args.append(self.allocator, (try self.wrapArgProjection(arg_hir, p_mode, tok)).asInt());
+                raw_indirect_hirs[i] = arg_hir;
+            }
+            for (deferred_ind_tys, 0..) |def_ty, i| {
+                if (def_ty.isError()) continue;
+                var reb_hir = try self.reborrowMutRefPlaceArg(raw_indirect_hirs[i], def_ty, tok);
+                if (is_c_variadic and i >= fixed_arity) {
+                    reb_hir = try self.applyCVariadicPromotionIfNeeded(reb_hir, sig_view, i, tok);
+                }
+                const tmp_slot = try self.allocTempLocal(self.store.getNode(reb_hir).type_id, tok, false);
+                try seq_stmts.append(self.allocator, (try self.emitLocalDeclNode(tmp_slot, reb_hir, tok)).asInt());
+                raw_indirect_hirs[i] = try self.emitVarRef(tmp_slot, tok, .none);
+            }
+            for (raw_indirect_hirs, 0..) |ind_hir, i| {
+                try wrapped_args.append(
+                    self.allocator,
+                    (try self.wrapArgProjection(ind_hir, ind_modes[i], tok)).asInt(),
+                );
             }
             if (ast_node.tag == .incomplete_call and sig_view != null) {
                 while (wrapped_args.items.len < fixed_arity) {
@@ -21767,26 +22696,30 @@ const HirLowerer = struct {
         }
         const fn_sym = self.sym_table.getSymbol(fn_sym_idx).*;
         var subst: type_system.NominalTypeSubst = .{};
+        var owner_tp_scope: ScopeId = .none;
         if (!fn_sym.owner_def_id.isNone()) {
             if (self.sym_table.def_to_symbol.get(fn_sym.owner_def_id.asInt())) |owner_idx| {
-                const owner_sym = self.sym_table.getSymbol(owner_idx).*;
-                if (!owner_sym.target_scope.isNone()) {
-                    for (self.sym_table.getScopeMembers(owner_sym.target_scope)) |m_idx| {
-                        if (subst.len >= call_type_args.len or
-                            subst.len >= type_system.NominalTypeSubst.MAX_PARAMS) break;
-                        const m_sym = self.sym_table.getSymbol(m_idx).*;
-                        if (m_sym.kind == .type_param_sym and !m_sym.type_id.isError()) {
-                            subst.keys[subst.len] = m_sym.type_id;
-                            subst.const_syms[subst.len] = .empty;
-                            subst.vals[subst.len] = call_type_args[subst.len];
-                            subst.len += 1;
-                        } else if (m_sym.kind == .const_param_sym) {
-                            subst.keys[subst.len] = .err_ty;
-                            subst.const_syms[subst.len] = m_sym.name;
-                            subst.vals[subst.len] = call_type_args[subst.len];
-                            subst.len += 1;
-                        }
-                    }
+                owner_tp_scope = self.sym_table.getSymbol(owner_idx).target_scope;
+            }
+        }
+        if (owner_tp_scope.isNone()) {
+            owner_tp_scope = self.sym_table.resolveEffectiveOwnerTypeParamScope(fn_sym_idx);
+        }
+        if (!owner_tp_scope.isNone()) {
+            for (self.sym_table.getScopeMembers(owner_tp_scope)) |m_idx| {
+                if (subst.len >= call_type_args.len or
+                    subst.len >= type_system.NominalTypeSubst.MAX_PARAMS) break;
+                const m_sym = self.sym_table.getSymbol(m_idx).*;
+                if (m_sym.kind == .type_param_sym and !m_sym.type_id.isError()) {
+                    subst.keys[subst.len] = m_sym.type_id;
+                    subst.const_syms[subst.len] = .empty;
+                    subst.vals[subst.len] = call_type_args[subst.len];
+                    subst.len += 1;
+                } else if (m_sym.kind == .const_param_sym) {
+                    subst.keys[subst.len] = .err_ty;
+                    subst.const_syms[subst.len] = m_sym.name;
+                    subst.vals[subst.len] = call_type_args[subst.len];
+                    subst.len += 1;
                 }
             }
         }
@@ -22298,7 +23231,17 @@ const HirLowerer = struct {
             .simd_store_unaligned => .unit_ty,
             .compile_error, .panic, .trap, .sys_exit => .never_ty,
             .sys_write => .isize_ty,
-            .atomic_load, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg => if (type_arg_nodes.len >= 1)
+            .atomic_load,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_nand,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_rmw_min,
+            .atomic_rmw_max,
+            => if (type_arg_nodes.len >= 1)
                 type_args[0]
             else
                 .usize_ty,
@@ -24043,7 +24986,15 @@ const HirLowerer = struct {
                         val_args.len == 0)
                     {
                         const want_mut = std.mem.eql(u8, member_name, "cast_mut");
-                        const pointee_ty = self.concreteType(TypeId.fromInt(self.pool.getNode(unwrapped_raw_m).lhs));
+                        const pointee_ty = if (type_arg_nodes.len >= 1) blk_mut_cast_pt: {
+                            const arg_ty = self.nodeType(type_arg_nodes[0]);
+                            break :blk_mut_cast_pt if (!arg_ty.isError())
+                                self.concreteType(arg_ty)
+                            else
+                                self.concreteType(
+                                    self.resolveSimpleTypeAstFallbackWithAllow(type_arg_nodes[0], true, true),
+                                );
+                        } else self.concreteType(TypeId.fromInt(self.pool.getNode(unwrapped_raw_m).lhs));
                         const dst_ptr_ty = if (!expr_res_ty.isError() and
                             self.pool.getTag(self.pool.unwrapUnderlyingType(expr_res_ty)) == .raw_ptr_ty)
                             expr_res_ty
@@ -24452,7 +25403,12 @@ const HirLowerer = struct {
                         std.mem.eql(u8, member_name, "split_at_mut")) and val_args.len == 1)
                     {
                         const want_mut = std.mem.eql(u8, member_name, "split_at_mut");
-                        const raw_sl = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, want_mut);
+                        const raw_sl = blk_split_base: {
+                            const saved_imm_ctx = self.is_imm_borrow_place_ctx;
+                            self.is_imm_borrow_place_ctx = !want_mut;
+                            defer self.is_imm_borrow_place_ctx = saved_imm_ctx;
+                            break :blk_split_base try self.lowerPlaceWithMutCtx(recv_id, .err_ty, want_mut);
+                        };
                         const sl_ty = try self.pool.internSlice(elem_ty, false);
                         const sl_ref_ty = try self.pool.internRef(sl_ty, want_mut);
                         const deref_sl = try self.autoDerefPlace(raw_sl, tok);
@@ -24510,6 +25466,38 @@ const HirLowerer = struct {
                     val_args,
                     tok,
                 )) |endian_hir| return endian_hir;
+
+                if (try self.tryLowerBuiltinAsciiScalarMethod(
+                    expr_id,
+                    recv_id,
+                    recv_prim_ty,
+                    member_name,
+                    val_args,
+                    tok,
+                )) |ascii_hir| return ascii_hir;
+
+                if (recv_prim_ty == .str_ty) {
+                    if (try self.tryLowerBuiltinStrMethod(
+                        expr_id,
+                        recv_id,
+                        member_name,
+                        val_args,
+                        expr_res_ty,
+                        tok,
+                    )) |str_hir| return str_hir;
+                }
+
+                if (recv_prim_ty.isIntegerPrimitive()) {
+                    if (try self.tryLowerBuiltinIntegerMethod(
+                        expr_id,
+                        recv_id,
+                        recv_prim_ty,
+                        member_name,
+                        val_args,
+                        expr_res_ty,
+                        tok,
+                    )) |int_method_hir| return int_method_hir;
+                }
 
                 // [M4] Scalar bit, endian, and float methods (`leading_zeros`, `trailing_zeros`, `count_ones`, `rotate_*`, `swap_bytes`, `sqrt`):
                 if (val_args.len == 0) {
@@ -24797,6 +25785,10 @@ const HirLowerer = struct {
                             .{ .code = 7, .is_mut = false, .is_consume = false, .out_ty = .str_ty }
                         else if (std.mem.eql(u8, member_name, "finish") and val_args.len == 0)
                             .{ .code = 8, .is_mut = false, .is_consume = true, .out_ty = .str_ty }
+                        else if (std.mem.eql(u8, member_name, "push_utf8") and val_args.len == 1)
+                            .{ .code = 9, .is_mut = true, .is_consume = false, .out_ty = .bool_ty }
+                        else if (std.mem.eql(u8, member_name, "push_ascii_repeat") and val_args.len == 2)
+                            .{ .code = 10, .is_mut = true, .is_consume = false, .out_ty = .unit_ty }
                         else
                             null;
                     if (sb_op_opt) |sb_op| {
@@ -24805,21 +25797,47 @@ const HirLowerer = struct {
                         var extra_words: std.ArrayListUnmanaged(u32) = .empty;
                         defer extra_words.deinit(self.allocator);
 
-                        var arg0_hir: HirIndex = .none;
+                        var lowered_sb_args: [2]HirIndex = .{ .none, .none };
+                        var lowered_sb_arg_len: usize = 0;
                         if (val_args.len == 1) {
                             const expect_arg_ty: TypeId = if (sb_op.code == 2)
                                 .str_ty
                             else if (sb_op.code == 3)
                                 .char_ty
+                            else if (sb_op.code == 9)
+                                try self.pool.internRef(try self.pool.internSlice(.u8_ty, false), false)
                             else
                                 .fmt_args_ty;
-                            const raw_arg = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), expect_arg_ty);
+                            const raw_arg = try self.lowerBoundedMethodValArg(
+                                self.unwrapCallArgAst(val_args[0]),
+                                expect_arg_ty,
+                            );
                             const arg_slot = try self.allocTempLocal(self.store.getNode(raw_arg).type_id, tok, false);
                             try stmts.append(
                                 self.allocator,
                                 (try self.emitLocalDeclNode(arg_slot, raw_arg, tok)).asInt(),
                             );
-                            arg0_hir = try self.emitVarRef(arg_slot, tok, .none);
+                            lowered_sb_args[0] = try self.emitVarRef(arg_slot, tok, .none);
+                            lowered_sb_arg_len = 1;
+                        } else if (val_args.len == 2 and sb_op.code == 10) {
+                            const expected_pair = [2]TypeId{ .u8_ty, .usize_ty };
+                            for (expected_pair, 0..) |expect_ty, arg_idx| {
+                                const raw_arg = try self.lowerBoundedMethodValArg(
+                                    self.unwrapCallArgAst(val_args[arg_idx]),
+                                    expect_ty,
+                                );
+                                const arg_slot = try self.allocTempLocal(
+                                    self.store.getNode(raw_arg).type_id,
+                                    tok,
+                                    false,
+                                );
+                                try stmts.append(
+                                    self.allocator,
+                                    (try self.emitLocalDeclNode(arg_slot, raw_arg, tok)).asInt(),
+                                );
+                                lowered_sb_args[arg_idx] = try self.emitVarRef(arg_slot, tok, .none);
+                            }
+                            lowered_sb_arg_len = 2;
                         }
 
                         const recv_hir = if (sb_op.is_consume)
@@ -24836,11 +25854,11 @@ const HirLowerer = struct {
                         };
                         const op_c = try self.emitConstVal(.{ .int_val = sb_op.code }, .u32_ty, tok, .none, true);
                         try extra_words.append(self.allocator, 0);
-                        try extra_words.append(self.allocator, if (!arg0_hir.isNone()) 3 else 2);
+                        try extra_words.append(self.allocator, @intCast(2 + lowered_sb_arg_len));
                         try extra_words.append(self.allocator, op_c.asInt());
                         try extra_words.append(self.allocator, recv_hir.asInt());
-                        if (!arg0_hir.isNone()) {
-                            try extra_words.append(self.allocator, arg0_hir.asInt());
+                        for (lowered_sb_args[0..lowered_sb_arg_len]) |sb_arg_hir| {
+                            try extra_words.append(self.allocator, sb_arg_hir.asInt());
                         }
                         const ex = try self.store.appendExtraSlice(extra_words.items);
                         const sb_call = try self.emitNode(.{
@@ -25033,6 +26051,10 @@ const HirLowerer = struct {
                 .err_ty;
             const is_mut_self_pre = self_mode_pre == .inout_mode or self_mode_pre == .set_mode or
                 (!sig_self_ty_pre.isError() and self.pool.getTag(sig_self_ty_pre) == .mut_ref_ty);
+            const saved_imm_pre = self.is_imm_borrow_place_ctx;
+            self.is_imm_borrow_place_ctx = !is_mut_self_pre and
+                (!sig_self_ty_pre.isError() and self.pool.getTag(sig_self_ty_pre) == .ref_ty);
+            defer self.is_imm_borrow_place_ctx = saved_imm_pre;
             prelowered_self_recv = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_pre);
         }
 
@@ -25112,8 +26134,13 @@ const HirLowerer = struct {
                 .err_ty;
             const is_mut_self_needed = self_mode == .inout_mode or self_mode == .set_mode or
                 (!sig_self_ty.isError() and self.pool.getTag(sig_self_ty) == .mut_ref_ty);
-            var raw_recv_hir = prelowered_self_recv orelse
-                try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_needed);
+            var raw_recv_hir = prelowered_self_recv orelse blk_inst_recv: {
+                const saved_imm_inst = self.is_imm_borrow_place_ctx;
+                self.is_imm_borrow_place_ctx = !is_mut_self_needed and
+                    (!sig_self_ty.isError() and self.pool.getTag(sig_self_ty) == .ref_ty);
+                defer self.is_imm_borrow_place_ctx = saved_imm_inst;
+                break :blk_inst_recv try self.lowerPlaceWithMutCtx(recv_id, .err_ty, is_mut_self_needed);
+            };
             if (std.mem.eql(u8, method_sym.name_text, "call") and !std.mem.eql(u8, member_name, "call")) {
                 const deref_owner = try self.autoDerefPlace(raw_recv_hir, tok);
                 const owner_ty = self.pool.unwrapUnderlyingType(self.store.getNode(deref_owner).type_id);
@@ -25469,12 +26496,24 @@ const HirLowerer = struct {
         const is_get_copy = std.mem.eql(u8, member_name, "get_copy");
         const is_get_range = std.mem.eql(u8, member_name, "get_range");
         const is_get_range_mut = std.mem.eql(u8, member_name, "get_range_mut");
+        const is_first = std.mem.eql(u8, member_name, "first");
+        const is_first_mut = std.mem.eql(u8, member_name, "first_mut");
+        const is_last = std.mem.eql(u8, member_name, "last");
+        const is_last_mut = std.mem.eql(u8, member_name, "last_mut");
+        const is_as_slice = std.mem.eql(u8, member_name, "as_slice");
+        const is_as_mut_slice = std.mem.eql(u8, member_name, "as_mut_slice");
+        const is_set = std.mem.eql(u8, member_name, "set");
         const is_first_chunk = std.mem.eql(u8, member_name, "first_chunk");
         const is_first_chunk_mut = std.mem.eql(u8, member_name, "first_chunk_mut");
         const is_last_chunk = std.mem.eql(u8, member_name, "last_chunk");
         const is_last_chunk_mut = std.mem.eql(u8, member_name, "last_chunk_mut");
         const is_chunk_at = std.mem.eql(u8, member_name, "chunk_at");
         const is_chunk_at_mut = std.mem.eql(u8, member_name, "chunk_at_mut");
+
+        const unwrapped_elem = self.pool.unwrapUnderlyingType(elem_ty);
+        const is_u8_slice = unwrapped_elem == .u8_ty;
+        const is_u8_is_ascii = is_u8_slice and std.mem.eql(u8, member_name, "is_ascii");
+        const is_u8_eq_ignore_case = is_u8_slice and std.mem.eql(u8, member_name, "eq_ignore_ascii_case");
 
         const is_byte_read_le = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "read_le_u");
         const is_byte_read_be = elem_ty == .u8_ty and std.mem.startsWith(u8, member_name, "read_be_u");
@@ -25483,6 +26522,9 @@ const HirLowerer = struct {
         const is_byte_op = is_byte_read_le or is_byte_read_be or is_byte_write_le or is_byte_write_be;
 
         if (!is_get and !is_get_mut and !is_get_copy and !is_get_range and !is_get_range_mut and
+            !is_first and !is_first_mut and !is_last and !is_last_mut and
+            !is_as_slice and !is_as_mut_slice and !is_set and
+            !is_u8_is_ascii and !is_u8_eq_ignore_case and
             !is_first_chunk and !is_first_chunk_mut and !is_last_chunk and !is_last_chunk_mut and
             !is_chunk_at and !is_chunk_at_mut and !is_byte_op)
         {
@@ -25512,7 +26554,8 @@ const HirLowerer = struct {
             if (val_args.len != expect_arity) return null;
         }
 
-        const want_mut = is_get_mut or is_get_range_mut or is_first_chunk_mut or
+        const want_mut = is_get_mut or is_get_range_mut or is_first_mut or is_last_mut or
+            is_as_mut_slice or is_set or is_first_chunk_mut or
             is_last_chunk_mut or is_chunk_at_mut or is_byte_write_le or is_byte_write_be;
 
         var stmts: std.ArrayListUnmanaged(u32) = .empty;
@@ -25523,8 +26566,28 @@ const HirLowerer = struct {
         var range_start_local: u32 = NONE_U32;
         var range_end_local: u32 = NONE_U32;
         var write_val_local: u32 = NONE_U32;
+        var set_val_local: u32 = NONE_U32;
+        var other_u8_sl_local: u32 = NONE_U32;
 
-        if (is_get or is_get_mut or is_get_copy or is_chunk_at or is_chunk_at_mut or is_byte_op) {
+        if (is_set) {
+            if (val_args.len != 2) return null;
+            const idx_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+            idx_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_local, idx_hir, tok)).asInt());
+            const val_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[1]), elem_ty);
+            set_val_local = try self.allocTempLocal(elem_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(set_val_local, val_hir, tok)).asInt());
+        } else if (is_u8_eq_ignore_case) {
+            if (val_args.len != 1) return null;
+            const other_sl_ty = try self.pool.internRef(try self.pool.internSlice(elem_ty, false), false);
+            var other_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), other_sl_ty);
+            other_hir = try self.reborrowMutRefPlaceArg(other_hir, other_sl_ty, tok);
+            other_u8_sl_local = try self.allocTempLocal(other_sl_ty, tok, false);
+            try stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(other_u8_sl_local, other_hir, tok)).asInt(),
+            );
+        } else if (is_get or is_get_mut or is_get_copy or is_chunk_at or is_chunk_at_mut or is_byte_op) {
             if (val_args.len < 1) return null;
             const idx_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
             idx_local = try self.allocTempLocal(.usize_ty, tok, false);
@@ -25558,10 +26621,21 @@ const HirLowerer = struct {
         // [2] Normalize `[T; M]` / `[T]` / `&[mut] [T; M]` / `&[mut] [T]` receiver into `&[mut] [T]`:
         const sl_ty = try self.pool.internSlice(elem_ty, false);
         const sl_ref_ty = try self.pool.internRef(sl_ty, want_mut);
-        const raw_sl = try self.lowerPlaceWithMutCtx(recv_id, .err_ty, want_mut);
+        const raw_sl = blk_recv_sl: {
+            const saved_imm_ctx = self.is_imm_borrow_place_ctx;
+            self.is_imm_borrow_place_ctx = !want_mut;
+            defer self.is_imm_borrow_place_ctx = saved_imm_ctx;
+            break :blk_recv_sl try self.lowerPlaceWithMutCtx(recv_id, .err_ty, want_mut);
+        };
         var deref_sl = try self.autoDerefPlace(raw_sl, tok);
         if (recv_prim_node.tag == .array_ty and self.store.getNode(deref_sl).flags.category == .rvalue) {
-            const arr_tmp = try self.allocTempLocal(self.store.getNode(deref_sl).type_id, tok, want_mut);
+            const deref_node = self.store.getNode(deref_sl);
+            const is_const_rodata = !want_mut and deref_node.tag == .hir_const_val and
+                !self.pool.hasInteriorMut(deref_node.type_id, self.sym_table);
+            const arr_tmp = try self.allocTempLocal(deref_node.type_id, tok, want_mut);
+            if (is_const_rodata) {
+                self.store.locals.items[arr_tmp].is_static_const_backing = true;
+            }
             try stmts.append(self.allocator, (try self.emitLocalDeclNode(arr_tmp, deref_sl, tok)).asInt());
             deref_sl = try self.emitVarRef(arr_tmp, tok, .none);
         }
@@ -25581,11 +26655,168 @@ const HirLowerer = struct {
             }, .none);
         } else try self.emitSyntheticAddrOf(deref_sl, sl_ref_ty, want_mut, tok);
 
+        if (is_as_slice or is_as_mut_slice) {
+            if (stmts.items.len > 0) {
+                return try self.emitSyntheticBlock(stmts.items, sl_ref_init, sl_ref_ty, tok);
+            }
+            return sl_ref_init;
+        }
+
         const sl_local = try self.allocTempLocal(sl_ref_ty, tok, false);
         try stmts.append(self.allocator, (try self.emitLocalDeclNode(sl_local, sl_ref_init, tok)).asInt());
         const len_init = try self.emitSequenceLen(try self.emitVarRef(sl_local, tok, .none), sl_ref_ty, tok);
         const len_local = try self.allocTempLocal(.usize_ty, tok, false);
         try stmts.append(self.allocator, (try self.emitLocalDeclNode(len_local, len_init, tok)).asInt());
+
+        // [2b] `first`, `first_mut`, `last`, `last_mut`, `set`, `[u8].is_ascii`, `[u8].eq_ignore_ascii_case`:
+        if (is_first or is_first_mut or is_last or is_last_mut) {
+            const elem_ref_ty = try self.pool.internRef(elem_ty, want_mut);
+            const opt_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(elem_ref_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+            const zero_usize = try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
+            const cond_hir = try self.emitSyntheticBinOp(
+                .gt,
+                try self.emitVarRef(len_local, tok, .none),
+                zero_usize,
+                .bool_ty,
+                tok,
+            );
+            const off_hir = if (is_first or is_first_mut)
+                try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true)
+            else
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(len_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 1 }, .usize_ty, tok, .none, true),
+                    .usize_ty,
+                    tok,
+                );
+            const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+                0,
+                2,
+                (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                off_hir.asInt(),
+            });
+            const ptr_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = elem_ref_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                    .rhs = ptr_ex,
+                },
+            }, .none);
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{ptr_hir.asInt()});
+            const some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        if (is_set) {
+            const cond_hir = try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitVarRef(idx_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const is_zst_copy_elem = !self.pool.getFlags(elem_ty).has_type_vars and
+                type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) == .copy_tier and
+                type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    elem_ty,
+                    self.store.target_layout,
+                ).byte_size == 0;
+            if (is_zst_copy_elem) {
+                return try self.emitSyntheticBlock(stmts.items, cond_hir, .bool_ty, tok);
+            }
+            const elem_mut_ref_ty = try self.pool.internRef(elem_ty, true);
+            const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+                0,
+                2,
+                (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+                (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+            });
+            const ptr_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = elem_mut_ref_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                    .rhs = ptr_ex,
+                },
+            }, .none);
+            const deref_dst = try self.emitSyntheticDerefMut(ptr_hir, elem_ty, tok);
+            const assign_stmt = try self.emitSyntheticAssign(
+                deref_dst,
+                try self.emitVarRef(set_val_local, tok, .none),
+                tok,
+            );
+            const true_const = try self.emitConstVal(.{ .bool_val = true }, .bool_ty, tok, .none, true);
+            const false_const = try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true);
+            const then_blk = try self.emitSyntheticBlock(&[1]u32{assign_stmt.asInt()}, true_const, .bool_ty, tok);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ then_blk.asInt(), false_const.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .bool_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            const set_blk_extra = try self.store.appendLenPrefixedExtra(stmts.items);
+            return try self.emitNode(.{
+                .tag = .hir_block,
+                .flags = .{ .category = .rvalue, .is_synthetic = false },
+                .type_id = .bool_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = set_blk_extra, .rhs = if_hir.asInt() },
+            }, .none);
+        }
+
+        if (is_u8_is_ascii) {
+            return try self.emitByteSliceIsAsciiBlock(&stmts, sl_local, len_local, elem_ty, tok);
+        }
+
+        if (is_u8_eq_ignore_case) {
+            return try self.emitByteSliceEqIgnoreAsciiCaseBlock(
+                &stmts,
+                sl_local,
+                len_local,
+                other_u8_sl_local,
+                elem_ty,
+                tok,
+            );
+        }
 
         // [3] Branch cleanly with `@no_panic` wrapping arithmetic (`-%` / `+%`) and `slice_unchecked_ptr_at`:
         if (is_get or is_get_mut or is_get_copy) {
@@ -26058,6 +27289,1613 @@ const HirLowerer = struct {
             .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
         }, expr_id);
         return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+    }
+
+    /// Emits a `@no_panic` byte-slice `is_ascii(&self) -> bool` loop into `stmts` (`SW-030`).
+    fn emitByteSliceIsAsciiBlock(
+        self: *HirLowerer,
+        stmts: *std.ArrayListUnmanaged(u32),
+        sl_local: u32,
+        len_local: u32,
+        elem_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const ok_local = try self.allocTempLocal(.bool_ty, tok, true);
+        const true_const = try self.emitConstVal(.{ .bool_val = true }, .bool_ty, tok, .none, true);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(ok_local, true_const, tok)).asInt());
+
+        const idx_local = try self.allocTempLocal(.usize_ty, tok, true);
+        const zero_usize = try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_local, zero_usize, tok)).asInt());
+
+        const loop_id = self.next_loop_id;
+        self.next_loop_id += 1;
+
+        var loop_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer loop_stmts.deinit(self.allocator);
+
+        const lt_cond = try self.emitSyntheticBinOp(
+            .lt,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        try loop_stmts.append(self.allocator, (try self.emitLoopBreakIfFalse(lt_cond, loop_id, tok)).asInt());
+
+        const elem_ref_ty = try self.pool.internRef(elem_ty, false);
+        const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+            0,
+            2,
+            (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+            (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+        });
+        const ptr_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = elem_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = ptr_ex,
+            },
+        }, .none);
+        var byte_hir = try self.emitSyntheticDeref(ptr_hir, elem_ty, tok);
+        if (elem_ty != .u8_ty) {
+            byte_hir = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .u8_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = byte_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const high_bit = try self.emitSyntheticBinOp(
+            .bit_and,
+            byte_hir,
+            try self.emitConstVal(.{ .int_val = 0x80 }, .u8_ty, tok, .none, true),
+            .u8_ty,
+            tok,
+        );
+        const is_non_ascii = try self.emitSyntheticBinOp(
+            .ne,
+            high_bit,
+            try self.emitConstVal(.{ .int_val = 0 }, .u8_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const set_false = try self.emitSyntheticAssign(
+            try self.emitVarRef(ok_local, tok, .none),
+            try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true),
+            tok,
+        );
+        const brk_node = try self.emitNode(.{
+            .tag = .hir_break,
+            .flags = .{ .category = .diverging, .is_synthetic = true },
+            .type_id = .never_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = loop_id, .rhs = NONE_U32 },
+        }, .none);
+        const fail_blk = try self.emitSyntheticBlock(
+            &[2]u32{ set_false.asInt(), brk_node.asInt() },
+            .none,
+            .unit_ty,
+            tok,
+        );
+        const empty_else = try self.emitUnitConst(tok, .none);
+        const check_if_ex = try self.store.appendExtraSlice(&[2]u32{ fail_blk.asInt(), empty_else.asInt() });
+        const check_if = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = is_non_ascii.asInt(), .rhs = check_if_ex },
+        }, .none);
+        try loop_stmts.append(self.allocator, check_if.asInt());
+
+        const next_idx = try self.emitSyntheticBinOp(
+            .wrap_add,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = 1 }, .usize_ty, tok, .none, true),
+            .usize_ty,
+            tok,
+        );
+        try loop_stmts.append(
+            self.allocator,
+            (try self.emitSyntheticAssign(try self.emitVarRef(idx_local, tok, .none), next_idx, tok)).asInt(),
+        );
+
+        const loop_blk = try self.emitSyntheticBlock(loop_stmts.items, .none, .unit_ty, tok);
+        const loop_node = try self.emitNode(.{
+            .tag = .hir_loop,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = loop_blk.asInt(), .rhs = loop_id },
+        }, .none);
+        try stmts.append(self.allocator, loop_node.asInt());
+        return self.emitSyntheticBlock(stmts.items, try self.emitVarRef(ok_local, tok, .none), .bool_ty, tok);
+    }
+
+    /// Emits branchless `@no_panic` ASCII lowercase folding on a `.u8_ty` value (`if (b -% 'A') < 26 => b | 0x20 else b`).
+    fn emitAsciiToLowerU8Expr(self: *HirLowerer, byte_local: u32, tok: TokenIndex) !HirIndex {
+        const sub_a = try self.emitSyntheticBinOp(
+            .wrap_sub,
+            try self.emitVarRef(byte_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = 'A' }, .u8_ty, tok, .none, true),
+            .u8_ty,
+            tok,
+        );
+        const is_upper = try self.emitSyntheticBinOp(
+            .lt,
+            sub_a,
+            try self.emitConstVal(.{ .int_val = 26 }, .u8_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const lowered = try self.emitSyntheticBinOp(
+            .bit_or,
+            try self.emitVarRef(byte_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = 0x20 }, .u8_ty, tok, .none, true),
+            .u8_ty,
+            tok,
+        );
+        const unchanged = try self.emitVarRef(byte_local, tok, .none);
+        const if_ex = try self.store.appendExtraSlice(&[2]u32{ lowered.asInt(), unchanged.asInt() });
+        return self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .u8_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = is_upper.asInt(), .rhs = if_ex },
+        }, .none);
+    }
+
+    /// Emits a `@no_panic` byte-slice `eq_ignore_ascii_case(&self, other: &[u8]) -> bool` block (`SW-030`).
+    fn emitByteSliceEqIgnoreAsciiCaseBlock(
+        self: *HirLowerer,
+        stmts: *std.ArrayListUnmanaged(u32),
+        sl_local: u32,
+        len_local: u32,
+        other_sl_local: u32,
+        elem_ty: TypeId,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const other_sl_ty = try self.pool.internRef(try self.pool.internSlice(elem_ty, false), false);
+        const other_len_init = try self.emitSequenceLen(
+            try self.emitVarRef(other_sl_local, tok, .none),
+            other_sl_ty,
+            tok,
+        );
+        const other_len_local = try self.allocTempLocal(.usize_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(other_len_local, other_len_init, tok)).asInt());
+
+        const len_eq = try self.emitSyntheticBinOp(
+            .eq,
+            try self.emitVarRef(len_local, tok, .none),
+            try self.emitVarRef(other_len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+
+        var match_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer match_stmts.deinit(self.allocator);
+
+        const ok_local = try self.allocTempLocal(.bool_ty, tok, true);
+        const true_const = try self.emitConstVal(.{ .bool_val = true }, .bool_ty, tok, .none, true);
+        try match_stmts.append(self.allocator, (try self.emitLocalDeclNode(ok_local, true_const, tok)).asInt());
+
+        const idx_local = try self.allocTempLocal(.usize_ty, tok, true);
+        const zero_usize = try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true);
+        try match_stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_local, zero_usize, tok)).asInt());
+
+        const loop_id = self.next_loop_id;
+        self.next_loop_id += 1;
+
+        var loop_stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer loop_stmts.deinit(self.allocator);
+
+        const lt_cond = try self.emitSyntheticBinOp(
+            .lt,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        try loop_stmts.append(self.allocator, (try self.emitLoopBreakIfFalse(lt_cond, loop_id, tok)).asInt());
+
+        const elem_ref_ty = try self.pool.internRef(elem_ty, false);
+        const lhs_ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+            0,
+            2,
+            (try self.emitVarRef(sl_local, tok, .none)).asInt(),
+            (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+        });
+        const lhs_ptr = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = elem_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = lhs_ptr_ex,
+            },
+        }, .none);
+        var lhs_byte = try self.emitSyntheticDeref(lhs_ptr, elem_ty, tok);
+        if (elem_ty != .u8_ty) {
+            lhs_byte = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .u8_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = lhs_byte.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const lhs_byte_local = try self.allocTempLocal(.u8_ty, tok, false);
+        try loop_stmts.append(self.allocator, (try self.emitLocalDeclNode(lhs_byte_local, lhs_byte, tok)).asInt());
+
+        const rhs_ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+            0,
+            2,
+            (try self.emitVarRef(other_sl_local, tok, .none)).asInt(),
+            (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+        });
+        const rhs_ptr = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = elem_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = rhs_ptr_ex,
+            },
+        }, .none);
+        var rhs_byte = try self.emitSyntheticDeref(rhs_ptr, elem_ty, tok);
+        if (elem_ty != .u8_ty) {
+            rhs_byte = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .u8_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = rhs_byte.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const rhs_byte_local = try self.allocTempLocal(.u8_ty, tok, false);
+        try loop_stmts.append(self.allocator, (try self.emitLocalDeclNode(rhs_byte_local, rhs_byte, tok)).asInt());
+
+        const lhs_folded = try self.emitAsciiToLowerU8Expr(lhs_byte_local, tok);
+        const rhs_folded = try self.emitAsciiToLowerU8Expr(rhs_byte_local, tok);
+        const mismatch_cond = try self.emitSyntheticBinOp(.ne, lhs_folded, rhs_folded, .bool_ty, tok);
+
+        const set_false = try self.emitSyntheticAssign(
+            try self.emitVarRef(ok_local, tok, .none),
+            try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true),
+            tok,
+        );
+        const brk_node = try self.emitNode(.{
+            .tag = .hir_break,
+            .flags = .{ .category = .diverging, .is_synthetic = true },
+            .type_id = .never_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = loop_id, .rhs = NONE_U32 },
+        }, .none);
+        const fail_blk = try self.emitSyntheticBlock(
+            &[2]u32{ set_false.asInt(), brk_node.asInt() },
+            .none,
+            .unit_ty,
+            tok,
+        );
+        const empty_else = try self.emitUnitConst(tok, .none);
+        const check_if_ex = try self.store.appendExtraSlice(&[2]u32{ fail_blk.asInt(), empty_else.asInt() });
+        const check_if = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = mismatch_cond.asInt(), .rhs = check_if_ex },
+        }, .none);
+        try loop_stmts.append(self.allocator, check_if.asInt());
+
+        const next_idx = try self.emitSyntheticBinOp(
+            .wrap_add,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = 1 }, .usize_ty, tok, .none, true),
+            .usize_ty,
+            tok,
+        );
+        try loop_stmts.append(
+            self.allocator,
+            (try self.emitSyntheticAssign(try self.emitVarRef(idx_local, tok, .none), next_idx, tok)).asInt(),
+        );
+
+        const loop_blk = try self.emitSyntheticBlock(loop_stmts.items, .none, .unit_ty, tok);
+        const loop_node = try self.emitNode(.{
+            .tag = .hir_loop,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = loop_blk.asInt(), .rhs = loop_id },
+        }, .none);
+        try match_stmts.append(self.allocator, loop_node.asInt());
+
+        const loop_res_blk = try self.emitSyntheticBlock(
+            match_stmts.items,
+            try self.emitVarRef(ok_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const false_const = try self.emitConstVal(.{ .bool_val = false }, .bool_ty, tok, .none, true);
+        const outer_if_ex = try self.store.appendExtraSlice(&[2]u32{ loop_res_blk.asInt(), false_const.asInt() });
+        const outer_if = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .bool_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = len_eq.asInt(), .rhs = outer_if_ex },
+        }, .none);
+        return self.emitSyntheticBlock(stmts.items, outer_if, .bool_ty, tok);
+    }
+
+    /// Lowers the 13 built-in `@no_panic` ASCII classification and case-mapping methods on `u8` and `char` (`SW-030`).
+    fn tryLowerBuiltinAsciiScalarMethod(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        recv_prim_ty: TypeId,
+        member_name: []const u8,
+        val_args: []const NodeIndex,
+        tok: TokenIndex,
+    ) !?HirIndex {
+        if ((recv_prim_ty != .u8_ty and recv_prim_ty != .char_ty) or val_args.len != 0) return null;
+        const AsciiOp = enum {
+            is_ascii,
+            is_ascii_digit,
+            is_ascii_hexdigit,
+            is_ascii_alphabetic,
+            is_ascii_alphanumeric,
+            is_ascii_whitespace,
+            is_ascii_lowercase,
+            is_ascii_uppercase,
+            is_ascii_control,
+            is_ascii_graphic,
+            is_ascii_punctuation,
+            to_ascii_lowercase,
+            to_ascii_uppercase,
+        };
+        const ascii_op_map = std.StaticStringMap(AsciiOp).initComptime(.{
+            .{ "is_ascii", .is_ascii },
+            .{ "is_ascii_digit", .is_ascii_digit },
+            .{ "is_ascii_hexdigit", .is_ascii_hexdigit },
+            .{ "is_ascii_alphabetic", .is_ascii_alphabetic },
+            .{ "is_ascii_alphanumeric", .is_ascii_alphanumeric },
+            .{ "is_ascii_whitespace", .is_ascii_whitespace },
+            .{ "is_ascii_lowercase", .is_ascii_lowercase },
+            .{ "is_ascii_uppercase", .is_ascii_uppercase },
+            .{ "is_ascii_control", .is_ascii_control },
+            .{ "is_ascii_graphic", .is_ascii_graphic },
+            .{ "is_ascii_punctuation", .is_ascii_punctuation },
+            .{ "to_ascii_lowercase", .to_ascii_lowercase },
+            .{ "to_ascii_uppercase", .to_ascii_uppercase },
+        });
+        const op = ascii_op_map.get(member_name) orelse return null;
+
+        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        const raw_recv = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
+        const orig_ty = self.store.getNode(raw_recv).type_id;
+        var unwrapped_recv = raw_recv;
+        if (orig_ty != recv_prim_ty) {
+            unwrapped_recv = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = recv_prim_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = raw_recv.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const val_local = try self.allocTempLocal(recv_prim_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(val_local, unwrapped_recv, tok)).asInt());
+
+        const work_ty: TypeId = if (recv_prim_ty == .char_ty) .u32_ty else .u8_ty;
+        var work_local: u32 = val_local;
+        if (recv_prim_ty == .char_ty) {
+            const cast_u32 = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .u32_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = (try self.emitVarRef(val_local, tok, .none)).asInt(),
+                    .rhs = @backingInt(HirCastKind.int_to_int),
+                },
+            }, .none);
+            work_local = try self.allocTempLocal(.u32_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(work_local, cast_u32, tok)).asInt());
+        }
+
+        const tail_hir: HirIndex = switch (op) {
+            .is_ascii => try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitVarRef(work_local, tok, .none),
+                try self.emitConstVal(.{ .int_val = 0x80 }, work_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            ),
+            .is_ascii_digit => try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = '0' }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                ),
+                try self.emitConstVal(.{ .int_val = 10 }, work_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            ),
+            .is_ascii_hexdigit => blk_hex: {
+                const is_dig = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = '0' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 10 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const folded = try self.emitSyntheticBinOp(
+                    .bit_or,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                );
+                const is_af = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        folded,
+                        try self.emitConstVal(.{ .int_val = 'a' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 6 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                break :blk_hex try self.emitSyntheticBinOp(.bit_or, is_dig, is_af, .bool_ty, tok);
+            },
+            .is_ascii_alphabetic => blk_alpha: {
+                const folded = try self.emitSyntheticBinOp(
+                    .bit_or,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                );
+                break :blk_alpha try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        folded,
+                        try self.emitConstVal(.{ .int_val = 'a' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+            },
+            .is_ascii_alphanumeric => blk_alnum: {
+                const is_dig = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = '0' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 10 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const folded = try self.emitSyntheticBinOp(
+                    .bit_or,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                );
+                const is_az = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        folded,
+                        try self.emitConstVal(.{ .int_val = 'a' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                break :blk_alnum try self.emitSyntheticBinOp(.bit_or, is_dig, is_az, .bool_ty, tok);
+            },
+            .is_ascii_whitespace => blk_ws: {
+                const is_space = try self.emitSyntheticBinOp(
+                    .eq,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const in_ctrl_ws = try self.emitSyntheticBinOp(
+                    .le,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = 0x09 }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 0x04 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const not_vt = try self.emitSyntheticBinOp(
+                    .ne,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x0B }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const ctrl_ws = try self.emitSyntheticBinOp(.bit_and, in_ctrl_ws, not_vt, .bool_ty, tok);
+                break :blk_ws try self.emitSyntheticBinOp(.bit_or, is_space, ctrl_ws, .bool_ty, tok);
+            },
+            .is_ascii_lowercase => try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 'a' }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                ),
+                try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            ),
+            .is_ascii_uppercase => try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 'A' }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                ),
+                try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            ),
+            .is_ascii_control => blk_ctrl: {
+                const lt_space = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const is_del = try self.emitSyntheticBinOp(
+                    .eq,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x7F }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                break :blk_ctrl try self.emitSyntheticBinOp(.bit_or, lt_space, is_del, .bool_ty, tok);
+            },
+            .is_ascii_graphic => try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitSyntheticBinOp(
+                    .wrap_sub,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x21 }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                ),
+                try self.emitConstVal(.{ .int_val = 0x5E }, work_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            ),
+            .is_ascii_punctuation => blk_punct: {
+                const is_graph = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = 0x21 }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 0x5E }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const is_dig = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = '0' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 10 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const folded = try self.emitSyntheticBinOp(
+                    .bit_or,
+                    try self.emitVarRef(work_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                    work_ty,
+                    tok,
+                );
+                const is_az = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        folded,
+                        try self.emitConstVal(.{ .int_val = 'a' }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const is_alnum = try self.emitSyntheticBinOp(.bit_or, is_dig, is_az, .bool_ty, tok);
+                const not_alnum = try self.emitNode(.{
+                    .tag = .hir_unary_op,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = .bool_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = @backingInt(HirUnaryOp.logical_not), .rhs = is_alnum.asInt() },
+                }, .none);
+                break :blk_punct try self.emitSyntheticBinOp(.bit_and, is_graph, not_alnum, .bool_ty, tok);
+            },
+            .to_ascii_lowercase, .to_ascii_uppercase => blk_case_map: {
+                const is_to_lower = op == .to_ascii_lowercase;
+                const base_ch: i128 = if (is_to_lower) 'A' else 'a';
+                const in_range = try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitSyntheticBinOp(
+                        .wrap_sub,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = base_ch }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    ),
+                    try self.emitConstVal(.{ .int_val = 26 }, work_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                const mapped_work = if (is_to_lower)
+                    try self.emitSyntheticBinOp(
+                        .bit_or,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = 0x20 }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    )
+                else
+                    try self.emitSyntheticBinOp(
+                        .bit_and,
+                        try self.emitVarRef(work_local, tok, .none),
+                        try self.emitConstVal(.{ .int_val = 0xDF }, work_ty, tok, .none, true),
+                        work_ty,
+                        tok,
+                    );
+                var mapped_prim = mapped_work;
+                if (recv_prim_ty == .char_ty) {
+                    mapped_prim = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = .char_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = mapped_work.asInt(), .rhs = @backingInt(HirCastKind.int_to_int) },
+                    }, .none);
+                }
+                const unchanged_prim = try self.emitVarRef(val_local, tok, .none);
+                const if_ex = try self.store.appendExtraSlice(&[2]u32{ mapped_prim.asInt(), unchanged_prim.asInt() });
+                var res_hir = try self.emitNode(.{
+                    .tag = .hir_if,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = recv_prim_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = in_range.asInt(), .rhs = if_ex },
+                }, expr_id);
+                if (orig_ty != recv_prim_ty) {
+                    res_hir = try self.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = orig_ty,
+                        .origin_token = tok,
+                        .data = .{ .lhs = res_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                break :blk_case_map res_hir;
+            },
+        };
+        const out_ty = self.store.getNode(tail_hir).type_id;
+        return try self.emitSyntheticBlock(stmts.items, tail_hir, out_ty, tok);
+    }
+
+    /// Emits `((*slice_unchecked_ptr_at(bytes_local, idx_hir)) & 0xC0_u8) ==/!= 0x80_u8` UTF-8 continuation test.
+    fn emitUtf8ContinuationByteCheck(
+        self: *HirLowerer,
+        bytes_local: u32,
+        idx_hir: HirIndex,
+        want_continuation: bool,
+        tok: TokenIndex,
+    ) !HirIndex {
+        const u8_ref_ty = try self.pool.internRef(.u8_ty, false);
+        const ptr_ex = try self.store.appendExtraSlice(&[4]u32{
+            0,
+            2,
+            (try self.emitVarRef(bytes_local, tok, .none)).asInt(),
+            idx_hir.asInt(),
+        });
+        const ptr_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = u8_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = ptr_ex,
+            },
+        }, .none);
+        const byte_hir = try self.emitSyntheticDeref(ptr_hir, .u8_ty, tok);
+        const masked = try self.emitSyntheticBinOp(
+            .bit_and,
+            byte_hir,
+            try self.emitConstVal(.{ .int_val = 0xC0 }, .u8_ty, tok, .none, true),
+            .u8_ty,
+            tok,
+        );
+        return self.emitSyntheticBinOp(
+            if (want_continuation) .eq else .ne,
+            masked,
+            try self.emitConstVal(.{ .int_val = 0x80 }, .u8_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+    }
+
+    /// Lowers built-in `@no_panic` `str` UTF-8 boundary, range, and ASCII case methods (`SW-030`, `SW-032`).
+    fn tryLowerBuiltinStrMethod(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        member_name: []const u8,
+        val_args: []const NodeIndex,
+        expr_res_ty: TypeId,
+        tok: TokenIndex,
+    ) !?HirIndex {
+        const is_eq_ignore = std.mem.eql(u8, member_name, "eq_ignore_ascii_case") and val_args.len == 1;
+        const is_char_bound = std.mem.eql(u8, member_name, "is_char_boundary") and val_args.len == 1;
+        const is_floor_bound = std.mem.eql(u8, member_name, "floor_char_boundary") and val_args.len == 1;
+        const is_ceil_bound = std.mem.eql(u8, member_name, "ceil_char_boundary") and val_args.len == 1;
+        const is_get_range = std.mem.eql(u8, member_name, "get_range") and val_args.len == 2;
+        if (!is_eq_ignore and !is_char_bound and !is_floor_bound and !is_ceil_bound and !is_get_range) {
+            return null;
+        }
+
+        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer stmts.deinit(self.allocator);
+        const u8_sl_ref_ty = try self.pool.internRef(try self.pool.internSlice(.u8_ty, false), false);
+
+        if (is_eq_ignore) {
+            const other_str = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .str_ty);
+            const other_bytes = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = u8_sl_ref_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = other_str.asInt(), .rhs = @backingInt(HirCastKind.noop) },
+            }, .none);
+            const other_local = try self.allocTempLocal(u8_sl_ref_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(other_local, other_bytes, tok)).asInt());
+
+            const self_str = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
+            const self_bytes = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = u8_sl_ref_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = self_str.asInt(), .rhs = @backingInt(HirCastKind.noop) },
+            }, .none);
+            const self_local = try self.allocTempLocal(u8_sl_ref_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(self_local, self_bytes, tok)).asInt());
+            const len_init = try self.emitSequenceLen(try self.emitVarRef(self_local, tok, .none), u8_sl_ref_ty, tok);
+            const len_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(len_local, len_init, tok)).asInt());
+            return try self.emitByteSliceEqIgnoreAsciiCaseBlock(
+                &stmts,
+                self_local,
+                len_local,
+                other_local,
+                .u8_ty,
+                tok,
+            );
+        }
+
+        var idx_local: u32 = NONE_U32;
+        var end_local: u32 = NONE_U32;
+        const first_idx_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[0]), .usize_ty);
+        idx_local = try self.allocTempLocal(.usize_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(idx_local, first_idx_hir, tok)).asInt());
+        if (is_get_range) {
+            const second_idx_hir = try self.lowerExpr(self.unwrapCallArgAst(val_args[1]), .usize_ty);
+            end_local = try self.allocTempLocal(.usize_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(end_local, second_idx_hir, tok)).asInt());
+        }
+
+        const self_str = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
+        const self_bytes = try self.emitNode(.{
+            .tag = .hir_cast,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = u8_sl_ref_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = self_str.asInt(), .rhs = @backingInt(HirCastKind.noop) },
+        }, .none);
+        const bytes_local = try self.allocTempLocal(u8_sl_ref_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(bytes_local, self_bytes, tok)).asInt());
+        const len_init = try self.emitSequenceLen(try self.emitVarRef(bytes_local, tok, .none), u8_sl_ref_ty, tok);
+        const len_local = try self.allocTempLocal(.usize_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(len_local, len_init, tok)).asInt());
+
+        if (is_char_bound) {
+            const eq_len = try self.emitSyntheticBinOp(
+                .eq,
+                try self.emitVarRef(idx_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const lt_len = try self.emitSyntheticBinOp(
+                .lt,
+                try self.emitVarRef(idx_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            const is_lead = try self.emitUtf8ContinuationByteCheck(
+                bytes_local,
+                try self.emitVarRef(idx_local, tok, .none),
+                false,
+                tok,
+            );
+            const in_bounds_lead = try self.emitSyntheticBinOp(.logical_and, lt_len, is_lead, .bool_ty, tok);
+            const cond_hir = try self.emitSyntheticBinOp(.logical_or, eq_len, in_bounds_lead, .bool_ty, tok);
+            return try self.emitSyntheticBlock(stmts.items, cond_hir, .bool_ty, tok);
+        }
+
+        if (is_floor_bound or is_ceil_bound) {
+            const ge_len = try self.emitSyntheticBinOp(
+                .ge,
+                try self.emitVarRef(idx_local, tok, .none),
+                try self.emitVarRef(len_local, tok, .none),
+                .bool_ty,
+                tok,
+            );
+            var walk_stmts: std.ArrayListUnmanaged(u32) = .empty;
+            defer walk_stmts.deinit(self.allocator);
+            const cur_local = try self.allocTempLocal(.usize_ty, tok, true);
+            try walk_stmts.append(
+                self.allocator,
+                (try self.emitLocalDeclNode(cur_local, try self.emitVarRef(idx_local, tok, .none), tok)).asInt(),
+            );
+
+            const loop_id = self.next_loop_id;
+            self.next_loop_id += 1;
+            var loop_stmts: std.ArrayListUnmanaged(u32) = .empty;
+            defer loop_stmts.deinit(self.allocator);
+
+            const range_guard = if (is_floor_bound)
+                try self.emitSyntheticBinOp(
+                    .gt,
+                    try self.emitVarRef(cur_local, tok, .none),
+                    try self.emitConstVal(.{ .int_val = 0 }, .usize_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                )
+            else
+                try self.emitSyntheticBinOp(
+                    .lt,
+                    try self.emitVarRef(cur_local, tok, .none),
+                    try self.emitVarRef(len_local, tok, .none),
+                    .bool_ty,
+                    tok,
+                );
+            const is_cont = try self.emitUtf8ContinuationByteCheck(
+                bytes_local,
+                try self.emitVarRef(cur_local, tok, .none),
+                true,
+                tok,
+            );
+            const keep_going = try self.emitSyntheticBinOp(.logical_and, range_guard, is_cont, .bool_ty, tok);
+            try loop_stmts.append(self.allocator, (try self.emitLoopBreakIfFalse(keep_going, loop_id, tok)).asInt());
+
+            const step_val = try self.emitSyntheticBinOp(
+                if (is_floor_bound) .wrap_sub else .wrap_add,
+                try self.emitVarRef(cur_local, tok, .none),
+                try self.emitConstVal(.{ .int_val = 1 }, .usize_ty, tok, .none, true),
+                .usize_ty,
+                tok,
+            );
+            try loop_stmts.append(
+                self.allocator,
+                (try self.emitSyntheticAssign(try self.emitVarRef(cur_local, tok, .none), step_val, tok)).asInt(),
+            );
+
+            const loop_blk = try self.emitSyntheticBlock(loop_stmts.items, .none, .unit_ty, tok);
+            const loop_node = try self.emitNode(.{
+                .tag = .hir_loop,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .unit_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = loop_blk.asInt(), .rhs = loop_id },
+            }, .none);
+            try walk_stmts.append(self.allocator, loop_node.asInt());
+            const walk_blk = try self.emitSyntheticBlock(
+                walk_stmts.items,
+                try self.emitVarRef(cur_local, tok, .none),
+                .usize_ty,
+                tok,
+            );
+            const clamp_hir = try self.emitVarRef(len_local, tok, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ clamp_hir.asInt(), walk_blk.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .usize_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = ge_len.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, .usize_ty, tok);
+        }
+
+        // `str.get_range(start, end) -> str?`:
+        const opt_str_ty = if (!expr_res_ty.isError())
+            expr_res_ty
+        else
+            try self.pool.internOptional(.str_ty);
+        const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_str_ty);
+        const start_le_end = try self.emitSyntheticBinOp(
+            .le,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitVarRef(end_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const end_le_len = try self.emitSyntheticBinOp(
+            .le,
+            try self.emitVarRef(end_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const range_in_bounds = try self.emitSyntheticBinOp(.logical_and, start_le_end, end_le_len, .bool_ty, tok);
+
+        const start_eq_len = try self.emitSyntheticBinOp(
+            .eq,
+            try self.emitVarRef(idx_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const start_is_lead = try self.emitUtf8ContinuationByteCheck(
+            bytes_local,
+            try self.emitVarRef(idx_local, tok, .none),
+            false,
+            tok,
+        );
+        const start_ok = try self.emitSyntheticBinOp(.logical_or, start_eq_len, start_is_lead, .bool_ty, tok);
+
+        const end_eq_len = try self.emitSyntheticBinOp(
+            .eq,
+            try self.emitVarRef(end_local, tok, .none),
+            try self.emitVarRef(len_local, tok, .none),
+            .bool_ty,
+            tok,
+        );
+        const end_is_lead = try self.emitUtf8ContinuationByteCheck(
+            bytes_local,
+            try self.emitVarRef(end_local, tok, .none),
+            false,
+            tok,
+        );
+        const end_ok = try self.emitSyntheticBinOp(.logical_or, end_eq_len, end_is_lead, .bool_ty, tok);
+
+        const bounds_and_start = try self.emitSyntheticBinOp(.logical_and, range_in_bounds, start_ok, .bool_ty, tok);
+        const cond_hir = try self.emitSyntheticBinOp(.logical_and, bounds_and_start, end_ok, .bool_ty, tok);
+
+        const sub_len_hir = try self.emitSyntheticBinOp(
+            .wrap_sub,
+            try self.emitVarRef(end_local, tok, .none),
+            try self.emitVarRef(idx_local, tok, .none),
+            .usize_ty,
+            tok,
+        );
+        const sub_ex = try self.store.appendExtraSlice(&[5]u32{
+            0,
+            3,
+            (try self.emitVarRef(bytes_local, tok, .none)).asInt(),
+            (try self.emitVarRef(idx_local, tok, .none)).asInt(),
+            sub_len_hir.asInt(),
+        });
+        const sub_sl_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = u8_sl_ref_ty,
+            .origin_token = tok,
+            .data = .{
+                .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.slice_unchecked_ptr_at),
+                .rhs = sub_ex,
+            },
+        }, .none);
+        const str_ex = try self.store.appendExtraSlice(&[3]u32{ 0, 1, sub_sl_hir.asInt() });
+        const sub_str_hir = try self.emitNode(.{
+            .tag = .hir_intrinsic_call,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = .str_ty,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(IntrinsicKind.str_from_utf8_unchecked), .rhs = str_ex },
+        }, .none);
+        const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{sub_str_hir.asInt()});
+        const some_hir = try self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{
+                .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                .rhs = some_ex,
+            },
+        }, .none);
+        const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+        const none_hir = try self.emitNode(.{
+            .tag = .hir_construct,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+        }, .none);
+        const if_ex = try self.store.appendExtraSlice(&[2]u32{ some_hir.asInt(), none_hir.asInt() });
+        const if_hir = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_hir.asInt(), .rhs = if_ex },
+        }, expr_id);
+        return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+    }
+
+    /// Lowers built-in `Integer` `checked_{add,sub,mul,div_ceil}` and `div_ceil` methods (`SW-041`, `SW-045`).
+    fn tryLowerBuiltinIntegerMethod(
+        self: *HirLowerer,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        recv_prim_ty: TypeId,
+        member_name: []const u8,
+        val_args: []const NodeIndex,
+        expr_res_ty: TypeId,
+        tok: TokenIndex,
+    ) !?HirIndex {
+        if (val_args.len != 1) return null;
+        const IntMethodOp = enum {
+            checked_add,
+            checked_sub,
+            checked_mul,
+            div_ceil,
+            checked_div_ceil,
+        };
+        const int_op_map = std.StaticStringMap(IntMethodOp).initComptime(.{
+            .{ "checked_add", .checked_add },
+            .{ "checked_sub", .checked_sub },
+            .{ "checked_mul", .checked_mul },
+            .{ "div_ceil", .div_ceil },
+            .{ "checked_div_ceil", .checked_div_ceil },
+        });
+        const op = int_op_map.get(member_name) orelse return null;
+
+        var stmts: std.ArrayListUnmanaged(u32) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        const raw_recv_ty = self.concreteType(self.unwrapRefType(self.nodeType(recv_id)));
+        const self_val_ty = if (!raw_recv_ty.isError()) raw_recv_ty else recv_prim_ty;
+        const prim_ty: TypeId = if (recv_prim_ty == .untyped_int_ty) .i32_ty else recv_prim_ty;
+        const is_signed = switch (prim_ty) {
+            .i8_ty, .i16_ty, .i32_ty, .i64_ty, .i128_ty, .isize_ty => true,
+            else => false,
+        };
+
+        // Evaluate `rhs` argument BEFORE `self` receiver (`DR-02` §2.2):
+        var rhs_hir = try self.lowerBoundedMethodValArg(self.unwrapCallArgAst(val_args[0]), self_val_ty);
+        if (self.store.getNode(rhs_hir).type_id != prim_ty) {
+            rhs_hir = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = prim_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = rhs_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const rhs_local = try self.allocTempLocal(prim_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(rhs_local, rhs_hir, tok)).asInt());
+
+        var lhs_hir = try self.autoDerefPlace(try self.lowerExpr(recv_id, .err_ty), tok);
+        if (self.store.getNode(lhs_hir).type_id != prim_ty) {
+            lhs_hir = try self.emitNode(.{
+                .tag = .hir_cast,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = prim_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = lhs_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_unwrap) },
+            }, .none);
+        }
+        const lhs_local = try self.allocTempLocal(prim_ty, tok, false);
+        try stmts.append(self.allocator, (try self.emitLocalDeclNode(lhs_local, lhs_hir, tok)).asInt());
+
+        if (op == .checked_add or op == .checked_sub or op == .checked_mul) {
+            const opt_ty = if (!expr_res_ty.isError())
+                expr_res_ty
+            else
+                try self.pool.internOptional(self_val_ty);
+            const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+            const op_code: i128 = switch (op) {
+                .checked_add => 0,
+                .checked_sub => 1,
+                .checked_mul => 2,
+                else => unreachable,
+            };
+            const wrap_bin: HirBinaryOp = switch (op) {
+                .checked_add => .wrap_add,
+                .checked_sub => .wrap_sub,
+                .checked_mul => .wrap_mul,
+                else => unreachable,
+            };
+            const op_const = try self.emitConstVal(.{ .int_val = op_code }, .u8_ty, tok, .none, true);
+            const ov_ex = try self.store.appendExtraSlice(&[5]u32{
+                0,
+                3,
+                op_const.asInt(),
+                (try self.emitVarRef(lhs_local, tok, .none)).asInt(),
+                (try self.emitVarRef(rhs_local, tok, .none)).asInt(),
+            });
+            const ov_hir = try self.emitNode(.{
+                .tag = .hir_intrinsic_call,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = .bool_ty,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = HIR_INTERNAL_INTRINSIC_FLAG | @backingInt(HirInternalIntrinsic.int_arith_overflow),
+                    .rhs = ov_ex,
+                },
+            }, .none);
+            var wrapped_val = try self.emitSyntheticBinOp(
+                wrap_bin,
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+                prim_ty,
+                tok,
+            );
+            if (self_val_ty != prim_ty) {
+                wrapped_val = try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = self_val_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = wrapped_val.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                }, .none);
+            }
+            const none_ex = try self.store.appendLenPrefixedExtra(&.{});
+            const none_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = none_ex },
+            }, .none);
+            const some_ex = try self.store.appendLenPrefixedExtra(&[1]u32{wrapped_val.asInt()});
+            const some_hir = try self.emitNode(.{
+                .tag = .hir_construct,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{
+                    .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                    .rhs = some_ex,
+                },
+            }, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ none_hir.asInt(), some_hir.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = ov_hir.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        if (op == .div_ceil) {
+            const quot_hir = try self.emitSyntheticBinOp(
+                .div,
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+                prim_ty,
+                tok,
+            );
+            const quot_local = try self.allocTempLocal(prim_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(quot_local, quot_hir, tok)).asInt());
+
+            const rem_hir = try self.emitSyntheticBinOp(
+                .rem,
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+                prim_ty,
+                tok,
+            );
+            const rem_local = try self.allocTempLocal(prim_ty, tok, false);
+            try stmts.append(self.allocator, (try self.emitLocalDeclNode(rem_local, rem_hir, tok)).asInt());
+
+            const zero_c = try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true);
+            const rem_nz = try self.emitSyntheticBinOp(
+                .ne,
+                try self.emitVarRef(rem_local, tok, .none),
+                zero_c,
+                .bool_ty,
+                tok,
+            );
+            const bump_cond = if (!is_signed)
+                rem_nz
+            else blk_signed_bump: {
+                const xor_signs = try self.emitSyntheticBinOp(
+                    .bit_xor,
+                    try self.emitVarRef(lhs_local, tok, .none),
+                    try self.emitVarRef(rhs_local, tok, .none),
+                    prim_ty,
+                    tok,
+                );
+                const same_sign = try self.emitSyntheticBinOp(
+                    .ge,
+                    xor_signs,
+                    try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true),
+                    .bool_ty,
+                    tok,
+                );
+                break :blk_signed_bump try self.emitSyntheticBinOp(.bit_and, rem_nz, same_sign, .bool_ty, tok);
+            };
+            const bumped = try self.emitSyntheticBinOp(
+                .wrap_add,
+                try self.emitVarRef(quot_local, tok, .none),
+                try self.emitConstVal(.{ .int_val = 1 }, prim_ty, tok, .none, true),
+                prim_ty,
+                tok,
+            );
+            const unbumped = try self.emitVarRef(quot_local, tok, .none);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ bumped.asInt(), unbumped.asInt() });
+            var res_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = prim_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = bump_cond.asInt(), .rhs = if_ex },
+            }, expr_id);
+            if (self_val_ty != prim_ty) {
+                res_hir = try self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = self_val_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = res_hir.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                }, .none);
+            }
+            return try self.emitSyntheticBlock(stmts.items, res_hir, self_val_ty, tok);
+        }
+
+        // `checked_div_ceil` (`@no_panic` 4-way sign-split for signed types so Pass-4 `Intv` proves 100% trap-free):
+        const opt_ty = if (!expr_res_ty.isError())
+            expr_res_ty
+        else
+            try self.pool.internOptional(self_val_ty);
+        const unwrapped_opt = self.pool.unwrapUnderlyingType(opt_ty);
+        const make_none = struct {
+            fn build(lowerer: *HirLowerer, u_opt: TypeId, t: TokenIndex) !HirIndex {
+                const n_ex = try lowerer.store.appendLenPrefixedExtra(&.{});
+                return lowerer.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = u_opt,
+                    .origin_token = t,
+                    .data = .{ .lhs = @backingInt(HirConstructKind.optional_none), .rhs = n_ex },
+                }, .none);
+            }
+        }.build;
+        const make_some = struct {
+            fn build(lowerer: *HirLowerer, val_h: HirIndex, val_t: TypeId, p_t: TypeId, u_opt: TypeId, t: TokenIndex) !HirIndex {
+                var wrapped = val_h;
+                if (val_t != p_t) {
+                    wrapped = try lowerer.emitNode(.{
+                        .tag = .hir_cast,
+                        .flags = .{ .category = .rvalue, .is_synthetic = true },
+                        .type_id = val_t,
+                        .origin_token = t,
+                        .data = .{ .lhs = val_h.asInt(), .rhs = @backingInt(HirCastKind.distinct_wrap) },
+                    }, .none);
+                }
+                const s_ex = try lowerer.store.appendLenPrefixedExtra(&[1]u32{wrapped.asInt()});
+                return lowerer.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = u_opt,
+                    .origin_token = t,
+                    .data = .{
+                        .lhs = @as(u32, @backingInt(HirConstructKind.optional_some)) | (1 << 8),
+                        .rhs = s_ex,
+                    },
+                }, .none);
+            }
+        }.build;
+
+        if (!is_signed) {
+            const rhs_is_zero = try self.emitSyntheticBinOp(
+                .eq,
+                try self.emitVarRef(rhs_local, tok, .none),
+                try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            );
+            var div_stmts: std.ArrayListUnmanaged(u32) = .empty;
+            defer div_stmts.deinit(self.allocator);
+            const q_hir = try self.emitSyntheticBinOp(
+                .div,
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+                prim_ty,
+                tok,
+            );
+            const q_loc = try self.allocTempLocal(prim_ty, tok, false);
+            try div_stmts.append(self.allocator, (try self.emitLocalDeclNode(q_loc, q_hir, tok)).asInt());
+            const r_hir = try self.emitSyntheticBinOp(
+                .rem,
+                try self.emitVarRef(lhs_local, tok, .none),
+                try self.emitVarRef(rhs_local, tok, .none),
+                prim_ty,
+                tok,
+            );
+            const r_nz = try self.emitSyntheticBinOp(
+                .ne,
+                r_hir,
+                try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true),
+                .bool_ty,
+                tok,
+            );
+            const q_plus_1 = try self.emitSyntheticBinOp(
+                .wrap_add,
+                try self.emitVarRef(q_loc, tok, .none),
+                try self.emitConstVal(.{ .int_val = 1 }, prim_ty, tok, .none, true),
+                prim_ty,
+                tok,
+            );
+            const pick_ex = try self.store.appendExtraSlice(&[2]u32{
+                q_plus_1.asInt(),
+                (try self.emitVarRef(q_loc, tok, .none)).asInt(),
+            });
+            const ceil_val = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = prim_ty,
+                .origin_token = tok,
+                .data = .{ .lhs = r_nz.asInt(), .rhs = pick_ex },
+            }, .none);
+            const some_ceil = try make_some(self, ceil_val, self_val_ty, prim_ty, unwrapped_opt, tok);
+            const else_blk = try self.emitSyntheticBlock(div_stmts.items, some_ceil, unwrapped_opt, tok);
+            const none_hir = try make_none(self, unwrapped_opt, tok);
+            const if_ex = try self.store.appendExtraSlice(&[2]u32{ none_hir.asInt(), else_blk.asInt() });
+            const if_hir = try self.emitNode(.{
+                .tag = .hir_if,
+                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                .type_id = unwrapped_opt,
+                .origin_token = tok,
+                .data = .{ .lhs = rhs_is_zero.asInt(), .rhs = if_ex },
+            }, expr_id);
+            return try self.emitSyntheticBlock(stmts.items, if_hir, unwrapped_opt, tok);
+        }
+
+        // Signed 4-way split: [1] `rhs > 0`, [2] `rhs <= -2`, [3] `rhs == -1`, [4] `rhs == 0`:
+        const make_signed_arm = struct {
+            fn build(
+                lowerer: *HirLowerer,
+                l_loc: u32,
+                r_loc: u32,
+                is_pos_rhs: bool,
+                val_t: TypeId,
+                p_t: TypeId,
+                u_opt: TypeId,
+                t: TokenIndex,
+                some_fn: anytype,
+            ) !HirIndex {
+                var arm_stmts: std.ArrayListUnmanaged(u32) = .empty;
+                defer arm_stmts.deinit(lowerer.allocator);
+                const q_h = try lowerer.emitSyntheticBinOp(
+                    .div,
+                    try lowerer.emitVarRef(l_loc, t, .none),
+                    try lowerer.emitVarRef(r_loc, t, .none),
+                    p_t,
+                    t,
+                );
+                const q_l = try lowerer.allocTempLocal(p_t, t, false);
+                try arm_stmts.append(lowerer.allocator, (try lowerer.emitLocalDeclNode(q_l, q_h, t)).asInt());
+                const r_h = try lowerer.emitSyntheticBinOp(
+                    .rem,
+                    try lowerer.emitVarRef(l_loc, t, .none),
+                    try lowerer.emitVarRef(r_loc, t, .none),
+                    p_t,
+                    t,
+                );
+                const rem_cmp = try lowerer.emitSyntheticBinOp(
+                    if (is_pos_rhs) .gt else .lt,
+                    r_h,
+                    try lowerer.emitConstVal(.{ .int_val = 0 }, p_t, t, .none, true),
+                    .bool_ty,
+                    t,
+                );
+                const q_inc = try lowerer.emitSyntheticBinOp(
+                    .wrap_add,
+                    try lowerer.emitVarRef(q_l, t, .none),
+                    try lowerer.emitConstVal(.{ .int_val = 1 }, p_t, t, .none, true),
+                    p_t,
+                    t,
+                );
+                const p_ex = try lowerer.store.appendExtraSlice(&[2]u32{
+                    q_inc.asInt(),
+                    (try lowerer.emitVarRef(q_l, t, .none)).asInt(),
+                });
+                const c_val = try lowerer.emitNode(.{
+                    .tag = .hir_if,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = p_t,
+                    .origin_token = t,
+                    .data = .{ .lhs = rem_cmp.asInt(), .rhs = p_ex },
+                }, .none);
+                const s_node = try some_fn(lowerer, c_val, val_t, p_t, u_opt, t);
+                return lowerer.emitSyntheticBlock(arm_stmts.items, s_node, u_opt, t);
+            }
+        }.build;
+
+        const arm_pos = try make_signed_arm(
+            self,
+            lhs_local,
+            rhs_local,
+            true,
+            self_val_ty,
+            prim_ty,
+            unwrapped_opt,
+            tok,
+            make_some,
+        );
+        const arm_le_neg2 = try make_signed_arm(
+            self,
+            lhs_local,
+            rhs_local,
+            false,
+            self_val_ty,
+            prim_ty,
+            unwrapped_opt,
+            tok,
+            make_some,
+        );
+
+        const signed_min_val: i128 = switch (prim_ty) {
+            .i8_ty => std.math.minInt(i8),
+            .i16_ty => std.math.minInt(i16),
+            .i32_ty => std.math.minInt(i32),
+            .i64_ty => std.math.minInt(i64),
+            .i128_ty => std.math.minInt(i128),
+            .isize_ty => if (self.store.target_layout.ptr_byte_size == 4)
+                std.math.minInt(i32)
+            else
+                std.math.minInt(i64),
+            else => std.math.minInt(i64),
+        };
+        const lhs_eq_min = try self.emitSyntheticBinOp(
+            .eq,
+            try self.emitVarRef(lhs_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = signed_min_val }, prim_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const wrap_neg_lhs = try self.emitSyntheticBinOp(
+            .wrap_sub,
+            try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true),
+            try self.emitVarRef(lhs_local, tok, .none),
+            prim_ty,
+            tok,
+        );
+        const neg1_none = try make_none(self, unwrapped_opt, tok);
+        const neg1_some = try make_some(self, wrap_neg_lhs, self_val_ty, prim_ty, unwrapped_opt, tok);
+        const neg1_inner_ex = try self.store.appendExtraSlice(&[2]u32{ neg1_none.asInt(), neg1_some.asInt() });
+        const arm_neg1 = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = lhs_eq_min.asInt(), .rhs = neg1_inner_ex },
+        }, .none);
+
+        const arm_zero = try make_none(self, unwrapped_opt, tok);
+        const cond_eq_neg1 = try self.emitSyntheticBinOp(
+            .eq,
+            try self.emitVarRef(rhs_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = -1 }, prim_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const if_neg1_ex = try self.store.appendExtraSlice(&[2]u32{ arm_neg1.asInt(), arm_zero.asInt() });
+        const if_neg1 = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_eq_neg1.asInt(), .rhs = if_neg1_ex },
+        }, .none);
+
+        const cond_le_neg2 = try self.emitSyntheticBinOp(
+            .le,
+            try self.emitVarRef(rhs_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = -2 }, prim_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const if_le_neg2_ex = try self.store.appendExtraSlice(&[2]u32{ arm_le_neg2.asInt(), if_neg1.asInt() });
+        const if_le_neg2 = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_le_neg2.asInt(), .rhs = if_le_neg2_ex },
+        }, .none);
+
+        const cond_gt_zero = try self.emitSyntheticBinOp(
+            .gt,
+            try self.emitVarRef(rhs_local, tok, .none),
+            try self.emitConstVal(.{ .int_val = 0 }, prim_ty, tok, .none, true),
+            .bool_ty,
+            tok,
+        );
+        const root_if_ex = try self.store.appendExtraSlice(&[2]u32{ arm_pos.asInt(), if_le_neg2.asInt() });
+        const root_if = try self.emitNode(.{
+            .tag = .hir_if,
+            .flags = .{ .category = .rvalue, .is_synthetic = true },
+            .type_id = unwrapped_opt,
+            .origin_token = tok,
+            .data = .{ .lhs = cond_gt_zero.asInt(), .rhs = root_if_ex },
+        }, expr_id);
+        return try self.emitSyntheticBlock(stmts.items, root_if, unwrapped_opt, tok);
     }
 
     /// Recursively collects deduplicated trait `SymbolIndex`es from `raw_bound_ty` (`dyn_trait_ty`, `trait_ty`, or `.user_group`).
@@ -26570,7 +29408,8 @@ const HirLowerer = struct {
             if (branches.len >= 2) else_id = NodeIndex.fromInt(branches[1]);
         }
 
-        if (is_comptime_if and !cond_id.isNone()) {
+        const is_static_fold_if = is_comptime_if or (!cond_id.isNone() and self.isPureCfgConditionAst(cond_id, 0));
+        if (is_static_fold_if and !cond_id.isNone()) {
             const ct_checkpoint = self.comptime_shadow_log.items.len;
             defer self.popComptimeBindingsTo(ct_checkpoint);
             if (try self.tryEvalAstComptime(cond_id, .bool_ty)) |cond_val| {
@@ -26590,7 +29429,7 @@ const HirLowerer = struct {
                     return self.emitUnitConst(tok, expr_id);
                 }
                 if (self.ast_arena.getNode(else_id).tag == .if_expr) {
-                    return self.lowerIfExpr(else_id, target_ty, true);
+                    return self.lowerIfExpr(else_id, target_ty, is_comptime_if);
                 }
                 return if (self.ast_arena.getNode(else_id).tag == .block)
                     self.lowerBlockExpr(else_id, target_ty, false)
@@ -28340,11 +31179,14 @@ const HirLowerer = struct {
             const outer_tag = self.pool.getTag(outer_unw);
             if (outer_tag == .ref_ty) continue;
             const is_outer_mut_ref = outer_tag == .mut_ref_ty;
-            // Value locals captured by reference already mint a `place_addr` loan in `closure_make`, whereas
-            // `&mut T` outer slots copy the pointer SSA value and require a deref reborrow loan here:
-            if (!is_outer_mut_ref and
-                inner_slot < self.store.locals.items.len and
-                self.store.locals.items[inner_slot].is_ref_capture)
+            const is_outer_safe_mut_ref = is_outer_mut_ref and !self.pool.isOutRef(outer_unw);
+            const is_inner_ref_cap = inner_slot < self.store.locals.items.len and
+                self.store.locals.items[inner_slot].is_ref_capture;
+            const is_deref_copy_cap = outer_decl.is_ref_capture and !is_inner_ref_cap;
+            // `MirLowerer.lowerClosureNode` already mints a `place_addr` loan in `closure_make` for
+            // `is_addr_ref_cap` value locals and non-deref-copied safe `&mut T` outer slots (`SW-051`):
+            if ((!is_outer_mut_ref and is_inner_ref_cap) or
+                (is_outer_safe_mut_ref and !is_deref_copy_cap))
             {
                 continue;
             }
@@ -29348,22 +32190,54 @@ const HirLowerer = struct {
         tok: TokenIndex,
     ) !HirIndex {
         const recv_ty = self.store.getNode(raw_recv_hir).type_id;
-        if (recv_ty == param_ty) return raw_recv_hir;
+        if (recv_ty == param_ty) {
+            return self.reborrowMutRefPlaceArg(raw_recv_hir, param_ty, tok);
+        }
 
         const param_node = self.pool.getNode(param_ty);
         if (param_node.tag == .ref_ty or param_node.tag == .mut_ref_ty) {
             const wanted_inner = TypeId.fromInt(param_node.lhs);
             const deref_recv = try self.autoDerefPlace(raw_recv_hir, tok);
             const deref_ty = self.store.getNode(deref_recv).type_id;
+            const uw_deref = self.pool.unwrapUnderlyingType(deref_ty);
+            const uw_wanted = self.pool.unwrapUnderlyingType(wanted_inner);
+            const deref_node = self.pool.getNode(uw_deref);
+            const wanted_node = self.pool.getNode(uw_wanted);
+            const concrete_arr_elem = self.concreteType(TypeId.fromInt(deref_node.lhs));
+            if (((deref_node.tag == .array_ty and wanted_node.tag == .slice_ty) or
+                (deref_node.tag == .soa_array_ty and wanted_node.tag == .soa_slice_ty)) and
+                (concrete_arr_elem == self.concreteType(TypeId.fromInt(wanted_node.lhs)) or
+                    self.pool.getFlags(wanted_inner).has_type_vars))
+            {
+                const is_mut_ref = param_node.tag == .mut_ref_ty;
+                const cast_target_ty = if (self.pool.getFlags(wanted_inner).has_type_vars) blk_slice_ty: {
+                    const inst_slice_ty = try self.pool.internSlice(
+                        concrete_arr_elem,
+                        wanted_node.tag == .soa_slice_ty,
+                    );
+                    break :blk_slice_ty try self.pool.internRef(inst_slice_ty, is_mut_ref);
+                } else param_ty;
+                const ref_arr = try self.emitSyntheticAddrOf(
+                    deref_recv,
+                    try self.pool.internRef(deref_ty, is_mut_ref),
+                    is_mut_ref,
+                    tok,
+                );
+                return self.emitNode(.{
+                    .tag = .hir_cast,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = cast_target_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = ref_arr.asInt(), .rhs = @backingInt(HirCastKind.array_to_slice) },
+                }, .none);
+            }
             const is_same_nominal_family = blk_nom: {
-                const uw_deref = self.pool.unwrapUnderlyingType(deref_ty);
-                const uw_wanted = self.pool.unwrapUnderlyingType(wanted_inner);
                 if (uw_deref == uw_wanted) break :blk_nom true;
                 const sym_a = self.sym_table.type_to_symbol.get(uw_deref.toU32()) orelse break :blk_nom false;
                 const sym_b = self.sym_table.type_to_symbol.get(uw_wanted.toU32()) orelse break :blk_nom false;
                 break :blk_nom !sym_a.isNone() and sym_a == sym_b;
             };
-            const is_trait_self = self.pool.getTag(self.pool.unwrapUnderlyingType(wanted_inner)) == .trait_ty;
+            const is_trait_self = wanted_node.tag == .trait_ty;
             if (deref_ty == wanted_inner or is_same_nominal_family or is_trait_self or
                 self.pool.getFlags(wanted_inner).has_type_vars)
             {
@@ -31405,6 +34279,7 @@ const HirLowerer = struct {
 
         const unwrapped = self.pool.unwrapUnderlyingType(resolved_ty);
         if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return false;
+        if (self.pool.hasInteriorMut(unwrapped, self.sym_table)) return false;
         const ty_node = self.pool.getNode(unwrapped);
         if (ty_node.tag == .ref_ty) {
             const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(ty_node.lhs));
@@ -33142,6 +36017,12 @@ const HirLowerer = struct {
                 const v_count = val_arg_nodes.items.len;
 
                 switch (intr_kind) {
+                    .cfg => {
+                        if (self.evalCfgCallAst(expr_id)) |cfg_flag| {
+                            return .{ .bool_val = cfg_flag };
+                        }
+                        return null;
+                    },
                     .size_of => {
                         if (t_arg_0.isError() or self.pool.getFlags(t_arg_0).has_type_vars) return null;
                         const layout = type_system.computeTypeLayoutWithPool(
@@ -36338,9 +39219,9 @@ test "test_hir_soa_element_projection_equivalence_and_bit_field_lsb_lowering" {
 
     const bf_src =
         \\pub bit_field StatusReg : u16 {
-        \\    pub enabled: bool | 1,
-        \\    pub mode: u8 | 3,
-        \\    pub count: u16 | 12,
+        \\    pub enabled: bool,
+        \\    pub mode: u8[3],
+        \\    pub count: u16[12],
         \\}
         \\pub fn update_reg(reg: &mut StatusReg): bool {
         \\    reg.enabled = true;
@@ -36469,13 +39350,13 @@ test "test_redteam_3a_hir_conjunctive_is_shadow_isolation_comptime_for_and_opera
         \\        return self.val + piped_val + delta;
         \\    }
         \\}
-        \\type RawBits = distinct u64;
-        \\pub bit_field WideReg : RawBits {
-        \\    pub full_word: u64 | 64,
+        \\pub struct RawBits(pub u64);
+        \\pub bit_field WideReg : u64 {
+        \\    pub full_word: u64,
         \\}
-        \\pub bit_field PtrReg : usize {
-        \\    pub tag: u8 | 3,
-        \\    pub rest: usize | 61,
+        \\pub bit_field PtrReg : u64 {
+        \\    pub tag: u8[3],
+        \\    pub rest: u64[61],
         \\}
         \\pub fn exercise_all(outer_shadow: i32, maybe_val: i32?, lhs_key: Key, rhs_key: Key, pkt: Packet): i32 {
         \\    let saved_outer: i32 = outer_shadow;
@@ -36506,7 +39387,7 @@ test "test_redteam_3a_hir_conjunctive_is_shadow_isolation_comptime_for_and_opera
         \\    let cloned_pkt: Packet = pkt.clone();
         \\    _ = cloned_pkt.hash();
         \\    let raw_s: str = r"a\nb";
-        \\    let fmt_str: str = f"raw={raw_s} hex=\x41 uni=\u{03B1} sum={unrolled_sum}";
+        \\    let fmt_str: FmtArgs = f"raw={raw_s} hex=\x41 uni=\u{03B1} sum={unrolled_sum}";
         \\    _ = fmt_str;
         \\    return saved_outer + outer_shadow + else_hits + matched_shadow + unrolled_sum + piped;
         \\}
@@ -36615,11 +39496,11 @@ test "test_phase76_stage4_hir_subscript_single_def_raw_multiline_caller_loc_and_
             \\    pub cells: [i32; 2],
             \\}
             \\impl Grid {
-            \\    pub subscript(idx: usize): i32 {
-            \\        let {
-            \\            yield self.cells[idx];
+            \\    pub subscript(idx: usize): &i32 {
+            \\        & {
+            \\            yield &self.cells[idx];
             \\        }
-            \\        inout {
+            \\        &mut {
             \\            yield &mut self.cells[idx];
             \\        }
             \\    }
@@ -36879,9 +39760,9 @@ test "test_phase76_stage4_hir_subscript_single_def_raw_multiline_caller_loc_and_
             \\    pub lanes: [i64; 4],
             \\}
             \\impl CheckedLanes {
-            \\    pub subscript(lane_idx: usize, /): i64 {
-            \\        let { yield self.lanes[lane_idx % 4]; }
-            \\        inout { yield &mut self.lanes[lane_idx % 4]; }
+            \\    pub subscript(lane_idx: usize, /): &i64 {
+            \\        & { yield &self.lanes[lane_idx % 4]; }
+            \\        &mut { yield &mut self.lanes[lane_idx % 4]; }
             \\    }
             \\}
         ;
@@ -37022,7 +39903,7 @@ test "test_dr24_hir_plain_vs_fmt_strings_inline_if_blocks_and_const_if_folding" 
         \\
         \\pub fn eval_dr24(flag: bool, count: i32): i32 {
         \\    let plain_braces: str = "{{literal}}";
-        \\    let fmt_ml: str = f"
+        \\    let fmt_ml: FmtArgs = f"
         \\        item={count}
         \\        ";
         \\    let picked: i32 = if flag => return INLINE_FOLDED else count + 1;

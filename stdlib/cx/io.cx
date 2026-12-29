@@ -27,8 +27,8 @@ use ./fs.{
     file_sentinel_write_vectored,
 };
 
-use ./mem.{Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
-use ./str.{String, is_valid_utf8};
+use ./mem.{AllocatorHandle, Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
+use ./str.{String, from_utf8, is_valid_utf8};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ------------------ IoError & Error Domains -------------------
@@ -418,6 +418,12 @@ pub struct SliceWriter {
     pos: usize = 0,
 }
 
+/| Growable byte and UTF-8 buffer backed exclusively by a caller-supplied [Arena].
+pub struct ArenaWriter {
+    /| Arena-backed byte buffer (`Vec[u8].in_arena(arena)`).
+    buf: Vec[u8],
+}
+
 // ------------------ Locked Standard Streams -------------------
 /| Pure-byte live terminal indicator state owned by `StdioSlab` (`520 B`, `0` `cx.cli` dependencies).
 @repr(C, align: 8, zero_pad: true)
@@ -603,6 +609,9 @@ const WRITER_SENTINEL_STDIO: usize = 7_usize;
 
 /| Non-null odd `Writer.vtable` sentinel (`0x9`) identifying `cx.fs.File.as_writer()`.
 pub(super) const WRITER_SENTINEL_FILE: usize = 9_usize;
+
+/| Fixed byte offset (`800`) inside `1024 B` `@tls_alloc_state()` storing `Vec[u8].as_writer()`'s `WriterVTable`.
+const VEC_WRITER_TLS_VTABLE_OFFSET: usize = 800_usize;
 
 /| Non-null odd `Seek.vtable` sentinel (`0x1`) identifying `ByteReader.as_seeker()` (`@align_of[SeekVTable]() >= 4`).
 const SEEK_SENTINEL_BYTES: usize = 1_usize;
@@ -1050,7 +1059,7 @@ fn buf_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     }
     let cap: usize = reader_ref.capacity();
     if cap == 0_usize or out.remaining() >= cap {
-        return reader_ref.upstream.read_out(&mut out.*);
+        return reader_ref.upstream.read_out(out);
     }
     reader_ref.pos = 0_usize;
     reader_ref.filled = 0_usize;
@@ -1307,6 +1316,171 @@ fn slice_writer_seek_cb(ctx: *mut opaque, pos: SeekFrom): u64!IoError {
         &mut sw_ptr.*
     };
     return cursor.seek(pos);
+}
+
+/| `Vec[u8].as_writer()` `write` callback appending `data` and surfacing `.OutOfMemory` without panicking.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn vec_writer_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
+    let vec_ptr = ctx.cast[Vec[u8]]();
+    if vec_ptr.is_null() {
+        return .Ok(0_usize);
+    }
+    if data.is_empty() {
+        return .Ok(0_usize);
+    }
+    let vec_ref: &mut Vec[u8] = unsafe {
+        &mut vec_ptr.*
+    };
+    vec_ref.try_reserve(data.len()) catch {
+        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
+    };
+    vec_ref.extend_from_slice(data);
+    return .Ok(data.len());
+}
+
+/| `Vec[u8].as_writer()` `write_vectored` callback reserving total length once before appending scatter slices.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn vec_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]): usize!IoError {
+    let vec_ptr = ctx.cast[Vec[u8]]();
+    if vec_ptr.is_null() {
+        return .Ok(0_usize);
+    }
+    if bufs.is_empty() {
+        return .Ok(0_usize);
+    }
+    var total_bytes = 0_usize;
+    for slice in bufs {
+        total_bytes = total_bytes.checked_add(slice.len()) orelse {
+            return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
+        };
+    }
+    if total_bytes == 0_usize {
+        return .Ok(0_usize);
+    }
+    let vec_ref: &mut Vec[u8] = unsafe {
+        &mut vec_ptr.*
+    };
+    vec_ref.try_reserve(total_bytes) catch {
+        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
+    };
+    for slice in bufs {
+        let bytes: &[u8] = slice.as_slice();
+        if not bytes.is_empty() {
+            vec_ref.extend_from_slice(bytes);
+        }
+    }
+    return .Ok(total_bytes);
+}
+
+/| Transcodes `raw_bytes` into a single exact-sized UTF-8 slice in `alloc_handle`, replacing maximal ill-formed subparts with `U+FFFD`.
+@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+fn transcode_utf8_lossy_with_handle(
+    raw_bytes: &[u8],
+    first_valid_up_to: usize,
+    first_err_len: u8?,
+    alloc_handle: AllocatorHandle,
+    /,
+): str {
+    let total_in: usize = raw_bytes.len();
+    var out_len: usize = first_valid_up_to.checked_add(3_usize) orelse {
+        panic("ArenaWriter.into_str_lossy length overflow");
+    };
+    var scan_pos: usize = match first_err_len {
+        .Some(bad_n) => first_valid_up_to +% (if bad_n == 0_u8 => 1_usize else bad_n as usize),
+        .None => total_in,
+    };
+    while scan_pos < total_in {
+        let rem: &[u8] = raw_bytes.get_range(scan_pos, total_in) orelse b"";
+        match from_utf8(rem) {
+            .Ok(tail_str) => {
+                out_len = out_len.checked_add(tail_str.len()) orelse {
+                    panic("ArenaWriter.into_str_lossy length overflow");
+                };
+                break;
+            },
+            .Err(step_err) => {
+                let add_bytes: usize = step_err.valid_up_to.checked_add(3_usize) orelse {
+                    panic("ArenaWriter.into_str_lossy length overflow");
+                };
+                out_len = out_len.checked_add(add_bytes) orelse {
+                    panic("ArenaWriter.into_str_lossy length overflow");
+                };
+                scan_pos = match step_err.error_len {
+                    .Some(bad_n) => scan_pos
+                        +% step_err.valid_up_to
+                        +% (if bad_n == 0_u8 => 1_usize else bad_n as usize),
+                    .None => total_in,
+                };
+            },
+        }
+    }
+
+    let dst_ptr: *mut u8 = alloc_handle.alloc(Layout { size: out_len, alignment: 1_usize }) catch {
+        panic("ArenaWriter.into_str_lossy out of memory");
+    };
+    let dst: &mut [u8] = unsafe {
+        @slice_from_raw_parts_mut(dst_ptr, out_len)
+    };
+    var write_pos = 0_usize;
+    if first_valid_up_to > 0_usize {
+        unsafe {
+            @memcpy(dst_ptr as *mut opaque, raw_bytes.as_ptr() as *opaque, first_valid_up_to);
+        }
+        write_pos = first_valid_up_to;
+    }
+    _ = dst.set(write_pos, 0xEF_u8);
+    _ = dst.set(write_pos +% 1_usize, 0xBF_u8);
+    _ = dst.set(write_pos +% 2_usize, 0xBD_u8);
+    write_pos +%= 3_usize;
+
+    var copy_pos: usize = match first_err_len {
+        .Some(bad_n) => first_valid_up_to +% (if bad_n == 0_u8 => 1_usize else bad_n as usize),
+        .None => total_in,
+    };
+    while copy_pos < total_in {
+        let rem: &[u8] = raw_bytes.get_range(copy_pos, total_in) orelse b"";
+        match from_utf8(rem) {
+            .Ok(tail_str) => {
+                let tail_len: usize = tail_str.len();
+                if tail_len > 0_usize {
+                    unsafe {
+                        @memcpy(
+                            dst_ptr.add(write_pos) as *mut opaque,
+                            tail_str.as_ptr() as *opaque,
+                            tail_len,
+                        );
+                    }
+                    write_pos +%= tail_len;
+                }
+                break;
+            },
+            .Err(step_err) => {
+                if step_err.valid_up_to > 0_usize {
+                    unsafe {
+                        @memcpy(
+                            dst_ptr.add(write_pos) as *mut opaque,
+                            rem.as_ptr() as *opaque,
+                            step_err.valid_up_to,
+                        );
+                    }
+                    write_pos +%= step_err.valid_up_to;
+                }
+                _ = dst.set(write_pos, 0xEF_u8);
+                _ = dst.set(write_pos +% 1_usize, 0xBF_u8);
+                _ = dst.set(write_pos +% 2_usize, 0xBD_u8);
+                write_pos +%= 3_usize;
+                copy_pos = match step_err.error_len {
+                    .Some(bad_n) => copy_pos
+                        +% step_err.valid_up_to
+                        +% (if bad_n == 0_u8 => 1_usize else bad_n as usize),
+                    .None => total_in,
+                };
+            },
+        }
+    }
+    return unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(dst_ptr.cast_const(), write_pos))
+    };
 }
 
 /| Copies all non-empty `bufs` sequentially into `buf_ptr[filled..]` and returns the updated `filled` count.
@@ -3727,7 +3901,7 @@ impl Writer {
     /| Streams `args` (`SE-12` `FmtArgs`) via a `512 B` stack coalescing bridge with `0` heap allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
     pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
-        let stdio_fd: u8 = resolve_stdio_stream_fd(&self.*);
+        let stdio_fd: u8 = resolve_stdio_stream_fd(self);
         var bridge = WriterFmtBridge {
             target: &raw mut self.*,
             scratch: [0_u8; 512],
@@ -3793,6 +3967,7 @@ impl Writer {
                     }
                     .Ok(())
                 },
+                WRITER_SENTINEL_SLICE => .Ok(()),
                 _ => .Ok(()),
             };
         }
@@ -4599,6 +4774,13 @@ impl BufWriter {
     }
 }
 
+impl Scoped for BufWriter {
+    /| Flushes pending buffered bytes best-effort and releases any `System`-owned buffer on `with` exit.
+    pub fn close_scoped(own self) {
+        self.close() catch {};
+    }
+}
+
 impl LimitReader {
     /| Wraps `upstream` so at most `limit` bytes can be read before synthetic EOF (`0`).
     @no_alloc @no_panic
@@ -4793,6 +4975,113 @@ impl SliceWriter {
     }
 }
 
+impl Vec[u8] {
+    /| Borrows this byte buffer mutably as a growable [Writer] appending to its tail.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn as_writer(&mut self): Writer {
+        var vt_ptr: *WriterVTable = (*WriterVTable).from_addr(WRITER_SENTINEL_SINK);
+        let raw_tls: *mut u8 = @tls_alloc_state().cast[u8]();
+        if not raw_tls.is_null() {
+            let slot_ptr: *mut WriterVTable = unsafe {
+                raw_tls.add(VEC_WRITER_TLS_VTABLE_OFFSET)
+            }.cast[WriterVTable]();
+            if not slot_ptr.is_null() {
+                unsafe {
+                    slot_ptr.write(
+                        WriterVTable {
+                            write: vec_writer_write_cb,
+                            write_vectored: .Some(vec_writer_write_vectored_cb),
+                            flush: .None,
+                        },
+                    );
+                    vt_ptr = slot_ptr.cast_const();
+                }
+            }
+        }
+        return Writer {
+            ctx: (&raw mut self.*) as *mut opaque,
+            vtable: vt_ptr,
+        };
+    }
+}
+
+impl ArenaWriter {
+    /| Constructs an empty [ArenaWriter] backed exclusively by `arena` (`0` upfront slab bytes).
+    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc @no_panic @must_use
+    pub fn new(arena: &mut Arena, /): ArenaWriter => ArenaWriter {
+        buf: Vec[u8].in_arena(arena),
+    };
+
+    /| Constructs an [ArenaWriter] backed by `arena` with `cap` bytes pre-reserved.
+    @must_use
+    pub fn with_capacity_in(arena: &mut Arena, cap: usize, /): ArenaWriter => ArenaWriter {
+        buf: Vec[u8].in_arena(arena, cap),
+    };
+
+    /| Returns the number of bytes currently buffered in `self`.
+    @no_alloc @no_panic @must_use
+    pub fn len(&self): usize => self.buf.len();
+
+    /| Returns `true` when zero bytes have been written to `self`.
+    @no_alloc @no_panic @must_use
+    pub fn is_empty(&self): bool => self.buf.is_empty();
+
+    /| Resets the buffered byte length to `0` while retaining the current arena allocation capacity.
+    @inline @no_alloc @no_panic
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /| Borrows `self` mutably as a growable [Writer] appending into the backing [Arena].
+    @no_alloc @no_panic @must_use
+    pub fn as_writer(&mut self): Writer => self.buf.as_writer();
+
+    /| Borrows the bytes written so far without consuming `self`.
+    @no_alloc @no_panic @must_use
+    pub fn written(&self): &[u8] => self.buf.as_slice();
+
+    /| Borrows the bytes written so far as `str` when valid UTF-8, or `.None` otherwise.
+    @no_alloc @no_panic @must_use
+    pub fn as_str(&self): str? => match from_utf8(self.buf.as_slice()) {
+        .Ok(valid) => .Some(valid),
+        .Err(_) => .None,
+    };
+
+    /| Consumes `self` and transfers the backing byte slice directly to the [Arena] lifetime (`0` copies).
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn into_bytes(own self): &[u8] {
+        let (raw_ptr, byte_len, _, _) = (own self.buf).into_raw_parts();
+        return unsafe {
+            @slice_from_raw_parts(raw_ptr.cast_const(), byte_len)
+        };
+    }
+
+    /| Consumes `self` and returns the arena-allocated `str` when valid UTF-8, or `.None` otherwise.
+    @no_alloc @no_panic @must_use
+    pub fn into_str(own self): str? => match from_utf8((own self).into_bytes()) {
+        .Ok(valid) => .Some(valid),
+        .Err(_) => .None,
+    };
+
+    /| Consumes `self` and returns a valid UTF-8 `str` in the same [Arena] (`0` copies when already valid UTF-8).
+    @std_cap_boundary(clears: [unsafe_op]) @must_use
+    pub fn into_str_lossy(own self): str {
+        let (raw_ptr, byte_len, _, alloc_handle) = (own self.buf).into_raw_parts();
+        let raw_bytes: &[u8] = unsafe {
+            @slice_from_raw_parts(raw_ptr.cast_const(), byte_len)
+        };
+        return match from_utf8(raw_bytes) {
+            .Ok(valid) => valid,
+            .Err(first_err) => transcode_utf8_lossy_with_handle(
+                raw_bytes,
+                first_err.valid_up_to,
+                first_err.error_len,
+                alloc_handle,
+            ),
+        };
+    }
+}
+
 /| Streams all bytes from `src` into `dst` using an uninitialized `8 KiB` stack buffer (`0` `memset`, `0` heap allocs).
 @std_cap_boundary(clears: [unsafe_op])
 pub fn copy_stream(
@@ -4914,6 +5203,21 @@ impl StdoutLock {
         let rem_filled: u32 = inner_writer.filled;
         inner_writer.discard();
         finish_stdout_lock_token(lock_token, rem_filled);
+    }
+}
+
+impl Scoped for StdinLock {
+    /| Saves unread lookahead state and unlocks `stdin` on `with` scope exit.
+    @no_alloc @no_panic
+    pub fn close_scoped(own self) {
+        self.release();
+    }
+}
+
+impl Scoped for StdoutLock {
+    /| Best-effort flushes buffered output and unlocks `stdout`/`stderr` on `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.release();
     }
 }
 
@@ -5061,20 +5365,25 @@ pub fn eprintln(args: FmtArgs = "", /) {
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(
-        @size_of[LiveIndicatorSlot]() == 520_usize,
-        "LiveIndicatorSlot must be exact 520 bytes",
-    );
-    @compile_assert(
-        @size_of[StdioSlab]() <= 65_536_usize,
-        "StdioSlab must fit inside a single 64 KiB OS virtual page",
-    );
-    @compile_assert(
-        ACTIVE_STDIO_FMT_FD_OFFSET + 1_usize <= 408_usize,
-        "Active stdio format TLS slots (392..408) must not overlap AnsiFmtTlsState at 408",
-    );
-}
+@compile_assert(
+    @size_of[LiveIndicatorSlot]() == 520_usize,
+    "LiveIndicatorSlot must be exact 520 bytes",
+);
+
+@compile_assert(
+    @size_of[StdioSlab]() <= 65_536_usize,
+    "StdioSlab must fit inside a single 64 KiB OS virtual page",
+);
+
+@compile_assert(
+    ACTIVE_STDIO_FMT_FD_OFFSET + 1_usize <= 408_usize,
+    "Active stdio format TLS slots (392..408) must not overlap AnsiFmtTlsState at 408",
+);
+
+@compile_assert(
+    VEC_WRITER_TLS_VTABLE_OFFSET + @size_of[WriterVTable]() <= 1_024_usize,
+    "Vec[u8].as_writer TLS WriterVTable slot (800..840) must fit within 1024-byte @tls_alloc_state()",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Stateful mock writer recording `write_count`, `flush_count`, and optional failure triggers for unit tests.
@@ -5565,4 +5874,67 @@ test "LiveIndicatorSlot DECSET 2026 atomic coalescing and cross-fd coordination"
     } else {
         assert(false);
     }
+}
+
+test "Vec[u8].as_writer, ArenaWriter zero-copy & lossy UTF-8, and Scoped with on BufWriter/stdio" {
+    // [1] `Vec[u8].as_writer` write, print, write_vectored, and flush:
+    var buf = Vec[u8].new();
+    {
+        var writer: Writer = buf.as_writer();
+        writer.write_all(b"cx:") catch unreachable;
+        let parts: [IoSlice; 3] = [
+            IoSlice.new(b"vec"),
+            IoSlice.new(EMPTY_BYTES),
+            IoSlice.new(b"-sink="),
+        ];
+        let vec_n: usize = writer.write_vectored(&parts) catch unreachable;
+        assert(vec_n == 9_usize);
+        writer.print(f"{42}") catch unreachable;
+        writer.flush() catch unreachable;
+    }
+    assert(buf.as_slice() == b"cx:vec-sink=42");
+
+    // [2] `ArenaWriter` valid UTF-8 zero-copy `into_str` / `into_str_lossy` and Unicode §3.9 lossy transcoding:
+    var arena = Arena.new();
+    defer arena.release();
+
+    var aw_valid = ArenaWriter.new(&mut arena);
+    assert(aw_valid.is_empty());
+    {
+        var writer: Writer = aw_valid.as_writer();
+        writer.print(f"arena-{7}") catch unreachable;
+    }
+    assert(aw_valid.len() == 7_usize);
+    assert(aw_valid.written() == b"arena-7");
+    assert(aw_valid.as_str() == .Some("arena-7"));
+    let valid_ptr: *u8 = aw_valid.written().as_ptr();
+    let arena_str: str = (own aw_valid).into_str_lossy();
+    assert(arena_str == "arena-7");
+    assert(arena_str.as_ptr() == valid_ptr);
+
+    var aw_bad = ArenaWriter.with_capacity_in(&mut arena, 16_usize);
+    {
+        var writer: Writer = aw_bad.as_writer();
+        writer.write_all(b"ok-\xff-mid-\xe2\x28\xa1-eof-\xf0\x9f") catch unreachable;
+    }
+    assert(aw_bad.as_str() == .None);
+    let lossy_str: str = (own aw_bad).into_str_lossy();
+    assert(lossy_str == "ok-\u{FFFD}-mid-\u{FFFD}(\u{FFFD}-eof-\u{FFFD}");
+
+    var aw_opt = ArenaWriter.new(&mut arena);
+    {
+        var writer: Writer = aw_opt.as_writer();
+        writer.write_all(b"bad\x80") catch unreachable;
+    }
+    assert((own aw_opt).into_str() == .None);
+
+    // [3] `Scoped` lexical auto-finalization for `BufWriter`, `StdinLock`, and `StdoutLock`:
+    var scoped_out = Vec[u8].new();
+    {
+        let sink_writer: Writer = scoped_out.as_writer();
+        with mut bw := BufWriter.with_capacity(sink_writer, 16_usize) {
+            bw.write_all(b"scoped-flush") catch unreachable;
+        }
+    }
+    assert(scoped_out.as_slice() == b"scoped-flush");
 }

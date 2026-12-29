@@ -675,7 +675,7 @@ const FUZZ_STD09_SRC =
     \\    if not is_fuzz_diff_ok(&mut rng_state) { return 5; }
     \\    return 0;
     \\}
-    ++ "\n";
+++ "\n";
 
 // -------------------------------------- INTERNALS --------------------------------------
 

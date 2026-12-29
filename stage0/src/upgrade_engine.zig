@@ -9213,7 +9213,7 @@ fn findAttachedOuterDocStartByte(
     return extract_start;
 }
 
-/// Collects `UR-30-01` fixes deleting retired `mod <name>;` items and unwrapping inline `mod <name> { … }` blocks (`E0250`).
+/// Collects `UR-30-01` fixes deleting retired external `mod <name>;` items (`E0250`; inline `mod Name { … }` is valid per `SW-047`).
 fn collectRemoveModDeclarationsFixes(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -9224,7 +9224,7 @@ fn collectRemoveModDeclarationsFixes(
     defer legacy_mods.deinit(allocator);
 
     for (legacy_mods.items) |mod_item| {
-        if (mod_item.is_nested_in_inline_mod) continue;
+        if (!mod_item.open_brace_tok.isNone()) continue;
 
         const del_start = findAttachedOuterDocStartByte(source, tok_buf, mod_item.first_tok);
         const end_rec = tok_buf.getToken(mod_item.end_tok);
@@ -9233,66 +9233,12 @@ fn collectRemoveModDeclarationsFixes(
         if (del_end < source.len and source[del_end] == '\r') del_end += 1;
         if (del_end < source.len and source[del_end] == '\n') del_end += 1;
 
-        if (mod_item.open_brace_tok.isNone()) {
-            try collector.appendSingleEdit(
-                .syntax_canonicalization,
-                @intCast(del_start),
-                @intCast(del_end),
-                "",
-                "UR-30-01: remove retired `mod <name>;` declaration (`E0250`)",
-            );
-            continue;
-        }
-
-        // Inline `mod <name> { … }`: strip any leading inner `/#` or `//!` module doc lines, then dedent interior:
-        const lb_rec = tok_buf.getToken(mod_item.open_brace_tok);
-        var inner_lo: usize = @min(@as(usize, lb_rec.byte_offset) + @as(usize, lb_rec.byte_len), source.len);
-        const inner_hi: usize = @min(@as(usize, end_rec.byte_offset), source.len);
-        if (inner_lo > inner_hi) continue;
-
-        var probe_pos = inner_lo;
-        while (probe_pos < inner_hi and (source[probe_pos] == ' ' or source[probe_pos] == '\t' or source[probe_pos] == '\r')) {
-            probe_pos += 1;
-        }
-        if (probe_pos < inner_hi and source[probe_pos] == '\n') {
-            var doc_cursor = probe_pos + 1;
-            while (doc_cursor < inner_hi) {
-                var ln_end = doc_cursor;
-                while (ln_end < inner_hi and source[ln_end] != '\n') : (ln_end += 1) {}
-                const ln_trim = std.mem.trimStart(u8, std.mem.trimEnd(u8, source[doc_cursor..ln_end], "\r"), " \t");
-                if (std.mem.startsWith(u8, ln_trim, "/#") or std.mem.startsWith(u8, ln_trim, "//!")) {
-                    doc_cursor = if (ln_end < inner_hi) ln_end + 1 else inner_hi;
-                    inner_lo = doc_cursor;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        const dedented = try dedentInlineBlockLinesAlloc(allocator, source[inner_lo..inner_hi], 4);
-        defer allocator.free(dedented);
-
-        var repl_buf: std.ArrayList(u8) = .empty;
-        defer repl_buf.deinit(allocator);
-        if (dedented.len > 0) {
-            if (mod_item.cfg_inner_slice) |cfg_expr| {
-                if (!std.mem.startsWith(u8, std.mem.trimStart(u8, dedented, " \t"), "@cfg(")) {
-                    try repl_buf.appendSlice(allocator, "@cfg(");
-                    try repl_buf.appendSlice(allocator, cfg_expr);
-                    try repl_buf.appendSlice(allocator, ")\n");
-                }
-            }
-            try repl_buf.appendSlice(allocator, dedented);
-            if (del_end <= source.len and del_end > 0 and source[del_end - 1] == '\n') {
-                try repl_buf.append(allocator, '\n');
-            }
-        }
         try collector.appendSingleEdit(
             .syntax_canonicalization,
             @intCast(del_start),
             @intCast(del_end),
-            repl_buf.items,
-            "UR-30-01: unwrap retired inline `mod <name> { … }` block (`E0250`)",
+            "",
+            "UR-30-01: remove retired `mod <name>;` declaration (`E0250`)",
         );
     }
 }
@@ -20514,9 +20460,11 @@ test "test_dr23_ur23_00_through_ur23_06_multi_stage_synergy" {
         \\
         \\pub mod helpers {
         \\    //! Inline module doc hoisted to outer `/|`.
-        \\    /// Detached helper doc.
+        \\    /// Healed helper doc.
         \\
         \\    pub fn ping() {}
+        \\
+        \\    /// Detached helper doc.
         \\}
         \\
         \\pub struct IoErr {}
@@ -20573,12 +20521,12 @@ test "test_dr23_ur23_00_through_ur23_06_multi_stage_synergy" {
     try std.testing.expect(!res.is_rolled_back);
 
     const out = res.upgraded_source;
-    // `UR-23-00`, `UR-23-01`, `UR-24-00`, & `UR-30-01`:
+    // `UR-23-00`, `UR-23-01`, `UR-24-00`, & `SW-047` (inline `pub mod helpers` preserved):
     try std.testing.expect(std.mem.startsWith(u8, out, "/# Ring Slab Header (`ring_slab`).\n\n"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "pub mod helpers") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/| Inline module doc hoisted to outer `/|`.\npub mod helpers {") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, out, "// Detached helper doc.") != null and
-            std.mem.indexOf(u8, out, "pub fn ping()") != null,
+        std.mem.indexOf(u8, out, "    /| Healed helper doc.\n    pub fn ping() {}") != null and
+            std.mem.indexOf(u8, out, "    // Detached helper doc.") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, out, "// Misplaced inner comment downgraded to `//`.") != null);
     // `UR-23-02`:

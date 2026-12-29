@@ -8,6 +8,8 @@
 /# Every `async` frame is statically bounded at `16 KiB` (`ASYNC_INLINE_CAP_BYTES`) with zero hidden
 /# per-await heap allocations and deterministic `defer` cancellation cleanup across all 4 execution tiers.
 
+use ./mem.UnsafeCell;
+
 // ---------------------------------------- TYPES ----------------------------------------
 /| Cooperative step outcome returned when polling an asynchronous state machine (`DR-08` §3.1).
 pub enum Poll[T] {
@@ -45,8 +47,8 @@ pub struct CancelToken {
 /| Owned cancellation flag source paired with `CancelToken` readers inside structured nurseries.
 @repr(C, align: 8)
 pub struct CancelSource {
-    /| Backing 64-bit atomic cancellation flag (`0` = active, `1` = canceled).
-    flag: u64,
+    /| Backing interior-mutable 64-bit atomic cancellation flag (`0` = active, `1` = canceled).
+    flag: UnsafeCell[u64],
 }
 
 /| Canonical 32-byte (on 64-bit targets) intrusive coroutine task control header (`DR-08` §4.1).
@@ -334,32 +336,28 @@ impl CancelToken {
 
 impl CancelSource {
     /| Constructs a fresh uncanceled `CancelSource`.
-    @inline @no_alloc @no_panic
-    pub fn new(): CancelSource {
-        return CancelSource { flag: 0_u64 };
-    }
+    @no_alloc @no_panic
+    pub fn new(): CancelSource => CancelSource { flag: UnsafeCell.new(0_u64) };
 
     /| Borrows a `Copy` `CancelToken` observing `self` (`with context.cancel_token = src.as_token()`).
-    @inline @no_alloc @no_panic
-    pub fn as_token(&self): CancelToken {
-        return CancelToken { flag_ptr: &raw self.flag };
-    }
+    @no_alloc @no_panic
+    pub fn as_token(&self): CancelToken => CancelToken {
+        flag_ptr: self.flag.get().cast_const(),
+    };
 
     /| Signals cooperative cancellation to all holders of tokens derived from `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn cancel(&self) {
         unsafe {
-            @atomic_store((&raw self.flag).cast_mut(), 1_u64, .Release);
+            @atomic_store(self.flag.get(), 1_u64, .Release);
         }
     }
 
     /| Returns `true` if `cancel()` has been invoked on `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn is_canceled(&self): bool {
-        return unsafe {
-            @atomic_load(&raw self.flag, .Acquire) != 0_u64
-        };
-    }
+    pub fn is_canceled(&self): bool => unsafe {
+        @atomic_load(self.flag.get().cast_const(), .Acquire) != 0_u64
+    };
 }
 
 impl TaskHeader {

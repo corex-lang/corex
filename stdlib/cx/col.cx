@@ -148,13 +148,9 @@ struct SwarGroupBitMask {
     bits: u64,
 }
 
-/| Active target control-byte match bitmask alias (`SimdGroupBitMask` on 128-bit SIMD targets, `SwarGroupBitMask` on `wasm32`).
-@cfg(target.arch == "x86_64" or target.arch == "aarch64")
-type GroupBitMask = SimdGroupBitMask;
-
-/| Active target control-byte match bitmask alias (`SwarGroupBitMask` on `wasm32` and portable targets).
-@cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
-type GroupBitMask = SwarGroupBitMask;
+/| Active target control-byte match bitmask alias (`SimdGroupBitMask` on 128-bit SIMD targets, `SwarGroupBitMask` elsewhere).
+type GroupBitMask = if @cfg(target.arch == "x86_64" or target.arch == "aarch64") => SimdGroupBitMask
+    else SwarGroupBitMask;
 
 /| 16-byte SIMD SwissTable control group on `x86_64` and `aarch64`.
 @cfg(target.arch == "x86_64" or target.arch == "aarch64") @derive(Copy)
@@ -170,13 +166,9 @@ struct SwarProbeGroup {
     word: u64,
 }
 
-/| Active target SwissTable probe group alias (`16 B` SIMD on `x86_64`/`aarch64`).
-@cfg(target.arch == "x86_64" or target.arch == "aarch64")
-type ProbeGroup = SimdProbeGroup;
-
-/| Active target SwissTable probe group alias (`8 B` SWAR on `wasm32`).
-@cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
-type ProbeGroup = SwarProbeGroup;
+/| Active target SwissTable probe group alias (`16 B` SIMD on `x86_64`/`aarch64`, `8 B` SWAR elsewhere).
+type ProbeGroup = if @cfg(target.arch == "x86_64" or target.arch == "aarch64") => SimdProbeGroup
+    else SwarProbeGroup;
 
 /| 24-byte (`16 B` on `wasm32`) type-erased SwissTable engine (`growth_left` stored at `ctrl.sub(8)` when allocated).
 @repr(C)
@@ -331,13 +323,9 @@ const CTRL_EMPTY: u8 = 0xFF_u8;
 /| SwissTable control byte marking a tombstone slot (`0b1000_0000`).
 const CTRL_DELETED: u8 = 0x80_u8;
 
-/| SwissTable SIMD probe group width (`16` bytes) on `x86_64` and `aarch64`.
-@cfg(target.arch == "x86_64" or target.arch == "aarch64")
-const GROUP_WIDTH: usize = 16;
-
-/| SwissTable SWAR probe group width (`8` bytes) on `wasm32` and portable targets.
-@cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
-const GROUP_WIDTH: usize = 8;
+/| SwissTable probe group byte width (`16` on `x86_64`/`aarch64` SIMD, `8` on `wasm32`/portable SWAR).
+const GROUP_WIDTH: usize = if @cfg(target.arch == "x86_64" or target.arch == "aarch64") => 16_usize
+    else 8_usize;
 
 /| SWAR byte-broadcast `0x01` multiplier for portable 8-byte control probing.
 @cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
@@ -429,7 +417,7 @@ fn wy_mix(lhs: u64, rhs: u64, /): u64 {
 fn wy_read_u64_le(ptr: *u8, /): u64 {
     var raw: [u8; 8] = [0_u8; 8];
     unsafe {
-        @memcpy(&raw mut raw[0] as *mut opaque, ptr as *opaque, 8);
+        @memcpy(&raw mut raw[0], ptr, 8);
     }
     return @from_le_bytes[u64](raw);
 }
@@ -439,7 +427,7 @@ fn wy_read_u64_le(ptr: *u8, /): u64 {
 fn wy_read_u32_le(ptr: *u8, /): u64 {
     var raw: [u8; 4] = [0_u8; 4];
     unsafe {
-        @memcpy(&raw mut raw[0] as *mut opaque, ptr as *opaque, 4);
+        @memcpy(&raw mut raw[0], ptr, 4);
     }
     return @from_le_bytes[u32](raw) as u64;
 }
@@ -647,9 +635,9 @@ fn swap_raw_bytes(slot_a: *mut u8, slot_b: *mut u8, elem_size: usize, /) {
         unsafe {
             let ptr_a: *mut u8 = slot_a.add(offset);
             let ptr_b: *mut u8 = slot_b.add(offset);
-            @memcpy(&raw mut chunk[0] as *mut opaque, ptr_a as *opaque, step);
-            @memcpy(ptr_a as *mut opaque, ptr_b as *opaque, step);
-            @memcpy(ptr_b as *mut opaque, &raw chunk[0] as *opaque, step);
+            @memcpy(&raw mut chunk[0], ptr_a, step);
+            @memcpy(ptr_a, ptr_b, step);
+            @memcpy(ptr_b, &raw chunk[0], step);
         }
         offset +%= step;
     }
@@ -699,7 +687,7 @@ impl RawTableInner {
             return 0;
         }
         return unsafe {
-            (self.ctrl.sub(8_usize).cast_const().cast[u32]()).read()
+            self.ctrl.sub(8_usize).cast_const[u32]().read()
         };
     }
 
@@ -930,7 +918,7 @@ impl RawTableInner {
                     if elem_size != 0 {
                         let dst_ptr: *mut u8 = self.bucket_ptr(target_idx, elem_size, elem_align);
                         unsafe {
-                            @memcpy(dst_ptr as *mut opaque, cur_ptr as *opaque, elem_size);
+                            @memcpy(dst_ptr, cur_ptr, elem_size);
                         }
                     }
                     break;
@@ -967,7 +955,7 @@ impl RawTableInner {
         unsafe {
             (new_base.cast[u32]()).write(bucket_usable_capacity(next_buckets) as% u32);
             (new_base.add(4_usize).cast[u32]()).write(0_u32);
-            @memset(new_ctrl as *mut opaque, CTRL_EMPTY, next_buckets +% GROUP_WIDTH);
+            @memset(new_ctrl, CTRL_EMPTY, next_buckets +% GROUP_WIDTH);
         }
 
         var next_table = RawTableInner {
@@ -993,7 +981,7 @@ impl RawTableInner {
                     if elem_size != 0 {
                         let dst_ptr: *mut u8 = next_table.bucket_ptr(dst_idx, elem_size, elem_align);
                         unsafe {
-                            @memcpy(dst_ptr as *mut opaque, src_ptr as *opaque, elem_size);
+                            @memcpy(dst_ptr, src_ptr, elem_size);
                         }
                     }
                 }
@@ -1076,7 +1064,7 @@ impl RawTableInner {
         if self.bucket_mask != 0 {
             let buckets: usize = (self.bucket_mask as usize) +% 1;
             unsafe {
-                @memset(self.ctrl as *mut opaque, CTRL_EMPTY, buckets +% GROUP_WIDTH);
+                @memset(self.ctrl, CTRL_EMPTY, buckets +% GROUP_WIDTH);
             }
             self.growth_left_mut().* = bucket_usable_capacity(buckets) as% u32;
         }
@@ -1136,26 +1124,38 @@ fn powersort_node_power(n: usize, start_a: usize, end_a: usize, end_b: usize, /)
 }
 
 impl[T] SliceOps[T] {
-    /| Projects non-null `ptr` as `&T` with dominating non-null proof (`0` bounds traps).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    /| Projects non-null `ptr` as `&T` with dominating non-null proof (`0` bounds traps, `0` recursion).
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
     fn ptr_ref(&self, ptr: *T, /): &T {
         if not ptr.is_null() {
             return unsafe {
                 &ptr.*
             };
         }
-        return self.ptr_ref(dangling_ptr[T]() as *T);
+        let fallback: *T = dangling_ptr[T]().cast_const();
+        if not fallback.is_null() {
+            return unsafe {
+                &fallback.*
+            };
+        }
+        panic("null slice pointer");
     }
 
-    /| Projects non-null `ptr` as `&mut T` with dominating non-null proof (`0` bounds traps).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    /| Projects non-null `ptr` as `&mut T` with dominating non-null proof (`0` bounds traps, `0` recursion).
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
     fn ptr_mut(&self, ptr: *mut T, /): &mut T {
         if not ptr.is_null() {
             return unsafe {
                 &mut ptr.*
             };
         }
-        return self.ptr_mut(dangling_ptr[T]());
+        let fallback: *mut T = dangling_ptr[T]();
+        if not fallback.is_null() {
+            return unsafe {
+                &mut fallback.*
+            };
+        }
+        panic("null slice pointer");
     }
 
     /| Swaps `base[idx_a]` and `base[idx_b]` in place via `swap_raw_bytes` (`AutoDrop`/ZST-safe).
@@ -3962,8 +3962,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
                     @size_of[MapBucket[K, V]](),
                     @align_of[MapBucket[K, V]](),
                 )
-                .cast_const()
-                .cast[MapBucket[K, V]]();
+                .cast_const[MapBucket[K, V]]();
             let bucket_ref: &MapBucket[K, V] = (SliceOps[MapBucket[K, V]] {}).ptr_ref(bucket_ptr);
             return .Some(&bucket_ref.val);
         }
@@ -3999,8 +3998,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
                     @size_of[MapBucket[K, V]](),
                     @align_of[MapBucket[K, V]](),
                 )
-                .cast_const()
-                .cast[MapBucket[K, V]]();
+                .cast_const[MapBucket[K, V]]();
             let bucket_ref: &MapBucket[K, V] = (SliceOps[MapBucket[K, V]] {}).ptr_ref(bucket_ptr);
             return .Some((&bucket_ref.key, &bucket_ref.val));
         }
@@ -4157,8 +4155,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
                     @size_of[MapBucket[K, V]](),
                     @align_of[MapBucket[K, V]](),
                 )
-                .cast_const()
-                .cast[MapBucket[K, V]]();
+                .cast_const[MapBucket[K, V]]();
             let entry: MapBucket[K, V] = unsafe {
                 @ptr_read(bucket_ptr)
             };
@@ -5101,6 +5098,91 @@ impl[A, B] ZipSliceIter[A, B] {
         return .Some((item_a, item_b));
     }
 }
+
+// -------------------- Inherent [T] Methods --------------------
+impl[T: Equatable] [T] {
+    /| Returns `true` when any element in `self` equals `target.*`.
+    @no_alloc @must_use
+    pub fn contains(&self, target: &T, /): bool {
+        var i = 0_usize;
+        while i < self.len() {
+            if self.get(i) is .Some(elem_ref) {
+                if elem_ref.* == target.* {
+                    return true;
+                }
+            }
+            i +%= 1_usize;
+        }
+        return false;
+    }
+
+    /| Returns `true` when `self` begins with `prefix`.
+    @no_alloc @must_use
+    pub fn starts_with(&self, prefix: &[T], /): bool {
+        if prefix.len() > self.len() {
+            return false;
+        }
+        var i = 0_usize;
+        while i < prefix.len() {
+            if self.get(i) is .Some(lhs_ref) and prefix.get(i) is .Some(rhs_ref) {
+                if lhs_ref.* != rhs_ref.* {
+                    return false;
+                }
+            }
+            i +%= 1_usize;
+        }
+        return true;
+    }
+
+    /| Returns `true` when `self` ends with `suffix`.
+    @no_alloc @must_use
+    pub fn ends_with(&self, suffix: &[T], /): bool {
+        if suffix.len() > self.len() {
+            return false;
+        }
+        let base: usize = self.len() -% suffix.len();
+        var i = 0_usize;
+        while i < suffix.len() {
+            if self.get(base +% i) is .Some(lhs_ref) and suffix.get(i) is .Some(rhs_ref) {
+                if lhs_ref.* != rhs_ref.* {
+                    return false;
+                }
+            }
+            i +%= 1_usize;
+        }
+        return true;
+    }
+}
+
+impl[T: Copy] [T] {
+    /| Overwrites every element of `self` with `val`.
+    @no_alloc @no_panic
+    pub fn fill(&mut self, val: T, /) {
+        var i = 0_usize;
+        while i < self.len() {
+            _ = self.set(i, val);
+            i +%= 1_usize;
+        }
+    }
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(
+    @size_of[Vec[u8]]() == (if @cfg(target.ptr_width == 64) => 24_usize else 16_usize),
+    "Vec[T] header must remain 24 B on 64-bit targets and 16 B on 32-bit targets",
+);
+
+@compile_assert(
+    @size_of[Deque[u8]]() == (if @cfg(target.ptr_width == 64) => 24_usize else 16_usize),
+    "Deque[T] header must remain 24 B on 64-bit targets and 16 B on 32-bit targets",
+);
+
+@compile_assert(@size_of[RawSlotKey]() == 8_usize, "RawSlotKey must occupy 8 bytes");
+
+@compile_assert(
+    @size_of[Map[u64, u64]]() == (if @cfg(target.ptr_width == 64) => 32_usize else 24_usize),
+    "Map[K, V] header must remain 32 B on 64-bit targets and 24 B on 32-bit targets",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Zero-sized marker type testing ZST pointer-advance safety in `chunk_by`, `dedup_by`, and `zip`.

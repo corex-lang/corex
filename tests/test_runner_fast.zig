@@ -102,6 +102,10 @@ pub const phase114d_cli_doc_ndjson_test = @import("unit/phase114d_cli_doc_ndjson
 pub const phase114e_std08_test = @import("unit/phase114e_std08_test.zig");
 /// Comprehensive Phase 11.4f (`STD-09`) `Path`/`PathBuf`, `/` seam, Russ Cox glob/walk/`TempDir`, & `PURE` batteries suite.
 pub const phase114f_std09_test = @import("unit/phase114f_std09_test.zig");
+/// Comprehensive Phase 11.4g scoped `with`, `for … in own[?]`, wishlist (`SW-028`–`SW-050`), & 4-tier regression suite.
+pub const phase114g_lang_stdlib_test = @import("unit/phase114g_lang_stdlib_test.zig");
+/// Comprehensive Phase 11.4g `corex lsp` custom operator tokens, `@attr(key:)` IntelliSense, `W0401` fading, & `didChange` suite.
+pub const phase114g_lsp_ide_test = @import("unit/phase114g_lsp_ide_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -160,6 +164,8 @@ test "test_runner_references_all_fast_verification_suites" {
     _ = phase114d_cli_doc_ndjson_test;
     _ = phase114e_std08_test;
     _ = phase114f_std09_test;
+    _ = phase114g_lang_stdlib_test;
+    _ = phase114g_lsp_ide_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

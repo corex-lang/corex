@@ -2805,7 +2805,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
             \\    0_i32 => break 9_i32,
             \\    other => other,
             \\};
-            ,
+        ,
             .low,
         );
         const unlabeled_sink = try fsm_db.projectFileDiagnostics(fid_unlabeled);
@@ -2820,7 +2820,7 @@ test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_imp
             \\    0_i32 => break ^fsm,
             \\    other => other,
             \\};
-            ,
+        ,
             .low,
         );
         const mismatch_sink = try fsm_db.projectFileDiagnostics(fid_mismatch);

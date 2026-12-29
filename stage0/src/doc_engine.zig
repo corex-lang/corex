@@ -1486,8 +1486,8 @@ fn splitReturnOkAndErrorTypes(raw_ret: []const u8) struct { ok_ty: []const u8, e
 fn resolveErrorTypeFqnAlloc(
     allocator: std.mem.Allocator,
     raw_err_ty: []const u8,
-    current_module_fqn: []const u8,
-    local_types: *const std.StringHashMapUnmanaged(void),
+    current_owner_fqn: []const u8,
+    local_types: *const std.StringHashMapUnmanaged([]const u8),
     imported_types: *const std.StringHashMapUnmanaged([]const u8),
     imported_mod_aliases: *const std.StringHashMapUnmanaged([]const u8),
 ) ![]u8 {
@@ -1499,8 +1499,8 @@ fn resolveErrorTypeFqnAlloc(
     if (std.mem.indexOfScalar(u8, base, '/') != null) {
         return allocator.dupe(u8, base);
     }
-    if (local_types.contains(base)) {
-        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ current_module_fqn, base });
+    if (local_types.get(base)) |local_fqn| {
+        return allocator.dupe(u8, local_fqn);
     }
     if (imported_types.get(base)) |imp_fqn| {
         return allocator.dupe(u8, imp_fqn);
@@ -1515,12 +1515,15 @@ fn resolveErrorTypeFqnAlloc(
             if (imported_mod_aliases.get(lead_seg)) |target_mod_fqn| {
                 return std.fmt.allocPrint(allocator, "{s}.{s}", .{ target_mod_fqn, tail_seg });
             }
+            if (local_types.get(lead_seg)) |lead_fqn| {
+                return std.fmt.allocPrint(allocator, "{s}.{s}", .{ lead_fqn, tail_seg });
+            }
         }
         var norm_query = try normalizeDocQuery(allocator, base, null);
         defer norm_query.deinit(allocator);
         return allocator.dupe(u8, norm_query.canonical_fqn);
     }
-    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ current_module_fqn, base });
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ current_owner_fqn, base });
 }
 
 /// Extracts formal value parameters (excluding `self`, `/`, `*`) from a `.param_list` CST node into `out_params`.
@@ -2175,6 +2178,10 @@ fn findDeclNameAndReturnCst(
                     {
                         saw_introducer = true;
                         if (tok_kind == .kw_subscript and decl_name.len == 0) decl_name = "subscript";
+                    } else if (!saw_introducer and decl_kind == .mod_item and tok_kind == .ident and
+                        std.mem.eql(u8, tokenLexeme(source, token_buffer, child.token), "mod"))
+                    {
+                        saw_introducer = true;
                     } else if (saw_introducer and decl_name.len == 0 and tok_kind.isIdentifier()) {
                         decl_name = tokenLexeme(source, token_buffer, child.token);
                     }
@@ -2196,7 +2203,6 @@ fn emitCstItemToCxdBuilder(
     cxd_builder: *CxdBuilder,
     source: []const u8,
     file_rel_path: []const u8,
-    module_fqn: []const u8,
     parent_fqn: []const u8,
     decl_ordinal: u32,
     item_cst: CstNodeIndex,
@@ -2206,7 +2212,7 @@ fn emitCstItemToCxdBuilder(
     token_buffer: *const TokenBuffer,
     file_docs: *const DocAst,
     line_index: *const LineIndex,
-    local_types: *const std.StringHashMapUnmanaged(void),
+    local_types: *const std.StringHashMapUnmanaged([]const u8),
     imported_types: *const std.StringHashMapUnmanaged([]const u8),
     imported_mod_aliases: *const std.StringHashMapUnmanaged([]const u8),
     attrs: ExtractedCstContracts,
@@ -2221,11 +2227,15 @@ fn emitCstItemToCxdBuilder(
     );
     if (parts.name.len == 0) return;
 
-    const effective_parent_fqn = if (attrs.is_constructor and item_kind.isCallable() and
-        std.mem.eql(u8, parent_fqn, module_fqn) and local_types.contains(parts.name))
-        try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ module_fqn, parts.name })
-    else
-        parent_fqn;
+    const effective_parent_fqn = if (attrs.is_constructor and item_kind.isCallable()) blk_ctor: {
+        if (local_types.get(parts.name)) |ctor_type_fqn| {
+            const expected_local_fqn = try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ parent_fqn, parts.name });
+            if (std.mem.eql(u8, ctor_type_fqn, expected_local_fqn)) {
+                break :blk_ctor ctor_type_fqn;
+            }
+        }
+        break :blk_ctor parent_fqn;
+    } else parent_fqn;
     const item_fqn = try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ effective_parent_fqn, parts.name });
     const is_const_or_alias = (item_kind == .constant or item_kind == .type_alias);
     const raw_sig = try formatDeclHeaderSignatureAlloc(
@@ -2335,7 +2345,7 @@ fn emitCstItemToCxdBuilder(
             error_type_fqn = try resolveErrorTypeFqnAlloc(
                 arena_alloc,
                 split_ret.err_ty,
-                module_fqn,
+                parent_fqn,
                 local_types,
                 imported_types,
                 imported_mod_aliases,
@@ -2426,7 +2436,7 @@ fn emitCstItemToCxdBuilder(
                 const resolved_inner = try resolveErrorTypeFqnAlloc(
                     arena_alloc,
                     payload_str,
-                    module_fqn,
+                    parent_fqn,
                     local_types,
                     imported_types,
                     imported_mod_aliases,
@@ -2486,6 +2496,722 @@ fn emitCstItemToCxdBuilder(
         .entries = all_entries.items,
         .error_variants = owned_err_variants.items,
     });
+}
+
+/// Recursively indexes a slice of module- or `mod`-scoped CST items under `owner_prefix_fqn` (`depth <= 16`).
+fn indexModuleItemsSliceCst(
+    arena_alloc: std.mem.Allocator,
+    cxd_builder: *CxdBuilder,
+    source: []const u8,
+    file_rel_path: []const u8,
+    owner_prefix_fqn: []const u8,
+    module_ordinal: u32,
+    items_slice: []const CstNodeIndex,
+    cst_arena: *const LosslessCstArena,
+    token_buffer: *const TokenBuffer,
+    file_docs: *const DocAst,
+    line_index: *const LineIndex,
+    local_types: *const std.StringHashMapUnmanaged([]const u8),
+    imported_types: *const std.StringHashMapUnmanaged([]const u8),
+    imported_mod_aliases: *const std.StringHashMapUnmanaged([]const u8),
+    method_ordinals: *std.StringHashMapUnmanaged(u32),
+    include_private: bool,
+    error_graph_opt: ?*WorkspaceErrorGraph,
+    depth: u32,
+) !void {
+    if (depth > 16) return;
+
+    var mod_item_ord: u32 = 0;
+    var item_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+    var member_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+    var sub_member_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+
+    for (items_slice) |top_id| {
+        const top_kind = cst_arena.getNode(top_id).kind;
+        if (top_kind == .extern_block_item) {
+            try collectDirectCstChildren(arena_alloc, cst_arena, top_id, &item_children);
+            const block_attrs = parseExplicitAttributesFromCst(
+                source,
+                cst_arena,
+                token_buffer,
+                item_children.items,
+            );
+            if (block_attrs.is_doc_hidden) continue;
+            const block_is_pub = hasExternalPubVisibilityCst(
+                source,
+                cst_arena,
+                token_buffer,
+                item_children.items,
+            );
+            for (item_children.items) |ext_child_id| {
+                const ext_kind = cst_arena.getNode(ext_child_id).kind;
+                const ext_sym_kind: CxdSymbolKind = switch (ext_kind) {
+                    .fn_item => .function,
+                    .const_item => .constant,
+                    else => continue,
+                };
+                try collectDirectCstChildren(arena_alloc, cst_arena, ext_child_id, &sub_member_children);
+                var ext_attrs = parseExplicitAttributesFromCst(
+                    source,
+                    cst_arena,
+                    token_buffer,
+                    sub_member_children.items,
+                );
+                if (ext_attrs.is_doc_hidden) continue;
+                ext_attrs.effects.ffi = true;
+                if (block_attrs.effects.unsafe_op) ext_attrs.effects.unsafe_op = true;
+                const is_pub = block_is_pub or hasExternalPubVisibilityCst(
+                    source,
+                    cst_arena,
+                    token_buffer,
+                    sub_member_children.items,
+                );
+                if (!include_private and !is_pub) continue;
+
+                try emitCstItemToCxdBuilder(
+                    arena_alloc,
+                    cxd_builder,
+                    source,
+                    file_rel_path,
+                    owner_prefix_fqn,
+                    mod_item_ord,
+                    ext_child_id,
+                    ext_sym_kind,
+                    sub_member_children.items,
+                    cst_arena,
+                    token_buffer,
+                    file_docs,
+                    line_index,
+                    local_types,
+                    imported_types,
+                    imported_mod_aliases,
+                    ext_attrs,
+                    error_graph_opt,
+                );
+                mod_item_ord += 1;
+            }
+            continue;
+        }
+        if (top_kind == .impl_item) {
+            try collectDirectCstChildren(arena_alloc, cst_arena, top_id, &item_children);
+            // Identify inherent `impl TargetType` (skip `impl Trait for TargetType` for inherent method lists):
+            const ImplTargetSpec = struct {
+                /// Optional module-alias prefix before `.` (`"path"` in `impl path.Path`).
+                mod_alias: []const u8 = "",
+                /// Unqualified target nominal or primitive type name (`"Path"` in `impl path.Path`).
+                type_name: []const u8,
+            };
+            var has_for_kw = false;
+            var impl_targets: std.ArrayListUnmanaged(ImplTargetSpec) = .empty;
+            for (item_children.items) |ic_id| {
+                const ic = cst_arena.getNode(ic_id);
+                if (ic.subtree_size == 1 and !ic.token.isNone()) {
+                    const tk = token_buffer.getToken(ic.token).kind;
+                    if (tk == .kw_for) has_for_kw = true;
+                    if (tk == .lbrace) break;
+                }
+            }
+            if (has_for_kw) continue;
+
+            var past_impl_kw = false;
+            var bracket_depth: u32 = 0;
+            var paren_depth: u32 = 0;
+            var pending_mod_alias: []const u8 = "";
+            const first_impl_tok = firstRealTokenInCst(cst_arena, token_buffer, top_id);
+            const last_impl_tok = lastRealTokenInCst(cst_arena, token_buffer, top_id);
+            if (!first_impl_tok.isNone() and !last_impl_tok.isNone()) {
+                var tok_u32 = first_impl_tok.asInt();
+                const impl_end_u32 = last_impl_tok.asInt();
+                while (tok_u32 <= impl_end_u32) : (tok_u32 += 1) {
+                    const tid = TokenIndex.fromInt(tok_u32);
+                    const rec = token_buffer.getToken(tid);
+                    if (rec.flags.is_synthesized or rec.byte_len == 0) continue;
+                    if (rec.kind == .lbrace) break;
+                    if (rec.kind == .kw_impl) {
+                        past_impl_kw = true;
+                        continue;
+                    }
+                    if (!past_impl_kw) continue;
+                    if (rec.kind == .kw_where) break;
+                    if (rec.kind == .kw_for and bracket_depth == 0 and paren_depth == 0) {
+                        has_for_kw = true;
+                        break;
+                    }
+                    // Skip `@attr` / `@attr(…)` annotations appearing inside `impl` headers:
+                    if (rec.kind == .at) {
+                        pending_mod_alias = "";
+                        var skip_u32 = tok_u32 + 1;
+                        while (skip_u32 <= impl_end_u32) : (skip_u32 += 1) {
+                            const skip_rec = token_buffer.getToken(TokenIndex.fromInt(skip_u32));
+                            if (skip_rec.flags.is_synthesized or skip_rec.byte_len == 0) continue;
+                            if (skip_rec.kind.isIdentifier()) {
+                                tok_u32 = skip_u32;
+                                var arg_u32 = skip_u32 + 1;
+                                while (arg_u32 <= impl_end_u32) : (arg_u32 += 1) {
+                                    const arg_rec = token_buffer.getToken(TokenIndex.fromInt(arg_u32));
+                                    if (arg_rec.flags.is_synthesized or arg_rec.byte_len == 0) continue;
+                                    if (arg_rec.kind == .lparen) {
+                                        var attr_p_depth: u32 = 1;
+                                        arg_u32 += 1;
+                                        while (arg_u32 <= impl_end_u32 and attr_p_depth > 0) : (arg_u32 += 1) {
+                                            const inner_rec = token_buffer.getToken(TokenIndex.fromInt(arg_u32));
+                                            if (inner_rec.flags.is_synthesized or inner_rec.byte_len == 0) continue;
+                                            if (inner_rec.kind == .lparen) {
+                                                attr_p_depth += 1;
+                                            } else if (inner_rec.kind == .rparen) {
+                                                attr_p_depth -= 1;
+                                            }
+                                        }
+                                        tok_u32 = arg_u32 -| 1;
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    if (rec.kind == .lbracket) {
+                        bracket_depth += 1;
+                    } else if (rec.kind == .rbracket) {
+                        bracket_depth -|= 1;
+                    } else if (rec.kind == .lparen) {
+                        paren_depth += 1;
+                    } else if (rec.kind == .rparen) {
+                        paren_depth -|= 1;
+                    } else if (bracket_depth == 0 and paren_depth == 0 and
+                        (rec.kind.isIdentifier() or rec.kind == .prim_type))
+                    {
+                        // Record module-path qualifiers preceding `.` (`impl alias.TargetType`):
+                        var next_real_kind: TokenKind = .eof;
+                        var peek_u32 = tok_u32 + 1;
+                        while (peek_u32 <= impl_end_u32) : (peek_u32 += 1) {
+                            const peek_rec = token_buffer.getToken(TokenIndex.fromInt(peek_u32));
+                            if (peek_rec.flags.is_synthesized or peek_rec.byte_len == 0) continue;
+                            next_real_kind = peek_rec.kind;
+                            break;
+                        }
+                        const tok_lex = tokenLexeme(source, token_buffer, tid);
+                        if (next_real_kind == .dot) {
+                            pending_mod_alias = if (pending_mod_alias.len == 0)
+                                tok_lex
+                            else
+                                try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ pending_mod_alias, tok_lex });
+                            continue;
+                        }
+
+                        const cur_alias = pending_mod_alias;
+                        pending_mod_alias = "";
+                        if (tok_lex.len > 0) {
+                            var is_dup_target = false;
+                            for (impl_targets.items) |existing_target| {
+                                if (std.mem.eql(u8, existing_target.mod_alias, cur_alias) and
+                                    std.mem.eql(u8, existing_target.type_name, tok_lex))
+                                {
+                                    is_dup_target = true;
+                                    break;
+                                }
+                            }
+                            if (!is_dup_target) {
+                                try impl_targets.append(arena_alloc, .{
+                                    .mod_alias = cur_alias,
+                                    .type_name = tok_lex,
+                                });
+                            }
+                        }
+                    } else if (bracket_depth == 0 and paren_depth == 0 and rec.kind != .dot) {
+                        pending_mod_alias = "";
+                    }
+                }
+            }
+            if (has_for_kw or impl_targets.items.len == 0) continue;
+
+            for (item_children.items) |member_wrap_id| {
+                const wrap_kind = cst_arena.getNode(member_wrap_id).kind;
+                const actual_member_id = if (wrap_kind == .impl_member) blk_inner: {
+                    try collectDirectCstChildren(arena_alloc, cst_arena, member_wrap_id, &member_children);
+                    var found_inner: CstNodeIndex = member_wrap_id;
+                    for (member_children.items) |mc_id| {
+                        const mk = cst_arena.getNode(mc_id).kind;
+                        if (mk == .fn_item or mk == .subscript_item or mk == .const_item or mk == .type_alias_item) {
+                            found_inner = mc_id;
+                            break;
+                        }
+                    }
+                    break :blk_inner found_inner;
+                } else if (wrap_kind == .fn_item or wrap_kind == .subscript_item or wrap_kind == .const_item)
+                    member_wrap_id
+                else
+                    continue;
+
+                try collectDirectCstChildren(arena_alloc, cst_arena, actual_member_id, &sub_member_children);
+                const m_attrs = parseExplicitAttributesFromCst(
+                    source,
+                    cst_arena,
+                    token_buffer,
+                    sub_member_children.items,
+                );
+                if (m_attrs.is_doc_hidden) continue;
+                const is_pub = hasExternalPubVisibilityCst(
+                    source,
+                    cst_arena,
+                    token_buffer,
+                    sub_member_children.items,
+                );
+                if (!include_private and !is_pub) continue;
+
+                const ak = cst_arena.getNode(actual_member_id).kind;
+                const m_sym_kind: CxdSymbolKind = switch (ak) {
+                    .subscript_item => .subscript_decl,
+                    .const_item => .constant,
+                    .type_alias_item => .type_alias,
+                    else => .method,
+                };
+                for (impl_targets.items) |target_spec| {
+                    const target_ty_name = target_spec.type_name;
+                    const local_owner_opt: ?[]const u8 = if (target_spec.mod_alias.len == 0)
+                        local_types.get(target_ty_name)
+                    else
+                        null;
+                    const cross_owner_fqn: ?[]const u8 = if (local_owner_opt == null) blk_cross: {
+                        if (imported_types.get(target_ty_name)) |imp_fqn| break :blk_cross imp_fqn;
+                        if (target_spec.mod_alias.len > 0) {
+                            if (imported_mod_aliases.get(target_spec.mod_alias)) |alias_mod_fqn| {
+                                break :blk_cross try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "{s}.{s}",
+                                    .{ alias_mod_fqn, target_ty_name },
+                                );
+                            }
+                            if (std.mem.indexOfScalar(u8, target_spec.mod_alias, '/') != null) {
+                                break :blk_cross try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "{s}.{s}",
+                                    .{ target_spec.mod_alias, target_ty_name },
+                                );
+                            }
+                        }
+                        break :blk_cross null;
+                    } else null;
+                    const is_cross_file_target = local_owner_opt == null and cross_owner_fqn != null;
+                    const owner_fqn = local_owner_opt orelse cross_owner_fqn orelse try std.fmt.allocPrint(
+                        arena_alloc,
+                        "{s}.{s}",
+                        .{ owner_prefix_fqn, target_ty_name },
+                    );
+                    const base_ord: u32 = if (is_cross_file_target)
+                        (module_ordinal +| 1) *| 1024
+                    else
+                        0;
+                    const next_ord = method_ordinals.get(owner_fqn) orelse base_ord;
+                    try method_ordinals.put(arena_alloc, owner_fqn, next_ord + 1);
+                    try emitCstItemToCxdBuilder(
+                        arena_alloc,
+                        cxd_builder,
+                        source,
+                        file_rel_path,
+                        owner_fqn,
+                        next_ord,
+                        actual_member_id,
+                        m_sym_kind,
+                        sub_member_children.items,
+                        cst_arena,
+                        token_buffer,
+                        file_docs,
+                        line_index,
+                        local_types,
+                        imported_types,
+                        imported_mod_aliases,
+                        m_attrs,
+                        error_graph_opt,
+                    );
+                }
+            }
+            continue;
+        }
+        if (top_kind == .mod_item) {
+            try collectDirectCstChildren(arena_alloc, cst_arena, top_id, &item_children);
+            const mod_attrs = parseExplicitAttributesFromCst(
+                source,
+                cst_arena,
+                token_buffer,
+                item_children.items,
+            );
+            if (mod_attrs.is_doc_hidden) continue;
+            const mod_is_pub = hasExternalPubVisibilityCst(
+                source,
+                cst_arena,
+                token_buffer,
+                item_children.items,
+            );
+            if (!include_private and !mod_is_pub) continue;
+
+            const mod_info = findDeclNameAndReturnCst(
+                source,
+                cst_arena,
+                token_buffer,
+                top_kind,
+                item_children.items,
+            );
+            if (mod_info.name.len == 0) continue;
+
+            try emitCstItemToCxdBuilder(
+                arena_alloc,
+                cxd_builder,
+                source,
+                file_rel_path,
+                owner_prefix_fqn,
+                mod_item_ord,
+                top_id,
+                .module,
+                item_children.items,
+                cst_arena,
+                token_buffer,
+                file_docs,
+                line_index,
+                local_types,
+                imported_types,
+                imported_mod_aliases,
+                mod_attrs,
+                error_graph_opt,
+            );
+            mod_item_ord += 1;
+
+            var lbrace_pos: ?usize = null;
+            var rbrace_pos: ?usize = null;
+            for (item_children.items, 0..) |mc_id, mc_idx| {
+                const mc_node = cst_arena.getNode(mc_id);
+                if (mc_node.subtree_size == 1 and !mc_node.token.isNone()) {
+                    const tk = token_buffer.getToken(mc_node.token).kind;
+                    if (tk == .lbrace and lbrace_pos == null) {
+                        lbrace_pos = mc_idx;
+                    } else if (tk == .rbrace) {
+                        rbrace_pos = mc_idx;
+                    }
+                }
+            }
+            if (lbrace_pos != null and rbrace_pos != null and rbrace_pos.? > lbrace_pos.? + 1) {
+                const inner_items = item_children.items[lbrace_pos.? + 1 .. rbrace_pos.?];
+                const child_owner_fqn = try std.fmt.allocPrint(
+                    arena_alloc,
+                    "{s}.{s}",
+                    .{ owner_prefix_fqn, mod_info.name },
+                );
+                var child_local_types = try local_types.clone(arena_alloc);
+                for (inner_items) |inner_id| {
+                    const inner_kind = cst_arena.getNode(inner_id).kind;
+                    if (inner_kind == .enum_item or inner_kind == .struct_item or
+                        inner_kind == .union_item or inner_kind == .bit_field_item or
+                        inner_kind == .type_alias_item)
+                    {
+                        try collectDirectCstChildren(arena_alloc, cst_arena, inner_id, &member_children);
+                        const t_info = findDeclNameAndReturnCst(
+                            source,
+                            cst_arena,
+                            token_buffer,
+                            inner_kind,
+                            member_children.items,
+                        );
+                        if (t_info.name.len > 0) {
+                            try child_local_types.put(
+                                arena_alloc,
+                                t_info.name,
+                                try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ child_owner_fqn, t_info.name }),
+                            );
+                        }
+                    }
+                }
+                try indexModuleItemsSliceCst(
+                    arena_alloc,
+                    cxd_builder,
+                    source,
+                    file_rel_path,
+                    child_owner_fqn,
+                    module_ordinal,
+                    inner_items,
+                    cst_arena,
+                    token_buffer,
+                    file_docs,
+                    line_index,
+                    &child_local_types,
+                    imported_types,
+                    imported_mod_aliases,
+                    method_ordinals,
+                    include_private,
+                    error_graph_opt,
+                    depth + 1,
+                );
+            }
+            continue;
+        }
+
+        try collectDirectCstChildren(arena_alloc, cst_arena, top_id, &item_children);
+        const sym_kind: CxdSymbolKind = if (top_kind == .struct_item) blk_struct_or_bf: {
+            var resolved_sk: CxdSymbolKind = .struct_type;
+            for (item_children.items) |sc_id| {
+                const sc_node = cst_arena.getNode(sc_id);
+                if (sc_node.kind == .struct_introducer and !sc_node.token.isNone()) {
+                    if (token_buffer.getToken(sc_node.token).kind == .kw_bit_field) {
+                        resolved_sk = .bit_field_type;
+                    }
+                    break;
+                }
+            }
+            break :blk_struct_or_bf resolved_sk;
+        } else switch (top_kind) {
+            .fn_item => .function,
+            .subscript_item => .subscript_decl,
+            .enum_item => .enum_type,
+            .union_item => .union_type,
+            .bit_field_item => .bit_field_type,
+            .trait_item => .trait_type,
+            .type_alias_item => .type_alias,
+            .const_item => .constant,
+            else => continue,
+        };
+        const attrs = parseExplicitAttributesFromCst(source, cst_arena, token_buffer, item_children.items);
+        if (attrs.is_doc_hidden) continue;
+        const is_pub = hasExternalPubVisibilityCst(source, cst_arena, token_buffer, item_children.items);
+        if (!include_private and !is_pub) continue;
+
+        try emitCstItemToCxdBuilder(
+            arena_alloc,
+            cxd_builder,
+            source,
+            file_rel_path,
+            owner_prefix_fqn,
+            mod_item_ord,
+            top_id,
+            sym_kind,
+            item_children.items,
+            cst_arena,
+            token_buffer,
+            file_docs,
+            line_index,
+            local_types,
+            imported_types,
+            imported_mod_aliases,
+            attrs,
+            error_graph_opt,
+        );
+        mod_item_ord += 1;
+
+        // Index `trait` required/default methods under `<owner_prefix_fqn>.<TraitName>`:
+        if (top_kind == .trait_item) {
+            const trait_info = findDeclNameAndReturnCst(
+                source,
+                cst_arena,
+                token_buffer,
+                top_kind,
+                item_children.items,
+            );
+            if (trait_info.name.len > 0) {
+                const trait_fqn = try std.fmt.allocPrint(
+                    arena_alloc,
+                    "{s}.{s}",
+                    .{ owner_prefix_fqn, trait_info.name },
+                );
+                var trait_m_ord: u32 = 0;
+                for (item_children.items) |tc_id| {
+                    const tk = cst_arena.getNode(tc_id).kind;
+                    const inner_id = if (tk == .trait_member) blk_tm: {
+                        try collectDirectCstChildren(arena_alloc, cst_arena, tc_id, &member_children);
+                        var picked: CstNodeIndex = tc_id;
+                        for (member_children.items) |mc_id| {
+                            if (cst_arena.getNode(mc_id).kind == .fn_item) {
+                                picked = mc_id;
+                                break;
+                            }
+                        }
+                        break :blk_tm picked;
+                    } else if (tk == .fn_item)
+                        tc_id
+                    else
+                        continue;
+
+                    try collectDirectCstChildren(arena_alloc, cst_arena, inner_id, &sub_member_children);
+                    const tm_attrs = parseExplicitAttributesFromCst(
+                        source,
+                        cst_arena,
+                        token_buffer,
+                        sub_member_children.items,
+                    );
+                    if (tm_attrs.is_doc_hidden) continue;
+                    try emitCstItemToCxdBuilder(
+                        arena_alloc,
+                        cxd_builder,
+                        source,
+                        file_rel_path,
+                        trait_fqn,
+                        trait_m_ord,
+                        inner_id,
+                        .method,
+                        sub_member_children.items,
+                        cst_arena,
+                        token_buffer,
+                        file_docs,
+                        line_index,
+                        local_types,
+                        imported_types,
+                        imported_mod_aliases,
+                        tm_attrs,
+                        error_graph_opt,
+                    );
+                    trait_m_ord += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a workspace `.cx` module file, falling back by peeling trailing `/` segments for `snake_case` inline `mod`s.
+fn resolveWorkspaceModuleOrInlineModFileAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    module_stem: []const u8,
+    symbol_tail: []const u8,
+    allow_internal_core: bool,
+) !?struct { disk_path: []u8, effective_mod_fqn: []u8, effective_sym_tail: []u8 } {
+    if (try resolveWorkspaceModuleFilePathAlloc(allocator, io, module_stem, allow_internal_core)) |direct_hit| {
+        errdefer {
+            allocator.free(direct_hit.disk_path);
+            allocator.free(direct_hit.effective_mod_fqn);
+        }
+        return .{
+            .disk_path = direct_hit.disk_path,
+            .effective_mod_fqn = direct_hit.effective_mod_fqn,
+            .effective_sym_tail = try allocator.dupe(u8, symbol_tail),
+        };
+    }
+
+    var cur_stem = module_stem;
+    while (std.mem.lastIndexOfScalar(u8, cur_stem, '/')) |slash_i| {
+        const parent_stem = cur_stem[0..slash_i];
+        const inline_mod_suffix = module_stem[slash_i + 1 ..];
+        cur_stem = parent_stem;
+        if (parent_stem.len == 0 or inline_mod_suffix.len == 0) continue;
+
+        if (try resolveWorkspaceModuleFilePathAlloc(allocator, io, parent_stem, allow_internal_core)) |parent_hit| {
+            errdefer {
+                allocator.free(parent_hit.disk_path);
+                allocator.free(parent_hit.effective_mod_fqn);
+            }
+            const dot_tail = try std.fmt.allocPrint(
+                allocator,
+                "{s}{s}{s}",
+                .{
+                    inline_mod_suffix,
+                    if (symbol_tail.len > 0) "." else "",
+                    symbol_tail,
+                },
+            );
+            for (dot_tail[0..inline_mod_suffix.len]) |*ch_ptr| {
+                if (ch_ptr.* == '/') ch_ptr.* = '.';
+            }
+            return .{
+                .disk_path = parent_hit.disk_path,
+                .effective_mod_fqn = parent_hit.effective_mod_fqn,
+                .effective_sym_tail = dot_tail,
+            };
+        }
+    }
+    return null;
+}
+
+/// Classifies whether `disk_path` targets the repository `core/` kernel or `stdlib/cx/` tree.
+fn classifyStdCoreTargetDiskPath(
+    disk_path: []const u8,
+    repo_prefix_opt: ?[]const u8,
+    allow_internal_core: bool,
+) struct { is_std_core_pkg: bool, is_core_kernel: bool } {
+    var norm_buf: [512]u8 = undefined;
+    const clamped_len = @min(disk_path.len, norm_buf.len);
+    for (disk_path[0..clamped_len], 0..) |ch_b, idx| {
+        norm_buf[idx] = if (ch_b == '\\') '/' else ch_b;
+    }
+    var rel_view: []const u8 = norm_buf[0..clamped_len];
+    if (std.mem.startsWith(u8, rel_view, "./")) {
+        rel_view = rel_view[2..];
+    }
+    if (repo_prefix_opt) |raw_prefix| {
+        var pref_buf: [512]u8 = undefined;
+        const pref_len = @min(raw_prefix.len, pref_buf.len);
+        for (raw_prefix[0..pref_len], 0..) |ch_b, idx| {
+            pref_buf[idx] = if (ch_b == '\\') '/' else ch_b;
+        }
+        var norm_pref: []const u8 = pref_buf[0..pref_len];
+        if (std.mem.startsWith(u8, norm_pref, "./")) {
+            norm_pref = norm_pref[2..];
+        }
+        if (norm_pref.len > 0 and std.mem.startsWith(u8, rel_view, norm_pref)) {
+            rel_view = std.mem.trimStart(u8, rel_view[norm_pref.len..], "/");
+        }
+    }
+
+    const is_core_path = std.mem.startsWith(u8, rel_view, "core/") or
+        (allow_internal_core and std.mem.indexOf(u8, rel_view, "/core/") != null);
+    if (allow_internal_core and is_core_path) {
+        return .{ .is_std_core_pkg = true, .is_core_kernel = true };
+    }
+
+    const can_mount_stdlib_cx = allow_internal_core or repo_prefix_opt != null;
+    const is_stdlib_cx_path = std.mem.startsWith(u8, rel_view, "stdlib/cx/") or
+        (allow_internal_core and std.mem.indexOf(u8, rel_view, "/stdlib/cx/") != null);
+    if (can_mount_stdlib_cx and is_stdlib_cx_path) {
+        return .{ .is_std_core_pkg = true, .is_core_kernel = false };
+    }
+    return .{ .is_std_core_pkg = false, .is_core_kernel = false };
+}
+
+/// Returns `true` when `fn_rec` lives inside an inline `mod` chain matching `mod_chain_prefix` (`"Hex"` or `"Outer.Inner"`).
+fn isInlineModFnMatchingChain(
+    sym_table: *const symbol_resolver.SymbolTable,
+    root_mod_scope: mem_foundation.ScopeId,
+    root_mod_name: []const u8,
+    fn_rec: symbol_resolver.SymbolRecord,
+    mod_chain_prefix: []const u8,
+) bool {
+    var mod_segments: [16][]const u8 = undefined;
+    var seg_len: usize = 0;
+    var cur_scope = fn_rec.scope_id;
+    var depth: usize = 0;
+    while (!cur_scope.isNone() and depth < 16) : (depth += 1) {
+        if (cur_scope == root_mod_scope) {
+            mod_segments[seg_len] = root_mod_name;
+            seg_len += 1;
+            break;
+        }
+        const parent_scope = sym_table.scope_arena.getScope(cur_scope).parent;
+        if (parent_scope.isNone()) return false;
+        var matched_name: []const u8 = "";
+        for (sym_table.getScopeMembers(parent_scope)) |mem_idx| {
+            const mem_rec = sym_table.getSymbol(mem_idx).*;
+            if (mem_rec.kind == .module_sym and mem_rec.target_scope == cur_scope) {
+                matched_name = mem_rec.name_text;
+                break;
+            }
+        }
+        if (matched_name.len == 0) return false;
+        mod_segments[seg_len] = matched_name;
+        seg_len += 1;
+        cur_scope = parent_scope;
+    }
+    if (seg_len == 0) return false;
+
+    var offset: usize = 0;
+    var rev_idx: usize = seg_len;
+    while (rev_idx > 0) {
+        rev_idx -= 1;
+        const seg = mod_segments[rev_idx];
+        if (rev_idx + 1 < seg_len) {
+            if (offset >= mod_chain_prefix.len or mod_chain_prefix[offset] != '.') return false;
+            offset += 1;
+        }
+        if (offset + seg.len > mod_chain_prefix.len) return false;
+        if (!std.mem.eql(u8, mod_chain_prefix[offset .. offset + seg.len], seg)) return false;
+        offset += seg.len;
+    }
+    return offset == mod_chain_prefix.len;
 }
 
 /// Parses a single `.cx` module file via `LosslessCstArena` + `DocAst` (`O(1)` body skip) into `cxd_builder`.
@@ -2579,7 +3305,7 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
     try collectDirectCstChildren(arena_alloc, &cst_arena, CstNodeIndex.fromInt(0), &root_children);
 
     // Pre-collect local nominal types and imported types for cross-module `T!E` resolution:
-    var local_types: std.StringHashMapUnmanaged(void) = .empty;
+    var local_types: std.StringHashMapUnmanaged([]const u8) = .empty;
     var item_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
     for (root_children.items) |top_id| {
         const top_kind = cst_arena.getNode(top_id).kind;
@@ -2588,7 +3314,13 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
         {
             try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
             const info = findDeclNameAndReturnCst(source, &cst_arena, &token_buffer, top_kind, item_children.items);
-            if (info.name.len > 0) try local_types.put(arena_alloc, info.name, {});
+            if (info.name.len > 0) {
+                try local_types.put(
+                    arena_alloc,
+                    info.name,
+                    try std.fmt.allocPrint(arena_alloc, "{s}.{s}", .{ module_fqn, info.name }),
+                );
+            }
         }
     }
 
@@ -2605,432 +3337,27 @@ fn indexModuleSourceIntoCxdBuilderWithErrorGraph(
         &imported_mod_aliases,
     );
 
-    var mod_item_ord: u32 = 0;
-    var member_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
-    var sub_member_children: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
     var method_ordinals: std.StringHashMapUnmanaged(u32) = .empty;
-
-    for (root_children.items) |top_id| {
-        const top_kind = cst_arena.getNode(top_id).kind;
-        if (top_kind == .extern_block_item) {
-            try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
-            const block_attrs = parseExplicitAttributesFromCst(
-                source,
-                &cst_arena,
-                &token_buffer,
-                item_children.items,
-            );
-            if (block_attrs.is_doc_hidden) continue;
-            const block_is_pub = hasExternalPubVisibilityCst(
-                source,
-                &cst_arena,
-                &token_buffer,
-                item_children.items,
-            );
-            for (item_children.items) |ext_child_id| {
-                const ext_kind = cst_arena.getNode(ext_child_id).kind;
-                const ext_sym_kind: CxdSymbolKind = switch (ext_kind) {
-                    .fn_item => .function,
-                    .const_item => .constant,
-                    else => continue,
-                };
-                try collectDirectCstChildren(arena_alloc, &cst_arena, ext_child_id, &sub_member_children);
-                var ext_attrs = parseExplicitAttributesFromCst(
-                    source,
-                    &cst_arena,
-                    &token_buffer,
-                    sub_member_children.items,
-                );
-                if (ext_attrs.is_doc_hidden) continue;
-                ext_attrs.effects.ffi = true;
-                if (block_attrs.effects.unsafe_op) ext_attrs.effects.unsafe_op = true;
-                const is_pub = block_is_pub or hasExternalPubVisibilityCst(
-                    source,
-                    &cst_arena,
-                    &token_buffer,
-                    sub_member_children.items,
-                );
-                if (!include_private and !is_pub) continue;
-
-                try emitCstItemToCxdBuilder(
-                    arena_alloc,
-                    cxd_builder,
-                    source,
-                    file_rel_path,
-                    module_fqn,
-                    module_fqn,
-                    mod_item_ord,
-                    ext_child_id,
-                    ext_sym_kind,
-                    sub_member_children.items,
-                    &cst_arena,
-                    &token_buffer,
-                    &file_docs,
-                    &line_index,
-                    &local_types,
-                    &imported_types,
-                    &imported_mod_aliases,
-                    ext_attrs,
-                    error_graph_opt,
-                );
-                mod_item_ord += 1;
-            }
-            continue;
-        }
-        if (top_kind == .impl_item) {
-            try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
-            // Identify inherent `impl TargetType` (skip `impl Trait for TargetType` for inherent method lists):
-            const ImplTargetSpec = struct {
-                /// Optional module-alias prefix before `.` (`"path"` in `impl path.Path`).
-                mod_alias: []const u8 = "",
-                /// Unqualified target nominal or primitive type name (`"Path"` in `impl path.Path`).
-                type_name: []const u8,
-            };
-            var has_for_kw = false;
-            var impl_targets: std.ArrayListUnmanaged(ImplTargetSpec) = .empty;
-            for (item_children.items) |ic_id| {
-                const ic = cst_arena.getNode(ic_id);
-                if (ic.subtree_size == 1 and !ic.token.isNone()) {
-                    const tk = token_buffer.getToken(ic.token).kind;
-                    if (tk == .kw_for) has_for_kw = true;
-                    if (tk == .lbrace) break;
-                }
-            }
-            if (has_for_kw) continue;
-
-            var past_impl_kw = false;
-            var bracket_depth: u32 = 0;
-            var paren_depth: u32 = 0;
-            var pending_mod_alias: []const u8 = "";
-            const first_impl_tok = firstRealTokenInCst(&cst_arena, &token_buffer, top_id);
-            const last_impl_tok = lastRealTokenInCst(&cst_arena, &token_buffer, top_id);
-            if (!first_impl_tok.isNone() and !last_impl_tok.isNone()) {
-                var tok_u32 = first_impl_tok.asInt();
-                const impl_end_u32 = last_impl_tok.asInt();
-                while (tok_u32 <= impl_end_u32) : (tok_u32 += 1) {
-                    const tid = TokenIndex.fromInt(tok_u32);
-                    const rec = token_buffer.getToken(tid);
-                    if (rec.flags.is_synthesized or rec.byte_len == 0) continue;
-                    if (rec.kind == .lbrace) break;
-                    if (rec.kind == .kw_impl) {
-                        past_impl_kw = true;
-                        continue;
-                    }
-                    if (!past_impl_kw) continue;
-                    if (rec.kind == .kw_where) break;
-                    if (rec.kind == .kw_for and bracket_depth == 0 and paren_depth == 0) {
-                        has_for_kw = true;
-                        break;
-                    }
-                    // Skip `@attr` / `@attr(…)` annotations appearing inside `impl` headers:
-                    if (rec.kind == .at) {
-                        pending_mod_alias = "";
-                        var skip_u32 = tok_u32 + 1;
-                        while (skip_u32 <= impl_end_u32) : (skip_u32 += 1) {
-                            const skip_rec = token_buffer.getToken(TokenIndex.fromInt(skip_u32));
-                            if (skip_rec.flags.is_synthesized or skip_rec.byte_len == 0) continue;
-                            if (skip_rec.kind.isIdentifier()) {
-                                tok_u32 = skip_u32;
-                                var arg_u32 = skip_u32 + 1;
-                                while (arg_u32 <= impl_end_u32) : (arg_u32 += 1) {
-                                    const arg_rec = token_buffer.getToken(TokenIndex.fromInt(arg_u32));
-                                    if (arg_rec.flags.is_synthesized or arg_rec.byte_len == 0) continue;
-                                    if (arg_rec.kind == .lparen) {
-                                        var attr_p_depth: u32 = 1;
-                                        arg_u32 += 1;
-                                        while (arg_u32 <= impl_end_u32 and attr_p_depth > 0) : (arg_u32 += 1) {
-                                            const inner_rec = token_buffer.getToken(TokenIndex.fromInt(arg_u32));
-                                            if (inner_rec.flags.is_synthesized or inner_rec.byte_len == 0) continue;
-                                            if (inner_rec.kind == .lparen) {
-                                                attr_p_depth += 1;
-                                            } else if (inner_rec.kind == .rparen) {
-                                                attr_p_depth -= 1;
-                                            }
-                                        }
-                                        tok_u32 = arg_u32 -| 1;
-                                    }
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                        continue;
-                    }
-                    if (rec.kind == .lbracket) {
-                        bracket_depth += 1;
-                    } else if (rec.kind == .rbracket) {
-                        bracket_depth -|= 1;
-                    } else if (rec.kind == .lparen) {
-                        paren_depth += 1;
-                    } else if (rec.kind == .rparen) {
-                        paren_depth -|= 1;
-                    } else if (bracket_depth == 0 and paren_depth == 0 and
-                        (rec.kind.isIdentifier() or rec.kind == .prim_type))
-                    {
-                        // Record module-path qualifiers preceding `.` (`impl alias.TargetType`):
-                        var next_real_kind: TokenKind = .eof;
-                        var peek_u32 = tok_u32 + 1;
-                        while (peek_u32 <= impl_end_u32) : (peek_u32 += 1) {
-                            const peek_rec = token_buffer.getToken(TokenIndex.fromInt(peek_u32));
-                            if (peek_rec.flags.is_synthesized or peek_rec.byte_len == 0) continue;
-                            next_real_kind = peek_rec.kind;
-                            break;
-                        }
-                        const tok_lex = tokenLexeme(source, &token_buffer, tid);
-                        if (next_real_kind == .dot) {
-                            pending_mod_alias = if (pending_mod_alias.len == 0)
-                                tok_lex
-                            else
-                                try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ pending_mod_alias, tok_lex });
-                            continue;
-                        }
-
-                        const cur_alias = pending_mod_alias;
-                        pending_mod_alias = "";
-                        if (tok_lex.len > 0) {
-                            var is_dup_target = false;
-                            for (impl_targets.items) |existing_target| {
-                                if (std.mem.eql(u8, existing_target.mod_alias, cur_alias) and
-                                    std.mem.eql(u8, existing_target.type_name, tok_lex))
-                                {
-                                    is_dup_target = true;
-                                    break;
-                                }
-                            }
-                            if (!is_dup_target) {
-                                try impl_targets.append(arena_alloc, .{
-                                    .mod_alias = cur_alias,
-                                    .type_name = tok_lex,
-                                });
-                            }
-                        }
-                    } else if (bracket_depth == 0 and paren_depth == 0 and rec.kind != .dot) {
-                        pending_mod_alias = "";
-                    }
-                }
-            }
-            if (has_for_kw or impl_targets.items.len == 0) continue;
-
-            for (item_children.items) |member_wrap_id| {
-                const wrap_kind = cst_arena.getNode(member_wrap_id).kind;
-                const actual_member_id = if (wrap_kind == .impl_member) blk_inner: {
-                    try collectDirectCstChildren(arena_alloc, &cst_arena, member_wrap_id, &member_children);
-                    var found_inner: CstNodeIndex = member_wrap_id;
-                    for (member_children.items) |mc_id| {
-                        const mk = cst_arena.getNode(mc_id).kind;
-                        if (mk == .fn_item or mk == .subscript_item or mk == .const_item or mk == .type_alias_item) {
-                            found_inner = mc_id;
-                            break;
-                        }
-                    }
-                    break :blk_inner found_inner;
-                } else if (wrap_kind == .fn_item or wrap_kind == .subscript_item or wrap_kind == .const_item)
-                    member_wrap_id
-                else
-                    continue;
-
-                try collectDirectCstChildren(arena_alloc, &cst_arena, actual_member_id, &sub_member_children);
-                const m_attrs = parseExplicitAttributesFromCst(
-                    source,
-                    &cst_arena,
-                    &token_buffer,
-                    sub_member_children.items,
-                );
-                if (m_attrs.is_doc_hidden) continue;
-                const is_pub = hasExternalPubVisibilityCst(
-                    source,
-                    &cst_arena,
-                    &token_buffer,
-                    sub_member_children.items,
-                );
-                if (!include_private and !is_pub) continue;
-
-                const ak = cst_arena.getNode(actual_member_id).kind;
-                const m_sym_kind: CxdSymbolKind = switch (ak) {
-                    .subscript_item => .subscript_decl,
-                    .const_item => .constant,
-                    .type_alias_item => .type_alias,
-                    else => .method,
-                };
-                for (impl_targets.items) |target_spec| {
-                    const target_ty_name = target_spec.type_name;
-                    const cross_owner_fqn: ?[]const u8 = if (!local_types.contains(target_ty_name)) blk_cross: {
-                        if (imported_types.get(target_ty_name)) |imp_fqn| break :blk_cross imp_fqn;
-                        if (target_spec.mod_alias.len > 0) {
-                            if (imported_mod_aliases.get(target_spec.mod_alias)) |alias_mod_fqn| {
-                                break :blk_cross try std.fmt.allocPrint(
-                                    arena_alloc,
-                                    "{s}.{s}",
-                                    .{ alias_mod_fqn, target_ty_name },
-                                );
-                            }
-                            if (std.mem.indexOfScalar(u8, target_spec.mod_alias, '/') != null) {
-                                break :blk_cross try std.fmt.allocPrint(
-                                    arena_alloc,
-                                    "{s}.{s}",
-                                    .{ target_spec.mod_alias, target_ty_name },
-                                );
-                            }
-                        }
-                        break :blk_cross null;
-                    } else null;
-                    const is_cross_file_target = cross_owner_fqn != null;
-                    const owner_fqn = cross_owner_fqn orelse try std.fmt.allocPrint(
-                        arena_alloc,
-                        "{s}.{s}",
-                        .{ module_fqn, target_ty_name },
-                    );
-                    const base_ord: u32 = if (is_cross_file_target)
-                        (module_ordinal +| 1) *| 1024
-                    else
-                        0;
-                    const next_ord = method_ordinals.get(owner_fqn) orelse base_ord;
-                    try method_ordinals.put(arena_alloc, owner_fqn, next_ord + 1);
-                    try emitCstItemToCxdBuilder(
-                        arena_alloc,
-                        cxd_builder,
-                        source,
-                        file_rel_path,
-                        module_fqn,
-                        owner_fqn,
-                        next_ord,
-                        actual_member_id,
-                        m_sym_kind,
-                        sub_member_children.items,
-                        &cst_arena,
-                        &token_buffer,
-                        &file_docs,
-                        &line_index,
-                        &local_types,
-                        &imported_types,
-                        &imported_mod_aliases,
-                        m_attrs,
-                        error_graph_opt,
-                    );
-                }
-            }
-            continue;
-        }
-
-        try collectDirectCstChildren(arena_alloc, &cst_arena, top_id, &item_children);
-        const sym_kind: CxdSymbolKind = if (top_kind == .struct_item) blk_struct_or_bf: {
-            var resolved_sk: CxdSymbolKind = .struct_type;
-            for (item_children.items) |sc_id| {
-                const sc_node = cst_arena.getNode(sc_id);
-                if (sc_node.kind == .struct_introducer and !sc_node.token.isNone()) {
-                    if (token_buffer.getToken(sc_node.token).kind == .kw_bit_field) {
-                        resolved_sk = .bit_field_type;
-                    }
-                    break;
-                }
-            }
-            break :blk_struct_or_bf resolved_sk;
-        } else switch (top_kind) {
-            .fn_item => .function,
-            .subscript_item => .subscript_decl,
-            .enum_item => .enum_type,
-            .union_item => .union_type,
-            .bit_field_item => .bit_field_type,
-            .trait_item => .trait_type,
-            .type_alias_item => .type_alias,
-            .const_item => .constant,
-            else => continue,
-        };
-        const attrs = parseExplicitAttributesFromCst(source, &cst_arena, &token_buffer, item_children.items);
-        if (attrs.is_doc_hidden) continue;
-        const is_pub = hasExternalPubVisibilityCst(source, &cst_arena, &token_buffer, item_children.items);
-        if (!include_private and !is_pub) continue;
-
-        try emitCstItemToCxdBuilder(
-            arena_alloc,
-            cxd_builder,
-            source,
-            file_rel_path,
-            module_fqn,
-            module_fqn,
-            mod_item_ord,
-            top_id,
-            sym_kind,
-            item_children.items,
-            &cst_arena,
-            &token_buffer,
-            &file_docs,
-            &line_index,
-            &local_types,
-            &imported_types,
-            &imported_mod_aliases,
-            attrs,
-            error_graph_opt,
-        );
-        mod_item_ord += 1;
-
-        // Index `trait` required/default methods under `<module_fqn>.<TraitName>`:
-        if (top_kind == .trait_item) {
-            const trait_info = findDeclNameAndReturnCst(
-                source,
-                &cst_arena,
-                &token_buffer,
-                top_kind,
-                item_children.items,
-            );
-            if (trait_info.name.len > 0) {
-                const trait_fqn = try std.fmt.allocPrint(
-                    arena_alloc,
-                    "{s}.{s}",
-                    .{ module_fqn, trait_info.name },
-                );
-                var trait_m_ord: u32 = 0;
-                for (item_children.items) |tc_id| {
-                    const tk = cst_arena.getNode(tc_id).kind;
-                    const inner_id = if (tk == .trait_member) blk_tm: {
-                        try collectDirectCstChildren(arena_alloc, &cst_arena, tc_id, &member_children);
-                        var picked: CstNodeIndex = tc_id;
-                        for (member_children.items) |mc_id| {
-                            if (cst_arena.getNode(mc_id).kind == .fn_item) {
-                                picked = mc_id;
-                                break;
-                            }
-                        }
-                        break :blk_tm picked;
-                    } else if (tk == .fn_item)
-                        tc_id
-                    else
-                        continue;
-
-                    try collectDirectCstChildren(arena_alloc, &cst_arena, inner_id, &sub_member_children);
-                    const tm_attrs = parseExplicitAttributesFromCst(
-                        source,
-                        &cst_arena,
-                        &token_buffer,
-                        sub_member_children.items,
-                    );
-                    if (tm_attrs.is_doc_hidden) continue;
-                    try emitCstItemToCxdBuilder(
-                        arena_alloc,
-                        cxd_builder,
-                        source,
-                        file_rel_path,
-                        module_fqn,
-                        trait_fqn,
-                        trait_m_ord,
-                        inner_id,
-                        .method,
-                        sub_member_children.items,
-                        &cst_arena,
-                        &token_buffer,
-                        &file_docs,
-                        &line_index,
-                        &local_types,
-                        &imported_types,
-                        &imported_mod_aliases,
-                        tm_attrs,
-                        error_graph_opt,
-                    );
-                    trait_m_ord += 1;
-                }
-            }
-        }
-    }
+    try indexModuleItemsSliceCst(
+        arena_alloc,
+        cxd_builder,
+        source,
+        file_rel_path,
+        module_fqn,
+        module_ordinal,
+        root_children.items,
+        &cst_arena,
+        &token_buffer,
+        &file_docs,
+        &line_index,
+        &local_types,
+        &imported_types,
+        &imported_mod_aliases,
+        &method_ordinals,
+        include_private,
+        error_graph_opt,
+        0,
+    );
 }
 
 // ------------ Stdlib, Package & Workspace Loaders -------------
@@ -3755,12 +4082,17 @@ fn tryProjectWorkspaceCallableSummaryWithMode(
         } else |_| {}
     }
 
-    const target_fid = source_map.resolveOrCreatePath(io, disk_path, .root) catch return null;
+    const target_class = classifyStdCoreTargetDiskPath(disk_path, repo_prefix_opt, allow_internal_core);
+    const target_pkg_id: vfs_sourcemap.PackageId = if (target_class.is_std_core_pkg) .std_core else .root;
+    const target_fid = source_map.resolveOrCreatePath(io, disk_path, target_pkg_id) catch return null;
     _ = source_map.getLineIndex(target_fid) catch {};
     const target_src = source_map.getFileSource(target_fid) orelse return null;
-    db.setFilePackageId(target_fid, .root) catch return null;
+    db.setFilePackageId(target_fid, target_pkg_id) catch return null;
+    if (target_class.is_core_kernel) {
+        db.symbol_table.markCoreKernelFile(target_fid) catch return null;
+    }
     db.setFilePath(target_fid, disk_path) catch return null;
-    _ = db.setInput(target_fid, target_src, .low) catch return null;
+    _ = db.setInput(target_fid, target_src, if (target_class.is_std_core_pkg) .high else .low) catch return null;
 
     db.discoverAndMountReachableUseGraph(&.{target_fid}, .{
         .io = io,
@@ -3847,6 +4179,51 @@ fn tryProjectWorkspaceCallableSummaryWithMode(
                 if (hasCallableGenericParams(&db.symbol_table, &db.type_pool, sym_idx)) return null;
                 if (db.sast_sym_summaries.get(sym_u32)) |method_sum| {
                     return .{ .summary = method_sum, .had_errors = false };
+                }
+            }
+        }
+
+        // Also match free functions inside inline `mod` declarations (`"Hex.encode"`, `"Outer.Inner.encode"`):
+        if (std.mem.lastIndexOfScalar(u8, symbol_tail, '.')) |last_dot| {
+            const mod_chain = symbol_tail[0..last_dot];
+            const leaf_fn_name = symbol_tail[last_dot + 1 ..];
+            for (item_tree.entries) |entry| {
+                if (entry.kind == .impl_decl or entry.kind == .fn_decl) continue;
+                if (!std.mem.eql(u8, entry.name_text, owner_name)) continue;
+                const mod_sym_idx = db.symbol_table.def_to_symbol.get(entry.def_id.asInt()) orelse continue;
+                if (mod_sym_idx.isNone() or mod_sym_idx.asInt() >= db.symbol_table.symbols.items.len) continue;
+                const mod_sym_rec = db.symbol_table.getSymbol(mod_sym_idx).*;
+                if (mod_sym_rec.kind != .module_sym or mod_sym_rec.target_scope.isNone()) continue;
+
+                var candidate_sym: symbol_resolver.SymbolIndex = .none;
+                const pre_sym_count: u32 = @intCast(db.symbol_table.symbols.items.len);
+                var pre_u32: u32 = 0;
+                while (pre_u32 < pre_sym_count) : (pre_u32 += 1) {
+                    const sym_idx = symbol_resolver.SymbolIndex.fromInt(pre_u32);
+                    const sym_rec = db.symbol_table.getSymbol(sym_idx).*;
+                    if (sym_rec.owner_def_id != entry.def_id or sym_rec.kind != .fn_sym) continue;
+                    if (sym_rec.flags.is_extern or sym_rec.flags.is_prototype_only) continue;
+                    if (!std.mem.eql(u8, sym_rec.name_text, leaf_fn_name)) continue;
+                    if (!isInlineModFnMatchingChain(
+                        &db.symbol_table,
+                        mod_sym_rec.target_scope,
+                        entry.name_text,
+                        sym_rec,
+                        mod_chain,
+                    )) continue;
+                    candidate_sym = sym_idx;
+                    break;
+                }
+                if (candidate_sym.isNone()) continue;
+                if (hasCallableGenericParams(&db.symbol_table, &db.type_pool, candidate_sym)) return null;
+
+                const body_art = db.typecheckBody(entry.def_id) catch return null;
+                if (body_art.error_count > 0) return null;
+                const sast_art = db.verifySastMir(entry.def_id) catch return null;
+                if (!sast_art.is_verified_sound or sast_art.error_count > 0) return null;
+
+                if (db.sast_sym_summaries.get(candidate_sym.asInt())) |direct_sum| {
+                    return .{ .summary = direct_sum, .had_errors = false };
                 }
             }
         }
@@ -6532,6 +6909,8 @@ pub fn runDocCommand(
     defer if (local_ws_bundle_opt) |*lwb| lwb.deinit(allocator);
     var local_ws_disk_path_opt: ?[]u8 = null;
     defer if (local_ws_disk_path_opt) |dp| allocator.free(dp);
+    var local_ws_sym_tail_opt: ?[]u8 = null;
+    defer if (local_ws_sym_tail_opt) |st| allocator.free(st);
 
     var matched_view: ?CxdView = null;
     var matched_idx: u32 = 0;
@@ -6558,14 +6937,17 @@ pub fn runDocCommand(
         }
     } else {
         // Cold Workspace `1 File = 1 Module` $O(1)$ lookup (`0` stdlib `.cxd` I/O on workspace hits):
-        if (try resolveWorkspaceModuleFilePathAlloc(
+        if (try resolveWorkspaceModuleOrInlineModFileAlloc(
             allocator,
             io,
             norm.module_stem,
+            norm.symbol_tail,
             options.allow_internal_core,
         )) |ws_file| {
             defer allocator.free(ws_file.effective_mod_fqn);
             local_ws_disk_path_opt = ws_file.disk_path;
+            local_ws_sym_tail_opt = ws_file.effective_sym_tail;
+            const eff_sym_tail = ws_file.effective_sym_tail;
             if (std.Io.Dir.cwd().readFileAlloc(io, ws_file.disk_path, allocator, .limited(16 * 1024 * 1024))) |src_b| {
                 defer allocator.free(src_b);
                 var ws_builder = CxdBuilder.init(allocator);
@@ -6584,14 +6966,14 @@ pub fn runDocCommand(
                     if (options.is_signatures_mode) null else &err_graph,
                 );
 
-                const probe_fqn = if (norm.symbol_tail.len > 0)
-                    try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ws_file.effective_mod_fqn, norm.symbol_tail })
+                const probe_fqn = if (eff_sym_tail.len > 0)
+                    try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ws_file.effective_mod_fqn, eff_sym_tail })
                 else
                     try allocator.dupe(u8, ws_file.effective_mod_fqn);
                 defer allocator.free(probe_fqn);
 
                 // Lazily index up to `MAX_WORKSPACE_SIBLING_ERROR_FILES` (`8`) sibling `.cx` error modules (`T!E` / `@from`):
-                if (!options.is_signatures_mode and norm.symbol_tail.len > 0) {
+                if (!options.is_signatures_mode and eff_sym_tail.len > 0) {
                     const ErrorQueueItem = struct {
                         /// Owned target error type FQN (`"errors.AppError"`).
                         err_fqn: []u8,
@@ -6726,7 +7108,7 @@ pub fn runDocCommand(
                         allocator,
                         local_ws_bundle_opt.?.view,
                         ws_file.effective_mod_fqn,
-                        norm.symbol_tail,
+                        eff_sym_tail,
                     )) |ws_i|
                 {
                     matched_view = local_ws_bundle_opt.?.view;
@@ -6881,7 +7263,7 @@ pub fn runDocCommand(
             allocator,
             io,
             local_ws_disk_path_opt.?,
-            norm.symbol_tail,
+            local_ws_sym_tail_opt orelse norm.symbol_tail,
             options.allow_internal_core,
         )
     else
@@ -7328,4 +7710,93 @@ test "test_derive_from_struct_variants_use_cst_pkg_prefix_md_parity_and_cli_conf
         try std.testing.expectEqual(@as(u8, 1), rc);
         try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "E0001") != null);
     }
+}
+
+test "test_sw047_inline_mod_sw029_cfg_type_alias_and_sw031_compile_assert_cxd" {
+    const allocator = std.testing.allocator;
+    const mod_src =
+        "/# Encoding & Platform Width Primitives\n" ++
+        "\n" ++
+        "/| Platform C `long` integer width.\n" ++
+        "pub type c_long = if @cfg(target.os == \"windows\") => i32 else i64;\n" ++
+        "\n" ++
+        "@compile_assert(@size_of[u32]() == 4_usize, \"u32 must be 4 bytes\");\n" ++
+        "\n" ++
+        "/| Shared codec error.\n" ++
+        "pub enum CodecErr {\n" ++
+        "    /| Malformed input byte.\n" ++
+        "    BadByte,\n" ++
+        "}\n" ++
+        "\n" ++
+        "/| Hexadecimal encoding and decoding namespace.\n" ++
+        "pub mod Hex {\n" ++
+        "    /| Local hex odd-length error.\n" ++
+        "    pub enum HexOddErr {\n" ++
+        "        /| Odd nibble count.\n" ++
+        "        OddLen,\n" ++
+        "    }\n" ++
+        "\n" ++
+        "    /| Decodes `input` using top-level `CodecErr`.\n" ++
+        "    pub fn decode(input: str): u32!CodecErr => .Ok(0_u32);\n" ++
+        "\n" ++
+        "    /| Decodes `input` using module-local `HexOddErr`.\n" ++
+        "    pub fn decode_odd(input: str): u32!HexOddErr => .Ok(0_u32);\n" ++
+        "\n" ++
+        "    /| Nested SIMD nibble helpers.\n" ++
+        "    pub mod SIMD_OPS {\n" ++
+        "        /| Computes encoded byte length.\n" ++
+        "        pub fn encoded_len(byte_len: usize): usize => byte_len * 2_usize;\n" ++
+        "    }\n" ++
+        "}\n" ++
+        "\n" ++
+        "mod detail {\n" ++
+        "    pub(super) fn helper(): u32 => 1_u32;\n" ++
+        "}\n";
+
+    var pub_builder = CxdBuilder.init(allocator);
+    defer pub_builder.deinit();
+    try indexModuleSourceIntoCxdBuilder(allocator, &pub_builder, mod_src, "stdlib/cx/encoding.cx", "cx/encoding", 0, false);
+    const pub_bytes = try pub_builder.finishAlloc(allocator, @splat(0));
+    defer allocator.free(pub_bytes);
+    const pub_view = try CxdView.parseAndValidate(pub_bytes);
+
+    // [1] `SW-029` `type T = if @cfg(…) => A else B;` renders full conditional signature:
+    const clong_idx = pub_view.findSymbolIndex("cx/encoding.c_long") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "pub type c_long = if @cfg(target.os == \"windows\") => i32 else i64",
+        pub_view.symbolSignature(clong_idx),
+    );
+
+    // [2] `SW-047` `pub mod Hex`, nested `SIMD_OPS`, and child items resolve in $O(1)$, while private `detail` is omitted:
+    const hex_idx = pub_view.findSymbolIndex("cx/encoding.Hex") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(CxdSymbolKind.module, pub_view.symbols[hex_idx].kind);
+    try std.testing.expectEqualStrings("pub mod Hex", pub_view.symbolSignature(hex_idx));
+    try std.testing.expect(pub_view.findSymbolIndex("cx/encoding.detail") == null);
+
+    const simd_len_idx = pub_view.findSymbolIndex("cx/encoding.Hex.SIMD_OPS.encoded_len") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "pub fn encoded_len(byte_len: usize): usize",
+        pub_view.symbolSignature(simd_len_idx),
+    );
+
+    // [3] Both outer-file `CodecErr` and `mod`-local `HexOddErr` expand inline `T!E` variants cleanly:
+    const dec_idx = pub_view.findSymbolIndex("cx/encoding.Hex.decode") orelse return error.TestUnexpectedResult;
+    var dec_err = try expandInlineErrorVariants(allocator, pub_view, dec_idx, &.{pub_view});
+    defer dec_err.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), dec_err.variants.items.len);
+    try std.testing.expectEqualStrings("BadByte", dec_err.variants.items[0].variant_label);
+
+    const odd_idx = pub_view.findSymbolIndex("cx/encoding.Hex.decode_odd") orelse return error.TestUnexpectedResult;
+    var odd_err = try expandInlineErrorVariants(allocator, pub_view, odd_idx, &.{pub_view});
+    defer odd_err.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), odd_err.variants.items.len);
+    try std.testing.expectEqualStrings("OddLen", odd_err.variants.items[0].variant_label);
+
+    // [4] `classifyStdCoreTargetDiskPath` mounts `core/` & `stdlib/cx/` as `.std_core`:
+    const core_cls = classifyStdCoreTargetDiskPath("core/mem.cx", "", true);
+    try std.testing.expect(core_cls.is_std_core_pkg and core_cls.is_core_kernel);
+    const std_cls = classifyStdCoreTargetDiskPath("stdlib/cx/path.cx", "", false);
+    try std.testing.expect(std_cls.is_std_core_pkg and !std_cls.is_core_kernel);
+    const user_cls = classifyStdCoreTargetDiskPath("src/app.cx", "", true);
+    try std.testing.expect(!user_cls.is_std_core_pkg and !user_cls.is_core_kernel);
 }

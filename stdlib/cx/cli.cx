@@ -736,33 +736,6 @@ const ESC_CONTINUATION_MS: i32 = 5;
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- ANSI & Display Width Helpers ----------------
-/| Returns a zero-panic byte subslice `bytes[start..end_idx]` (`b""` when empty or out-of-range).
-fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] =>
-    bytes.get_range(start, end_idx) orelse b"";
-
-/| Returns a zero-panic UTF-8 subslice `text[start..end_idx]` when `start` and `end_idx` are valid boundaries.
-@std_cap_boundary(clears: [unsafe_op])
-fn subslice_str(text: str, start: usize, end_idx: usize, /): str {
-    let sub: &[u8] = subslice_bytes(text.as_bytes(), start, end_idx);
-    if sub.is_empty() {
-        return "";
-    }
-    return unsafe {
-        @str_from_utf8_unchecked(sub)
-    };
-}
-
-/| Returns a zero-panic `&[str]` subslice `items[start..end_idx]`.
-@std_cap_boundary(clears: [unsafe_op])
-fn subslice_strs(items: &[str], start: usize, end_idx: usize, /): &[str] {
-    if start >= end_idx or end_idx > items.len() {
-        return &[];
-    }
-    return unsafe {
-        @slice_from_raw_parts(items.as_ptr().add(start), end_idx - start)
-    };
-}
-
 /| Returns the encoded UTF-8 byte length (`1..=4`) of Unicode scalar `ch`.
 fn utf8_scalar_len(ch: char, /): usize {
     let cp = ch as u32;
@@ -855,7 +828,7 @@ fn truncated_cell_width(text: str, max_cols: usize, /): usize {
         while span_end < bytes.len() and bytes[span_end] != 0x1B_u8 {
             span_end += 1_usize;
         }
-        let span: str = subslice_str(text, idx, span_end);
+        let span: str = text.get_range(idx, span_end) orelse "";
         for cluster in span.graphemes() {
             let ch_cols: usize = cluster.display_width();
             if used_cols + ch_cols > target_cols {
@@ -981,11 +954,11 @@ fn write_truncated_cell(
     let full_width: usize = ansi.visible_width(text);
     let is_truncated: bool = full_width > max_cols;
     if not is_truncated and not text.contains("\x1B") {
-        write_str(&mut out.*, text)?;
+        write_str(out, text)?;
         return .Ok(full_width);
     }
     if is_truncated and max_cols == 1_usize {
-        write_str(&mut out.*, glyphs.ELLIPSIS)?;
+        write_str(out, glyphs.ELLIPSIS)?;
         return .Ok(1_usize);
     }
 
@@ -1004,7 +977,7 @@ fn write_truncated_cell(
     while idx < bytes.len() and not done {
         if bytes.get_copy(idx) == .Some(0x1B_u8) {
             let next_idx: usize = skip_ansi_escape(bytes, idx);
-            let seq: &[u8] = subslice_bytes(bytes, idx, next_idx);
+            let seq: &[u8] = bytes.get_range(idx, next_idx) orelse b"";
             idx = next_idx;
             let second_opt: u8? = seq.get_copy(1_usize);
             if second_opt == .Some(b'[') {
@@ -1022,11 +995,11 @@ fn write_truncated_cell(
                     if is_full_zero {
                         has_unreset_sgr = false;
                         if has_base {
-                            base_style.write_prefix(&mut out.*, caps)?;
+                            base_style.write_prefix(out, caps)?;
                         }
                     } else if has_reset {
                         if has_base {
-                            base_style.write_prefix(&mut out.*, caps)?;
+                            base_style.write_prefix(out, caps)?;
                         }
                     } else {
                         has_unreset_sgr = true;
@@ -1037,7 +1010,7 @@ fn write_truncated_cell(
                 if valid_osc8 and allow_osc8 {
                     if is_truncated and used_cols >= target_cols {
                         if not is_open_uri and osc8_open {
-                            write_str(&mut out.*, "\x1b]8;;\x1b\\")?;
+                            write_str(out, "\x1b]8;;\x1b\\")?;
                             osc8_open = false;
                         }
                     } else {
@@ -1053,36 +1026,36 @@ fn write_truncated_cell(
         while span_end < bytes.len() and bytes.get_copy(span_end) != .Some(0x1B_u8) {
             span_end += 1_usize;
         }
-        let span: str = subslice_str(text, idx, span_end);
+        let span: str = text.get_range(idx, span_end) orelse "";
         for cluster in span.graphemes() {
             let ch_cols: usize = cluster.display_width();
             if is_truncated and used_cols + ch_cols > target_cols {
                 done = true;
                 break;
             }
-            write_str(&mut out.*, cluster)?;
+            write_str(out, cluster)?;
             used_cols += ch_cols;
         }
         idx = span_end;
     }
 
     if osc8_open {
-        write_str(&mut out.*, "\x1b]8;;\x1b\\")?;
+        write_str(out, "\x1b]8;;\x1b\\")?;
     }
     if is_truncated {
         if saw_emitted_esc {
-            write_str(&mut out.*, ANSI_RESET)?;
+            write_str(out, ANSI_RESET)?;
             if has_base {
-                base_style.write_prefix(&mut out.*, caps)?;
+                base_style.write_prefix(out, caps)?;
             }
         }
-        write_str(&mut out.*, glyphs.ELLIPSIS)?;
+        write_str(out, glyphs.ELLIPSIS)?;
         return .Ok(used_cols + 1_usize);
     }
     if has_unreset_sgr {
-        write_str(&mut out.*, ANSI_RESET)?;
+        write_str(out, ANSI_RESET)?;
         if has_base {
-            base_style.write_prefix(&mut out.*, caps)?;
+            base_style.write_prefix(out, caps)?;
         }
     }
     return .Ok(used_cols);
@@ -1119,7 +1092,7 @@ fn extract_line_from_cursor(source: str, line_byte_start: usize, /): (str, usize
             trimmed_end = prev_idx;
         }
     }
-    return (subslice_str(source, line_byte_start, trimmed_end), next_cursor);
+    return (source.get_range(line_byte_start, trimmed_end) orelse "", next_cursor);
 }
 
 /| Returns the byte start offset of zero-based `target_line` inside `source` (`bytes.len()` if beyond EOF).
@@ -1142,18 +1115,6 @@ fn find_line_start_byte(source: str, target_line: u32, /): usize {
     return bytes.len();
 }
 
-/| Clamps `offset` backwards to the nearest valid UTF-8 scalar boundary in `text`.
-fn clamp_utf8_boundary(text: str, var offset: usize, /): usize {
-    let bytes: &[u8] = text.as_bytes();
-    if offset > bytes.len() {
-        offset = bytes.len();
-    }
-    while offset > 0_usize and offset < bytes.len() and (bytes[offset] & 0xC0_u8) == 0x80_u8 {
-        offset -= 1_usize;
-    }
-    return offset;
-}
-
 /| Computes `(col_offset, span_width)` in `wcwidth` display columns for `span` on `line_text` starting at `line_byte_start`.
 fn compute_span_display_cols(
     line_text: str,
@@ -1168,13 +1129,13 @@ fn compute_span_display_cols(
     let raw_end: usize = if end_b > line_byte_start => end_b - line_byte_start else raw_start;
 
     let bounded_start: usize = if raw_start > line_len => line_len else raw_start;
-    let clamped_start: usize = clamp_utf8_boundary(line_text, bounded_start);
+    let clamped_start: usize = line_text.floor_char_boundary(bounded_start);
     let bounded_end_hi: usize = if raw_end > line_len => line_len else raw_end;
     let bounded_end: usize = if bounded_end_hi < clamped_start => clamped_start else bounded_end_hi;
-    let clamped_end: usize = clamp_utf8_boundary(line_text, bounded_end);
+    let clamped_end: usize = line_text.floor_char_boundary(bounded_end);
 
-    let col_off: usize = subslice_str(line_text, 0_usize, clamped_start).display_width();
-    let width_cols: usize = subslice_str(line_text, clamped_start, clamped_end).display_width();
+    let col_off: usize = (line_text.get_range(0_usize, clamped_start) orelse "").display_width();
+    let width_cols: usize = (line_text.get_range(clamped_start, clamped_end) orelse "").display_width();
     return (col_off, if width_cols == 0_usize => 1_usize else width_cols);
 }
 
@@ -1261,14 +1222,9 @@ comptime fn ct_spaces(count: usize, /): str {
     if count < CT_SPACES_TABLE.len() {
         return CT_SPACES_TABLE[count];
     }
-    var sb = ComptimeStrBuilder.with_capacity(count);
-    sb.push_str(CT_SPACES_TABLE[32]);
-    var i = 32_usize;
-    while i < count {
-        sb.push_char(' ');
-        i += 1_usize;
-    }
-    return sb.finish();
+    var out = ComptimeStrBuilder.with_capacity(count);
+    out.push_ascii_repeat(b' ', count);
+    return out.finish();
 }
 
 /| Sanitizes quote and bracket characters inside `text` for shell completion descriptions at `comptime`.
@@ -1540,7 +1496,7 @@ comptime fn ct_interpolate_cmd(text: str, cmd_name: str, /): str {
             sb.push_str(cmd_name);
             pos += 5_usize;
         } else {
-            let tail: str = subslice_str(text, pos, bytes.len());
+            let tail: str = text.get_range(pos, bytes.len()) orelse "";
             var chars_it = tail.chars();
             if chars_it.next() is .Some(ch) {
                 sb.push_char(ch);
@@ -1590,7 +1546,7 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
             while pos < bytes.len() and bytes[pos] == b' ' {
                 pos += 1_usize;
             }
-            sb.push_str(subslice_str(example_cmd, ws_start, pos));
+            sb.push_str(example_cmd.get_range(ws_start, pos) orelse "");
             continue;
         }
         let tok_start: usize = pos;
@@ -1605,7 +1561,7 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
             }
             pos += 1_usize;
         }
-        let token: str = subslice_str(example_cmd, tok_start, pos);
+        let token: str = example_cmd.get_range(tok_start, pos) orelse "";
 
         if token.strip_prefix("{cmd}") is .Some(ext_suffix) {
             expecting_opt_val = false;
@@ -1632,8 +1588,8 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
             sb.push_str(S.const_str(S.BR.BLUE, opt_rhs));
         } else if token.starts_with("-") and not is_signed_number_token(token) {
             let is_long_tok: bool = token.starts_with("--");
-            let clean: str = if is_long_tok => subslice_str(token, 2_usize, token.len())
-                else subslice_str(token, 1_usize, token.len());
+            let clean: str = if is_long_tok => token.get_range(2_usize, token.len()) orelse ""
+                else token.get_range(1_usize, token.len()) orelse "";
             let clean_b: &[u8] = clean.as_bytes();
             let has_trail: bool = not is_long_tok and not clean_b.is_empty();
             let last_idx: usize = clean_b.len() -| 1_usize;
@@ -2158,7 +2114,7 @@ fn resolve_completions_request[T](raw_args: &[str], idx: usize, tok: str, /): Cl
 
     var shell_raw = "";
     if tok.starts_with("--completions=") {
-        shell_raw = subslice_str(tok, 14_usize, tok.len());
+        shell_raw = tok.get_range(14_usize, tok.len()) orelse "";
     } else {
         let val_idx: usize = idx + 1_usize;
         if val_idx >= raw_args.len() {
@@ -2210,7 +2166,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
     if bytes.len() >= 2_usize and bytes[0] == b'0' {
         let prefix: u8 = bytes[1] | 0x20_u8;
         if prefix == b'x' {
-            let digits: str = subslice_str(raw, 2_usize, bytes.len());
+            let digits: str = raw.get_range(2_usize, bytes.len()) orelse "";
             let dig_bytes: &[u8] = digits.as_bytes();
             if dig_bytes.is_empty() {
                 return .Err("integer value cannot be empty");
@@ -2223,7 +2179,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
                 .Err(err) => .Err(map_parse_int_reason(err)),
             };
         } else if prefix == b'o' {
-            let digits: str = subslice_str(raw, 2_usize, bytes.len());
+            let digits: str = raw.get_range(2_usize, bytes.len()) orelse "";
             let dig_bytes: &[u8] = digits.as_bytes();
             if dig_bytes.is_empty() {
                 return .Err("integer value cannot be empty");
@@ -2236,7 +2192,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
                 .Err(err) => .Err(map_parse_int_reason(err)),
             };
         } else if prefix == b'b' {
-            let digits: str = subslice_str(raw, 2_usize, bytes.len());
+            let digits: str = raw.get_range(2_usize, bytes.len()) orelse "";
             let dig_bytes: &[u8] = digits.as_bytes();
             if dig_bytes.is_empty() {
                 return .Err("integer value cannot be empty");
@@ -2262,7 +2218,7 @@ fn read_arena_env_detached(arena: &mut Arena, key: str, /): str {
     var ptr: *u8 = "".as_bytes().as_ptr();
     var len = 0_usize;
     {
-        let val: str = env.get_var_in(&mut arena.*, key) catch "";
+        let val: str = env.get_var_in(arena, key) catch "";
         ptr = val.as_bytes().as_ptr();
         len = val.len();
     }
@@ -2324,7 +2280,7 @@ fn materialize_arena_argv(
         chk_i += 1_usize;
     }
     if not has_any_arena_env {
-        return Vec[str].in_arena(&mut arena.*);
+        return Vec[str].in_arena(arena);
     }
 
     var cli_seen: [bool; MAX_SCHEMA_FIELDS] = [false; MAX_SCHEMA_FIELDS];
@@ -2347,16 +2303,16 @@ fn materialize_arena_argv(
         }
         if not passthrough {
             if (tok == "-h" or tok == "--help") and not override_help {
-                return Vec[str].in_arena(&mut arena.*);
+                return Vec[str].in_arena(arena);
             }
             if tok == "-V" or tok == "--version" {
-                return Vec[str].in_arena(&mut arena.*);
+                return Vec[str].in_arena(arena);
             }
             if tok == "--completions" or tok.starts_with("--completions=") {
-                return Vec[str].in_arena(&mut arena.*);
+                return Vec[str].in_arena(arena);
             }
             if tok.starts_with("--") {
-                let body: str = subslice_str(tok, 2_usize, tok.len());
+                let body: str = tok.get_range(2_usize, tok.len()) orelse "";
                 var flag_name: str = body;
                 var has_inline_eq = false;
                 if body.split_once("=") is .Some((key_part, _)) {
@@ -2378,7 +2334,7 @@ fn materialize_arena_argv(
                         } else if not spec.takes_value {
                             let is_neg_match: bool = spec.is_negatable
                                 and flag_name.starts_with("no-")
-                                and subslice_str(flag_name, 3_usize, flag_name.len())
+                                and (flag_name.get_range(3_usize, flag_name.len()) orelse "")
                                     == spec.long_name;
                             if flag_name == spec.long_name or is_neg_match {
                                 if si < MAX_SCHEMA_FIELDS {
@@ -2394,7 +2350,7 @@ fn materialize_arena_argv(
                 continue;
             }
             if bytes.len() >= 2_usize and bytes[0] == b'-' {
-                let rest_dash: str = subslice_str(tok, 1_usize, tok.len());
+                let rest_dash: str = tok.get_range(1_usize, tok.len()) orelse "";
                 var alias_head: str = rest_dash;
                 var alias_has_eq = false;
                 if rest_dash.split_once("=") is .Some((al_k, _)) {
@@ -2444,7 +2400,7 @@ fn materialize_arena_argv(
                         if bytes[cluster_i] < 0x80_u8 {
                             let ch = bytes[cluster_i] as char;
                             if (ch == 'h' and not override_help) or ch == 'V' {
-                                return Vec[str].in_arena(&mut arena.*);
+                                return Vec[str].in_arena(arena);
                             }
                             var consumed_rest = false;
                             var si = 0_usize;
@@ -2513,12 +2469,12 @@ fn materialize_arena_argv(
             and spec.needs_arena_env
             and not spec.env_key.is_empty()
             and not cli_seen[opt_i] {
-            env_val = read_arena_env_detached(&mut arena.*, spec.env_key);
+            env_val = read_arena_env_detached(arena, spec.env_key);
         }
         if not env_val.is_empty() {
             has_resolved_env[opt_i] = true;
             resolved_tokens[opt_i] = format_arena_long_eq_arg(
-                &mut arena.*,
+                arena,
                 spec.long_name,
                 env_val,
             );
@@ -2537,7 +2493,7 @@ fn materialize_arena_argv(
             }
             var pos_env_val = "";
             if not spec.env_key.is_empty() {
-                pos_env_val = read_arena_env_detached(&mut arena.*, spec.env_key);
+                pos_env_val = read_arena_env_detached(arena, spec.env_key);
             }
             if not pos_env_val.is_empty() {
                 has_resolved_env[pos_i] = true;
@@ -2554,10 +2510,10 @@ fn materialize_arena_argv(
     }
 
     if not has_injected {
-        return Vec[str].in_arena(&mut arena.*);
+        return Vec[str].in_arena(arena);
     }
 
-    var out_argv = Vec[str].in_arena(&mut arena.*, base_args.len() + 4_usize);
+    var out_argv = Vec[str].in_arena(arena, base_args.len() + 4_usize);
     let split_idx: usize = if has_dash_dash => dash_dash_idx else base_args.len();
     let prefix_end: usize = if arg_start_idx < split_idx => arg_start_idx else split_idx;
     if base_args.is_empty() {
@@ -2758,7 +2714,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
 
         // [1] Long options & switches (`--long`, `--long=val`, `--no-<long>`):
         if not passthrough_pos and tok.starts_with("--") {
-            let body: str = subslice_str(tok, 2_usize, tok.len());
+            let body: str = tok.get_range(2_usize, tok.len()) orelse "";
             var flag_name: str = body;
             var inline_val: str? = .None;
             if body.split_once("=") is .Some((key_part, val_part)) {
@@ -2796,7 +2752,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
                         matched = true;
                     } else if fl.negatable
                         and flag_name.starts_with("no-")
-                        and subslice_str(flag_name, 3_usize, flag_name.len()) == fl.long {
+                        and (flag_name.get_range(3_usize, flag_name.len()) orelse "") == fl.long {
                         if inline_val is .Some(raw_inline) {
                             return .Err(
                                 .InvalidValue {
@@ -2859,7 +2815,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
             if not matched {
                 var stripped: str = flag_name;
                 if flag_name.starts_with("no-") {
-                    stripped = subslice_str(flag_name, 3_usize, flag_name.len());
+                    stripped = flag_name.get_range(3_usize, flag_name.len()) orelse "";
                 }
                 let eff_max: u8 = if stripped.len() <= 3_usize => 1_u8 else MAX_TYPO_DIST;
                 var best_dist: u8 = eff_max +| 1_u8;
@@ -2900,7 +2856,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
 
         // [2] Multi-char `short_alias` (`-nt`, `-nt=val`), digit flags vs. signed numbers, & short clusters:
         if not passthrough_pos and bytes.len() >= 2_usize and bytes[0] == b'-' {
-            let rest_after_dash: str = subslice_str(tok, 1_usize, tok.len());
+            let rest_after_dash: str = tok.get_range(1_usize, tok.len()) orelse "";
             var alias_head: str = rest_after_dash;
             var alias_inline: str? = .None;
             if rest_after_dash.split_once("=") is .Some((al_key, al_val)) {
@@ -3053,16 +3009,15 @@ fn parse_cli_struct_tokens[StructT, RootT](
                                 else ct_build_choices_reason(ar.choices);
                             comptime if ar.short is .Some(sc) {
                                 if ch == sc {
-                                    let rest: str = subslice_str(
-                                        tok,
+                                    let rest: str = tok.get_range(
                                         cluster_i + 1_usize,
                                         tok.len(),
-                                    );
+                                    ) orelse "";
                                     var val_str = "";
                                     if not rest.is_empty() {
                                         val_str = rest;
                                         if rest.starts_with("=") {
-                                            val_str = subslice_str(rest, 1_usize, rest.len());
+                                            val_str = rest.get_range(1_usize, rest.len()) orelse "";
                                         }
                                     } else {
                                         var used_dm = false;
@@ -3319,15 +3274,14 @@ fn resolve_box_border_glyphs(border: BorderStyle, /): BoxBorderGlyphs {
 
 /| Copies up to `96` UTF-8 bytes of `text` (clamped on a valid scalar boundary) into `dst`.
 fn store_inline_label(dst: &mut [u8; 96], text: str, /): u8 {
-    let clamped_end: usize = clamp_utf8_boundary(
-        text,
+    let clamped_end: usize = text.floor_char_boundary(
         if text.len() > 96_usize => 96_usize else text.len(),
     );
     let src: &[u8] = text.as_bytes();
     var i = 0_usize;
     while i < clamped_end and i < 96_usize {
-        if src.get_copy(i) is .Some(src_b) and dst.get_mut(i) is .Some(dst_slot) {
-            dst_slot.* = src_b;
+        if src.get_copy(i) is .Some(src_b) {
+            _ = dst.set(i, src_b);
         }
         i += 1_usize;
     }
@@ -3337,12 +3291,12 @@ fn store_inline_label(dst: &mut [u8; 96], text: str, /): u8 {
 /| Borrows `buf[0..len]` as a valid UTF-8 `str`.
 @std_cap_boundary(clears: [unsafe_op])
 fn read_inline_label(buf: &[u8; 96], len: u8, /): str {
-    let count = if (len as usize) > 96_usize => 96_usize else len as usize;
-    if count == 0_usize {
+    let sub: &[u8] = buf.get_range(0_usize, len as usize) orelse return "";
+    if sub.is_empty() {
         return "";
     }
     return unsafe {
-        @str_from_utf8_unchecked(@slice_from_raw_parts(&raw buf[0], count))
+        @str_from_utf8_unchecked(sub)
     };
 }
 
@@ -3350,7 +3304,7 @@ fn read_inline_label(buf: &[u8; 96], len: u8, /): str {
 @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
 fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): unit!IoError {
     if not caps.has_color() or card.contains("\x1B") {
-        return write_str(&mut out.*, card);
+        return write_str(out, card);
     }
     let border_st: Style = S.BR.BLACK;
     let flag_st: Style = S.BOLD | S.CYAN;
@@ -3358,31 +3312,31 @@ fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): un
     for line in card.lines() {
         if line.starts_with("╭─ ") {
             active_section = 0_u8;
-            border_st.write_styled(&mut out.*, "╭─ ", caps)?;
-            S.BOLD.write_styled(&mut out.*, subslice_str(line, 7_usize, line.len()), caps)?;
+            border_st.write_styled(out, "╭─ ", caps)?;
+            S.BOLD.write_styled(out, line.get_range(7_usize, line.len()) orelse "", caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("├─ ") {
-            let sec_title: str = subslice_str(line, 7_usize, line.len());
+            let sec_title: str = line.get_range(7_usize, line.len()) orelse "";
             active_section = if sec_title == "Controls:" => 1_u8
                 else if sec_title == "Examples:" => 2_u8
                 else 0_u8;
-            border_st.write_styled(&mut out.*, "├─ ", caps)?;
-            S.BOLD.write_styled(&mut out.*, sec_title, caps)?;
+            border_st.write_styled(out, "├─ ", caps)?;
+            S.BOLD.write_styled(out, sec_title, caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("╭") or line.starts_with("╰") {
             active_section = 0_u8;
-            border_st.write_styled(&mut out.*, line, caps)?;
+            border_st.write_styled(out, line, caps)?;
             out.write_byte(b'\n')?;
         } else if line.starts_with("│") {
-            border_st.write_styled(&mut out.*, "│", caps)?;
-            let body: str = subslice_str(line, 3_usize, line.len());
+            border_st.write_styled(out, "│", caps)?;
+            let body: str = line.get_range(3_usize, line.len()) orelse "";
             if active_section == 2_u8 {
                 if body.split_once("  # ") is .Some((cmd_part, comment_part)) {
-                    flag_st.write_styled(&mut out.*, cmd_part, caps)?;
-                    S.DIM.write_styled(&mut out.*, "  # ", caps)?;
-                    S.DIM.write_styled(&mut out.*, comment_part, caps)?;
+                    flag_st.write_styled(out, cmd_part, caps)?;
+                    S.DIM.write_styled(out, "  # ", caps)?;
+                    S.DIM.write_styled(out, comment_part, caps)?;
                 } else {
-                    flag_st.write_styled(&mut out.*, body, caps)?;
+                    flag_st.write_styled(out, body, caps)?;
                 }
             } else if active_section == 1_u8 {
                 let body_b: &[u8] = body.as_bytes();
@@ -3391,7 +3345,7 @@ fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): un
                     lead_ws += 1_usize;
                 }
                 if lead_ws > 0_usize {
-                    write_str(&mut out.*, subslice_str(body, 0_usize, lead_ws))?;
+                    write_str(out, body.get_range(0_usize, lead_ws) orelse "")?;
                 }
                 var keys_end: usize = lead_ws;
                 while keys_end < body_b.len() {
@@ -3401,28 +3355,28 @@ fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): un
                     }
                     keys_end += 1_usize;
                 }
-                let keys_slice: str = subslice_str(body, lead_ws, keys_end);
+                let keys_slice: str = body.get_range(lead_ws, keys_end) orelse "";
                 var first_key = true;
                 for part in keys_slice.split("+") {
                     if not first_key {
-                        S.DIM.write_styled(&mut out.*, "+", caps)?;
+                        S.DIM.write_styled(out, "+", caps)?;
                     }
                     first_key = false;
-                    S.BR.RED.write_styled(&mut out.*, part, caps)?;
+                    S.BR.RED.write_styled(out, part, caps)?;
                 }
                 if keys_end < body.len() {
-                    write_str(&mut out.*, subslice_str(body, keys_end, body.len()))?;
+                    write_str(out, body.get_range(keys_end, body.len()) orelse "")?;
                 }
             } else if body.split_once("  # ") is .Some((cmd_part, comment_part)) {
-                flag_st.write_styled(&mut out.*, cmd_part, caps)?;
-                S.DIM.write_styled(&mut out.*, "  # ", caps)?;
-                S.DIM.write_styled(&mut out.*, comment_part, caps)?;
+                flag_st.write_styled(out, cmd_part, caps)?;
+                S.DIM.write_styled(out, "  # ", caps)?;
+                S.DIM.write_styled(out, comment_part, caps)?;
             } else {
-                write_str(&mut out.*, body)?;
+                write_str(out, body)?;
             }
             out.write_byte(b'\n')?;
         } else {
-            write_str(&mut out.*, line)?;
+            write_str(out, line)?;
             out.write_byte(b'\n')?;
         }
     }
@@ -3449,7 +3403,7 @@ fn decode_utf8_key_scalar(seq: &[u8], start: usize, /): (char, usize) {
     if b0 < 0x80_u8 {
         return (b0 as char, 1_usize);
     }
-    let tail_bytes: &[u8] = subslice_bytes(seq, start, seq.len());
+    let tail_bytes: &[u8] = seq.get_range(start, seq.len()) orelse b"";
     if str.from_utf8(tail_bytes) is .Ok(valid_s) {
         var it = valid_s.chars();
         if it.next() is .Some(ch) {
@@ -3461,7 +3415,7 @@ fn decode_utf8_key_scalar(seq: &[u8], start: usize, /): (char, usize) {
         else if (b0 & 0xF8_u8) == 0xF0_u8 => 4_usize
         else 1_usize;
     if try_len > 1_usize and start + try_len <= seq.len() {
-        let prefix_b: &[u8] = subslice_bytes(seq, start, start + try_len);
+        let prefix_b: &[u8] = seq.get_range(start, start + try_len) orelse b"";
         if str.from_utf8(prefix_b) is .Ok(valid_pre) {
             var pre_it = valid_pre.chars();
             if pre_it.next() is .Some(ch) {
@@ -5611,7 +5565,7 @@ pub fn write_completions[T](out: &mut Writer, shell: ShellKind, /): unit!IoError
         .Fish => FISH_SCRIPT,
         .Pwsh => PWSH_SCRIPT,
     };
-    return write_str(&mut out.*, script);
+    return write_str(out, script);
 }
 
 // ------------- Zero-Alloc CLI Parser & Error I/O --------------
@@ -5685,7 +5639,7 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
                         }
                         type PayTy = @Type(var_info.payload_ty_id);
                         let pay: PayTy = parse_cli_struct_tokens[PayTy, T](
-                            subslice_strs(raw_args, 1_usize, raw_args.len()),
+                            raw_args.get_range(1_usize, raw_args.len()) orelse &[],
                             HELP_STR,
                             cmd_ver,
                             sub_override_help,
@@ -5751,7 +5705,7 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
     var os_addr = 1_usize;
     var os_len = 0_usize;
     {
-        let raw_os_args: &[str] = env.args_in(&mut arena.*);
+        let raw_os_args: &[str] = env.args_in(arena);
         os_addr = raw_os_args.as_ptr().addr();
         os_len = raw_os_args.len();
     }
@@ -5775,7 +5729,7 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
         };
         let (mat_addr, mat_len) = detach_arena_vec_span(
             own materialize_arena_argv(
-                &mut arena.*,
+                arena,
                 os_args,
                 1_usize,
                 spec_slice,
@@ -5822,7 +5776,7 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
                                 };
                                 let (sub_mat_addr, sub_mat_len) = detach_arena_vec_span(
                                     own materialize_arena_argv(
-                                        &mut arena.*,
+                                        arena,
                                         os_args,
                                         2_usize,
                                         spec_slice,
@@ -7590,6 +7544,14 @@ impl ProgressBarGuard {
     }
 }
 
+impl Scoped for ProgressBarGuard {
+    /| Erases the transient progress bar line and restores cursor visibility at `with` scope exit.
+    @no_alloc @no_panic
+    pub fn close_scoped(own self) {
+        (own self).finish_and_clear() catch {};
+    }
+}
+
 impl ThrobberGuard {
     /| Starts a `@linear` indeterminate Braille / Windmill throbber (`FRAMES_STANDARD` by default, `--sim` deterministic).
     @std_cap_boundary(emits: [clock, env, fs, blocking_sync], clears: [
@@ -7757,6 +7719,14 @@ impl ThrobberGuard {
         if active {
             stdio_clear_live_frame(b"") catch {};
         }
+    }
+}
+
+impl Scoped for ThrobberGuard {
+    /| Erases the transient throbber line and restores cursor visibility at `with` scope exit.
+    @no_alloc @no_panic
+    pub fn close_scoped(own self) {
+        (own self).finish_and_clear() catch {};
     }
 }
 
@@ -7943,7 +7913,7 @@ pub fn prompt_input(
                 let cur_len: usize = out.len();
                 if cur_len > 0_usize {
                     let keep_n: usize = pop_last_utf8_scalar_len(out.as_str().as_bytes(), cur_len);
-                    let popped_tail: str = subslice_str(out.as_str(), keep_n, cur_len);
+                    let popped_tail: str = out.as_str().get_range(keep_n, cur_len) orelse "";
                     var popped_it = popped_tail.chars();
                     let popped_ch: char = popped_it.next() orelse ' ';
                     out.truncate(keep_n);
@@ -8124,9 +8094,8 @@ pub fn password(
                     }
                     var c_i = 0_usize;
                     while c_i < ch_n {
-                        if ch_bytes.get_copy(c_i) is .Some(cb_val)
-                            and secret_buf.get_mut(secret_len + c_i) is .Some(sec_slot) {
-                            sec_slot.* = cb_val;
+                        if ch_bytes.get_copy(c_i) is .Some(cb_val) {
+                            _ = secret_buf.set(secret_len + c_i, cb_val);
                         }
                         c_i += 1_usize;
                     }
@@ -8280,8 +8249,8 @@ pub fn multi_select(
         if selected_out.get_copy(init_i) == .Some(true) {
             if selected_count < max_selected {
                 selected_count += 1_usize;
-            } else if selected_out.get_mut(init_i) is .Some(init_slot) {
-                init_slot.* = false;
+            } else {
+                _ = selected_out.set(init_i, false);
             }
         }
         init_i += 1_usize;
@@ -8393,11 +8362,9 @@ pub fn multi_select(
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[KeyMods]() == 1_usize, "KeyMods must pack into 1 byte");
-    @compile_assert(@size_of[KeyEvent]() <= 16_usize, "KeyEvent must fit within 16 bytes");
-    @compile_assert(@size_of[PromptError]() <= 24_usize, "PromptError must stay compact");
-}
+@compile_assert(@size_of[KeyMods]() == 1_usize, "KeyMods must pack into 1 byte");
+@compile_assert(@size_of[KeyEvent]() <= 16_usize, "KeyEvent must fit within 16 bytes");
+@compile_assert(@size_of[PromptError]() <= 24_usize, "PromptError must stay compact");
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Demo build command struct exercising `@flag`, `@arg`, `env` fallback, and positional parsing.

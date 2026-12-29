@@ -1274,12 +1274,14 @@ pub const Parser = struct {
     is_in_lhs_place: bool = false,
     /// `true` while parsing the top-level condition header of an `if`, `while`, or `match` `where` guard.
     is_in_cond_header: bool = false,
-    /// `true` while parsing the top-level RHS slot value of a `with context.slot = …` binding (`ADR-26A.4`).
+    /// `true` while parsing the top-level RHS value of a `with` header clause (`ADR-26A.4`).
     is_in_with_binding_val: bool = false,
     /// `true` once any non-`use` declaration item has been parsed at top-level file scope (`ADR-30C`, `E0252`).
     has_seen_non_use_item: bool = false,
-    /// Nesting depth inside blocks, `impl`, `trait`, or `extern` bodies (`> 0` forbids `use` via `E0252`).
+    /// Nesting depth inside inline `mod`, blocks, `impl`, `trait`, or `extern` bodies (`> 0` forbids `use` via `E0252`).
     item_depth: u32 = 0,
+    /// Nesting depth inside `{ … }` expression/function blocks (`0` at file root and inline `mod` scope, `SW-047`).
+    block_depth: u32 = 0,
     /// `true` while parsing inside a declaration or member annotated with `@allow(non_canonical_case)`.
     is_allowing_non_canonical_case: bool = false,
     /// `true` while parsing an `extern` block, `extern static`, or `extern fn` declaration (`W0201`/`W0203` exempt).
@@ -1360,6 +1362,7 @@ pub const Parser = struct {
         defer item_indices.deinit(self.ast.allocator);
         self.has_seen_non_use_item = false;
         self.item_depth = 0;
+        self.block_depth = 0;
 
         // [1] Optional file-top `@cfg(expr);` directive (`DR-30` `ADR-30A`, `O(1)` Early Cutoff):
         var is_early_cutoff = false;
@@ -2669,12 +2672,13 @@ pub const Parser = struct {
         );
     }
 
-    /// Emits `E0215` (`e0215_invalid_walrus_position`) for a non-dominating or misplaced `:=` binding (`SW-035`).
+    /// Emits `E0215` (`e0215_invalid_walrus_position`) for a non-dominating or misplaced `:=` binding (`SW-035`, `SW-040`).
     fn emitWalrusPositionError(
         self: *Parser,
         err_span: Span,
         label_text: []const u8,
         help_note: []const u8,
+        opt_extra_help: ?[]const u8,
     ) !void {
         self.cst.has_parse_errors = true;
         const sink = self.diagnostic_sink orelse return;
@@ -2683,14 +2687,16 @@ pub const Parser = struct {
             .label = label_text,
             .style = .primary,
         }};
-        const notes = [_][]const u8{help_note};
+        const single_note = [1][]const u8{help_note};
+        const pair_notes = [2][]const u8{ help_note, opt_extra_help orelse "" };
+        const notes_slice: []const []const u8 = if (opt_extra_help != null) &pair_notes else &single_note;
         try sink.emit(.{
             .code = .e0215_invalid_walrus_position,
             .severity = .err,
             .primary_span = err_span,
             .message = "`:=` expression binding is only valid where initialization strictly dominates its lexical scope (`SW-035`)",
             .labels = &labels,
-            .notes = &notes,
+            .notes = notes_slice,
         });
     }
 
@@ -3129,10 +3135,18 @@ pub const Parser = struct {
             self.getTokenSpan(open_paren).end_byte;
     }
 
+    /// Returns `true` if `peek(lookahead)` starts `@compile_assert` (`TokenKind.at` + `ident("compile_assert")`, `SW-031`).
+    fn isCompileAssertAt(self: *const Parser, lookahead: usize) bool {
+        return self.peekKindNth(lookahead) == .at and
+            self.peekKindNth(lookahead + 1) == .ident and
+            std.mem.eql(u8, self.peekLexemeNth(lookahead + 1), "compile_assert");
+    }
+
     /// Parses a sequence of `@attr(key: val)` annotations and returns their CST slice descriptor (`ADR-24C`).
     fn parseAttributesWithSlice(self: *Parser, has_error: *bool) anyerror!ParsedAttrSlice {
         var result: ParsedAttrSlice = .{};
         while (self.peekKind() == .at) {
+            if (self.isCompileAssertAt(0)) break;
             const attr_cst = try self.startCstNode(.attribute);
             if (result.attr_len == 0) {
                 result.attr_start = attr_cst.asInt();
@@ -3687,7 +3701,19 @@ pub const Parser = struct {
         }, cfg_cst);
     }
 
-    /// Returns `true` if `peek(lookahead)` starts a retired `mod <name>;` or `mod <name> { … }` declaration (`E0250`).
+    /// Returns `true` if `peek(lookahead)` starts an inline `mod Name { … }` sub-module at module/`mod` scope (`SW-047`).
+    fn isInlineModDeclAt(self: *const Parser, lookahead: usize) bool {
+        if (self.block_depth != 0) return false;
+        if (self.peekKindNth(lookahead) != .ident or
+            !std.mem.eql(u8, self.peekLexemeNth(lookahead), "mod"))
+        {
+            return false;
+        }
+        return isIdentifierKind(self.peekKindNth(lookahead + 1)) and
+            self.peekKindNth(lookahead + 2) == .lbrace;
+    }
+
+    /// Returns `true` if `peek(lookahead)` starts a retired `mod <name>;` or misplaced in-block `mod <name> { … }` (`E0250`).
     fn isRetiredModDeclAt(self: *const Parser, lookahead: usize) bool {
         if (self.peekKindNth(lookahead) != .ident or
             !std.mem.eql(u8, self.peekLexemeNth(lookahead), "mod"))
@@ -4044,7 +4070,47 @@ pub const Parser = struct {
                 }
                 return self.parseFunctionItem(item_cst, &has_error);
             },
+            .at => {
+                if (self.isCompileAssertAt(0)) {
+                    if (outer_vis != .private) {
+                        has_error = true;
+                        if (vis_cst_idx < self.cst.countNodes()) {
+                            self.cst.nodes.items(.flags)[vis_cst_idx].has_error = true;
+                        }
+                        const vis_span = Span.init(
+                            self.file_id,
+                            self.getTokenSpan(vis_start_tok).start_byte,
+                            self.getTokenSpan(vis_last_tok).end_byte,
+                        );
+                        const next_start = self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte;
+                        var del_end: u32 = vis_span.end_byte;
+                        if (next_start > vis_span.end_byte and @as(usize, next_start) <= self.source.len) {
+                            var is_horiz_ws = true;
+                            for (self.source[vis_span.end_byte..next_start]) |ws_byte| {
+                                if (ws_byte != ' ' and ws_byte != '\t') {
+                                    is_horiz_ws = false;
+                                    break;
+                                }
+                            }
+                            if (is_horiz_ws) del_end = next_start;
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0201_unexpected_token,
+                            vis_span,
+                            "`@compile_assert` cannot carry a visibility modifier (`SW-031`)",
+                            "unexpected visibility modifier on `@compile_assert`",
+                            Span.init(self.file_id, vis_span.start_byte, del_end),
+                            "",
+                            "remove visibility modifier before `@compile_assert`",
+                        );
+                    }
+                    return self.parseCompileAssertItem(item_cst, &has_error);
+                }
+            },
             .ident => {
+                if (self.isInlineModDeclAt(0)) {
+                    return self.parseInlineModItem(item_cst, &has_error);
+                }
                 if (self.isRetiredModDeclAt(0)) {
                     return self.parseRetiredModItem(item_cst);
                 }
@@ -4121,7 +4187,134 @@ pub const Parser = struct {
         }, item_cst);
     }
 
-    /// Consumes a retired `mod <name>;` or `mod <name> { … }` declaration losslessly and emits `E0250` (`DR-30`).
+    /// Parses a top-level or `mod`-scoped `@compile_assert(…);` item into `.compile_assert_item` CST and 1-stmt `AstTag.block` (`SW-031`).
+    fn parseCompileAssertItem(
+        self: *Parser,
+        item_cst: CstNodeIndex,
+        has_error: *bool,
+    ) anyerror!NodeIndex {
+        self.cst.nodes.items(.kind)[item_cst.asInt()] = .compile_assert_item;
+        const at_tok = self.peekTokenIndexNth(0);
+        const call_expr = try self.parseExpr(true);
+
+        if (self.peekKind() == .semi) {
+            _ = try self.consumeLeaf(.token_leaf, .{});
+        } else {
+            has_error.* = true;
+            try self.emitUnexpectedToken(
+                self.peekTokenIndexNth(0),
+                "expected `;` after `@compile_assert(…)` declaration",
+                "expected `;` here",
+            );
+            try self.skipToRecoveryAnchor(ITEM_CONSUME_SET, ITEM_STOP_SET, false);
+        }
+
+        self.cst.finishNode(item_cst, .{ .has_error = has_error.* });
+        const stmt_words = [_]u32{call_expr.asInt()};
+        const extra_start = try self.ast.appendExtraSlice(&stmt_words);
+        return self.ast.appendNodeWithCst(.{
+            .tag = .block,
+            .main_token = at_tok,
+            .lhs = PackedOperand.initExtra(extra_start),
+            .rhs = .NONE,
+        }, item_cst);
+    }
+
+    /// Parses an inline `[Attrs] [Vis] mod Name { Item* }` lexical sub-module into `.mod_item` CST and `AstTag.mod_decl` (`SW-047`).
+    fn parseInlineModItem(
+        self: *Parser,
+        item_cst: CstNodeIndex,
+        has_error: *bool,
+    ) anyerror!NodeIndex {
+        self.cst.nodes.items(.kind)[item_cst.asInt()] = .mod_item;
+        _ = try self.consumeLeaf(.token_leaf, .{});
+
+        const name_tok = if (isIdentifierKind(self.peekKind())) blk_mod_name: {
+            const tok = try self.consumeLeaf(.token_leaf, .{});
+            const lexeme = self.getTokenLexeme(tok);
+            const id_class = lexer.classifyIdentifierOrKeyword(lexeme);
+            if (id_class.has_case_violation and
+                !self.is_allowing_non_canonical_case and
+                !self.is_in_extern_context and
+                !self.has_link_name_exemption and
+                !self.allowed_non_canonical_types.contains(lexeme) and
+                !self.allowed_non_canonical_members.contains(lexeme))
+            {
+                try self.emitOrUpdateCasingWarning(tok, .pascal_case);
+            }
+            break :blk_mod_name tok;
+        } else try self.expectIdentifierWithCasing(
+            .type_ident,
+            .pascal_case,
+            has_error,
+            "expected module identifier after `mod`",
+        );
+
+        const open_brace = try self.expectToken(
+            .lbrace,
+            has_error,
+            "expected `{` to open inline `mod` block",
+            "expected `{` here",
+        );
+
+        var mod_items: std.ArrayList(u32) = .empty;
+        defer mod_items.deinit(self.ast.allocator);
+
+        {
+            self.item_depth += 1;
+            defer self.item_depth -= 1;
+
+            while (self.peekKind() != .rbrace and self.peekKind() != .eof) {
+                const loop_start = self.cursor;
+                self.is_recovering_depth_overflow = false;
+                if (self.peekKind() == .semi) {
+                    const empty_cst = try self.startCstNode(.empty_stmt);
+                    const semi_tok = try self.consumeLeaf(.token_leaf, .{});
+                    self.cst.finishNode(empty_cst, .{});
+                    const semi_span = self.getTokenSpan(semi_tok);
+                    try self.recordOrEmitParserLintCandidate(.{
+                        .rule_id = .non_idiomatic_syntax,
+                        .fix_kind = 11,
+                        .start_byte = semi_span.start_byte,
+                        .end_byte = semi_span.end_byte,
+                        .node_or_tok = empty_cst.asInt(),
+                    });
+                    continue;
+                }
+
+                const child_item = try self.parseItem();
+                const child_tag = self.ast.getNode(child_item).tag;
+                if (self.options.is_including_tests or (child_tag != .test_decl and child_tag != .bench_decl)) {
+                    try mod_items.append(self.ast.allocator, child_item.asInt());
+                }
+
+                if (self.cursor == loop_start and self.peekKind() != .rbrace and self.peekKind() != .eof) {
+                    _ = try self.consumeLeaf(.invalid_parse_leaf, .{ .has_error = true });
+                }
+            }
+        }
+
+        try self.expectClosingDelimiter(
+            .rbrace,
+            open_brace,
+            has_error,
+            "expected `}` to close inline `mod` block",
+        );
+        self.cst.finishNode(item_cst, .{ .has_error = has_error.* });
+
+        const items_start: ExtraIndex = if (mod_items.items.len > 0)
+            try self.ast.appendExtraSlice(mod_items.items)
+        else
+            ExtraIndex.fromInt(@intCast(self.ast.extra_data.items.len));
+        return self.ast.appendNodeWithCst(.{
+            .tag = .mod_decl,
+            .main_token = name_tok,
+            .lhs = PackedOperand.initExtra(items_start),
+            .rhs = .{ .tag = .extra, .payload = @intCast(mod_items.items.len) },
+        }, item_cst);
+    }
+
+    /// Consumes an out-of-line `mod <name>;` or misplaced in-block `mod <name> { … }` declaration and emits `E0250` (`DR-30`, `SW-047`).
     fn parseRetiredModItem(self: *Parser, item_cst: CstNodeIndex) anyerror!NodeIndex {
         self.cst.nodes.items(.kind)[item_cst.asInt()] = .invalid_parse_subtree;
         const first_item_tok = self.cst.getNode(item_cst).token;
@@ -4148,8 +4341,14 @@ pub const Parser = struct {
             try self.emitDiagnosticWithFix(
                 .e0250_retired_mod_declaration,
                 Span.init(self.file_id, start_byte, end_byte),
-                "`mod` declarations have been retired (`DR-30`); every `.cx` file is automatically a module discovered via `use`",
-                "retired inline `mod` block; move sub-namespace items to a sibling `.cx` file or keep helpers file-private",
+                if (self.block_depth > 0)
+                    "inline `mod` declarations are only permitted at file or enclosing `mod` scope, not inside function bodies (`SW-047`)"
+                else
+                    "invalid inline `mod` identifier; expected a non-keyword module name before `{ … }` (`SW-047`)",
+                if (self.block_depth > 0)
+                    "move inline `mod` block to file or enclosing `mod` scope"
+                else
+                    "invalid `mod` block identifier",
                 null,
                 null,
                 null,
@@ -4175,8 +4374,9 @@ pub const Parser = struct {
             try self.emitDiagnosticWithFix(
                 .e0250_retired_mod_declaration,
                 Span.init(self.file_id, start_byte, end_byte),
-                "`mod` declarations have been retired (`DR-30`); every `.cx` file is automatically a module discovered via `use`",
-                "retired `mod` declaration",
+                "out-of-line `mod foo;` file declarations are not supported (`DR-30`); " ++
+                    "files map automatically to paths via `use ./foo;` or declare an inline `mod foo { … }` block",
+                "retired out-of-line `mod` declaration",
                 Span.init(self.file_id, start_byte, @intCast(del_end)),
                 if (has_cmt) null else "",
                 "remove retired `mod` declaration",
@@ -6013,27 +6213,31 @@ pub const Parser = struct {
                 );
             }
 
-            const first_target = try self.parseIntersectBound(.none, has_error);
-            if (self.peekKind() == .pipe) {
-                var union_members: std.ArrayList(u32) = .empty;
-                defer union_members.deinit(self.ast.allocator);
-                try union_members.append(self.ast.allocator, first_target.asInt());
-                while (self.peekKind() == .pipe) {
-                    _ = try self.consumeLeaf(.token_leaf, .{});
-                    try union_members.append(
-                        self.ast.allocator,
-                        (try self.parseIntersectBound(.none, has_error)).asInt(),
-                    );
-                }
-                target_type_op = PackedOperand.initExtra(try self.ast.appendExtraSlice(union_members.items));
-                refine_pat_op = .{ .tag = .extra, .payload = @intCast(union_members.items.len) };
+            if (self.peekKind() == .kw_if) {
+                target_type_op = PackedOperand.initNode(try self.parseCfgConditionalTypeRhs(has_error));
             } else {
-                target_type_op = PackedOperand.initNode(first_target);
-                if (self.peekKind() == .kw_is) {
-                    has_error.* = true;
-                    try self.consumeRetiredTypeRefinement(has_error);
-                } else if (self.peekKind() == .kw_where) {
-                    try self.parseWhereClause(has_error);
+                const first_target = try self.parseIntersectBound(.none, has_error);
+                if (self.peekKind() == .pipe) {
+                    var union_members: std.ArrayList(u32) = .empty;
+                    defer union_members.deinit(self.ast.allocator);
+                    try union_members.append(self.ast.allocator, first_target.asInt());
+                    while (self.peekKind() == .pipe) {
+                        _ = try self.consumeLeaf(.token_leaf, .{});
+                        try union_members.append(
+                            self.ast.allocator,
+                            (try self.parseIntersectBound(.none, has_error)).asInt(),
+                        );
+                    }
+                    target_type_op = PackedOperand.initExtra(try self.ast.appendExtraSlice(union_members.items));
+                    refine_pat_op = .{ .tag = .extra, .payload = @intCast(union_members.items.len) };
+                } else {
+                    target_type_op = PackedOperand.initNode(first_target);
+                    if (self.peekKind() == .kw_is) {
+                        has_error.* = true;
+                        try self.consumeRetiredTypeRefinement(has_error);
+                    } else if (self.peekKind() == .kw_where) {
+                        try self.parseWhereClause(has_error);
+                    }
                 }
             }
         }
@@ -6060,6 +6264,134 @@ pub const Parser = struct {
             .lhs = target_type_op,
             .rhs = refine_pat_op,
         }, item_cst);
+    }
+
+    /// Returns `true` if `cond_id` is composed exclusively of `@cfg(…)` predicate calls combined with `not`, `and`, or `or` (`SW-029`).
+    fn isPureCfgConditionAst(self: *const Parser, cond_id: NodeIndex, depth: u32) bool {
+        if (depth > 64 or cond_id.isNone() or cond_id.asInt() >= self.ast.countNodes()) return false;
+        const node = self.ast.getNode(cond_id);
+        return switch (node.tag) {
+            .expr_hole => true,
+            .call_expr => blk_call: {
+                if (node.lhs.tag != .node) break :blk_call false;
+                const callee = self.ast.getNode(NodeIndex.fromInt(node.lhs.payload));
+                if (callee.tag != .ident_expr or callee.main_token.isNone() or callee.lhs.tag != .token) {
+                    break :blk_call false;
+                }
+                if (self.token_buffer.getToken(callee.main_token).kind != .at) break :blk_call false;
+                const name_tok = TokenIndex.fromInt(callee.lhs.payload);
+                break :blk_call !name_tok.isNone() and std.mem.eql(u8, self.getTokenLexeme(name_tok), "cfg");
+            },
+            .unary_expr => blk_un: {
+                if (node.main_token.isNone() or node.lhs.tag != .node) break :blk_un false;
+                const op_kind = self.token_buffer.getToken(node.main_token).kind;
+                if (op_kind != .kw_not and op_kind != .bang) break :blk_un false;
+                break :blk_un self.isPureCfgConditionAst(NodeIndex.fromInt(node.lhs.payload), depth + 1);
+            },
+            .binary_expr => blk_bin: {
+                if (node.main_token.isNone() or node.lhs.tag != .node or node.rhs.tag != .node) {
+                    break :blk_bin false;
+                }
+                const op_kind = self.token_buffer.getToken(node.main_token).kind;
+                if (op_kind != .kw_and and op_kind != .kw_or and op_kind != .pipepipe) break :blk_bin false;
+                break :blk_bin self.isPureCfgConditionAst(NodeIndex.fromInt(node.lhs.payload), depth + 1) and
+                    self.isPureCfgConditionAst(NodeIndex.fromInt(node.rhs.payload), depth + 1);
+            },
+            else => false,
+        };
+    }
+
+    /// Parses `if @cfg(…) => TypeExpr { else if @cfg(…) => TypeExpr } else TypeExpr` into an `AstTag.if_expr` chain (`SW-029`).
+    fn parseCfgConditionalTypeRhs(self: *Parser, has_error: *bool) anyerror!NodeIndex {
+        const if_cst = try self.startCstNode(.if_expr);
+        self.pushState(.type_parse, if_cst) catch |err| switch (err) {
+            error.ParseDepthExceeded => {
+                has_error.* = true;
+                return self.recoverDepthOverflow(if_cst, ITEM_STOP_SET, .type_hole);
+            },
+            else => return err,
+        };
+        defer self.popStates(1);
+
+        var has_arm_err = false;
+        const if_tok = try self.consumeLeaf(.if_introducer, .{});
+
+        const cond_cst = try self.startCstNode(.if_cond);
+        const cond_first_tok = self.peekTokenIndexNth(0);
+        const cond_start_byte = self.getTokenSpan(cond_first_tok).start_byte;
+        const saved_cond_header = self.is_in_cond_header;
+        self.is_in_cond_header = true;
+        const cond_node = blk_cfg_cond: {
+            defer self.is_in_cond_header = saved_cond_header;
+            break :blk_cfg_cond try self.parseExpr(false);
+        };
+        const cond_end_byte = self.prevNonCarrierTokenEndByte(cond_start_byte);
+        if (!self.isPureCfgConditionAst(cond_node, 0)) {
+            has_arm_err = true;
+            has_error.* = true;
+            try self.emitDiagnosticWithFix(
+                .e0435_invalid_cfg_predicate,
+                Span.init(self.file_id, cond_start_byte, @max(cond_end_byte, cond_start_byte + 1)),
+                "conditional `type` alias requires a `@cfg(…)` compile-time predicate (`SW-029`)",
+                "expected `@cfg(…)` predicate in conditional `type` alias",
+                null,
+                null,
+                null,
+            );
+        }
+        self.cst.finishNode(cond_cst, .{ .has_error = has_arm_err });
+
+        const arrow_tok = try self.expectToken(
+            .fat_arrow,
+            &has_arm_err,
+            "expected `=>` after `@cfg(…)` condition in `type` alias (`type T = if @cfg(…) => TypeA else TypeB;`)",
+            "expected `=>` here",
+        );
+
+        const then_type = try self.parseConstraintExpr(&has_arm_err);
+        var else_type: NodeIndex = .none;
+
+        if (self.peekKind() == .kw_else) {
+            const else_cst = try self.startCstNode(.else_branch);
+            _ = try self.consumeLeaf(.token_leaf, .{});
+            if (self.peekKind() == .kw_if) {
+                else_type = try self.parseCfgConditionalTypeRhs(&has_arm_err);
+            } else {
+                else_type = try self.parseConstraintExpr(&has_arm_err);
+            }
+            self.cst.finishNode(else_cst, .{ .has_error = has_arm_err });
+        } else {
+            has_arm_err = true;
+            has_error.* = true;
+            const if_start_byte = self.getTokenSpan(if_tok).start_byte;
+            const then_end_byte = self.prevNonCarrierTokenEndByte(self.getTokenSpan(arrow_tok).end_byte);
+            try self.emitDiagnosticWithFix(
+                .e0201_unexpected_token,
+                Span.init(self.file_id, if_start_byte, @max(then_end_byte, if_start_byte + 2)),
+                "conditional `type` alias `if @cfg(…) => Type` requires a final `else Type` branch (`SW-029`)",
+                "missing `else <Type>` branch in conditional `type` alias",
+                null,
+                null,
+                null,
+            );
+            const hole_tok = self.peekTokenIndexNth(0);
+            const hole_cst = try self.startCstNode(.invalid_parse_subtree);
+            self.cst.finishNode(hole_cst, .{ .has_error = true });
+            else_type = try self.ast.appendNodeWithCst(.{
+                .tag = .type_hole,
+                .main_token = hole_tok,
+            }, hole_cst);
+        }
+
+        if (has_arm_err) has_error.* = true;
+        self.cst.finishNode(if_cst, .{ .has_error = has_arm_err });
+        const branches = [_]u32{ then_type.asInt(), else_type.asInt() };
+        return self.ast.appendNodeWithCst(.{
+            .tag = .if_expr,
+            .main_token = if_tok,
+            .lhs = PackedOperand.initNode(cond_node),
+            .rhs = PackedOperand.initExtra(try self.ast.appendExtraSlice(&branches)),
+        }, if_cst);
     }
 
     /// Parses `StructItem` or `UnionItem` (`"struct" | "union" TYPE_IDENT [TypeParams] [WhereClause] "{" { StructField } "}"`).
@@ -10530,11 +10862,14 @@ pub const Parser = struct {
 
         const saved_cond_header = self.is_in_cond_header;
         const saved_lhs_place = self.is_in_lhs_place;
+        const saved_with_val = self.is_in_with_binding_val;
         self.is_in_cond_header = false;
         self.is_in_lhs_place = false;
+        self.is_in_with_binding_val = false;
         defer {
             self.is_in_cond_header = saved_cond_header;
             self.is_in_lhs_place = saved_lhs_place;
+            self.is_in_with_binding_val = saved_with_val;
         }
 
         const open_bracket = try self.consumeLeaf(.token_leaf, .{});
@@ -10604,7 +10939,11 @@ pub const Parser = struct {
     /// Parses a `Block` body into an already-opened `block_cst` CST node (supporting leading `{ Attribute }`).
     fn parseBlockWithCst(self: *Parser, block_cst: CstNodeIndex, has_initial_err: bool) anyerror!NodeIndex {
         self.item_depth += 1;
-        defer self.item_depth -= 1;
+        self.block_depth += 1;
+        defer {
+            self.block_depth -= 1;
+            self.item_depth -= 1;
+        }
         const saved_cond_header = self.is_in_cond_header;
         const saved_lhs_place = self.is_in_lhs_place;
         const saved_with_val = self.is_in_with_binding_val;
@@ -10762,6 +11101,7 @@ pub const Parser = struct {
         var lookahead: usize = 0;
         var steps: usize = 0;
         while (steps < 256 and self.peekKindNth(lookahead) == .at) : (steps += 1) {
+            if (self.isCompileAssertAt(lookahead)) break;
             if (!self.skipOneAttributeLookahead(&lookahead, &steps)) return false;
         }
         if (lookahead == 0) return false;
@@ -10814,6 +11154,9 @@ pub const Parser = struct {
         var lookahead: usize = 0;
         var steps: usize = 0;
         while (steps < 256 and self.peekKindNth(lookahead) == .at) : (steps += 1) {
+            if (self.isCompileAssertAt(lookahead)) {
+                return self.block_depth == 0;
+            }
             if (!self.skipOneAttributeLookahead(&lookahead, &steps)) return false;
         }
         return switch (self.peekKindNth(lookahead)) {
@@ -11120,6 +11463,7 @@ pub const Parser = struct {
                 self.getTokenSpan(walrus_tok),
                 "`:=` is reserved for parenthesized `(x := expr)` condition bindings",
                 "use `=` for local `let` / `var` declarations, or wrap `(x := expr)` inside an `if` or `while` header",
+                null,
             );
             _ = try self.parseExpr(true);
             if (self.peekKind() == .semi) {
@@ -11699,10 +12043,21 @@ pub const Parser = struct {
 
         var ref_mode: u32 = 0;
         var opt_misplaced_own_tok: ?TokenIndex = null;
+        var misplaced_own_has_question = false;
+        var misplaced_own_end_byte: u32 = 0;
         if (self.peekKind() == .kw_own) {
             has_error = true;
-            opt_misplaced_own_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
-            ref_mode = 3;
+            const misplaced_own = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+            opt_misplaced_own_tok = misplaced_own;
+            misplaced_own_end_byte = self.getTokenSpan(misplaced_own).end_byte;
+            if (self.peekKind() == .question) {
+                const misplaced_q = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                misplaced_own_end_byte = self.getTokenSpan(misplaced_q).end_byte;
+                misplaced_own_has_question = true;
+                ref_mode = 4;
+            } else {
+                ref_mode = 3;
+            }
         } else if (self.peekKind() == .amp) {
             _ = try self.consumeLeaf(.token_leaf, .{});
             if (self.peekKind() == .kw_mut) {
@@ -11795,7 +12150,11 @@ pub const Parser = struct {
             "expected `in` here",
         );
         if (opt_misplaced_own_tok) |own_tok| {
-            const own_span = self.getTokenSpan(own_tok);
+            const own_span = Span.init(
+                self.file_id,
+                self.getTokenSpan(own_tok).start_byte,
+                misplaced_own_end_byte,
+            );
             const in_span = self.getTokenSpan(in_tok);
             var own_del_end = own_span.end_byte;
             if (@as(usize, own_del_end) < self.source.len and self.source[own_del_end] == ' ') {
@@ -11806,10 +12165,17 @@ pub const Parser = struct {
                 const labels = try arena_alloc.alloc(LabeledSpan, 1);
                 labels[0] = .{
                     .span = own_span,
-                    .label = "move `own` after `in` (`for item in own container`)",
+                    .label = if (misplaced_own_has_question)
+                        "move `own?` after `in` (`for item in own? iter`)"
+                    else
+                        "move `own` after `in` (`for item in own container`)",
                     .style = .primary,
                 };
-                if (self.interner != null and self.peekKind() != .kw_own and
+                const msg_text: []const u8 = if (misplaced_own_has_question)
+                    "place `own?` after `in` for fallible scoped iteration (`SW-050`): write `for item in own? iter`"
+                else
+                    "place `own` after `in` to consume an iterable by value (`DR-32`): write `for item in own container`";
+                if (self.interner != null and self.peekKind() != .kw_own and self.peekKind() != .question and
                     own_del_end <= in_span.end_byte and
                     !hasCommentMarkerInSlice(self.source, own_span.start_byte, in_span.end_byte))
                 {
@@ -11825,11 +12191,11 @@ pub const Parser = struct {
                         .file_id = self.file_id,
                         .start_byte = in_span.end_byte,
                         .end_byte = in_span.end_byte,
-                        .replacement_id = try str_interner.intern(" own"),
+                        .replacement_id = try str_interner.intern(if (misplaced_own_has_question) " own?" else " own"),
                     };
                     const fixes = try arena_alloc.alloc(SuggestedFix, 1);
                     fixes[0] = .{
-                        .message = "move `own` after `in`",
+                        .message = if (misplaced_own_has_question) "move `own?` after `in`" else "move `own` after `in`",
                         .applicability = .machine_applicable,
                         .priority = .syntax_canonicalization,
                         .edits = edits,
@@ -11838,7 +12204,7 @@ pub const Parser = struct {
                         .code = .e0459_invalid_error_capture_or_for_own,
                         .severity = .err,
                         .primary_span = own_span,
-                        .message = "place `own` after `in` to consume an iterable by value (`DR-32`): write `for item in own container`",
+                        .message = msg_text,
                         .labels = labels,
                         .suggestions = fixes,
                     });
@@ -11847,7 +12213,7 @@ pub const Parser = struct {
                         .code = .e0459_invalid_error_capture_or_for_own,
                         .severity = .err,
                         .primary_span = own_span,
-                        .message = "place `own` after `in` to consume an iterable by value (`DR-32`): write `for item in own container`",
+                        .message = msg_text,
                         .labels = labels,
                     });
                 }
@@ -11855,11 +12221,34 @@ pub const Parser = struct {
         }
         if (self.peekKind() == .kw_own) {
             const in_own_tok = try self.consumeLeaf(.token_leaf, .{});
+            const in_own_span = self.getTokenSpan(in_own_tok);
+            var has_trailing_q = false;
+            if (self.peekKind() == .question) {
+                has_trailing_q = true;
+                const q_peek_span = self.getTokenSpan(self.peekTokenIndexNth(0));
+                if (in_own_span.end_byte == q_peek_span.start_byte) {
+                    _ = try self.consumeLeaf(.token_leaf, .{});
+                } else {
+                    has_error = true;
+                    _ = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    const spaced_span = Span.init(self.file_id, in_own_span.start_byte, q_peek_span.end_byte);
+                    const has_cmt = hasCommentMarkerInSlice(self.source, spaced_span.start_byte, spaced_span.end_byte);
+                    try self.emitDiagnosticWithFix(
+                        .e0459_invalid_error_capture_or_for_own,
+                        spaced_span,
+                        "unexpected space in `in own?`; write adjacent `own?` for fallible scoped iteration (`SW-050`)",
+                        "remove whitespace between `own` and `?`",
+                        if (has_cmt) null else spaced_span,
+                        if (has_cmt) null else "own?",
+                        "replace `own ?` with `own?`",
+                    );
+                }
+            }
             if (ref_mode == 1 or ref_mode == 2) {
                 has_error = true;
                 try self.emitDiagnosticWithFix(
                     .e0459_invalid_error_capture_or_for_own,
-                    self.getTokenSpan(in_own_tok),
+                    in_own_span,
                     "cannot combine `for &` / `for &mut` borrow pattern with `in own` consuming iteration (`DR-32`)",
                     "conflicting borrow pattern and `in own` container consumption",
                     null,
@@ -11867,8 +12256,22 @@ pub const Parser = struct {
                     null,
                 );
             } else {
-                ref_mode = 3;
+                ref_mode = if (has_trailing_q) 4 else 3;
             }
+        } else if (self.peekKind() == .question) {
+            has_error = true;
+            const q_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+            const q_span = self.getTokenSpan(q_tok);
+            if (ref_mode == 0) ref_mode = 4;
+            try self.emitDiagnosticWithFix(
+                .e0459_invalid_error_capture_or_for_own,
+                q_span,
+                "expected `own?` after `in` for fallible iterator unpacking (`SW-050`); write `for item in own? iter`",
+                "write `own?` after `in`",
+                q_span,
+                "own?",
+                "replace `?` with `own?`",
+            );
         }
         const iter_expr = try self.parseExpr(false);
         self.cst.finishNode(header_cst, .{ .has_error = has_error });
@@ -13796,15 +14199,29 @@ pub const Parser = struct {
         };
     }
 
-    /// Returns `true` if `{` at `peek(0)` in a `with` slot binding is a `StructLiteral` followed by `,`, `{`, or continuation (`ADR-26A.4`).
+    /// Returns `true` if `{` at `peek(0)` in a `with` clause is a `StructLiteral` followed by `,`, `{`, or continuation (`ADR-26A.4`).
     fn isWithStructLitFollowedByContinuation(self: *const Parser) bool {
         if (!self.isStructLiteralBrace()) return false;
         var scan_off: usize = 1;
         var brace_depth: u32 = 1;
         var steps: usize = 0;
-        while (steps < 512 and brace_depth > 0) : (steps += 1) {
+        while (steps < 256 and brace_depth > 0) : (steps += 1) {
             const cur_kind = self.peekKindNth(scan_off);
             if (cur_kind == .eof) return false;
+            if (brace_depth == 1) {
+                switch (cur_kind) {
+                    .semi,
+                    .kw_let,
+                    .kw_var,
+                    .kw_return,
+                    .kw_defer,
+                    .kw_errdefer,
+                    .kw_while,
+                    .kw_for,
+                    => return false,
+                    else => {},
+                }
+            }
             if (cur_kind == .lbrace) {
                 brace_depth += 1;
             } else if (cur_kind == .rbrace) {
@@ -13814,41 +14231,54 @@ pub const Parser = struct {
         }
         if (brace_depth != 0) return false;
         const after_kind = self.peekKindNth(scan_off);
-        if (after_kind == .lbrace) return true;
-        if (after_kind == .comma) {
-            return (self.peekKindNth(scan_off + 1) == .kw_context and
-                self.peekKindNth(scan_off + 2) == .dot) or
-                self.peekKindNth(scan_off + 1) == .lbrace;
-        }
-        const is_cont_head = after_kind == .dot or
+        const can_follow_struct_lit = after_kind == .lbrace or
+            after_kind == .comma or
+            after_kind == .dot or
             after_kind == .question or
             after_kind == .lparen or
             after_kind == .lbracket or
             getInfixBindingPower(after_kind) != null;
-        if (!is_cont_head) return false;
+        if (!can_follow_struct_lit) return false;
 
-        var nest_depth: u32 = 0;
+        var delim_depth: u32 = 0;
+        var prev_kind: TokenKind = .rbrace;
         var tail_steps: usize = 0;
-        while (tail_steps < 256) : (tail_steps += 1) {
+        while (tail_steps < 512) : (tail_steps += 1) {
             const tk = self.peekKindNth(scan_off);
             if (tk == .eof) return false;
-            if (nest_depth == 0) {
-                if (tk == .lbrace) return true;
-                if (tk == .comma) {
-                    return (self.peekKindNth(scan_off + 1) == .kw_context and
-                        self.peekKindNth(scan_off + 2) == .dot) or
-                        self.peekKindNth(scan_off + 1) == .lbrace;
-                }
-                if (tk == .semi or tk == .rparen or tk == .rbracket or tk == .rbrace or tk == .fat_arrow) {
+            if (delim_depth == 0) {
+                if (tk == .rparen or tk == .rbracket or tk == .rbrace or tk == .semi or tk == .fat_arrow) {
                     return false;
+                }
+                if (tk == .lbrace) {
+                    if (prev_kind != .type_ident and prev_kind != .rbracket) {
+                        return true;
+                    }
+                    // Candidate struct literal in a subsequent clause (or outer call arg); advance across its `{ … }`:
+                    var sub_depth: u32 = 1;
+                    scan_off += 1;
+                    while (tail_steps < 512 and sub_depth > 0) : (tail_steps += 1) {
+                        const inner_k = self.peekKindNth(scan_off);
+                        if (inner_k == .eof) return false;
+                        if (inner_k == .lbrace) {
+                            sub_depth += 1;
+                        } else if (inner_k == .rbrace) {
+                            sub_depth -= 1;
+                        }
+                        scan_off += 1;
+                    }
+                    if (sub_depth != 0) return false;
+                    prev_kind = .rbrace;
+                    continue;
                 }
             }
             if (tk == .lparen or tk == .lbracket or tk == .lbrace) {
-                nest_depth += 1;
+                delim_depth += 1;
             } else if (tk == .rparen or tk == .rbracket or tk == .rbrace) {
-                if (nest_depth == 0) return false;
-                nest_depth -= 1;
+                if (delim_depth == 0) return false;
+                delim_depth -= 1;
             }
+            prev_kind = tk;
             scan_off += 1;
         }
         return false;
@@ -14122,6 +14552,7 @@ pub const Parser = struct {
                     self.getTokenSpan(walrus_tok),
                     "unparenthesized `:=` binding is not allowed here",
                     "wrap condition binding in parentheses: `(x := expr)` inside `if`/`while`, or use `let`/`var` with `=` for a statement",
+                    null,
                 );
                 _ = try self.precedeNode(lhs_cst_start, lhs_ast_start, .invalid_parse_subtree, walrus_tok);
                 _ = try self.consumeLeaf(.invalid_parse_leaf, .{ .has_error = true });
@@ -14833,11 +15264,14 @@ pub const Parser = struct {
     ) anyerror!NodeIndex {
         const saved_stmt_lhs = self.is_in_stmt_lhs;
         const saved_lhs_place = self.is_in_lhs_place;
+        const saved_with_val = self.is_in_with_binding_val;
         self.is_in_stmt_lhs = false;
         self.is_in_lhs_place = false;
+        self.is_in_with_binding_val = false;
         defer {
             self.is_in_stmt_lhs = saved_stmt_lhs;
             self.is_in_lhs_place = saved_lhs_place;
+            self.is_in_with_binding_val = saved_with_val;
         }
         const bracket_tok = self.peekTokenIndexNth(0);
         const lhs_ast = self.ast.getNode(lhs_node);
@@ -14968,13 +15402,16 @@ pub const Parser = struct {
         const saved_stmt_lhs = self.is_in_stmt_lhs;
         const saved_lhs_place = self.is_in_lhs_place;
         const saved_cond_header = self.is_in_cond_header;
+        const saved_with_val = self.is_in_with_binding_val;
         self.is_in_stmt_lhs = false;
         self.is_in_lhs_place = false;
         self.is_in_cond_header = false;
+        self.is_in_with_binding_val = false;
         defer {
             self.is_in_stmt_lhs = saved_stmt_lhs;
             self.is_in_lhs_place = saved_lhs_place;
             self.is_in_cond_header = saved_cond_header;
+            self.is_in_with_binding_val = saved_with_val;
         }
         const open_paren = try self.consumeLeaf(.token_leaf, .{});
         self.pushState(.call_args_loop, CstNodeIndex.fromInt(@intCast(self.cst.countNodes() - 1))) catch |err| switch (err) {
@@ -15048,8 +15485,42 @@ pub const Parser = struct {
 
         if (self.peekKind() == .rparen) {
             const rparen_rec = self.peekNth(0);
+            var is_in_local_init = false;
+            if (self.cst.parse_stack.items.len >= 2) {
+                var st_idx: usize = self.cst.parse_stack.items.len - 1;
+                while (st_idx > 0) {
+                    st_idx -= 1;
+                    const st_kind = self.cst.parse_stack.items[st_idx].kind;
+                    if (st_kind == .local_decl_init) {
+                        is_in_local_init = true;
+                        break;
+                    }
+                    if (st_kind == .block_stmt_loop or
+                        st_kind == .call_args_loop or
+                        st_kind == .delimited_paren)
+                    {
+                        break;
+                    }
+                }
+            }
+            const after_rparen = self.peekNth(1);
+            const after_kind = self.peekKindNth(1);
+            const is_unterminated_local_init_call = is_in_local_init and
+                !rparen_rec.flags.has_leading_newline and
+                (after_rparen.flags.has_leading_newline or after_kind == .eof) and
+                switch (after_kind) {
+                    .semi,
+                    .dot,
+                    .question,
+                    .kw_is,
+                    .kw_as,
+                    .kw_catch,
+                    .kw_orelse,
+                    => false,
+                    else => getInfixBindingPower(after_kind) == null,
+                };
             if (has_trailing_comma and
-                (rparen_rec.flags.is_synthesized or !rparen_rec.flags.has_leading_newline))
+                (rparen_rec.flags.is_synthesized or is_unterminated_local_init_call))
             {
                 is_incomplete_out.* = true;
                 const hole_cst = try self.cst.appendLeafNode(
@@ -15421,6 +15892,7 @@ pub const Parser = struct {
         var lookahead: usize = 0;
         var steps: usize = 0;
         while (steps < 256 and self.peekKindNth(lookahead) == .at) : (steps += 1) {
+            if (self.isCompileAssertAt(lookahead)) return false;
             if (!self.skipOneAttributeLookahead(&lookahead, &steps)) return false;
         }
         if (lookahead == 0) return false;
@@ -15432,6 +15904,7 @@ pub const Parser = struct {
 
     /// Returns `true` if `@` at `peek(0)` begins an attributed block expression (`{ Attribute } [unsafe|async|comptime] { … }`).
     fn isAttributedBlockExpr(self: *const Parser) bool {
+        if (self.isCompileAssertAt(0)) return false;
         const first_head_kind = self.peekKindNth(1);
         const has_no_call_parens = self.peekKindNth(2) != .lparen and self.peekKindNth(2) != .lbracket;
         const is_block_attr = has_no_call_parens or
@@ -15442,6 +15915,7 @@ pub const Parser = struct {
         var lookahead: usize = 0;
         var steps: usize = 0;
         while (steps < 256 and self.peekKindNth(lookahead) == .at) : (steps += 1) {
+            if (self.isCompileAssertAt(lookahead)) return false;
             if (!self.skipOneAttributeLookahead(&lookahead, &steps)) return false;
         }
         if (lookahead == 0) return false;
@@ -15611,7 +16085,9 @@ pub const Parser = struct {
                 if (!is_contextual_null) {
                     if (self.peekKind() == .lparen) {
                         try self.parseCallArgs(&arg_nodes, &has_err, &is_incomplete);
-                    } else if (is_struct_lit_allowed and self.isStructLiteralBrace()) {
+                    } else if ((is_struct_lit_allowed and self.isStructLiteralBrace()) or
+                        (self.is_in_with_binding_val and self.isWithStructLitFollowedByContinuation()))
+                    {
                         try self.parseStructLiteralBody(&arg_nodes, &has_err);
                     }
                 }
@@ -16143,6 +16619,7 @@ pub const Parser = struct {
                                 extra_ends,
                                 true,
                                 true,
+                                false,
                                 0,
                             );
                         }
@@ -16161,6 +16638,7 @@ pub const Parser = struct {
                                             extra_ends,
                                             true,
                                             true,
+                                            false,
                                             0,
                                         );
                                     } else {
@@ -16172,6 +16650,7 @@ pub const Parser = struct {
                                             extra_ends,
                                             true,
                                             true,
+                                            false,
                                             0,
                                         );
                                     }
@@ -16189,6 +16668,7 @@ pub const Parser = struct {
                     extra_ends,
                     true,
                     true,
+                    false,
                     0,
                 );
             }
@@ -16215,6 +16695,7 @@ pub const Parser = struct {
                             extra_ends,
                             true,
                             true,
+                            false,
                             0,
                         );
                         break;
@@ -16234,6 +16715,7 @@ pub const Parser = struct {
                     clamped_ast_end,
                     visited,
                     extra_ends,
+                    false,
                     false,
                     false,
                     0,
@@ -16311,7 +16793,7 @@ pub const Parser = struct {
         return false;
     }
 
-    /// Recursively checks `SW-035` `:=` dominance across `node_id` and its sub-expressions.
+    /// Recursively checks `SW-035` / `SW-040` `:=` dominance across `node_id` and its sub-expressions.
     fn validateWalrusDominanceNode(
         self: *Parser,
         node_id: NodeIndex,
@@ -16321,6 +16803,7 @@ pub const Parser = struct {
         extra_ends: []const u32,
         can_bind_uncond: bool,
         allow_positive_and_tail: bool,
+        is_in_unscoped_and_tail: bool,
         depth: u32,
     ) anyerror!void {
         if (depth >= self.options.max_depth or node_id.isNone()) return;
@@ -16329,6 +16812,7 @@ pub const Parser = struct {
         if (visited[idx - ast_start]) return;
         visited[idx - ast_start] = true;
 
+        const prop_unscoped_tail = is_in_unscoped_and_tail and !can_bind_uncond;
         const node = self.ast.getNode(node_id);
         switch (node.tag) {
             .walrus_expr => {
@@ -16342,6 +16826,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                     try self.validateWalrusDominanceNode(
@@ -16352,16 +16837,24 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
                 if (!can_bind_uncond) {
                     const colon_eq_span = self.getTokenSpan(node.main_token);
+                    const opt_and_tail_help: ?[]const u8 = if (is_in_unscoped_and_tail)
+                        "help: `:=` in the final operand of a standalone `and` expression has no dominated right-hand operand " ++
+                            "or `if`/`while` branch where the binding could be read; use the binding in a trailing `and` conjunct " ++
+                            "or bind it with `let` before the expression"
+                    else
+                        null;
                     try self.emitWalrusPositionError(
                         colon_eq_span,
                         "`:=` binding does not strictly dominate any subsequent sub-expression or branch",
                         "use `let` or `var` for a local statement, or place `(x := expr)` in a positive " ++
                             "`if`/`while`/`match` header, positive `and` chain, `f\"…\"` hole, or argument/initializer list",
+                        opt_and_tail_help,
                     );
                     const cst_orig = self.ast.getCstOrigin(node_id);
                     if (!cst_orig.isNone() and cst_orig.asInt() < self.cst.countNodes()) {
@@ -16380,6 +16873,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16392,6 +16886,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 } else if (node.rhs.tag == .extra) {
@@ -16402,6 +16897,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -16420,6 +16916,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16430,6 +16927,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16447,6 +16945,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                     try self.validateWalrusDominanceNode(
@@ -16455,6 +16954,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16467,6 +16967,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16483,6 +16984,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16495,20 +16997,33 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
             },
             .with_expr => {
                 const bind_slice = self.getAstExtraSliceWithEnds(node_id, false, extra_ends);
-                var bind_off: usize = 2;
-                while (bind_off < bind_slice.len) : (bind_off += 2) {
+                var clause_base: usize = 1;
+                while (clause_base + 3 < bind_slice.len) : (clause_base += syntax_arenas.WITH_CLAUSE_EXTRA_WORDS) {
                     try self.validateWalrusDominanceNode(
-                        NodeIndex.fromInt(bind_slice[bind_off]),
+                        NodeIndex.fromInt(bind_slice[clause_base + 2]),
                         ast_start,
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
+                        false,
+                        false,
+                        depth + 1,
+                    );
+                    try self.validateWalrusDominanceNode(
+                        NodeIndex.fromInt(bind_slice[clause_base + 3]),
+                        ast_start,
+                        ast_end,
+                        visited,
+                        extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16521,6 +17036,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16549,6 +17065,7 @@ pub const Parser = struct {
                         const is_last = (i + 1 == conjuncts.items.len);
                         const conj_can_bind = if (is_last) allow_positive_and_tail else true;
                         const conj_allow_tail = if (is_last) allow_positive_and_tail else false;
+                        const conj_unscoped_tail = is_last and !allow_positive_and_tail;
                         try self.validateWalrusDominanceNode(
                             conj_id,
                             ast_start,
@@ -16557,6 +17074,7 @@ pub const Parser = struct {
                             extra_ends,
                             conj_can_bind,
                             conj_allow_tail,
+                            conj_unscoped_tail,
                             depth + 1,
                         );
                     }
@@ -16570,6 +17088,7 @@ pub const Parser = struct {
                             extra_ends,
                             false,
                             false,
+                            false,
                             depth + 1,
                         );
                     }
@@ -16580,6 +17099,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -16595,6 +17115,7 @@ pub const Parser = struct {
                             extra_ends,
                             can_bind_uncond,
                             false,
+                            prop_unscoped_tail,
                             depth + 1,
                         );
                     }
@@ -16605,6 +17126,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -16620,6 +17142,7 @@ pub const Parser = struct {
                             extra_ends,
                             can_bind_uncond,
                             false,
+                            prop_unscoped_tail,
                             depth + 1,
                         );
                     }
@@ -16632,6 +17155,7 @@ pub const Parser = struct {
                             extra_ends,
                             can_bind_uncond,
                             false,
+                            prop_unscoped_tail,
                             depth + 1,
                         );
                     }
@@ -16653,6 +17177,7 @@ pub const Parser = struct {
                         extra_ends,
                         child_can_bind,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16670,6 +17195,7 @@ pub const Parser = struct {
                         extra_ends,
                         if (is_negated) false else can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16680,6 +17206,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16696,6 +17223,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16706,6 +17234,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16722,6 +17251,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16736,6 +17266,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16748,6 +17279,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 } else if (node.rhs.tag == .extra) {
@@ -16760,6 +17292,7 @@ pub const Parser = struct {
                             extra_ends,
                             can_bind_uncond,
                             false,
+                            prop_unscoped_tail,
                             depth + 1,
                         );
                     }
@@ -16775,6 +17308,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         allow_positive_and_tail,
+                        is_in_unscoped_and_tail,
                         depth + 1,
                     );
                 }
@@ -16791,6 +17325,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond or has_call_args,
                         false,
+                        is_in_unscoped_and_tail and !(can_bind_uncond or has_call_args),
                         depth + 1,
                     );
                 }
@@ -16802,6 +17337,7 @@ pub const Parser = struct {
                         visited,
                         extra_ends,
                         true,
+                        false,
                         false,
                         depth + 1,
                     );
@@ -16815,6 +17351,7 @@ pub const Parser = struct {
                             extra_ends,
                             true,
                             true,
+                            false,
                             depth + 1,
                         );
                     }
@@ -16830,6 +17367,7 @@ pub const Parser = struct {
                         extra_ends,
                         can_bind_uncond,
                         false,
+                        prop_unscoped_tail,
                         depth + 1,
                     );
                 }
@@ -16855,6 +17393,7 @@ pub const Parser = struct {
                         extra_ends,
                         !is_type_arg,
                         !is_type_arg,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16869,6 +17408,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16881,6 +17421,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16895,6 +17436,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16909,6 +17451,7 @@ pub const Parser = struct {
                         extra_ends,
                         true,
                         true,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16924,6 +17467,7 @@ pub const Parser = struct {
                         extra_ends,
                         !is_repeat,
                         !is_repeat,
+                        false,
                         depth + 1,
                     );
                 }
@@ -16936,6 +17480,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16955,6 +17500,7 @@ pub const Parser = struct {
                                 extra_ends,
                                 false,
                                 false,
+                                false,
                                 depth + 1,
                             );
                         }
@@ -16966,6 +17512,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -16984,6 +17531,7 @@ pub const Parser = struct {
                                 extra_ends,
                                 false,
                                 false,
+                                false,
                                 depth + 1,
                             );
                             try self.validateWalrusDominanceNode(
@@ -16992,6 +17540,7 @@ pub const Parser = struct {
                                 ast_end,
                                 visited,
                                 extra_ends,
+                                false,
                                 false,
                                 false,
                                 depth + 1,
@@ -17006,6 +17555,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -17024,6 +17574,7 @@ pub const Parser = struct {
                             extra_ends,
                             false,
                             false,
+                            false,
                             depth + 1,
                         );
                     }
@@ -17038,6 +17589,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -17056,6 +17608,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
@@ -17066,6 +17619,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -17080,6 +17634,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
@@ -17090,6 +17645,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -17106,6 +17662,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
@@ -17120,11 +17677,13 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
             },
             .block,
+            .mod_decl,
             .fn_decl,
             .enum_decl,
             .union_decl,
@@ -17143,6 +17702,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 } else if (node.lhs.tag == .extra) {
@@ -17153,6 +17713,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -17168,6 +17729,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 } else if (node.rhs.tag == .extra) {
@@ -17178,6 +17740,7 @@ pub const Parser = struct {
                             ast_end,
                             visited,
                             extra_ends,
+                            false,
                             false,
                             false,
                             depth + 1,
@@ -17195,6 +17758,7 @@ pub const Parser = struct {
                         extra_ends,
                         false,
                         false,
+                        false,
                         depth + 1,
                     );
                 }
@@ -17205,6 +17769,7 @@ pub const Parser = struct {
                         ast_end,
                         visited,
                         extra_ends,
+                        false,
                         false,
                         false,
                         depth + 1,
@@ -17279,7 +17844,32 @@ pub const Parser = struct {
         }, loop_cst);
     }
 
-    /// Parses `WithExpr = "with" ContextBinding { "," ContextBinding } [","] Block` (`SE-08`).
+    /// Returns `true` if `peek(0) : Type` inside a `with` clause is followed by `:=` (or `=` recovery) within `64` tokens.
+    fn hasWalrusAfterWithTypeAnnotation(self: *const Parser) bool {
+        var scan_off: usize = 2;
+        var delim_depth: u32 = 0;
+        var steps: usize = 0;
+        while (steps < 64) : (steps += 1) {
+            const cur_kind = self.peekKindNth(scan_off);
+            if (cur_kind == .eof) return false;
+            if (delim_depth == 0) {
+                if (cur_kind == .colon_eq or cur_kind == .eq) return scan_off > 2;
+                if (cur_kind == .lbrace or cur_kind == .rbrace or cur_kind == .semi or cur_kind == .comma) {
+                    return false;
+                }
+            }
+            if (cur_kind == .lparen or cur_kind == .lbracket) {
+                delim_depth += 1;
+            } else if (cur_kind == .rparen or cur_kind == .rbracket) {
+                if (delim_depth == 0) return false;
+                delim_depth -= 1;
+            }
+            scan_off += 1;
+        }
+        return false;
+    }
+
+    /// Parses `WithExpr = "with" WithClause { "," WithClause } [","] Block` (`SE-08` & `Phase 11.4g` scoped resources).
     fn parseWithExpr(self: *Parser) anyerror!NodeIndex {
         const with_cst = try self.startCstNode(.with_expr);
         self.pushState(.block_stmt_loop, with_cst) catch |err| switch (err) {
@@ -17308,46 +17898,220 @@ pub const Parser = struct {
             self.peekKind() != .eof)
         {
             const loop_start = self.cursor;
-            const bind_cst = try self.startCstNode(.context_binding);
-            var has_bind_err = false;
+            if (self.peekKind() == .kw_context and self.peekKindNth(1) == .dot) {
+                const bind_cst = try self.startCstNode(.context_binding);
+                var has_bind_err = false;
+                _ = try self.consumeLeaf(.token_leaf, .{});
+                _ = try self.consumeLeaf(.token_leaf, .{});
+                const slot_tok = try self.expectIdentifierRefWithCasing(
+                    .ident,
+                    .snake_case,
+                    &has_bind_err,
+                    "expected `snake_case` context slot identifier after `context.`",
+                );
+                if (self.peekKind() == .colon_eq) {
+                    has_bind_err = true;
+                    const walrus_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    const walrus_span = self.getTokenSpan(walrus_tok);
+                    try self.emitDiagnosticWithFix(
+                        .e0201_unexpected_token,
+                        walrus_span,
+                        "`context.<slot>` overrides use `=`; `:=` is reserved for scoped resource bindings (`with name := expr`)",
+                        "replace `:=` with `=`",
+                        walrus_span,
+                        "=",
+                        "replace `:=` with `=`",
+                    );
+                } else {
+                    _ = try self.expectToken(
+                        .eq,
+                        &has_bind_err,
+                        "expected `=` after `context.<slot>`",
+                        "expected `=` here",
+                    );
+                }
+                const saved_with_val = self.is_in_with_binding_val;
+                self.is_in_with_binding_val = true;
+                const val_expr = blk_ctx_val: {
+                    defer self.is_in_with_binding_val = saved_with_val;
+                    break :blk_ctx_val try self.parseExpr(false);
+                };
 
-            _ = try self.expectToken(
-                .kw_context,
-                &has_bind_err,
-                "expected `context.<slot> = expr` binding after `with`",
-                "expected `context` here",
-            );
-            _ = try self.expectToken(
-                .dot,
-                &has_bind_err,
-                "expected `.` after `context` in `with` binding",
-                "expected `.` here",
-            );
-            const slot_tok = try self.expectIdentifierRefWithCasing(
-                .ident,
-                .snake_case,
-                &has_bind_err,
-                "expected `snake_case` context slot identifier after `context.`",
-            );
-            _ = try self.expectToken(
-                .eq,
-                &has_bind_err,
-                "expected `=` after `context.<slot>`",
-                "expected `=` here",
-            );
-            const saved_with_val = self.is_in_with_binding_val;
-            self.is_in_with_binding_val = true;
-            const val_expr = blk_with_val: {
-                defer self.is_in_with_binding_val = saved_with_val;
-                break :blk_with_val try self.parseExpr(false);
-            };
+                if (has_bind_err) has_error = true;
+                self.cst.finishNode(bind_cst, .{ .has_error = has_bind_err });
 
-            if (has_bind_err) has_error = true;
-            self.cst.finishNode(bind_cst, .{ .has_error = has_bind_err });
+                const flags_u32: u32 = @bitCast(syntax_arenas.WithClauseFlags{
+                    .kind = .context_slot,
+                });
+                try binding_words.appendSlice(self.ast.allocator, &.{
+                    flags_u32,
+                    slot_tok.asInt(),
+                    NodeIndex.none.asInt(),
+                    val_expr.asInt(),
+                });
+                binding_count += 1;
+            } else {
+                const bind_cst = try self.startCstNode(.with_resource_binding);
+                var has_bind_err = false;
+                var is_mut = false;
+                var opt_mut_span: ?Span = null;
 
-            try binding_words.append(self.ast.allocator, slot_tok.asInt());
-            try binding_words.append(self.ast.allocator, val_expr.asInt());
-            binding_count += 1;
+                if (self.peekKind() == .kw_var) {
+                    has_bind_err = true;
+                    const var_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    const var_span = self.getTokenSpan(var_tok);
+                    const next_can_bind = (isIdentifierKind(self.peekKind()) or self.peekKind() == .underscore) and
+                        (self.peekKindNth(1) == .colon_eq or
+                            self.peekKindNth(1) == .eq or
+                            (self.peekKindNth(1) == .colon and self.hasWalrusAfterWithTypeAnnotation()));
+                    if (next_can_bind) {
+                        is_mut = true;
+                        opt_mut_span = var_span;
+                        try self.emitDiagnosticWithFix(
+                            .e0221_retired_mutability_or_param_mode,
+                            var_span,
+                            "unexpected `var` in `with` resource clause; write `with mut name := expr` for a mutable scoped binding",
+                            "replace `var` with `mut`",
+                            var_span,
+                            "mut",
+                            "replace `var` with `mut`",
+                        );
+                    } else {
+                        var del_end = var_span.end_byte;
+                        if (@as(usize, del_end) < self.source.len and self.source[del_end] == ' ') {
+                            del_end += 1;
+                        }
+                        try self.emitDiagnosticWithFix(
+                            .e0221_retired_mutability_or_param_mode,
+                            var_span,
+                            "unexpected `var` in anonymous `with` resource clause",
+                            "remove `var` from `with` resource clause",
+                            Span.init(self.file_id, var_span.start_byte, del_end),
+                            "",
+                            "remove `var`",
+                        );
+                    }
+                } else if (self.peekKind() == .kw_mut) {
+                    is_mut = true;
+                    const mut_tok = try self.consumeLeaf(.token_leaf, .{});
+                    opt_mut_span = self.getTokenSpan(mut_tok);
+                }
+
+                const can_start_bind = isIdentifierKind(self.peekKind()) or self.peekKind() == .underscore;
+                const is_untyped_bind = can_start_bind and
+                    (self.peekKindNth(1) == .colon_eq or self.peekKindNth(1) == .eq);
+                const is_typed_bind = can_start_bind and !is_untyped_bind and
+                    self.peekKindNth(1) == .colon and self.hasWalrusAfterWithTypeAnnotation();
+
+                if (is_untyped_bind or is_typed_bind) {
+                    var is_wildcard = false;
+                    const bind_tok: TokenIndex = if (self.peekKind() == .underscore) blk_wc: {
+                        is_wildcard = true;
+                        break :blk_wc try self.consumeLeaf(.wildcard_pat, .{});
+                    } else blk_id: {
+                        const id_tok = try self.expectIdentifierWithCasing(
+                            .ident,
+                            .snake_case,
+                            &has_bind_err,
+                            "expected `snake_case` resource binding identifier in `with` clause",
+                        );
+                        if (!has_bind_err) try self.checkSingleCharBinding(id_tok, 1);
+                        break :blk_id id_tok;
+                    };
+
+                    var type_node: NodeIndex = .none;
+                    if (self.peekKind() == .colon) {
+                        _ = try self.consumeLeaf(.token_leaf, .{});
+                        type_node = try self.parseType();
+                    }
+
+                    if (self.peekKind() == .eq) {
+                        has_bind_err = true;
+                        const eq_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                        const eq_span = self.getTokenSpan(eq_tok);
+                        try self.emitDiagnosticWithFix(
+                            .e0201_unexpected_token,
+                            eq_span,
+                            "scoped `with` resource bindings use `:=`; `=` is reserved for `context.<slot> = expr`",
+                            "replace `=` with `:=`",
+                            eq_span,
+                            ":=",
+                            "replace `=` with `:=`",
+                        );
+                    } else {
+                        _ = try self.expectToken(
+                            .colon_eq,
+                            &has_bind_err,
+                            "expected `:=` after `with` resource binding",
+                            "expected `:=` here",
+                        );
+                    }
+
+                    const saved_with_val = self.is_in_with_binding_val;
+                    self.is_in_with_binding_val = true;
+                    const val_expr = blk_named_val: {
+                        defer self.is_in_with_binding_val = saved_with_val;
+                        break :blk_named_val try self.parseExpr(false);
+                    };
+
+                    if (has_bind_err) has_error = true;
+                    self.cst.finishNode(bind_cst, .{ .has_error = has_bind_err });
+
+                    const flags_u32: u32 = @bitCast(syntax_arenas.WithClauseFlags{
+                        .kind = .scoped_resource,
+                        .is_mut = is_mut,
+                        .has_binding = true,
+                        .is_wildcard = is_wildcard,
+                    });
+                    try binding_words.appendSlice(self.ast.allocator, &.{
+                        flags_u32,
+                        bind_tok.asInt(),
+                        type_node.asInt(),
+                        val_expr.asInt(),
+                    });
+                    binding_count += 1;
+                } else {
+                    if (is_mut) {
+                        if (opt_mut_span) |mut_span| {
+                            has_bind_err = true;
+                            var del_end = mut_span.end_byte;
+                            if (@as(usize, del_end) < self.source.len and self.source[del_end] == ' ') {
+                                del_end += 1;
+                            }
+                            try self.emitDiagnosticWithFix(
+                                .e0201_unexpected_token,
+                                mut_span,
+                                "`mut` in a `with` clause requires a binding name (`with mut name := expr`)",
+                                "remove `mut` or add `name :=`",
+                                Span.init(self.file_id, mut_span.start_byte, del_end),
+                                "",
+                                "remove `mut` from anonymous `with` clause",
+                            );
+                        }
+                    }
+
+                    const saved_with_val = self.is_in_with_binding_val;
+                    self.is_in_with_binding_val = true;
+                    const val_expr = blk_anon_val: {
+                        defer self.is_in_with_binding_val = saved_with_val;
+                        break :blk_anon_val try self.parseExpr(false);
+                    };
+
+                    if (has_bind_err) has_error = true;
+                    self.cst.finishNode(bind_cst, .{ .has_error = has_bind_err });
+
+                    const flags_u32: u32 = @bitCast(syntax_arenas.WithClauseFlags{
+                        .kind = .scoped_resource,
+                    });
+                    try binding_words.appendSlice(self.ast.allocator, &.{
+                        flags_u32,
+                        TokenIndex.none.asInt(),
+                        NodeIndex.none.asInt(),
+                        val_expr.asInt(),
+                    });
+                    binding_count += 1;
+                }
+            }
 
             if (self.peekKind() == .comma) {
                 _ = try self.consumeLeaf(.token_leaf, .{});
@@ -17361,8 +18125,8 @@ pub const Parser = struct {
             has_error = true;
             try self.emitUnexpectedToken(
                 self.peekTokenIndexNth(0),
-                "expected `context.<slot> = expr` binding after `with`",
-                "missing context binding",
+                "expected resource or `context.<slot> = expr` clause after `with`",
+                "missing `with` clause",
             );
         }
         binding_words.items[0] = binding_count;
@@ -17718,11 +18482,14 @@ pub const Parser = struct {
     fn parseClosureExpr(self: *Parser, is_struct_lit_allowed: bool) anyerror!NodeIndex {
         const saved_cond_header = self.is_in_cond_header;
         const saved_lhs_place = self.is_in_lhs_place;
+        const saved_with_val = self.is_in_with_binding_val;
         self.is_in_cond_header = false;
         self.is_in_lhs_place = false;
+        self.is_in_with_binding_val = false;
         defer {
             self.is_in_cond_header = saved_cond_header;
             self.is_in_lhs_place = saved_lhs_place;
+            self.is_in_with_binding_val = saved_with_val;
         }
 
         const clos_cst = try self.startCstNode(.closure_expr);
@@ -19818,7 +20585,7 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\            }
         \\        }
         \\    }
-        \\    .Ok(stats)
+        \\    return .Ok(stats);
         \\}
         \\pub fn main(): i32 {
         \\    var arena = Arena.with_capacity(1_048_576);
@@ -19831,11 +20598,11 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\    match scan_file(&mut arena, &opts, &mut stdout) {
         \\        .Ok(stats) => {
         \\            stdout.write_fmt(f"Scanned {stats.lines_scanned} lines\n");
-        \\            0
+        \\            return 0;
         \\        }
         \\        .Err(err) => {
         \\            cx.io.stderr().write_fmt(f"I/O failure: {err}\n");
-        \\            1
+        \\            return 1;
         \\        }
         \\    }
         \\}
@@ -19906,11 +20673,11 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\        [payload.username, payload.email, password_hash, assigned_role.as_str()],
         \\    ).await?;
         \\    tx.commit().await?;
-        \\    .Ok(Json.from(CreateUserResp {
+        \\    return .Ok(Json.from(CreateUserResp {
         \\        user_id,
         \\        username: payload.username,
         \\        created_at_unix,
-        \\    }))
+        \\    }));
         \\}
     ;
 
@@ -19941,7 +20708,7 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\        Self.update_height(&mut right_root);
         \\        pivot.right = .Some(own right_root);
         \\        Self.update_height(&mut pivot);
-        \\        pivot
+        \\        return pivot;
         \\    }
         \\    fn rebalance(var node: own OwnPtr[AvlNode[K, V]]): OwnPtr[AvlNode[K, V]] {
         \\        let bf = Self.balance_factor(&node);
@@ -19952,7 +20719,7 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\            }
         \\            return Self.rotate_right(own node);
         \\        }
-        \\        node
+        \\        return node;
         \\    }
         \\}
     ;
@@ -19970,13 +20737,13 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\    @state var is_paused: bool = false;
         \\    @state var threshold_pct: f32 = 80.0;
         \\    let latest_cpu = Computed.new(||: f32 {
-        \\        match samples.get().last() {
+        \\        return match samples.get().last() {
         \\            .Some(sample) => sample.cpu_load,
         \\            .None => 0.0,
-        \\        }
+        \\        };
         \\    });
         \\    let is_critical = Computed.new(|| latest_cpu.get() >= threshold_pct);
-        \\    Card(padding: 16, border_color: theme.border_subtle) {
+        \\    return Card(padding: 16, border_color: theme.border_subtle) {
         \\        Row(justify: .SpaceBetween, align: .Center) {
         \\            Text(value: f"Node: {node_name}", weight: .Bold, size: 18);
         \\            if is_critical.get() {
@@ -20002,7 +20769,7 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\                );
         \\            }
         \\        }
-        \\    }
+        \\    };
         \\}
     ;
 
@@ -20771,7 +21538,7 @@ test "test_parser_dr22_canonical_showcases_types_elevations_and_autofixes" {
         \\        .Acquire => 42_i32,
         \\        _ => 0_i32,
         \\    };
-        \\    .Ok(final_code)
+        \\    return .Ok(final_code);
         \\}
         \\
         \\test "matrix multi-index and async closure" {
@@ -20935,8 +21702,8 @@ test "test_parser_dr22_canonical_showcases_types_elevations_and_autofixes" {
     }
 
     // [3] Verify `[P1 Trap B]` `reparseIncremental` falls back on invalid `.byte_lit` (`E0117`) to preserve lexer diagnostics:
-    const byte_src_ok = "fn check_byte(): u8 { b'a' }\n";
-    const byte_src_bad = "fn check_byte(): u8 { b'\\u{100}' }\n";
+    const byte_src_ok = "fn check_byte(): u8 { return b'a'; }\n";
+    const byte_src_bad = "fn check_byte(): u8 { return b'\\u{100}'; }\n";
     const byte_edit_off: u32 = @intCast(std.mem.indexOf(u8, byte_src_ok, "a'").?);
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
@@ -21711,7 +22478,7 @@ test "test_adr23_doc_attachment_pub_impl_inline_methods_elif_discards_and_missin
         \\        var out_x: i32 = 0;
         \\        Point { x: out_x, y: _ } = pt;
         \\        _ = out_x + 1;
-        \\        if out_x > 0 => 1 else if out_x < 0 => -1 else 0
+        \\        return if out_x > 0 => 1 else if out_x < 0 => -1 else 0;
         \\    }
         \\}
     ;
@@ -21823,7 +22590,7 @@ test "test_dr24_inline_if_fmt_strings_bracket_attrs_docstrings_and_reparse" {
         \\    if if flag => pt.x > 0 else pt.y > 0 {
         \\        return f"hit=({pt.x}, {pt.y})";
         \\    }
-        \\    "miss {literal}"
+        \\    return "miss {literal}";
         \\}
     ;
     var tok_buf = TokenBuffer.init(allocator);
@@ -21876,7 +22643,7 @@ test "test_dr24_inline_if_fmt_strings_bracket_attrs_docstrings_and_reparse" {
         "    let b = if c1 => 1 else { 2 };\n" ++
         "    let d = if c1 { 1 } else => 2;\n" ++
         "    let nested = if c1 => if c2 => 10 else 20 else 30;\n" ++
-        "    a + b + d + nested\n" ++
+        "    return a + b + d + nested;\n" ++
         "}\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
@@ -21911,7 +22678,7 @@ test "test_dr24_inline_if_fmt_strings_bracket_attrs_docstrings_and_reparse" {
             "    let b = if c1 { 1 } else { 2 };\n" ++
             "    let d = if c1 { 1 } else { 2 };\n" ++
             "    let nested = if c1 { if c2 => 10 else 20 } else { 30 };\n" ++
-            "    a + b + d + nested\n" ++
+            "    return a + b + d + nested;\n" ++
             "}\n",
         patched_fixable.patched_source,
     );
@@ -21927,10 +22694,10 @@ test "test_dr24_inline_if_fmt_strings_bracket_attrs_docstrings_and_reparse" {
         "const TOP_ITEM: i32 = 1;\n" ++
         "/# Misplaced mid-file doc.\n" ++
         "pub fn check(text: str): i32 {\n" ++
-        "    match text {\n" ++
+        "    return match text {\n" ++
         "        f\"bad\" => 1,\n" ++
         "        _ => 0,\n" ++
-        "    }\n" ++
+        "    };\n" ++
         "}\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
@@ -22012,7 +22779,7 @@ test "test_dr25_attributed_stmt_block_match_arm_and_lint_selector_e0240" {
         \\        @expect(needless-trailing-return, reason: "early return")
         \\        return matched;
         \\    }
-        \\    matched
+        \\    return matched;
         \\}
     ;
     var tok_buf = TokenBuffer.init(allocator);
@@ -22146,7 +22913,7 @@ test "test_phase11_4a_dr26_dr29_dr30_dr31_dr32_grammar_and_diagnostics" {
         \\        _ = (particles, raw_soa, owned_soa, hof, err_ref);
         \\        0
         \\    };
-        \\    .Ok(handled)
+        \\    return .Ok(handled);
         \\}
     ;
 
@@ -22332,7 +23099,7 @@ test "test_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript_extern
         \\@repr(transparent)
         \\pub struct WatchId(pub(pkg) u32);
         \\
-        \\pub struct EmptyMarker();
+        \\pub struct EmptyMarker;
         \\
         \\pub enum Opcode: u8[4] {
         \\    Nop = 0,

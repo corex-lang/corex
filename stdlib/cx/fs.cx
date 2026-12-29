@@ -4752,16 +4752,12 @@ fn os_watcher_poll(
                             };
                             let rel_pb: PathBuf = decode_wtf16_to_path_buf(name_u16_slice);
                             let matches_leaf: bool = if state.slots[slot_idx].has_leaf_filter {
-                                rel_pb.as_path() == state.slots[slot_idx].leaf_filter.as_path()
+                                rel_pb == state.slots[slot_idx].leaf_filter
                             } else {
                                 true
                             };
                             if matches_leaf {
-                                let full_pb: PathBuf = state
-                                    .slots[slot_idx]
-                                    .root_path
-                                    .as_path()
-                                    .join(rel_pb.as_path());
+                                let full_pb: PathBuf = state.slots[slot_idx].root_path.join(&rel_pb);
                                 var cookie = 0_u32;
                                 if action_code == sys.windows.FILE_ACTION_RENAMED_OLD_NAME {
                                     cookie = state.next_rename_cookie;
@@ -7586,7 +7582,7 @@ fn linux_add_watch_tree(
         if os_dir_entries(dir_bits) is .Ok(iter_raw) {
             while (os_dir_iter_next(iter_raw) catch .None) is .Some(entry) {
                 if entry.file_type == FileType.Directory {
-                    let child_pb: PathBuf = node_path.join(entry.name.as_path());
+                    let child_pb: PathBuf = node_path.join(&entry.name);
                     linux_add_watch_tree(
                         state,
                         watch_id,
@@ -7802,7 +7798,7 @@ fn os_watcher_poll(
                     let child_slice: &[u8] = unsafe {
                         @slice_from_raw_parts(raw_name_ptr, act_len)
                     };
-                    event_pb = event_pb.as_path().join(Path(child_slice));
+                    event_pb = event_pb.join(Path(child_slice));
                 }
             }
             let is_dir_ev: bool = (ev_mask & LINUX_IN_ISDIR) != 0_u32;
@@ -10075,7 +10071,7 @@ fn darwin_add_watch_tree(
         let dir_fd = dir_bits as% i32;
         if os_dir_entries(dir_bits) is .Ok(iter_raw) {
             while (os_dir_iter_next(iter_raw) catch .None) is .Some(entry) {
-                let child_pb: PathBuf = node_path.join(entry.name.as_path());
+                let child_pb: PathBuf = node_path.join(&entry.name);
                 darwin_add_watch_tree(
                     state,
                     watch_id,
@@ -11787,8 +11783,8 @@ fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
         let target_view = Path(target_slice);
         if target_view.is_absolute() {
             cur_pb = target_view.normalize_lexical();
-        } else if cur_pb.as_path().parent() is .Some(par) {
-            cur_pb = par.join(target_view).as_path().normalize_lexical();
+        } else if cur_pb.parent() is .Some(par) {
+            cur_pb = par.join(target_view).normalize_lexical();
         } else {
             cur_pb = target_view.normalize_lexical();
         }
@@ -13930,8 +13926,7 @@ fn walk_next_impl(raw_ptr: *mut opaque, /): WalkEntry?!FsError {
                 let cur_depth: u16 = frames_ref[top_idx].depth;
                 let parent_bits: isize = frames_ref[top_idx].dir_bits;
                 let is_sim: bool = frames_ref[top_idx].is_sim;
-                let full_path: PathBuf = frames_ref[top_idx].dir_path.as_path()
-                    / item.name.as_path();
+                let full_path: PathBuf = frames_ref[top_idx].dir_path.join(&item.name);
 
                 var should_descend: bool = item.file_type == .Directory
                     and not item.is_name_surrogate_link;
@@ -13966,7 +13961,7 @@ fn walk_next_impl(raw_ptr: *mut opaque, /): WalkEntry?!FsError {
                     state.pending_dir = .Some(
                         WalkPendingDir {
                             child_name: item.name,
-                            full_path: full_path.as_path().to_path_buf(),
+                            full_path: full_path.to_path_buf(),
                             next_depth: cur_depth +% 1_u16,
                         },
                     );
@@ -14603,8 +14598,8 @@ fn draw_temp_rng_slug_26(out: &mut [u8; 26], /) {
         let seed_hi: [u8; 8] = @to_le_bytes(@ctx_next_rng_seed());
         var seed_i = 0_usize;
         while seed_i < 8_usize {
-            raw16[seed_i] = seed_lo[seed_i];
-            raw16[8_usize +% seed_i] = seed_hi[seed_i];
+            _ = raw16.set(seed_i, seed_lo[seed_i]);
+            _ = raw16.set(8_usize +% seed_i, seed_hi[seed_i]);
             seed_i +%= 1_usize;
         }
     };
@@ -14624,8 +14619,8 @@ fn draw_temp_rng_slug_26(out: &mut [u8; 26], /) {
     var out_idx = 0_usize;
     while out_idx < 26_usize {
         let lut_idx = (acc & 0x1F_u128) as% usize;
-        if lut_idx < 32_usize {
-            out[out_idx] = TEMP_BASE32_LOWER[lut_idx];
+        if TEMP_BASE32_LOWER.get_copy(lut_idx) is .Some(ch) {
+            _ = out.set(out_idx, ch);
         }
         acc >>= 5_u128;
         out_idx +%= 1_usize;
@@ -14653,17 +14648,13 @@ fn build_temp_rel_name(
         if pb == b'/' or pb == b'\\' or pb == b':' or pb == 0_u8 {
             return .Err(FsError.from_kind(.InvalidInput, op: op));
         }
-        if pos < 160_usize {
-            out_buf[pos] = pb;
-        }
+        _ = out_buf.set(pos, pb);
         pos +%= 1_usize;
         pi +%= 1_usize;
     }
     var si = 0_usize;
     while si < 26_usize {
-        if pos < 160_usize {
-            out_buf[pos] = slug[si];
-        }
+        _ = out_buf.set(pos, slug[si]);
         pos +%= 1_usize;
         si +%= 1_usize;
     }
@@ -14673,9 +14664,7 @@ fn build_temp_rel_name(
         if xb == b'/' or xb == b'\\' or xb == b':' or xb == 0_u8 {
             return .Err(FsError.from_kind(.InvalidInput, op: op));
         }
-        if pos < 160_usize {
-            out_buf[pos] = xb;
-        }
+        _ = out_buf.set(pos, xb);
         pos +%= 1_usize;
         xi +%= 1_usize;
     }
@@ -14798,29 +14787,26 @@ fn path_metadata_impl(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsE
 
 /| Monomorphic `Path.read_bytes` implementation.
 fn path_read_bytes_impl(path_bytes: &[u8], max_bytes: usize, /): Vec[u8]!FsError {
-    var file: File = path_open_impl(path_bytes, OpenOptions.read_only())?;
-    var out_vec = Vec[u8].new();
-    if file.metadata() is .Ok(meta) and meta.is_file() and meta.size > 0_u64 {
-        if meta.size > (max_bytes as u64) {
-            file.close();
-            return .Err(
-                attach_failed_path(FsError.from_kind(.StreamTooLong, op: .Read), path_bytes),
-            );
+    with mut file := path_open_impl(path_bytes, OpenOptions.read_only())? {
+        var out_vec = Vec[u8].new();
+        if file.metadata() is .Ok(meta) and meta.is_file() and meta.size > 0_u64 {
+            if meta.size > (max_bytes as u64) {
+                return .Err(
+                    attach_failed_path(FsError.from_kind(.StreamTooLong, op: .Read), path_bytes),
+                );
+            }
+            out_vec.try_reserve(meta.size as% usize) catch {
+                return .Err(
+                    attach_failed_path(FsError.from_kind(.OutOfMemory, op: .Read), path_bytes),
+                );
+            };
         }
-        out_vec.try_reserve(meta.size as% usize) catch {
-            file.close();
-            return .Err(
-                attach_failed_path(FsError.from_kind(.OutOfMemory, op: .Read), path_bytes),
-            );
+        var reader: Reader = file.as_reader();
+        reader.read_to_end(&mut out_vec, max_bytes: max_bytes) catch |io_err| {
+            return .Err(attach_failed_path(FsError.from_io(io_err, op: .Read), path_bytes));
         };
+        return .Ok(out_vec);
     }
-    var reader: Reader = file.as_reader();
-    let read_res: usize!IoError = reader.read_to_end(&mut out_vec, max_bytes: max_bytes);
-    file.close();
-    if read_res is .Err(io_err) {
-        return .Err(attach_failed_path(FsError.from_io(io_err, op: .Read), path_bytes));
-    }
-    return .Ok(out_vec);
 }
 
 /| Monomorphic `Path.read_bytes_in` implementation streaming directly into `arena` (`0` intermediate `Vec`).
@@ -14831,31 +14817,27 @@ fn path_read_bytes_in_impl(
     max_bytes: usize,
     /,
 ): (&[u8])!FsError {
-    var file: File = path_open_impl(path_bytes, OpenOptions.read_only())?;
-    var hint_len = 256_usize;
-    if file.metadata() is .Ok(meta) and meta.is_file() {
-        if meta.size > (max_bytes as u64) {
-            file.close();
-            return .Err(
-                attach_failed_path(FsError.from_kind(.StreamTooLong, op: .Read), path_bytes),
-            );
+    let loaded: LoadedFile = with mut file := path_open_impl(path_bytes, OpenOptions.read_only())? {
+        var hint_len = 256_usize;
+        if file.metadata() is .Ok(meta) and meta.is_file() {
+            if meta.size > (max_bytes as u64) {
+                return .Err(
+                    attach_failed_path(FsError.from_kind(.StreamTooLong, op: .Read), path_bytes),
+                );
+            }
+            if meta.size > 0_u64 and meta.size < ((usize.MAX -% 2_usize) as u64) {
+                hint_len = meta.size as% usize;
+            }
         }
-        if meta.size > 0_u64 and meta.size < ((usize.MAX -% 2_usize) as u64) {
-            hint_len = meta.size as% usize;
-        }
-    }
-    let loaded: LoadedFile = stream_file_into_arena(
-        arena,
-        &mut file,
-        EMPTY_BYTES,
-        hint_len,
-        nul_sentinel,
-        path_bytes,
-    ) catch |se| {
-        file.close();
-        return .Err(se);
+        stream_file_into_arena(
+            arena,
+            &mut file,
+            EMPTY_BYTES,
+            hint_len,
+            nul_sentinel,
+            path_bytes,
+        )?
     };
-    file.close();
     let slice: &[u8] = match loaded {
         .ArenaBuf(arena_slice) => arena_slice,
         .Mapped(mapped_handle) => {
@@ -14899,13 +14881,13 @@ fn path_read_text_in_impl(
 
 /| Monomorphic `Path.mmap` implementation.
 fn path_mmap_impl(path_bytes: &[u8], require_nul_sentinel: bool, /): Mmap!FsError {
-    let file: File = path_open_impl(path_bytes, OpenOptions.read_only())?;
-    let res: Mmap!FsError = Mmap.open_read_only(&file, require_nul_sentinel: require_nul_sentinel);
-    file.close();
-    if res is .Err(err_val) {
-        return .Err(attach_failed_path(err_val, path_bytes));
+    with file := path_open_impl(path_bytes, OpenOptions.read_only())? {
+        let mapped: Mmap = Mmap.open_read_only(&file, require_nul_sentinel: require_nul_sentinel)
+            catch |err_val| {
+                return .Err(attach_failed_path(err_val, path_bytes));
+            };
+        return .Ok(own mapped);
     }
-    return res;
 }
 
 /| Monomorphic `Path.load_thresholded` implementation (`< 16 KiB` Arena + `\0` vs `>= 16 KiB` `Mmap`).
@@ -14917,75 +14899,66 @@ fn path_load_thresholded_impl(
     nul_sentinel: bool,
     /,
 ): LoadedFile!FsError {
-    var file: File = path_open_impl(path_bytes, OpenOptions.read_only())?;
-    let meta: Metadata = file.metadata() catch |meta_err| {
-        file.close();
-        return .Err(meta_err);
-    };
-    if not meta.is_file() {
-        file.close();
-        return .Err(attach_failed_path(FsError.from_kind(.InvalidInput, op: .Read), path_bytes));
-    }
-    if meta.size == 0_u64 {
-        var probe_buf: [u8; 4_096] = [0_u8; 4_096];
-        var first_n = 0_usize;
-        while true {
-            var probe_out = OutBuf.over_slice(&mut probe_buf);
-            let got_probe: usize = file.read_out(&mut probe_out) catch |probe_err| {
-                if probe_err.is_interrupted() {
-                    continue;
+    with mut file := path_open_impl(path_bytes, OpenOptions.read_only())? {
+        let meta: Metadata = file.metadata()?;
+        if not meta.is_file() {
+            return .Err(attach_failed_path(FsError.from_kind(.InvalidInput, op: .Read), path_bytes));
+        }
+        if meta.size == 0_u64 {
+            var probe_buf: [u8; 4_096] = [0_u8; 4_096];
+            var first_n = 0_usize;
+            while true {
+                var probe_out = OutBuf.over_slice(&mut probe_buf);
+                let got_probe: usize = file.read_out(&mut probe_out) catch |probe_err| {
+                    if probe_err.is_interrupted() {
+                        continue;
+                    }
+                    return .Err(
+                        attach_failed_path(FsError.from_io(probe_err, op: .Read), path_bytes),
+                    );
+                };
+                first_n = got_probe;
+                break;
+            }
+            if first_n == 0_usize {
+                return .Ok(.ArenaBuf(subslice_u8(STATIC_NUL_SENTINEL, 0_usize, 0_usize)));
+            }
+            return stream_file_into_arena(
+                arena,
+                &mut file,
+                subslice_u8(&probe_buf, 0_usize, first_n),
+                16_384_usize,
+                nul_sentinel,
+                path_bytes,
+            );
+        }
+        if meta.size > ((usize.MAX -% 2_usize) as u64) {
+            return .Err(attach_failed_path(FsError.from_kind(.OutOfMemory, op: .Read), path_bytes));
+        }
+        let file_len = meta.size as% usize;
+        if file_len >= threshold
+            and Mmap.open_read_only(&file, require_nul_sentinel: nul_sentinel) is .Ok(mapped) {
+            let tail_ok: bool = if not nul_sentinel or (mapped.len() & 4_095_usize) == 0_usize {
+                not nul_sentinel
+            } else {
+                unsafe {
+                    mapped.ptr.add(mapped.len()).read() == 0_u8
                 }
-                file.close();
-                return .Err(attach_failed_path(FsError.from_io(probe_err, op: .Read), path_bytes));
             };
-            first_n = got_probe;
-            break;
+            if tail_ok {
+                return .Ok(.Mapped(mapped));
+            }
+            mapped.close();
         }
-        if first_n == 0_usize {
-            file.close();
-            return .Ok(.ArenaBuf(subslice_u8(STATIC_NUL_SENTINEL, 0_usize, 0_usize)));
-        }
-        let virt_res: LoadedFile!FsError = stream_file_into_arena(
+        return stream_file_into_arena(
             arena,
             &mut file,
-            subslice_u8(&probe_buf, 0_usize, first_n),
-            16_384_usize,
+            EMPTY_BYTES,
+            file_len,
             nul_sentinel,
             path_bytes,
         );
-        file.close();
-        return virt_res;
     }
-    if meta.size > ((usize.MAX -% 2_usize) as u64) {
-        file.close();
-        return .Err(attach_failed_path(FsError.from_kind(.OutOfMemory, op: .Read), path_bytes));
-    }
-    let file_len = meta.size as% usize;
-    if file_len >= threshold
-        and Mmap.open_read_only(&file, require_nul_sentinel: nul_sentinel) is .Ok(mapped) {
-        let tail_ok: bool = if not nul_sentinel or (mapped.len() & 4_095_usize) == 0_usize {
-            not nul_sentinel
-        } else {
-            unsafe {
-                mapped.ptr.add(mapped.len()).read() == 0_u8
-            }
-        };
-        if tail_ok {
-            file.close();
-            return .Ok(.Mapped(mapped));
-        }
-        mapped.close();
-    }
-    let stream_res: LoadedFile!FsError = stream_file_into_arena(
-        arena,
-        &mut file,
-        EMPTY_BYTES,
-        file_len,
-        nul_sentinel,
-        path_bytes,
-    );
-    file.close();
-    return stream_res;
 }
 
 /| Monomorphic `Path.write_atomic` implementation.
@@ -15030,13 +15003,12 @@ fn path_write_in_place_impl(
         },
         permissions: perms,
     };
-    var file: File = path_open_impl(path_bytes, opts)?;
-    let write_res: unit!IoError = file.write_all(data_bytes);
-    file.close();
-    if write_res is .Err(io_err) {
-        return .Err(attach_failed_path(FsError.from_io(io_err, op: .Write), path_bytes));
+    with mut file := path_open_impl(path_bytes, opts)? {
+        file.write_all(data_bytes) catch |io_err| {
+            return .Err(attach_failed_path(FsError.from_io(io_err, op: .Write), path_bytes));
+        };
+        return .Ok(());
     }
-    return .Ok(());
 }
 
 /| Monomorphic `Path.mkdir` implementation (`parents: true, exist_ok: true` consolidates `create_dir_all`).
@@ -15288,24 +15260,15 @@ fn path_copy_tree_to_impl(
     path_mkdir_impl(dst_root.as_os_bytes(), true, options.flags.overwrite, root_perms)?;
 
     let root_prefix_len: usize = (src_root / "x").len() -% 1_usize;
-    var walker: WalkIter = walk_open_with_display_impl(
+    var copied_files = 0_u64;
+    for entry in own? walk_open_with_display_impl(
         if src_root.is_empty() => Path(".") else src_root,
         src_root,
         .None,
         options.flags.follow_symlinks,
         false,
         false,
-    )?;
-    var copied_files = 0_u64;
-    while true {
-        let opt_entry: WalkEntry? = match walker.next() {
-            .Ok(opt_val) => opt_val,
-            .Err(walk_err) => {
-                walker.close();
-                return .Err(walk_err);
-            },
-        };
-        let entry: WalkEntry = opt_entry orelse break;
+    )? {
         let entry_bytes: &[u8] = entry.path.as_os_bytes();
         let rel_bytes: &[u8] = subslice_u8(entry_bytes, root_prefix_len, entry_bytes.len());
         let dst_entry: PathBuf = dst_root / Path(rel_bytes);
@@ -15339,21 +15302,14 @@ fn path_copy_tree_to_impl(
             } else {
                 FilePermissions.DEFAULT_DIR
             };
-            if path_mkdir_impl(dst_entry.as_os_bytes(), true, true, dir_perms) is .Err(mk_err) {
-                walker.close();
-                return .Err(mk_err);
-            }
+            path_mkdir_impl(dst_entry.as_os_bytes(), true, true, dir_perms)?;
             continue;
         }
         if entry.info.is_file() or (options.flags.follow_symlinks and entry.info.is_symlink()) {
-            if path_copy_to_impl(entry_bytes, dst_entry.as_os_bytes(), options) is .Err(cp_err) {
-                walker.close();
-                return .Err(cp_err);
-            }
+            _ = path_copy_to_impl(entry_bytes, dst_entry.as_os_bytes(), options)?;
             copied_files +%= 1_u64;
         }
     }
-    walker.close();
     return .Ok(copied_files);
 }
 
@@ -15495,7 +15451,7 @@ fn path_resolve_in_impl(arena: &mut Arena, path_bytes: &[u8], /): Path!FsError {
         };
     if bytes.len() > 0_usize {
         unsafe {
-            @memcpy(copy_ptr.cast[opaque](), bytes.as_ptr().cast[opaque](), bytes.len());
+            @memcpy(copy_ptr, bytes.as_ptr(), bytes.len());
         }
     }
     let arena_slice: &[u8] = unsafe {
@@ -15555,7 +15511,7 @@ fn path_resolve_or_create_impl(
             let (parent_dir, leaf_bytes) = split_parent_and_leaf(view, .Resolve)?;
             create_dir_all_inner(parent_dir, perms, 0_usize)?;
             let canon_parent: PathBuf = os_resolve_path(parent_dir.as_os_bytes())?;
-            return .Ok(canon_parent.as_path().join(Path(leaf_bytes)));
+            return .Ok(canon_parent.join(Path(leaf_bytes)));
         },
         .File => {
             let (parent_dir, _) = split_parent_and_leaf(view, .Resolve)?;
@@ -15563,26 +15519,27 @@ fn path_resolve_or_create_impl(
             if os_path_metadata(path_bytes, true) is .Err(_) {
                 let file_perms: FilePermissions = if perms == FilePermissions.DEFAULT_DIR => FilePermissions.DEFAULT_FILE
                     else perms;
-                let touched: File = path_open_impl(
-                    path_bytes,
-                    OpenOptions {
-                        flags: OpenFlags {
-                            read: false,
-                            write: true,
-                            append: true,
-                            create: true,
-                            create_new: false,
-                            truncate: false,
-                            no_follow: false,
-                            sync_data: false,
-                            lock_shared: false,
-                            lock_exclusive: false,
-                            nonblocking_lock: false,
+                with
+                    path_open_impl(
+                        path_bytes,
+                        OpenOptions {
+                            flags: OpenFlags {
+                                read: false,
+                                write: true,
+                                append: true,
+                                create: true,
+                                create_new: false,
+                                truncate: false,
+                                no_follow: false,
+                                sync_data: false,
+                                lock_shared: false,
+                                lock_exclusive: false,
+                                nonblocking_lock: false,
+                            },
+                            permissions: file_perms,
                         },
-                        permissions: file_perms,
-                    },
-                )?;
-                touched.close();
+                    )?,
+                {}
             }
             return os_resolve_path(path_bytes);
         },
@@ -15594,16 +15551,8 @@ fn is_ascii_ci_component_prefix(cand_bytes: &[u8], root_bytes: &[u8], /): bool {
     if root_bytes.is_empty() or cand_bytes.len() < root_bytes.len() {
         return false;
     }
-    var i = 0_usize;
-    while i < root_bytes.len() {
-        let cb_raw: u8 = byte_at(cand_bytes, i);
-        let rb_raw: u8 = byte_at(root_bytes, i);
-        let cb: u8 = if cb_raw >= b'A' and cb_raw <= b'Z' => cb_raw | 0x20_u8 else cb_raw;
-        let rb: u8 = if rb_raw >= b'A' and rb_raw <= b'Z' => rb_raw | 0x20_u8 else rb_raw;
-        if cb != rb {
-            return false;
-        }
-        i +%= 1_usize;
+    if not subslice_u8(cand_bytes, 0_usize, root_bytes.len()).eq_ignore_ascii_case(root_bytes) {
+        return false;
     }
     if cand_bytes.len() == root_bytes.len() {
         return true;
@@ -15619,13 +15568,13 @@ fn is_under_private_user_profile(base_path: Path, /): bool {
     let norm_base: PathBuf = base_path.normalize_lexical();
     let base_bytes: &[u8] = norm_base.as_os_bytes();
     if env.data_local_dir() is .Some(local_root) {
-        let norm_local: PathBuf = local_root.as_path().normalize_lexical();
+        let norm_local: PathBuf = local_root.normalize_lexical();
         if is_ascii_ci_component_prefix(base_bytes, norm_local.as_os_bytes()) {
             return true;
         }
     }
     if env.home_dir() is .Some(home_root) {
-        let norm_home: PathBuf = home_root.as_path().normalize_lexical();
+        let norm_home: PathBuf = home_root.normalize_lexical();
         if is_ascii_ci_component_prefix(base_bytes, norm_home.as_os_bytes()) {
             return true;
         }
@@ -15644,90 +15593,87 @@ fn create_temp_dir_impl(
         else env.temp_dir();
     let eff_strict_acl: bool = strict_owner_acl
         or not is_under_private_user_profile(base_buf.as_path());
-    let parent_dir: Dir = path_open_dir_impl(base_buf.as_os_bytes())?;
+    with parent_dir := path_open_dir_impl(base_buf.as_os_bytes())? {
+        var slug_buf: [u8; 26] = [0_u8; 26];
+        var name_buf: [u8; 160] = [0_u8; 160];
 
-    var slug_buf: [u8; 26] = [0_u8; 26];
-    var name_buf: [u8; 160] = [0_u8; 160];
+        var attempt = 0_usize;
+        while attempt < MAX_TEMP_CREATE_ATTEMPTS {
+            attempt +%= 1_usize;
+            draw_temp_rng_slug_26(&mut slug_buf);
+            let name_len: usize = build_temp_rel_name(
+                prefix,
+                &slug_buf,
+                "",
+                &mut name_buf,
+                .Mkdir,
+            )?;
+            let rel_bytes: &[u8] = subslice_u8(&name_buf, 0_usize, name_len);
+            let candidate_rel = Path(rel_bytes);
 
-    var attempt = 0_usize;
-    while attempt < MAX_TEMP_CREATE_ATTEMPTS {
-        attempt +%= 1_usize;
-        draw_temp_rng_slug_26(&mut slug_buf);
-        let name_len: usize = build_temp_rel_name(prefix, &slug_buf, "", &mut name_buf, .Mkdir)
-            catch |ne| {
-                parent_dir.close();
-                return .Err(ne);
+            // Pre-allocate `full_path` BEFORE creating the directory so OOM sweeps never leak an OS directory:
+            let full_path: PathBuf = base_buf / candidate_rel;
+
+            var req = SimPathOpReq {
+                path_ptr: rel_bytes.as_ptr(),
+                path_len: rel_bytes.len(),
+                dst_ptr: .null,
+                dst_len: 0_usize,
+                aux_flags: 1_u32,
+                mode_bits: 0o700_u32,
             };
-        let rel_bytes: &[u8] = subslice_u8(&name_buf, 0_usize, name_len);
-        let candidate_rel = Path(rel_bytes);
-
-        // Pre-allocate `full_path` BEFORE creating the directory so OOM sweeps never leak an OS directory:
-        let full_path: PathBuf = base_buf.as_path() / candidate_rel;
-
-        var req = SimPathOpReq {
-            path_ptr: rel_bytes.as_ptr(),
-            path_len: rel_bytes.len(),
-            dst_ptr: .null,
-            dst_len: 0_usize,
-            aux_flags: 1_u32,
-            mode_bits: 0o700_u32,
-        };
-        if try_reactor_fs_submit(
-            SIM_OP_FS_OP_BENEATH,
-            2_u8,
-            raw_fd_to_sim_i32(parent_dir.raw_fd),
-            0_u64,
-            (&raw mut req).cast[u8](),
-            @size_of[SimPathOpReq](),
-            0_u32,
-        ) is .Some(sim_rc) {
-            if sim_rc >= 0_i64 {
-                parent_dir.close();
-                return .Ok(
-                    TempDir {
-                        path_buf: full_path,
-                        dir_handle: Dir { raw_fd: sim_i32_to_raw_fd(sim_rc as% i32) },
-                    },
-                );
-            }
-            let sim_err: FsError = sim_rc_to_fs_error(sim_rc, .Mkdir, full_path.as_os_bytes());
-            if sim_err.kind() == .AlreadyExists {
-                continue;
-            }
-            parent_dir.close();
-            return .Err(sim_err);
-        }
-
-        match os_create_exclusive_temp_dir_beneath(
-            raw_fd_to_bits(parent_dir.raw_fd),
-            rel_bytes,
-            eff_strict_acl,
-        ) {
-            .Ok(child_bits) => {
-                parent_dir.close();
-                return .Ok(
-                    TempDir {
-                        path_buf: full_path,
-                        dir_handle: Dir { raw_fd: bits_to_raw_fd(child_bits) },
-                    },
-                );
-            },
-            .Err(os_err) => {
-                if os_err.kind() == .AlreadyExists {
+            if try_reactor_fs_submit(
+                SIM_OP_FS_OP_BENEATH,
+                2_u8,
+                raw_fd_to_sim_i32(parent_dir.raw_fd),
+                0_u64,
+                (&raw mut req).cast[u8](),
+                @size_of[SimPathOpReq](),
+                0_u32,
+            ) is .Some(sim_rc) {
+                if sim_rc >= 0_i64 {
+                    return .Ok(
+                        TempDir {
+                            path_buf: full_path,
+                            dir_handle: Dir { raw_fd: sim_i32_to_raw_fd(sim_rc as% i32) },
+                        },
+                    );
+                }
+                let sim_err: FsError = sim_rc_to_fs_error(sim_rc, .Mkdir, full_path.as_os_bytes());
+                if sim_err.kind() == .AlreadyExists {
                     continue;
                 }
-                parent_dir.close();
-                return .Err(attach_failed_path(os_err, full_path.as_os_bytes()));
-            },
+                return .Err(sim_err);
+            }
+
+            match os_create_exclusive_temp_dir_beneath(
+                raw_fd_to_bits(parent_dir.raw_fd),
+                rel_bytes,
+                eff_strict_acl,
+            ) {
+                .Ok(child_bits) => {
+                    return .Ok(
+                        TempDir {
+                            path_buf: full_path,
+                            dir_handle: Dir { raw_fd: bits_to_raw_fd(child_bits) },
+                        },
+                    );
+                },
+                .Err(os_err) => {
+                    if os_err.kind() == .AlreadyExists {
+                        continue;
+                    }
+                    return .Err(attach_failed_path(os_err, full_path.as_os_bytes()));
+                },
+            }
         }
+        return .Err(
+            attach_failed_path(
+                FsError.from_kind(.AlreadyExists, op: .Mkdir),
+                base_buf.as_os_bytes(),
+            ),
+        );
     }
-    parent_dir.close();
-    return .Err(
-        attach_failed_path(
-            FsError.from_kind(.AlreadyExists, op: .Mkdir),
-            base_buf.as_os_bytes(),
-        ),
-    );
 }
 
 /| OOM-safe `TempFile.create` engine pre-allocating `PathBuf` before `open_file_beneath(CREATE_NEW)`.
@@ -15739,68 +15685,67 @@ fn create_temp_file_impl(
 ): TempFile!FsError {
     let base_buf: PathBuf = if parent_opt is .Some(parent_p) => parent_p.to_path_buf()
         else env.temp_dir();
-    let parent_dir: Dir = path_open_dir_impl(base_buf.as_os_bytes())?;
-
-    var slug_buf: [u8; 26] = [0_u8; 26];
-    var name_buf: [u8; 160] = [0_u8; 160];
-    let excl_opts = OpenOptions {
-        flags: OpenFlags {
-            read: true,
-            write: true,
-            append: false,
-            create: true,
-            create_new: true,
-            truncate: false,
-            no_follow: true,
-            sync_data: false,
-            lock_shared: false,
-            lock_exclusive: false,
-            nonblocking_lock: false,
-        },
-        permissions: FilePermissions.from_posix_mode(0o600_u16),
-    };
-
-    var attempt = 0_usize;
-    while attempt < MAX_TEMP_CREATE_ATTEMPTS {
-        attempt +%= 1_usize;
-        draw_temp_rng_slug_26(&mut slug_buf);
-        let name_len: usize = build_temp_rel_name(prefix, &slug_buf, suffix, &mut name_buf, .Open)
-            catch |ne| {
-                parent_dir.close();
-                return .Err(ne);
-            };
-        let rel_bytes: &[u8] = subslice_u8(&name_buf, 0_usize, name_len);
-        let candidate_rel = Path(rel_bytes);
-
-        // Pre-allocate `full_path` BEFORE opening the file so OOM sweeps never leak an OS file handle:
-        let full_path: PathBuf = base_buf.as_path() / candidate_rel;
-
-        match parent_dir.open_file_beneath(candidate_rel, excl_opts) {
-            .Ok(file_h) => {
-                parent_dir.close();
-                return .Ok(
-                    TempFile {
-                        path_buf: full_path,
-                        file_handle: file_h,
-                    },
-                );
+    with parent_dir := path_open_dir_impl(base_buf.as_os_bytes())? {
+        var slug_buf: [u8; 26] = [0_u8; 26];
+        var name_buf: [u8; 160] = [0_u8; 160];
+        let excl_opts = OpenOptions {
+            flags: OpenFlags {
+                read: true,
+                write: true,
+                append: false,
+                create: true,
+                create_new: true,
+                truncate: false,
+                no_follow: true,
+                sync_data: false,
+                lock_shared: false,
+                lock_exclusive: false,
+                nonblocking_lock: false,
             },
-            .Err(open_err) => {
-                if open_err.kind() == .AlreadyExists {
-                    continue;
-                }
-                parent_dir.close();
-                return .Err(attach_failed_path(open_err, full_path.as_os_bytes()));
-            },
+            permissions: FilePermissions.from_posix_mode(0o600_u16),
+        };
+
+        var attempt = 0_usize;
+        while attempt < MAX_TEMP_CREATE_ATTEMPTS {
+            attempt +%= 1_usize;
+            draw_temp_rng_slug_26(&mut slug_buf);
+            let name_len: usize = build_temp_rel_name(
+                prefix,
+                &slug_buf,
+                suffix,
+                &mut name_buf,
+                .Open,
+            )?;
+            let rel_bytes: &[u8] = subslice_u8(&name_buf, 0_usize, name_len);
+            let candidate_rel = Path(rel_bytes);
+
+            // Pre-allocate `full_path` BEFORE opening the file so OOM sweeps never leak an OS file handle:
+            let full_path: PathBuf = base_buf / candidate_rel;
+
+            match parent_dir.open_file_beneath(candidate_rel, excl_opts) {
+                .Ok(file_h) => {
+                    return .Ok(
+                        TempFile {
+                            path_buf: full_path,
+                            file_handle: file_h,
+                        },
+                    );
+                },
+                .Err(open_err) => {
+                    if open_err.kind() == .AlreadyExists {
+                        continue;
+                    }
+                    return .Err(attach_failed_path(open_err, full_path.as_os_bytes()));
+                },
+            }
         }
+        return .Err(
+            attach_failed_path(
+                FsError.from_kind(.AlreadyExists, op: .Open),
+                base_buf.as_os_bytes(),
+            ),
+        );
     }
-    parent_dir.close();
-    return .Err(
-        attach_failed_path(
-            FsError.from_kind(.AlreadyExists, op: .Open),
-            base_buf.as_os_bytes(),
-        ),
-    );
 }
 
 /| Streams all remaining bytes of `file` (after optional `prefix`) into `arena` (`64 B` SIMD-aligned).
@@ -16230,6 +16175,13 @@ impl WalkIter {
     }
 }
 
+impl Scoped for WalkIter {
+    /| Closes all open directory descriptors on the walk stack at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
+}
+
 impl GlobIter {
     /| Yields the next matching [WalkEntry], pruning non-matching subtrees before `openat` descent.
     @std_cap_boundary(emits: [fs, alloc, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -16274,6 +16226,13 @@ impl GlobIter {
         _ = root_prefix_len;
         _ = follow_symlinks;
         walker.close();
+    }
+}
+
+impl Scoped for GlobIter {
+    /| Closes underlying walk descriptors and pattern storage at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -16515,7 +16474,7 @@ impl File {
             raw_fd_to_sim_i32(self.raw_fd),
             u64.MAX,
             unsafe {
-                bufs.as_ptr().cast[u8]().cast_mut()
+                bufs.as_ptr().cast_mut[u8]()
             },
             bufs.len(),
             0_u32,
@@ -16675,6 +16634,13 @@ impl File {
                 (*SeekVTable).from_addr(SEEK_SENTINEL_FILE),
             )
         };
+    }
+}
+
+impl Scoped for File {
+    /| Closes the underlying OS file descriptor at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -16915,6 +16881,13 @@ impl Dir {
     }
 }
 
+impl Scoped for Dir {
+    /| Closes the capability directory descriptor at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
+}
+
 impl DirIter {
     /| Yields the next child `DirEntry` (skipping `.` and `..`), or `.Ok(.None)` at end-of-directory.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [alloc, ffi, unsafe_op, indirect_opaque])
@@ -16974,6 +16947,13 @@ impl DirIter {
             return;
         }
         os_dir_iter_close(raw_state);
+    }
+}
+
+impl Scoped for DirIter {
+    /| Closes the directory stream handle at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -17074,6 +17054,13 @@ impl Mmap {
     }
 }
 
+impl Scoped for Mmap {
+    /| Unmaps the read-only memory region at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
+}
+
 impl LoadedFile {
     /| Borrows the loaded file bytes `&[u8]` (guaranteed NUL-terminated at `ptr[len]` when `nul_sentinel: true`).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
@@ -17120,6 +17107,13 @@ impl LoadedFile {
             .ArenaBuf(_) => {},
             .Mapped(mmap_val) => mmap_val.close(),
         }
+    }
+}
+
+impl Scoped for LoadedFile {
+    /| Releases any backing memory mapping at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -17774,6 +17768,14 @@ impl TempDir {
     }
 }
 
+impl Scoped for TempDir {
+    /| Closes the capability handle and deletes the temporary sandbox best-effort at lexical scope exit.
+    @no_panic
+    pub fn close_scoped(own self) {
+        self.cleanup_silent();
+    }
+}
+
 impl TempFile {
     /| Creates an exclusive `0o600` (`O_CREAT | O_EXCL` / `CREATE_NEW`) named temporary file using `Context.rng`.
     @std_cap_boundary(emits: [fs, env, alloc, blocking_sync], clears: [
@@ -17874,6 +17876,14 @@ impl TempFile {
     }
 }
 
+impl Scoped for TempFile {
+    /| Closes and unlinks the unpersisted temporary file best-effort at lexical scope exit.
+    @no_panic
+    pub fn close_scoped(own self) {
+        self.cleanup_silent();
+    }
+}
+
 impl FileLock {
     /| Releases the advisory lock and closes the descriptor (`@linear` consumer; never unlinks on native OSes).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -17891,6 +17901,13 @@ impl FileLock {
             return;
         }
         os_file_lock_release(own self);
+    }
+}
+
+impl Scoped for FileLock {
+    /| Releases the advisory lock and closes the descriptor at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.unlock_and_close();
     }
 }
 
@@ -18059,16 +18076,21 @@ impl FsWatcher {
     }
 }
 
-// ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[PathInfoFlags]() == 1_usize);
-    @compile_assert(@size_of[PathInfo]() == 16_usize and @align_of[PathInfo]() == 8_usize);
-    @compile_assert(@size_of[WalkEntry]() == 48_usize and @align_of[WalkEntry]() == 8_usize);
-    @compile_assert(@size_of[CopyFlags]() == 2_usize);
-    @compile_assert(@size_of[CopyOptions]() == 8_usize and @align_of[CopyOptions]() == 4_usize);
-    @compile_assert(@size_of[TempDir]() == 32_usize and @align_of[TempDir]() == 8_usize);
-    @compile_assert(@size_of[TempFile]() == 32_usize and @align_of[TempFile]() == 8_usize);
+impl Scoped for FsWatcher {
+    /| Closes all active watch handles at lexical scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[PathInfoFlags]() == 1_usize);
+@compile_assert(@size_of[PathInfo]() == 16_usize and @align_of[PathInfo]() == 8_usize);
+@compile_assert(@size_of[WalkEntry]() == 48_usize and @align_of[WalkEntry]() == 8_usize);
+@compile_assert(@size_of[CopyFlags]() == 2_usize);
+@compile_assert(@size_of[CopyOptions]() == 8_usize and @align_of[CopyOptions]() == 4_usize);
+@compile_assert(@size_of[TempDir]() == 32_usize and @align_of[TempDir]() == 8_usize);
+@compile_assert(@size_of[TempFile]() == 32_usize and @align_of[TempFile]() == 8_usize);
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Mock simulation state tracking `SIM_OP_FS_*` reactor submissions without touching the host OS.
@@ -18279,280 +18301,313 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
     }
 }
 
-@cfg(not sim_mode and (target.os == "windows" or target.os == "linux" or target.os == "macos"))
-test "Host filesystem end-to-end: TempDir, TempFile, walk, glob, copy_tree_to, rename_to, Lock, Watcher" {
-    let sandbox: TempDir = TempDir.create(prefix: "cx-fs-e2e-") catch |te| {
-        panic(f"TempDir.create failed: {te}");
-    };
-    defer sandbox.cleanup_silent();
-    let canon_root: PathBuf = sandbox.path().resolve_path() catch |re| {
-        panic(f"resolve_path failed: {re}");
-    };
-    assert(canon_root.exists());
-    assert(canon_root.is_dir());
-
-    // [1] `Path.create`, `write`, `pwrite_all`, `sync_close`, and `read_text`:
-    let alpha_path: PathBuf = canon_root.as_path() / "alpha.txt";
-    var out_f: File = alpha_path.create() catch |ce| {
-        panic(f"Path.create failed: {ce}");
-    };
-    out_f.write_all(b"corex-fs-alpha") catch |we| {
-        panic(f"write_all failed: {we}");
-    };
-    out_f.pwrite_all(b"FS", 6_u64) catch |pwe| {
-        panic(f"pwrite_all failed: {pwe}");
-    };
-    out_f.sync_close() catch |se| {
-        panic(f"sync_close failed: {se}");
-    };
-    let text_alpha: String = alpha_path.read_text() catch |rse| {
-        panic(f"read_text failed: {rse}");
-    };
-    assert(text_alpha.as_str() == "corex-FS-alpha");
-
-    // [2] `UnlinkAndReplace` atomic publish WHILE an existing `File` handle holds `alpha.txt` open:
-    var open_reader: File = alpha_path.open() catch |oe| {
-        panic(f"Path.open failed: {oe}");
-    };
-    alpha_path.write_atomic("atomic-v2-payload", durability: .FastLocal) catch |ae| {
-        open_reader.close();
-        panic(f"write_atomic over open handle failed: {ae}");
-    };
-    var old_buf: [u8; 32] = [0_u8; 32];
-    let old_n: usize = open_reader.read(&mut old_buf) catch 0_usize;
-    open_reader.close();
-    assert(old_n == 14_usize);
-    let updated_text: String = alpha_path.read_text() catch {
-        panic("read_text after write_atomic failed");
-    };
-    assert(updated_text.as_str() == "atomic-v2-payload");
-
-    // [3] `@linear TempFile` streaming write + `persist_to`:
-    var tmp_file: TempFile = TempFile.create(parent: .Some(canon_root.as_path()), suffix: ".stage")
-        catch |tfe| {
-            panic(f"TempFile.create failed: {tfe}");
-        };
-    tmp_file.file_mut().write_all(b"persisted-from-tempfile") catch |tfw| {
-        tmp_file.cleanup_silent();
-        panic(f"TempFile write failed: {tfw}");
-    };
-    let persisted_dst: PathBuf = canon_root.as_path() / "persisted.txt";
-    tmp_file.persist_to(persisted_dst.as_path(), durability: .FastLocal) catch |tpe| {
-        panic(f"TempFile.persist_to failed: {tpe}");
-    };
-    assert((persisted_dst.read_text() catch String.new()).as_str() == "persisted-from-tempfile");
-
-    // [4] Capability `Dir` `*_beneath` confinement + `..` escape rejection + `DirIter`:
-    let cap_dir: Dir = canon_root.open_dir() catch |de| {
-        panic(f"open_dir failed: {de}");
-    };
-    match cap_dir.open_file_beneath("../escape.txt") {
-        .Err(esc_e) => assert(esc_e.kind() == .FilesystemLoop),
-        .Ok(esc_file) => {
-            esc_file.close();
-            cap_dir.close();
-            panic("expected FilesystemLoop");
-        },
-    }
-    cap_dir.create_dir_beneath("nested") catch |mke| {
-        cap_dir.close();
-        panic(f"create_dir_beneath failed: {mke}");
-    };
-    var sub_f: File = cap_dir.open_file_beneath("nested/item.txt", OpenOptions.write_create())
-        catch |sfe| {
-            cap_dir.close();
-            panic(f"open_file_beneath failed: {sfe}");
-        };
-    sub_f.write_all(b"confined-ok") catch {};
-    sub_f.close();
-    let sub_meta: Metadata = cap_dir.metadata_beneath("nested/item.txt") catch |sme| {
-        cap_dir.close();
-        panic(f"metadata_beneath failed: {sme}");
-    };
-    assert(sub_meta.is_file() and sub_meta.len() == 11_u64);
-
-    var iter: DirIter = cap_dir.entries() catch |ie| {
-        cap_dir.close();
-        panic(f"Dir.entries failed: {ie}");
-    };
+/| Exercises `with` scoped finalization and `for … in own?` fallible iteration over `DirIter` and `GlobIter`.
+@cfg(test
+    and not sim_mode
+    and (target.os == "windows" or target.os == "linux" or target.os == "macos"))
+fn count_dir_and_rglob_via_scoped_for(
+    cap_root: &PathBuf,
+    tree_src: &PathBuf,
+    /,
+): (usize, usize)!FsError {
     var entry_count = 0_usize;
-    while (iter.next() catch .None) is .Some(_) {
-        entry_count +%= 1_usize;
-    }
-    iter.close();
-    assert(entry_count == 3_usize);
-    cap_dir.unlink_file_beneath("nested/item.txt") catch |ue| {
-        cap_dir.close();
-        panic(f"unlink_file_beneath failed: {ue}");
-    };
-    cap_dir.close();
-
-    // [5] `walk` (`sort_entries`, `skip_current_dir`, `skip_hidden`), `glob` (`literal_prefix`, `> 40 B`), `rglob`, `copy_tree_to`, `rename_to`:
-    let tree_src: PathBuf = canon_root.as_path() / "tree_src";
-    (tree_src.as_path() / "src" / "mir").mkdir(parents: true) catch {
-        panic("tree_src mkdir failed");
-    };
-    (tree_src.as_path() / "pruned_sub").mkdir(parents: true) catch {
-        panic("pruned_sub mkdir failed");
-    };
-    (tree_src.as_path() / ".hidden.cx").write_atomic("hidden", durability: .FastLocal) catch {
-        panic("write hidden failed");
-    };
-    (tree_src.as_path() / "src" / "lib.cx").write_atomic(
-        "pub fn a(): i32 => 1;",
-        durability: .FastLocal,
-    ) catch {
-        panic("write lib.cx failed");
-    };
-    (tree_src.as_path() / "src" / "mir" / "sast_verification_long_module_name_check.cx")
-        .write_atomic("pub fn b(): i32 => 2;", durability: .FastLocal) catch {
-        panic("write long module failed");
-    };
-    (tree_src.as_path() / "pruned_sub" / "ignored.cx")
-        .write_atomic("ignored", durability: .FastLocal) catch {
-        panic("write ignored failed");
-    };
-
-    var walker: WalkIter = tree_src.walk(skip_hidden: true, sort_entries: true) catch |wke| {
-        panic(f"walk failed: {wke}");
-    };
-    var walked_files = 0_usize;
-    while (walker.next() catch .None) is .Some(w_entry) {
-        if w_entry.info.is_dir() and w_entry.path.as_path().name() == .Some("pruned_sub") {
-            walker.skip_current_dir();
-            continue;
-        }
-        if w_entry.info.is_file() {
-            walked_files +%= 1_usize;
+    with cap_dir := cap_root.open_dir()? {
+        for _ in own? cap_dir.entries()? {
+            entry_count +%= 1_usize;
         }
     }
-    walker.close();
-    assert(walked_files == 2_usize);
-
-    // Long (> 40 B) pattern with leading literal prefix jump:
-    var long_glob: GlobIter = tree_src.glob("src/mir/sast_verification_long_module_name_*.cx")
-        catch |ge| {
-            panic(f"long glob failed: {ge}");
-        };
-    var glob_hits = 0_usize;
-    while (long_glob.next() catch .None) is .Some(_) {
-        glob_hits +%= 1_usize;
-    }
-    long_glob.close();
-    assert(glob_hits == 1_usize);
-
-    var rglob_iter: GlobIter = tree_src.rglob("*.cx", skip_hidden: true) catch |rge| {
-        panic(f"rglob failed: {rge}");
-    };
     var rglob_hits = 0_usize;
-    while (rglob_iter.next() catch .None) is .Some(_) {
+    for _ in own? tree_src.rglob("*.cx", skip_hidden: true)? {
         rglob_hits +%= 1_usize;
     }
-    rglob_iter.close();
-    assert(rglob_hits == 3_usize);
+    return .Ok((entry_count, rglob_hits));
+}
 
-    let tree_dst: PathBuf = canon_root.as_path() / "tree_copy";
-    let copied_n: u64 = tree_src.copy_tree_to(tree_dst.as_path()) catch |cte| {
-        panic(f"copy_tree_to failed: {cte}");
-    };
-    assert(copied_n == 4_u64);
-    let tree_renamed: PathBuf = canon_root.as_path() / "tree_moved";
-    tree_dst.rename_to(tree_renamed.as_path(), replace_existing: false) catch |rne| {
-        panic(f"rename_to failed: {rne}");
-    };
-    assert(not tree_dst.exists() and (tree_renamed.as_path() / "src" / "lib.cx").is_file());
-    tree_renamed.remove_tree(missing_ok: false) catch |rte| {
-        panic(f"remove_tree failed: {rte}");
-    };
-    assert(not tree_renamed.exists());
-    tree_renamed.remove_tree(missing_ok: true) catch {
-        panic("remove_tree(missing_ok: true) should succeed");
-    };
-
-    // [6] `16 KiB` `load_thresholded` (`0 B`, `< 16 KiB` Arena + `\0`, and `>= 16 KiB` `Mmap`):
-    var arena = Arena.new();
-    let empty_path: PathBuf = canon_root.as_path() / "empty.cx";
-    empty_path.write_atomic("", durability: .FastLocal) catch {
-        panic("empty write_atomic failed");
-    };
-    let loaded_empty: LoadedFile = empty_path.load_thresholded(&mut arena) catch {
-        panic("load empty failed");
-    };
-    assert(loaded_empty.is_empty());
-    loaded_empty.close();
-
-    let loaded_small: LoadedFile = alpha_path.load_thresholded(&mut arena) catch {
-        panic("load small failed");
-    };
-    assert((loaded_small.as_str() catch "") == "atomic-v2-payload");
-    loaded_small.close();
-
-    let big_path: PathBuf = canon_root.as_path() / "big_mmap.bin";
-    var big_vec = Vec[u8].with_capacity(20_000_usize);
-    var fill_i = 0_usize;
-    while fill_i < 20_000_usize {
-        big_vec.push(b'A' +% ((fill_i % 26_usize) as% u8));
-        fill_i +%= 1_usize;
-    }
-    big_path.write_atomic(big_vec.as_slice(), durability: .FastLocal) catch {
-        panic("big write_atomic failed");
-    };
-    let loaded_big: LoadedFile = big_path.load_thresholded(&mut arena) catch {
-        panic("load big failed");
-    };
-    assert(loaded_big.len() == 20_000_usize);
-    assert(loaded_big is .Mapped(_));
-    loaded_big.close();
-    arena.release();
-
-    // [7] `copy_to` (`ImmutableCas`), `Path.lock`, and `FsWatcher`:
-    let cas_dst: PathBuf = canon_root.as_path() / "cas_clone.bin";
-    let method: MaterializeMethod = big_path.copy_to(
-        cas_dst.as_path(),
-        options: CopyOptions { policy: .ImmutableCas, .. },
-    ) catch |me| {
-        panic(f"copy_to failed: {me}");
-    };
-    assert(method == .Reflinked or method == .Hardlinked or method == .Copied);
-    assert((cas_dst.metadata() catch panic("cas stat")).len() == 20_000_u64);
-
-    let lock_path: PathBuf = canon_root.as_path() / "build.lock";
-    let guard1: FileLock = lock_path.lock(mode: .Exclusive, nonblocking: true) catch |le| {
-        panic(f"Path.lock failed: {le}");
-    };
-    let conflict_res: FileLock!FsError = lock_path.lock(mode: .Exclusive, nonblocking: true);
-    match conflict_res {
-        .Err(ce_lock) => assert(ce_lock.kind() == .FileLockConflict),
-        .Ok(guard2) => {
-            guard2.unlock_and_close();
-            guard1.unlock_and_close();
-            panic("expected FileLockConflict");
+@cfg(not sim_mode and (target.os == "windows" or target.os == "linux" or target.os == "macos"))
+test "Host filesystem end-to-end: TempDir, TempFile, walk, glob, copy_tree_to, rename_to, Lock, Watcher" {
+    with
+        sandbox := TempDir.create(prefix: "cx-fs-e2e-") catch |te| {
+            panic(f"TempDir.create failed: {te}");
         },
-    }
-    guard1.unlock_and_close();
-
-    var watcher: FsWatcher = FsWatcher.new() catch |we| {
-        panic(f"FsWatcher.new failed: {we}");
-    };
-    let wid: WatchId = watcher.watch(canon_root.as_path()) catch |wwe| {
-        watcher.close();
-        panic(f"FsWatcher.watch failed: {wwe}");
-    };
-    let watched_file: PathBuf = canon_root.as_path() / "watched_ping.txt";
-    watched_file.write_atomic("ping", durability: .FastLocal) catch {
-        watcher.close();
-        panic("watched write_atomic failed");
-    };
-    var events = Vec[WatchEvent].new();
-    let ev_count: usize = watcher.poll_events(&mut events, timeout: .Some(Duration.from_millis(250)))
-        catch |pe| {
-            watcher.close();
-            panic(f"poll_events failed: {pe}");
+    {
+        let canon_root: PathBuf = sandbox.path().resolve_path() catch |re| {
+            panic(f"resolve_path failed: {re}");
         };
-    assert(ev_count >= 1_usize and not events.is_empty());
-    watcher.unwatch(wid) catch |uwe| {
-        watcher.close();
-        panic(f"unwatch failed: {uwe}");
-    };
-    watcher.close();
+        assert(canon_root.exists());
+        assert(canon_root.is_dir());
+
+        // [1] `Path.create`, `write`, `pwrite_all`, `sync_close`, and `read_text`:
+        let alpha_path: PathBuf = canon_root / "alpha.txt";
+        var out_f: File = alpha_path.create() catch |ce| {
+            panic(f"Path.create failed: {ce}");
+        };
+        out_f.write_all(b"corex-fs-alpha") catch |we| {
+            panic(f"write_all failed: {we}");
+        };
+        out_f.pwrite_all(b"FS", 6_u64) catch |pwe| {
+            panic(f"pwrite_all failed: {pwe}");
+        };
+        out_f.sync_close() catch |se| {
+            panic(f"sync_close failed: {se}");
+        };
+        let text_alpha: String = alpha_path.read_text() catch |rse| {
+            panic(f"read_text failed: {rse}");
+        };
+        assert(text_alpha.as_str() == "corex-FS-alpha");
+
+        // [2] `UnlinkAndReplace` atomic publish WHILE an existing `File` handle holds `alpha.txt` open:
+        with
+            mut open_reader := alpha_path.open() catch |oe| {
+                panic(f"Path.open failed: {oe}");
+            },
+        {
+            alpha_path.write_atomic("atomic-v2-payload", durability: .FastLocal) catch |ae| {
+                panic(f"write_atomic over open handle failed: {ae}");
+            };
+            var old_buf: [u8; 32] = [0_u8; 32];
+            let old_n: usize = open_reader.read(&mut old_buf) catch 0_usize;
+            assert(old_n == 14_usize);
+        }
+        let updated_text: String = alpha_path.read_text() catch {
+            panic("read_text after write_atomic failed");
+        };
+        assert(updated_text.as_str() == "atomic-v2-payload");
+
+        // [3] `@linear TempFile` streaming write + `persist_to`:
+        var tmp_file: TempFile = TempFile.create(
+            parent: .Some(canon_root.as_path()),
+            suffix: ".stage",
+        )
+            catch |tfe| {
+                panic(f"TempFile.create failed: {tfe}");
+            };
+        tmp_file.file_mut().write_all(b"persisted-from-tempfile") catch |tfw| {
+            tmp_file.cleanup_silent();
+            panic(f"TempFile write failed: {tfw}");
+        };
+        let persisted_dst: PathBuf = canon_root / "persisted.txt";
+        tmp_file.persist_to(persisted_dst.as_path(), durability: .FastLocal) catch |tpe| {
+            panic(f"TempFile.persist_to failed: {tpe}");
+        };
+        assert((persisted_dst.read_text() catch String.new()).as_str() == "persisted-from-tempfile");
+
+        // [4] Capability `Dir` `*_beneath` confinement + `..` escape rejection + `DirIter`:
+        with
+            cap_dir := canon_root.open_dir() catch |de| {
+                panic(f"open_dir failed: {de}");
+            },
+        {
+            match cap_dir.open_file_beneath("../escape.txt") {
+                .Err(esc_e) => assert(esc_e.kind() == .FilesystemLoop),
+                .Ok(esc_file) => {
+                    esc_file.close();
+                    panic("expected FilesystemLoop");
+                },
+            }
+            cap_dir.create_dir_beneath("nested") catch |mke| {
+                panic(f"create_dir_beneath failed: {mke}");
+            };
+            with
+                mut sub_f := cap_dir.open_file_beneath("nested/item.txt", OpenOptions.write_create())
+                    catch |sfe| {
+                        panic(f"open_file_beneath failed: {sfe}");
+                    },
+            {
+                sub_f.write_all(b"confined-ok") catch {};
+            }
+            let sub_meta: Metadata = cap_dir.metadata_beneath("nested/item.txt") catch |sme| {
+                panic(f"metadata_beneath failed: {sme}");
+            };
+            assert(sub_meta.is_file() and sub_meta.len() == 11_u64);
+        }
+
+        // [5] `walk` (`sort_entries`, `skip_current_dir`, `skip_hidden`), `glob` (`literal_prefix`, `> 40 B`), `rglob`, `copy_tree_to`, `rename_to`:
+        let tree_src: PathBuf = canon_root / "tree_src";
+        (tree_src / "src" / "mir").mkdir(parents: true) catch {
+            panic("tree_src mkdir failed");
+        };
+        (tree_src / "pruned_sub").mkdir(parents: true) catch {
+            panic("pruned_sub mkdir failed");
+        };
+        (tree_src / ".hidden.cx").write_atomic("hidden", durability: .FastLocal) catch {
+            panic("write hidden failed");
+        };
+        (tree_src / "src" / "lib.cx").write_atomic(
+            "pub fn a(): i32 => 1;",
+            durability: .FastLocal,
+        ) catch {
+            panic("write lib.cx failed");
+        };
+        (tree_src / "src" / "mir" / "sast_verification_long_module_name_check.cx")
+            .write_atomic("pub fn b(): i32 => 2;", durability: .FastLocal) catch {
+            panic("write long module failed");
+        };
+        (tree_src / "pruned_sub" / "ignored.cx")
+            .write_atomic("ignored", durability: .FastLocal) catch {
+            panic("write ignored failed");
+        };
+
+        let (dir_entries_n, rglob_hits_n) = count_dir_and_rglob_via_scoped_for(
+            &canon_root,
+            &tree_src,
+        ) catch |sfe| {
+            panic(f"scoped for count failed: {sfe}");
+        };
+        assert(dir_entries_n == 4_usize);
+        assert(rglob_hits_n == 3_usize);
+
+        with
+            cap_cleanup := canon_root.open_dir() catch |de| {
+                panic(f"reopen cap_dir failed: {de}");
+            },
+        {
+            cap_cleanup.unlink_file_beneath("nested/item.txt") catch |ue| {
+                panic(f"unlink_file_beneath failed: {ue}");
+            };
+        }
+
+        with
+            mut walker := tree_src.walk(skip_hidden: true, sort_entries: true) catch |wke| {
+                panic(f"walk failed: {wke}");
+            },
+        {
+            var walked_files = 0_usize;
+            while (walker.next() catch .None) is .Some(w_entry) {
+                if w_entry.info.is_dir() and w_entry.path.name() == .Some("pruned_sub") {
+                    walker.skip_current_dir();
+                    continue;
+                }
+                if w_entry.info.is_file() {
+                    walked_files +%= 1_usize;
+                }
+            }
+            assert(walked_files == 2_usize);
+        }
+
+        // Long (> 40 B) pattern with leading literal prefix jump:
+        with
+            mut long_glob := tree_src.glob("src/mir/sast_verification_long_module_name_*.cx")
+                catch |ge| {
+                    panic(f"long glob failed: {ge}");
+                },
+        {
+            var glob_hits = 0_usize;
+            while (long_glob.next() catch .None) is .Some(_) {
+                glob_hits +%= 1_usize;
+            }
+            assert(glob_hits == 1_usize);
+        }
+
+        let tree_dst: PathBuf = canon_root / "tree_copy";
+        let copied_n: u64 = tree_src.copy_tree_to(tree_dst.as_path()) catch |cte| {
+            panic(f"copy_tree_to failed: {cte}");
+        };
+        assert(copied_n == 4_u64);
+        let tree_renamed: PathBuf = canon_root / "tree_moved";
+        tree_dst.rename_to(tree_renamed.as_path(), replace_existing: false) catch |rne| {
+            panic(f"rename_to failed: {rne}");
+        };
+        assert(not tree_dst.exists() and (tree_renamed / "src" / "lib.cx").is_file());
+        tree_renamed.remove_tree(missing_ok: false) catch |rte| {
+            panic(f"remove_tree failed: {rte}");
+        };
+        assert(not tree_renamed.exists());
+        tree_renamed.remove_tree(missing_ok: true) catch {
+            panic("remove_tree(missing_ok: true) should succeed");
+        };
+
+        // [6] `16 KiB` `load_thresholded` (`0 B`, `< 16 KiB` Arena + `\0`, and `>= 16 KiB` `Mmap`):
+        var arena = Arena.new();
+        defer arena.release();
+        let empty_path: PathBuf = canon_root / "empty.cx";
+        empty_path.write_atomic("", durability: .FastLocal) catch {
+            panic("empty write_atomic failed");
+        };
+        with
+            loaded_empty := empty_path.load_thresholded(&mut arena) catch {
+                panic("load empty failed");
+            },
+        {
+            assert(loaded_empty.is_empty());
+        }
+
+        with
+            loaded_small := alpha_path.load_thresholded(&mut arena) catch {
+                panic("load small failed");
+            },
+        {
+            assert((loaded_small.as_str() catch "") == "atomic-v2-payload");
+        }
+
+        let big_path: PathBuf = canon_root / "big_mmap.bin";
+        var big_vec = Vec[u8].with_capacity(20_000_usize);
+        var fill_i = 0_usize;
+        while fill_i < 20_000_usize {
+            big_vec.push(b'A' +% ((fill_i % 26_usize) as% u8));
+            fill_i +%= 1_usize;
+        }
+        big_path.write_atomic(big_vec.as_slice(), durability: .FastLocal) catch {
+            panic("big write_atomic failed");
+        };
+        with
+            loaded_big := big_path.load_thresholded(&mut arena) catch {
+                panic("load big failed");
+            },
+        {
+            assert(loaded_big.len() == 20_000_usize);
+            assert(loaded_big is .Mapped(_));
+        }
+
+        // [7] `copy_to` (`ImmutableCas`), `Path.lock`, and `FsWatcher`:
+        let cas_dst: PathBuf = canon_root / "cas_clone.bin";
+        let method: MaterializeMethod = big_path.copy_to(
+            cas_dst.as_path(),
+            options: CopyOptions { policy: .ImmutableCas, .. },
+        ) catch |me| {
+            panic(f"copy_to failed: {me}");
+        };
+        assert(method == .Reflinked or method == .Hardlinked or method == .Copied);
+        assert((cas_dst.metadata() catch panic("cas stat")).len() == 20_000_u64);
+
+        let lock_path: PathBuf = canon_root / "build.lock";
+        with
+            _ := lock_path.lock(mode: .Exclusive, nonblocking: true) catch |le| {
+                panic(f"Path.lock failed: {le}");
+            },
+        {
+            let conflict_res: FileLock!FsError = lock_path.lock(mode: .Exclusive, nonblocking: true);
+            match conflict_res {
+                .Err(ce_lock) => assert(ce_lock.kind() == .FileLockConflict),
+                .Ok(guard2) => {
+                    guard2.unlock_and_close();
+                    panic("expected FileLockConflict");
+                },
+            }
+        }
+
+        with
+            mut watcher := FsWatcher.new() catch |we| {
+                panic(f"FsWatcher.new failed: {we}");
+            },
+        {
+            let wid: WatchId = watcher.watch(canon_root.as_path()) catch |wwe| {
+                panic(f"FsWatcher.watch failed: {wwe}");
+            };
+            let watched_file: PathBuf = canon_root / "watched_ping.txt";
+            watched_file.write_atomic("ping", durability: .FastLocal) catch {
+                panic("watched write_atomic failed");
+            };
+            var events = Vec[WatchEvent].new();
+            let ev_count: usize = watcher.poll_events(
+                &mut events,
+                timeout: .Some(Duration.from_millis(250)),
+            ) catch |pe| {
+                panic(f"poll_events failed: {pe}");
+            };
+            assert(ev_count >= 1_usize and not events.is_empty());
+            watcher.unwatch(wid) catch |uwe| {
+                panic(f"unwatch failed: {uwe}");
+            };
+        }
+    }
 }

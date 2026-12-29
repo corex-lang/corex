@@ -1727,52 +1727,16 @@ pub fn ilog10[T: Unsigned](x: T, /): u32 {
 }
 
 /| Checked integer addition returning `.None` on signed or unsigned overflow.
-@no_alloc @no_panic
-pub fn checked_add[T: Integer](lhs: T, rhs: T, /): T? {
-    let sum: T = lhs +% rhs;
-    comptime if @implements[T, Unsigned]() {
-        return if sum < lhs => .None else .Some(sum);
-    } else {
-        let has_ovf: bool = (rhs >= (0 as T) and sum < lhs) or (rhs < (0 as T) and sum > lhs);
-        return if has_ovf => .None else .Some(sum);
-    }
-}
+@no_alloc @no_panic @must_use
+pub fn checked_add[T: Integer](lhs: T, rhs: T, /): T? => lhs.checked_add(rhs);
 
 /| Checked integer subtraction returning `.None` on signed or unsigned overflow/underflow.
-@no_alloc @no_panic
-pub fn checked_sub[T: Integer](lhs: T, rhs: T, /): T? {
-    let diff: T = lhs -% rhs;
-    comptime if @implements[T, Unsigned]() {
-        return if lhs < rhs => .None else .Some(diff);
-    } else {
-        let has_ovf: bool = (rhs >= (0 as T) and diff > lhs) or (rhs < (0 as T) and diff < lhs);
-        return if has_ovf => .None else .Some(diff);
-    }
-}
+@no_alloc @no_panic @must_use
+pub fn checked_sub[T: Integer](lhs: T, rhs: T, /): T? => lhs.checked_sub(rhs);
 
 /| Checked integer multiplication returning `.None` on signed or unsigned overflow.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn checked_mul[T: Integer](lhs: T, rhs: T, /): T? {
-    if lhs == (0 as T) or rhs == (0 as T) {
-        return .Some(0 as T);
-    }
-    comptime if @implements[T, Unsigned]() {
-        if lhs > T.MAX / rhs {
-            return .None;
-        }
-        return .Some(lhs *% rhs);
-    } else {
-        let neg_one: T = (0 as T) -% (1 as T);
-        if (lhs == T.MIN and rhs == neg_one) or (rhs == T.MIN and lhs == neg_one) {
-            return .None;
-        }
-        let prod: T = lhs *% rhs;
-        if prod / rhs != lhs {
-            return .None;
-        }
-        return .Some(prod);
-    }
-}
+@no_alloc @no_panic @must_use
+pub fn checked_mul[T: Integer](lhs: T, rhs: T, /): T? => lhs.checked_mul(rhs);
 
 /| Checked truncating integer division returning `.None` when `rhs == 0` or signed `T.MIN / -1`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
@@ -2265,3 +2229,19 @@ pub fn powf[T: Float](base: T, exp: T, /): T {
 pub fn powi[T: Float](base: T, exp: i32, /): T {
     return powi_f64(base as f64, exp) as% T;
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(
+    @bit_cast[u64](PI) == 0x4009_21FB_5444_2D18_u64,
+    "PI must match IEEE-754 nearest f64 bit representation",
+);
+
+@compile_assert(
+    @bit_cast[u64](E) == 0x4005_BF0A_8B14_5769_u64,
+    "E must match IEEE-754 nearest f64 bit representation",
+);
+
+@compile_assert(
+    @bit_cast[u64](LN_2) == 0x3FE6_2E42_FEFA_39EF_u64,
+    "LN_2 must match IEEE-754 nearest f64 bit representation",
+);

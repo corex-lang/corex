@@ -261,10 +261,22 @@ pub const FnRegionSummary = extern struct {
     pub const NON_FS_COMPTIME_FORBIDDEN_BITS: u16 =
         (EffectCapabilityMask.LOCKFILE_CAP_BITS & ~symbol_resolver.CapabilityBits.FS) |
         EffectCapabilityMask.INDIRECT_OPAQUE_BIT;
+    /// Low 24-bit formal parameter escape mask in `global_escape_mask` (`bits 24..31` pack `arena_rewind_param_mask`).
+    pub const GLOBAL_ESCAPE_PARAM_BITS: u32 = 0x00FF_FFFF;
 
     comptime {
         std.debug.assert(@sizeOf(FnRegionSummary) == 40);
         std.debug.assert(@sizeOf(FnRegionSummary) * 8 == 320);
+    }
+
+    /// Extracts the 8-bit `Arena` / `FixedBuffer` rewind/invalidation parameter mask (`bits 24..31` of `global_escape_mask`).
+    pub inline fn arenaRewindParamMask(self: FnRegionSummary) u8 {
+        return @truncate(self.global_escape_mask >> 24);
+    }
+
+    /// Unions `mask` into the 8-bit `Arena` rewind parameter mask (`bits 24..31` of `global_escape_mask`).
+    pub inline fn mergeArenaRewindParamMask(self: *FnRegionSummary, mask: u8) void {
+        self.global_escape_mask |= (@as(u32, mask) << 24);
     }
 
     /// Decodes the transitive `EffectCapabilityMask`.
@@ -358,8 +370,10 @@ pub const WitnessEdgeMeta = packed struct(u32) {
     is_reify_only_non_fs: bool = false,
     /// `true` when `fs` in `edge_effects_bits` came strictly from passive reification (`bit 25`).
     is_reify_only_fs: bool = false,
-    /// Reserved zero bits keeping `WitnessEdgeMeta` at `32` bits (`bits 26..31`).
-    _reserved: u6 = 0,
+    /// `true` when indirect call targets a bounded `.std_core` `AllocatorHeader` vtable callback (`bit 26`).
+    is_bounded_vtable_shim: bool = false,
+    /// Reserved zero bits keeping `WitnessEdgeMeta` at `32` bits (`bits 27..31`).
+    _reserved: u5 = 0,
 
     comptime {
         std.debug.assert(@sizeOf(WitnessEdgeMeta) == 4);
@@ -1719,6 +1733,11 @@ pub const DEPTH_FN_FRAME: u16 = 3;
 /// Base symbolic region depth `4`: body-local `Arena` / `BumpArena` and nested lexical scopes (`4 + d`).
 pub const DEPTH_LOCAL_REGION_BASE: u16 = 4;
 
+/// Shared `E0302` / `E0313` diagnostic help note for `with`-managed resource bindings.
+const WITH_AUTO_FINALIZE_HELP_NOTE =
+    "note: `with` automatically finalizes this binding at scope exit; " ++
+    "remove the manual consumption or bind with `let`/`var` outside `with`";
+
 /// Synthetic node-key flag distinguishing anonymous `MirBody` indices (`DefId.NONE`) in `FnSummaryStore`.
 const ANON_BODY_KEY_FLAG: u32 = 0x8000_0000;
 
@@ -1842,11 +1861,31 @@ const SCRATCH_SELECT_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "with_scratch", {} },
 });
 
+/// Conservative worst-case stack budget (`256 B`) for bounded `.std_core` allocator/telemetry/panic vtable shims.
+const BOUNDED_VTABLE_SHIM_STACK_BYTES: u32 = 256;
+
+/// $O(1)$ static map of `Arena` / `FixedBuffer` methods that rewind, unmap, or invalidate live slab allocations.
+const ARENA_REWIND_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
+    .{ "clear", {} },
+    .{ "close", {} },
+    .{ "close_scoped", {} },
+    .{ "dealloc", {} },
+    .{ "deinit", {} },
+    .{ "destroy", {} },
+    .{ "free", {} },
+    .{ "realloc", {} },
+    .{ "release", {} },
+    .{ "reset", {} },
+    .{ "restore", {} },
+    .{ "rewind", {} },
+});
+
 /// $O(1)$ static map of inherent container methods that preserve `self.alloc` without swapping headers (`STD-01`).
 const SAFE_CONTAINER_MUT_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "as_mut_bytes", {} },
     .{ "as_mut_slice", {} },
     .{ "as_mut_soa_slice", {} },
+    .{ "as_writer", {} },
     .{ "capacity", {} },
     .{ "clear", {} },
     .{ "extend", {} },
@@ -3901,7 +3940,12 @@ fn emitTriviallyCopyPassByRefW0413(
 
         // Guard 4: Return/global/parameter-flow escape & raw-address identity checks:
         if ((sum.ret_provenance_mask & (@as(u64, 1) << @intCast(param_ord))) != 0) continue;
-        if (param_ord < 32 and (sum.global_escape_mask & (@as(u32, 1) << @intCast(param_ord))) != 0) continue;
+        if (param_ord < 24 and
+            ((sum.global_escape_mask & FnRegionSummary.GLOBAL_ESCAPE_PARAM_BITS) &
+                (@as(u32, 1) << @intCast(param_ord))) != 0)
+        {
+            continue;
+        }
         if (param_ord < 8 and ((sum.param_flow_matrix >> @intCast(param_ord * 8)) & 0xFF) != 0) continue;
 
         var has_raw_or_subref = false;
@@ -4740,6 +4784,23 @@ fn isArenaType(pool: *const InternPool, sym_table: *const SymbolTable, type_id: 
     if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return false;
     const sym_name = sym_table.getSymbol(sym_idx).name_text;
     return ARENA_TYPE_NAME_MAP.has(sym_name) or std.mem.eql(u8, sym_name, "FixedBuffer");
+}
+
+/// Returns `true` if `type_id` (peeling `&` / `&mut`) is `Arena`, `BumpArena`, `FixedBuffer`, or `cx.serde.Deserializer`.
+fn isMonotonicSuballocType(pool: *const InternPool, sym_table: *const SymbolTable, type_id: TypeId) bool {
+    if (isArenaType(pool, sym_table, type_id)) return true;
+    if (type_id.isError()) return false;
+    var cur_ty = pool.unwrapUnderlyingType(type_id);
+    const cur_node = pool.getNode(cur_ty);
+    if (cur_node.tag == .ref_ty or cur_node.tag == .mut_ref_ty) {
+        cur_ty = pool.unwrapUnderlyingType(TypeId.fromInt(cur_node.lhs));
+    }
+    const base_node = pool.getNode(cur_ty);
+    if (base_node.tag != .struct_ty) return false;
+    const sym_idx = SymbolIndex.fromInt(base_node.rhs);
+    if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return false;
+    const sym = sym_table.getSymbol(sym_idx).*;
+    return isStdCoreOrBuiltinNominal(sym_table, sym, "Deserializer");
 }
 
 /// Returns `true` if `type_id` is an owned `Arena` or `BumpArena` value (excluding `&` / `&mut` references).
@@ -6254,6 +6315,8 @@ const TrackedLoan = struct {
     is_mut: bool,
     /// `true` when this loan reborrows a reference/slice pointee (`*r`) rather than `r`'s stack slot.
     is_pointee_reborrow: bool = false,
+    /// `true` when this loan tracks a monotonic `Arena` sub-allocation product rather than a whole-arena handle borrow.
+    is_arena_suballoc: bool = false,
     /// `true` when `MAX_TRACKED_LOANS` saturated and this slot conservatively conflicts with every path.
     is_overflow_wildcard: bool = false,
     /// Non-zero (`0b01`/`0b10`/`0b11`) when this loan borrows a `Context.scratch[0..2]` arena slot (`D-04`).
@@ -6914,6 +6977,7 @@ fn mintOrCoarsenLoan(
     lookup: PlacePathLookup,
     is_mut: bool,
     is_pointee_reborrow: bool,
+    is_arena_suballoc: bool,
     scratch_slot_mask: u2,
     open_token: TokenIndex,
 ) !u32 {
@@ -6924,6 +6988,7 @@ fn mintOrCoarsenLoan(
             .is_partial = lookup.is_partial,
             .is_mut = is_mut,
             .is_pointee_reborrow = is_pointee_reborrow,
+            .is_arena_suballoc = is_arena_suballoc,
             .is_overflow_wildcard = false,
             .scratch_slot_mask = scratch_slot_mask,
             .open_token = open_token,
@@ -6944,6 +7009,103 @@ fn mintOrCoarsenLoan(
     loan_list.items[MAX_TRACKED_LOANS - 1].is_mut = true;
     loan_list.items[MAX_TRACKED_LOANS - 1].is_overflow_wildcard = true;
     return @intCast(MAX_TRACKED_LOANS - 1);
+}
+
+/// Resolved `Arena` / `FixedBuffer` backing place for a `.call` argument `(mode, word)`.
+const ResolvedArenaArgPlace = struct {
+    /// Underlying `PlaceId` borrowed or passed at the call site.
+    place_id: PlaceId,
+    /// `MovePathTrie` lookup for `place_id`.
+    lookup: PlacePathLookup,
+    /// `true` when `place_id` borrows a reference pointee (`*arena_ref`) rather than a stack local directly.
+    is_pointee_reborrow: bool,
+};
+
+/// Traces an `Arena` / `FixedBuffer` call argument `(mode, word)` through sequenced temps to its borrowed `PlaceId`.
+fn resolveArenaArgPlaceLookup(
+    body: *const MirBody,
+    trie: *const MovePathTrie,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    mode: ParamMode,
+    word: u32,
+) ?ResolvedArenaArgPlace {
+    const local_count = body.locals.items.len;
+    if (mode != .let_mode and mode != .sink_mode) {
+        if (word >= trie.place_map.len or word >= body.places.items.len) return null;
+        const pl_id = PlaceId.fromInt(word);
+        const projs = body.getPlaceProjections(pl_id);
+        const base_loc = body.places.items[word].base;
+        const is_pointee_reb = (projs.len > 0 and projs[0].kind == .deref) or
+            (projs.len == 0 and base_loc < local_count and
+                isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[base_loc].type_id));
+        return .{
+            .place_id = pl_id,
+            .lookup = trie.place_map[word],
+            .is_pointee_reborrow = is_pointee_reb,
+        };
+    }
+
+    var cur_val = peelCopyValId(body, word);
+    var hops: u8 = 0;
+    while (cur_val < body.insts.len and hops < 6) : (hops += 1) {
+        const inst = body.getInst(MirValueId.fromInt(cur_val));
+        if (inst.op == .copy_val) {
+            cur_val = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op == .place_addr and inst.operands.lhs < trie.place_map.len and
+            inst.operands.lhs < body.places.items.len)
+        {
+            const pl_id = PlaceId.fromInt(inst.operands.lhs);
+            const projs = body.getPlaceProjections(pl_id);
+            const base_loc = body.places.items[inst.operands.lhs].base;
+            return .{
+                .place_id = pl_id,
+                .lookup = trie.place_map[inst.operands.lhs],
+                .is_pointee_reborrow = projs.len > 0 and projs[0].kind == .deref or
+                    (projs.len == 0 and base_loc < local_count and
+                        isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[base_loc].type_id)),
+            };
+        }
+        if (inst.op == .place_load and inst.operands.lhs < trie.place_map.len and
+            inst.operands.lhs < body.places.items.len)
+        {
+            const pl_rec = body.places.items[inst.operands.lhs];
+            if (pl_rec.proj_len == 0 and pl_rec.base < local_count and
+                body.locals.items[pl_rec.base].flags().is_synthetic_temp)
+            {
+                var single_rhs: ?u32 = null;
+                var store_hits: u32 = 0;
+                for (0..body.insts.len) |scan_i| {
+                    const scan_inst = body.getInst(MirValueId.fromInt(@intCast(scan_i)));
+                    if (scan_inst.op == .place_store and scan_inst.operands.lhs < body.places.items.len) {
+                        const st_pl = body.places.items[scan_inst.operands.lhs];
+                        if (st_pl.base == pl_rec.base and st_pl.proj_len == 0) {
+                            single_rhs = scan_inst.operands.rhs;
+                            store_hits += 1;
+                            if (store_hits > 1) break;
+                        }
+                    }
+                }
+                if (store_hits == 1 and single_rhs != null) {
+                    cur_val = peelCopyValId(body, single_rhs.?);
+                    continue;
+                }
+            }
+            const pl_id = PlaceId.fromInt(inst.operands.lhs);
+            const projs = body.getPlaceProjections(pl_id);
+            return .{
+                .place_id = pl_id,
+                .lookup = trie.place_map[inst.operands.lhs],
+                .is_pointee_reborrow = (projs.len > 0 and projs[0].kind == .deref) or
+                    (projs.len == 0 and pl_rec.base < local_count and
+                        isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[pl_rec.base].type_id)),
+            };
+        }
+        break;
+    }
+    return null;
 }
 
 /// Computes intra-body region depths, `LoanId` provenance, and backward transitive NLL liveness.
@@ -7140,6 +7302,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     lookup,
                     inst.op == .place_addr and inst.operands.rhs == 1,
                     is_pointee_reb,
+                    false,
                     scratch_bits,
                     tok,
                 );
@@ -7171,6 +7334,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         lookup,
                         is_mut_subslice,
                         is_pointee_reb,
+                        false,
                         scratch_bits,
                         tok,
                     );
@@ -7194,6 +7358,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
             const is_raw_ptr_only_ret = isBareOrWrappedRawPtrType(pool, sym_table, call_site.ret_ty, 0);
             const has_ret_prov = !is_raw_ptr_only_ret and hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
             const can_ret_carry = has_ret_prov or isContextAllocCarrier(pool, sym_table, call_site.ret_ty);
+            const is_ret_arena_handle = isArenaType(pool, sym_table, call_site.ret_ty);
+            const can_ret_suballoc_from_arena = !is_ret_arena_handle and
+                (can_ret_carry or hasRawPtrOrErrorPayload(pool, call_site.ret_ty));
             const is_arg0_arena = can_ret_carry and call_site.args_len >= 1 and
                 isArenaArgPlaceOrVal(
                     body,
@@ -7215,6 +7382,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
             }
             if (is_arg0_arena) ret_mask |= 1;
 
+            var minted_arena_arg_mask: u64 = 0;
             if (ret_mask != 0 and call_site.call_borrows_len > 0) {
                 var bor_cursor: usize = 0;
                 for (0..call_site.args_len) |arg_i| {
@@ -7254,33 +7422,52 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             isArenaArgPlaceOrVal(body, pool, sym_table, mode, word));
                     if (!has_arg_flow_to_ret) continue;
 
-                    const lookup = trie.place_map[ghost_inst.operands.lhs];
+                    const is_arena_suballoc = can_ret_suballoc_from_arena and
+                        isMonotonicSuballocArgPlaceOrVal(body, pool, sym_table, mode, word);
+                    if (!has_ret_prov and !is_arena_suballoc and
+                        !isAllocatorArgPlaceOrVal(body, pool, sym_table, mode, word) and
+                        !isContextArgPlaceOrVal(body, pool, sym_table, mode, word))
+                    {
+                        continue;
+                    }
+                    if (is_arena_suballoc and arg_i < 64) {
+                        minted_arena_arg_mask |= (@as(u64, 1) << @intCast(arg_i));
+                    }
+                    const resolved_arena_opt = if (is_arena_suballoc)
+                        resolveArenaArgPlaceLookup(body, trie, pool, sym_table, mode, word)
+                    else
+                        null;
+                    const eff_pl_id = if (resolved_arena_opt) |ra| ra.place_id else PlaceId.fromInt(ghost_inst.operands.lhs);
+                    const lookup = if (resolved_arena_opt) |ra| ra.lookup else trie.place_map[ghost_inst.operands.lhs];
                     var scratch_bits = detectContextScratchAccess(
                         body,
                         pool,
                         sym_table,
-                        PlaceId.fromInt(ghost_inst.operands.lhs),
+                        eff_pl_id,
                     );
                     if (scratch_bits == 0 and param0_scratch_seed != 0 and last_arg_loc > 0 and
-                        body.places.items[ghost_inst.operands.lhs].base == last_arg_loc and
+                        body.places.items[eff_pl_id.asInt()].base == last_arg_loc and
                         isArenaType(pool, sym_table, body.locals.items[last_arg_loc].type_id))
                     {
                         scratch_bits = param0_scratch_seed;
                     }
-                    const ghost_pl_id = PlaceId.fromInt(ghost_inst.operands.lhs);
-                    const ghost_projs = body.getPlaceProjections(ghost_pl_id);
-                    const ghost_base = body.places.items[ghost_inst.operands.lhs].base;
-                    const is_pointee_reb = (ghost_projs.len > 0 and ghost_projs[0].kind == .deref) or
-                        ((ghost_inst.op == .ghost_access_let or ghost_inst.op == .ghost_access_inout) and
-                            ghost_projs.len == 0 and
-                            ghost_base < local_count and
-                            isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[ghost_base].type_id));
+                    const ghost_projs = body.getPlaceProjections(eff_pl_id);
+                    const ghost_base = body.places.items[eff_pl_id.asInt()].base;
+                    const is_pointee_reb = if (resolved_arena_opt) |ra|
+                        ra.is_pointee_reborrow
+                    else
+                        (ghost_projs.len > 0 and ghost_projs[0].kind == .deref) or
+                            ((ghost_inst.op == .ghost_access_let or ghost_inst.op == .ghost_access_inout) and
+                                ghost_projs.len == 0 and
+                                ghost_base < local_count and
+                                isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[ghost_base].type_id));
                     const lid_idx = try mintOrCoarsenLoan(
                         &loan_list,
                         arena_alloc,
                         lookup,
-                        ghost_inst.op != .ghost_access_let,
+                        is_arena_suballoc or ghost_inst.op != .ghost_access_let,
                         is_pointee_reb,
+                        is_arena_suballoc,
                         scratch_bits,
                         call_site.origin_token,
                     );
@@ -7324,6 +7511,46 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         lookup,
                         ghost_inst.op != .ghost_access_let,
                         fb_pointee_reb,
+                        false,
+                        scratch_bits,
+                        call_site.origin_token,
+                    );
+                    try setLoanBitAlloc(&call_minted_mask[call_idx], lid_idx, loan_list.items.len, arena_alloc);
+                }
+            }
+
+            // Mint `is_arena_suballoc = true` loans for `.let_mode` `&[mut] Arena` / `Deserializer` sub-allocation calls (`SW-051`):
+            if (can_ret_suballoc_from_arena) {
+                for (0..call_site.args_len) |arg_i| {
+                    if (arg_i < 64 and ((minted_arena_arg_mask >> @intCast(arg_i)) & 1) != 0) continue;
+                    const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
+                    const word = body.extra_args.items[call_site.args_start + arg_i];
+                    if (!isMonotonicSuballocArgPlaceOrVal(body, pool, sym_table, mode, word)) continue;
+                    const has_arena_flow = (arg_i == 0) or
+                        (arg_i < 64 and ((ret_mask >> @intCast(arg_i)) & 1) != 0);
+                    if (!has_arena_flow) continue;
+                    const resolved_arena = resolveArenaArgPlaceLookup(
+                        body,
+                        trie,
+                        pool,
+                        sym_table,
+                        mode,
+                        word,
+                    ) orelse continue;
+                    var scratch_bits = detectContextScratchAccess(body, pool, sym_table, resolved_arena.place_id);
+                    if (scratch_bits == 0 and param0_scratch_seed != 0 and last_arg_loc > 0 and
+                        body.places.items[resolved_arena.place_id.asInt()].base == last_arg_loc and
+                        isArenaType(pool, sym_table, body.locals.items[last_arg_loc].type_id))
+                    {
+                        scratch_bits = param0_scratch_seed;
+                    }
+                    const lid_idx = try mintOrCoarsenLoan(
+                        &loan_list,
+                        arena_alloc,
+                        resolved_arena.lookup,
+                        true,
+                        resolved_arena.is_pointee_reborrow,
+                        true,
                         scratch_bits,
                         call_site.origin_token,
                     );
@@ -7555,7 +7782,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     if (!is_by_val_arg_slot and local_prov[place_rec.base].param_mask != 0) {
                                         next_p.param_mask |= local_prov[place_rec.base].param_mask;
                                     }
-                                    if ((inst.op != .place_addr or inst.operands.rhs == 0) and
+                                    if ((inst.op != .place_addr or inst.operands.rhs <= 1) and
                                         !local_prov[place_rec.base].loan_mask.isEmpty())
                                     {
                                         next_p.loan_mask = try next_p.loan_mask.unionAlloc(
@@ -7946,20 +8173,64 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             }
                         }
 
+                        const is_arena_suballoc_flow = !isArenaType(pool, sym_table, call_site.ret_ty) and
+                            isMonotonicSuballocArgPlaceOrVal(body, pool, sym_table, mode, word);
+                        const is_non_alloc_owned_ret_flow = !has_ret_prov and
+                            !isArenaArgPlaceOrVal(body, pool, sym_table, mode, word) and
+                            !isAllocatorArgPlaceOrVal(body, pool, sym_table, mode, word) and
+                            !isContextArgPlaceOrVal(body, pool, sym_table, mode, word);
+                        var flow_arg_p = arg_p;
+                        if (is_arena_suballoc_flow) {
+                            const sub_ra = resolveArenaArgPlaceLookup(body, trie, pool, sym_table, mode, word);
+                            var kept_loans = DenseBitSet.EMPTY;
+                            for (0..arg_p.loan_mask.wordCount()) |lw_i| {
+                                var rem = arg_p.loan_mask.wordAt(lw_i);
+                                while (rem != 0) {
+                                    const l_idx: usize = lw_i * 64 + @ctz(rem);
+                                    rem &= rem - 1;
+                                    if (l_idx >= loan_list.items.len) continue;
+                                    const loan = loan_list.items[l_idx];
+                                    const is_self_carrier_loan = if (sub_ra) |ra|
+                                        (!ra.lookup.id.isNone() and !loan.path_id.isNone() and
+                                            trie.conflict[ra.lookup.id.asInt()].isSet(loan.path_id.asInt()))
+                                    else
+                                        false;
+                                    if (!is_self_carrier_loan) {
+                                        try setLoanBitAlloc(&kept_loans, @intCast(l_idx), loan_count, arena_alloc);
+                                    }
+                                }
+                            }
+                            flow_arg_p.loan_mask = kept_loans;
+                        } else if (is_non_alloc_owned_ret_flow) {
+                            var kept_loans = DenseBitSet.EMPTY;
+                            if (isContextAllocCarrier(pool, sym_table, call_site.ret_ty)) {
+                                for (0..arg_p.loan_mask.wordCount()) |lw_i| {
+                                    var rem = arg_p.loan_mask.wordAt(lw_i);
+                                    while (rem != 0) {
+                                        const l_idx: usize = lw_i * 64 + @ctz(rem);
+                                        rem &= rem - 1;
+                                        if (l_idx < loan_list.items.len and loan_list.items[l_idx].is_arena_suballoc) {
+                                            try setLoanBitAlloc(&kept_loans, @intCast(l_idx), loan_count, arena_alloc);
+                                        }
+                                    }
+                                }
+                            }
+                            flow_arg_p.loan_mask = kept_loans;
+                        }
                         if (arg_i < 64 and ((ret_mask >> @intCast(arg_i)) & 1) != 0 and
                             (has_ret_prov or isContextAllocCarrier(pool, sym_table, call_site.ret_ty)))
                         {
-                            ret_p = try ValueProvenance.merge(ret_p, arg_p, arena_alloc);
+                            ret_p = try ValueProvenance.merge(ret_p, flow_arg_p, arena_alloc);
                         } else if (arg_i == 0 and isArenaArgPlaceOrVal(body, pool, sym_table, mode, word) and
                             (has_ret_prov or isContextAllocCarrier(pool, sym_table, call_site.ret_ty) or
                                 hasRawPtrOrErrorPayload(pool, call_site.ret_ty)))
                         {
-                            ret_p = try ValueProvenance.merge(ret_p, arg_p, arena_alloc);
+                            ret_p = try ValueProvenance.merge(ret_p, flow_arg_p, arena_alloc);
                         } else if (arg_i == 0 and isAllocatorArgPlaceOrVal(body, pool, sym_table, mode, word) and
                             arg_p.max_depth >= DEPTH_FN_FRAME and
                             isContextAllocCarrier(pool, sym_table, call_site.ret_ty))
                         {
-                            ret_p = try ValueProvenance.merge(ret_p, arg_p, arena_alloc);
+                            ret_p = try ValueProvenance.merge(ret_p, flow_arg_p, arena_alloc);
                         } else if (arg_p.scratch_mask != 0 and
                             (has_ret_prov or isContextAllocCarrier(pool, sym_table, call_site.ret_ty)) and
                             !isScratchResetCall(sym_table, call_site))
@@ -9249,7 +9520,9 @@ fn shouldPropagateCarrierOrScopedAllocProv(
     src_prov: ValueProvenance,
 ) bool {
     if (hasProvenanceCarrier(pool, sym_table, val_ty)) return true;
-    if ((src_prov.max_depth < DEPTH_FN_FRAME and src_prov.scratch_mask == 0) or
+    if ((src_prov.max_depth < DEPTH_FN_FRAME and
+        src_prov.scratch_mask == 0 and
+        src_prov.param_mask == 0) or
         !isContextAllocCarrier(pool, sym_table, val_ty))
     {
         return false;
@@ -9868,6 +10141,27 @@ fn isArenaArgPlaceOrVal(
     return false;
 }
 
+/// Returns `true` if call argument `(mode, word)` is a monotonic sub-allocating stream or arena (`Arena`, `FixedBuffer`, `Deserializer`).
+fn isMonotonicSuballocArgPlaceOrVal(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    mode: ParamMode,
+    word: u32,
+) bool {
+    if (mode == .let_mode or mode == .sink_mode) {
+        if (word < body.insts.len) {
+            return isMonotonicSuballocType(pool, sym_table, body.getInst(MirValueId.fromInt(word)).type_id);
+        }
+    } else if (word < body.places.items.len) {
+        const base = body.places.items[word].base;
+        if (base < body.locals.items.len) {
+            return isMonotonicSuballocType(pool, sym_table, body.locals.items[base].type_id);
+        }
+    }
+    return false;
+}
+
 /// Extracts a `u2` constant (`0..3`) if `val_id` is a `MirOp.const_scalar` integer.
 fn extractConstSmallU2(body: *const MirBody, val_id: MirValueId) ?u2 {
     if (val_id.asInt() >= body.insts.len) return null;
@@ -9995,11 +10289,17 @@ fn convergeRecursiveSccSummaries(
                         inst.operands.lhs < body.places.items.len and
                         inst.operands.rhs < body.insts.len)
                     {
+                        const pl_rec = body.places.items[inst.operands.lhs];
+                        const projs = body.getPlaceProjections(PlaceId.fromInt(inst.operands.lhs));
+                        const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
+                        if (projs.len == 1 and has_leading_deref and pl_rec.base < body.locals.items.len and
+                            pl_rec.base < horizon.local_prov.len and
+                            isArenaType(pool, sym_table, body.locals.items[pl_rec.base].type_id))
+                        {
+                            next_glob_esc |= (@as(u32, horizon.local_prov[pl_rec.base].param_mask) << 24);
+                        }
                         const rhs_ty = body.getInst(MirValueId.fromInt(inst.operands.rhs)).type_id;
                         if (hasProvenanceCarrier(pool, sym_table, rhs_ty)) {
-                            const pl_rec = body.places.items[inst.operands.lhs];
-                            const projs = body.getPlaceProjections(PlaceId.fromInt(inst.operands.lhs));
-                            const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
                             var dst_mask: u8 = 0;
                             if (has_leading_deref and pl_rec.base < horizon.local_prov.len) {
                                 dst_mask = horizon.local_prov[pl_rec.base].param_mask;
@@ -10038,6 +10338,10 @@ fn convergeRecursiveSccSummaries(
                     }
                     if (hasProvenanceCarrier(pool, sym_table, body.ret_ty)) {
                         next_ret_mask |= @as(u64, ret_p.param_mask);
+                    } else if (ret_p.max_depth <= DEPTH_CALLER_ARENA and
+                        isContextAllocCarrier(pool, sym_table, body.ret_ty))
+                    {
+                        next_ret_mask |= @as(u64, ret_p.param_mask);
                     }
                 } else if (term.kind == .call and term.cond_or_val < body.calls.items.len) {
                     const call_site = body.calls.items[term.cond_or_val];
@@ -10049,6 +10353,31 @@ fn convergeRecursiveSccSummaries(
                         sym_to_slot,
                         config,
                     );
+                    const rewind_arg_mask = computeCallSiteArenaRewindArgMask(
+                        body,
+                        pool,
+                        sym_table,
+                        call_site,
+                        callee_opt,
+                    );
+                    if (rewind_arg_mask != 0) {
+                        for (0..@min(@as(usize, call_site.args_len), 8)) |arg_i| {
+                            if (((rewind_arg_mask >> @intCast(arg_i)) & 1) == 0) continue;
+                            const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
+                            const word = body.extra_args.items[call_site.args_start + arg_i];
+                            const caller_pm: u8 = if (mode == .let_mode or mode == .sink_mode)
+                                (if (word < horizon.val_prov.len) horizon.val_prov[word].param_mask else 0)
+                            else if (word < body.places.items.len and body.places.items[word].base < horizon.local_prov.len)
+                                horizon.local_prov[body.places.items[word].base].param_mask
+                            else
+                                0;
+                            const is_local_cp_restore = arg_i == 0 and
+                                isFrameLocalCheckpointRestoreCall(body, &trie, pool, sym_table, call_site);
+                            if (!is_local_cp_restore) {
+                                next_glob_esc |= (@as(u32, caller_pm) << 24);
+                            }
+                        }
+                    }
                     if (callee_opt) |csum| {
                         next_alloc_slots |= csum.contractsScratch().ctx_alloc_slot_mask;
                     } else if (hasCallCtxAllocEffect(call_site, null, sym_table)) {
@@ -10199,10 +10528,11 @@ fn accumulateCallFlowAndGlobalEscape(
         }
     }.run;
 
-    if (callee_sum.global_escape_mask != 0) {
-        const lim = @min(@as(usize, call_site.args_len), 32);
+    const callee_glob_esc = callee_sum.global_escape_mask & FnRegionSummary.GLOBAL_ESCAPE_PARAM_BITS;
+    if (callee_glob_esc != 0) {
+        const lim = @min(@as(usize, call_site.args_len), 24);
         for (0..lim) |arg_i| {
-            if (((callee_sum.global_escape_mask >> @intCast(arg_i)) & 1) == 0) continue;
+            if (((callee_glob_esc >> @intCast(arg_i)) & 1) == 0) continue;
             const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
             const word = body.extra_args.items[call_site.args_start + arg_i];
             glob_esc_out.* |= @as(u32, extractArgParamMask(body, horizon, mode, word));
@@ -12712,6 +13042,291 @@ fn computeBlockStepHorizons(
     }
 }
 
+/// Returns `true` when `val_raw` traces exclusively to `checkpoint()` calls on `arena_base_loc` inside `body`.
+fn isSameArenaFrameCheckpointValue(
+    body: *const MirBody,
+    trie: *const MovePathTrie,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    arena_base_loc: u32,
+    val_raw: u32,
+    depth: u8,
+) bool {
+    if (depth > 8 or val_raw >= body.insts.len) return false;
+    const inst = body.getInst(MirValueId.fromInt(val_raw));
+    switch (inst.op) {
+        .copy_val => return isSameArenaFrameCheckpointValue(
+            body,
+            trie,
+            pool,
+            sym_table,
+            arena_base_loc,
+            inst.operands.lhs,
+            depth + 1,
+        ),
+        .place_load => {
+            if (inst.operands.lhs >= body.places.items.len) return false;
+            const pl = body.places.items[inst.operands.lhs];
+            if (pl.proj_len != 0 or pl.base >= body.locals.items.len) return false;
+            if (body.locals.items[pl.base].flags().is_arg) return false;
+
+            for (body.calls.items) |cs| {
+                for (0..cs.args_len) |ai| {
+                    const amode = body.call_arg_modes.items[cs.modes_start + ai];
+                    const aword = body.extra_args.items[cs.args_start + ai];
+                    if ((amode == .inout_mode or amode == .set_mode) and aword < body.places.items.len and
+                        body.places.items[aword].base == pl.base)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            var store_count: u32 = 0;
+            for (0..body.insts.len) |scan_i| {
+                const scan_inst = body.getInst(MirValueId.fromInt(@intCast(scan_i)));
+                if (scan_inst.op == .place_addr and scan_inst.operands.lhs < body.places.items.len and
+                    body.places.items[scan_inst.operands.lhs].base == pl.base)
+                {
+                    const addr_ty = pool.unwrapUnderlyingType(scan_inst.type_id);
+                    if (addr_ty.isError() or pool.getNode(addr_ty).tag != .ref_ty) return false;
+                } else if (scan_inst.op == .intrinsic_op and
+                    @as(MirIntrinsicKind, @fromBackingInt(scan_inst.aux_u16)) == .place_replace and
+                    scan_inst.operands.lhs < body.places.items.len and
+                    body.places.items[scan_inst.operands.lhs].base == pl.base)
+                {
+                    return false;
+                } else if (scan_inst.op == .place_store and scan_inst.operands.lhs < body.places.items.len) {
+                    const st_pl = body.places.items[scan_inst.operands.lhs];
+                    if (st_pl.base != pl.base) continue;
+                    if (st_pl.proj_len != 0) return false;
+                    store_count += 1;
+                    if (!isSameArenaFrameCheckpointValue(
+                        body,
+                        trie,
+                        pool,
+                        sym_table,
+                        arena_base_loc,
+                        scan_inst.operands.rhs,
+                        depth + 1,
+                    )) {
+                        return false;
+                    }
+                }
+            }
+            return store_count > 0;
+        },
+        .block_param => {
+            const owner_bb = MirBlockId.fromInt(inst.operands.lhs);
+            if (owner_bb.asInt() >= body.blocks.items.len) return false;
+            const preds = body.getPredEdges(owner_bb);
+            if (preds.len == 0) return false;
+            for (preds) |peid| {
+                const edge = body.extra_edges.items[peid.asInt()];
+                if (edge.src_bb.asInt() >= body.blocks.items.len) return false;
+                const src_term = body.blocks.items[edge.src_bb.asInt()].terminator;
+                if (src_term.kind == .call and src_term.cond_or_val < body.calls.items.len and inst.operands.rhs == 0) {
+                    const cs = body.calls.items[src_term.cond_or_val];
+                    const is_direct_cp = (!cs.direct_symbol.isNone() or !cs.direct_def_id.isNone()) and
+                        cs.args_len == 1 and
+                        std.mem.eql(u8, lookupCallSiteMethodName(sym_table, cs), "checkpoint");
+                    if (!is_direct_cp) return false;
+                    const cp_ra = resolveArenaArgPlaceLookup(
+                        body,
+                        trie,
+                        pool,
+                        sym_table,
+                        body.call_arg_modes.items[cs.modes_start],
+                        body.extra_args.items[cs.args_start],
+                    ) orelse return false;
+                    if (cp_ra.place_id.asInt() >= body.places.items.len or
+                        body.places.items[cp_ra.place_id.asInt()].base != arena_base_loc)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if (inst.operands.rhs >= edge.args_len) return false;
+                const edge_val = body.extra_args.items[edge.args_start + inst.operands.rhs];
+                if (!isSameArenaFrameCheckpointValue(
+                    body,
+                    trie,
+                    pool,
+                    sym_table,
+                    arena_base_loc,
+                    edge_val,
+                    depth + 1,
+                )) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Returns `true` when `call_site` is `arena.restore(cp)` restoring a checkpoint `cp` taken on `arena` inside `body`.
+fn isFrameLocalCheckpointRestoreCall(
+    body: *const MirBody,
+    trie: *const MovePathTrie,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    call_site: mir.MirCallSite,
+) bool {
+    if (call_site.args_len != 2) return false;
+    if (call_site.direct_symbol.isNone() and call_site.direct_def_id.isNone()) return false;
+    if (!std.mem.eql(u8, lookupCallSiteMethodName(sym_table, call_site), "restore")) return false;
+    if (body.call_arg_modes.items[call_site.modes_start + 1] != .let_mode) return false;
+
+    const ra = resolveArenaArgPlaceLookup(
+        body,
+        trie,
+        pool,
+        sym_table,
+        body.call_arg_modes.items[call_site.modes_start],
+        body.extra_args.items[call_site.args_start],
+    ) orelse return false;
+    if (ra.place_id.asInt() >= body.places.items.len) return false;
+    const arena_base_loc = body.places.items[ra.place_id.asInt()].base;
+    if (arena_base_loc >= body.locals.items.len) return false;
+    const is_arg_slot = body.locals.items[arena_base_loc].flags().is_arg;
+    const max_root_stores: usize = if (is_arg_slot) 0 else 1;
+    var root_store_count: usize = 0;
+    for (0..body.insts.len) |scan_i| {
+        const scan_inst = body.getInst(MirValueId.fromInt(@intCast(scan_i)));
+        switch (scan_inst.op) {
+            .place_store => {
+                if (scan_inst.operands.lhs < body.places.items.len) {
+                    const st_pl = body.places.items[scan_inst.operands.lhs];
+                    if (st_pl.base == arena_base_loc and st_pl.proj_len == 0) {
+                        root_store_count += 1;
+                        if (root_store_count > max_root_stores) return false;
+                    }
+                }
+            },
+            .place_addr => {
+                if (scan_inst.operands.lhs < body.places.items.len and scan_inst.operands.rhs != 0) {
+                    const addr_pl = body.places.items[scan_inst.operands.lhs];
+                    const addr_ty = pool.unwrapUnderlyingType(scan_inst.type_id);
+                    if (addr_pl.base == arena_base_loc and addr_pl.proj_len == 0 and
+                        (addr_ty.isError() or pool.getTag(addr_ty) != .ref_ty))
+                    {
+                        const loc_ty = pool.unwrapUnderlyingType(body.locals.items[arena_base_loc].type_id);
+                        if (!loc_ty.isError() and
+                            (pool.getTag(loc_ty) == .mut_ref_ty or pool.getTag(loc_ty) == .ref_ty))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            },
+            .intrinsic_op => {
+                const ikind: mir.MirIntrinsicKind = @fromBackingInt(@intCast(@as(u8, @truncate(scan_inst.operands.lhs))));
+                if (ikind == .place_replace and scan_inst.operands.rhs < body.extra_args.items.len) {
+                    const dst_pl_idx = body.extra_args.items[scan_inst.operands.rhs];
+                    if (dst_pl_idx < body.places.items.len) {
+                        const dst_pl = body.places.items[dst_pl_idx];
+                        if (dst_pl.base == arena_base_loc and dst_pl.proj_len == 0) return false;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    const loc_ty = pool.unwrapUnderlyingType(body.locals.items[arena_base_loc].type_id);
+    const is_ref_local = !loc_ty.isError() and (pool.getTag(loc_ty) == .mut_ref_ty or pool.getTag(loc_ty) == .ref_ty);
+    if (is_ref_local) {
+        for (body.calls.items) |cs| {
+            for (0..cs.args_len) |ai| {
+                const amode = body.call_arg_modes.items[cs.modes_start + ai];
+                if (amode != .inout_mode and amode != .set_mode) continue;
+                const aword = body.extra_args.items[cs.args_start + ai];
+                if (aword < body.places.items.len) {
+                    const apl = body.places.items[aword];
+                    if (apl.base == arena_base_loc and apl.proj_len == 0) return false;
+                }
+            }
+        }
+    }
+    return isSameArenaFrameCheckpointValue(
+        body,
+        trie,
+        pool,
+        sym_table,
+        arena_base_loc,
+        body.extra_args.items[call_site.args_start + 1],
+        0,
+    );
+}
+
+/// Computes the 8-bit mask of `Arena` / `FixedBuffer` arguments (`0..7`) that `call_site` may rewind or invalidate.
+fn computeCallSiteArenaRewindArgMask(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    call_site: mir.MirCallSite,
+    callee_opt: ?FnRegionSummary,
+) u8 {
+    if (call_site.args_len == 0) return 0;
+    const is_direct = !call_site.direct_symbol.isNone() or !call_site.direct_def_id.isNone();
+    const method_name = if (is_direct) lookupCallSiteMethodName(sym_table, call_site) else "";
+    const is_direct_rewind_method = is_direct and ARENA_REWIND_METHOD_MAP.has(method_name);
+    const callee_rewind_mask: u8 = if (callee_opt) |csum| csum.arenaRewindParamMask() else 0;
+    if (is_direct and !is_direct_rewind_method and callee_rewind_mask == 0) return 0;
+
+    var out_mask: u8 = 0;
+    const lim = @min(@as(usize, call_site.args_len), 8);
+    for (0..lim) |arg_i| {
+        const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
+        const word = body.extra_args.items[call_site.args_start + arg_i];
+        if (!isArenaArgPlaceOrVal(body, pool, sym_table, mode, word)) continue;
+
+        if (is_direct_rewind_method and arg_i == 0) {
+            out_mask |= (@as(u8, 1) << @intCast(arg_i));
+        } else if (((callee_rewind_mask >> @intCast(arg_i)) & 1) != 0) {
+            out_mask |= (@as(u8, 1) << @intCast(arg_i));
+        } else if (!is_direct) {
+            const is_mut_arena_arg = switch (mode) {
+                .inout_mode, .set_mode, .sink_mode => true,
+                .let_mode => blk: {
+                    if (word >= body.insts.len) break :blk false;
+                    const arg_ty = pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(word)).type_id);
+                    break :blk !arg_ty.isError() and
+                        (pool.getNode(arg_ty).tag == .mut_ref_ty or isOwnedArenaType(pool, sym_table, arg_ty));
+                },
+            };
+            if (is_mut_arena_arg) {
+                out_mask |= (@as(u8, 1) << @intCast(arg_i));
+            }
+        }
+    }
+    return out_mask;
+}
+
+/// Returns `true` when `base_loc` is a named `with [mut] name := …` binding finalized by a synthesized `close_scoped` / `close` defer.
+fn isWithScopedAutoFinalizedLocal(
+    body: *const MirBody,
+    sym_table: *const SymbolTable,
+    base_loc: u32,
+) bool {
+    if (base_loc == 0 or base_loc >= body.locals.items.len) return false;
+    const loc = body.locals.items[base_loc];
+    if (loc.flags().is_arg or loc.flags().is_synthetic_temp or loc.origin_token.isNone()) return false;
+
+    for (body.calls.items) |cs| {
+        if (cs.origin_token != loc.origin_token or cs.args_len == 0) continue;
+        const mname = lookupCallSiteMethodName(sym_table, cs);
+        if (!std.mem.eql(u8, mname, "close_scoped") and !std.mem.eql(u8, mname, "close")) continue;
+        const mode0 = body.call_arg_modes.items[cs.modes_start];
+        const word0 = body.extra_args.items[cs.args_start];
+        if (extractArgBaseLocal(body, mode0, word0)) |arg_base| {
+            if (arg_base == base_loc) return true;
+        }
+    }
+    return false;
+}
+
 /// Checks whether accessing `access_path` (`is_mut_or_move`) violates any live NLL `LoanId` or Ghost bracket (`E0305`/`E0309`).
 fn findExclusivityConflict(
     trie: *const MovePathTrie,
@@ -12724,6 +13339,7 @@ fn findExclusivityConflict(
     is_delegating_scratch_to_d04: bool,
     is_new_nursery_borrow: bool,
     is_nursery_only: bool,
+    allow_monotonic_arena_suballoc: bool,
     rhs_reborrow_loans: DenseBitSet,
 ) ?struct {
     open_tok: TokenIndex,
@@ -12744,6 +13360,9 @@ fn findExclusivityConflict(
             if (l_idx >= horizon.loans.len) continue;
             if (is_nursery_only and !horizon.nursery_loan_mask.isSet(l_idx)) continue;
             const loan = horizon.loans[l_idx];
+            if (allow_monotonic_arena_suballoc and loan.is_arena_suballoc and !horizon.nursery_loan_mask.isSet(l_idx)) {
+                continue;
+            }
             if (loan.is_pointee_reborrow and !loan.is_overflow_wildcard and rhs_reborrow_loans.isSet(l_idx)) continue;
             if (is_delegating_scratch_to_d04 and loan.scratch_slot_mask != 0) continue;
             const is_nursery = is_new_nursery_borrow or horizon.nursery_loan_mask.isSet(l_idx);
@@ -14200,7 +14819,8 @@ fn runPass2TypestateNllAndDrops(
                         // [a] Check inner-region borrow escaping past `ghost_storage_deinit(lid)` (`E0306`):
                         const deinit_term = body.blocks.items[bb_idx].terminator;
                         const has_ret_prov_carrier = deinit_term.kind == .ret and
-                            hasProvenanceCarrier(pool, sym_table, body.ret_ty);
+                            (hasProvenanceCarrier(pool, sym_table, body.ret_ty) or
+                                isContextAllocCarrier(pool, sym_table, body.ret_ty));
                         var bit_cursor: usize = 0;
                         while (loans_before[pos].nextSetBit(bit_cursor)) |l_idx| : (bit_cursor = l_idx + 1) {
                             if (l_idx >= horizon.loans.len) break;
@@ -14474,6 +15094,7 @@ fn runPass2TypestateNllAndDrops(
                                     eff_config,
                                     inst_span,
                                 );
+                                const is_with_auto = isWithScopedAutoFinalizedLocal(body, sym_table, base_loc);
                                 try emitSastDiag(
                                     eff_config.diagnostic_sink,
                                     .e0302_use_after_move,
@@ -14483,7 +15104,10 @@ fn runPass2TypestateNllAndDrops(
                                     "value used here after ownership was moved",
                                     errdefer_sec,
                                     null,
-                                    "re-initialize the binding before reading it, or borrow with `&` instead of moving",
+                                    if (is_with_auto)
+                                        WITH_AUTO_FINALIZE_HELP_NOTE
+                                    else
+                                        "re-initialize the binding before reading it, or borrow with `&` instead of moving",
                                 );
                             } else if (!has_leading_deref and work_state.maybe_uninit.isSet(m_idx) and
                                 !body.locals.items[base_loc].flags().is_synthetic_temp)
@@ -14508,10 +15132,7 @@ fn runPass2TypestateNllAndDrops(
                         const is_slice_ref_deref = has_leading_deref and !m_flags.is_deref_raw_ptr and
                             base_loc < local_count and
                             isSafeMutSliceRefBase(pool, body.locals.items[base_loc].type_id);
-                        const is_arena_addr_deref = has_leading_deref and base_loc < local_count and
-                            isArenaType(pool, sym_table, body.locals.items[base_loc].type_id);
-                        const can_check_deref = has_leading_deref and is_safe_mut_deref and
-                            (!is_arena_addr_deref or !horizon.nursery_loan_mask.isEmpty());
+                        const can_check_deref = has_leading_deref and is_safe_mut_deref;
                         const is_carrier_base = base_loc < horizon.local_prov.len and
                             (has_leading_deref or
                                 (projs.len == 0 and base_loc < local_count and
@@ -14556,7 +15177,8 @@ fn runPass2TypestateNllAndDrops(
                                 is_mut_addr,
                                 is_scratch_access,
                                 is_new_nursery,
-                                has_leading_deref and !is_slice_ref_deref and (!is_safe_mut_deref or is_arena_addr_deref),
+                                has_leading_deref and !is_slice_ref_deref and !is_safe_mut_deref,
+                                true,
                                 DenseBitSet.EMPTY,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
@@ -14631,6 +15253,11 @@ fn runPass2TypestateNllAndDrops(
                                 eff_config,
                                 inst_span,
                             );
+                            const is_with_auto = isWithScopedAutoFinalizedLocal(
+                                body,
+                                sym_table,
+                                trie.nodes[m_idx].base_local,
+                            );
                             try emitSastDiag(
                                 eff_config.diagnostic_sink,
                                 .e0313_double_free_or_close,
@@ -14640,7 +15267,10 @@ fn runPass2TypestateNllAndDrops(
                                 "`@linear` resource consumed a second time here",
                                 errdefer_sec,
                                 null,
-                                "remove the duplicate consumption (check active `defer` / `errdefer` cleanups)",
+                                if (is_with_auto)
+                                    WITH_AUTO_FINALIZE_HELP_NOTE
+                                else
+                                    "remove the duplicate consumption (check active `defer` / `errdefer` cleanups)",
                             );
                         }
 
@@ -14719,6 +15349,7 @@ fn runPass2TypestateNllAndDrops(
                                     false,
                                     false,
                                     has_leading_deref and !is_slice_move_deref and !is_safe_mut_move_deref,
+                                    false,
                                     DenseBitSet.EMPTY,
                                 )) |conf| {
                                     has_reported_path_diag[m_idx] = true;
@@ -14754,6 +15385,9 @@ fn runPass2TypestateNllAndDrops(
                             body.locals.items[base].mode() == .sink_mode and !node_fl.is_copy)
                         {
                             summary.consumed_param_mask |= (@as(u32, 1) << @intCast(base - 1));
+                            if (base - 1 < 8 and isArenaType(pool, sym_table, body.locals.items[base].type_id)) {
+                                summary.mergeArenaRewindParamMask(@as(u8, 1) << @intCast(base - 1));
+                            }
                         }
 
                         if (!node_fl.is_copy and !is_linear_unpack_elem) {
@@ -14848,6 +15482,7 @@ fn runPass2TypestateNllAndDrops(
                                     eff_config,
                                     inst_span,
                                 );
+                                const is_with_auto = isWithScopedAutoFinalizedLocal(body, sym_table, base_loc);
                                 try emitSastDiag(
                                     eff_config.diagnostic_sink,
                                     .e0302_use_after_move,
@@ -14857,7 +15492,10 @@ fn runPass2TypestateNllAndDrops(
                                     "borrow of moved value occurs here",
                                     errdefer_sec,
                                     null,
-                                    "re-initialize the binding before borrowing it again",
+                                    if (is_with_auto)
+                                        WITH_AUTO_FINALIZE_HELP_NOTE
+                                    else
+                                        "re-initialize the binding before borrowing it again",
                                 );
                             }
                         }
@@ -14865,10 +15503,7 @@ fn runPass2TypestateNllAndDrops(
                         const is_slice_ghost_deref = has_leading_deref and !trie.nodes[m_idx].flags().is_deref_raw_ptr and
                             base_loc < local_count and
                             isSafeMutSliceRefBase(pool, body.locals.items[base_loc].type_id);
-                        const is_arena_ghost_deref = has_leading_deref and base_loc < local_count and
-                            isArenaType(pool, sym_table, body.locals.items[base_loc].type_id);
-                        const can_check_ghost_deref = has_leading_deref and is_safe_mut_deref and
-                            (!is_arena_ghost_deref or !horizon.nursery_loan_mask.isEmpty());
+                        const can_check_ghost_deref = has_leading_deref and is_safe_mut_deref;
                         const is_ghost_carrier_base = base_loc < horizon.local_prov.len and
                             (has_leading_deref or
                                 (projs.len == 0 and base_loc < local_count and
@@ -14912,7 +15547,8 @@ fn runPass2TypestateNllAndDrops(
                                 is_mut_open,
                                 true,
                                 false,
-                                has_leading_deref and !is_slice_ghost_deref and (!is_safe_mut_deref or is_arena_ghost_deref),
+                                has_leading_deref and !is_slice_ghost_deref and !is_safe_mut_deref,
+                                true,
                                 ghost_rhs_reborrow_loans,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
@@ -15030,6 +15666,7 @@ fn runPass2TypestateNllAndDrops(
                                 false,
                                 false,
                                 has_leading_deref and !is_slice_store_deref and !is_safe_mut_deref,
+                                false,
                                 rhs_reborrow_loans,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
@@ -15194,6 +15831,12 @@ fn runPass2TypestateNllAndDrops(
                             }
                         }
 
+                        if (projs.len == 1 and has_leading_deref and pl_rec.base < local_count and
+                            pl_rec.base < horizon.local_prov.len and
+                            isArenaType(pool, sym_table, body.locals.items[pl_rec.base].type_id))
+                        {
+                            summary.mergeArenaRewindParamMask(horizon.local_prov[pl_rec.base].param_mask);
+                        }
                         applyPathWriteToState(trie, lookup, &work_state);
                         if (pl_rec.proj_len == 0 and pl_rec.base < work_state.local_raw_ptr.len and
                             inst.operands.rhs < horizon.val_prov.len)
@@ -15352,6 +15995,7 @@ fn runPass2TypestateNllAndDrops(
                                 false,
                                 false,
                                 has_leading_deref and !is_slice_rep_deref and !is_safe_mut_deref,
+                                false,
                                 DenseBitSet.EMPTY,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
@@ -15444,6 +16088,12 @@ fn runPass2TypestateNllAndDrops(
                         }
 
                         // [d] Leave `dst_place` initialized with `new_val` without dropping the moved-out old value:
+                        if (projs.len == 1 and has_leading_deref and pl_rec.base < local_count and
+                            pl_rec.base < horizon.local_prov.len and
+                            isArenaType(pool, sym_table, body.locals.items[pl_rec.base].type_id))
+                        {
+                            summary.mergeArenaRewindParamMask(horizon.local_prov[pl_rec.base].param_mask);
+                        }
                         applyPathWriteToState(trie, lookup, &work_state);
 
                         // [e] Guard against unused raw-MIR `@linear` SSA return value (`E0304`):
@@ -15549,6 +16199,7 @@ fn runPass2TypestateNllAndDrops(
                                         is_scratch_access,
                                         is_new_nursery,
                                         has_leading_deref and !is_slice_sub_deref and !is_safe_mut_sub_deref,
+                                        true,
                                         DenseBitSet.EMPTY,
                                     )) |conf| {
                                         has_reported_path_diag[m_idx] = true;
@@ -15602,6 +16253,12 @@ fn runPass2TypestateNllAndDrops(
                         ikind == .atomic_rmw_add or
                         ikind == .atomic_rmw_sub or
                         ikind == .atomic_rmw_xchg or
+                        ikind == .atomic_rmw_and or
+                        ikind == .atomic_rmw_nand or
+                        ikind == .atomic_rmw_or or
+                        ikind == .atomic_rmw_xor or
+                        ikind == .atomic_rmw_min or
+                        ikind == .atomic_rmw_max or
                         ikind == .atomic_cmpxchg)
                     {
                         if (inst.operands.rhs > 0 and inst.operands.lhs < body.extra_args.items.len) {
@@ -15687,37 +16344,38 @@ fn runPass2TypestateNllAndDrops(
                         "return an owned value (`Vec`, `String`) or accept a caller `&mut Arena` parameter",
                     );
                 }
-            } else if (ret_prov.max_depth >= DEPTH_FN_FRAME and
-                isContextAllocCarrier(pool, sym_table, body.ret_ty) and
-                !has_reported_path_diag[0])
-            {
-                has_reported_path_diag[0] = true;
-                outcome.emitted_error_count += 1;
-                const sec_origin: ?LabeledSpan = if (!ret_prov.origin_local.isNone() and
-                    ret_prov.origin_local.asInt() < local_count)
-                    .{
-                        .span = resolveTokenSpan(
-                            body.file_id,
-                            body.locals.items[ret_prov.origin_local.asInt()].origin_token,
-                            eff_config,
-                            ret_span,
-                        ),
-                        .label = "scoped `with context` allocator originates here",
-                        .style = .secondary,
-                    }
-                else
-                    null;
-                try emitSastDiag(
-                    eff_config.diagnostic_sink,
-                    .e0306_region_escape_violation,
-                    .err,
-                    ret_span,
-                    "cannot return heap-allocated value tied to a scoped `with context` allocator",
-                    "scoped `with context` allocation escapes function frame on `return` here",
-                    sec_origin,
-                    null,
-                    "allocate in the caller's `context.allocator` outside `with`, or consume the value inside `with`",
-                );
+            } else if (isContextAllocCarrier(pool, sym_table, body.ret_ty)) {
+                if (ret_prov.max_depth <= DEPTH_CALLER_ARENA) {
+                    summary.ret_provenance_mask |= @as(u64, ret_prov.param_mask);
+                } else if (!has_reported_path_diag[0]) {
+                    has_reported_path_diag[0] = true;
+                    outcome.emitted_error_count += 1;
+                    const sec_origin: ?LabeledSpan = if (!ret_prov.origin_local.isNone() and
+                        ret_prov.origin_local.asInt() < local_count)
+                        .{
+                            .span = resolveTokenSpan(
+                                body.file_id,
+                                body.locals.items[ret_prov.origin_local.asInt()].origin_token,
+                                eff_config,
+                                ret_span,
+                            ),
+                            .label = "scoped `with context` allocator originates here",
+                            .style = .secondary,
+                        }
+                    else
+                        null;
+                    try emitSastDiag(
+                        eff_config.diagnostic_sink,
+                        .e0306_region_escape_violation,
+                        .err,
+                        ret_span,
+                        "cannot return heap-allocated value tied to a scoped `with context` allocator",
+                        "scoped `with context` allocation escapes function frame on `return` here",
+                        sec_origin,
+                        null,
+                        "allocate in the caller's `context.allocator` outside `with`, or consume the value inside `with`",
+                    );
+                }
             }
 
             // [b] Check formal parameters (`&mut` re-init, `&out` normal-return init / `.Err` drops, `own` `@linear` & `AutoDrop`):
@@ -16067,7 +16725,9 @@ fn runPass2TypestateNllAndDrops(
                 }
             }
 
-            if (has_escaped_with_scratch_ret or (call_rewind_mask & (active_term_scratch | arg_live_scratch)) != 0) {
+            const did_emit_e0328 = has_escaped_with_scratch_ret or
+                (call_rewind_mask & (active_term_scratch | arg_live_scratch)) != 0;
+            if (did_emit_e0328) {
                 outcome.emitted_error_count += 1;
                 var open_tok: TokenIndex = .none;
                 for (0..horizon.loans.len) |loan_i| {
@@ -16103,6 +16763,121 @@ fn runPass2TypestateNllAndDrops(
                     null,
                     "pass the active scratch arena to `ctx.scratch_scope(…)` so the callee uses complement slot `1 - i`",
                 );
+            }
+
+            // [b.2] `Arena` / `FixedBuffer` rewind/invalidation conflict against live sub-allocations (`E0305`):
+            const arena_rewind_args = computeCallSiteArenaRewindArgMask(
+                body,
+                pool,
+                sym_table,
+                call_site,
+                callee_opt,
+            );
+            if (arena_rewind_args != 0) {
+                for (0..@min(@as(usize, call_site.args_len), 8)) |arg_i| {
+                    if (((arena_rewind_args >> @intCast(arg_i)) & 1) == 0) continue;
+                    const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
+                    const word = body.extra_args.items[call_site.args_start + arg_i];
+                    const caller_pm: u8 = if (mode == .let_mode or mode == .sink_mode)
+                        (if (word < horizon.val_prov.len) horizon.val_prov[word].param_mask else 0)
+                    else if (word < body.places.items.len and body.places.items[word].base < horizon.local_prov.len)
+                        horizon.local_prov[body.places.items[word].base].param_mask
+                    else
+                        0;
+                    const is_local_cp_restore = arg_i == 0 and
+                        isFrameLocalCheckpointRestoreCall(body, trie, pool, sym_table, call_site);
+                    if (!is_local_cp_restore) {
+                        summary.mergeArenaRewindParamMask(caller_pm);
+                    }
+
+                    var candidate_paths: [2]MovePathId = .{ .none, .none };
+                    const resolved_ra = resolveArenaArgPlaceLookup(body, trie, pool, sym_table, mode, word);
+                    if (resolved_ra) |ra| {
+                        candidate_paths[0] = ra.lookup.id;
+                    }
+                    if (did_emit_e0328) {
+                        const arg_scratch_bits: u2 = if (resolved_ra) |ra|
+                            detectContextScratchAccess(body, pool, sym_table, ra.place_id)
+                        else if (mode != .let_mode and mode != .sink_mode and word < body.places.items.len)
+                            detectContextScratchAccess(body, pool, sym_table, PlaceId.fromInt(word))
+                        else
+                            0;
+                        if (arg_scratch_bits != 0) continue;
+                    }
+                    const arg_orig_lid: LocalId = if (mode == .let_mode or mode == .sink_mode)
+                        (if (word < horizon.val_prov.len) horizon.val_prov[word].origin_local else .none)
+                    else if (word < body.places.items.len and body.places.items[word].base < horizon.local_prov.len)
+                        horizon.local_prov[body.places.items[word].base].origin_local
+                    else
+                        .none;
+                    if (!arg_orig_lid.isNone() and arg_orig_lid.asInt() < trie.direct_local_limit) {
+                        const orig_mp = MovePathId.fromInt(arg_orig_lid.asInt());
+                        if (orig_mp != candidate_paths[0]) candidate_paths[1] = orig_mp;
+                    }
+
+                    var matched_loan_opt: ?TrackedLoan = null;
+                    var is_nursery_hit = false;
+                    const words_n = term_loans.wordCount();
+                    rewind_scan: for (candidate_paths) |cand_path| {
+                        if (cand_path.isNone()) continue;
+                        const conflict_set = trie.conflict[cand_path.asInt()];
+                        for (0..words_n) |word_i| {
+                            var rem = term_loans.wordAt(word_i);
+                            while (rem != 0) {
+                                const l_idx: usize = word_i * 64 + @ctz(rem);
+                                rem &= rem - 1;
+                                if (l_idx >= horizon.loans.len) continue;
+                                const loan = horizon.loans[l_idx];
+                                if (!loan.is_overflow_wildcard) {
+                                    if (loan.path_id.isNone() or !conflict_set.isSet(loan.path_id.asInt())) continue;
+                                }
+                                matched_loan_opt = loan;
+                                is_nursery_hit = horizon.nursery_loan_mask.isSet(l_idx);
+                                break :rewind_scan;
+                            }
+                        }
+                    }
+
+                    if (matched_loan_opt) |hit_loan| {
+                        const diag_idx: usize = if (!candidate_paths[0].isNone())
+                            candidate_paths[0].asInt()
+                        else if (!candidate_paths[1].isNone())
+                            candidate_paths[1].asInt()
+                        else
+                            0;
+                        if (diag_idx < has_reported_path_diag.len and !has_reported_path_diag[diag_idx]) {
+                            has_reported_path_diag[diag_idx] = true;
+                            outcome.emitted_error_count += 1;
+                            const open_sp = if (!hit_loan.open_token.isNone())
+                                resolveTokenSpan(body.file_id, hit_loan.open_token, eff_config, call_span)
+                            else
+                                call_span;
+                            const sec_use: ?LabeledSpan = if (!hit_loan.last_use_token.isNone()) .{
+                                .span = resolveTokenSpan(body.file_id, hit_loan.last_use_token, eff_config, call_span),
+                                .label = "borrowed allocation remains live until used here",
+                                .style = .secondary,
+                            } else null;
+                            try emitSastDiag(
+                                eff_config.diagnostic_sink,
+                                if (is_nursery_hit)
+                                    .e0309_concurrent_exclusivity_or_escape
+                                else
+                                    .e0305_exclusivity_violation,
+                                .err,
+                                call_span,
+                                "cannot reset, restore, or invalidate `Arena` while borrowed allocations remain live",
+                                "arena rewind or invalidation occurs here",
+                                .{
+                                    .span = open_sp,
+                                    .label = "active borrow or arena allocation opened here",
+                                    .style = .secondary,
+                                },
+                                sec_use,
+                                "finish all uses of slices and views allocated from this arena before rewinding or releasing it",
+                            );
+                        }
+                    }
+                }
             }
 
             // [c] Callee `param_flow_matrix` & `global_escape_mask` region escape checks (`E0306`):
@@ -17241,10 +18016,11 @@ fn verifyCalleeRegionFlowEscape(
         }
     }.run;
 
-    if (csum.global_escape_mask != 0) {
-        const lim = @min(@as(usize, call_site.args_len), 32);
+    const csum_glob_esc = csum.global_escape_mask & FnRegionSummary.GLOBAL_ESCAPE_PARAM_BITS;
+    if (csum_glob_esc != 0) {
+        const lim = @min(@as(usize, call_site.args_len), 24);
         for (0..lim) |arg_i| {
-            if (((csum.global_escape_mask >> @intCast(arg_i)) & 1) == 0) continue;
+            if (((csum_glob_esc >> @intCast(arg_i)) & 1) == 0) continue;
             const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
             const word = body.extra_args.items[call_site.args_start + arg_i];
             const src_info = getArgDepthAndOrigin(body, horizon, mode, word, false);
@@ -17453,6 +18229,11 @@ fn checkAndApplyCallFreeDiagnostics(
                 config,
                 call_span,
             );
+            const is_with_auto = isWithScopedAutoFinalizedLocal(
+                body,
+                sym_table,
+                trie.nodes[m_idx].base_local,
+            );
             try emitSastDiag(
                 config.diagnostic_sink,
                 .e0313_double_free_or_close,
@@ -17462,7 +18243,10 @@ fn checkAndApplyCallFreeDiagnostics(
                 "resource closed or freed a second time here",
                 errdefer_sec,
                 null,
-                "remove the duplicate `.close()` / `.free()` call (check active `defer` / `errdefer` cleanups)",
+                if (is_with_auto)
+                    WITH_AUTO_FINALIZE_HELP_NOTE
+                else
+                    "remove the duplicate `.close()` / `.free()` call (check active `defer` / `errdefer` cleanups)",
             );
         }
         applyPathMoveOrFreeToState(trie, lookup, true, work_state);
@@ -17628,7 +18412,7 @@ fn materializePlannedDrops(
             try collectDropGlueTargets(perm, pool_ref, sym_tab, item.place_ty, 0, &drop_syms, &has_heap);
             if (has_heap) {
                 out_res.has_builtin_heap_drop_free = true;
-                const heap_eff = EffectCapabilityMask{ .blocking_sync = true };
+                const heap_eff = EffectCapabilityMask.EMPTY;
                 try edges_out.append(perm, WitnessCallEdge.init(
                     mir.NONE_U32,
                     item.token,
@@ -19582,9 +20366,15 @@ fn runPass4IntervalsAndPentagonBce(
                         pool.getNode(unwrapped).tag == .raw_ptr_ty and
                         base < local_count and
                         body.locals.items[base].flags().is_synthetic_temp;
+                    const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                        base < local_count and
+                        isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                     if (base < local_count) {
                         local_store_counts[base] = 2;
-                        if (!hasPlaceElementIndexProjection(body, pl_id) and !is_post_drain_soa_temp_raw) {
+                        if (!hasPlaceElementIndexProjection(body, pl_id) and
+                            !is_post_drain_soa_temp_raw and
+                            !is_slice_pointee_reborrow)
+                        {
                             has_mut_addr_taken[base] = true;
                             slice_len_store_counts[base] = 2;
                         }
@@ -19614,9 +20404,12 @@ fn runPass4IntervalsAndPentagonBce(
             if ((mode == .inout_mode or mode == .set_mode) and word < body.places.items.len) {
                 const pl_id = PlaceId.fromInt(word);
                 const base = body.places.items[word].base;
+                const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                    base < local_count and
+                    isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                 if (base < local_count) {
                     local_store_counts[base] = 2;
-                    if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                    if (!hasPlaceElementIndexProjection(body, pl_id) and !is_slice_pointee_reborrow) {
                         slice_len_store_counts[base] = 2;
                     }
                     local_unique_val[base] = mir.NONE_U32;
@@ -19882,9 +20675,12 @@ fn runPass4IntervalsAndPentagonBce(
                             if (!unwrapped.isError() and pool.getNode(unwrapped).tag != .ref_ty) {
                                 const pl_id = PlaceId.fromInt(inst.operands.lhs);
                                 const base = body.places.items[inst.operands.lhs].base;
+                                const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                                    base < local_count and
+                                    isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                                 if (base < local_count) {
                                     local_overrides[base] = null;
-                                    if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                                    if (!hasPlaceElementIndexProjection(body, pl_id) and !is_slice_pointee_reborrow) {
                                         slice_len_overrides[base] = null;
                                     }
                                 }
@@ -19957,6 +20753,12 @@ fn runPass4IntervalsAndPentagonBce(
                             ikind == .atomic_rmw_add or
                             ikind == .atomic_rmw_sub or
                             ikind == .atomic_rmw_xchg or
+                            ikind == .atomic_rmw_and or
+                            ikind == .atomic_rmw_nand or
+                            ikind == .atomic_rmw_or or
+                            ikind == .atomic_rmw_xor or
+                            ikind == .atomic_rmw_min or
+                            ikind == .atomic_rmw_max or
                             ikind == .atomic_cmpxchg or
                             ikind == .simd_store_unaligned)
                         {
@@ -22384,6 +23186,109 @@ fn isUnmutatedCallableLocal(
     return true;
 }
 
+/// Classification of a `.std_core` `AllocatorHeader` vtable function-pointer load.
+const StdAllocatorVtableCallKind = enum {
+    /// `AllocatorHeader.alloc_fn` or `AllocatorHeader.realloc_fn` (`alloc = true`, non-blocking, non-panicking).
+    alloc_or_realloc,
+    /// `AllocatorHeader.resize_fn` or `AllocatorHeader.dealloc_fn` (`@no_alloc @no_panic @no_block`).
+    resize_or_dealloc,
+};
+
+/// Recognizes indirect calls through `.std_core` `AllocatorHeader.{alloc_fn, realloc_fn, resize_fn, dealloc_fn}`.
+fn classifyStdAllocatorVtableFieldCall(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    val_raw: u32,
+) ?StdAllocatorVtableCallKind {
+    var cur_val = peelCopyValId(body, val_raw);
+    var hops: u8 = 0;
+    while (cur_val < body.insts.len and hops < 4) : (hops += 1) {
+        const inst = body.getInst(MirValueId.fromInt(cur_val));
+        if (inst.op == .copy_val) {
+            cur_val = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op != .place_load or inst.operands.lhs >= body.places.items.len) return null;
+        const pl_id = PlaceId.fromInt(inst.operands.lhs);
+        const pl_rec = body.places.items[inst.operands.lhs];
+        if (pl_rec.base >= body.locals.items.len) return null;
+        if (pl_rec.proj_len == 0) {
+            var single_rhs: ?u32 = null;
+            var store_hits: u32 = 0;
+            for (0..body.insts.len) |scan_i| {
+                const scan_inst = body.getInst(MirValueId.fromInt(@intCast(scan_i)));
+                if (scan_inst.op == .place_store and scan_inst.operands.lhs < body.places.items.len) {
+                    const st_pl = body.places.items[scan_inst.operands.lhs];
+                    if (st_pl.base == pl_rec.base and st_pl.proj_len == 0) {
+                        single_rhs = scan_inst.operands.rhs;
+                        store_hits += 1;
+                        if (store_hits > 1) break;
+                    }
+                }
+            }
+            if (store_hits == 1 and single_rhs != null) {
+                cur_val = peelCopyValId(body, single_rhs.?);
+                continue;
+            }
+            return null;
+        }
+
+        const projs = body.getPlaceProjections(pl_id);
+        if (projs.len == 0 or projs[projs.len - 1].kind != .field) return null;
+        var cur_ty = body.locals.items[pl_rec.base].type_id;
+        var active_subst: type_system.NominalTypeSubst = .{};
+        var active_downcast: ?u32 = null;
+        var active_soa_field: ?TypeId = null;
+        for (projs[0 .. projs.len - 1]) |proj| {
+            cur_ty = stepProjectedType(
+                pool,
+                sym_table,
+                cur_ty,
+                proj,
+                &active_subst,
+                &active_downcast,
+                &active_soa_field,
+            );
+        }
+        const owner_ty = pool.unwrapUnderlyingType(active_subst.resolve(cur_ty));
+        if (owner_ty.isError()) return null;
+        const owner_node = pool.getNode(owner_ty);
+        if (owner_node.tag != .struct_ty) return null;
+        const struct_sym_idx = SymbolIndex.fromInt(owner_node.rhs);
+        if (struct_sym_idx.isNone() or struct_sym_idx.asInt() >= sym_table.symbols.items.len) return null;
+        const struct_sym = sym_table.getSymbol(struct_sym_idx).*;
+        if (!isStdCoreOrBuiltinNominal(sym_table, struct_sym, "AllocatorHeader") or
+            struct_sym.target_scope.isNone())
+        {
+            return null;
+        }
+
+        const target_field_ord = projs[projs.len - 1].payload;
+        var field_ord: u32 = 0;
+        for (sym_table.getScopeMembers(struct_sym.target_scope)) |mem_idx| {
+            const mem_sym = sym_table.getSymbol(mem_idx).*;
+            if (mem_sym.kind != .field_sym) continue;
+            if (field_ord == target_field_ord) {
+                if (std.mem.eql(u8, mem_sym.name_text, "alloc_fn") or
+                    std.mem.eql(u8, mem_sym.name_text, "realloc_fn"))
+                {
+                    return .alloc_or_realloc;
+                }
+                if (std.mem.eql(u8, mem_sym.name_text, "resize_fn") or
+                    std.mem.eql(u8, mem_sym.name_text, "dealloc_fn"))
+                {
+                    return .resize_or_dealloc;
+                }
+                return null;
+            }
+            field_ord += 1;
+        }
+        return null;
+    }
+    return null;
+}
+
 /// Infers conservative indirect call effects from a callable SSA value's `FnSignatureView` or `dyn Trait` ceiling.
 fn inferCallableTypeIndirectEffects(
     body: *const MirBody,
@@ -22391,6 +23296,12 @@ fn inferCallableTypeIndirectEffects(
     sym_table: *const SymbolTable,
     val_raw: u32,
 ) EffectCapabilityMask {
+    if (classifyStdAllocatorVtableFieldCall(body, pool, sym_table, val_raw)) |vt_kind| {
+        return switch (vt_kind) {
+            .alloc_or_realloc => .{ .alloc = true },
+            .resize_or_dealloc => EffectCapabilityMask.EMPTY,
+        };
+    }
     var ind_eff = EffectCapabilityMask{
         .alloc = true,
         .may_panic = true,
@@ -24318,6 +25229,12 @@ fn runPass3SummaryContractsAndSandbox(
     out_package_caps: *PackageCapSummary,
 ) !FnSummaryStore {
     const fn_count = bodies.len;
+    const per_body_ext_max_stack = try allocator.alloc(u32, fn_count);
+    defer allocator.free(per_body_ext_max_stack);
+    @memset(per_body_ext_max_stack, 0);
+    const per_body_ext_unbounded = try allocator.alloc(bool, fn_count);
+    defer allocator.free(per_body_ext_unbounded);
+    @memset(per_body_ext_unbounded, false);
 
     // [1] Compute body-local direct effects, `own_frame_bytes`, `forwarded_cb_mask`, and outgoing edges:
     for (bodies, 0..) |*body, slot_usize| {
@@ -24695,6 +25612,16 @@ fn runPass3SummaryContractsAndSandbox(
                 )) |ext_sum| {
                     ext_eff = ext_sum.inferredEffects();
                     ext_exec_eff = ext_sum.executedEffects();
+                    if (!body.is_async) {
+                        if (ext_sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
+                            per_body_ext_unbounded[slot_usize] = true;
+                        } else {
+                            per_body_ext_max_stack[slot_usize] = @max(
+                                per_body_ext_max_stack[slot_usize],
+                                ext_sum.max_subtree_bytes,
+                            );
+                        }
+                    }
                     direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
                         (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT));
                     for (0..cs.args_len) |arg_i| {
@@ -24713,6 +25640,16 @@ fn runPass3SummaryContractsAndSandbox(
                                     )) |cb_s| {
                                         ext_eff = ext_eff.unionWith(cb_s.inferredEffects());
                                         ext_exec_eff = ext_exec_eff.unionWith(cb_s.executedEffects());
+                                        if (!body.is_async) {
+                                            if (cb_s.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
+                                                per_body_ext_unbounded[slot_usize] = true;
+                                            } else {
+                                                per_body_ext_max_stack[slot_usize] = @max(
+                                                    per_body_ext_max_stack[slot_usize],
+                                                    cb_s.max_subtree_bytes,
+                                                );
+                                            }
+                                        }
                                     }
                                 } else if (extractFormalCallbackParamOrd(body, pool, MirValueId.fromInt(word))) |caller_cb_ord| {
                                     cb_mask |= (@as(u16, 1) << caller_cb_ord);
@@ -24783,6 +25720,12 @@ fn runPass3SummaryContractsAndSandbox(
                         .{ .edge_kind = .direct_call },
                     ));
                 } else {
+                    const is_alloc_vtable_shim = classifyStdAllocatorVtableFieldCall(
+                        body,
+                        pool,
+                        sym_table,
+                        cs.callee_val.asInt(),
+                    ) != null;
                     const ind_eff = inferCallableTypeIndirectEffects(body, pool, sym_table, cs.callee_val.asInt());
                     var e_kind: WitnessEdgeKind = .indirect_fn_ptr;
                     if (cs.callee_val.asInt() < body.insts.len and
@@ -24819,6 +25762,7 @@ fn runPass3SummaryContractsAndSandbox(
                             .{
                                 .edge_kind = e_kind,
                                 .edge_effects_bits = ind_eff.asBits(),
+                                .is_bounded_vtable_shim = is_alloc_vtable_shim,
                             },
                         ));
                     }
@@ -24907,6 +25851,14 @@ fn runPass3SummaryContractsAndSandbox(
                     )) |ext_sum| {
                         ext_eff = ext_sum.inferredEffects();
                         ext_exec_eff = ext_sum.executedEffects();
+                        if (ext_sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
+                            per_body_ext_unbounded[slot_usize] = true;
+                        } else {
+                            per_body_ext_max_stack[slot_usize] = @max(
+                                per_body_ext_max_stack[slot_usize],
+                                ext_sum.max_subtree_bytes,
+                            );
+                        }
                         direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
                             (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT |
                                 FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT |
@@ -25006,6 +25958,16 @@ fn runPass3SummaryContractsAndSandbox(
                             sym_to_slot,
                             config,
                         )) |ext_cb_sum| {
+                            if (!body.is_async) {
+                                if (ext_cb_sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
+                                    per_body_ext_unbounded[slot_u32] = true;
+                                } else {
+                                    per_body_ext_max_stack[slot_u32] = @max(
+                                        per_body_ext_max_stack[slot_u32],
+                                        ext_cb_sum.max_subtree_bytes,
+                                    );
+                                }
+                            }
                             const ext_cb_exec = ext_cb_sum.executedEffects().asBits();
                             try per_body_edges[slot_u32].append(allocator, WitnessCallEdge.init(
                                 cb_target.def_id.asInt(),
@@ -25066,20 +26028,23 @@ fn runPass3SummaryContractsAndSandbox(
             for (scc_slots) |slot_u32| {
                 const body = &bodies[slot_u32];
                 var raw_bits: u16 = summaries[slot_u32].direct_effects_bits;
-                var max_callee_stack: u32 = 0;
-                var has_unbounded_callee = if (body.is_async)
-                    false
-                else
-                    (is_rec or (summaries[slot_u32].forwarded_cb_mask != 0));
+                var max_callee_stack: u32 = per_body_ext_max_stack[slot_u32];
+                var has_structural_unbounded = per_body_ext_unbounded[slot_u32] or
+                    (!body.is_async and (is_rec or (summaries[slot_u32].forwarded_cb_mask != 0)));
+                var has_opaque_indirect_edge = false;
 
                 for (per_body_edges[slot_u32].items) |edge| {
                     const em = edge.meta();
                     raw_bits |= em.edge_effects_bits;
                     if (!body.is_async and (em.edge_kind == .indirect_fn_ptr or em.edge_kind == .indirect_vtable)) {
-                        has_unbounded_callee = true;
+                        if (em.is_bounded_vtable_shim) {
+                            max_callee_stack = @max(max_callee_stack, BOUNDED_VTABLE_SHIM_STACK_BYTES);
+                        } else {
+                            has_opaque_indirect_edge = true;
+                        }
                     }
                     if (body.is_async and em.edge_kind == .await_suspend and edge.callee_def == mir.NONE_U32) {
-                        has_unbounded_callee = true;
+                        has_opaque_indirect_edge = true;
                     }
                     if (key_to_slot.get(edge.callee_def)) |target_slot| {
                         if (em.edge_kind == .reify_fn_addr or em.edge_kind == .reify_vtable) {
@@ -25095,13 +26060,13 @@ fn runPass3SummaryContractsAndSandbox(
                                 if (body.is_async and em.edge_kind == .await_suspend) {
                                     for (scc_slots) |scc_mem| {
                                         if (scc_mem == target_slot) {
-                                            has_unbounded_callee = true;
+                                            has_structural_unbounded = true;
                                             break;
                                         }
                                     }
                                 }
                                 if (summaries[target_slot].max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
-                                    has_unbounded_callee = true;
+                                    has_structural_unbounded = true;
                                 } else {
                                     max_callee_stack = @max(max_callee_stack, summaries[target_slot].max_subtree_bytes);
                                 }
@@ -25121,7 +26086,7 @@ fn runPass3SummaryContractsAndSandbox(
                         )) |ext_edge_sum| {
                             if (!body.is_async or em.edge_kind == .await_suspend) {
                                 if (ext_edge_sum.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED) {
-                                    has_unbounded_callee = true;
+                                    has_structural_unbounded = true;
                                 } else {
                                     max_callee_stack = @max(max_callee_stack, ext_edge_sum.max_subtree_bytes);
                                 }
@@ -25148,8 +26113,16 @@ fn runPass3SummaryContractsAndSandbox(
                         const preserved_high = raw_bits &
                             (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT);
                         final_bits = (((raw_bits & 0x0FFF) & ~b_masks.clears) | b_masks.emits) | preserved_high;
+                        if (has_opaque_indirect_edge and
+                            (b_masks.clears & EffectCapabilityMask.INDIRECT_OPAQUE_BIT) != 0)
+                        {
+                            has_opaque_indirect_edge = false;
+                            max_callee_stack = @max(max_callee_stack, BOUNDED_VTABLE_SHIM_STACK_BYTES);
+                        }
                     }
                 }
+
+                const has_unbounded_callee = has_structural_unbounded or has_opaque_indirect_edge;
 
                 const new_subtree: u32 = if (has_unbounded_callee)
                     FnRegionSummary.STACK_UNBOUNDED
@@ -27604,9 +28577,15 @@ fn solveBodySignBiasedIntervals(
                         pool.getNode(unwrapped).tag == .raw_ptr_ty and
                         base < local_count and
                         body.locals.items[base].flags().is_synthetic_temp;
+                    const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                        base < local_count and
+                        isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                     if (base < local_count) {
                         local_store_counts[base] = 2;
-                        if (!hasPlaceElementIndexProjection(body, pl_id) and !is_post_drain_soa_temp_raw) {
+                        if (!hasPlaceElementIndexProjection(body, pl_id) and
+                            !is_post_drain_soa_temp_raw and
+                            !is_slice_pointee_reborrow)
+                        {
                             has_mut_addr_taken[base] = true;
                             slice_len_store_counts[base] = 2;
                         }
@@ -27636,9 +28615,12 @@ fn solveBodySignBiasedIntervals(
             if ((mode == .inout_mode or mode == .set_mode) and word < body.places.items.len) {
                 const pl_id = PlaceId.fromInt(word);
                 const base = body.places.items[word].base;
+                const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                    base < local_count and
+                    isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                 if (base < local_count) {
                     local_store_counts[base] = 2;
-                    if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                    if (!hasPlaceElementIndexProjection(body, pl_id) and !is_slice_pointee_reborrow) {
                         slice_len_store_counts[base] = 2;
                     }
                     local_unique_val[base] = mir.NONE_U32;
@@ -27898,9 +28880,12 @@ fn solveBodySignBiasedIntervals(
                             if (!unwrapped.isError() and pool.getNode(unwrapped).tag != .ref_ty) {
                                 const pl_id = PlaceId.fromInt(inst.operands.lhs);
                                 const base = body.places.items[inst.operands.lhs].base;
+                                const is_slice_pointee_reborrow = hasPlaceDerefProjection(body, pl_id) and
+                                    base < local_count and
+                                    isSafeMutSliceRefBase(pool, body.locals.items[base].type_id);
                                 if (base < local_count) {
                                     local_overrides[base] = null;
-                                    if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                                    if (!hasPlaceElementIndexProjection(body, pl_id) and !is_slice_pointee_reborrow) {
                                         slice_len_overrides[base] = null;
                                     }
                                 }
@@ -27973,6 +28958,12 @@ fn solveBodySignBiasedIntervals(
                             ikind == .atomic_rmw_add or
                             ikind == .atomic_rmw_sub or
                             ikind == .atomic_rmw_xchg or
+                            ikind == .atomic_rmw_and or
+                            ikind == .atomic_rmw_nand or
+                            ikind == .atomic_rmw_or or
+                            ikind == .atomic_rmw_xor or
+                            ikind == .atomic_rmw_min or
+                            ikind == .atomic_rmw_max or
                             ikind == .atomic_cmpxchg or
                             ikind == .simd_store_unaligned)
                         {
@@ -29253,8 +30244,8 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
         \\    High = 2,
         \\}
         \\pub bit_field SmallMask: u8 {
-        \\    pub active: bool | 1,
-        \\    pub rest: u8 | 7,
+        \\    pub active: bool,
+        \\    pub rest: u8[7],
         \\}
         \\@trusted
         \\extern "C" {
@@ -29268,13 +30259,13 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
         \\    pub fn c_write_bytes(@byte_len(byte_len) src: *u32, byte_len: usize): i32;
         \\    pub fn c_fill_out(@out_param slot: *mut i32);
         \\    pub fn c_variadic_log(fmt: *u8, ...): i32;
-        \\    pub static LIB_REVISION: i32;
+        \\    pub let LIB_REVISION: i32;
         \\}
         \\
         \\pub fn safe_ffi_pipeline(cstr: &CStr, buf: &[u8], req_len: usize): i32 {
         \\    let rev: i32 = LIB_REVISION;
         \\    let ptr = c_alloc_buf(64);
-        \\    if ptr == (0 as *mut u8) {
+        \\    if ptr == (*mut u8).null {
         \\        return -1;
         \\    }
         \\    _ = c_puts("static_literal".as_ptr());
@@ -29372,7 +30363,7 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
             \\}
             \\pub fn leak_on_non_null_path() {
             \\    let ptr_second = custom_alloc(32);
-            \\    if ptr_second == (0 as *mut u8) {
+            \\    if ptr_second == (*mut u8).null {
             \\        return;
             \\    }
             \\}
@@ -29560,7 +30551,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
         const transitive_tls_src =
             \\@thread_local
             \\extern "C" {
-            \\    pub static mut TLS_SLOT: i32;
+            \\    pub var TLS_SLOT: i32;
             \\}
             \\fn read_tls_indirect(): i32 {
             \\    return unsafe { TLS_SLOT };
@@ -30064,13 +31055,14 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
         const h5_tls_across_await_src =
             \\@thread_local
             \\extern "C" {
-            \\    pub static mut TLS_COUNTER: i32;
+            \\    @trusted pub let TLS_CONST: i32;
+            \\    pub var TLS_COUNTER: i32;
             \\}
             \\async fn async_step(): i32 {
             \\    return 1;
             \\}
             \\pub async fn hold_tls_ref_across_await(): i32 {
-            \\    let tls_ref: &i32 = unsafe { &TLS_COUNTER };
+            \\    let tls_ref: &i32 = &TLS_CONST;
             \\    let delta = async_step().await;
             \\    return tls_ref.* + delta;
             \\}
@@ -30109,7 +31101,7 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
         const h5_tls_copy_before_await_ok_src =
             \\@thread_local
             \\extern "C" {
-            \\    pub static mut TLS_COUNTER: i32;
+            \\    pub var TLS_COUNTER: i32;
             \\}
             \\async fn async_step(): i32 {
             \\    return 1;
@@ -30211,7 +31203,7 @@ test "test_dr24_mir_sast_w0333_redundant_private_contracts_and_packed_proven_ali
         \\pub fn public_contract_api(hdr: &AlignedPackedHdr, val: i32): i32 {
         \\    let aligned_ref: &u64 = &hdr.first_word;
         \\    let cb: @no_alloc fn(i32): i32 = reified_private_cb;
-        \\    return (aligned_ref.* as i32) +% redundant_private_helper(val) +% suppressed_private_helper(val) +% cb(val);
+        \\    return (aligned_ref.* as% i32) +% redundant_private_helper(val) +% suppressed_private_helper(val) +% cb(val);
         \\}
     ;
 

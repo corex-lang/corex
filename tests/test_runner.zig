@@ -6,10 +6,10 @@
 //! Phase 11.1 (`STD-01`), Phase 11.1b (`DR-24`), Phase 11.1c (`DR-25`), Phase 11.2a (`STD-02`),
 //! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), Phase 11.4a (`DR-26`, `DR-29`–`DR-32`),
 //! Phase 11.4b (`DR-26`, `DR-31`), Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`),
-//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), Phase 11.4e (`STD-08`, `SW-034`, `SW-005`), and
-//! Phase 11.4f (`STD-09`) isolated unit tests (`tests/unit/`), negative lint/safety tests
-//! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), deterministic PRNG
-//! fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
+//! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), Phase 11.4e (`STD-08`, `SW-034`, `SW-005`),
+//! Phase 11.4f (`STD-09`), and Phase 11.4g (`SW-028`–`SW-050`) isolated unit tests
+//! (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`), golden snapshot tests
+//! (`tests/snapshots/`), deterministic PRNG fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
 //!
 //! Invoked automatically by `zig build test` alongside internal `stage0/src/` module tests.
 
@@ -107,6 +107,10 @@ pub const phase114d_cli_doc_ndjson_test = @import("unit/phase114d_cli_doc_ndjson
 pub const phase114e_std08_test = @import("unit/phase114e_std08_test.zig");
 /// Comprehensive Phase 11.4f (`STD-09`) `Path`/`PathBuf`, `/` seam, Russ Cox glob/walk/`TempDir`, & `PURE` batteries suite.
 pub const phase114f_std09_test = @import("unit/phase114f_std09_test.zig");
+/// Comprehensive Phase 11.4g scoped `with`, `for … in own[?]`, wishlist (`SW-028`–`SW-050`), & 4-tier regression suite.
+pub const phase114g_lang_stdlib_test = @import("unit/phase114g_lang_stdlib_test.zig");
+/// Comprehensive Phase 11.4g `corex lsp` custom operator tokens, `@attr(key:)` IntelliSense, `W0401` fading, & `didChange` suite.
+pub const phase114g_lsp_ide_test = @import("unit/phase114g_lsp_ide_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -203,6 +207,8 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase114d_cli_doc_ndjson_test;
     _ = phase114e_std08_test;
     _ = phase114f_std09_test;
+    _ = phase114g_lang_stdlib_test;
+    _ = phase114g_lsp_ide_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

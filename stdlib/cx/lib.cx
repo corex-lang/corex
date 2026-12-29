@@ -111,6 +111,12 @@ pub trait AutoDrop {
     fn drop(&mut self);
 }
 
+/| Resource finalization contract invoked automatically at `with` and `for … in own` scope exit.
+pub trait Scoped {
+    /| Finalizes and consumes this scoped resource at lexical scope exit.
+    fn close_scoped(own self);
+}
+
 /| Marker trait satisfied when dropping `Self` inside a `BumpArenaNoFree` region is a zero-instruction no-op.
 pub trait TrivialDrop {}
 

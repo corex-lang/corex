@@ -29,9 +29,10 @@
 ✗ error[E0306]: cannot return reference, slice, view, or `@local` closure tied to stack or local `Arena`
    ╭─▸ src/sast/phase6_ownership_errors.cx:35:12
    │
+34 │     let local_val: i64 = 77;
+   │     ─── local stack or lexical `Arena` storage originates here
 35 │     return &local_val;
    │            ^ local-region value escapes function frame on `return` here
-   │            ─ local stack or lexical `Arena` storage originates here
    │
    ╰─▸ help: return an owned value (`Vec`, `String`) or accept a caller `&mut Arena` parameter
 

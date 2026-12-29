@@ -950,6 +950,10 @@ const CursorTarget = struct {
     external_mod_file_id: FileId = .none,
     /// Canonical slash module specifier prefix up to the hovered segment in a header `use` item (`DR-30`).
     external_mod_spec_text: []const u8 = "",
+    /// Owning `@attribute_schema` `.struct_sym` when cursor rests on an `@attr(key: …)` argument key.
+    attr_schema_sym: SymbolIndex = .none,
+    /// Invoked `@<name>` attribute spelling when cursor rests on an `@attr(key: …)` argument key.
+    attr_invoked_name: []const u8 = "",
 };
 
 /// Single intra-file or cross-file reference occurrence with read/write access classification.
@@ -1008,6 +1012,8 @@ const CompletionCandidate = struct {
     kind: u8,
     /// Concise signature or type detail string.
     detail: []const u8 = "",
+    /// Optional CommonMark documentation payload emitted in `CompletionItem.documentation`.
+    documentation: ?[]const u8 = null,
     /// Sort priority (`0` = field/local, `1` = inherent method/variant, `2` = module/fn, `3` = keyword).
     sort_tier: u8 = 2,
     /// `true` when target symbol carries `@deprecated`.
@@ -1716,6 +1722,10 @@ const SPECIAL_TOK_ATTR_PROP: u8 = 6;
 const SPECIAL_TOK_USE_ENUM: u8 = 7;
 /// Default-library outer nominal enum prefix in `use cx/…StatusCode.Ok;` (`DR-33`) token tag in `tok_special`.
 const SPECIAL_TOK_USE_ENUM_STD: u8 = 8;
+/// Custom method-backed operator token (`/`, `/=`, `|`, `|=`, `subscript` `[` and `]`) styled as `SEM_TOK_METHOD`.
+const SPECIAL_TOK_CUSTOM_OP_METHOD: u8 = 9;
+/// Declaration `@cfg(…)` attribute name token inside CST `.attribute` preserved on `SEM_TOK_DECORATOR`.
+const SPECIAL_TOK_CFG_ATTR_NAME: u8 = 10;
 
 /// $O(1)$ lookup table of built-in `@cfg(…)` namespaces, target properties, and build-mode predicates (`SE-18`).
 const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
@@ -1954,16 +1964,20 @@ const STD_CORE_STR_METHOD_TRIGGER_SET = std.StaticStringMap(void).initComptime(.
 /// $O(1)$ fallback map from built-in `.std_core` `@attribute_schema` spellings to their `cx.<submod>` struct declarations.
 const STD_CORE_ATTR_SCHEMA_MAP = std.StaticStringMap(StdCoreSymbolSpec).initComptime(.{
     .{ "ArgAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "ArgAttr" } },
+    .{ "BenchAttr", StdCoreSymbolSpec{ .submod_name = "bench", .symbol_name = "BenchAttr" } },
     .{ "CliCommandAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliCommandAttr" } },
     .{ "CliSubcommandAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliSubcommandAttr" } },
     .{ "FlagAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "FlagAttr" } },
     .{ "SerdeAttr", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeAttr" } },
     .{ "SerdeContainerAttr", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeContainerAttr" } },
+    .{ "TestAttr", StdCoreSymbolSpec{ .submod_name = "test", .symbol_name = "TestAttr" } },
     .{ "arg", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "ArgAttr" } },
+    .{ "bench", StdCoreSymbolSpec{ .submod_name = "bench", .symbol_name = "BenchAttr" } },
     .{ "cli_command", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliCommandAttr" } },
     .{ "cli_subcommand", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliSubcommandAttr" } },
     .{ "flag", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "FlagAttr" } },
     .{ "serde", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeAttr" } },
+    .{ "test", StdCoreSymbolSpec{ .submod_name = "test", .symbol_name = "TestAttr" } },
 });
 
 /// $O(1)$ fallback map from `@derive(…)` trait arguments to their canonical `.std_core` / `cx` prelude declarations.
@@ -2315,6 +2329,14 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         HoverDocSpec{
             .signature = "@inline | @inline(always | never)",
             .summary = "Configures `.cxi` inlining (`@inline`), forced hot-path inlining (`@inline(always)`), or `@inline(never)`.",
+        },
+    },
+    .{
+        "interior_mutable",
+        HoverDocSpec{
+            .signature = "@interior_mutable",
+            .summary = "Marks a `core`/`stdlib` cell struct (such as `UnsafeCell[T]`) as interior-mutable behind `&T`, " ++
+                "suppressing `readonly` and `noalias` assumptions.",
         },
     },
     .{
@@ -2818,6 +2840,41 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         },
     },
     .{
+        "atomic_rmw_and",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_and[T](ptr: *mut T, mask: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically computes bitwise AND of `ptr.*` with `mask` and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
+        "atomic_rmw_max",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_max[T](ptr: *mut T, val: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically stores `max(ptr.*, val)` (respecting signedness of `T`) and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
+        "atomic_rmw_min",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_min[T](ptr: *mut T, val: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically stores `min(ptr.*, val)` (respecting signedness of `T`) and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
+        "atomic_rmw_nand",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_nand[T](ptr: *mut T, mask: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically computes bitwise NAND `~(ptr.* & mask)` into `ptr.*` and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
+        "atomic_rmw_or",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_or[T](ptr: *mut T, mask: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically computes bitwise OR of `ptr.*` with `mask` and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
         "atomic_rmw_sub",
         HoverDocSpec{
             .signature = "@atomic_rmw_sub[T](ptr: *mut T, delta: T, order: MemoryOrder): T",
@@ -2829,6 +2886,13 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         HoverDocSpec{
             .signature = "@atomic_rmw_xchg[T](ptr: *mut T, new_val: T, order: MemoryOrder): T",
             .summary = "Atomically replaces `ptr.*` with `new_val` and returns the previous value. Requires `unsafe`.",
+        },
+    },
+    .{
+        "atomic_rmw_xor",
+        HoverDocSpec{
+            .signature = "@atomic_rmw_xor[T](ptr: *mut T, mask: T, order: MemoryOrder = .SeqCst): T",
+            .summary = "Atomically computes bitwise XOR of `ptr.*` with `mask` and returns the previous value. Requires `unsafe`.",
         },
     },
     .{
@@ -2864,6 +2928,14 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         HoverDocSpec{
             .signature = "@caller_location(): SourceLoc",
             .summary = "Captures the caller's compile-time file, line, and column `SourceLoc` at the call site.",
+        },
+    },
+    .{
+        "cfg",
+        HoverDocSpec{
+            .signature = "@cfg(predicate): bool",
+            .summary = "Evaluates compile-time target/feature `predicate`: conditionally includes an annotated declaration " ++
+                "or branches inline in expression and `type`/`const` `if @cfg(…) => A else B` position.",
         },
     },
     .{
@@ -6428,26 +6500,213 @@ fn writeSingleLspDiagnosticJson(
     try writer.writeByte('}');
 }
 
-/// Compares `LspRange` items strictly by `(start.line ASC, start.character ASC)`.
-fn isLspRangeBefore(_: void, lhs_rng: LspRange, rhs_rng: LspRange) bool {
+/// Compares `LspRange` items by `(start.line ASC, start.character ASC, end.character DESC)` for interval coalescing.
+fn isLspRangeBeforeCoalesce(_: void, lhs_rng: LspRange, rhs_rng: LspRange) bool {
     if (lhs_rng.start.line != rhs_rng.start.line) return lhs_rng.start.line < rhs_rng.start.line;
-    return lhs_rng.start.character < rhs_rng.start.character;
+    if (lhs_rng.start.character != rhs_rng.start.character) return lhs_rng.start.character < rhs_rng.start.character;
+    return lhs_rng.end.character > rhs_rng.end.character;
 }
 
-/// Appends `tok_range` to `out_ranges` when single-line, non-empty, and not yet present in `seen_keys`.
-fn appendUniqueSingleLineRange(
+/// Appends `tok_range` to `out_ranges` when single-line and non-empty (`sortAndCoalesceSameLineLspRanges` merges overlaps).
+fn appendSingleLineMutedRange(
     arena_alloc: std.mem.Allocator,
-    seen_keys: *std.AutoHashMapUnmanaged(u64, void),
     out_ranges: *std.ArrayListUnmanaged(LspRange),
     tok_range: LspRange,
 ) !void {
     if (tok_range.start.line != tok_range.end.line or tok_range.end.character <= tok_range.start.character) {
         return;
     }
-    const dedup_key: u64 = (@as(u64, tok_range.start.line) << 32) | @as(u64, tok_range.start.character);
-    const gop = try seen_keys.getOrPut(arena_alloc, dedup_key);
-    if (!gop.found_existing) {
-        try out_ranges.append(arena_alloc, tok_range);
+    try out_ranges.append(arena_alloc, tok_range);
+}
+
+/// Sorts single-line `LspRange` items and coalesces overlapping or adjacent ranges on the same line in place.
+fn sortAndCoalesceSameLineLspRanges(ranges: *std.ArrayListUnmanaged(LspRange)) void {
+    var valid_len: usize = 0;
+    for (ranges.items) |rng| {
+        if (rng.start.line == rng.end.line and rng.end.character > rng.start.character) {
+            ranges.items[valid_len] = rng;
+            valid_len += 1;
+        }
+    }
+    ranges.items.len = valid_len;
+    if (ranges.items.len <= 1) return;
+
+    std.mem.sort(LspRange, ranges.items, {}, isLspRangeBeforeCoalesce);
+    var write_idx: usize = 0;
+    var read_idx: usize = 1;
+    while (read_idx < ranges.items.len) : (read_idx += 1) {
+        const next_rng = ranges.items[read_idx];
+        if (next_rng.start.line == ranges.items[write_idx].start.line and
+            next_rng.start.character <= ranges.items[write_idx].end.character)
+        {
+            if (next_rng.end.character > ranges.items[write_idx].end.character) {
+                ranges.items[write_idx].end.character = next_rng.end.character;
+            }
+        } else {
+            write_idx += 1;
+            ranges.items[write_idx] = next_rng;
+        }
+    }
+    ranges.items.len = write_idx + 1;
+}
+
+/// Widens a `W0401` diagnostic span to cover its full unreachable arm, `else if` branch, or dead statement tail.
+fn resolveW0401FullFadeByteSpan(
+    session: *const LspSession,
+    file_id: FileId,
+    src: []const u8,
+    parsed_art_opt: ?*const query_db.ParsedCstArtifact,
+    diag_item: Diagnostic,
+) Span {
+    var span = diag_item.primary_span;
+    if (span.file_id.isNone()) span.file_id = file_id;
+
+    // [1] Prefer compiler-emitted single-edit dead-code removal range when present:
+    if (diag_item.suggestions.len > 0 and diag_item.suggestions[0].edits.len == 1) {
+        const edit = diag_item.suggestions[0].edits[0];
+        const edit_fid = if (!edit.file_id.isNone()) edit.file_id else file_id;
+        if (edit_fid == file_id and session.db.interner.get(edit.replacement_id).len == 0) {
+            var trim_start: usize = @min(@as(usize, edit.start_byte), src.len);
+            var trim_end: usize = @min(@as(usize, edit.end_byte), src.len);
+            while (trim_start < trim_end and
+                (src[trim_start] == ' ' or src[trim_start] == '\t' or
+                    src[trim_start] == '\r' or src[trim_start] == '\n' or src[trim_start] == ','))
+            {
+                trim_start += 1;
+            }
+            while (trim_end > trim_start and
+                (src[trim_end - 1] == ' ' or src[trim_end - 1] == '\t' or
+                    src[trim_end - 1] == '\r' or src[trim_end - 1] == '\n'))
+            {
+                trim_end -= 1;
+            }
+            if (trim_start < trim_end) {
+                const widened_start: u32 = @min(span.start_byte, @as(u32, @intCast(trim_start)));
+                const widened_end: u32 = @max(span.end_byte, @as(u32, @intCast(trim_end)));
+                return Span.init(file_id, widened_start, widened_end);
+            }
+        }
+    }
+
+    // [2] CST fallback when comments inside a dead `match` arm or `else if` branch suppressed auto-fix suggestions:
+    const parsed_art = parsed_art_opt orelse return span;
+    const cst_total = parsed_art.cst_arena.countNodes();
+    var best_match_arm: ?Span = null;
+    var best_if_branch: ?Span = null;
+    var cst_idx: usize = 0;
+    while (cst_idx < cst_total) : (cst_idx += 1) {
+        const node_id = CstNodeIndex.fromInt(@intCast(cst_idx));
+        const node_rec = parsed_art.cst_arena.getNode(node_id);
+        if (node_rec.kind == .match_arm) {
+            const arm_span = computeCstSubtreeByteSpan(
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                node_id,
+            ) orelse continue;
+            if (span.start_byte < arm_span.start_byte or span.end_byte > arm_span.end_byte) continue;
+            var pat_start_byte = arm_span.start_byte;
+            const sub_end = @min(cst_total, cst_idx + @max(@as(usize, node_rec.subtree_size), 1));
+            var child_idx = cst_idx + 1;
+            while (child_idx < sub_end) {
+                const child_id = CstNodeIndex.fromInt(@intCast(child_idx));
+                const child_rec = parsed_art.cst_arena.getNode(child_id);
+                if (child_rec.kind == .attribute) {
+                    child_idx += @max(@as(usize, child_rec.subtree_size), 1);
+                    continue;
+                }
+                if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, child_id)) |c_sp| {
+                    pat_start_byte = c_sp.start_byte;
+                    break;
+                }
+                child_idx += 1;
+            }
+            if (span.start_byte == pat_start_byte) {
+                best_match_arm = arm_span;
+            }
+        } else if (node_rec.kind == .if_expr) {
+            const if_span = computeCstSubtreeByteSpan(
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                node_id,
+            ) orelse continue;
+            if (span.start_byte < if_span.start_byte or span.end_byte > if_span.end_byte) continue;
+            const sub_end = @min(cst_total, cst_idx + @max(@as(usize, node_rec.subtree_size), 1));
+            var cond_contains = false;
+            var then_block_end: ?u32 = null;
+            var child_idx = cst_idx + 1;
+            while (child_idx < sub_end) {
+                const child_id = CstNodeIndex.fromInt(@intCast(child_idx));
+                const child_rec = parsed_art.cst_arena.getNode(child_id);
+                const step = @max(@as(usize, child_rec.subtree_size), 1);
+                if (child_rec.kind == .if_cond) {
+                    if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, child_id)) |cond_sp| {
+                        if (span.start_byte >= cond_sp.start_byte and span.end_byte <= cond_sp.end_byte) {
+                            cond_contains = true;
+                        }
+                    }
+                } else if (child_rec.kind == .block and then_block_end == null) {
+                    if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, child_id)) |blk_sp| {
+                        then_block_end = blk_sp.end_byte;
+                    }
+                } else if (child_rec.kind == .else_branch) {
+                    break;
+                }
+                child_idx += step;
+            }
+            if (cond_contains and then_block_end != null) {
+                var branch_start = if_span.start_byte;
+                if (findExactTokenAtByteOffset(&parsed_art.token_buffer, if_span.start_byte)) |if_tok| {
+                    if (if_tok.asInt() > 0) {
+                        const prev_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(if_tok.asInt() - 1));
+                        if (prev_rec.kind == .kw_else) {
+                            branch_start = prev_rec.byte_offset;
+                        }
+                    }
+                }
+                best_if_branch = Span.init(file_id, branch_start, then_block_end.?);
+            }
+        }
+    }
+    if (best_match_arm) |arm_sp| return arm_sp;
+    if (best_if_branch) |if_sp| return if_sp;
+    return span;
+}
+
+/// Splits `dead_span` across lines, trimming leading/trailing whitespace per line into single-line `LspRange`s.
+fn appendTrimmedLineSplitRanges(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+    src: []const u8,
+    dead_span: Span,
+    out_ranges: *std.ArrayListUnmanaged(LspRange),
+) !void {
+    const start_byte: usize = @min(@as(usize, dead_span.start_byte), src.len);
+    const end_byte: usize = @min(@as(usize, dead_span.end_byte), src.len);
+    if (start_byte >= end_byte) return;
+
+    var cursor: usize = start_byte;
+    while (cursor < end_byte) {
+        const rel_nl = std.mem.indexOfScalar(u8, src[cursor..end_byte], '\n');
+        const line_end: usize = if (rel_nl) |nl_off| cursor + nl_off else end_byte;
+        var trim_lo: usize = cursor;
+        var trim_hi: usize = line_end;
+        while (trim_lo < trim_hi and (src[trim_lo] == ' ' or src[trim_lo] == '\t' or src[trim_lo] == '\r')) {
+            trim_lo += 1;
+        }
+        while (trim_hi > trim_lo and (src[trim_hi - 1] == ' ' or src[trim_hi - 1] == '\t' or src[trim_hi - 1] == '\r')) {
+            trim_hi -= 1;
+        }
+        if (trim_lo < trim_hi) {
+            try appendSingleLineMutedRange(
+                arena_alloc,
+                out_ranges,
+                spanToLspRange(session, file_id, Span.init(file_id, @intCast(trim_lo), @intCast(trim_hi))),
+            );
+        }
+        cursor = if (rel_nl != null) line_end + 1 else end_byte;
     }
 }
 
@@ -6459,7 +6718,6 @@ fn tryAppendUnusedBinderToken(
     parsed_art: *const query_db.ParsedCstArtifact,
     sym_idx: SymbolIndex,
     tok_idx: TokenIndex,
-    seen_keys: *std.AutoHashMapUnmanaged(u64, void),
     out_ranges: *std.ArrayListUnmanaged(LspRange),
 ) !void {
     if (sym_idx.isNone() or sym_idx.asInt() >= session.db.symbol_table.countSymbols()) return;
@@ -6467,15 +6725,18 @@ fn tryAppendUnusedBinderToken(
     const sym = session.db.symbol_table.getSymbol(sym_idx).*;
     if (sym.kind != .local_let_sym and sym.kind != .local_var_sym and sym.kind != .param_sym) return;
     if (sym.flags.is_used or sym.flags.is_builtin or sym.flags.is_prototype_only) return;
-    if (sym.name_text.len == 0 or std.mem.eql(u8, sym.name_text, "self")) return;
+    if (sym.name_text.len == 0 or std.mem.eql(u8, sym.name_text, "self") or
+        std.mem.startsWith(u8, sym.name_text, "__"))
+    {
+        return;
+    }
 
     const tok_rec = parsed_art.token_buffer.getToken(tok_idx);
     if (tok_rec.flags.is_synthesized or tok_rec.byte_len == 0) return;
     if (!symbol_resolver.isIdentifierToken(tok_rec.kind)) return;
 
-    try appendUniqueSingleLineRange(
+    try appendSingleLineMutedRange(
         arena_alloc,
-        seen_keys,
         out_ranges,
         spanToLspRange(
             session,
@@ -6485,11 +6746,12 @@ fn tryAppendUnusedBinderToken(
     );
 }
 
-/// Collects deduplicated, top-to-bottom sorted single-line `LspRange` JSON objects for `0`-use bindings in `file_id`.
+/// Collects coalesced, top-to-bottom sorted single-line `LspRange` JSON objects for `0`-use bindings and `W0401` dead code.
 fn collectUnusedBinderRangesJson(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
     file_id: FileId,
+    collected_diags: []const CollectedDiagnostic,
 ) ![]const u8 {
     var out_writer_alloc = std.Io.Writer.Allocating.init(arena_alloc);
     const writer = &out_writer_alloc.writer;
@@ -6508,11 +6770,10 @@ fn collectUnusedBinderRangesJson(
         break :blk_entries try arena_alloc.dupe(query_db.ItemTreeEntry, tree.entries);
     };
 
-    var seen_keys: std.AutoHashMapUnmanaged(u64, void) = .empty;
     var collected_ranges: std.ArrayListUnmanaged(LspRange) = .empty;
 
     // [1] Collect `0`-use Pass-2 body-local AST declarations (`.bind_pat`, `.bind_sub_pat`, `.walrus_expr`)
-    //     and CST-only binder tokens (`catch |err|`, `errdefer |err|`, `for item, idx`, closure `|p|`):
+    //     and CST-only binder tokens (`catch |err|`, `errdefer |err|`, `for item, idx`, closure `|p|`, `with x :=`):
     for (entries_raw) |entry| {
         switch (entry.kind) {
             .file_cfg_decl, .use_decl, .ffi_extern_block => continue,
@@ -6542,7 +6803,6 @@ fn collectUnusedBinderRangesJson(
                 parsed_art,
                 side_tables.getNodeSymbol(ast_id),
                 resolveAstNodeFocalToken(parsed_art, ast_id),
-                &seen_keys,
                 &collected_ranges,
             );
         }
@@ -6556,7 +6816,6 @@ fn collectUnusedBinderRangesJson(
                 parsed_art,
                 binder_tok.sym_idx,
                 resolved_tok,
-                &seen_keys,
                 &collected_ranges,
             );
         }
@@ -6578,15 +6837,18 @@ fn collectUnusedBinderRangesJson(
                     if (htok_sym.kind != .local_let_sym and htok_sym.kind != .local_var_sym and
                         htok_sym.kind != .param_sym) continue;
                     if (htok_sym.flags.is_used or htok_sym.flags.is_builtin or htok_sym.flags.is_prototype_only) continue;
-                    if (htok_sym.name_text.len == 0 or std.mem.eql(u8, htok_sym.name_text, "self")) continue;
+                    if (htok_sym.name_text.len == 0 or std.mem.eql(u8, htok_sym.name_text, "self") or
+                        std.mem.startsWith(u8, htok_sym.name_text, "__"))
+                    {
+                        continue;
+                    }
                     const tok_start = fmt_tok_base +| htok.rel_byte;
                     const tok_end = tok_start +| @as(u32, htok.byte_len);
                     if (tok_end <= src.len and tok_start < tok_end and
                         std.mem.eql(u8, src[tok_start..tok_end], htok_sym.name_text))
                     {
-                        try appendUniqueSingleLineRange(
+                        try appendSingleLineMutedRange(
                             arena_alloc,
-                            &seen_keys,
                             &collected_ranges,
                             spanToLspRange(session, file_id, Span.init(file_id, tok_start, tok_end)),
                         );
@@ -6598,7 +6860,11 @@ fn collectUnusedBinderRangesJson(
                         const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
                         if (sub_sym.kind != .local_let_sym and sub_sym.kind != .local_var_sym) continue;
                         if (sub_sym.flags.is_used or sub_sym.flags.is_builtin or sub_sym.flags.is_prototype_only) continue;
-                        if (sub_sym.name_text.len == 0 or std.mem.eql(u8, sub_sym.name_text, "self")) continue;
+                        if (sub_sym.name_text.len == 0 or std.mem.eql(u8, sub_sym.name_text, "self") or
+                            std.mem.startsWith(u8, sub_sym.name_text, "__"))
+                        {
+                            continue;
+                        }
 
                         if (resolveInterpHoleWalrusBinderSpan(
                             file_id,
@@ -6607,9 +6873,8 @@ fn collectUnusedBinderRangesJson(
                             hole,
                             sub_sym.name_text,
                         )) |binder_span| {
-                            try appendUniqueSingleLineRange(
+                            try appendSingleLineMutedRange(
                                 arena_alloc,
-                                &seen_keys,
                                 &collected_ranges,
                                 spanToLspRange(session, file_id, binder_span),
                             );
@@ -6647,7 +6912,11 @@ fn collectUnusedBinderRangesJson(
                 if (param_sym.kind != .param_sym) continue;
                 if (param_sym.flags.is_used or param_sym.flags.is_builtin or param_sym.flags.is_prototype_only) continue;
                 if (used_param_bytes.contains(param_sym.decl_span.start_byte)) continue;
-                if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self")) continue;
+                if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self") or
+                    std.mem.startsWith(u8, param_sym.name_text, "__"))
+                {
+                    continue;
+                }
 
                 var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
                 const live_span = (resolveLiveSymbolDeclSpanFast(
@@ -6667,9 +6936,8 @@ fn collectUnusedBinderRangesJson(
                 const decl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, decl_tok);
                 if (!std.mem.eql(u8, param_sym.name_text, decl_lex)) continue;
 
-                try appendUniqueSingleLineRange(
+                try appendSingleLineMutedRange(
                     arena_alloc,
-                    &seen_keys,
                     &collected_ranges,
                     spanToLspRange(
                         session,
@@ -6681,9 +6949,33 @@ fn collectUnusedBinderRangesJson(
         }
     }
 
-    if (collected_ranges.items.len > 1) {
-        std.mem.sort(LspRange, collected_ranges.items, {}, isLspRangeBefore);
+    // [3] Widen and line-split active `W0401` unreachable code/arm spans into single-line muted ranges:
+    const live_parsed_opt = session.db.parsed_artifacts.getPtr(file_id.asInt());
+    for (collected_diags) |diag_entry| {
+        if (diag_entry.diag.code != .w0401_unreachable_pattern_arm) continue;
+        const diag_fid = if (!diag_entry.diag.primary_span.file_id.isNone())
+            diag_entry.diag.primary_span.file_id
+        else
+            file_id;
+        if (diag_fid != file_id) continue;
+        const full_dead_span = resolveW0401FullFadeByteSpan(
+            session,
+            file_id,
+            src,
+            live_parsed_opt,
+            diag_entry.diag,
+        );
+        try appendTrimmedLineSplitRanges(
+            session,
+            arena_alloc,
+            file_id,
+            src,
+            full_dead_span,
+            &collected_ranges,
+        );
     }
+
+    sortAndCoalesceSameLineLspRanges(&collected_ranges);
     for (collected_ranges.items, 0..) |rng, i| {
         if (i > 0) try writer.writeByte(',');
         try writeLspRangeJson(writer, rng);
@@ -6705,7 +6997,7 @@ fn publishDiagnosticsNotification(
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, file_id);
+    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, file_id, collected);
     const uri_str = try resolveOutboundUri(session, arena_alloc, file_id);
 
     session.outbound_buf.clearRetainingCapacity();
@@ -6748,7 +7040,7 @@ fn handlePullDiagnosticRequest(
     }
 
     const collected = try collectFileDiagnostics(session, arena_alloc, fid);
-    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, fid);
+    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, fid, collected);
     var items_alloc_writer = std.Io.Writer.Allocating.init(arena_alloc);
     const items_writer = &items_alloc_writer.writer;
     try items_writer.writeByte('[');
@@ -7069,6 +7361,7 @@ fn resolveAstNodeFocalToken(
             .union_decl,
             .bit_field_decl,
             .trait_decl,
+            .mod_decl,
             => {
                 const name_tok = symbol_resolver.findItemNameToken(
                     &parsed_art.token_buffer,
@@ -7083,6 +7376,117 @@ fn resolveAstNodeFocalToken(
         return ast_node.main_token;
     }
     return .none;
+}
+
+/// Returns `true` when `kind` is an operator or bracket token eligible for custom method-backed `SEM_TOK_METHOD` styling.
+inline fn isCustomMethodOperatorTokenKind(kind: TokenKind) bool {
+    return switch (kind) {
+        .slash, .slash_eq, .pipe, .pipe_eq, .lbracket, .rbracket => true,
+        else => false,
+    };
+}
+
+/// Resolves the physical closing `]` token of an `.index_expr` AST node in $O(1)$ time (with direct-child error fallback).
+fn resolveIndexExprClosingBracketToken(
+    parsed_art: *const query_db.ParsedCstArtifact,
+    index_ast_id: NodeIndex,
+) TokenIndex {
+    if (index_ast_id.isNone() or index_ast_id.asInt() >= parsed_art.ast_arena.countNodes()) return .none;
+    const ast_node = parsed_art.ast_arena.getNode(index_ast_id);
+    const tok_count = parsed_art.token_buffer.countTokens();
+    if (ast_node.tag != .index_expr or ast_node.main_token.isNone() or ast_node.main_token.asInt() >= tok_count) {
+        return .none;
+    }
+    if (parsed_art.token_buffer.getToken(ast_node.main_token).kind != .lbracket) return .none;
+
+    const cst_id = parsed_art.ast_arena.getCstOrigin(index_ast_id);
+    const cst_total = parsed_art.cst_arena.countNodes();
+    if (cst_id.isNone() or cst_id.asInt() >= cst_total) return .none;
+    const rec = parsed_art.cst_arena.getNode(cst_id);
+    if (rec.subtree_size <= 1) return .none;
+    const sub_end = @min(@as(usize, cst_id.asInt()) + @as(usize, rec.subtree_size), cst_total);
+
+    // [1] $O(1)$ fast path: inspect the final CST leaf of `index_expr`:
+    const last_leaf = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(sub_end - 1)));
+    if (last_leaf.subtree_size <= 1 and !last_leaf.flags.is_missing_or_injected and
+        !last_leaf.token.isNone() and last_leaf.token.asInt() < tok_count)
+    {
+        const last_tok = parsed_art.token_buffer.getToken(last_leaf.token);
+        if (!last_tok.flags.is_synthesized and last_tok.kind == .rbracket and
+            last_leaf.token.asInt() > ast_node.main_token.asInt())
+        {
+            return last_leaf.token;
+        }
+    }
+
+    // [2] Error-recovery fallback: walk direct CST children without descending into nested expressions:
+    var cur: usize = @as(usize, cst_id.asInt()) + 1;
+    while (cur < sub_end) {
+        const child = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+        const step = @max(@as(usize, child.subtree_size), 1);
+        if (child.subtree_size <= 1 and !child.flags.is_missing_or_injected and
+            !child.token.isNone() and child.token.asInt() < tok_count)
+        {
+            const child_tok = parsed_art.token_buffer.getToken(child.token);
+            if (!child_tok.flags.is_synthesized and child_tok.kind == .rbracket and
+                child.token.asInt() > ast_node.main_token.asInt())
+            {
+                return child.token;
+            }
+        }
+        cur += step;
+    }
+    return .none;
+}
+
+/// Binds custom method-backed `/`, `/=`, `|`, `|=`, and `subscript` `[` / `]` tokens to `SPECIAL_TOK_CUSTOM_OP_METHOD`.
+fn bindCustomMethodBackedOperatorTokens(
+    parsed_art: *const query_db.ParsedCstArtifact,
+    sym_table: *const SymbolTable,
+    ast_id: NodeIndex,
+    resolved_sym: SymbolIndex,
+    tok_special: []u8,
+    tok_symbols: []SymbolIndex,
+) void {
+    const canon_sym = sym_table.unwrapAliasSymbolIdx(resolved_sym);
+    if (canon_sym.isNone() or canon_sym.asInt() >= sym_table.countSymbols()) return;
+    const sym = sym_table.getSymbol(canon_sym).*;
+    if (sym.kind != .fn_sym and sym.kind != .overload_group_sym) return;
+
+    const ast_node = parsed_art.ast_arena.getNode(ast_id);
+    const tok_count = parsed_art.token_buffer.countTokens();
+    if (ast_node.main_token.isNone() or ast_node.main_token.asInt() >= tok_count) return;
+    const main_tok_rec = parsed_art.token_buffer.getToken(ast_node.main_token);
+    if (main_tok_rec.flags.is_synthesized) return;
+
+    switch (ast_node.tag) {
+        .binary_expr => {
+            if (main_tok_rec.kind == .slash or main_tok_rec.kind == .pipe) {
+                tok_special[ast_node.main_token.asInt()] = SPECIAL_TOK_CUSTOM_OP_METHOD;
+                tok_symbols[ast_node.main_token.asInt()] = resolved_sym;
+            }
+        },
+        .assign_stmt => {
+            if (main_tok_rec.kind == .slash_eq or main_tok_rec.kind == .pipe_eq) {
+                tok_special[ast_node.main_token.asInt()] = SPECIAL_TOK_CUSTOM_OP_METHOD;
+                tok_symbols[ast_node.main_token.asInt()] = resolved_sym;
+            }
+        },
+        .index_expr => {
+            if (main_tok_rec.kind == .lbracket and
+                (sym.extra_flags.is_subscript or std.mem.eql(u8, sym.name_text, "subscript")))
+            {
+                tok_special[ast_node.main_token.asInt()] = SPECIAL_TOK_CUSTOM_OP_METHOD;
+                tok_symbols[ast_node.main_token.asInt()] = resolved_sym;
+                const close_tok = resolveIndexExprClosingBracketToken(parsed_art, ast_id);
+                if (!close_tok.isNone() and close_tok.asInt() < tok_count) {
+                    tok_special[close_tok.asInt()] = SPECIAL_TOK_CUSTOM_OP_METHOD;
+                    tok_symbols[close_tok.asInt()] = resolved_sym;
+                }
+            }
+        },
+        else => {},
+    }
 }
 
 /// Emits semantic comment spans for `piece`, splitting `TRIVIA_FLAG_COALESCED` runs into individual comments.
@@ -7469,6 +7873,21 @@ fn appendFmtSegmentSemanticSpans(
                     htok_start,
                     htok_end,
                     sym_style.tok_type,
+                    sym_style.mod_bits,
+                    range_filter,
+                    out_tokens,
+                );
+            } else if (!htok.symbol_index.isNone() and isCustomMethodOperatorTokenKind(htok.kind)) {
+                hole_prev_at = false;
+                const sym_style = classifySymbolSemanticStyle(session, htok.symbol_index, false);
+                try appendSplitSemanticSpan(
+                    arena_alloc,
+                    src,
+                    line_idx,
+                    session.position_encoding,
+                    htok_start,
+                    htok_end,
+                    SEM_TOK_METHOD,
                     sym_style.mod_bits,
                     range_filter,
                     out_tokens,
@@ -8103,7 +8522,63 @@ fn isFollowedByCallParen(token_buffer: *const TokenBuffer, tok_i: usize) bool {
     return false;
 }
 
-/// Classifies `test`/`bench` item introducers, `@cfg(…)` tokens, `@attr(key: val)` keys, and lint rule selectors.
+/// Tags `@cfg(…)` target, mode, and feature tokens across `[start_tok_raw .. end_tok_raw)` in `tok_special`.
+fn classifyCfgPredicateTokensInRange(
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    start_tok_raw: usize,
+    end_tok_raw: usize,
+    tok_special: []u8,
+) void {
+    var t_cur: usize = start_tok_raw;
+    while (t_cur < end_tok_raw) : (t_cur += 1) {
+        const t_id = TokenIndex.fromInt(@intCast(t_cur));
+        const t_rec = token_buffer.getToken(t_id);
+        if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
+        if (t_rec.kind == .kw_and or t_rec.kind == .kw_or or t_rec.kind == .kw_not or
+            t_rec.kind == .kw_is or t_rec.kind == .kw_true or t_rec.kind == .kw_false)
+        {
+            continue;
+        }
+        if (t_cur >= start_tok_raw + 2 and
+            token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur - 1))).kind == .dot and
+            std.mem.eql(
+                u8,
+                symbol_resolver.extractTokenSlice(
+                    src,
+                    token_buffer,
+                    TokenIndex.fromInt(@intCast(t_cur - 2)),
+                ),
+                "feature",
+            ))
+        {
+            tok_special[t_cur] = SPECIAL_TOK_CFG_FEAT_MEMBER;
+            continue;
+        }
+        const cfg_lex = symbol_resolver.extractTokenSlice(src, token_buffer, t_id);
+        if (CFG_KEY_SPEC_MAP.get(cfg_lex)) |cfg_spec| {
+            const next_kind: ?TokenKind = if (t_cur + 1 < end_tok_raw)
+                token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind
+            else
+                null;
+            switch (cfg_spec.kind) {
+                .namespace => {
+                    if (next_kind == .dot) tok_special[t_cur] = SPECIAL_TOK_CFG_NAMESPACE;
+                },
+                .predicate_fn => tok_special[t_cur] = SPECIAL_TOK_CFG_FN,
+                .feature_selector => {
+                    tok_special[t_cur] = if (next_kind == .lparen)
+                        SPECIAL_TOK_CFG_FN
+                    else
+                        SPECIAL_TOK_CFG_PROP;
+                },
+                .target_prop, .mode_prop => tok_special[t_cur] = SPECIAL_TOK_CFG_PROP,
+            }
+        }
+    }
+}
+
+/// Classifies `test`/`bench`/`mod` item introducers, `@cfg(…)` tokens, `@attr(key: val)` keys, and lint rule selectors.
 fn appendLintAttrSelectorSemanticSpans(
     arena_alloc: std.mem.Allocator,
     src: []const u8,
@@ -8111,6 +8586,8 @@ fn appendLintAttrSelectorSemanticSpans(
     encoding: PositionEncoding,
     parsed_art: *const query_db.ParsedCstArtifact,
     range_opt: ?LspRange,
+    tok_is_decl: []bool,
+    tok_ns_tier: []u8,
     tok_skip: []bool,
     tok_special: []u8,
     out_tokens: *std.ArrayListUnmanaged(RawSemanticToken),
@@ -8145,12 +8622,46 @@ fn appendLintAttrSelectorSemanticSpans(
             idx += 1;
             continue;
         }
+        if (node_rec.kind == .mod_item) {
+            const sub_end = @min(cst_total, idx + @max(@as(usize, node_rec.subtree_size), 1));
+            var has_seen_mod_kw = false;
+            var cur = idx + 1;
+            while (cur < sub_end) {
+                const child = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (child.kind == .attribute or child.kind == .visibility_modifier) {
+                    cur += @max(@as(usize, child.subtree_size), 1);
+                    continue;
+                }
+                if (child.kind == .block or child.kind == .mod_item) break;
+                if (child.subtree_size <= 1 and !child.token.isNone() and child.token.asInt() < tok_count) {
+                    const t_rec = parsed_art.token_buffer.getToken(child.token);
+                    if (t_rec.kind == .lbrace or t_rec.kind == .semi) break;
+                    if (!t_rec.flags.is_synthesized and isIdentifierOrKeywordToken(t_rec.kind)) {
+                        const tok_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, child.token);
+                        if (!has_seen_mod_kw and std.mem.eql(u8, tok_lex, "mod")) {
+                            tok_special[child.token.asInt()] = SPECIAL_TOK_CTX_KEYWORD;
+                            has_seen_mod_kw = true;
+                        } else if (has_seen_mod_kw and isUserIdentifierToken(t_rec.kind)) {
+                            if (tok_ns_tier[child.token.asInt()] == 0) {
+                                tok_ns_tier[child.token.asInt()] = 1;
+                            }
+                            tok_is_decl[child.token.asInt()] = true;
+                            break;
+                        }
+                    }
+                }
+                cur += 1;
+            }
+            idx += 1;
+            continue;
+        }
         if (node_rec.kind != .attribute) {
             idx += 1;
             continue;
         }
         const sub_end = @min(cst_total, idx + @max(@as(usize, node_rec.subtree_size), 1));
         var attr_name: []const u8 = "";
+        var attr_name_tok: TokenIndex = .none;
         var lparen_tok: TokenIndex = .none;
         var rparen_tok: TokenIndex = .none;
         var paren_depth: u32 = 0;
@@ -8164,6 +8675,7 @@ fn appendLintAttrSelectorSemanticSpans(
             if (t_rec.kind == .at and attr_name.len == 0) continue;
             if (attr_name.len == 0 and isIdentifierOrKeywordToken(t_rec.kind)) {
                 attr_name = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, leaf.token);
+                attr_name_tok = leaf.token;
                 continue;
             }
             if (t_rec.kind == .lparen) {
@@ -8176,6 +8688,10 @@ fn appendLintAttrSelectorSemanticSpans(
                     break;
                 }
             }
+        }
+
+        if (std.mem.eql(u8, attr_name, "cfg") and !attr_name_tok.isNone() and attr_name_tok.asInt() < tok_count) {
+            tok_special[attr_name_tok.asInt()] = SPECIAL_TOK_CFG_ATTR_NAME;
         }
 
         if (!lparen_tok.isNone()) {
@@ -8241,52 +8757,13 @@ fn appendLintAttrSelectorSemanticSpans(
                     t_cur += 1;
                 }
             } else if (std.mem.eql(u8, attr_name, "cfg")) {
-                var t_cur: usize = start_tok_raw;
-                while (t_cur < end_tok_raw) : (t_cur += 1) {
-                    const t_id = TokenIndex.fromInt(@intCast(t_cur));
-                    const t_rec = parsed_art.token_buffer.getToken(t_id);
-                    if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
-                    if (t_rec.kind == .kw_and or t_rec.kind == .kw_or or t_rec.kind == .kw_not or
-                        t_rec.kind == .kw_is or t_rec.kind == .kw_true or t_rec.kind == .kw_false)
-                    {
-                        continue;
-                    }
-                    if (t_cur >= start_tok_raw + 2 and
-                        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur - 1))).kind == .dot and
-                        std.mem.eql(
-                            u8,
-                            symbol_resolver.extractTokenSlice(
-                                src,
-                                &parsed_art.token_buffer,
-                                TokenIndex.fromInt(@intCast(t_cur - 2)),
-                            ),
-                            "feature",
-                        ))
-                    {
-                        tok_special[t_cur] = SPECIAL_TOK_CFG_FEAT_MEMBER;
-                        continue;
-                    }
-                    const cfg_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, t_id);
-                    if (CFG_KEY_SPEC_MAP.get(cfg_lex)) |cfg_spec| {
-                        const next_kind: ?TokenKind = if (t_cur + 1 < end_tok_raw)
-                            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind
-                        else
-                            null;
-                        switch (cfg_spec.kind) {
-                            .namespace => {
-                                if (next_kind == .dot) tok_special[t_cur] = SPECIAL_TOK_CFG_NAMESPACE;
-                            },
-                            .predicate_fn => tok_special[t_cur] = SPECIAL_TOK_CFG_FN,
-                            .feature_selector => {
-                                tok_special[t_cur] = if (next_kind == .lparen)
-                                    SPECIAL_TOK_CFG_FN
-                                else
-                                    SPECIAL_TOK_CFG_PROP;
-                            },
-                            .target_prop, .mode_prop => tok_special[t_cur] = SPECIAL_TOK_CFG_PROP,
-                        }
-                    }
-                }
+                classifyCfgPredicateTokensInRange(
+                    src,
+                    &parsed_art.token_buffer,
+                    start_tok_raw,
+                    end_tok_raw,
+                    tok_special,
+                );
             } else {
                 var inner_depth: u32 = 0;
                 var t_cur: usize = start_tok_raw;
@@ -8309,6 +8786,45 @@ fn appendLintAttrSelectorSemanticSpans(
             }
         }
         idx = sub_end;
+    }
+
+    // Also classify inline `@cfg(…)` predicate tokens in expression and `type`/`const` `if @cfg(…) => A else B` position:
+    var inline_tok_i: usize = 0;
+    while (inline_tok_i + 2 < tok_count) : (inline_tok_i += 1) {
+        const at_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(inline_tok_i)));
+        if (at_rec.flags.is_synthesized or at_rec.kind != .at) continue;
+        const name_tok_id = TokenIndex.fromInt(@intCast(inline_tok_i + 1));
+        const name_rec = parsed_art.token_buffer.getToken(name_tok_id);
+        if (name_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(name_rec.kind)) continue;
+        if (tok_special[inline_tok_i + 1] == SPECIAL_TOK_CFG_ATTR_NAME) continue;
+        if (!std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, name_tok_id), "cfg")) {
+            continue;
+        }
+        const open_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(inline_tok_i + 2)));
+        if (open_rec.flags.is_synthesized or open_rec.kind != .lparen) continue;
+
+        var paren_depth: u32 = 1;
+        var close_tok_raw: usize = inline_tok_i + 3;
+        while (close_tok_raw < tok_count) : (close_tok_raw += 1) {
+            const scan_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(close_tok_raw)));
+            if (scan_rec.flags.is_synthesized) continue;
+            if (scan_rec.kind == .lparen) {
+                paren_depth += 1;
+            } else if (scan_rec.kind == .rparen) {
+                paren_depth -= 1;
+                if (paren_depth == 0) break;
+            } else if (scan_rec.kind == .semi or scan_rec.kind == .lbrace or scan_rec.kind == .rbrace) {
+                break;
+            }
+        }
+        classifyCfgPredicateTokensInRange(
+            src,
+            &parsed_art.token_buffer,
+            inline_tok_i + 3,
+            close_tok_raw,
+            tok_special,
+        );
+        inline_tok_i = close_tok_raw;
     }
 }
 
@@ -8366,10 +8882,10 @@ fn effectiveLspDocEntryKind(entry: doc_ast.DocEntry) ?doc_ast.DocEntryKind {
     };
 }
 
-/// Returns `true` when `cst_kind` opens a nominal type, trait, or `impl` container subtree.
+/// Returns `true` when `cst_kind` opens a nominal type, trait, `impl`, or inline `mod` container subtree.
 inline fn isLspDocContainerCstKind(cst_kind: CstNodeKind) bool {
     return switch (cst_kind) {
-        .struct_item, .enum_item, .union_item, .bit_field_item, .trait_item, .impl_item => true,
+        .struct_item, .enum_item, .union_item, .bit_field_item, .trait_item, .impl_item, .mod_item => true,
         else => false,
     };
 }
@@ -10772,13 +11288,24 @@ fn computeSemanticTokensData(
             const ast_node = parsed_art.ast_arena.getNode(ast_id);
             const resolved_sym = side_tables.getNodeSymbol(ast_id);
             const focal_tok = resolveAstNodeFocalToken(parsed_art, ast_id);
+            if (!resolved_sym.isNone()) {
+                bindCustomMethodBackedOperatorTokens(
+                    parsed_art,
+                    &session.db.symbol_table,
+                    ast_id,
+                    resolved_sym,
+                    tok_special,
+                    tok_symbols,
+                );
+            }
             if (!focal_tok.isNone() and focal_tok.asInt() < tok_count) {
                 if (!resolved_sym.isNone()) {
                     if (canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, focal_tok.asInt())) {
                         tok_symbols[focal_tok.asInt()] = resolved_sym;
                         if (ast_node.tag == .bind_pat or ast_node.tag == .bind_sub_pat or
                             ast_node.tag == .walrus_expr or
-                            ast_node.tag == .local_var_decl or ast_node.tag == .type_alias_decl)
+                            ast_node.tag == .local_var_decl or ast_node.tag == .type_alias_decl or
+                            ast_node.tag == .mod_decl)
                         {
                             tok_is_decl[focal_tok.asInt()] = true;
                         }
@@ -10832,6 +11359,35 @@ fn computeSemanticTokensData(
                 if (canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, bt_tok.asInt())) {
                     tok_symbols[bt_tok.asInt()] = bt.sym_idx;
                     tok_is_decl[bt_tok.asInt()] = true;
+                }
+            }
+        }
+        for (side_tables.attr_key_tokens) |akt| {
+            if (akt.field_sym_idx.isNone() or akt.field_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) {
+                continue;
+            }
+            if (side_tables.resolveAttrKeyToken(&parsed_art.ast_arena, tok_count, akt)) |akt_tok| {
+                if (akt_tok.asInt() < tok_count) {
+                    tok_symbols[akt_tok.asInt()] = akt.field_sym_idx;
+                    tok_special[akt_tok.asInt()] = SPECIAL_TOK_ATTR_PROP;
+                }
+            }
+        }
+    }
+
+    if (session.db.file_side_tables.getPtr(file_id.asInt())) |file_st| {
+        if (file_st.ast_fingerprint.low == parsed_art.ast_fingerprint.low and
+            file_st.ast_fingerprint.high == parsed_art.ast_fingerprint.high)
+        {
+            for (file_st.attr_key_tokens) |akt| {
+                if (akt.field_sym_idx.isNone() or akt.field_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) {
+                    continue;
+                }
+                if (file_st.resolveAttrKeyToken(&parsed_art.ast_arena, tok_count, akt)) |akt_tok| {
+                    if (akt_tok.asInt() < tok_count) {
+                        tok_symbols[akt_tok.asInt()] = akt.field_sym_idx;
+                        tok_special[akt_tok.asInt()] = SPECIAL_TOK_ATTR_PROP;
+                    }
                 }
             }
         }
@@ -10892,6 +11448,8 @@ fn computeSemanticTokensData(
         session.position_encoding,
         parsed_art,
         range_opt,
+        tok_is_decl,
+        tok_ns_tier,
         tok_skip,
         tok_special,
         &raw_tokens,
@@ -11014,9 +11572,10 @@ fn computeSemanticTokensData(
         if (is_prev_at and isIdentifierOrKeywordToken(tok_rec.kind)) {
             is_prev_at = false;
             const is_reified_type = std.mem.eql(u8, lexeme, "Type");
+            const is_cfg_decl_attr = tok_special[tok_i] == SPECIAL_TOK_CFG_ATTR_NAME;
             const attr_type: u32 = if (is_reified_type)
                 SEM_TOK_TYPE
-            else if (type_system.INTRINSIC_NAME_MAP.has(lexeme))
+            else if (!is_cfg_decl_attr and type_system.INTRINSIC_NAME_MAP.has(lexeme))
                 SEM_TOK_MACRO
             else
                 SEM_TOK_DECORATOR;
@@ -11037,7 +11596,34 @@ fn computeSemanticTokensData(
         }
         is_prev_at = false;
 
-        if (tok_special[tok_i] != 0 and tok_special[tok_i] != SPECIAL_TOK_ATTR_PROP) {
+        if (tok_special[tok_i] == SPECIAL_TOK_ATTR_PROP) {
+            if (tok_symbols[tok_i].isNone()) {
+                if (try resolveAttributeArgKeyAtToken(session, file_id, src, parsed_art, .NONE, tok_id)) |live_key| {
+                    tok_symbols[tok_i] = live_key.field_sym;
+                }
+                parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return &.{};
+            }
+            const prop_mods: u32 = if (!tok_symbols[tok_i].isNone())
+                classifySymbolSemanticStyle(session, tok_symbols[tok_i], false).mod_bits |
+                    SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i]
+            else
+                SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i];
+            try appendSplitSemanticSpan(
+                arena_alloc,
+                src,
+                line_idx,
+                session.position_encoding,
+                tok_start,
+                tok_end,
+                SEM_TOK_PROPERTY,
+                prop_mods,
+                range_opt,
+                &raw_tokens,
+            );
+            continue;
+        }
+
+        if (tok_special[tok_i] != 0 and tok_special[tok_i] != SPECIAL_TOK_CFG_ATTR_NAME) {
             const spec_cls: struct { tok_type: u32, mod_bits: u32 } = switch (tok_special[tok_i]) {
                 SPECIAL_TOK_CTX_KEYWORD => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = 0 },
                 SPECIAL_TOK_CFG_NAMESPACE => .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB },
@@ -11048,6 +11634,13 @@ fn computeSemanticTokensData(
                 SPECIAL_TOK_CFG_FN => .{ .tok_type = SEM_TOK_FUNCTION, .mod_bits = SEM_MOD_DEFAULT_LIB },
                 SPECIAL_TOK_USE_ENUM => .{ .tok_type = SEM_TOK_ENUM, .mod_bits = 0 },
                 SPECIAL_TOK_USE_ENUM_STD => .{ .tok_type = SEM_TOK_ENUM, .mod_bits = SEM_MOD_DEFAULT_LIB },
+                SPECIAL_TOK_CUSTOM_OP_METHOD => .{
+                    .tok_type = SEM_TOK_METHOD,
+                    .mod_bits = if (!tok_symbols[tok_i].isNone())
+                        classifySymbolSemanticStyle(session, tok_symbols[tok_i], false).mod_bits
+                    else
+                        0,
+                },
                 else => .{ .tok_type = SEM_TOK_ENUM_MEMBER, .mod_bits = SEM_MOD_ATTRIBUTE },
             };
             try appendSplitSemanticSpan(
@@ -11076,22 +11669,6 @@ fn computeSemanticTokensData(
                 tok_end,
                 sym_style.tok_type,
                 sym_style.mod_bits | tok_extra_mods[tok_i],
-                range_opt,
-                &raw_tokens,
-            );
-            continue;
-        }
-
-        if (tok_special[tok_i] == SPECIAL_TOK_ATTR_PROP) {
-            try appendSplitSemanticSpan(
-                arena_alloc,
-                src,
-                line_idx,
-                session.position_encoding,
-                tok_start,
-                tok_end,
-                SEM_TOK_PROPERTY,
-                tok_extra_mods[tok_i],
                 range_opt,
                 &raw_tokens,
             );
@@ -11896,7 +12473,7 @@ fn isInsideDeriveAttributeArgs(
 fn ensureResolvedTargetSymbol(session: *LspSession, raw_idx: SymbolIndex) SymbolIndex {
     var canon_idx = resolveLiveCanonicalSymbol(session, raw_idx);
     if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
-    const sym = session.db.symbol_table.getSymbol(canon_idx).*;
+    var sym = session.db.symbol_table.getSymbol(canon_idx).*;
     if (!sym.decl_span.file_id.isNone()) {
         const sig_key = query_db.QueryKey.forFile(.resolve_signatures, sym.decl_span.file_id).asU64();
         if (!session.db.in_flight_keys.contains(sig_key)) {
@@ -11905,6 +12482,13 @@ fn ensureResolvedTargetSymbol(session: *LspSession, raw_idx: SymbolIndex) Symbol
         }
     }
     if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
+    sym = session.db.symbol_table.getSymbol(canon_idx).*;
+    if (!sym.def_id.isNone()) {
+        const def_sig_key = query_db.QueryKey.forDef(.def_signature, sym.def_id).asU64();
+        if (!session.db.in_flight_keys.contains(def_sig_key)) {
+            _ = session.db.getDefSignature(sym.def_id) catch {};
+        }
+    }
     return canon_idx;
 }
 
@@ -11965,7 +12549,44 @@ fn resolveCursorModuleScope(session: *const LspSession, file_id: FileId, enclosi
     return session.db.symbol_table.file_module_scopes.get(file_id.asInt()) orelse .none;
 }
 
-/// Looks up `cand_name` lexically in `TYPE_ONLY` and returns its canonical `SymbolIndex` iff `is_attribute_schema`.
+/// Maps an immediate parent `CstNodeKind` of a `.attribute` CST node to its annotated `SymbolKind`.
+fn parentCstKindToAnnotatedSymbolKind(parent_kind_opt: ?CstNodeKind) ?SymbolKind {
+    const parent_kind = parent_kind_opt orelse return null;
+    return switch (parent_kind) {
+        .struct_item => .struct_sym,
+        .enum_item => .enum_sym,
+        .union_item => .union_sym,
+        .bit_field_item => .bit_field_sym,
+        .trait_item => .trait_sym,
+        .fn_item, .impl_member, .trait_member, .test_item, .bench_item, .subscript_item => .fn_sym,
+        .mod_item => .module_sym,
+        .struct_field, .tuple_struct_field, .bit_field_member => .field_sym,
+        .enum_variant => .enum_variant_sym,
+        .fn_param, .closure_param => .param_sym,
+        .local_decl_stmt => .local_let_sym,
+        else => null,
+    };
+}
+
+/// Returns `true` when `@attribute_schema` struct `schema_sym` permits `target_kind_opt`.
+fn isSchemaAllowedForAnnotatedTarget(schema_sym: SymbolRecord, target_kind_opt: ?SymbolKind) bool {
+    const target_kind = target_kind_opt orelse return true;
+    const mask = schema_sym.attr_target_mask;
+    if (mask.isEmpty()) return true;
+    return switch (target_kind) {
+        .struct_sym, .bit_field_sym => mask.has_struct_target,
+        .enum_sym => mask.has_enum_target,
+        .union_sym => mask.has_union_target,
+        .field_sym => mask.has_field_target,
+        .enum_variant_sym => mask.has_variant_target,
+        .fn_sym, .overload_group_sym => mask.has_fn_target,
+        .param_sym => mask.has_param_target,
+        .local_let_sym, .local_var_sym => mask.has_local_target,
+        else => true,
+    };
+}
+
+/// Looks up `cand_name` lexically across all namespaces and returns its canonical `SymbolIndex` iff `is_attribute_schema`.
 fn lookupLexicalSchemaCandidate(
     session: *LspSession,
     search_scope: ScopeId,
@@ -11973,7 +12594,7 @@ fn lookupLexicalSchemaCandidate(
 ) SymbolIndex {
     if (search_scope.isNone() or cand_name.len == 0) return .none;
     const cand_id = session.db.interner.lookup(cand_name) orelse return .none;
-    switch (session.db.symbol_table.lookupLexical(search_scope, cand_id, NamespaceMask.TYPE_ONLY)) {
+    switch (session.db.symbol_table.lookupLexical(search_scope, cand_id, NamespaceMask.ALL)) {
         .found => |found_idx| {
             const canon_idx = ensureResolvedTargetSymbol(session, found_idx);
             if (!canon_idx.isNone()) {
@@ -11994,12 +12615,31 @@ fn resolveAttributeSchemaCursorSymbol(
     file_id: FileId,
     enclosing_def_id: DefId,
     attr_name: []const u8,
+    annotated_target_kind: ?SymbolKind,
 ) !SymbolIndex {
     const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id);
+    const effective_target_kind: ?SymbolKind = annotated_target_kind orelse blk_enc: {
+        if (!enclosing_def_id.isNone()) {
+            if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
+                if (!enc_idx.isNone() and enc_idx.asInt() < session.db.symbol_table.countSymbols()) {
+                    break :blk_enc session.db.symbol_table.getSymbol(enc_idx).kind;
+                }
+            }
+        }
+        break :blk_enc null;
+    };
 
-    // [1] Lexical `TYPE_ONLY` lookup of `<ident>`, `<PascalCase(ident)>`, and `<PascalCase(ident)>Attr`:
+    // [1] Lexical lookup of `<ident>` (including `snake_case` selective `use` aliases), `<PascalCase>`, and `<PascalCase>Attr`:
     const direct_hit = lookupLexicalSchemaCandidate(session, search_scope, attr_name);
-    if (!direct_hit.isNone()) return direct_hit;
+    if (!direct_hit.isNone()) {
+        if (std.mem.eql(u8, attr_name, "serde") and
+            !isSchemaAllowedForAnnotatedTarget(session.db.symbol_table.getSymbol(direct_hit).*, effective_target_kind))
+        {
+            const cont_hit = lookupLexicalSchemaCandidate(session, search_scope, "SerdeContainerAttr");
+            if (!cont_hit.isNone()) return cont_hit;
+        }
+        return direct_hit;
+    }
 
     if (attr_name.len > 0 and attr_name[0] >= 'a' and attr_name[0] <= 'z') {
         var pascal_buf: [120]u8 = undefined;
@@ -12011,35 +12651,42 @@ fn resolveAttributeSchemaCursorSymbol(
         if (std.fmt.bufPrint(&suffixed_buf, "{s}Attr", .{pascal_name})) |with_attr| {
             const suffixed_hit = lookupLexicalSchemaCandidate(session, search_scope, with_attr);
             if (!suffixed_hit.isNone()) {
-                if (std.mem.eql(u8, attr_name, "serde") and !enclosing_def_id.isNone()) {
-                    if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
-                        const enc_kind = session.db.symbol_table.getSymbol(enc_idx).kind;
-                        const hit_mask = session.db.symbol_table.getSymbol(suffixed_hit).attr_target_mask;
-                        const is_container_miss = (enc_kind == .struct_sym and !hit_mask.has_struct_target) or
-                            (enc_kind == .enum_sym and !hit_mask.has_enum_target);
-                        if (is_container_miss) {
-                            const cont_hit = lookupLexicalSchemaCandidate(session, search_scope, "SerdeContainerAttr");
-                            if (!cont_hit.isNone()) return cont_hit;
-                        }
-                    }
+                if (std.mem.eql(u8, attr_name, "serde") and
+                    !isSchemaAllowedForAnnotatedTarget(
+                        session.db.symbol_table.getSymbol(suffixed_hit).*,
+                        effective_target_kind,
+                    ))
+                {
+                    const cont_hit = lookupLexicalSchemaCandidate(session, search_scope, "SerdeContainerAttr");
+                    if (!cont_hit.isNone()) return cont_hit;
                 }
                 return suffixed_hit;
             }
         } else |_| {}
     }
 
-    // [2] Fallback `.std_core` `cx.cli` and `cx.serde` submodule scopes (strictly requiring `is_attribute_schema`):
+    // [2] Fallback `.std_core` `cx.{cli,serde,test,bench}` submodule scopes (strictly requiring `is_attribute_schema`):
     if (STD_CORE_ATTR_SCHEMA_MAP.get(attr_name)) |spec| {
         const sub_scope = try resolveStdCoreTargetScope(session, spec.submod_name);
         if (!sub_scope.isNone()) {
+            const prefer_serde_container = std.mem.eql(u8, attr_name, "serde") and
+                (effective_target_kind == .struct_sym or effective_target_kind == .enum_sym);
+            const primary_lookup_name: []const u8 = if (prefer_serde_container)
+                "SerdeContainerAttr"
+            else
+                spec.symbol_name;
+
             var cand_idx: SymbolIndex = .none;
-            if (session.db.interner.lookup(spec.symbol_name)) |primary_id| {
+            if (session.db.interner.lookup(primary_lookup_name)) |primary_id| {
                 cand_idx = ensureResolvedTargetSymbol(
                     session,
                     session.db.symbol_table.lookupInScopeDirect(sub_scope, primary_id, NamespaceMask.TYPE_ONLY),
                 );
             }
-            if (cand_idx.isNone() and std.mem.eql(u8, spec.symbol_name, "SerdeContainerAttr")) {
+            if (cand_idx.isNone() and
+                (std.mem.eql(u8, primary_lookup_name, "SerdeContainerAttr") or
+                    std.mem.eql(u8, spec.symbol_name, "SerdeContainerAttr")))
+            {
                 if (session.db.interner.lookup("SerdeAttr")) |alt_id| {
                     cand_idx = ensureResolvedTargetSymbol(
                         session,
@@ -12056,6 +12703,318 @@ fn resolveAttributeSchemaCursorSymbol(
         }
     }
     return .none;
+}
+
+/// Extracted CST context of an enclosing `.attribute` annotation and its immediate parent CST container.
+const EnclosingAttrCstContext = struct {
+    /// CST node index of the `.attribute` subtree.
+    attr_cst: CstNodeIndex,
+    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
+    parent_cst_kind: ?CstNodeKind,
+    /// Extracted `@<attr_name>` identifier slice.
+    attr_name: []const u8,
+    /// Token index of `@<attr_name>`.
+    attr_name_tok: TokenIndex,
+    /// Outer opening `(` token index (`.none` when argumentless).
+    lparen_tok: TokenIndex,
+    /// Outer closing `)` token index (`.none` when unclosed mid-edit).
+    rparen_tok: TokenIndex,
+};
+
+/// Finds the enclosing `.attribute` CST node containing `tok_idx` within `root_cst` (or the whole file when `.none`).
+fn findEnclosingAttributeCstForToken(
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    root_cst: CstNodeIndex,
+    tok_idx: TokenIndex,
+) ?EnclosingAttrCstContext {
+    const cst_total = cst_arena.countNodes();
+    const tok_count = token_buffer.countTokens();
+    if (tok_idx.isNone() or tok_idx.asInt() >= tok_count or cst_total == 0) return null;
+
+    var start_idx: usize = 0;
+    var end_idx: usize = cst_total;
+    if (!root_cst.isNone() and root_cst.asInt() < cst_total) {
+        start_idx = root_cst.asInt();
+        end_idx = @min(
+            start_idx + @max(@as(usize, cst_arena.getNode(root_cst).subtree_size), 1),
+            cst_total,
+        );
+    }
+
+    const StackEntry = struct { end_cst: usize, kind: CstNodeKind };
+    var parent_stack: [48]StackEntry = undefined;
+    var stack_len: usize = 0;
+
+    var idx: usize = start_idx;
+    while (idx < end_idx) {
+        while (stack_len > 0 and idx >= parent_stack[stack_len - 1].end_cst) {
+            stack_len -= 1;
+        }
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const node_rec = cst_arena.getNode(node_id);
+        const sub_end = @min(end_idx, idx + @max(@as(usize, node_rec.subtree_size), 1));
+
+        if (node_rec.kind == .attribute) {
+            var attr_name: []const u8 = "";
+            var attr_name_tok: TokenIndex = .none;
+            var lparen_tok: TokenIndex = .none;
+            var rparen_tok: TokenIndex = .none;
+            var min_tok: u32 = std.math.maxInt(u32);
+            var max_tok: u32 = 0;
+            var has_any_tok = false;
+            var paren_depth: u32 = 0;
+
+            var cur = idx + 1;
+            while (cur < sub_end) : (cur += 1) {
+                const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (leaf.subtree_size > 1 or leaf.token.isNone() or leaf.token.asInt() >= tok_count) continue;
+                const t_rec = token_buffer.getToken(leaf.token);
+                if (t_rec.flags.is_synthesized) continue;
+                has_any_tok = true;
+                if (leaf.token.asInt() < min_tok) min_tok = leaf.token.asInt();
+                if (leaf.token.asInt() > max_tok) max_tok = leaf.token.asInt();
+
+                if (t_rec.kind == .at and attr_name.len == 0) continue;
+                if (attr_name.len == 0 and isIdentifierOrKeywordToken(t_rec.kind)) {
+                    attr_name = symbol_resolver.extractTokenSlice(source, token_buffer, leaf.token);
+                    attr_name_tok = leaf.token;
+                    continue;
+                }
+                if (t_rec.kind == .lparen) {
+                    if (paren_depth == 0) lparen_tok = leaf.token;
+                    paren_depth += 1;
+                } else if (t_rec.kind == .rparen and paren_depth > 0) {
+                    paren_depth -= 1;
+                    if (paren_depth == 0 and rparen_tok.isNone()) {
+                        rparen_tok = leaf.token;
+                    }
+                }
+            }
+
+            if (has_any_tok and tok_idx.asInt() >= min_tok and tok_idx.asInt() <= max_tok) {
+                const parent_kind: ?CstNodeKind = if (stack_len > 0)
+                    parent_stack[stack_len - 1].kind
+                else
+                    null;
+                return .{
+                    .attr_cst = node_id,
+                    .parent_cst_kind = parent_kind,
+                    .attr_name = attr_name,
+                    .attr_name_tok = attr_name_tok,
+                    .lparen_tok = lparen_tok,
+                    .rparen_tok = rparen_tok,
+                };
+            }
+            idx = sub_end;
+            continue;
+        }
+
+        if (node_rec.subtree_size > 1 and stack_len < parent_stack.len) {
+            parent_stack[stack_len] = .{ .end_cst = sub_end, .kind = node_rec.kind };
+            stack_len += 1;
+        }
+        idx += 1;
+    }
+    return null;
+}
+
+/// Resolved `@attribute(key: …)` schema argument key hit at a cursor or semantic token.
+const ResolvedAttrArgKeyHit = struct {
+    /// Resolved `.field_sym` inside `schema_sym.target_scope`.
+    field_sym: SymbolIndex,
+    /// Canonical `@attribute_schema` `.struct_sym`.
+    schema_sym: SymbolIndex,
+    /// Surface `@<attr_name>` spelling at the invocation site.
+    attr_name: []const u8,
+};
+
+/// Resolves an `@attribute(key: …)` argument key token via `attr_key_tokens` side-tables + live CST Early-Cutoff fallback.
+fn resolveAttributeArgKeyAtToken(
+    session: *LspSession,
+    file_id: FileId,
+    src: []const u8,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    enclosing_def_id: DefId,
+    tok_idx: TokenIndex,
+) !?ResolvedAttrArgKeyHit {
+    const tok_count = parsed_art.token_buffer.countTokens();
+    if (tok_idx.isNone() or tok_idx.asInt() >= tok_count) return null;
+    const tok_rec = parsed_art.token_buffer.getToken(tok_idx);
+    if (tok_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(tok_rec.kind)) return null;
+    if (tok_idx.asInt() > 0 and
+        parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind == .at)
+    {
+        return null;
+    }
+    const tok_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, tok_idx);
+    if (tok_lex.len == 0) return null;
+
+    var root_cst: CstNodeIndex = .none;
+    if (!enclosing_def_id.isNone()) {
+        if (session.db.extractItemTree(file_id) catch null) |tree| {
+            if (tree.getEntry(enclosing_def_id)) |enc_entry| {
+                root_cst = enc_entry.cst_node;
+            }
+        }
+    }
+
+    // [1] Fast $O(1)$ lookup in cached `def_side_tables` and fingerprint-valid `file_side_tables`:
+    if (!enclosing_def_id.isNone()) {
+        if (session.db.def_side_tables.getPtr(enclosing_def_id.asInt())) |def_st| {
+            for (def_st.attr_key_tokens) |binding| {
+                if (def_st.resolveAttrKeyToken(&parsed_art.ast_arena, tok_count, binding) == tok_idx and
+                    !binding.field_sym_idx.isNone())
+                {
+                    const attr_ctx_opt = findEnclosingAttributeCstForToken(
+                        src,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        root_cst,
+                        tok_idx,
+                    ) orelse findEnclosingAttributeCstForToken(
+                        src,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        .none,
+                        tok_idx,
+                    );
+                    const field_canon = ensureResolvedTargetSymbol(session, binding.field_sym_idx);
+                    const schema_canon = ensureResolvedTargetSymbol(session, binding.schema_sym_idx);
+                    if (!field_canon.isNone()) {
+                        return .{
+                            .field_sym = field_canon,
+                            .schema_sym = schema_canon,
+                            .attr_name = if (attr_ctx_opt) |ctx| ctx.attr_name else "",
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if (session.db.file_side_tables.getPtr(file_id.asInt())) |file_st| {
+        if (file_st.ast_fingerprint.low == parsed_art.ast_fingerprint.low and
+            file_st.ast_fingerprint.high == parsed_art.ast_fingerprint.high)
+        {
+            for (file_st.attr_key_tokens) |binding| {
+                if (file_st.resolveAttrKeyToken(&parsed_art.ast_arena, tok_count, binding) == tok_idx and
+                    !binding.field_sym_idx.isNone())
+                {
+                    const attr_ctx_opt = findEnclosingAttributeCstForToken(
+                        src,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        root_cst,
+                        tok_idx,
+                    ) orelse findEnclosingAttributeCstForToken(
+                        src,
+                        &parsed_art.token_buffer,
+                        &parsed_art.cst_arena,
+                        .none,
+                        tok_idx,
+                    );
+                    const field_canon = ensureResolvedTargetSymbol(session, binding.field_sym_idx);
+                    const schema_canon = ensureResolvedTargetSymbol(session, binding.schema_sym_idx);
+                    if (!field_canon.isNone()) {
+                        return .{
+                            .field_sym = field_canon,
+                            .schema_sym = schema_canon,
+                            .attr_name = if (attr_ctx_opt) |ctx| ctx.attr_name else "",
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // [2] Live CST `.attribute` subtree fallback (resilient under Early-Cutoff body edits):
+    const attr_ctx = findEnclosingAttributeCstForToken(
+        src,
+        &parsed_art.token_buffer,
+        &parsed_art.cst_arena,
+        root_cst,
+        tok_idx,
+    ) orelse findEnclosingAttributeCstForToken(
+        src,
+        &parsed_art.token_buffer,
+        &parsed_art.cst_arena,
+        .none,
+        tok_idx,
+    ) orelse return null;
+
+    if (attr_ctx.attr_name.len == 0 or attr_ctx.lparen_tok.isNone()) return null;
+    if (std.mem.eql(u8, attr_ctx.attr_name, "expect") or
+        std.mem.eql(u8, attr_ctx.attr_name, "allow") or
+        std.mem.eql(u8, attr_ctx.attr_name, "cfg") or
+        std.mem.eql(u8, attr_ctx.attr_name, "derive"))
+    {
+        return null;
+    }
+
+    const start_tok_raw: usize = attr_ctx.lparen_tok.asInt() + 1;
+    const end_tok_raw: usize = if (!attr_ctx.rparen_tok.isNone())
+        attr_ctx.rparen_tok.asInt()
+    else
+        tok_count;
+    if (tok_idx.asInt() < start_tok_raw or tok_idx.asInt() >= end_tok_raw) return null;
+
+    var inner_depth: u32 = 0;
+    var prev_non_synth: TokenKind = .lparen;
+    var is_key_slot = false;
+    var scan_raw: usize = start_tok_raw;
+    while (scan_raw < end_tok_raw) : (scan_raw += 1) {
+        const scan_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(scan_raw)));
+        if (scan_rec.flags.is_synthesized) continue;
+        if (scan_raw == tok_idx.asInt()) {
+            if (inner_depth == 0 and (prev_non_synth == .lparen or prev_non_synth == .comma)) {
+                var next_raw = scan_raw + 1;
+                while (next_raw < end_tok_raw and
+                    parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(next_raw))).flags.is_synthesized)
+                {
+                    next_raw += 1;
+                }
+                if (next_raw < end_tok_raw) {
+                    const next_kind = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(next_raw))).kind;
+                    is_key_slot = (next_kind == .colon or next_kind == .eq);
+                }
+            }
+            break;
+        }
+        if (scan_rec.kind == .lparen or scan_rec.kind == .lbracket or scan_rec.kind == .lbrace) {
+            inner_depth += 1;
+        } else if (scan_rec.kind == .rparen or scan_rec.kind == .rbracket or scan_rec.kind == .rbrace) {
+            inner_depth -|= 1;
+        }
+        prev_non_synth = scan_rec.kind;
+    }
+    if (!is_key_slot) return null;
+
+    const annotated_kind = parentCstKindToAnnotatedSymbolKind(attr_ctx.parent_cst_kind);
+    const schema_sym_idx = try resolveAttributeSchemaCursorSymbol(
+        session,
+        file_id,
+        enclosing_def_id,
+        attr_ctx.attr_name,
+        annotated_kind,
+    );
+    if (schema_sym_idx.isNone() or schema_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) return null;
+    const schema_sym = session.db.symbol_table.getSymbol(schema_sym_idx).*;
+    if (schema_sym.target_scope.isNone()) return null;
+    const key_name_id = session.db.interner.lookup(tok_lex) orelse return null;
+    const found_field = session.db.symbol_table.lookupInScopeDirect(
+        schema_sym.target_scope,
+        key_name_id,
+        NamespaceMask.VALUE_ONLY,
+    );
+    if (found_field.isNone() or found_field.asInt() >= session.db.symbol_table.countSymbols()) return null;
+    if (session.db.symbol_table.getSymbol(found_field).kind != .field_sym) return null;
+
+    return .{
+        .field_sym = found_field,
+        .schema_sym = schema_sym_idx,
+        .attr_name = attr_ctx.attr_name,
+    };
 }
 
 /// Resolves a `@derive(…)` argument to its canonical trait symbol across lexical, `.std_core`, and `cx` prelude scopes.
@@ -12906,16 +13865,28 @@ fn resolveCursorTarget(
         }
     }
 
-    // [1a] Resolve `@<attr>` (`is_attribute_schema` structs) and `@derive(…)` trait arguments before value/group lookups:
+    // [1a] Resolve `@<attr>` (`is_attribute_schema` structs), `@derive(…)`, and `@attr(key: …)` keys:
     if (tok_idx.asInt() > 0 and
         parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind == .at)
     {
         if (!INTRINSIC_HOVER_MAP.has(tok_lex) and !BUILTIN_ATTR_HOVER_MAP.has(tok_lex)) {
+            const attr_ctx_opt = findEnclosingAttributeCstForToken(
+                src,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                .none,
+                tok_idx,
+            );
+            const annotated_kind = if (attr_ctx_opt) |ctx|
+                parentCstKindToAnnotatedSymbolKind(ctx.parent_cst_kind)
+            else
+                null;
             const schema_sym_idx = try resolveAttributeSchemaCursorSymbol(
                 session,
                 file_id,
                 result.enclosing_def_id,
                 tok_lex,
+                annotated_kind,
             );
             if (!schema_sym_idx.isNone()) {
                 result.symbol_index = schema_sym_idx;
@@ -12935,6 +13906,20 @@ fn resolveCursorTarget(
             result.symbol_index = derive_sym_idx;
             result.type_id = session.db.symbol_table.getSymbol(derive_sym_idx).type_id;
         }
+        return result;
+    }
+    if (try resolveAttributeArgKeyAtToken(
+        session,
+        file_id,
+        src,
+        parsed_art,
+        result.enclosing_def_id,
+        tok_idx,
+    )) |attr_key_hit| {
+        result.symbol_index = attr_key_hit.field_sym;
+        result.type_id = session.db.symbol_table.getSymbol(attr_key_hit.field_sym).type_id;
+        result.attr_schema_sym = attr_key_hit.schema_sym;
+        result.attr_invoked_name = attr_key_hit.attr_name;
         return result;
     }
 
@@ -13000,16 +13985,22 @@ fn resolveCursorTarget(
                     );
                     while (ast_raw < ast_limit) : (ast_raw += 1) {
                         const ast_id = NodeIndex.fromInt(ast_raw);
-                        if (resolveAstNodeFocalToken(parsed_art, ast_id) != tok_idx) continue;
-
+                        const ast_node = parsed_art.ast_arena.getNode(ast_id);
                         const cand_sym = side_tables.getNodeSymbol(ast_id);
+                        const is_focal_hit = resolveAstNodeFocalToken(parsed_art, ast_id) == tok_idx or
+                            (ast_node.tag == .index_expr and tok_rec.kind == .rbracket and
+                                !cand_sym.isNone() and
+                                resolveIndexExprClosingBracketToken(parsed_art, ast_id) == tok_idx);
+                        if (!is_focal_hit) continue;
+
                         const cand_ty = side_tables.getNodeType(ast_id);
                         if (!cand_sym.isNone()) {
                             result.symbol_index = cand_sym;
-                            const ast_tag = parsed_art.ast_arena.getNode(ast_id).tag;
+                            const ast_tag = ast_node.tag;
                             const is_stmt_decl = ast_tag == .type_alias_decl or ast_tag == .const_decl or
                                 ast_tag == .fn_decl or ast_tag == .struct_decl or ast_tag == .enum_decl or
-                                ast_tag == .union_decl or ast_tag == .bit_field_decl or ast_tag == .trait_decl;
+                                ast_tag == .union_decl or ast_tag == .bit_field_decl or ast_tag == .trait_decl or
+                                ast_tag == .mod_decl;
                             if (!cand_ty.isError() and !is_stmt_decl) {
                                 result.type_id = cand_ty;
                             } else {
@@ -13258,7 +14249,7 @@ fn resolveCursorTarget(
             if (session.db.interner.lookup(tok_lex)) |name_id| {
                 const ns_mask: NamespaceMask = switch (tok_rec.kind) {
                     .type_ident => NamespaceMask.TYPE_OR_VALUE,
-                    .const_ident => NamespaceMask.CONST_ONLY,
+                    .const_ident => NamespaceMask.VALUE_OR_CONST,
                     else => NamespaceMask.ALL,
                 };
                 switch (session.db.symbol_table.lookupLexical(mod_scope, name_id, ns_mask)) {
@@ -13807,6 +14798,12 @@ fn resolveModuleBackingFileId(
     sym: SymbolRecord,
 ) FileId {
     if (!target.external_mod_file_id.isNone()) return target.external_mod_file_id;
+    if (!sym.ast_node.isNone()) return .none;
+    if (!sym.target_scope.isNone() and sym.target_scope.asInt() < session.db.symbol_table.scope_arena.countScopes()) {
+        if (!session.db.symbol_table.scope_arena.getScope(sym.target_scope).owner_def_id.isNone()) {
+            return .none;
+        }
+    }
 
     if (!sym.decl_span.file_id.isNone()) {
         const decl_fid = sym.decl_span.file_id;
@@ -14546,7 +15543,10 @@ fn appendFnHoverContractBullets(
         summary_opt = session.db.getSastSummaryProj(sym.def_id) catch null;
     } else if (!sym.owner_def_id.isNone()) {
         _ = session.db.verifySastMir(sym.owner_def_id) catch {};
-        summary_opt = session.db.sast_sym_summaries.get(sym_idx.asInt());
+        summary_opt = session.db.lookupMethodSastSummary(sym_idx);
+    }
+    if (summary_opt == null) {
+        summary_opt = session.db.lookupMethodSastSummary(sym_idx);
     }
     const summary = summary_opt orelse return;
     const inferred_eff = summary.inferredEffects();
@@ -15282,13 +16282,165 @@ fn writeFormattedBitFieldHover(
     try writer.writeByte('}');
 }
 
-/// Formats `.field_sym` hover card, enriching `bit_field` members (`DR-31` §3.2) and positional tuple-struct `.0` fields.
+/// Resolves the owning `@attribute_schema` `.struct_sym` for `.field_sym` `field_sym` (`.none` when non-schema).
+fn resolveAttrSchemaOwnerStruct(session: *const LspSession, field_sym: SymbolRecord) SymbolIndex {
+    if (field_sym.kind != .field_sym or field_sym.scope_id.isNone()) return .none;
+    if (!field_sym.owner_def_id.isNone()) {
+        if (session.db.symbol_table.def_to_symbol.get(field_sym.owner_def_id.asInt())) |owner_idx| {
+            if (!owner_idx.isNone() and owner_idx.asInt() < session.db.symbol_table.countSymbols()) {
+                const owner_sym = session.db.symbol_table.getSymbol(owner_idx).*;
+                if (owner_sym.kind == .struct_sym and owner_sym.flags.is_attribute_schema and
+                    owner_sym.target_scope == field_sym.scope_id)
+                {
+                    return owner_idx;
+                }
+            }
+        }
+    }
+    if (!field_sym.decl_span.file_id.isNone()) {
+        if (session.db.getFileLiveSymbolBounds(field_sym.decl_span.file_id)) |bounds| {
+            var sym_raw = bounds.sym_start;
+            while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
+                const cand_idx = SymbolIndex.fromInt(sym_raw);
+                const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
+                if (cand_sym.kind == .struct_sym and cand_sym.flags.is_attribute_schema and
+                    cand_sym.target_scope == field_sym.scope_id)
+                {
+                    return cand_idx;
+                }
+            }
+        }
+    }
+    return .none;
+}
+
+/// Extracts a compact single-line `<= 64`-byte default initializer slice (`= <expr>`) for `field_sym` when present.
+fn tryExtractStructFieldDefaultExprText(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    owner_sym: SymbolRecord,
+    field_sym: SymbolRecord,
+) !?[]const u8 {
+    const decl_fid = if (!field_sym.decl_span.file_id.isNone())
+        field_sym.decl_span.file_id
+    else
+        owner_sym.decl_span.file_id;
+    if (decl_fid.isNone() or !session.db.source_inputs.contains(decl_fid.asInt())) return null;
+    const src = session.db.getSourceText(decl_fid) catch (getLiveDocumentSource(session, decl_fid) orelse return null);
+    _ = session.db.parseCst(decl_fid) catch return null;
+    const parsed_art = session.db.parsed_artifacts.getPtr(decl_fid.asInt()) orelse return null;
+    const cst_total = parsed_art.cst_arena.countNodes();
+    const tok_count = parsed_art.token_buffer.countTokens();
+
+    var field_cst: CstNodeIndex = .none;
+    if (!field_sym.cst_node.isNone() and field_sym.cst_node.asInt() < cst_total and
+        parsed_art.cst_arena.getNode(field_sym.cst_node).kind == .struct_field)
+    {
+        field_cst = field_sym.cst_node;
+    } else if (!owner_sym.cst_node.isNone() and owner_sym.cst_node.asInt() < cst_total) {
+        const owner_start: usize = owner_sym.cst_node.asInt();
+        const owner_end = @min(
+            owner_start + @max(@as(usize, parsed_art.cst_arena.getNode(owner_sym.cst_node).subtree_size), 1),
+            cst_total,
+        );
+        var cur = owner_start + 1;
+        while (cur < owner_end) {
+            const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+            const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+            const sub_end = @min(cur + @max(@as(usize, sub_rec.subtree_size), 1), owner_end);
+            if (sub_rec.kind == .struct_field) {
+                var leaf_cur = cur + 1;
+                while (leaf_cur < sub_end) {
+                    const leaf = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(leaf_cur)));
+                    if (leaf.kind == .attribute or leaf.kind == .visibility_modifier) {
+                        leaf_cur += @max(@as(usize, leaf.subtree_size), 1);
+                        continue;
+                    }
+                    if (leaf.subtree_size <= 1 and !leaf.token.isNone() and leaf.token.asInt() < tok_count) {
+                        const tok_rec = parsed_art.token_buffer.getToken(leaf.token);
+                        if (tok_rec.kind == .colon) break;
+                        if (isUserIdentifierToken(tok_rec.kind)) {
+                            const name_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, leaf.token);
+                            if (std.mem.eql(u8, name_lex, field_sym.name_text)) {
+                                field_cst = sub_id;
+                            }
+                            break;
+                        }
+                    }
+                    leaf_cur += 1;
+                }
+                if (!field_cst.isNone()) break;
+                cur = sub_end;
+                continue;
+            }
+            cur += 1;
+        }
+    }
+    if (field_cst.isNone()) return null;
+
+    const sf_start: usize = field_cst.asInt();
+    const sf_end = @min(
+        sf_start + @max(@as(usize, parsed_art.cst_arena.getNode(field_cst).subtree_size), 1),
+        cst_total,
+    );
+    var has_seen_colon = false;
+    var eq_after_cst: ?usize = null;
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var scan_cur = sf_start + 1;
+    while (scan_cur < sf_end) {
+        const sub = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_cur)));
+        if (!has_seen_colon and (sub.kind == .attribute or sub.kind == .visibility_modifier)) {
+            scan_cur += @max(@as(usize, sub.subtree_size), 1);
+            continue;
+        }
+        const is_leaf = sub.subtree_size <= 1 and !sub.flags.is_bracketed;
+        if (is_leaf and !sub.flags.is_missing_or_injected and !sub.token.isNone() and sub.token.asInt() < tok_count) {
+            const tok_kind = parsed_art.token_buffer.getToken(sub.token).kind;
+            if (tok_kind == .lparen) paren_depth += 1 else if (tok_kind == .rparen) paren_depth -|= 1;
+            if (tok_kind == .lbracket) bracket_depth += 1 else if (tok_kind == .rbracket) bracket_depth -|= 1;
+            if (tok_kind == .lbrace) brace_depth += 1 else if (tok_kind == .rbrace) brace_depth -|= 1;
+            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (tok_kind == .colon and !has_seen_colon) {
+                    has_seen_colon = true;
+                } else if (tok_kind == .eq and has_seen_colon) {
+                    eq_after_cst = scan_cur + 1;
+                    break;
+                }
+            }
+        }
+        scan_cur += 1;
+    }
+
+    const default_start = eq_after_cst orelse return null;
+    if (default_start >= sf_end) return null;
+    var default_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    if (!try writeCstTokenRangeCompact(
+        src,
+        &parsed_art.token_buffer,
+        &parsed_art.cst_arena,
+        default_start,
+        sf_end,
+        &default_buf.writer,
+    )) {
+        return null;
+    }
+    const trimmed = std.mem.trim(u8, std.mem.trimEnd(u8, default_buf.written(), " \t\r\n,"), " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (trimmed.len > 64) return "…";
+    return trimmed;
+}
+
+/// Formats `.field_sym` hover card, enriching `@attribute_schema` keys, `bit_field` members (`DR-31` §3.2), and `.0` fields.
 fn writeFormattedFieldHover(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
     sym_idx: SymbolIndex,
     raw_sym: SymbolRecord,
     cursor_type_id: TypeId,
+    attr_schema_sym_hint: SymbolIndex,
+    attr_invoked_name: []const u8,
     writer: *std.Io.Writer,
 ) !void {
     if (!raw_sym.owner_def_id.isNone()) {
@@ -15341,6 +16493,24 @@ fn writeFormattedFieldHover(
         }
     }
 
+    const owner_schema_idx: SymbolIndex = if (!attr_schema_sym_hint.isNone() and
+        attr_schema_sym_hint.asInt() < session.db.symbol_table.countSymbols())
+        attr_schema_sym_hint
+    else
+        resolveAttrSchemaOwnerStruct(session, sym);
+    const owner_schema_opt: ?SymbolRecord = if (!owner_schema_idx.isNone()) blk_schema: {
+        const cand_schema = session.db.symbol_table.getSymbol(owner_schema_idx).*;
+        break :blk_schema if (cand_schema.flags.is_attribute_schema) cand_schema else null;
+    } else null;
+
+    if (owner_schema_opt) |owner_schema| {
+        if (attr_invoked_name.len > 0 and !std.mem.eql(u8, attr_invoked_name, owner_schema.name_text)) {
+            try writer.print("// @{s} ({s})\n", .{ attr_invoked_name, owner_schema.name_text });
+        } else {
+            try writer.print("// @attribute_schema {s}\n", .{owner_schema.name_text});
+        }
+    }
+
     var type_buf: [256]u8 = undefined;
     const eff_ty = if (!cursor_type_id.isError()) cursor_type_id else sym.type_id;
     const ty_str = session.db.type_pool.formatTypeDisplay(
@@ -15354,6 +16524,14 @@ fn writeFormattedFieldHover(
         try writer.print(".{s}: {s}", .{ sym.name_text, ty_str });
     } else {
         try writer.print("{s}: {s}", .{ sym.name_text, ty_str });
+    }
+
+    if (owner_schema_opt) |owner_schema| {
+        if (try tryExtractStructFieldDefaultExprText(session, arena_alloc, owner_schema, sym)) |def_txt| {
+            try writer.print(" = {s}", .{def_txt});
+        } else if (sym.sym_extra_flags.has_field_default) {
+            try writer.writeAll(" = …");
+        }
     }
 }
 
@@ -16227,7 +17405,16 @@ fn handleHoverRequest(
                 }
             },
             .field_sym => {
-                try writeFormattedFieldHover(session, arena_alloc, sym_idx, sym, target.type_id, mw);
+                try writeFormattedFieldHover(
+                    session,
+                    arena_alloc,
+                    sym_idx,
+                    sym,
+                    target.type_id,
+                    target.attr_schema_sym,
+                    target.attr_invoked_name,
+                    mw,
+                );
             },
             .enum_variant_sym => {
                 var enum_buf: [256]u8 = undefined;
@@ -16258,7 +17445,19 @@ fn handleHoverRequest(
                 }
             },
             .module_sym => {
-                try mw.print("use {s}", .{sym.name_text});
+                const is_inline_mod = resolveModuleBackingFileId(session, target, sym).isNone() and
+                    (!sym.ast_node.isNone() or
+                        (!sym.target_scope.isNone() and
+                            sym.target_scope.asInt() < session.db.symbol_table.scope_arena.countScopes() and
+                            !session.db.symbol_table.scope_arena.getScope(sym.target_scope).owner_def_id.isNone()));
+                if (is_inline_mod) {
+                    if (sym.visibility != .private) {
+                        try mw.print("{s} ", .{sym.visibility.asKeywordSlice()});
+                    }
+                    try mw.print("mod {s}", .{sym.name_text});
+                } else {
+                    try mw.print("use {s}", .{sym.name_text});
+                }
             },
             .type_param_sym => {
                 try writeFormattedTypeParamHover(session, sym, mw);
@@ -16343,6 +17542,9 @@ fn handleHoverRequest(
             try appendFnHoverContractBullets(session, sym_idx, sym, mw);
         }
     } else {
+        if (try tryBuildBuiltinMethodHover(session, arena_alloc, fid, target)) |builtin_method_md| {
+            return writeMarkdownHoverFrame(session, fid, target.token_span, builtin_method_md, out_writer, rpc_id);
+        }
         const eff_tok_kind: ?TokenKind = target.resolved_token_kind orelse blk_tk: {
             if (session.db.parsed_artifacts.getPtr(fid.asInt())) |parsed_art| {
                 if (target.token_index.asInt() < parsed_art.token_buffer.countTokens()) {
@@ -16534,19 +17736,723 @@ fn tryBuildLintSelectorHover(
     return null;
 }
 
-/// Resolves `@cfg(…)` target/mode/feature identifiers at `cursor_byte` into typed Markdown hover cards.
-fn tryBuildCfgPredicateHover(
+/// Canonical signature, completion detail, and documentation entry for a compiler built-in inherent method.
+const BuiltinMethodDocSpec = struct {
+    /// Method identifier name.
+    name: []const u8,
+    /// Concise completion signature detail (`fn(…): …`).
+    detail: []const u8,
+    /// Optional contract prefix rendered in hover code fences (`@no_alloc @no_panic @must_use`).
+    contracts: []const u8 = "@no_alloc @no_panic @must_use",
+    /// Concise human-readable CommonMark summary.
+    summary: []const u8,
+};
+
+/// Appends `spec` to `out_specs` when `filter_exact_name` is `null` or matches `spec.name` identically.
+fn maybeAppendBuiltinMethodSpec(
+    arena_alloc: std.mem.Allocator,
+    filter_exact_name: ?[]const u8,
+    out_specs: *std.ArrayListUnmanaged(BuiltinMethodDocSpec),
+    spec: BuiltinMethodDocSpec,
+) !void {
+    if (filter_exact_name) |wanted_name| {
+        if (!std.mem.eql(u8, spec.name, wanted_name)) return;
+    }
+    try out_specs.append(arena_alloc, spec);
+}
+
+/// Appends the 13 scalar `SW-030` ASCII classification and case-conversion methods on `u8` or `char` (`self_name`).
+fn appendScalarAsciiBuiltinMethodSpecs(
+    arena_alloc: std.mem.Allocator,
+    self_name: []const u8,
+    filter_exact_name: ?[]const u8,
+    out_specs: *std.ArrayListUnmanaged(BuiltinMethodDocSpec),
+) !void {
+    const AsciiPredEntry = struct { name: []const u8, summary: []const u8 };
+    for ([_]AsciiPredEntry{
+        .{ .name = "is_ascii", .summary = "Returns `true` if `self` lies in the 7-bit US-ASCII range (`0x00..=0x7F`)." },
+        .{ .name = "is_ascii_digit", .summary = "Returns `true` if `self` is an ASCII decimal digit (`'0'..='9'`)." },
+        .{
+            .name = "is_ascii_hexdigit",
+            .summary = "Returns `true` if `self` is an ASCII hexadecimal digit (`'0'..='9'`, `'a'..='f'`, or `'A'..='F'`).",
+        },
+        .{
+            .name = "is_ascii_alphabetic",
+            .summary = "Returns `true` if `self` is an ASCII alphabetic letter (`'a'..='z'` or `'A'..='Z'`).",
+        },
+        .{
+            .name = "is_ascii_alphanumeric",
+            .summary = "Returns `true` if `self` is an ASCII letter or decimal digit.",
+        },
+        .{
+            .name = "is_ascii_whitespace",
+            .summary = "Returns `true` if `self` is WHATWG/RFC ASCII whitespace (`' '`, `'\\t'`, `'\\n'`, `'\\x0C'`, or `'\\r'`).",
+        },
+        .{ .name = "is_ascii_lowercase", .summary = "Returns `true` if `self` is an ASCII lowercase letter (`'a'..='z'`)." },
+        .{ .name = "is_ascii_uppercase", .summary = "Returns `true` if `self` is an ASCII uppercase letter (`'A'..='Z'`)." },
+        .{
+            .name = "is_ascii_control",
+            .summary = "Returns `true` if `self` is an ASCII control code (`0x00..=0x1F` or `0x7F`).",
+        },
+        .{
+            .name = "is_ascii_graphic",
+            .summary = "Returns `true` if `self` is a visible printable ASCII graphic character (`0x21..=0x7E`).",
+        },
+        .{
+            .name = "is_ascii_punctuation",
+            .summary = "Returns `true` if `self` is a printable non-alphanumeric ASCII punctuation character.",
+        },
+    }) |pred_entry| {
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = pred_entry.name,
+            .detail = "fn(self): bool",
+            .summary = pred_entry.summary,
+        });
+    }
+    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+        .name = "to_ascii_lowercase",
+        .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_name}),
+        .summary = "Converts ASCII uppercase `'A'..='Z'` to `'a'..='z'`, leaving all other values unchanged.",
+    });
+    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+        .name = "to_ascii_uppercase",
+        .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_name}),
+        .summary = "Converts ASCII lowercase `'a'..='z'` to `'A'..='Z'`, leaving all other values unchanged.",
+    });
+}
+
+/// Returns `true` when `deref_ty` is an integer primitive or `[T: Integer | Signed | Unsigned]` type parameter.
+fn isIntegerScalarOrBoundedTypeParam(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    deref_ty: TypeId,
+) bool {
+    if (type_system.TypeGroupMask.containsPrimitive(type_system.TypeGroupMask.INTEGER, deref_ty)) {
+        return true;
+    }
+    if (!deref_ty.isPrimitiveOrSentinel() and pool.getTag(deref_ty) == .type_param) {
+        const bound_ty = TypeId.fromInt(pool.getNode(deref_ty).lhs);
+        if (!bound_ty.isError()) {
+            var bound_buf: [128]u8 = undefined;
+            const bound_str = pool.formatType(bound_ty, sym_table, &bound_buf);
+            return std.mem.eql(u8, bound_str, "Integer") or
+                std.mem.eql(u8, bound_str, "Signed") or
+                std.mem.eql(u8, bound_str, "Unsigned");
+        }
+    }
+    return false;
+}
+
+/// Collects canonical built-in inherent method specs for receiver type `deref_ty` (shared by hover and completion).
+fn collectBuiltinInherentMethods(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
+    deref_ty: TypeId,
+    is_mutable_recv: bool,
+    filter_exact_name: ?[]const u8,
+    out_specs: *std.ArrayListUnmanaged(BuiltinMethodDocSpec),
+) !void {
+    if (deref_ty.isError()) return;
+    var type_buf: [256]u8 = undefined;
+
+    if (!deref_ty.isPrimitiveOrSentinel()) {
+        const recv_node = session.db.type_pool.getNode(deref_ty);
+        switch (recv_node.tag) {
+            .raw_ptr_ty => {
+                const pointee_ty = TypeId.fromInt(recv_node.lhs);
+                const is_mut_ptr = (recv_node.rhs != 0);
+                const pointee_str = try arena_alloc.dupe(
+                    u8,
+                    session.db.type_pool.formatType(pointee_ty, &session.db.symbol_table, &type_buf),
+                );
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_null",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` if the raw pointer address is `0` (`.null`).",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "addr",
+                    .detail = "fn(self): usize",
+                    .summary = "Extracts the raw numeric address of `self` as `usize`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "with_addr",
+                    .detail = "fn(self, addr: usize, /): Self",
+                    .summary = "Replaces the numeric address of `self` with `addr` while preserving pointer provenance.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "offset",
+                    .detail = "unsafe fn(self, count: isize, /): Self",
+                    .summary = "Offsets `self` by `count` signed strides of pointee type `T`. Requires `unsafe`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "add",
+                    .detail = "unsafe fn(self, count: usize, /): Self",
+                    .summary = "Advances `self` forward by `count` elements of `T`. Requires `unsafe`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "sub",
+                    .detail = "unsafe fn(self, count: usize, /): Self",
+                    .summary = "Moves `self` backward by `count` elements of `T`. Requires `unsafe`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "cast",
+                    .detail = if (is_mut_ptr) "fn[U](self): *mut U" else "fn[U](self): *U",
+                    .summary = "Reinterprets the pointee type to `U` while preserving pointer mutability.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "cast_const",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn[U = {s}](self): *U", .{pointee_str}),
+                    .summary = "Casts `self` to a read-only raw pointer `*U` (`U` defaults to the current pointee type).",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "cast_mut",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "unsafe fn[U = {s}](self): *mut U", .{pointee_str}),
+                    .summary = "Casts `self` to a mutable raw pointer `*mut U` (`U` defaults to the current pointee type). Requires `unsafe`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "read",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "unsafe fn(self): {s}", .{pointee_str}),
+                    .contracts = "@no_alloc @no_panic",
+                    .summary = "Bitwise-reads the value at `self` without moving out of safe references. Requires `unsafe`.",
+                });
+                if (is_mut_ptr or filter_exact_name != null) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "write",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "unsafe fn(self, val: own {s}, /)", .{pointee_str}),
+                        .contracts = "@no_alloc @no_panic",
+                        .summary = "Bitwise-writes `val` into uninitialized memory at `self` without dropping prior contents. Requires `unsafe`.",
+                    });
+                }
+                return;
+            },
+            .slice_ty, .array_ty => {
+                const elem_ty = TypeId.fromInt(recv_node.lhs);
+                const elem_str = try arena_alloc.dupe(
+                    u8,
+                    session.db.type_pool.formatType(elem_ty, &session.db.symbol_table, &type_buf),
+                );
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "len",
+                    .detail = "fn(&self): usize",
+                    .summary = "Returns the number of elements in `self`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_empty",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` when `self` contains `0` elements.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "as_slice",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self): &[{s}]", .{elem_str}),
+                    .summary = "Projects `self` as a borrowed immutable slice `&[T]` in O(1) time.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "as_mut_slice",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): &mut [{s}]", .{elem_str}),
+                        .summary = "Projects `self` as a borrowed mutable slice `&mut [T]` in O(1) time.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "as_ptr",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self): *{s}", .{elem_str}),
+                    .summary = "Returns a read-only raw pointer to the first element of `self`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "as_mut_ptr",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): *mut {s}", .{elem_str}),
+                        .summary = "Returns a mutable raw pointer to the first element of `self`.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "first",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self): (&{s})?", .{elem_str}),
+                    .summary = "Returns `.Some(&self[0])` when non-empty, or `.None` when empty.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "first_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): (&mut {s})?", .{elem_str}),
+                        .summary = "Returns `.Some(&mut self[0])` when non-empty, or `.None` when empty.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "last",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self): (&{s})?", .{elem_str}),
+                    .summary = "Returns `.Some(&self[self.len() - 1])` when non-empty, or `.None` when empty.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "last_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): (&mut {s})?", .{elem_str}),
+                        .summary = "Returns `.Some(&mut self[self.len() - 1])` when non-empty, or `.None` when empty.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "get",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, idx: usize, /): (&{s})?", .{elem_str}),
+                    .summary = "Returns `.Some(&self[idx])` when `idx < self.len()`, or `.None` out of bounds.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "get_copy",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, idx: usize, /): {s}?", .{elem_str}),
+                    .summary = "Returns `.Some(self[idx])` by value for `Copy` elements when `idx < self.len()`, or `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "get_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, idx: usize, /): (&mut {s})?", .{elem_str}),
+                        .summary = "Returns `.Some(&mut self[idx])` when `idx < self.len()`, or `.None` out of bounds.",
+                    });
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "set",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, idx: usize, val: own {s}, /): bool", .{elem_str}),
+                        .summary = "Overwrites `self[idx]` with `val` and returns `true` when `idx < self.len()`; " ++
+                            "cleanly drops `val` and returns `false` out of bounds.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "get_range",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, start: usize, end: usize, /): (&[{s}])?", .{elem_str}),
+                    .summary = "Returns `.Some(&self[start..end])` when `start <= end <= self.len()`, or `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "get_range_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, start: usize, end: usize, /): (&mut [{s}])?", .{elem_str}),
+                        .summary = "Returns `.Some(&mut self[start..end])` when `start <= end <= self.len()`, or `.None`.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "first_chunk",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self): (&[{s}; N])?", .{elem_str}),
+                    .summary = "Borrows the leading `N` elements as `&[T; N]` when `self.len() >= N`, or `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "first_chunk_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&mut self): (&mut [{s}; N])?", .{elem_str}),
+                        .summary = "Borrows the leading `N` elements as `&mut [T; N]` when `self.len() >= N`, or `.None`.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "last_chunk",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self): (&[{s}; N])?", .{elem_str}),
+                    .summary = "Borrows the trailing `N` elements as `&[T; N]` when `self.len() >= N`, or `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "last_chunk_mut",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&mut self): (&mut [{s}; N])?", .{elem_str}),
+                        .summary = "Borrows the trailing `N` elements as `&mut [T; N]` when `self.len() >= N`, or `.None`.",
+                    });
+                }
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "chunk_at",
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self, offset: usize, /): (&[{s}; N])?", .{elem_str}),
+                    .summary = "Borrows `N` elements starting at `offset` as `&[T; N]` when in bounds, or `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "chunk_at_mut",
+                        .detail = try std.fmt.allocPrint(
+                            arena_alloc,
+                            "fn[const N: usize](&mut self, offset: usize, /): (&mut [{s}; N])?",
+                            .{
+                                elem_str,
+                            },
+                        ),
+                        .summary = "Borrows `N` elements starting at `offset` as `&mut [T; N]` when in bounds, or `.None`.",
+                    });
+                }
+                if (session.db.type_pool.unwrapUnderlyingType(elem_ty) == .u8_ty) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "is_ascii",
+                        .detail = "fn(&self): bool",
+                        .summary = "Returns `true` if every byte in `self` lies in the 7-bit US-ASCII range (`0x00..=0x7F`).",
+                    });
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "eq_ignore_ascii_case",
+                        .detail = "fn(&self, other: &[u8], /): bool",
+                        .summary = "Compares `self` and `other` for equality, folding ASCII `'A'..='Z'` and `'a'..='z'`.",
+                    });
+                    for ([_]struct { name: []const u8, ret_ty: []const u8 }{
+                        .{ .name = "read_le_u16", .ret_ty = "u16?" },
+                        .{ .name = "read_le_u32", .ret_ty = "u32?" },
+                        .{ .name = "read_le_u64", .ret_ty = "u64?" },
+                        .{ .name = "read_le_u128", .ret_ty = "u128?" },
+                        .{ .name = "read_be_u16", .ret_ty = "u16?" },
+                        .{ .name = "read_be_u32", .ret_ty = "u32?" },
+                        .{ .name = "read_be_u64", .ret_ty = "u64?" },
+                        .{ .name = "read_be_u128", .ret_ty = "u128?" },
+                    }) |rd_spec| {
+                        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                            .name = rd_spec.name,
+                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, offset: usize, /): {s}", .{rd_spec.ret_ty}),
+                            .summary = "Reads a fixed-width integer at byte `offset` when in bounds, or returns `.None`.",
+                        });
+                    }
+                    if (is_mutable_recv) {
+                        for ([_]struct { name: []const u8, val_ty: []const u8 }{
+                            .{ .name = "write_le_u16", .val_ty = "u16" },
+                            .{ .name = "write_le_u32", .val_ty = "u32" },
+                            .{ .name = "write_le_u64", .val_ty = "u64" },
+                            .{ .name = "write_le_u128", .val_ty = "u128" },
+                            .{ .name = "write_be_u16", .val_ty = "u16" },
+                            .{ .name = "write_be_u32", .val_ty = "u32" },
+                            .{ .name = "write_be_u64", .val_ty = "u64" },
+                            .{ .name = "write_be_u128", .val_ty = "u128" },
+                        }) |wr_spec| {
+                            try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                                .name = wr_spec.name,
+                                .detail = try std.fmt.allocPrint(
+                                    arena_alloc,
+                                    "fn(&mut self, offset: usize, val: {s}, /): unit?",
+                                    .{wr_spec.val_ty},
+                                ),
+                                .summary = "Writes `val` at byte `offset` and returns `.Some(())` when in bounds, or `.None`.",
+                            });
+                        }
+                    }
+                }
+                return;
+            },
+            .soa_slice_ty, .soa_array_ty, .soa_vec_ty => {
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "len",
+                    .detail = "fn(&self): usize",
+                    .summary = "Returns the number of elements across the `@soa` columns.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_empty",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` when the `@soa` container has `0` elements.",
+                });
+                return;
+            },
+            .optional_ty => {
+                const inner_opt_ty = TypeId.fromInt(recv_node.lhs);
+                const inner_opt_str = try arena_alloc.dupe(
+                    u8,
+                    session.db.type_pool.formatType(inner_opt_ty, &session.db.symbol_table, &type_buf),
+                );
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_some",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` if the optional holds a `.Some(value)` payload.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_none",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` if the optional is `.None`.",
+                });
+                if (is_mutable_recv) {
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "take",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): {s}?", .{inner_opt_str}),
+                        .summary = "Moves the value out of `self`, leaving `.None` in its place.",
+                    });
+                    try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                        .name = "replace",
+                        .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, val: own {s}, /): {s}?", .{ inner_opt_str, inner_opt_str }),
+                        .summary = "Replaces `self` with `.Some(val)` and returns the previous optional value.",
+                    });
+                }
+                return;
+            },
+            .result_ty => {
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_ok",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` if the result is `.Ok(value)`.",
+                });
+                try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+                    .name = "is_err",
+                    .detail = "fn(&self): bool",
+                    .summary = "Returns `true` if the result is `.Err(err)`.",
+                });
+                return;
+            },
+            else => {},
+        }
+    }
+
+    if (deref_ty == .str_ty) {
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "len",
+            .detail = "fn(&self): usize",
+            .summary = "Returns the UTF-8 byte length of `self`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "is_empty",
+            .detail = "fn(&self): bool",
+            .summary = "Returns `true` when `self` has `0` UTF-8 bytes.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "as_ptr",
+            .detail = "fn(&self): *u8",
+            .summary = "Returns a read-only raw pointer to the first UTF-8 byte of `self`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "as_bytes",
+            .detail = "fn(self): &[u8]",
+            .summary = "Reinterprets `self` as a read-only UTF-8 byte slice `&[u8]` in O(1) time.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "eq_ignore_ascii_case",
+            .detail = "fn(self, other: str, /): bool",
+            .summary = "Compares `self` and `other` for equality, folding ASCII `'A'..='Z'` and `'a'..='z'`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "is_char_boundary",
+            .detail = "fn(self, idx: usize, /): bool",
+            .summary = "Returns `true` if byte offset `idx` lies on a UTF-8 scalar boundary (`0`, `self.len()`, or non-continuation byte).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "floor_char_boundary",
+            .detail = "fn(self, idx: usize, /): usize",
+            .summary = "Finds the greatest valid UTF-8 scalar boundary `<= min(idx, self.len())` in O(1) time.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "ceil_char_boundary",
+            .detail = "fn(self, idx: usize, /): usize",
+            .summary = "Finds the smallest valid UTF-8 scalar boundary `>= idx` (clamped to `self.len()`) in O(1) time.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "get_range",
+            .detail = "fn(self, start: usize, end: usize, /): str?",
+            .summary = "Returns `.Some(subslice)` when `start <= end <= self.len()` and both indices fall on UTF-8 char boundaries, or `.None`.",
+        });
+        return;
+    }
+
+    if (deref_ty == .char_ty) {
+        try appendScalarAsciiBuiltinMethodSpecs(arena_alloc, "char", filter_exact_name, out_specs);
+        return;
+    }
+
+    if (isIntegerScalarOrBoundedTypeParam(&session.db.type_pool, &session.db.symbol_table, deref_ty)) {
+        const self_str = try arena_alloc.dupe(
+            u8,
+            session.db.type_pool.formatType(deref_ty, &session.db.symbol_table, &type_buf),
+        );
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "checked_add",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, rhs: {s}, /): {s}?", .{ self_str, self_str }),
+            .summary = "Computes `self + rhs`, returning `.Some(sum)` in range or `.None` on arithmetic overflow.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "checked_sub",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, rhs: {s}, /): {s}?", .{ self_str, self_str }),
+            .summary = "Computes `self - rhs`, returning `.Some(diff)` in range or `.None` on arithmetic underflow/overflow.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "checked_mul",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, rhs: {s}, /): {s}?", .{ self_str, self_str }),
+            .summary = "Computes `self * rhs`, returning `.Some(prod)` in range or `.None` on arithmetic overflow.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "div_ceil",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, rhs: {s}, /): {s}", .{ self_str, self_str }),
+            .contracts = "@no_alloc @must_use",
+            .summary = "Computes overflow-free ceiling division towards `+∞` (panics if `rhs == 0` or signed `MIN / -1`).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "checked_div_ceil",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, rhs: {s}, /): {s}?", .{ self_str, self_str }),
+            .summary = "Computes overflow-free ceiling division towards `+∞`, returning `.None` if `rhs == 0` or signed `MIN / -1`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "count_ones",
+            .detail = "fn(self): u32",
+            .summary = "Returns the number of `1` bits in the binary representation of `self` (`popcnt`).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "count_zeros",
+            .detail = "fn(self): u32",
+            .summary = "Returns the number of `0` bits in the binary representation of `self`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "leading_zeros",
+            .detail = "fn(self): u32",
+            .summary = "Returns the number of leading `0` bits in `self` (`ctlz`).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "trailing_zeros",
+            .detail = "fn(self): u32",
+            .summary = "Returns the number of trailing `0` bits in `self` (`cttz`).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "rotate_left",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, bits: u32, /): {s}", .{self_str}),
+            .summary = "Rotates the bits of `self` left by `bits` positions.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "rotate_right",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self, bits: u32, /): {s}", .{self_str}),
+            .summary = "Rotates the bits of `self` right by `bits` positions.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "swap_bytes",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_str}),
+            .summary = "Reverses the byte order of `self` (`bswap`).",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "to_le",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_str}),
+            .summary = "Converts `self` from native endianness to little-endian.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "to_be",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_str}),
+            .summary = "Converts `self` from native endianness to big-endian.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "from_le",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_str}),
+            .summary = "Converts a little-endian value `self` to native endianness.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "from_be",
+            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): {s}", .{self_str}),
+            .summary = "Converts a big-endian value `self` to native endianness.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "to_le_bytes",
+            .detail = "fn(self): [u8; @size_of[Self]()]",
+            .summary = "Encodes `self` as a fixed-size little-endian byte array.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "to_be_bytes",
+            .detail = "fn(self): [u8; @size_of[Self]()]",
+            .summary = "Encodes `self` as a fixed-size big-endian byte array.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "to_ne_bytes",
+            .detail = "fn(self): [u8; @size_of[Self]()]",
+            .summary = "Encodes `self` as a fixed-size native-endian byte array.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "narrow",
+            .detail = "fn[Dst: Integer](self): Dst",
+            .contracts = "@no_alloc @must_use",
+            .summary = "Narrows `self` into `Dst`, panicking if `self` falls outside `[Dst.MIN, Dst.MAX]`.",
+        });
+        try maybeAppendBuiltinMethodSpec(arena_alloc, filter_exact_name, out_specs, .{
+            .name = "try_narrow",
+            .detail = "fn[Dst: Integer](self): Dst?",
+            .summary = "Narrows `self` into `Dst`, returning `.Some(val)` in range or `.None` on out-of-range.",
+        });
+        if (deref_ty == .u8_ty) {
+            try appendScalarAsciiBuiltinMethodSpecs(arena_alloc, "u8", filter_exact_name, out_specs);
+        }
+    }
+}
+
+/// Renders a full Markdown hover card when `target` rests on a compiler built-in inherent method call.
+fn tryBuildBuiltinMethodHover(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    target: CursorTarget,
+) !?[]const u8 {
+    if (!target.symbol_index.isNone() or target.enclosing_def_id.isNone()) return null;
+    const src = getLiveDocumentSource(session, fid) orelse return null;
+    const span_lo = @min(@as(usize, target.token_span.start_byte), src.len);
+    const span_hi = @min(@max(@as(usize, target.token_span.end_byte), span_lo), src.len);
+    if (span_lo >= span_hi) return null;
+    const method_lex = src[span_lo..span_hi];
+
+    const side_tables = (try session.db.getDefSideTables(target.enclosing_def_id)) orelse return null;
+    const parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse return null;
+
+    var raw_recv_ty: TypeId = .err_ty;
+    if (target.resolved_token_kind != null) {
+        if (findInterpHoleTokenAtByte(side_tables, parsed_art, target.token_index, target.token_span.start_byte)) |hole_hit| {
+            if (hole_hit.token_idx_in_hole >= 2 and
+                hole_hit.hole.tokens[hole_hit.token_idx_in_hole - 1].kind == .dot)
+            {
+                raw_recv_ty = hole_hit.hole.tokens[hole_hit.token_idx_in_hole - 2].type_id;
+            }
+        }
+    } else {
+        const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
+        var ast_raw = side_tables.ast_start;
+        while (ast_raw < ast_limit) : (ast_raw += 1) {
+            const ast_id = NodeIndex.fromInt(ast_raw);
+            const ast_node = parsed_art.ast_arena.getNode(ast_id);
+            if (ast_node.tag != .method_call and ast_node.tag != .field_access) continue;
+            if (resolveAstNodeFocalToken(parsed_art, ast_id) != target.token_index) continue;
+            if (ast_node.lhs.tag == .node and ast_node.lhs.payload < parsed_art.ast_arena.countNodes()) {
+                raw_recv_ty = side_tables.getNodeType(NodeIndex.fromInt(ast_node.lhs.payload));
+                if (!raw_recv_ty.isError()) break;
+            }
+        }
+    }
+    if (raw_recv_ty.isError()) return null;
+
+    const deref_ty = session.db.type_pool.unwrapUnderlyingType(
+        unwrapHoverValueType(&session.db.type_pool, raw_recv_ty),
+    );
+    var matched_specs: std.ArrayListUnmanaged(BuiltinMethodDocSpec) = .empty;
+    try collectBuiltinInherentMethods(
+        session,
+        arena_alloc,
+        deref_ty,
+        true,
+        method_lex,
+        &matched_specs,
+    );
+    if (matched_specs.items.len == 0) return null;
+
+    const spec = matched_specs.items[0];
+    const sig_tail: []const u8 = if (std.mem.startsWith(u8, spec.detail, "unsafe fn"))
+        spec.detail["unsafe fn".len..]
+    else if (std.mem.startsWith(u8, spec.detail, "fn"))
+        spec.detail["fn".len..]
+    else
+        spec.detail;
+    const fn_prefix: []const u8 = if (std.mem.startsWith(u8, spec.detail, "unsafe fn"))
+        "pub unsafe fn "
+    else
+        "pub fn ";
+
+    var type_buf: [256]u8 = undefined;
+    const recv_disp = session.db.type_pool.formatTypeDisplay(
+        deref_ty,
+        &session.db.symbol_table,
+        &session.db.interner,
+        &type_buf,
+    );
+
+    if (spec.contracts.len > 0) {
+        return try std.fmt.allocPrint(
+            arena_alloc,
+            "```corex\n// impl {s}\n{s}\n{s}{s}{s}\n```\n\n---\n\n{s}",
+            .{ recv_disp, spec.contracts, fn_prefix, spec.name, sig_tail, spec.summary },
+        );
+    }
+    return try std.fmt.allocPrint(
+        arena_alloc,
+        "```corex\n// impl {s}\n{s}{s}{s}\n```\n\n---\n\n{s}",
+        .{ recv_disp, fn_prefix, spec.name, sig_tail, spec.summary },
+    );
+}
+
+/// Locates the `( … )` token bounds of an enclosing declaration or inline `@cfg(…)` call at `cursor_byte`.
+fn findCfgCallParensAtCursor(
     fid: FileId,
     source: []const u8,
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
     cursor_byte: u32,
-) !?struct { span: Span, markdown: []const u8 } {
-    if (cursor_byte >= source.len) return null;
+) ?struct { lparen_tok: TokenIndex, rparen_tok: TokenIndex } {
     const total_nodes = cst_arena.countNodes();
     const tok_count = token_buffer.countTokens();
+
+    // [1] Check declaration CST `.attribute` `@cfg(…)` nodes:
     var idx: usize = 0;
     while (idx < total_nodes) {
         const node_id = CstNodeIndex.fromInt(@intCast(idx));
@@ -16591,123 +18497,183 @@ fn tryBuildCfgPredicateHover(
                 }
             }
         }
-        if (!std.mem.eql(u8, attr_name, "cfg") or lparen_tok.isNone()) return null;
+        if (std.mem.eql(u8, attr_name, "cfg") and !lparen_tok.isNone()) {
+            return .{ .lparen_tok = lparen_tok, .rparen_tok = rparen_tok };
+        }
+        idx = end_idx;
+    }
 
-        const lparen_rec = token_buffer.getToken(lparen_tok);
-        if (cursor_byte <= lparen_rec.byte_offset) return null;
-        if (!rparen_tok.isNone() and cursor_byte > token_buffer.getToken(rparen_tok).byte_offset) return null;
+    // [2] Fallback: match inline `@cfg(…)` in expression and `type`/`const` `if @cfg(…) => A else B` position:
+    var tok_i: usize = 0;
+    while (tok_i + 2 < tok_count) : (tok_i += 1) {
+        const at_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i)));
+        if (at_rec.flags.is_synthesized or at_rec.kind != .at) continue;
+        if (cursor_byte <= at_rec.byte_offset) break;
+        const name_id = TokenIndex.fromInt(@intCast(tok_i + 1));
+        const name_rec = token_buffer.getToken(name_id);
+        if (name_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(name_rec.kind)) continue;
+        if (!std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, token_buffer, name_id), "cfg")) continue;
+        const lparen_id = TokenIndex.fromInt(@intCast(tok_i + 2));
+        const lparen_rec = token_buffer.getToken(lparen_id);
+        if (lparen_rec.flags.is_synthesized or lparen_rec.kind != .lparen) continue;
+        if (cursor_byte <= lparen_rec.byte_offset) continue;
 
-        const start_tok_raw: usize = lparen_tok.asInt() + 1;
-        const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
-        var hit_tok: ?usize = null;
-        var t_cur: usize = start_tok_raw;
-        while (t_cur < end_tok_raw) : (t_cur += 1) {
-            const t_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
-            if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
-            const tok_lo = t_rec.byte_offset;
-            const tok_hi = t_rec.byte_offset +| t_rec.byte_len;
-            if (cursor_byte >= tok_lo and cursor_byte < tok_hi) {
-                hit_tok = t_cur;
+        var paren_depth: u32 = 1;
+        var rparen_id: TokenIndex = .none;
+        var close_i: usize = tok_i + 3;
+        while (close_i < tok_count) : (close_i += 1) {
+            const c_id = TokenIndex.fromInt(@intCast(close_i));
+            const c_rec = token_buffer.getToken(c_id);
+            if (c_rec.flags.is_synthesized) continue;
+            if (c_rec.kind == .lparen) {
+                paren_depth += 1;
+            } else if (c_rec.kind == .rparen) {
+                paren_depth -= 1;
+                if (paren_depth == 0) {
+                    rparen_id = c_id;
+                    break;
+                }
+            } else if (c_rec.kind == .semi or c_rec.kind == .lbrace or c_rec.kind == .rbrace) {
                 break;
             }
-            if (cursor_byte == tok_hi) {
-                hit_tok = t_cur;
-            }
         }
-        const tok_raw = hit_tok orelse return null;
-        const tok_id = TokenIndex.fromInt(@intCast(tok_raw));
-        const tok_rec = token_buffer.getToken(tok_id);
-        if (tok_rec.kind == .kw_and or tok_rec.kind == .kw_or or tok_rec.kind == .kw_not or
-            tok_rec.kind == .kw_is or tok_rec.kind == .kw_true or tok_rec.kind == .kw_false)
-        {
-            return null;
+        if (rparen_id.isNone() or cursor_byte <= token_buffer.getToken(rparen_id).byte_offset) {
+            return .{ .lparen_tok = lparen_id, .rparen_tok = rparen_id };
         }
-
-        const is_incl_tests = session.db.isIncludingTestsForFile(fid) catch true;
-        const cfg_env = session.db.resolveCfgEnvForFile(fid, is_incl_tests);
-        const lex = symbol_resolver.extractTokenSlice(source, token_buffer, tok_id);
-        const tok_span = token_buffer.getTokenSpan(fid, tok_id);
-
-        if (tok_raw >= start_tok_raw + 2 and
-            token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw - 1))).kind == .dot and
-            std.mem.eql(
-                u8,
-                symbol_resolver.extractTokenSlice(source, token_buffer, TokenIndex.fromInt(@intCast(tok_raw - 2))),
-                "feature",
-            ))
-        {
-            const is_feat_enabled = if (cfg_env.enabled_feature_set) |set|
-                set.contains(lex)
-            else blk: {
-                for (cfg_env.enabled_features) |feat_name| {
-                    if (std.mem.eql(u8, feat_name, lex)) break :blk true;
-                }
-                break :blk false;
-            };
-            const md_feat = try std.fmt.allocPrint(
-                arena_alloc,
-                "```corex\ncfg.feature.{s}: bool\n```\n\n" ++
-                    "Declared `corex.toml` package feature flag `{s}` evaluated inside `@cfg(…)`.\n\n---\n\n" ++
-                    "<sub>**active:** `{s}`</sub>",
-                .{ lex, lex, if (is_feat_enabled) "true" else "false" },
-            );
-            return .{ .span = tok_span, .markdown = md_feat };
-        }
-
-        const cfg_spec = CFG_KEY_SPEC_MAP.get(lex) orelse return null;
-        const next_kind: ?TokenKind = if (tok_raw + 1 < end_tok_raw)
-            token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw + 1))).kind
-        else
-            null;
-        if (cfg_spec.kind == .namespace and next_kind != .dot) return null;
-
-        const sig_str: []const u8 = if (cfg_spec.kind == .feature_selector and next_kind == .lparen)
-            "fn cfg.feature(name: str): bool"
-        else
-            cfg_spec.signature;
-
-        const active_val: ?[]const u8 = if (std.mem.eql(u8, lex, "os"))
-            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.os)})
-        else if (std.mem.eql(u8, lex, "arch"))
-            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.arch)})
-        else if (std.mem.eql(u8, lex, "abi"))
-            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.abi)})
-        else if (std.mem.eql(u8, lex, "endian"))
-            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.endian)})
-        else if (std.mem.eql(u8, lex, "ptr_width"))
-            try std.fmt.allocPrint(arena_alloc, "{d}", .{cfg_env.ptr_width})
-        else if (std.mem.eql(u8, lex, "debug"))
-            (if (cfg_env.is_debug) "true" else "false")
-        else if (std.mem.eql(u8, lex, "test") or std.mem.eql(u8, lex, "test_mode"))
-            (if (cfg_env.is_test_mode) "true" else "false")
-        else if (std.mem.eql(u8, lex, "sim_mode"))
-            (if (cfg_env.is_sim_mode) "true" else "false")
-        else if (std.mem.eql(u8, lex, "fuzz_mode"))
-            (if (cfg_env.is_fuzz_mode) "true" else "false")
-        else if (std.mem.eql(u8, lex, "target"))
-            try std.fmt.allocPrint(
-                arena_alloc,
-                "{s}-{s}-{s} ({d}-bit)",
-                .{ @tagName(cfg_env.arch), @tagName(cfg_env.os), @tagName(cfg_env.abi), cfg_env.ptr_width },
-            )
-        else
-            null;
-
-        const md_text = if (active_val) |act_str|
-            try std.fmt.allocPrint(
-                arena_alloc,
-                "```corex\n{s}\n```\n\n{s}\n\n---\n\n<sub>**active:** `{s}`</sub>",
-                .{ sig_str, cfg_spec.summary, act_str },
-            )
-        else
-            try std.fmt.allocPrint(
-                arena_alloc,
-                "```corex\n{s}\n```\n\n{s}",
-                .{ sig_str, cfg_spec.summary },
-            );
-        return .{ .span = tok_span, .markdown = md_text };
+        tok_i = close_i;
     }
     return null;
+}
+
+/// Resolves `@cfg(…)` target/mode/feature identifiers at `cursor_byte` into typed Markdown hover cards.
+fn tryBuildCfgPredicateHover(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    cursor_byte: u32,
+) !?struct { span: Span, markdown: []const u8 } {
+    if (cursor_byte >= source.len) return null;
+    const tok_count = token_buffer.countTokens();
+    const cfg_bounds = findCfgCallParensAtCursor(fid, source, token_buffer, cst_arena, cursor_byte) orelse return null;
+    const lparen_tok = cfg_bounds.lparen_tok;
+    const rparen_tok = cfg_bounds.rparen_tok;
+
+    const lparen_rec = token_buffer.getToken(lparen_tok);
+    if (cursor_byte <= lparen_rec.byte_offset) return null;
+    if (!rparen_tok.isNone() and cursor_byte > token_buffer.getToken(rparen_tok).byte_offset) return null;
+
+    const start_tok_raw: usize = lparen_tok.asInt() + 1;
+    const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
+    var hit_tok: ?usize = null;
+    var t_cur: usize = start_tok_raw;
+    while (t_cur < end_tok_raw) : (t_cur += 1) {
+        const t_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
+        if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
+        const tok_lo = t_rec.byte_offset;
+        const tok_hi = t_rec.byte_offset +| t_rec.byte_len;
+        if (cursor_byte >= tok_lo and cursor_byte < tok_hi) {
+            hit_tok = t_cur;
+            break;
+        }
+        if (cursor_byte == tok_hi) {
+            hit_tok = t_cur;
+        }
+    }
+    const tok_raw = hit_tok orelse return null;
+    const tok_id = TokenIndex.fromInt(@intCast(tok_raw));
+    const tok_rec = token_buffer.getToken(tok_id);
+    if (tok_rec.kind == .kw_and or tok_rec.kind == .kw_or or tok_rec.kind == .kw_not or
+        tok_rec.kind == .kw_is or tok_rec.kind == .kw_true or tok_rec.kind == .kw_false)
+    {
+        return null;
+    }
+
+    const is_incl_tests = session.db.isIncludingTestsForFile(fid) catch true;
+    const cfg_env = session.db.resolveCfgEnvForFile(fid, is_incl_tests);
+    const lex = symbol_resolver.extractTokenSlice(source, token_buffer, tok_id);
+    const tok_span = token_buffer.getTokenSpan(fid, tok_id);
+
+    if (tok_raw >= start_tok_raw + 2 and
+        token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw - 1))).kind == .dot and
+        std.mem.eql(
+            u8,
+            symbol_resolver.extractTokenSlice(source, token_buffer, TokenIndex.fromInt(@intCast(tok_raw - 2))),
+            "feature",
+        ))
+    {
+        const is_feat_enabled = if (cfg_env.enabled_feature_set) |set|
+            set.contains(lex)
+        else blk: {
+            for (cfg_env.enabled_features) |feat_name| {
+                if (std.mem.eql(u8, feat_name, lex)) break :blk true;
+            }
+            break :blk false;
+        };
+        const md_feat = try std.fmt.allocPrint(
+            arena_alloc,
+            "```corex\ncfg.feature.{s}: bool\n```\n\n" ++
+                "Declared `corex.toml` package feature flag `{s}` evaluated inside `@cfg(…)`.\n\n---\n\n" ++
+                "<sub>**active:** `{s}`</sub>",
+            .{ lex, lex, if (is_feat_enabled) "true" else "false" },
+        );
+        return .{ .span = tok_span, .markdown = md_feat };
+    }
+
+    const cfg_spec = CFG_KEY_SPEC_MAP.get(lex) orelse return null;
+    const next_kind: ?TokenKind = if (tok_raw + 1 < end_tok_raw)
+        token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw + 1))).kind
+    else
+        null;
+    if (cfg_spec.kind == .namespace and next_kind != .dot) return null;
+
+    const sig_str: []const u8 = if (cfg_spec.kind == .feature_selector and next_kind == .lparen)
+        "fn cfg.feature(name: str): bool"
+    else
+        cfg_spec.signature;
+
+    const active_val: ?[]const u8 = if (std.mem.eql(u8, lex, "os"))
+        try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.os)})
+    else if (std.mem.eql(u8, lex, "arch"))
+        try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.arch)})
+    else if (std.mem.eql(u8, lex, "abi"))
+        try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.abi)})
+    else if (std.mem.eql(u8, lex, "endian"))
+        try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.endian)})
+    else if (std.mem.eql(u8, lex, "ptr_width"))
+        try std.fmt.allocPrint(arena_alloc, "{d}", .{cfg_env.ptr_width})
+    else if (std.mem.eql(u8, lex, "debug"))
+        (if (cfg_env.is_debug) "true" else "false")
+    else if (std.mem.eql(u8, lex, "test") or std.mem.eql(u8, lex, "test_mode"))
+        (if (cfg_env.is_test_mode) "true" else "false")
+    else if (std.mem.eql(u8, lex, "sim_mode"))
+        (if (cfg_env.is_sim_mode) "true" else "false")
+    else if (std.mem.eql(u8, lex, "fuzz_mode"))
+        (if (cfg_env.is_fuzz_mode) "true" else "false")
+    else if (std.mem.eql(u8, lex, "target"))
+        try std.fmt.allocPrint(
+            arena_alloc,
+            "{s}-{s}-{s} ({d}-bit)",
+            .{ @tagName(cfg_env.arch), @tagName(cfg_env.os), @tagName(cfg_env.abi), cfg_env.ptr_width },
+        )
+    else
+        null;
+
+    const md_text = if (active_val) |act_str|
+        try std.fmt.allocPrint(
+            arena_alloc,
+            "```corex\n{s}\n```\n\n{s}\n\n---\n\n<sub>**active:** `{s}`</sub>",
+            .{ sig_str, cfg_spec.summary, act_str },
+        )
+    else
+        try std.fmt.allocPrint(
+            arena_alloc,
+            "```corex\n{s}\n```\n\n{s}",
+            .{ sig_str, cfg_spec.summary },
+        );
+    return .{ .span = tok_span, .markdown = md_text };
 }
 
 /// Writes `{"jsonrpc":"2.0","id":…,"result":null}` and flushes `out_writer`.
@@ -17124,14 +19090,19 @@ fn collectSymbolOccurrencesInFile(
             while (s_raw < bounds.sym_end and s_raw < session.db.symbol_table.countSymbols()) : (s_raw += 1) {
                 const cand_idx = SymbolIndex.fromInt(s_raw);
                 const cand_rec = session.db.symbol_table.getSymbol(cand_idx).*;
-                if (cand_rec.kind != .use_alias_sym) continue;
+                const is_imported_mod_proj = cand_rec.kind == .module_sym and
+                    cand_rec.flags.is_imported and !cand_rec.target_symbol.isNone();
+                if (cand_rec.kind != .use_alias_sym and !is_imported_mod_proj) continue;
                 if (!cand_rec.scope_id.isNone() and
                     cand_rec.scope_id.asInt() < session.db.symbol_table.scope_arena.countScopes() and
                     session.db.symbol_table.scope_arena.getScope(cand_rec.scope_id).file_id != scan_fid)
                 {
                     continue;
                 }
-                const unwrapped = resolveLiveCanonicalSymbol(session, cand_idx);
+                const unwrapped = if (is_imported_mod_proj)
+                    resolveLiveCanonicalSymbol(session, cand_rec.target_symbol)
+                else
+                    resolveLiveCanonicalSymbol(session, cand_idx);
                 if (unwrapped != canonical_sym and cand_idx != canonical_sym) continue;
 
                 if (is_explicit_local_alias) {
@@ -17190,6 +19161,11 @@ fn collectSymbolOccurrencesInFile(
         }
     }
 
+    const target_owner_schema: SymbolIndex = if (sym.kind == .field_sym)
+        resolveLiveCanonicalSymbol(session, resolveAttrSchemaOwnerStruct(session, sym))
+    else
+        .none;
+
     // [3] Scan `ItemTree` entries (`only_def_id` when local/param, else byte-pre-filtered `DefId`s):
     for (entries) |entry| {
         if (out_hits.items.len >= max_cap) break;
@@ -17211,6 +19187,26 @@ fn collectSymbolOccurrencesInFile(
                     continue;
                 }
             }
+        }
+
+        // Scan `@attr(key: …)` schema argument key occurrences before `getDefSideTables` (covers bodyless `struct`/`enum` items):
+        if (only_def_id.isNone() and !target_owner_schema.isNone()) {
+            try collectAttributeSchemaKeyHitsInCst(
+                session,
+                arena_alloc,
+                scan_fid,
+                src,
+                parsed_art,
+                entry,
+                sym,
+                target_owner_schema,
+                mod_scope,
+                is_including_declaration,
+                live_canonical_decl,
+                max_cap,
+                out_hits,
+            );
+            parsed_art = session.db.parsed_artifacts.getPtr(scan_fid.asInt()) orelse return;
         }
 
         // Also scan non-body item header type tokens (e.g., struct field types, fn param/return types):
@@ -17443,7 +19439,7 @@ fn collectSymbolOccurrencesInFile(
 
     // [4] Scan module-alias dotted qualifiers, generic signature/member tokens, and `DocAst` spans:
     if (only_def_id.isNone()) {
-        if (sym.kind == .module_sym and sym.flags.is_imported and !mod_scope.isNone()) {
+        if (sym.kind == .module_sym and (sym.flags.is_imported or !sym.ast_node.isNone()) and !mod_scope.isNone()) {
             try collectImportedModuleQualifierHits(
                 session,
                 arena_alloc,
@@ -17492,7 +19488,179 @@ fn collectSymbolOccurrencesInFile(
     }
 }
 
-/// Collects `<mod_alias>.<member>` qualifier tokens across non-`use` declarations and bodies in `scan_fid`.
+/// Scans `.attribute` CST nodes inside `entry.cst_node` for `@Schema(key: …)` occurrences belonging strictly to `target_owner_schema`.
+fn collectAttributeSchemaKeyHitsInCst(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    scan_fid: FileId,
+    source: []const u8,
+    init_parsed_art: *const query_db.ParsedCstArtifact,
+    entry: query_db.ItemTreeEntry,
+    sym: SymbolRecord,
+    target_owner_schema: SymbolIndex,
+    mod_scope: ScopeId,
+    is_including_declaration: bool,
+    live_canonical_decl: ?Span,
+    max_cap: usize,
+    out_hits: *std.ArrayListUnmanaged(ReferenceHit),
+) !void {
+    if (entry.cst_node.isNone()) return;
+    var parsed_art = init_parsed_art;
+    var cst_total = parsed_art.cst_arena.countNodes();
+    if (entry.cst_node.asInt() >= cst_total) return;
+    var tok_count = parsed_art.token_buffer.countTokens();
+
+    const start_idx: usize = entry.cst_node.asInt();
+    var end_idx = @min(
+        start_idx + @max(@as(usize, parsed_art.cst_arena.getNode(entry.cst_node).subtree_size), 1),
+        cst_total,
+    );
+
+    const StackEntry = struct { end_cst: usize, kind: CstNodeKind };
+    var parent_stack: [48]StackEntry = undefined;
+    var stack_len: usize = 0;
+
+    var idx: usize = start_idx;
+    while (idx < end_idx and out_hits.items.len < max_cap) {
+        while (stack_len > 0 and idx >= parent_stack[stack_len - 1].end_cst) {
+            stack_len -= 1;
+        }
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const node_rec = parsed_art.cst_arena.getNode(node_id);
+        const sub_end = @min(end_idx, idx + @max(@as(usize, node_rec.subtree_size), 1));
+
+        if (node_rec.kind == .attribute) {
+            var attr_name: []const u8 = "";
+            var lparen_tok: TokenIndex = .none;
+            var rparen_tok: TokenIndex = .none;
+            var paren_depth: u32 = 0;
+            var cur = idx + 1;
+            while (cur < sub_end) : (cur += 1) {
+                const leaf = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (leaf.subtree_size > 1 or leaf.token.isNone() or leaf.token.asInt() >= tok_count) continue;
+                const t_rec = parsed_art.token_buffer.getToken(leaf.token);
+                if (t_rec.flags.is_synthesized) continue;
+                if (t_rec.kind == .at and attr_name.len == 0) continue;
+                if (attr_name.len == 0 and isIdentifierOrKeywordToken(t_rec.kind)) {
+                    attr_name = symbol_resolver.extractTokenSlice(source, &parsed_art.token_buffer, leaf.token);
+                    continue;
+                }
+                if (t_rec.kind == .lparen) {
+                    if (paren_depth == 0) lparen_tok = leaf.token;
+                    paren_depth += 1;
+                } else if (t_rec.kind == .rparen and paren_depth > 0) {
+                    paren_depth -= 1;
+                    if (paren_depth == 0 and rparen_tok.isNone()) {
+                        rparen_tok = leaf.token;
+                        break;
+                    }
+                }
+            }
+
+            if (attr_name.len > 0 and !lparen_tok.isNone() and
+                !std.mem.eql(u8, attr_name, "expect") and
+                !std.mem.eql(u8, attr_name, "allow") and
+                !std.mem.eql(u8, attr_name, "cfg") and
+                !std.mem.eql(u8, attr_name, "derive"))
+            {
+                const start_tok_raw: usize = lparen_tok.asInt() + 1;
+                const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
+                var matched_key_toks: [16]TokenIndex = undefined;
+                var matched_key_count: usize = 0;
+                var inner_depth: u32 = 0;
+                var prev_non_synth: TokenKind = .lparen;
+                var scan_raw = start_tok_raw;
+                while (scan_raw < end_tok_raw) : (scan_raw += 1) {
+                    const scan_id = TokenIndex.fromInt(@intCast(scan_raw));
+                    const scan_rec = parsed_art.token_buffer.getToken(scan_id);
+                    if (scan_rec.flags.is_synthesized) continue;
+                    if (inner_depth == 0 and
+                        (prev_non_synth == .lparen or prev_non_synth == .comma) and
+                        isIdentifierOrKeywordToken(scan_rec.kind))
+                    {
+                        var next_raw = scan_raw + 1;
+                        while (next_raw < end_tok_raw and
+                            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(next_raw))).flags.is_synthesized)
+                        {
+                            next_raw += 1;
+                        }
+                        if (next_raw < end_tok_raw) {
+                            const next_kind = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(next_raw))).kind;
+                            if ((next_kind == .colon or next_kind == .eq) and
+                                std.mem.eql(
+                                    u8,
+                                    symbol_resolver.extractTokenSlice(source, &parsed_art.token_buffer, scan_id),
+                                    sym.name_text,
+                                ) and
+                                matched_key_count < matched_key_toks.len)
+                            {
+                                matched_key_toks[matched_key_count] = scan_id;
+                                matched_key_count += 1;
+                            }
+                        }
+                    }
+                    if (scan_rec.kind == .lparen or scan_rec.kind == .lbracket or scan_rec.kind == .lbrace) {
+                        inner_depth += 1;
+                    } else if (scan_rec.kind == .rparen or scan_rec.kind == .rbracket or scan_rec.kind == .rbrace) {
+                        inner_depth -|= 1;
+                    }
+                    prev_non_synth = scan_rec.kind;
+                }
+
+                if (matched_key_count > 0) {
+                    const parent_kind: ?CstNodeKind = if (stack_len > 0)
+                        parent_stack[stack_len - 1].kind
+                    else
+                        null;
+                    const attr_schema_raw = try resolveAttributeSchemaCursorSymbol(
+                        session,
+                        scan_fid,
+                        entry.def_id,
+                        attr_name,
+                        parentCstKindToAnnotatedSymbolKind(parent_kind),
+                    );
+                    const attr_schema_canon = resolveLiveCanonicalSymbol(session, attr_schema_raw);
+                    parsed_art = session.db.parsed_artifacts.getPtr(scan_fid.asInt()) orelse return;
+                    cst_total = parsed_art.cst_arena.countNodes();
+                    tok_count = parsed_art.token_buffer.countTokens();
+                    end_idx = @min(end_idx, cst_total);
+
+                    if (!attr_schema_canon.isNone() and attr_schema_canon == target_owner_schema) {
+                        for (matched_key_toks[0..matched_key_count]) |key_tok| {
+                            if (key_tok.asInt() >= tok_count) continue;
+                            const cand_sp = parsed_art.token_buffer.getTokenSpan(scan_fid, key_tok);
+                            if (!is_including_declaration) {
+                                if (live_canonical_decl) |live_decl| {
+                                    if (cand_sp.start_byte == live_decl.start_byte and
+                                        cand_sp.end_byte == live_decl.end_byte)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            try appendUniqueRefHit(arena_alloc, out_hits, .{
+                                .span = cand_sp,
+                                .is_write_access = false,
+                                .ref_scope = mod_scope,
+                                .is_doc_or_named_arg_label = true,
+                            }, max_cap);
+                        }
+                    }
+                }
+            }
+            idx = sub_end;
+            continue;
+        }
+
+        if (node_rec.subtree_size > 1 and stack_len < parent_stack.len) {
+            parent_stack[stack_len] = .{ .end_cst = sub_end, .kind = node_rec.kind };
+            stack_len += 1;
+        }
+        idx += 1;
+    }
+}
+
+/// Collects `<mod_alias_or_inline_mod>.<member>` qualifier tokens across non-`use` declarations and bodies in `scan_fid`.
 fn collectImportedModuleQualifierHits(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -17532,9 +19700,24 @@ fn collectImportedModuleQualifierHits(
     }
 
     const name_id = session.db.interner.lookup(sym.name_text) orelse return;
-    switch (session.db.symbol_table.lookupLexical(mod_scope, name_id, NamespaceMask.VALUE_ONLY)) {
-        .found => |found_idx| if (found_idx != canonical_mod_sym) return,
-        else => return,
+    const is_local_inline_mod = !sym.ast_node.isNone() and sym.decl_span.file_id == scan_fid;
+    if (!is_local_inline_mod) {
+        switch (session.db.symbol_table.lookupLexical(mod_scope, name_id, NamespaceMask.VALUE_ONLY)) {
+            .found => |found_idx| {
+                const found_unwrapped = resolveLiveCanonicalSymbol(session, found_idx);
+                const found_rec = session.db.symbol_table.getSymbol(found_idx).*;
+                const target_unwrapped = if (!found_rec.target_symbol.isNone())
+                    resolveLiveCanonicalSymbol(session, found_rec.target_symbol)
+                else
+                    found_unwrapped;
+                if (found_idx != canonical_mod_sym and found_unwrapped != canonical_mod_sym and
+                    target_unwrapped != canonical_mod_sym)
+                {
+                    return;
+                }
+            },
+            else => return,
+        }
     }
 
     var tok_i: usize = 0;
@@ -17542,13 +19725,24 @@ fn collectImportedModuleQualifierHits(
         if (is_use_tok[tok_i]) continue;
         const tok_id = TokenIndex.fromInt(@intCast(tok_i));
         const tok_rec = parsed_art.token_buffer.getToken(tok_id);
-        if (tok_rec.flags.is_synthesized or tok_rec.kind != .ident) continue;
-        if (tok_i > 0 and parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind == .dot) {
-            continue;
-        }
+        if (tok_rec.flags.is_synthesized or !isUserIdentifierToken(tok_rec.kind)) continue;
         if (parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i + 1))).kind != .dot) continue;
         const lex = symbol_resolver.extractTokenSlice(source, &parsed_art.token_buffer, tok_id);
         if (!std.mem.eql(u8, lex, sym.name_text)) continue;
+
+        if (tok_i > 0 and parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind == .dot) {
+            if (!is_local_inline_mod or tok_i < 2) continue;
+            const parent_tok = TokenIndex.fromInt(@intCast(tok_i - 2));
+            const parent_lex = symbol_resolver.extractTokenSlice(source, &parsed_art.token_buffer, parent_tok);
+            const parent_id = session.db.interner.lookup(parent_lex) orelse continue;
+            const parent_matches = switch (session.db.symbol_table.lookupLexical(mod_scope, parent_id, NamespaceMask.VALUE_ONLY)) {
+                .found => |p_idx| session.db.symbol_table.getSymbol(
+                    session.db.symbol_table.unwrapAliasSymbolIdx(p_idx),
+                ).target_scope == sym.scope_id,
+                else => false,
+            };
+            if (!parent_matches) continue;
+        }
 
         const cand_sp = parsed_art.token_buffer.getTokenSpan(scan_fid, tok_id);
         if (!is_including_declaration) {
@@ -19124,7 +21318,7 @@ fn isDocumentSymbolBefore(_: void, lhs_sym: DocumentSymbolItem, rhs_sym: Documen
     return lhs_sym.full_span.end_byte < rhs_sym.full_span.end_byte;
 }
 
-/// Appends candidate member symbols from `bucket` whose live declaration spans lie inside `full_span`.
+/// Appends candidate member symbols from `bucket` whose live declaration spans lie inside `full_span` (recursing into nested `mod`/nominal scopes).
 fn appendContainerDocumentSymbolChildren(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -19133,9 +21327,11 @@ fn appendContainerDocumentSymbolChildren(
     matched_sym_idx: SymbolIndex,
     full_span: Span,
     bucket: []const SymbolIndex,
+    members_by_scope: *const std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(SymbolIndex)),
     type_buf: *[256]u8,
     out_children: *std.ArrayListUnmanaged(DocumentSymbolItem),
-) !void {
+    depth: u8,
+) anyerror!void {
     for (bucket) |c_idx| {
         if (c_idx == matched_sym_idx) continue;
         if (session.db.symbol_table.impl_member_target_ord.get(c_idx.asInt())) |ord| {
@@ -19156,7 +21352,40 @@ fn appendContainerDocumentSymbolChildren(
         {
             continue;
         }
-        const c_detail: []const u8 = if (!c_sym.type_id.isError() and c_sym.type_id != .unit_ty)
+        const c_full_span = if (!c_sym.cst_node.isNone() and
+            c_sym.cst_node.asInt() < parsed_art.cst_arena.countNodes())
+            (computeCstSubtreeByteSpan(fid, &parsed_art.token_buffer, &parsed_art.cst_arena, c_sym.cst_node) orelse c_live)
+        else
+            c_live;
+
+        var nested_children: std.ArrayListUnmanaged(DocumentSymbolItem) = .empty;
+        const is_nested_container = switch (c_sym.kind) {
+            .module_sym, .struct_sym, .enum_sym, .union_sym, .bit_field_sym, .trait_sym => true,
+            else => false,
+        };
+        if (is_nested_container and depth < 16 and !c_sym.target_scope.isNone()) {
+            if (members_by_scope.get(c_sym.target_scope.asInt())) |sub_bucket| {
+                try appendContainerDocumentSymbolChildren(
+                    session,
+                    arena_alloc,
+                    fid,
+                    src,
+                    c_idx,
+                    c_full_span,
+                    sub_bucket.items,
+                    members_by_scope,
+                    type_buf,
+                    &nested_children,
+                    depth + 1,
+                );
+                if (nested_children.items.len > 1) {
+                    std.mem.sort(DocumentSymbolItem, nested_children.items, {}, isDocumentSymbolBefore);
+                }
+            }
+        }
+
+        const c_detail: []const u8 = if (c_sym.kind != .module_sym and
+            !c_sym.type_id.isError() and c_sym.type_id != .unit_ty)
             try arena_alloc.dupe(
                 u8,
                 session.db.type_pool.formatType(c_sym.type_id, &session.db.symbol_table, type_buf),
@@ -19172,8 +21401,9 @@ fn appendContainerDocumentSymbolChildren(
                 toLspSymbolKind(c_sym.kind),
             .is_deprecated = c_sym.extra_flags.is_deprecated or
                 session.db.symbol_table.getDeprecatedMeta(c_idx) != null,
-            .full_span = c_live,
+            .full_span = c_full_span,
             .selection_span = c_live,
+            .children = nested_children.items,
         });
     }
 }
@@ -19201,7 +21431,7 @@ fn handleDocumentSymbolRequest(
     var parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
         return writeNullResultFrame(session, out_writer, rpc_id);
 
-    // [1] Partition file-local member symbols into `owner_def_id` and unowned `scope_id` buckets in one $O(S)$ pass:
+    // [1] Partition file-local member symbols into `owner_def_id` and lexical `scope_id` buckets in one $O(S)$ pass:
     var members_by_owner_def: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(SymbolIndex)) = .empty;
     var members_by_scope: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(SymbolIndex)) = .empty;
     if (session.db.getFileLiveSymbolBounds(fid)) |bounds| {
@@ -19211,17 +21441,29 @@ fn handleDocumentSymbolRequest(
             const c_sym = session.db.symbol_table.getSymbol(c_idx).*;
             if (c_sym.flags.is_imported or c_sym.decl_span.file_id != fid) continue;
             const is_member_kind = switch (c_sym.kind) {
-                .field_sym, .enum_variant_sym, .fn_sym, .const_sym, .type_alias_sym => true,
+                .field_sym,
+                .enum_variant_sym,
+                .fn_sym,
+                .const_sym,
+                .type_alias_sym,
+                .module_sym,
+                .struct_sym,
+                .enum_sym,
+                .union_sym,
+                .bit_field_sym,
+                .trait_sym,
+                => true,
                 else => false,
             };
             if (!is_member_kind) continue;
 
+            if (!c_sym.scope_id.isNone()) {
+                const gop_sc = try members_by_scope.getOrPut(arena_alloc, c_sym.scope_id.asInt());
+                if (!gop_sc.found_existing) gop_sc.value_ptr.* = .empty;
+                try gop_sc.value_ptr.append(arena_alloc, c_idx);
+            }
             if (!c_sym.owner_def_id.isNone()) {
                 const gop = try members_by_owner_def.getOrPut(arena_alloc, c_sym.owner_def_id.asInt());
-                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                try gop.value_ptr.append(arena_alloc, c_idx);
-            } else if (!c_sym.scope_id.isNone()) {
-                const gop = try members_by_scope.getOrPut(arena_alloc, c_sym.scope_id.asInt());
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 try gop.value_ptr.append(arena_alloc, c_idx);
             }
@@ -19245,6 +21487,10 @@ fn handleDocumentSymbolRequest(
 
         var sel_span = full_span;
         const matched_sym_idx: SymbolIndex = session.db.symbol_table.def_to_symbol.get(entry.def_id.asInt()) orelse .none;
+        const is_mod_entry = (!matched_sym_idx.isNone() and
+            session.db.symbol_table.getSymbol(matched_sym_idx).kind == .module_sym) or
+            (!entry.ast_node.isNone() and entry.ast_node.asInt() < parsed_art.ast_arena.countNodes() and
+                parsed_art.ast_arena.getNode(entry.ast_node).tag == .mod_decl);
         if (!matched_sym_idx.isNone()) {
             const live_sp = resolveLiveSymbolDeclSpanFast(
                 session,
@@ -19264,27 +21510,34 @@ fn handleDocumentSymbolRequest(
         }
 
         var child_list: std.ArrayListUnmanaged(DocumentSymbolItem) = .empty;
-        var has_both_buckets = false;
-        if (!entry.def_id.isNone()) {
-            if (members_by_owner_def.get(entry.def_id.asInt())) |owner_bucket| {
-                try appendContainerDocumentSymbolChildren(
-                    session,
-                    arena_alloc,
-                    fid,
-                    src,
-                    matched_sym_idx,
-                    full_span,
-                    owner_bucket.items,
-                    &type_buf,
-                    &child_list,
-                );
+        if (is_mod_entry) {
+            if (!matched_sym_idx.isNone()) {
+                const mod_target_scope = session.db.symbol_table.getSymbol(matched_sym_idx).target_scope;
+                if (!mod_target_scope.isNone()) {
+                    if (members_by_scope.get(mod_target_scope.asInt())) |scope_bucket| {
+                        try appendContainerDocumentSymbolChildren(
+                            session,
+                            arena_alloc,
+                            fid,
+                            src,
+                            matched_sym_idx,
+                            full_span,
+                            scope_bucket.items,
+                            &members_by_scope,
+                            &type_buf,
+                            &child_list,
+                            1,
+                        );
+                    }
+                }
             }
-        }
-        if (!matched_sym_idx.isNone()) {
-            const target_scope = session.db.symbol_table.getSymbol(matched_sym_idx).target_scope;
-            if (!target_scope.isNone()) {
-                if (members_by_scope.get(target_scope.asInt())) |scope_bucket| {
-                    has_both_buckets = child_list.items.len > 0;
+            if (child_list.items.len > 1) {
+                std.mem.sort(DocumentSymbolItem, child_list.items, {}, isDocumentSymbolBefore);
+            }
+        } else {
+            var seen_child_syms: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            if (!entry.def_id.isNone()) {
+                if (members_by_owner_def.get(entry.def_id.asInt())) |owner_bucket| {
                     try appendContainerDocumentSymbolChildren(
                         session,
                         arena_alloc,
@@ -19292,21 +21545,57 @@ fn handleDocumentSymbolRequest(
                         src,
                         matched_sym_idx,
                         full_span,
-                        scope_bucket.items,
+                        owner_bucket.items,
+                        &members_by_scope,
                         &type_buf,
                         &child_list,
+                        1,
                     );
+                    for (owner_bucket.items) |ob_idx| {
+                        try seen_child_syms.put(arena_alloc, ob_idx.asInt(), {});
+                    }
                 }
             }
-        }
-        if (has_both_buckets and child_list.items.len > 1) {
-            std.mem.sort(DocumentSymbolItem, child_list.items, {}, isDocumentSymbolBefore);
+            if (!matched_sym_idx.isNone()) {
+                const target_scope = session.db.symbol_table.getSymbol(matched_sym_idx).target_scope;
+                if (!target_scope.isNone()) {
+                    if (members_by_scope.get(target_scope.asInt())) |scope_bucket| {
+                        var extra_unowned: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+                        for (scope_bucket.items) |sb_idx| {
+                            if (!seen_child_syms.contains(sb_idx.asInt())) {
+                                try extra_unowned.append(arena_alloc, sb_idx);
+                            }
+                        }
+                        if (extra_unowned.items.len > 0) {
+                            const had_prior = child_list.items.len > 0;
+                            try appendContainerDocumentSymbolChildren(
+                                session,
+                                arena_alloc,
+                                fid,
+                                src,
+                                matched_sym_idx,
+                                full_span,
+                                extra_unowned.items,
+                                &members_by_scope,
+                                &type_buf,
+                                &child_list,
+                                1,
+                            );
+                            if (had_prior and child_list.items.len > 1) {
+                                std.mem.sort(DocumentSymbolItem, child_list.items, {}, isDocumentSymbolBefore);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         const is_top_ctor = entry.kind == .fn_decl and !matched_sym_idx.isNone() and
             session.db.symbol_table.getSymbol(matched_sym_idx).extra_flags.is_constructor;
         const lsp_kind: u8 = if (is_top_ctor)
             9
+        else if (is_mod_entry)
+            2
         else switch (entry.kind) {
             .fn_decl, .test_decl, .bench_decl, .subscript_decl => 12,
             .struct_decl, .union_decl => 23,
@@ -20241,6 +22530,26 @@ fn populateDotTargetCompletions(
                 }
             }
 
+            // Emit canonical built-in inherent methods (`SW-030`, `SW-032`, `SW-038`, `SW-041`, `SW-045`, `SW-048`):
+            var builtin_method_specs: std.ArrayListUnmanaged(BuiltinMethodDocSpec) = .empty;
+            try collectBuiltinInherentMethods(
+                session,
+                arena_alloc,
+                deref_ty,
+                is_mutable_recv,
+                null,
+                &builtin_method_specs,
+            );
+            for (builtin_method_specs.items) |bm_spec| {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                    .label = bm_spec.name,
+                    .kind = 2,
+                    .detail = bm_spec.detail,
+                    .documentation = bm_spec.summary,
+                    .sort_tier = 1,
+                });
+            }
+
             if (!deref_ty.isPrimitiveOrSentinel()) {
                 const recv_node = session.db.type_pool.getNode(deref_ty);
                 switch (recv_node.tag) {
@@ -20257,236 +22566,7 @@ fn populateDotTargetCompletions(
                             .sort_tier = 0,
                         });
                     },
-                    .raw_ptr_ty => {
-                        const pointee_ty = TypeId.fromInt(recv_node.lhs);
-                        const is_mut_ptr = (recv_node.rhs != 0);
-                        const pointee_str = try arena_alloc.dupe(
-                            u8,
-                            session.db.type_pool.formatType(pointee_ty, &session.db.symbol_table, &type_buf),
-                        );
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_null",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "offset",
-                            .kind = 2,
-                            .detail = "unsafe fn(self, count: isize): Self",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "add",
-                            .kind = 2,
-                            .detail = "unsafe fn(self, count: usize): Self",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "cast",
-                            .kind = 2,
-                            .detail = if (is_mut_ptr) "fn[U](self): *mut U" else "fn[U](self): *U",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "cast_const",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(self): *{s}", .{pointee_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "cast_mut",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "unsafe fn(self): *mut {s}", .{pointee_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "addr",
-                            .kind = 2,
-                            .detail = "fn(self): usize",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "with_addr",
-                            .kind = 2,
-                            .detail = "fn(self, addr: usize): Self",
-                            .sort_tier = 1,
-                        });
-                    },
-                    .slice_ty, .array_ty => {
-                        const elem_ty = TypeId.fromInt(recv_node.lhs);
-                        const elem_str = try arena_alloc.dupe(
-                            u8,
-                            session.db.type_pool.formatType(
-                                elem_ty,
-                                &session.db.symbol_table,
-                                &type_buf,
-                            ),
-                        );
-                        const as_ptr_detail = try std.fmt.allocPrint(
-                            arena_alloc,
-                            "fn(&self): *{s}",
-                            .{elem_str},
-                        );
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "len",
-                            .kind = 2,
-                            .detail = "fn(&self): usize",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "as_ptr",
-                            .kind = 2,
-                            .detail = as_ptr_detail,
-                            .sort_tier = 1,
-                        });
-                        if (is_mutable_recv) {
-                            const as_mut_ptr_detail = try std.fmt.allocPrint(
-                                arena_alloc,
-                                "fn(&mut self): *mut {s}",
-                                .{elem_str},
-                            );
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "as_mut_ptr",
-                                .kind = 2,
-                                .detail = as_mut_ptr_detail,
-                                .sort_tier = 1,
-                            });
-                        }
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_empty",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "get",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, idx: usize): (&{s})?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "get_copy",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, idx: usize): {s}?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "get_range",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, start: usize, end: usize): (&[{s}])?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "first_chunk",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self): (&[{s}; N])?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "last_chunk",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self): (&[{s}; N])?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "chunk_at",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&self, offset: usize): (&[{s}; N])?", .{elem_str}),
-                            .sort_tier = 1,
-                        });
-                        if (is_mutable_recv) {
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "get_mut",
-                                .kind = 2,
-                                .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, idx: usize): (&mut {s})?", .{elem_str}),
-                                .sort_tier = 1,
-                            });
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "get_range_mut",
-                                .kind = 2,
-                                .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, start: usize, end: usize): (&mut [{s}])?", .{elem_str}),
-                                .sort_tier = 1,
-                            });
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "first_chunk_mut",
-                                .kind = 2,
-                                .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&mut self): (&mut [{s}; N])?", .{elem_str}),
-                                .sort_tier = 1,
-                            });
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "last_chunk_mut",
-                                .kind = 2,
-                                .detail = try std.fmt.allocPrint(arena_alloc, "fn[const N: usize](&mut self): (&mut [{s}; N])?", .{elem_str}),
-                                .sort_tier = 1,
-                            });
-                            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                .label = "chunk_at_mut",
-                                .kind = 2,
-                                .detail = try std.fmt.allocPrint(
-                                    arena_alloc,
-                                    "fn[const N: usize](&mut self, offset: usize): (&mut [{s}; N])?",
-                                    .{elem_str},
-                                ),
-                                .sort_tier = 1,
-                            });
-                        }
-                        if (session.db.type_pool.unwrapUnderlyingType(elem_ty) == .u8_ty) {
-                            for ([_]struct { name: []const u8, ret_ty: []const u8 }{
-                                .{ .name = "read_le_u16", .ret_ty = "u16?" },
-                                .{ .name = "read_le_u32", .ret_ty = "u32?" },
-                                .{ .name = "read_le_u64", .ret_ty = "u64?" },
-                                .{ .name = "read_le_u128", .ret_ty = "u128?" },
-                                .{ .name = "read_be_u16", .ret_ty = "u16?" },
-                                .{ .name = "read_be_u32", .ret_ty = "u32?" },
-                                .{ .name = "read_be_u64", .ret_ty = "u64?" },
-                                .{ .name = "read_be_u128", .ret_ty = "u128?" },
-                            }) |rd_spec| {
-                                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                    .label = rd_spec.name,
-                                    .kind = 2,
-                                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(&self, offset: usize): {s}", .{rd_spec.ret_ty}),
-                                    .sort_tier = 1,
-                                });
-                            }
-                            if (is_mutable_recv) {
-                                for ([_]struct { name: []const u8, val_ty: []const u8 }{
-                                    .{ .name = "write_le_u16", .val_ty = "u16" },
-                                    .{ .name = "write_le_u32", .val_ty = "u32" },
-                                    .{ .name = "write_le_u64", .val_ty = "u64" },
-                                    .{ .name = "write_le_u128", .val_ty = "u128" },
-                                    .{ .name = "write_be_u16", .val_ty = "u16" },
-                                    .{ .name = "write_be_u32", .val_ty = "u32" },
-                                    .{ .name = "write_be_u64", .val_ty = "u64" },
-                                    .{ .name = "write_be_u128", .val_ty = "u128" },
-                                }) |wr_spec| {
-                                    try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                                        .label = wr_spec.name,
-                                        .kind = 2,
-                                        .detail = try std.fmt.allocPrint(
-                                            arena_alloc,
-                                            "fn(&mut self, offset: usize, val: {s}): bool",
-                                            .{wr_spec.val_ty},
-                                        ),
-                                        .sort_tier = 1,
-                                    });
-                                }
-                            }
-                        }
-                    },
                     .soa_slice_ty, .soa_array_ty, .soa_vec_ty => {
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "len",
-                            .kind = 2,
-                            .detail = "fn(&self): usize",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_empty",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
                         // Expose visible `@soa` per-field column slices (`[FieldType]`):
                         const elem_ty = TypeId.fromInt(recv_node.lhs);
                         const elem_nom = unwrapTypeToNominalSymbol(
@@ -20529,81 +22609,12 @@ fn populateDotTargetCompletions(
                         }
                         return;
                     },
-                    .optional_ty => {
-                        const inner_opt_ty = TypeId.fromInt(recv_node.lhs);
-                        const inner_opt_str = try arena_alloc.dupe(
-                            u8,
-                            session.db.type_pool.formatType(inner_opt_ty, &session.db.symbol_table, &type_buf),
-                        );
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_some",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_none",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "take",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self): {s}?", .{inner_opt_str}),
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "replace",
-                            .kind = 2,
-                            .detail = try std.fmt.allocPrint(arena_alloc, "fn(&mut self, val: own {s}): {s}?", .{ inner_opt_str, inner_opt_str }),
-                            .sort_tier = 1,
-                        });
-                    },
-                    .result_ty => {
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_ok",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                            .label = "is_err",
-                            .kind = 2,
-                            .detail = "fn(&self): bool",
-                            .sort_tier = 1,
-                        });
-                    },
                     else => {},
                 }
             } else if (deref_ty == .str_ty) {
                 if (!session.has_mounted_std_core) {
                     try ensureWorkspaceCoreStdlibMounted(session);
                 }
-                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                    .label = "len",
-                    .kind = 2,
-                    .detail = "fn(&self): usize",
-                    .sort_tier = 1,
-                });
-                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                    .label = "as_ptr",
-                    .kind = 2,
-                    .detail = "fn(&self): *u8",
-                    .sort_tier = 1,
-                });
-                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                    .label = "is_empty",
-                    .kind = 2,
-                    .detail = "fn(&self): bool",
-                    .sort_tier = 1,
-                });
-                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                    .label = "as_bytes",
-                    .kind = 2,
-                    .detail = "fn(self): [u8]",
-                    .sort_tier = 1,
-                });
                 const str_scope = session.db.symbol_table.getBuiltinTypeMemberScope(.str_ty);
                 if (!str_scope.isNone()) {
                     for (session.db.symbol_table.getScopeMembers(str_scope)) |mem_idx| {
@@ -20641,24 +22652,6 @@ fn populateDotTargetCompletions(
                                 session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
                         });
                     }
-                }
-            } else if (type_system.TypeGroupMask.containsPrimitive(type_system.TypeGroupMask.INTEGER, deref_ty)) {
-                for ([_][]const u8{
-                    "count_ones",
-                    "leading_zeros",
-                    "trailing_zeros",
-                    "swap_bytes",
-                    "wrapping_add",
-                    "saturating_add",
-                    "narrow",
-                    "try_narrow",
-                }) |int_method| {
-                    try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                        .label = int_method,
-                        .kind = 2,
-                        .detail = "integer intrinsic method",
-                        .sort_tier = 1,
-                    });
                 }
             }
 
@@ -22459,6 +24452,13 @@ fn writeSerializedCompletionListFrame(
             try body_writer.writeAll(",\"detail\":");
             try writeJsonString(body_writer, cand_item.detail);
         }
+        if (cand_item.documentation) |doc_txt| {
+            if (doc_txt.len > 0) {
+                try body_writer.writeAll(",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+                try writeJsonString(body_writer, doc_txt);
+                try body_writer.writeByte('}');
+            }
+        }
         if (cand_item.sort_text) |sort_txt| {
             try body_writer.writeAll(",\"sortText\":");
             try writeJsonString(body_writer, sort_txt);
@@ -22495,6 +24495,342 @@ fn writeSerializedCompletionListFrame(
     }
     try body_writer.writeAll("]}}");
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+}
+
+/// Detected `@<attr>(…)` argument-key completion context at `cursor_byte`.
+const AttrArgKeyCompletionContext = struct {
+    /// CST node of the active `.attribute`.
+    attr_cst: CstNodeIndex,
+    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
+    parent_cst_kind: ?CstNodeKind,
+    /// Invoked `@<attr_name>` spelling.
+    attr_name: []const u8,
+    /// Typed key identifier prefix ending at `cursor_byte` (`""` when empty).
+    key_prefix: []const u8,
+    /// Number of positional argument segments preceding the active cursor segment.
+    preceding_positional_count: usize,
+    /// Already-supplied named argument keys in sibling segments of the same `@<attr>(…)`.
+    supplied_keys: []const []const u8,
+};
+
+/// Detects whether `cursor_byte` sits in a top-level argument-key slot inside `@<attr>(…)`.
+fn detectAttrArgKeyCompletionContext(
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    cursor_byte_usize: usize,
+) !?AttrArgKeyCompletionContext {
+    const cursor_byte: u32 = @intCast(@min(cursor_byte_usize, source.len));
+    const cst_total = cst_arena.countNodes();
+    const tok_count = token_buffer.countTokens();
+
+    const StackEntry = struct { end_cst: usize, kind: CstNodeKind };
+    var parent_stack: [48]StackEntry = undefined;
+    var stack_len: usize = 0;
+
+    var idx: usize = 0;
+    while (idx < cst_total) {
+        while (stack_len > 0 and idx >= parent_stack[stack_len - 1].end_cst) {
+            stack_len -= 1;
+        }
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const node_rec = cst_arena.getNode(node_id);
+        const sub_end = @min(cst_total, idx + @max(@as(usize, node_rec.subtree_size), 1));
+
+        if (node_rec.kind == .attribute) {
+            const attr_span = computeCstSubtreeByteSpan(fid, token_buffer, cst_arena, node_id) orelse {
+                idx = sub_end;
+                continue;
+            };
+            if (cursor_byte < attr_span.start_byte or cursor_byte > attr_span.end_byte) {
+                idx = sub_end;
+                continue;
+            }
+
+            var attr_name: []const u8 = "";
+            var lparen_tok: TokenIndex = .none;
+            var rparen_tok: TokenIndex = .none;
+            var paren_depth: u32 = 0;
+            var cur = idx + 1;
+            while (cur < sub_end) : (cur += 1) {
+                const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (leaf.subtree_size > 1 or leaf.token.isNone() or leaf.token.asInt() >= tok_count) continue;
+                const t_rec = token_buffer.getToken(leaf.token);
+                if (t_rec.flags.is_synthesized) continue;
+                if (t_rec.kind == .at and attr_name.len == 0) continue;
+                if (attr_name.len == 0 and isIdentifierOrKeywordToken(t_rec.kind)) {
+                    attr_name = symbol_resolver.extractTokenSlice(source, token_buffer, leaf.token);
+                    continue;
+                }
+                if (t_rec.kind == .lparen) {
+                    if (paren_depth == 0) lparen_tok = leaf.token;
+                    paren_depth += 1;
+                } else if (t_rec.kind == .rparen and paren_depth > 0) {
+                    paren_depth -= 1;
+                    if (paren_depth == 0 and rparen_tok.isNone()) {
+                        rparen_tok = leaf.token;
+                        break;
+                    }
+                }
+            }
+
+            if (attr_name.len == 0 or lparen_tok.isNone()) return null;
+            if (std.mem.eql(u8, attr_name, "expect") or
+                std.mem.eql(u8, attr_name, "allow") or
+                std.mem.eql(u8, attr_name, "cfg") or
+                std.mem.eql(u8, attr_name, "derive"))
+            {
+                return null;
+            }
+
+            const lparen_rec = token_buffer.getToken(lparen_tok);
+            const open_after_byte = lparen_rec.byte_offset +| lparen_rec.byte_len;
+            if (cursor_byte < open_after_byte) return null;
+            if (!rparen_tok.isNone() and cursor_byte > token_buffer.getToken(rparen_tok).byte_offset) {
+                return null;
+            }
+
+            const start_tok_raw: usize = lparen_tok.asInt() + 1;
+            const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
+
+            // Partition `[start_tok_raw .. end_tok_raw)` into top-level comma-separated argument segments:
+            const ArgSeg = struct { first_tok: usize, end_tok: usize, start_byte: u32, end_byte: u32 };
+            var segs: std.ArrayListUnmanaged(ArgSeg) = .empty;
+            var seg_first_tok: usize = start_tok_raw;
+            var seg_start_byte: u32 = open_after_byte;
+            var inner_depth: u32 = 0;
+            var t_cur: usize = start_tok_raw;
+            while (t_cur < end_tok_raw) : (t_cur += 1) {
+                const t_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
+                if (t_rec.flags.is_synthesized) continue;
+                if (t_rec.kind == .lparen or t_rec.kind == .lbracket or t_rec.kind == .lbrace) {
+                    inner_depth += 1;
+                } else if (t_rec.kind == .rparen or t_rec.kind == .rbracket or t_rec.kind == .rbrace) {
+                    inner_depth -|= 1;
+                } else if (inner_depth == 0 and t_rec.kind == .comma) {
+                    try segs.append(arena_alloc, .{
+                        .first_tok = seg_first_tok,
+                        .end_tok = t_cur,
+                        .start_byte = seg_start_byte,
+                        .end_byte = t_rec.byte_offset,
+                    });
+                    seg_first_tok = t_cur + 1;
+                    seg_start_byte = t_rec.byte_offset +| t_rec.byte_len;
+                }
+            }
+            const close_byte: u32 = if (!rparen_tok.isNone())
+                token_buffer.getToken(rparen_tok).byte_offset
+            else
+                attr_span.end_byte;
+            try segs.append(arena_alloc, .{
+                .first_tok = seg_first_tok,
+                .end_tok = end_tok_raw,
+                .start_byte = seg_start_byte,
+                .end_byte = close_byte,
+            });
+
+            var active_seg_idx: ?usize = null;
+            for (segs.items, 0..) |seg_item, seg_i| {
+                if (cursor_byte >= seg_item.start_byte and cursor_byte <= seg_item.end_byte) {
+                    active_seg_idx = seg_i;
+                    break;
+                }
+            }
+            const act_idx = active_seg_idx orelse return null;
+            const act_seg = segs.items[act_idx];
+
+            // Verify `0` tokens or `1` identifier prefix touching `cursor_byte` precede `cursor_byte` in `act_seg`:
+            var pre_tok_count: usize = 0;
+            var first_pre_tok: TokenIndex = .none;
+            var scan_t = act_seg.first_tok;
+            while (scan_t < act_seg.end_tok) : (scan_t += 1) {
+                const s_id = TokenIndex.fromInt(@intCast(scan_t));
+                const s_rec = token_buffer.getToken(s_id);
+                if (s_rec.flags.is_synthesized) continue;
+                if (s_rec.byte_offset >= cursor_byte) break;
+                pre_tok_count += 1;
+                if (pre_tok_count == 1) first_pre_tok = s_id;
+                if (pre_tok_count > 1) return null;
+            }
+
+            var key_prefix: []const u8 = "";
+            if (pre_tok_count == 1) {
+                const pre_rec = token_buffer.getToken(first_pre_tok);
+                if (!isIdentifierOrKeywordToken(pre_rec.kind)) return null;
+                if (pre_rec.byte_offset +| pre_rec.byte_len != cursor_byte) return null;
+                key_prefix = symbol_resolver.extractTokenSlice(source, token_buffer, first_pre_tok);
+            }
+
+            // Collect already-supplied named keys and preceding positional slots across sibling segments:
+            var supplied: std.ArrayListUnmanaged([]const u8) = .empty;
+            var preceding_pos_count: usize = 0;
+            for (segs.items, 0..) |sib_seg, sib_i| {
+                if (sib_i == act_idx) continue;
+                var non_synth_0: ?TokenIndex = null;
+                var non_synth_1: ?TokenIndex = null;
+                var sib_t = sib_seg.first_tok;
+                while (sib_t < sib_seg.end_tok) : (sib_t += 1) {
+                    const st_id = TokenIndex.fromInt(@intCast(sib_t));
+                    if (token_buffer.getToken(st_id).flags.is_synthesized) continue;
+                    if (non_synth_0 == null) {
+                        non_synth_0 = st_id;
+                    } else {
+                        non_synth_1 = st_id;
+                        break;
+                    }
+                }
+                if (non_synth_0) |tok_0| {
+                    const kind_0 = token_buffer.getToken(tok_0).kind;
+                    const is_named_sib = if (non_synth_1) |tok_1| blk_named: {
+                        const kind_1 = token_buffer.getToken(tok_1).kind;
+                        break :blk_named isIdentifierOrKeywordToken(kind_0) and (kind_1 == .colon or kind_1 == .eq);
+                    } else false;
+                    if (is_named_sib) {
+                        try supplied.append(arena_alloc, symbol_resolver.extractTokenSlice(source, token_buffer, tok_0));
+                    } else if (sib_i < act_idx) {
+                        preceding_pos_count += 1;
+                    }
+                }
+            }
+
+            const parent_kind: ?CstNodeKind = if (stack_len > 0)
+                parent_stack[stack_len - 1].kind
+            else
+                null;
+            return .{
+                .attr_cst = node_id,
+                .parent_cst_kind = parent_kind,
+                .attr_name = attr_name,
+                .key_prefix = key_prefix,
+                .preceding_positional_count = preceding_pos_count,
+                .supplied_keys = supplied.items,
+            };
+        }
+
+        if (node_rec.subtree_size > 1 and stack_len < parent_stack.len) {
+            parent_stack[stack_len] = .{ .end_cst = sub_end, .kind = node_rec.kind };
+            stack_len += 1;
+        }
+        idx += 1;
+    }
+    return null;
+}
+
+/// Populates `@attribute_schema` argument-key completions (`key: `, type + default detail, and `/|` docs).
+fn populateAttrArgKeyCompletions(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    source: []const u8,
+    entries: []const query_db.ItemTreeEntry,
+    parsed_art_init: *const query_db.ParsedCstArtifact,
+    cursor_byte: usize,
+    attr_ctx: AttrArgKeyCompletionContext,
+    seen_labels: *std.StringHashMapUnmanaged(void),
+    out_items: *std.ArrayListUnmanaged(CompletionCandidate),
+) !bool {
+    var enclosing_def_id: DefId = .NONE;
+    if (computeCstSubtreeByteSpan(fid, &parsed_art_init.token_buffer, &parsed_art_init.cst_arena, attr_ctx.attr_cst)) |attr_sp| {
+        for (entries) |entry| {
+            if (entry.kind == .file_cfg_decl or entry.kind == .use_decl) continue;
+            const entry_sp = computeCstSubtreeByteSpan(
+                fid,
+                &parsed_art_init.token_buffer,
+                &parsed_art_init.cst_arena,
+                entry.cst_node,
+            ) orelse continue;
+            if (attr_sp.start_byte >= entry_sp.start_byte and attr_sp.end_byte <= entry_sp.end_byte) {
+                enclosing_def_id = entry.def_id;
+                break;
+            }
+        }
+    }
+
+    const schema_sym_idx = try resolveAttributeSchemaCursorSymbol(
+        session,
+        fid,
+        enclosing_def_id,
+        attr_ctx.attr_name,
+        parentCstKindToAnnotatedSymbolKind(attr_ctx.parent_cst_kind),
+    );
+    if (schema_sym_idx.isNone() or schema_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) {
+        return false;
+    }
+    const schema_sym = session.db.symbol_table.getSymbol(schema_sym_idx).*;
+    if (schema_sym.target_scope.isNone()) return false;
+
+    var look_ahead = cursor_byte;
+    while (look_ahead < source.len and (source[look_ahead] == ' ' or source[look_ahead] == '\t')) : (look_ahead += 1) {}
+    const has_trailing_colon_or_eq = look_ahead < source.len and
+        (source[look_ahead] == ':' or source[look_ahead] == '=');
+
+    var type_buf: [256]u8 = undefined;
+    var field_ord: usize = 0;
+    for (session.db.symbol_table.getScopeMembers(schema_sym.target_scope)) |mem_idx| {
+        const field_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+        if (field_sym.kind != .field_sym) continue;
+        const cur_ord = field_ord;
+        field_ord += 1;
+
+        if (cur_ord < attr_ctx.preceding_positional_count) continue;
+        var is_already_supplied = false;
+        for (attr_ctx.supplied_keys) |supplied_name| {
+            if (std.mem.eql(u8, supplied_name, field_sym.name_text)) {
+                is_already_supplied = true;
+                break;
+            }
+        }
+        if (is_already_supplied) continue;
+
+        const ty_str = session.db.type_pool.formatTypeDisplay(
+            field_sym.type_id,
+            &session.db.symbol_table,
+            &session.db.interner,
+            &type_buf,
+        );
+        const default_opt = try tryExtractStructFieldDefaultExprText(session, arena_alloc, schema_sym, field_sym);
+        const has_default = default_opt != null or field_sym.sym_extra_flags.has_field_default;
+        const detail_str: []const u8 = if (default_opt) |def_txt|
+            try std.fmt.allocPrint(arena_alloc, "{s} = {s}", .{ ty_str, def_txt })
+        else if (field_sym.sym_extra_flags.has_field_default)
+            try std.fmt.allocPrint(arena_alloc, "{s} = …", .{ty_str})
+        else
+            try arena_alloc.dupe(u8, ty_str);
+
+        const insert_str: []const u8 = if (has_trailing_colon_or_eq)
+            field_sym.name_text
+        else
+            try std.fmt.allocPrint(arena_alloc, "{s}: ", .{field_sym.name_text});
+
+        const live_field_span = resolveLiveSymbolDeclSpanLsp(session, mem_idx) catch field_sym.decl_span;
+        const doc_md = try extractDeclarationDocComments(
+            session,
+            arena_alloc,
+            live_field_span,
+            field_sym.def_id,
+            field_sym.cst_node,
+        );
+        const sort_key = try std.fmt.allocPrint(
+            arena_alloc,
+            "{s}_{d:0>3}",
+            .{ if (has_default) "0001" else "0000", cur_ord },
+        );
+
+        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, attr_ctx.key_prefix, .{
+            .label = field_sym.name_text,
+            .kind = 5,
+            .detail = detail_str,
+            .documentation = if (doc_md.len > 0) doc_md else null,
+            .sort_tier = 0,
+            .insert_text = insert_str,
+            .sort_text = sort_key,
+            .is_deprecated = field_sym.extra_flags.is_deprecated or
+                session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
+        });
+    }
+    return true;
 }
 
 /// Unclosed `[` or `` [` `` intra-doc link prefix detected before the completion cursor.
@@ -23455,8 +25791,38 @@ fn handleCompletionRequest(
 
     const is_inside_lint_attr = !is_inside_fmt_hole and
         isCursorInsideLintAttrArgs(src, &parsed_art.token_buffer, cursor_byte);
+    const attr_arg_key_ctx_opt = if (!is_inside_fmt_hole and !is_inside_lint_attr and !is_after_at and !is_after_dot)
+        try detectAttrArgKeyCompletionContext(
+            arena_alloc,
+            fid,
+            src,
+            &parsed_art.token_buffer,
+            &parsed_art.cst_arena,
+            cursor_byte,
+        )
+    else
+        null;
+    var did_populate_attr_arg_keys = false;
+    if (attr_arg_key_ctx_opt) |attr_key_ctx| {
+        did_populate_attr_arg_keys = try populateAttrArgKeyCompletions(
+            session,
+            arena_alloc,
+            fid,
+            src,
+            entries,
+            parsed_art,
+            cursor_byte,
+            attr_key_ctx,
+            &seen_labels,
+            &items,
+        );
+        parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
+            return writeNullResultFrame(session, out_writer, rpc_id);
+    }
 
-    if (is_inside_lint_attr) {
+    if (did_populate_attr_arg_keys) {
+        // `@attribute_schema` argument keys populated in declaration order (`required` before `defaulted`).
+    } else if (is_inside_lint_attr) {
         var lint_start: usize = cursor_byte;
         while (lint_start > 0) {
             const prev_ch = src[lint_start - 1];
@@ -25916,8 +28282,11 @@ fn validateRenamableSymbolAtCursor(
     if (isReadOnlyNonWorkspaceFile(session, decl_fid)) return null;
 
     // File-backed modules (`1 File == 1 Module`) are refactored via `workspace/willRenameFiles`,
-    // whereas explicit `use <spec> as <mod_alias>` bindings support `F2` identifier rename:
-    if (effective_sym.kind == .module_sym and !isExplicitUseModuleAliasSymbol(session, effective_sym)) {
+    // whereas explicit `use <spec> as <mod_alias>` bindings and `SW-047` inline `mod Name { … }` items support `F2` rename:
+    if (effective_sym.kind == .module_sym and
+        effective_sym.ast_node.isNone() and
+        !isExplicitUseModuleAliasSymbol(session, effective_sym))
+    {
         return null;
     }
     if (session.db.symbol_table.impl_method_trait.get(effective_idx.asInt())) |mapped_trait_idx| {
@@ -26003,6 +28372,9 @@ fn isValidDr03RenameIdentifier(
             isConstructorCallableSymbol(sym_table, sym_table.getSymbol(sym.target_symbol).*)))
     {
         return classified.kind == .type_ident and classified.is_canonical;
+    }
+    if (sym.kind == .module_sym and !sym.ast_node.isNone()) {
+        return isUserIdentifierToken(classified.kind) and classified.is_canonical;
     }
     if (sym.kind == .fn_sym and sym.extra_flags.is_builder) {
         return (classified.kind == .type_ident or classified.kind == .ident) and classified.is_canonical;
@@ -30684,7 +33056,7 @@ test "test_lsp_utf8_vs_utf16_did_change_and_multi_change_coalescing" {
             &inbound,
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
                 "\"uri\":\"file:///D%3A/virt/enc.cx\",\"languageId\":\"corex\",\"version\":1," ++
-                "\"text\":\"pub fn check(): i32 {\\n    let _label = \\\"𐍈\\\"; let val = 10;\\n    1000 + val * 2\\n}\\n\"}}}",
+                "\"text\":\"pub fn check(): i32 {\\n    let _label = \\\"𐍈\\\"; let val = 10;\\n    return 1000 + val * 2;\\n}\\n\"}}}",
         );
 
         // Replace `10` with `42` on line 1 (`"    let _label = \"𐍈\"; let val = "` = 35 UTF-8 cols vs 33 UTF-16 cols):
@@ -30695,8 +33067,8 @@ test "test_lsp_utf8_vs_utf16_did_change_and_multi_change_coalescing" {
                 "\"textDocument\":{{\"uri\":\"file:///D%3A/virt/enc.cx\",\"version\":2}}," ++
                 "\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":{d}}}," ++
                 "\"end\":{{\"line\":1,\"character\":{d}}}}},\"text\":\"42\"}}," ++
-                "{{\"range\":{{\"start\":{{\"line\":2,\"character\":11}}," ++
-                "\"end\":{{\"line\":2,\"character\":14}}}},\"text\":\"val\"}}]}}}}",
+                "{{\"range\":{{\"start\":{{\"line\":2,\"character\":18}}," ++
+                "\"end\":{{\"line\":2,\"character\":21}}}},\"text\":\"val\"}}]}}}}",
             .{ start_col, start_col + 2 },
         );
         defer allocator.free(change_json);
@@ -31075,7 +33447,7 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         const guard_fid = FileId.fromInt(1);
-        _ = try db.setInput(guard_fid, "   pub fn guard_fn(): i32 { 1 }\n", .low);
+        _ = try db.setInput(guard_fid, "   pub fn guard_fn(): i32 { return 1; }\n", .low);
         const parsed_art = try db.parseCst(guard_fid);
         var fmt_res = try fmt_engine.formatTokensAndCst(
             allocator,
@@ -31103,14 +33475,14 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
             "\"uri\":\"file:///virt/evict_0.cx\",\"languageId\":\"corex\",\"version\":1," ++
-            "\"text\":\"   pub fn   first_fn ( ): i32 { 7 }\\n\"}}}",
+            "\"text\":\"   pub fn   first_fn ( ): i32 { return 7; }\\n\"}}}",
     );
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
             "\"uri\":\"file:///virt/evict_1.cx\",\"languageId\":\"corex\",\"version\":1," ++
-            "\"text\":\"pub fn second_fn(seed: i32): i32 {\\n    seed + 7\\n}\\n\"}}}",
+            "\"text\":\"pub fn second_fn(seed: i32): i32 {\\n    return seed + 7;\\n}\\n\"}}}",
     );
 
     var file_idx: usize = 2;
@@ -31134,14 +33506,14 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
             "\"textDocument\":{\"uri\":\"file:///virt/evict_0.cx\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}",
     );
 
-    // `evict_1.cx` is now LRU-evicted; ranged `didChange` replaces `7` with `99` on line 1 col 11..12:
+    // `evict_1.cx` is now LRU-evicted; ranged `didChange` replaces `7` with `99` on line 1 col 18..19:
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///virt/evict_1.cx\",\"version\":2}," ++
-            "\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":11}," ++
-            "\"end\":{\"line\":1,\"character\":12}},\"text\":\"99\"}]}}",
+            "\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":18}," ++
+            "\"end\":{\"line\":1,\"character\":19}},\"text\":\"99\"}]}}",
     );
     try appendTestLspFrame(
         allocator,
@@ -31503,36 +33875,36 @@ test "test_lsp_redteam_dr22_slice_ptr_methods_and_soa_private_field_visibility" 
 
     // `shared_sl: &[i32]` (`frames[1]`); Method `len` + `as_ptr`, no `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[1], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
+        std.mem.indexOf(u8, frames[1], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[1], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"}") != null,
+        std.mem.indexOf(u8, frames[1], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "\"label\":\"as_mut_ptr\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "\"label\":\"ptr\"") == null);
 
     // `mut_sl: &mut [i32]` (`frames[2]`); Method `len` + `as_ptr` + `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"}") != null,
+        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_mut_ptr\",\"kind\":2,\"detail\":\"fn(&mut self): *mut i32\"}") != null,
+        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_mut_ptr\",\"kind\":2,\"detail\":\"fn(&mut self): *mut i32\"") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[2], "\"label\":\"ptr\"") == null);
 
     // `text_val: str` (`frames[3]`); Method `len` + `as_ptr` (`*u8`), no `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[3], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
+        std.mem.indexOf(u8, frames[3], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[3], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *u8\"}") != null,
+        std.mem.indexOf(u8, frames[3], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *u8\"") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"label\":\"as_mut_ptr\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"label\":\"ptr\"") == null);
 
     // `soa_pts: &@soa [model.Particle]` (`frames[4]`); `len` (`kind: 2`), `pub_pos` (`[f32]`), no private `secret_mass`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[4], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
+        std.mem.indexOf(u8, frames[4], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"label\":\"pub_pos\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"label\":\"secret_mass\"") == null);

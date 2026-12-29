@@ -12,7 +12,7 @@ use core/atomic.{AtomicBool, AtomicU32, AtomicUsize};
 
 use ./col.Vec;
 use ./math.widening_mul_u64;
-use ./mem.{AllocatorHandle, Arena, Layout};
+use ./mem.{AllocatorHandle, Arena, Layout, UnsafeCell};
 use ./sync.hardware_concurrency;
 use ./time.Duration;
 
@@ -309,7 +309,7 @@ struct AsyncMutexInner {
 @repr(C)
 pub struct Mutex {
     /| Backing interior-mutable queue and lock flag state.
-    inner: AsyncMutexInner,
+    inner: UnsafeCell[AsyncMutexInner],
 }
 
 /| Interior-mutable state of `cx.async.Semaphore` guarded by `queue_lock`.
@@ -329,7 +329,7 @@ struct SemaphoreInner {
 @repr(C)
 pub struct Semaphore {
     /| Backing interior-mutable permit count and waiter queue.
-    inner: SemaphoreInner,
+    inner: UnsafeCell[SemaphoreInner],
 }
 
 /| Interior-mutable state of `cx.async.Notify` guarded by `queue_lock`.
@@ -351,7 +351,7 @@ struct NotifyInner {
 @repr(C)
 pub struct Notify {
     /| Backing interior-mutable notification state and waiter queue.
-    inner: NotifyInner,
+    inner: UnsafeCell[NotifyInner],
 }
 
 /| Coroutine-frame-pinned typed channel waiter carrying an inline `T?` handoff slot (`Critique C-05`).
@@ -415,7 +415,7 @@ struct ChannelInner[T] {
 @repr(C)
 pub struct Channel[T] {
     /| Backing interior-mutable ring buffer and intrusive sender/receiver waiter queues.
-    inner: ChannelInner[T],
+    inner: UnsafeCell[ChannelInner[T]],
 }
 
 // --------------------------------------- CONSTS ----------------------------------------
@@ -479,12 +479,10 @@ const CHAN_WAIT_HANDOFF: u32 = 1;
 /| `ChanWaiter` state after `Channel.close()` unlinked and woke the waiter (`2`).
 const CHAN_WAIT_CLOSED: u32 = 2;
 
-comptime {
-    @compile_assert(
-        @size_of[InFlightOpSlot]() == 64_usize,
-        "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
-    );
-}
+@compile_assert(
+    @size_of[InFlightOpSlot]() == 64_usize,
+    "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
+);
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ----------------- Spinlock & Pointer Helpers -----------------
@@ -879,7 +877,7 @@ fn wyrand_step(state: &mut u64, /): u64 {
 
 /| C-ABI `ReactorVTable.monotonic_ns` (`slot 0`) returning `SimReactor.virtual_mono_ns`.
 extern "C" fn sim_cb_monotonic_ns(ctx_raw: *mut opaque): u64 {
-    let sim_ptr = ctx_raw.cast_const().cast[SimReactor]();
+    let sim_ptr = ctx_raw.cast_const[SimReactor]();
     if sim_ptr.is_null() {
         return 0_u64;
     }
@@ -890,7 +888,7 @@ extern "C" fn sim_cb_monotonic_ns(ctx_raw: *mut opaque): u64 {
 
 /| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimReactor.virtual_wall_ns as i64`.
 extern "C" fn sim_cb_wall_epoch_ns(ctx_raw: *mut opaque): i64 {
-    let sim_ptr = ctx_raw.cast_const().cast[SimReactor]();
+    let sim_ptr = ctx_raw.cast_const[SimReactor]();
     if sim_ptr.is_null() {
         return 0_i64;
     }
@@ -1955,7 +1953,7 @@ impl SimReactor {
             },
             SIM_OP_FUTEX => {
                 if sub.flags == SIM_FUTEX_FLAG_WAIT_TIMEOUT {
-                    let word_ptr = sub.buf_ptr.cast_const().cast[u32]();
+                    let word_ptr = sub.buf_ptr.cast_const[u32]();
                     if not word_ptr.is_null() {
                         let cur_val: u32 = unsafe {
                             @atomic_load(word_ptr, .Acquire)
@@ -2264,21 +2262,21 @@ impl Mutex {
     @no_alloc @no_panic @no_block
     pub fn new(): Mutex {
         return Mutex {
-            inner: AsyncMutexInner {
-                queue_lock: AtomicBool.new(false),
-                is_locked_flag: false,
-                wait_head_addr: 0_usize,
-                wait_tail_addr: 0_usize,
-            },
+            inner: UnsafeCell.new(
+                AsyncMutexInner {
+                    queue_lock: AtomicBool.new(false),
+                    is_locked_flag: false,
+                    wait_head_addr: 0_usize,
+                    wait_tail_addr: 0_usize,
+                },
+            ),
         };
     }
 
     /| Attempts to acquire `self` immediately without suspending, returning `true` on success.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
     pub fn try_lock(&self): bool {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut AsyncMutexInner = self.inner.get();
         if inner_ptr.is_null() {
             return false;
         }
@@ -2301,7 +2299,7 @@ impl Mutex {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner).addr();
+        let inner_addr: usize = self.inner.get().addr();
         if inner_addr == 0_usize {
             return false;
         }
@@ -2374,9 +2372,7 @@ impl Mutex {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn unlock(&self) {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut AsyncMutexInner = self.inner.get();
         if inner_ptr.is_null() {
             return;
         }
@@ -2432,25 +2428,33 @@ impl Semaphore {
     @no_alloc @no_panic @no_block
     pub fn new(permits: u32, /): Semaphore {
         return Semaphore {
-            inner: SemaphoreInner {
-                queue_lock: AtomicBool.new(false),
-                permits: AtomicU32.new(permits),
-                wait_head_addr: 0_usize,
-                wait_tail_addr: 0_usize,
-            },
+            inner: UnsafeCell.new(
+                SemaphoreInner {
+                    queue_lock: AtomicBool.new(false),
+                    permits: AtomicU32.new(permits),
+                    wait_head_addr: 0_usize,
+                    wait_tail_addr: 0_usize,
+                },
+            ),
         };
     }
 
     /| Returns the number of currently unacquired permits.
-    @no_alloc @no_panic @no_block
-    pub fn available_permits(&self): u32 => self.inner.permits.load(order: .Acquire);
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
+    pub fn available_permits(&self): u32 {
+        let inner_ptr: *SemaphoreInner = self.inner.get().cast_const();
+        if inner_ptr.is_null() {
+            return 0_u32;
+        }
+        return unsafe {
+            inner_ptr.*.permits.load(order: .Acquire)
+        };
+    }
 
     /| Attempts to acquire `1` permit immediately without suspending.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
     pub fn try_acquire(&self): bool {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut SemaphoreInner = self.inner.get();
         if inner_ptr.is_null() {
             return false;
         }
@@ -2474,7 +2478,7 @@ impl Semaphore {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner).addr();
+        let inner_addr: usize = self.inner.get().addr();
         if inner_addr == 0_usize {
             return false;
         }
@@ -2551,9 +2555,7 @@ impl Semaphore {
         if count == 0_u32 {
             return;
         }
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut SemaphoreInner = self.inner.get();
         if inner_ptr.is_null() {
             return;
         }
@@ -2600,13 +2602,15 @@ impl Notify {
     @no_alloc @no_panic @no_block
     pub fn new(): Notify {
         return Notify {
-            inner: NotifyInner {
-                queue_lock: AtomicBool.new(false),
-                has_permit: false,
-                broadcast_gen: 0_u64,
-                wait_head_addr: 0_usize,
-                wait_tail_addr: 0_usize,
-            },
+            inner: UnsafeCell.new(
+                NotifyInner {
+                    queue_lock: AtomicBool.new(false),
+                    has_permit: false,
+                    broadcast_gen: 0_u64,
+                    wait_head_addr: 0_usize,
+                    wait_tail_addr: 0_usize,
+                },
+            ),
         };
     }
 
@@ -2614,9 +2618,7 @@ impl Notify {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn notify_one(&self) {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut NotifyInner = self.inner.get();
         if inner_ptr.is_null() {
             return;
         }
@@ -2630,9 +2632,7 @@ impl Notify {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn notify_waiters(&self) {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut NotifyInner = self.inner.get();
         if inner_ptr.is_null() {
             return;
         }
@@ -2683,7 +2683,7 @@ impl Notify {
         if context.cancel_token.is_canceled() {
             return false;
         }
-        let inner_addr = (&raw self.inner).addr();
+        let inner_addr: usize = self.inner.get().addr();
         if inner_addr == 0_usize {
             return false;
         }
@@ -2784,11 +2784,14 @@ impl[T] Channel[T] {
         let elem_stride: usize = @size_of[T]();
         var buf_addr: usize = @align_of[T]();
         if capacity > 0_usize and elem_stride > 0_usize {
-            if capacity > (isize.MAX as% usize) / elem_stride {
+            let total_bytes: usize = capacity.checked_mul(elem_stride) orelse {
+                panic("Channel.with_capacity byte size overflow");
+            };
+            if total_bytes > (isize.MAX as% usize) {
                 panic("Channel.with_capacity byte size overflow");
             }
             let ring_layout = Layout {
-                size: capacity *% elem_stride,
+                size: total_bytes,
                 alignment: @align_of[T](),
             };
             let raw_mem: *mut u8 = alloc.alloc(ring_layout) catch {
@@ -2797,34 +2800,51 @@ impl[T] Channel[T] {
             buf_addr = raw_mem.addr();
         }
         return Channel[T] {
-            inner: ChannelInner[T] {
-                queue_lock: AtomicBool.new(false),
-                is_closed_flag: AtomicBool.new(false),
-                buf_addr,
-                cap: capacity,
-                head_idx: 0_usize,
-                elem_len: AtomicUsize.new(0_usize),
-                requeued_head_addr: 0_usize,
-                requeued_tail_addr: 0_usize,
-                requeued_len: AtomicUsize.new(0_usize),
-                alloc,
-                send_head_addr: 0_usize,
-                send_tail_addr: 0_usize,
-                recv_head_addr: 0_usize,
-                recv_tail_addr: 0_usize,
-            },
+            inner: UnsafeCell.new(
+                ChannelInner[T] {
+                    queue_lock: AtomicBool.new(false),
+                    is_closed_flag: AtomicBool.new(false),
+                    buf_addr,
+                    cap: capacity,
+                    head_idx: 0_usize,
+                    elem_len: AtomicUsize.new(0_usize),
+                    requeued_head_addr: 0_usize,
+                    requeued_tail_addr: 0_usize,
+                    requeued_len: AtomicUsize.new(0_usize),
+                    alloc,
+                    send_head_addr: 0_usize,
+                    send_tail_addr: 0_usize,
+                    recv_head_addr: 0_usize,
+                    recv_tail_addr: 0_usize,
+                },
+            ),
         };
     }
 
     /| Returns the configured ring buffer capacity (`0` for rendezvous channels).
-    @no_alloc @no_panic @no_block
-    pub fn capacity(&self): usize => self.inner.cap;
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
+    pub fn capacity(&self): usize {
+        let inner_ptr: *ChannelInner[T] = self.inner.get().cast_const();
+        if inner_ptr.is_null() {
+            return 0_usize;
+        }
+        return unsafe {
+            inner_ptr.*.cap
+        };
+    }
 
     /| Returns the approximate number of buffered items currently stored in `self`.
-    @no_alloc @no_panic @no_block
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
     pub fn len(&self): usize {
-        return self.inner.requeued_len.load(order: .Acquire)
-            +| self.inner.elem_len.load(order: .Acquire);
+        let inner_ptr: *ChannelInner[T] = self.inner.get().cast_const();
+        if inner_ptr.is_null() {
+            return 0_usize;
+        }
+        let inner_ref: &ChannelInner[T] = unsafe {
+            &inner_ptr.*
+        };
+        return inner_ref.requeued_len.load(order: .Acquire)
+            +| inner_ref.elem_len.load(order: .Acquire);
     }
 
     /| Returns `true` when `self` currently holds zero buffered items.
@@ -2832,16 +2852,22 @@ impl[T] Channel[T] {
     pub fn is_empty(&self): bool => self.len() == 0_usize;
 
     /| Returns `true` once `close()` has been invoked on `self`.
-    @no_alloc @no_panic @no_block
-    pub fn is_closed(&self): bool => self.inner.is_closed_flag.load(order: .Acquire);
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
+    pub fn is_closed(&self): bool {
+        let inner_ptr: *ChannelInner[T] = self.inner.get().cast_const();
+        if inner_ptr.is_null() {
+            return true;
+        }
+        return unsafe {
+            inner_ptr.*.is_closed_flag.load(order: .Acquire)
+        };
+    }
 
     /| Attempts to send `item` without suspending, handing off to a parked receiver or ring slot.
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn try_send(&self, item: own T, /): unit!TrySendError[T] {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut ChannelInner[T] = self.inner.get();
         if inner_ptr.is_null() {
             return .Err(.Closed(own item));
         }
@@ -2886,9 +2912,7 @@ impl[T] Channel[T] {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn try_recv(&self): T!TryRecvError {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut ChannelInner[T] = self.inner.get();
         if inner_ptr.is_null() {
             return .Err(.Closed);
         }
@@ -2984,7 +3008,7 @@ impl[T] Channel[T] {
         if context.cancel_token.is_canceled() {
             return .Err(.Canceled(own item));
         }
-        let inner_addr = (&raw self.inner).addr();
+        let inner_addr: usize = self.inner.get().addr();
         if inner_addr == 0_usize {
             return .Err(.Closed(own item));
         }
@@ -3122,7 +3146,7 @@ impl[T] Channel[T] {
         if context.cancel_token.is_canceled() {
             return .Err(.Canceled);
         }
-        let inner_addr = (&raw self.inner).addr();
+        let inner_addr: usize = self.inner.get().addr();
         if inner_addr == 0_usize {
             return .Err(.Closed);
         }
@@ -3312,9 +3336,7 @@ impl[T] Channel[T] {
     @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
     @no_alloc @no_panic @no_block
     pub fn close(&self) {
-        let inner_ptr = unsafe {
-            (&raw self.inner).cast_mut()
-        };
+        let inner_ptr: *mut ChannelInner[T] = self.inner.get();
         if inner_ptr.is_null() {
             return;
         }
@@ -3365,25 +3387,26 @@ impl[T] AutoDrop for Channel[T] {
     /| Drops any remaining buffered `T` items and releases the backing ring and overflow allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
     pub fn drop(&mut self) {
-        let node_alloc: AllocatorHandle = self.inner.alloc;
-        var walk_addr: usize = self.inner.requeued_head_addr;
-        self.inner.requeued_head_addr = 0_usize;
-        self.inner.requeued_tail_addr = 0_usize;
-        self.inner.requeued_len.store(0_usize, order: .Release);
+        let inner: &mut ChannelInner[T] = self.inner.get_mut();
+        let node_alloc: AllocatorHandle = inner.alloc;
+        var walk_addr: usize = inner.requeued_head_addr;
+        inner.requeued_head_addr = 0_usize;
+        inner.requeued_tail_addr = 0_usize;
+        inner.requeued_len.store(0_usize, order: .Release);
         while walk_addr != 0_usize {
             walk_addr = chan_free_requeued_node[T](
                 (*mut ChanRequeuedNode[T]).from_addr(walk_addr),
                 node_alloc,
             );
         }
-        let count: usize = self.inner.elem_len.load(order: .Acquire);
-        let ring_cap: usize = self.inner.cap;
-        let ring_ptr = (*mut T).from_addr(self.inner.buf_addr);
+        let count: usize = inner.elem_len.load(order: .Acquire);
+        let ring_cap: usize = inner.cap;
+        let ring_ptr = (*mut T).from_addr(inner.buf_addr);
         if count > 0_usize and ring_cap > 0_usize and not ring_ptr.is_null() {
             comptime if not @implements[T, TrivialDrop]() {
                 var i: usize = 0;
                 while i < count {
-                    let phys_idx: usize = (self.inner.head_idx +% i) % ring_cap;
+                    let phys_idx: usize = (inner.head_idx +% i) % ring_cap;
                     if @size_of[T]() == 0_usize {
                         unsafe {
                             @drop_in_place(ring_ptr);
@@ -3401,7 +3424,7 @@ impl[T] AutoDrop for Channel[T] {
                     i += 1_usize;
                 }
             }
-            self.inner.elem_len.store(0_usize, order: .Release);
+            inner.elem_len.store(0_usize, order: .Release);
         }
         let elem_stride: usize = @size_of[T]();
         if ring_cap > 0_usize and elem_stride > 0_usize {
@@ -3409,9 +3432,9 @@ impl[T] AutoDrop for Channel[T] {
                 size: ring_cap *% elem_stride,
                 alignment: @align_of[T](),
             };
-            self.inner.alloc.dealloc((*mut u8).from_addr(self.inner.buf_addr), ring_layout);
-            self.inner.buf_addr = @align_of[T]();
-            self.inner.cap = 0_usize;
+            inner.alloc.dealloc((*mut u8).from_addr(inner.buf_addr), ring_layout);
+            inner.buf_addr = @align_of[T]();
+            inner.cap = 0_usize;
         }
     }
 }
@@ -3494,7 +3517,7 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw rdv_ch.inner).addr(),
+                        rdv_ch.inner.get().addr(),
                         (&raw mut rx_waiter).addr(),
                     );
                     assert(rdv_ch.len() == 1_usize and not rdv_ch.is_empty());
@@ -3519,7 +3542,7 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                             state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                         };
                         _ = chan_cleanup_aborted_receiver[i32](
-                            (&raw arena_ch.inner).addr(),
+                            arena_ch.inner.get().addr(),
                             (&raw mut arena_rx).addr(),
                         );
                         assert(arena_ch.try_recv() == .Ok(88_i32));
@@ -3537,7 +3560,7 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw ring_ch.inner).addr(),
+                        ring_ch.inner.get().addr(),
                         (&raw mut ring_rx).addr(),
                     );
                     assert(ring_ch.len() == 2_usize);
@@ -3556,7 +3579,7 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                         state: AtomicU32.new(CHAN_WAIT_HANDOFF),
                     };
                     _ = chan_cleanup_aborted_receiver[i32](
-                        (&raw prepend_ch.inner).addr(),
+                        prepend_ch.inner.get().addr(),
                         (&raw mut prepend_rx).addr(),
                     );
                     assert(prepend_ch.len() == 2_usize);

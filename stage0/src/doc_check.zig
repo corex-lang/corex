@@ -641,6 +641,7 @@ fn extractCstItemDeclaredIdent(
     const tok_count = token_buffer.countTokens();
 
     const needs_introducer = switch (root_node.kind) {
+        .mod_item,
         .fn_item,
         .struct_item,
         .enum_item,
@@ -692,7 +693,11 @@ fn extractCstItemDeclaredIdent(
                     },
                     .lparen, .lbracket, .lbrace, .colon, .eq, .semi => break,
                     else => {
-                        if (has_seen_introducer and symbol_resolver.isIdentifierToken(tok_rec.kind)) {
+                        if (!has_seen_introducer and root_node.kind == .mod_item and tok_rec.kind == .ident and
+                            std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, token_buffer, sub_node.token), "mod"))
+                        {
+                            has_seen_introducer = true;
+                        } else if (has_seen_introducer and symbol_resolver.isIdentifierToken(tok_rec.kind)) {
                             const ident_slice = symbol_resolver.extractTokenSlice(source, token_buffer, sub_node.token);
                             if (ident_slice.len > 0) {
                                 return .{
@@ -1275,9 +1280,10 @@ fn isVerifiedInScopeTypeIdent(
             const mod_sym = type_ctx.sym_table.getSymbol(mod_idx).*;
             if (mod_sym.target_scope.isNone()) return false;
             if (mod_sym.target_scope.asInt() < type_ctx.sym_table.scope_arena.countScopes()) {
+                const is_inline_mod_sym = mod_sym.kind == .module_sym and !mod_sym.ast_node.isNone();
                 const mod_fid = type_ctx.sym_table.scope_arena.getScope(mod_sym.target_scope).file_id;
                 ensureExternalSignaturesWarm(type_ctx.syntax_ctx.compiler_db, type_ctx.syntax_ctx.file_id, mod_fid);
-                cur_scope = if (mod_sym.kind == .module_sym and !mod_fid.isNone())
+                cur_scope = if (mod_sym.kind == .module_sym and !is_inline_mod_sym and !mod_fid.isNone())
                     (type_ctx.sym_table.file_module_scopes.get(mod_fid.asInt()) orelse mod_sym.target_scope)
                 else
                     mod_sym.target_scope;
@@ -1964,13 +1970,14 @@ fn findMatchingCstDeclarationInSubtree(
     else
         @min(root_idx + @max(@as(usize, root_rec.subtree_size), 1), total_cst);
 
+    const is_mod_scope = is_file_root or root_rec.kind == .mod_item;
     var cursor: usize = root_idx + 1;
     while (cursor < end_idx) {
         const sub_cst = CstNodeIndex.fromInt(@intCast(cursor));
         const sub_rec = cst_arena.getNode(sub_cst);
         const step_size: usize = @max(@as(usize, sub_rec.subtree_size), 1);
 
-        if (is_file_root and sub_rec.kind == .extern_block_item) {
+        if (is_mod_scope and sub_rec.kind == .extern_block_item) {
             cursor += 1;
             continue;
         }
@@ -1979,8 +1986,9 @@ fn findMatchingCstDeclarationInSubtree(
             continue;
         }
 
-        const is_matchable_child = if (is_file_root)
+        const is_matchable_child = if (is_mod_scope)
             switch (sub_rec.kind) {
+                .mod_item,
                 .fn_item,
                 .struct_item,
                 .enum_item,
@@ -2021,8 +2029,9 @@ fn findMatchingCstDeclarationInSubtree(
             continue;
         }
 
-        if (is_file_root and (sub_rec.kind == .impl_item or sub_rec.kind == .test_item or
-            sub_rec.kind == .bench_item or sub_rec.kind == .subscript_item))
+        if (is_mod_scope and (sub_rec.kind == .impl_item or sub_rec.kind == .test_item or
+            sub_rec.kind == .bench_item or sub_rec.kind == .subscript_item or
+            sub_rec.kind == .compile_assert_item))
         {
             cursor += step_size;
             continue;
@@ -2235,13 +2244,14 @@ fn stepDocLinkMemberSegments(
 
             var matched_next: ?DocResolvedTarget = null;
             var target_scope_fid: FileId = .none;
+            const is_inline_mod_sym = cur_sym.kind == .module_sym and !cur_sym.ast_node.isNone();
             if (!cur_sym.target_scope.isNone() and cur_sym.target_scope.asInt() < sym_table.scope_arena.countScopes()) {
                 target_scope_fid = sym_table.scope_arena.getScope(cur_sym.target_scope).file_id;
                 if (!target_scope_fid.isNone()) {
                     recordTouchedFile(sym_table.allocator, touched_files_out, syntax_ctx.file_id, target_scope_fid);
                     ensureExternalSignaturesWarm(syntax_ctx.compiler_db, syntax_ctx.file_id, target_scope_fid);
                 }
-                const live_lookup_scope = if (cur_sym.kind == .module_sym and !target_scope_fid.isNone())
+                const live_lookup_scope = if (cur_sym.kind == .module_sym and !is_inline_mod_sym and !target_scope_fid.isNone())
                     (sym_table.file_module_scopes.get(target_scope_fid.asInt()) orelse cur_sym.target_scope)
                 else
                     cur_sym.target_scope;
@@ -2276,7 +2286,7 @@ fn stepDocLinkMemberSegments(
             }
 
             // Fallback to `@cfg`-inactive CST member inside target module root (`module_sym`) or `cur_sym.cst_node`:
-            if (matched_next == null and cur_sym.kind == .module_sym and !target_scope_fid.isNone()) {
+            if (matched_next == null and cur_sym.kind == .module_sym and !is_inline_mod_sym and !target_scope_fid.isNone()) {
                 if (lookupFileSyntaxTriplet(syntax_ctx, target_scope_fid)) |ext_view| {
                     matched_next = findMatchingCstDeclarationInSubtree(
                         ext_view.source,
@@ -2289,7 +2299,7 @@ fn stepDocLinkMemberSegments(
                     );
                 }
             }
-            if (matched_next == null and cur_sym.kind != .module_sym and !cur_sym.cst_node.isNone()) {
+            if (matched_next == null and (cur_sym.kind != .module_sym or is_inline_mod_sym) and !cur_sym.cst_node.isNone()) {
                 if (lookupFileSyntaxTriplet(syntax_ctx, cur_sym.decl_span.file_id)) |def_view| {
                     matched_next = findMatchingCstDeclarationInSubtree(
                         def_view.source,
@@ -2888,18 +2898,20 @@ fn collectCstMemberNamesIntoMatcher(
     else
         @min(root_idx + @max(@as(usize, root_rec.subtree_size), 1), total_cst);
 
+    const is_mod_scope = is_file_root or root_rec.kind == .mod_item;
     var cursor: usize = root_idx + 1;
     while (cursor < end_idx) {
         const sub_cst = CstNodeIndex.fromInt(@intCast(cursor));
         const sub_rec = cst_arena.getNode(sub_cst);
         const step_size: usize = @max(@as(usize, sub_rec.subtree_size), 1);
 
-        if (is_file_root and sub_rec.kind == .extern_block_item) {
+        if (is_mod_scope and sub_rec.kind == .extern_block_item) {
             cursor += 1;
             continue;
         }
-        const is_decl = if (is_file_root)
+        const is_decl = if (is_mod_scope)
             switch (sub_rec.kind) {
+                .mod_item,
                 .fn_item,
                 .struct_item,
                 .enum_item,
@@ -2931,8 +2943,9 @@ fn collectCstMemberNamesIntoMatcher(
             cursor += step_size;
             continue;
         }
-        if (is_file_root and (sub_rec.kind == .impl_item or sub_rec.kind == .test_item or
-            sub_rec.kind == .bench_item or sub_rec.kind == .subscript_item))
+        if (is_mod_scope and (sub_rec.kind == .impl_item or sub_rec.kind == .test_item or
+            sub_rec.kind == .bench_item or sub_rec.kind == .subscript_item or
+            sub_rec.kind == .compile_assert_item))
         {
             cursor += step_size;
             continue;
@@ -3897,12 +3910,15 @@ pub fn resolveDocLinkTargetWithContainerCst(
         }
     }
 
-    // Tier 3: Current Module Scope (top-level siblings, `use` aliases, and `@cfg`-inactive CST siblings):
+    // Tier 3: Current Module Scope (inline `mod` & top-level siblings, `use` aliases, and `@cfg`-inactive CST siblings):
     {
         var tier3_base: ?DocResolvedTarget = null;
         if (!module_scope.isNone()) {
             if (interner.lookup(seg0)) |seg0_id| {
-                const found_mod_sym = sym_table.lookupInScopeDirect(module_scope, seg0_id, NamespaceMask.ALL);
+                const found_mod_sym = switch (sym_table.lookupLexical(module_scope, seg0_id, NamespaceMask.ALL)) {
+                    .found => |found_idx| found_idx,
+                    else => sym_table.lookupInScopeDirect(module_scope, seg0_id, NamespaceMask.ALL),
+                };
                 if (!found_mod_sym.isNone()) {
                     const unwrapped = sym_table.unwrapAliasSymbolIdx(found_mod_sym);
                     const target_sym = sym_table.getSymbol(unwrapped).*;
@@ -4129,7 +4145,18 @@ pub fn checkFileItemDocs(
         if (sym_rec.decl_span.file_id != file_id or sym_rec.cst_node.isNone()) continue;
         if (!module_scope.isNone()) {
             if (sym_rec.scope_id.isNone() or sym_rec.scope_id.asInt() >= scope_total) continue;
-            if (sym_table.scope_arena.getScope(sym_rec.scope_id).enclosing_module != module_scope) continue;
+            var walk_scope = sym_rec.scope_id;
+            var belongs_to_file_mod = false;
+            var scope_hops: usize = 0;
+            while (!walk_scope.isNone() and walk_scope.asInt() < scope_total and scope_hops < 32) : (scope_hops += 1) {
+                const scope_rec = sym_table.scope_arena.getScope(walk_scope);
+                if (walk_scope == module_scope or scope_rec.enclosing_module == module_scope) {
+                    belongs_to_file_mod = true;
+                    break;
+                }
+                walk_scope = scope_rec.parent;
+            }
+            if (!belongs_to_file_mod) continue;
         }
         if ((sym_table.impl_member_target_ord.get(sym_scan_i) orelse 0) != 0) continue;
         try cst_to_sym.put(allocator, sym_rec.cst_node.asInt(), sym_idx);
@@ -5299,6 +5326,14 @@ pub fn checkFileItemDocs(
         }
 
         // [3.E] Rule `W0421` (`broken-doc-link`) across all `[SymbolPath]` links in `block`:
+        const eff_link_scope: ScopeId = if (!item_sym_idx.isNone() and item_sym_idx.asInt() < sym_table.countSymbols()) blk_lscope: {
+            const sym_scope = sym_table.getSymbol(item_sym_idx).scope_id;
+            if (!sym_scope.isNone() and sym_scope.asInt() < scope_total) {
+                const enc_mod = sym_table.scope_arena.getScope(sym_scope).enclosing_module;
+                if (!enc_mod.isNone()) break :blk_lscope enc_mod;
+            }
+            break :blk_lscope module_scope;
+        } else module_scope;
         try checkBlockDocLinks(
             arena_alloc,
             allocator,
@@ -5312,7 +5347,7 @@ pub fn checkFileItemDocs(
             item_sym_idx,
             cont_meta.container_cst,
             cont_meta.container_sym_idx,
-            module_scope,
+            eff_link_scope,
             sup_table_opt,
             eff_rules,
             err_byte_ranges.items,
@@ -5600,7 +5635,7 @@ test "test_doc_check_jaro_winkler_and_type_syntax_classifier" {
     try std.testing.expect(isUnambiguousCorexTypeSyntax("Vec[Token]"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("u32?"));
     try std.testing.expect(isUnambiguousCorexTypeSyntax("Option?"));
-    try std.testing.expect(isUnambiguousCorexTypeSyntax("u32!UnsignedInt"));
+    try std.testing.expect(isUnambiguousCorexTypeSyntax("u32!Unsigned"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("Empty?"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("Ready?"));
     try std.testing.expect(!isUnambiguousCorexTypeSyntax("u32!UnknownProseWord"));

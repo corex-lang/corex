@@ -427,11 +427,6 @@ fn unit_at_u16(units: &[u16], pos: usize, /): u16 {
     return 0_u16;
 }
 
-/| Converts ASCII `a..=z` byte to uppercase `A..=Z`.
-fn ascii_upper_u8(ch: u8, /): u8 {
-    return if ch >= b'a' and ch <= b'z' => ch & ~0x20_u8 else ch;
-}
-
 /| Converts ASCII `a..=z` UTF-16 code unit to uppercase `A..=Z`.
 fn ascii_upper_u16(ch: u16, /): u16 {
     return if ch >= 0x0061_u16 and ch <= 0x007A_u16 => ch & ~0x0020_u16 else ch;
@@ -455,11 +450,11 @@ fn is_windows_batch_bytes(raw: &[u8], /): bool {
         }
         scan_idx += 1_usize;
     }
-    if comp_start == 0_usize and total >= 2_usize and byte_at_u8(raw, 1) == b':' {
-        let drv: u8 = ascii_upper_u8(byte_at_u8(raw, 0));
-        if drv >= b'A' and drv <= b'Z' {
-            comp_start = 2_usize;
-        }
+    if comp_start == 0_usize
+        and total >= 2_usize
+        and byte_at_u8(raw, 1) == b':'
+        and byte_at_u8(raw, 0).is_ascii_alphabetic() {
+        comp_start = 2_usize;
     }
 
     // [2] Strip NTFS `:stream` suffix and trailing Win32 spaces/dots so `evil.bat .::$DATA` cannot bypass check:
@@ -486,9 +481,9 @@ fn is_windows_batch_bytes(raw: &[u8], /): bool {
     if byte_at_u8(raw, comp_end -% 4_usize) != b'.' {
         return false;
     }
-    let ext1: u8 = ascii_upper_u8(byte_at_u8(raw, comp_end -% 3_usize));
-    let ext2: u8 = ascii_upper_u8(byte_at_u8(raw, comp_end -% 2_usize));
-    let ext3: u8 = ascii_upper_u8(byte_at_u8(raw, comp_end -% 1_usize));
+    let ext1: u8 = byte_at_u8(raw, comp_end -% 3_usize).to_ascii_uppercase();
+    let ext2: u8 = byte_at_u8(raw, comp_end -% 2_usize).to_ascii_uppercase();
+    let ext3: u8 = byte_at_u8(raw, comp_end -% 1_usize).to_ascii_uppercase();
     return (ext1 == b'B' and ext2 == b'A' and ext3 == b'T')
         or (ext1 == b'C' and ext2 == b'M' and ext3 == b'D');
 }
@@ -1858,7 +1853,7 @@ fn host_spawn_child(
             close_win32_handle_array(&owned_cleanup, cleanup_n);
             return .Err(err);
         };
-        env_ptr = env_block.as_ptr() as *opaque;
+        env_ptr = env_block.as_ptr();
     }
 
     // [3] Create pipes / `NUL` handles for child `stdin`, `stdout`, and `stderr`:
@@ -1995,11 +1990,11 @@ fn host_spawn_child(
             return .Err(size_err);
         }
         let attr_ptr: *mut opaque = if req_attr_bytes <= 192_usize {
-            (&raw mut attr_words[0]) as *mut opaque
+            &raw mut attr_words[0]
         } else {
-            let word_cnt: usize = (req_attr_bytes +% 7_usize) / 8_usize;
+            let word_cnt: usize = req_attr_bytes.div_ceil(8_usize);
             grow_zeroed_u64(&mut dyn_attr, word_cnt);
-            dyn_attr.as_mut_ptr() as *mut opaque
+            dyn_attr.as_mut_ptr()
         };
         var actual_bytes: usize = if req_attr_bytes <= 192_usize => 192_usize else req_attr_bytes;
         let ok_init: i32 = unsafe {
@@ -2024,7 +2019,7 @@ fn host_spawn_child(
                 attr_ptr,
                 0_u32,
                 sys.windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                (&raw mut unique_handles[0]) as *mut opaque,
+                &raw mut unique_handles[0],
                 unique_cnt *% @size_of[*mut opaque](),
                 .null,
                 .null,
@@ -2063,7 +2058,7 @@ fn host_spawn_child(
             creation_flags,
             env_ptr,
             cwd_ptr,
-            (&raw mut si_ex).cast_const().cast[sys.windows.Win32StartupInfoW](),
+            (&raw mut si_ex).cast_const[sys.windows.Win32StartupInfoW](),
             &raw mut proc_info,
         )
     };
@@ -2235,7 +2230,7 @@ fn win32_pipe_has_data_or_eof(pipe_handle: RawOsFd, /): bool {
             WIN32_FSCTL_PIPE_PEEK,
             .null,
             0_u32,
-            (&raw mut peek_buf) as *mut opaque,
+            &raw mut peek_buf,
             @size_of[Win32PipePeekBuf]() as% u32,
             &raw mut bytes_ret,
             .null,
@@ -3529,6 +3524,13 @@ impl Stdio {
     }
 }
 
+impl Scoped for Stdio {
+    /| Closes any owned `.Fd` descriptor in an unspawned `Stdio` configuration at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.discard_unused();
+    }
+}
+
 impl TrivialDrop for ExitStatus {}
 
 impl ExitStatus {
@@ -3632,6 +3634,13 @@ impl ChildStdin {
     }
 }
 
+impl Scoped for ChildStdin {
+    /| Closes the child process `stdin` pipe at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
+}
+
 impl ChildStdout {
     /| Reads available bytes from the child pipe into uninitialized `out` without `memset` (`0` = EOF).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -3658,6 +3667,13 @@ impl ChildStdout {
     pub fn close(own self) {
         let ChildStdout { file } = own self;
         (own file).close();
+    }
+}
+
+impl Scoped for ChildStdout {
+    /| Closes the child process `stdout`/`stderr` pipe at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 

@@ -25,11 +25,11 @@
    │
    ╰───────
 
-✗ error[E0415]: non-exhaustive `match`; variant `.None` is not covered
+✗ error[E0415]: non-exhaustive `match`; pattern `.None` is not covered
    ╭─▸ src/typecheck/phase4_errors.cx:16:20
    │
 16 │     let _missing = match opt_byte {
-   │                    ^^^^^ handle all enum/Result/Option variants or add a `_` wildcard arm
+   │                    ^^^^^ cover all remaining patterns or add a `_` wildcard arm
    │
    ╰───────
 

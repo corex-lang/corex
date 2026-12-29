@@ -2385,11 +2385,12 @@ pub const AbiClassifier = struct {
                     .piece_count = 2,
                 };
             } else {
+                const has_interior_mut = resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
                 const ref_attrs: ParamAttrFlags = .{
-                    .is_noalias = true,
+                    .is_noalias = !has_interior_mut,
                     .is_nonnull = true,
                     .is_noundef = true,
-                    .is_readonly = (param.mode == .let_mode),
+                    .is_readonly = (param.mode == .let_mode) and !has_interior_mut,
                     .is_nocapture = param.is_non_escaping,
                 };
                 param_recipes[i] = .{
@@ -2845,11 +2846,12 @@ pub const AbiClassifier = struct {
                     .piece_count = 1,
                 };
             } else {
+                const has_interior_mut = resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
                 const ref_attrs: ParamAttrFlags = .{
-                    .is_noalias = true,
+                    .is_noalias = !has_interior_mut,
                     .is_nonnull = true,
                     .is_noundef = true,
-                    .is_readonly = (param.mode == .let_mode),
+                    .is_readonly = (param.mode == .let_mode) and !has_interior_mut,
                     .is_nocapture = param.is_non_escaping,
                 };
                 param_recipes[i] = .{

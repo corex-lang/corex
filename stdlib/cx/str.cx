@@ -60,29 +60,8 @@ struct HeapRepr32 {
     flagged_cap: u32,
 }
 
-/| Active 24-byte `String` heap/arena/rodata overlay (`HeapRepr64` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-type HeapRepr = HeapRepr64;
-
-/| Active 24-byte `String` heap/arena/rodata overlay (`HeapRepr32` on `wasm32` targets).
-@cfg(target.ptr_width == 32)
-type HeapRepr = HeapRepr32;
-
-/| Zero-sized 64-bit `HeapRepr` packer (`target.ptr_width == 64`).
-@cfg(target.ptr_width == 64) @derive(Copy)
-struct PtrWidthOps64 {}
-
-/| Zero-sized 32-bit `HeapRepr` packer (`target.ptr_width == 32`).
-@cfg(target.ptr_width == 32) @derive(Copy)
-struct PtrWidthOps32 {}
-
-/| Active pointer-width `HeapRepr` packer (`PtrWidthOps64` on 64-bit targets).
-@cfg(target.ptr_width == 64)
-type ActivePtrOps = PtrWidthOps64;
-
-/| Active pointer-width `HeapRepr` packer (`PtrWidthOps32` on `wasm32` targets).
-@cfg(target.ptr_width == 32)
-type ActivePtrOps = PtrWidthOps32;
+/| Active 24-byte `String` heap/arena/rodata overlay (`HeapRepr64` on 64-bit targets, `HeapRepr32` on `wasm32`).
+type HeapRepr = if @cfg(target.ptr_width == 64) => HeapRepr64 else HeapRepr32;
 
 /| Clone-on-write UTF-8 string holding either a borrowed `str` view or an owned 24-byte `String`.
 @repr(C, align: 8)
@@ -103,7 +82,7 @@ pub struct Utf8Error {
     pub error_len: u8?,
 }
 
-/| Error returned by `cx.str.parse_int` and `str.parse_int` (`sizeof(ParseIntError?) == 1 B`).
+/| Error returned by `cx.str.parse_int` and `str.parse_int` (`sizeof(ParseIntError) == 1 B`).
 @derive(Copy, Equatable, Debug)
 pub enum ParseIntError: u8 {
     /| Input string was empty (`""`).
@@ -114,7 +93,7 @@ pub enum ParseIntError: u8 {
     Overflow = 3,
 }
 
-/| Error returned by `cx.str.parse_float` and `str.parse_float` (`sizeof(ParseFloatError?) == 1 B`).
+/| Error returned by `cx.str.parse_float` and `str.parse_float` (`sizeof(ParseFloatError) == 1 B`).
 @derive(Copy, Equatable, Debug)
 pub enum ParseFloatError: u8 {
     /| Input string was empty (`""`).
@@ -1161,48 +1140,39 @@ fn dangling_u8_ptr(): *mut u8 {
     return (*mut u8).from_addr(1_usize);
 }
 
-@cfg(target.ptr_width == 64)
-impl PtrWidthOps64 {
+/| Target pointer-width `HeapRepr` packer (`64`-bit vs. `32`-bit `wasm32`).
+mod PtrWidthOps {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte 64-bit `HeapRepr64` overlay.
-    fn pack_heap(
-        self,
+    @cfg(target.ptr_width == 64)
+    pub(super) fn pack_heap(
         ptr: *mut u8,
         alloc: AllocatorHandle,
         len: u32,
         flagged_cap: u32,
         /,
-    ): HeapRepr {
-        _ = self;
-        return HeapRepr64 {
-            ptr,
-            alloc,
-            len,
-            flagged_cap,
-        };
-    }
-}
+    ): HeapRepr => HeapRepr64 {
+        ptr,
+        alloc,
+        len,
+        flagged_cap,
+    };
 
-@cfg(target.ptr_width == 32)
-impl PtrWidthOps32 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte `wasm32` `HeapRepr32` overlay (`_pad0 = 0, _pad1 = 0`).
-    fn pack_heap(
-        self,
+    @cfg(target.ptr_width == 32)
+    pub(super) fn pack_heap(
         ptr: *mut u8,
         alloc: AllocatorHandle,
         len: u32,
         flagged_cap: u32,
         /,
-    ): HeapRepr {
-        _ = self;
-        return HeapRepr32 {
-            ptr,
-            _pad0: 0_u32,
-            alloc,
-            _pad1: 0_u32,
-            len,
-            flagged_cap,
-        };
-    }
+    ): HeapRepr => HeapRepr32 {
+        ptr,
+        _pad0: 0_u32,
+        alloc,
+        _pad1: 0_u32,
+        len,
+        flagged_cap,
+    };
 }
 
 /| Reinterprets a validated Unicode scalar `codepoint` (`<= 0x10FFFF`, non-surrogate) as `char`.
@@ -1363,10 +1333,6 @@ fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usiz
     return true;
 }
 
-/| Folds ASCII uppercase `A..=Z` to lowercase `a..=z`, leaving all other UTF-8 bytes unchanged.
-fn fold_ascii_lower_byte(byte_val: u8, /): u8 =>
-    if byte_val >= b'A' and byte_val <= b'Z' => byte_val | 0x20_u8 else byte_val;
-
 /| Returns `true` if `haystack[pos .. pos + needle_len]` equals `needle` ignoring ASCII letter case.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
 fn is_bytes_eq_ascii_case_at(
@@ -1384,7 +1350,7 @@ fn is_bytes_eq_ascii_case_at(
         let rb: u8 = unsafe {
             needle_ptr.add(i).read()
         };
-        if lb != rb and fold_ascii_lower_byte(lb) != fold_ascii_lower_byte(rb) {
+        if lb != rb and lb.to_ascii_lowercase() != rb.to_ascii_lowercase() {
             return false;
         }
         i +%= 1_usize;
@@ -1437,11 +1403,11 @@ fn resolve_plural_stem_and_suffix(
     if n == 0_usize {
         return ("", "");
     }
-    let last_lo: u8 = fold_ascii_lower_byte(bytes[n -% 1_usize]);
+    let last_lo: u8 = bytes[n -% 1_usize].to_ascii_lowercase();
     if last_lo == b'z'
         and n >= 3_usize
-        and fold_ascii_lower_byte(bytes[n -% 2_usize]) == b'i'
-        and fold_ascii_lower_byte(bytes[n -% 3_usize]) == b'u' {
+        and bytes[n -% 2_usize].to_ascii_lowercase() == b'i'
+        and bytes[n -% 3_usize].to_ascii_lowercase() == b'u' {
         return (singular, "zes");
     }
     if last_lo == b's'
@@ -1451,21 +1417,21 @@ fn resolve_plural_stem_and_suffix(
             n >= 2_usize
                 and last_lo == b'h'
                 and (
-                    fold_ascii_lower_byte(bytes[n -% 2_usize]) == b'c'
-                        or fold_ascii_lower_byte(bytes[n -% 2_usize]) == b's'
+                    bytes[n -% 2_usize].to_ascii_lowercase() == b'c'
+                        or bytes[n -% 2_usize].to_ascii_lowercase() == b's'
                 )
         ) {
         return (singular, "es");
     }
     if last_lo == b'y' and n >= 2_usize {
-        let prev_lo: u8 = fold_ascii_lower_byte(bytes[n -% 2_usize]);
+        let prev_lo: u8 = bytes[n -% 2_usize].to_ascii_lowercase();
         let is_plain_vowel_y: bool = prev_lo == b'a'
             or prev_lo == b'e'
             or prev_lo == b'i'
             or prev_lo == b'o'
             or (
                 prev_lo == b'u'
-                    and not (n >= 3_usize and fold_ascii_lower_byte(bytes[n -% 3_usize]) == b'q')
+                    and not (n >= 3_usize and bytes[n -% 3_usize].to_ascii_lowercase() == b'q')
             );
         if not is_plain_vowel_y {
             let trimmed: str = unsafe {
@@ -3148,18 +3114,20 @@ fn checked_join_byte_len(parts: &[str], sep: str, /): usize {
         return 0_usize;
     }
     let max_bytes = isize.MAX as% usize;
-    let sep_len: usize = sep.len();
-    if sep_len != 0_usize and (count - 1_usize) > max_bytes / sep_len {
+    var total_bytes: usize = sep.len().checked_mul(count - 1_usize) orelse {
+        panic("cx.str.join: byte length overflow");
+    };
+    if total_bytes > max_bytes {
         panic("cx.str.join: byte length overflow");
     }
-    var total_bytes: usize = sep_len * (count - 1_usize);
     var i = 0_usize;
     while i < count {
-        let part_len: usize = parts[i].len();
-        if part_len > max_bytes - total_bytes {
+        total_bytes = total_bytes.checked_add(parts[i].len()) orelse {
+            panic("cx.str.join: byte length overflow");
+        };
+        if total_bytes > max_bytes {
             panic("cx.str.join: byte length overflow");
         }
-        total_bytes += part_len;
         i += 1_usize;
     }
     return total_bytes;
@@ -3402,7 +3370,7 @@ impl String {
         unsafe {
             @ptr_write(
                 (&raw mut static_out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     text.as_ptr().cast_mut(),
                     AllocatorHandle { raw_tagged_ptr: 2_usize },
                     byte_len as% u32,
@@ -3443,7 +3411,7 @@ impl String {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     init_ptr,
                     handle,
                     init_len as% u32,
@@ -3476,7 +3444,7 @@ impl String {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     ptr,
                     target_alloc,
                     0_u32,
@@ -3502,7 +3470,7 @@ impl String {
             unsafe {
                 @ptr_write(
                     (&raw mut arena_empty.raw_bytes).cast[HeapRepr](),
-                    (ActivePtrOps {}).pack_heap(
+                    PtrWidthOps.pack_heap(
                         dangling_u8_ptr(),
                         alloc,
                         0_u32,
@@ -3526,7 +3494,7 @@ impl String {
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     ptr,
                     alloc,
                     len as% u32,
@@ -3629,7 +3597,7 @@ impl String {
             unsafe {
                 @ptr_write(
                     (&raw mut self.raw_bytes).cast[HeapRepr](),
-                    (ActivePtrOps {}).pack_heap(
+                    PtrWidthOps.pack_heap(
                         new_ptr,
                         target_alloc,
                         cur_len as% u32,
@@ -3677,7 +3645,7 @@ impl String {
         unsafe {
             @ptr_write(
                 (&raw mut self.raw_bytes).cast[HeapRepr](),
-                (ActivePtrOps {}).pack_heap(
+                PtrWidthOps.pack_heap(
                     new_ptr,
                     target_alloc,
                     heap.len,
@@ -3906,6 +3874,29 @@ impl String {
     /| Returns a new `String` with ASCII `a..=z` mapped to `A..=Z` (`0` heap allocs when `<= 23` bytes).
     @must_use
     pub fn to_ascii_uppercase(&self): String => self.as_str().to_ascii_uppercase();
+
+    /| Returns `true` if `self` equals `other` ignoring ASCII letter case (`A..=Z` == `a..=z`).
+    @no_alloc @no_panic @must_use
+    pub fn eq_ignore_ascii_case(&self, other: str, /): bool =>
+        self.as_str().eq_ignore_ascii_case(other);
+
+    /| Returns `true` when byte offset `idx` lies on a UTF-8 codepoint boundary in `0..=self.len()`.
+    @no_alloc @no_panic @must_use
+    pub fn is_char_boundary(&self, idx: usize, /): bool => self.as_str().is_char_boundary(idx);
+
+    /| Rounds `idx` down (`<= idx`) to the nearest valid UTF-8 codepoint boundary, clamping to `self.len()`.
+    @no_alloc @no_panic @must_use
+    pub fn floor_char_boundary(&self, idx: usize, /): usize =>
+        self.as_str().floor_char_boundary(idx);
+
+    /| Rounds `idx` up (`>= idx`) to the nearest valid UTF-8 codepoint boundary, clamping to `self.len()`.
+    @no_alloc @no_panic @must_use
+    pub fn ceil_char_boundary(&self, idx: usize, /): usize => self.as_str().ceil_char_boundary(idx);
+
+    /| Borrows `self[start..end]` when `start <= end <= self.len()` and both endpoints lie on UTF-8 boundaries.
+    @no_alloc @no_panic @must_use
+    pub fn get_range(&self, start: usize, end: usize, /): str? =>
+        self.as_str().get_range(start, end);
 }
 
 impl AutoDrop for String {
@@ -4088,17 +4079,9 @@ impl Debug for CowStr {
 // ------------------- Inherent str Slice API -------------------
 impl str {
     /| Compares `self` and `other` for equality, optionally folding ASCII letter case (`A..=Z` == `a..=z`).
-    @no_alloc @no_panic @must_use
-    pub fn equals(self, other: str, /, *, ignore_ascii_case: bool = false): bool {
-        if not ignore_ascii_case {
-            return self == other;
-        }
-        let len: usize = self.len();
-        if len != other.len() {
-            return false;
-        }
-        return is_bytes_eq_ascii_case_at(self.as_ptr(), 0_usize, other.as_ptr(), len);
-    }
+    @inline @no_alloc @no_panic @must_use
+    pub fn equals(self, other: str, /, *, ignore_ascii_case: bool = false): bool =>
+        if ignore_ascii_case => self.eq_ignore_ascii_case(other) else self == other;
 
     /| Returns `true` if `self` begins with `prefix` (`self` passed by value as 16B `Copy` slice).
     @no_alloc @no_panic @must_use
@@ -4178,9 +4161,9 @@ impl str {
         }
         let hay_ptr: *u8 = hay.as_ptr();
         let ndl_ptr: *u8 = ndl.as_ptr();
-        let first_lo: u8 = fold_ascii_lower_byte(ndl[0_usize]);
+        let first_lo: u8 = ndl[0_usize].to_ascii_lowercase();
         let last_off: usize = n_len -% 1_usize;
-        let last_lo: u8 = fold_ascii_lower_byte(ndl[last_off]);
+        let last_lo: u8 = ndl[last_off].to_ascii_lowercase();
         let limit: usize = h_len -% n_len;
         var pos = 0_usize;
         while pos <= limit {
@@ -4190,8 +4173,8 @@ impl str {
             let cur_last: u8 = unsafe {
                 hay_ptr.add(pos +% last_off).read()
             };
-            if fold_ascii_lower_byte(cur_first) == first_lo
-                and fold_ascii_lower_byte(cur_last) == last_lo
+            if cur_first.to_ascii_lowercase() == first_lo
+                and cur_last.to_ascii_lowercase() == last_lo
                 and (
                     n_len <= 2_usize
                         or is_bytes_eq_ascii_case_at(
@@ -4263,9 +4246,9 @@ impl str {
             return .None;
         }
 
-        let first_lo: u8 = fold_ascii_lower_byte(ndl[0_usize]);
+        let first_lo: u8 = ndl[0_usize].to_ascii_lowercase();
         let last_off: usize = n_len -% 1_usize;
-        let last_lo: u8 = fold_ascii_lower_byte(ndl[last_off]);
+        let last_lo: u8 = ndl[last_off].to_ascii_lowercase();
         var pos: usize = h_len -% n_len +% 1_usize;
         while pos > 0_usize {
             pos -%= 1_usize;
@@ -4275,8 +4258,8 @@ impl str {
             let cur_last: u8 = unsafe {
                 hay_ptr.add(pos +% last_off).read()
             };
-            if fold_ascii_lower_byte(cur_first) == first_lo
-                and fold_ascii_lower_byte(cur_last) == last_lo
+            if cur_first.to_ascii_lowercase() == first_lo
+                and cur_last.to_ascii_lowercase() == last_lo
                 and (
                     n_len <= 2_usize
                         or is_bytes_eq_ascii_case_at(
@@ -5514,9 +5497,7 @@ pub fn dedent_in(arena: &mut Arena, text: str, /): str {
             else line_start +% plan.eff_prefix;
         var src_i: usize = copy_start;
         while src_i < next_cursor {
-            if dst.get_mut(write_pos) is .Some(slot) {
-                slot.* = bytes.get_copy(src_i) orelse 0_u8;
-            }
+            _ = dst.set(write_pos, bytes.get_copy(src_i) orelse 0_u8);
             write_pos += 1_usize;
             src_i += 1_usize;
         }
@@ -5699,11 +5680,12 @@ pub fn indent_in(
     if indented_lines == 0_usize {
         return text;
     }
-    assert(
-        prefix_bytes.len() <= (usize.MAX -% total) / indented_lines,
-        "str.indent_in output length overflow",
-    );
-    let out_len: usize = total +% (indented_lines *% prefix_bytes.len());
+    let prefix_total: usize = prefix_bytes.len().checked_mul(indented_lines) orelse {
+        panic("str.indent_in output length overflow");
+    };
+    let out_len: usize = total.checked_add(prefix_total) orelse {
+        panic("str.indent_in output length overflow");
+    };
     let dst: &mut [u8] = arena.alloc_slice[u8](out_len, zeroed: false);
     var write_pos = 0_usize;
     cursor = 0_usize;
@@ -5737,17 +5719,13 @@ pub fn indent_in(
         }
         if should_indent {
             for p_byte in prefix_bytes {
-                if dst.get_mut(write_pos) is .Some(slot) {
-                    slot.* = p_byte;
-                }
+                _ = dst.set(write_pos, p_byte);
                 write_pos += 1_usize;
             }
         }
         var src_i: usize = line_start;
         while src_i < next_cursor {
-            if dst.get_mut(write_pos) is .Some(slot) {
-                slot.* = bytes.get_copy(src_i) orelse 0_u8;
-            }
+            _ = dst.set(write_pos, bytes.get_copy(src_i) orelse 0_u8);
             write_pos += 1_usize;
             src_i += 1_usize;
         }
@@ -5757,6 +5735,12 @@ pub fn indent_in(
         @str_from_utf8_unchecked(dst)
     };
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[String]() == 24_usize and @align_of[String]() == 8_usize);
+@compile_assert(@size_of[String?]() == 24_usize);
+@compile_assert(@size_of[ParseIntError]() == 1_usize);
+@compile_assert(@size_of[ParseFloatError]() == 1_usize);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "str.plural morphology, irregular override, include_count, and whole-output FmtSpec alignment" {
@@ -5807,6 +5791,8 @@ test "str and String ignore_ascii_case consolidation across all 8 comparison and
     assert(sample.rfind("COREX", ignore_ascii_case: true) == .Some(16_usize));
 
     let owned = String.from_str(sample);
+    assert(owned.eq_ignore_ascii_case("COREX-λ-ENGINE-COREX"));
+    assert(not owned.eq_ignore_ascii_case("COREX-μ-ENGINE-COREX"));
     assert(owned.equals("COREX-λ-ENGINE-COREX", ignore_ascii_case: true));
     assert(owned.starts_with("corex", ignore_ascii_case: true));
     assert(owned.ends_with("COREX", ignore_ascii_case: true));
@@ -5815,6 +5801,15 @@ test "str and String ignore_ascii_case consolidation across all 8 comparison and
     assert(owned.contains("ENGINE", ignore_ascii_case: true));
     assert(owned.find("engine", ignore_ascii_case: true) == .Some(9_usize));
     assert(owned.rfind("COREX", ignore_ascii_case: true) == .Some(16_usize));
+
+    // UTF-8 boundary & safe subslice forwarders on `String` (`"CoreX-λ"` places `'λ'` at `6..8`):
+    assert(owned.is_char_boundary(6_usize));
+    assert(not owned.is_char_boundary(7_usize));
+    assert(owned.is_char_boundary(8_usize));
+    assert(owned.floor_char_boundary(7_usize) == 6_usize);
+    assert(owned.ceil_char_boundary(7_usize) == 8_usize);
+    assert(owned.get_range(0_usize, 8_usize) == .Some("CoreX-λ"));
+    assert(owned.get_range(0_usize, 7_usize) == .None);
 }
 
 test "str and String partition, rpartition, ASCII case forwarders, dedent_in, dedent, and write_indented" {

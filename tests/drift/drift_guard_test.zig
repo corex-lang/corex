@@ -749,22 +749,22 @@ test "test_drift_guard_phase1_token_kind_contiguity_and_keyword_table" {
 
 test "test_drift_guard_phase2_cst_node_kind_ast_tag_and_parser_diagnostics" {
     @setEvalBranchQuota(20_000);
-    // [1] Verify `CstNodeKind` enum contiguity (`0..157`, `158` variants):
+    // [1] Verify `CstNodeKind` enum contiguity (`0..160`, `161` variants):
     const cst_enum_info = @typeInfo(CstNodeKind).@"enum";
     const cst_values = std.enums.values(CstNodeKind);
-    try std.testing.expectEqual(@as(usize, 158), cst_enum_info.field_names.len);
-    try std.testing.expectEqual(@as(usize, 158), cst_values.len);
+    try std.testing.expectEqual(@as(usize, 161), cst_enum_info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 161), cst_values.len);
     inline for (cst_values, 0..) |cst_val, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), @backingInt(cst_val));
         try std.testing.expectEqual(cst_val, @as(CstNodeKind, @fromBackingInt(@intCast(@as(u8, @intCast(i))))));
         try std.testing.expectEqualStrings(cst_enum_info.field_names[i], @tagName(cst_val));
     }
 
-    // [2] Verify `AstTag` enum contiguity (`0..99`, `100` variants):
+    // [2] Verify `AstTag` enum contiguity (`0..100`, `101` variants):
     const ast_enum_info = @typeInfo(AstTag).@"enum";
     const ast_values = std.enums.values(AstTag);
-    try std.testing.expectEqual(@as(usize, 100), ast_enum_info.field_names.len);
-    try std.testing.expectEqual(@as(usize, 100), ast_values.len);
+    try std.testing.expectEqual(@as(usize, 101), ast_enum_info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 101), ast_values.len);
     inline for (ast_values, 0..) |ast_val, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), @backingInt(ast_val));
         try std.testing.expectEqual(ast_val, @as(AstTag, @fromBackingInt(@intCast(@as(u8, @intCast(i))))));
@@ -1260,14 +1260,14 @@ test "test_drift_guard_phase6_sast_layouts_seams_cli_and_diagnostics" {
         try std.testing.expect(has_ref);
     }
 
-    // [5] Verify canonical intrinsic (`84`), built-in attribute, and 12-bit `DR-17` capability lookup tables:
+    // [5] Verify canonical intrinsic (`91`), built-in attribute, and 12-bit `DR-17` capability lookup tables:
     try expectContiguousEnum(corex.type_system.IntrinsicKind);
     try std.testing.expectEqual(
-        @as(usize, 84),
+        @as(usize, 91),
         @typeInfo(corex.type_system.IntrinsicKind).@"enum".field_names.len,
     );
     try std.testing.expectEqual(
-        @as(usize, 84),
+        @as(usize, 91),
         corex.type_system.INTRINSIC_NAME_MAP.keys().len,
     );
     inline for (std.enums.values(corex.type_system.IntrinsicKind)) |intrinsic_val| {
@@ -2751,10 +2751,12 @@ test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_l
     try std.testing.expect(!@hasField(TokenKind, "pipe_gt"));
 
     try std.testing.expect(!@hasField(CstNodeKind, "mod_introducer"));
-    try std.testing.expect(!@hasField(CstNodeKind, "mod_item"));
+    try std.testing.expect(@hasField(CstNodeKind, "mod_item"));
+    try std.testing.expect(@hasField(CstNodeKind, "compile_assert_item"));
+    try std.testing.expect(@hasField(CstNodeKind, "with_resource_binding"));
     try std.testing.expect(!@hasField(CstNodeKind, "let_else_branch"));
 
-    try std.testing.expect(!@hasField(AstTag, "mod_decl"));
+    try std.testing.expect(@hasField(AstTag, "mod_decl"));
     try std.testing.expect(!@hasField(AstTag, "at_pat"));
     try std.testing.expect(@hasField(AstTag, "bind_sub_pat"));
     try std.testing.expect(@hasField(AstTag, "file_cfg_decl"));

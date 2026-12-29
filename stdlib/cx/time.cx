@@ -536,37 +536,16 @@ fn system_time_from_win32_filetime(filetime_ticks: u64, /): SystemTime {
 }
 
 // -------------------- Duration Formatting ---------------------
-/| Writes `byte_val` into `out_buf` at `pos` when in bounds.
-fn set_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /) {
-    if pos < out_buf.len() {
-        out_buf[pos] = byte_val;
-    }
-}
-
 /| Appends `byte_val` to `out_buf` at `pos` when in bounds, returning the updated cursor.
 fn push_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /): usize {
-    if pos < out_buf.len() {
-        out_buf[pos] = byte_val;
+    if out_buf.set(pos, byte_val) {
         return pos +% 1_usize;
     }
     return pos;
 }
 
 /| Reads the byte at `pos` from `in_buf` when in bounds (`0` otherwise).
-fn read_ascii_byte(in_buf: &[u8], pos: usize, /): u8 {
-    if pos < in_buf.len() {
-        return in_buf[pos];
-    }
-    return 0_u8;
-}
-
-/| Reads the byte at `pos` from `in_buf`, or returns `.None` when `pos >= in_buf.len()`.
-fn read_byte_opt(in_buf: &[u8], pos: usize, /): u8? {
-    if pos < in_buf.len() {
-        return .Some(in_buf[pos]);
-    }
-    return .None;
-}
+fn read_ascii_byte(in_buf: &[u8], pos: usize, /): u8 => in_buf.get_copy(pos) orelse 0_u8;
 
 /| Compares two byte slices for exact byte-wise equality (`&[u8; N]`-coercion friendly).
 fn is_bytes_eq(lhs: &[u8], rhs: &[u8], /): bool {
@@ -590,12 +569,10 @@ fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] =>
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` with zero allocations.
 @std_cap_boundary(clears: [unsafe_op])
 fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
-    if start >= end or end > bytes.len() {
+    let sub_slice: &[u8] = bytes.get_range(start, end) orelse return "";
+    if sub_slice.is_empty() {
         return "";
     }
-    let sub_slice: &[u8] = unsafe {
-        @slice_from_raw_parts(bytes.as_ptr().add(start), end -% start)
-    };
     return unsafe {
         @str_from_utf8_unchecked(sub_slice)
     };
@@ -620,7 +597,7 @@ fn append_u64_decimal(out_buf: &mut [u8], start_pos: usize, val: u64, /): usize 
     while idx > 0_usize {
         let read_idx: usize = idx -% 1_usize;
         idx = read_idx;
-        pos = push_ascii_byte(out_buf, pos, read_ascii_byte(&rev_digits, read_idx));
+        pos = push_ascii_byte(out_buf, pos, rev_digits.get_copy(read_idx) orelse 0_u8);
     }
     return pos;
 }
@@ -666,7 +643,7 @@ fn format_duration_human(
             fill_i = slot_i;
             let next_fq: u64 = rem_frac / 10_u64;
             let fdig = (rem_frac -% (next_fq *% 10_u64)) as% u8;
-            set_ascii_byte(&mut frac_digits, slot_i, b'0' +% fdig);
+            _ = frac_digits.set(slot_i, b'0' +% fdig);
             rem_frac = next_fq;
         }
     }
@@ -678,7 +655,7 @@ fn format_duration_human(
         var trimmed: usize = if frac_width > 9_usize => 9_usize else frac_width;
         while trimmed > 0_usize {
             let prev_idx: usize = trimmed -% 1_usize;
-            if read_ascii_byte(&frac_digits, prev_idx) == b'0' {
+            if (frac_digits.get_copy(prev_idx) orelse 0_u8) == b'0' {
                 trimmed = prev_idx;
             } else {
                 break;
@@ -691,7 +668,7 @@ fn format_duration_human(
         pos = push_ascii_byte(out_buf, pos, b'.');
         var frac_i: usize = 0;
         while frac_i < emit_frac_len and frac_i < 9_usize {
-            pos = push_ascii_byte(out_buf, pos, read_ascii_byte(&frac_digits, frac_i));
+            pos = push_ascii_byte(out_buf, pos, frac_digits.get_copy(frac_i) orelse 0_u8);
             frac_i += 1_usize;
         }
     }
@@ -734,7 +711,7 @@ fn parse_2digits(bytes: &[u8], off: usize, /): u8!TimeParseError {
     }
     let d0: u8 = read_ascii_byte(bytes, off);
     let d1: u8 = read_ascii_byte(bytes, off +% 1_usize);
-    if d0 < b'0' or d0 > b'9' or d1 < b'0' or d1 > b'9' {
+    if not d0.is_ascii_digit() or not d1.is_ascii_digit() {
         return .Err(.InvalidSyntax);
     }
     return .Ok(((d0 -% b'0') *% 10_u8) +% (d1 -% b'0'));
@@ -795,13 +772,13 @@ fn push_fractional_nanos_ascii(
     var fill_k = 9_usize;
     while fill_k > 0_usize {
         fill_k -%= 1_usize;
-        set_ascii_byte(&mut ns_chars, fill_k, b'0' +% ((rem_ns % 10_u32) as% u8));
+        _ = ns_chars.set(fill_k, b'0' +% ((rem_ns % 10_u32) as% u8));
         rem_ns /= 10_u32;
     }
     var idx = 0_usize;
     let emit_count = digits as usize;
     while idx < emit_count {
-        pos = push_ascii_byte(out_buf, pos, read_ascii_byte(&ns_chars, idx));
+        pos = push_ascii_byte(out_buf, pos, ns_chars.get_copy(idx) orelse 0_u8);
         idx += 1_usize;
     }
     return pos;
@@ -1517,7 +1494,7 @@ fn first_standard_ttinfo_utoff(raw_tzif: &[u8], ttinfo_off: usize, typecnt: usiz
     }
     var idx = 0_usize;
     while idx < typecnt {
-        let is_dst_b: u8 = read_byte_opt(raw_tzif, ttinfo_off +% (idx *% 6_usize) +% 4_usize)?;
+        let is_dst_b: u8 = raw_tzif.get_copy(ttinfo_off +% (idx *% 6_usize) +% 4_usize)?;
         if is_dst_b == 0_u8 {
             return read_tzif_utoff(raw_tzif, ttinfo_off, typecnt, idx);
         }
@@ -1595,7 +1572,7 @@ fn resolve_tzif_offset_secs_inner(raw_tzif: &[u8], unix_secs: i64, /): i32? {
             raw_tzif,
             ttinfo_off,
             v1_type_cnt,
-            read_byte_opt(raw_tzif, idx_off +% lo)? as usize,
+            raw_tzif.get_copy(idx_off +% lo)? as usize,
         );
     }
 
@@ -1699,7 +1676,7 @@ fn resolve_tzif_offset_secs_inner(raw_tzif: &[u8], unix_secs: i64, /): i32? {
         raw_tzif,
         ttinfo_off,
         v2_type_cnt,
-        read_byte_opt(raw_tzif, idx_off +% lo)? as usize,
+        raw_tzif.get_copy(idx_off +% lo)? as usize,
     );
 }
 
@@ -2427,18 +2404,20 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
         let env_matches: bool = match raw_tz_opt {
             .Some(cur_tz) => cache.has_tz_env
                 and (cache.tz_env_len as usize) == cur_tz.len()
-                and is_bytes_eq(subslice_bytes(&cache.tz_env_bytes, 0_usize, cur_tz.len()), cur_tz),
+                and is_bytes_eq(
+                    cache.tz_env_bytes.get_range(0_usize, cur_tz.len()) orelse b"",
+                    cur_tz,
+                ),
             .None => not cache.has_tz_env,
         };
         let now_mono: u64 = host_monotonic_nanos();
         if cache.is_valid
             and env_matches
             and (now_mono -% cache.last_stat_mono_ns) < POSIX_TZ_STAT_TTL_NS {
-            let cached_slice: &[u8] = subslice_bytes(
-                &cache.tzif_bytes,
+            let cached_slice: &[u8] = cache.tzif_bytes.get_range(
                 0_usize,
                 cache.tzif_len as usize,
-            );
+            ) orelse b"";
             if resolve_tzif_offset_secs_inner(cached_slice, unix_secs) is .Some(off_secs) {
                 return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
             }
@@ -2455,11 +2434,10 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                 and cache.stat_mtime_sec == st_mtime_sec
                 and cache.stat_mtime_nsec == st_mtime_nsec {
                 cache.last_stat_mono_ns = now_mono;
-                let cached_slice: &[u8] = subslice_bytes(
-                    &cache.tzif_bytes,
+                let cached_slice: &[u8] = cache.tzif_bytes.get_range(
                     0_usize,
                     cache.tzif_len as usize,
-                );
+                ) orelse b"";
                 if resolve_tzif_offset_secs_inner(cached_slice, unix_secs) is .Some(off_secs) {
                     return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
                 }
@@ -2478,18 +2456,14 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                     cache.tz_env_len = cur_tz.len() as% u16;
                     var copy_i = 0_usize;
                     while copy_i < cur_tz.len() {
-                        set_ascii_byte(
-                            &mut cache.tz_env_bytes,
-                            copy_i,
-                            read_ascii_byte(cur_tz, copy_i),
-                        );
+                        _ = cache.tz_env_bytes.set(copy_i, read_ascii_byte(cur_tz, copy_i));
                         copy_i += 1_usize;
                     }
                 } else {
                     cache.has_tz_env = false;
                     cache.tz_env_len = 0_u16;
                 }
-                let fresh_slice: &[u8] = subslice_bytes(&cache.tzif_bytes, 0_usize, read_len);
+                let fresh_slice: &[u8] = cache.tzif_bytes.get_range(0_usize, read_len) orelse b"";
                 if resolve_tzif_offset_secs_inner(fresh_slice, unix_secs) is .Some(off_secs) {
                     return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
                 }
@@ -2506,7 +2480,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
         and st_size <= 4_096_i64 {
         var stack_tzif: [u8; 4_096] = [0_u8; 4_096];
         if posix_read_tzif_bytes(stack_cpath.as_ptr(), &mut stack_tzif) is .Some(read_len) {
-            let stack_slice: &[u8] = subslice_bytes(&stack_tzif, 0_usize, read_len);
+            let stack_slice: &[u8] = stack_tzif.get_range(0_usize, read_len) orelse b"";
             if resolve_tzif_offset_secs_inner(stack_slice, unix_secs) is .Some(off_secs) {
                 return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
             }
@@ -3868,7 +3842,7 @@ impl DateTime {
                 return .Err(.InvalidSyntax);
             }
             validate_rfc9557_suffixes(
-                subslice_bytes(bytes, after_off_pos, total_len),
+                (input.get_range(after_off_pos, total_len) orelse "").as_bytes(),
                 offset,
                 format == .Rfc9557Strict,
             )?;
@@ -4037,28 +4011,26 @@ pub fn parse_toml_temporal(
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[Duration]() == 8_usize, "Duration must be 8 B");
-    @compile_assert(@size_of[Instant]() == 8_usize, "Instant must be 8 B");
-    @compile_assert(@size_of[SystemTime]() == 16_usize, "SystemTime must be 16 B");
-    @compile_assert(@size_of[Weekday]() == 1_usize, "Weekday must be 1 B");
-    @compile_assert(@size_of[CivilDate]() == 4_usize, "CivilDate must be 4 B");
-    @compile_assert(@align_of[CivilDate]() == 2_usize, "CivilDate must be 2-byte aligned");
-    @compile_assert(@size_of[CivilTime]() == 8_usize, "CivilTime must be 8 B");
-    @compile_assert(@align_of[CivilTime]() == 4_usize, "CivilTime must be 4-byte aligned");
-    @compile_assert(@size_of[UtcOffset]() == 4_usize, "UtcOffset must be 4 B");
-    @compile_assert(@align_of[UtcOffset]() == 4_usize, "UtcOffset must be 4-byte aligned");
-    @compile_assert(@size_of[DateTime]() == 16_usize, "DateTime must be 16 B");
-    @compile_assert(@align_of[DateTime]() == 4_usize, "DateTime must be 4-byte aligned");
-    @compile_assert(@size_of[DateTimeFormat]() == 1_usize, "DateTimeFormat must be 1 B");
-    @compile_assert(@size_of[TimeParseError]() == 1_usize, "TimeParseError must be 1 B");
-    @compile_assert(@implements[CivilDate, IntoBytes](), "CivilDate must satisfy IntoBytes");
-    @compile_assert(@implements[CivilTime, IntoBytes](), "CivilTime must satisfy IntoBytes");
-    @compile_assert(@implements[UtcOffset, IntoBytes](), "UtcOffset must satisfy IntoBytes");
-    @compile_assert(@implements[DateTime, IntoBytes](), "DateTime must satisfy IntoBytes");
-    @compile_assert(RATA_SHIFT == 2_147_468_786_u32, "RATA_SHIFT must equal 2_147_468_786");
-    @compile_assert(YEAR_SHIFT == 5_877_600_u32, "YEAR_SHIFT must equal 5_877_600");
-}
+@compile_assert(@size_of[Duration]() == 8_usize, "Duration must be 8 B");
+@compile_assert(@size_of[Instant]() == 8_usize, "Instant must be 8 B");
+@compile_assert(@size_of[SystemTime]() == 16_usize, "SystemTime must be 16 B");
+@compile_assert(@size_of[Weekday]() == 1_usize, "Weekday must be 1 B");
+@compile_assert(@size_of[CivilDate]() == 4_usize, "CivilDate must be 4 B");
+@compile_assert(@align_of[CivilDate]() == 2_usize, "CivilDate must be 2-byte aligned");
+@compile_assert(@size_of[CivilTime]() == 8_usize, "CivilTime must be 8 B");
+@compile_assert(@align_of[CivilTime]() == 4_usize, "CivilTime must be 4-byte aligned");
+@compile_assert(@size_of[UtcOffset]() == 4_usize, "UtcOffset must be 4 B");
+@compile_assert(@align_of[UtcOffset]() == 4_usize, "UtcOffset must be 4-byte aligned");
+@compile_assert(@size_of[DateTime]() == 16_usize, "DateTime must be 16 B");
+@compile_assert(@align_of[DateTime]() == 4_usize, "DateTime must be 4-byte aligned");
+@compile_assert(@size_of[DateTimeFormat]() == 1_usize, "DateTimeFormat must be 1 B");
+@compile_assert(@size_of[TimeParseError]() == 1_usize, "TimeParseError must be 1 B");
+@compile_assert(@implements[CivilDate, IntoBytes](), "CivilDate must satisfy IntoBytes");
+@compile_assert(@implements[CivilTime, IntoBytes](), "CivilTime must satisfy IntoBytes");
+@compile_assert(@implements[UtcOffset, IntoBytes](), "UtcOffset must satisfy IntoBytes");
+@compile_assert(@implements[DateTime, IntoBytes](), "DateTime must satisfy IntoBytes");
+@compile_assert(RATA_SHIFT == 2_147_468_786_u32, "RATA_SHIFT must equal 2_147_468_786");
+@compile_assert(YEAR_SHIFT == 5_877_600_u32, "YEAR_SHIFT must equal 5_877_600");
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Deterministic simulation clock state used by inline `context.reactor` unit tests.
@@ -4074,7 +4046,7 @@ struct MockSimClockState {
 
 /| Mock C-ABI `monotonic_ns` callback reading `MockSimClockState.mono_ns`.
 extern "C" fn mock_mono_ns_cb(ctx_raw: *mut opaque): u64 {
-    let state_ptr = ctx_raw.cast_const().cast[MockSimClockState]();
+    let state_ptr = ctx_raw.cast_const[MockSimClockState]();
     if state_ptr.is_null() {
         return 0_u64;
     }
@@ -4085,7 +4057,7 @@ extern "C" fn mock_mono_ns_cb(ctx_raw: *mut opaque): u64 {
 
 /| Mock C-ABI `wall_epoch_ns` callback reading `MockSimClockState.wall_ns`.
 extern "C" fn mock_wall_ns_cb(ctx_raw: *mut opaque): i64 {
-    let state_ptr = ctx_raw.cast_const().cast[MockSimClockState]();
+    let state_ptr = ctx_raw.cast_const[MockSimClockState]();
     if state_ptr.is_null() {
         return 0_i64;
     }
@@ -4751,7 +4723,7 @@ test "TZif v1/v2/v3 binary images, slim POSIX TZ footers, Win32 rules, and --sim
     v1_pos = push_ascii_byte(&mut v1_img, v1_pos, 0_u8);
     v1_pos = push_ascii_byte(&mut v1_img, v1_pos, 4_u8);
     v1_pos += 8_usize;
-    let v1_slice: &[u8] = subslice_bytes(&v1_img, 0_usize, v1_pos);
+    let v1_slice: &[u8] = v1_img.get_range(0_usize, v1_pos) orelse b"";
     assert(resolve_tzif_offset_secs(v1_slice, 500_i64) == .Some(3_600_i32));
     assert(resolve_tzif_offset_secs(v1_slice, 1_000_i64) == .Some(7_200_i32));
     assert(resolve_tzif_offset_secs(v1_slice, 2_500_i64) == .Some(3_600_i32));
@@ -4777,7 +4749,7 @@ test "TZif v1/v2/v3 binary images, slim POSIX TZ footers, Win32 rules, and --sim
         v3_pos = push_ascii_byte(&mut v3_img, v3_pos, footer_bytes[f_i]);
         f_i += 1_usize;
     }
-    let v3_slice: &[u8] = subslice_bytes(&v3_img, 0_usize, v3_pos);
+    let v3_slice: &[u8] = v3_img.get_range(0_usize, v3_pos) orelse b"";
     assert(resolve_tzif_offset_secs(v3_slice, 1_700_000_000_i64) == .Some(-18_000_i32));
     assert(resolve_tzif_offset_secs(v3_slice, 1_772_953_200_i64) == .Some(-14_400_i32));
     assert(resolve_tzif_offset_secs(v3_slice, 1_793_512_800_i64) == .Some(-18_000_i32));

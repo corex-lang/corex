@@ -57,7 +57,7 @@ const CX_MEM_STUB_SRC =
     \\        _ = ptr;
     \\    }
     \\}
-    ++ "\n";
+++ "\n";
 
 /// Exhaustive table covering `E0255`–`E0259`, `E0444`–`E0455`, `E0401`, `E0502`, and `E0523` (`46` cases).
 const PHASE114B_COMPILE_FAIL_CASES = [_]CompileFailCase{
@@ -1563,22 +1563,22 @@ test "test_phase114b_rt_bug9_cross_module_and_pkg_tuple_struct_bit_cast_encapsul
             \\pub fn forge_from_u32[D: FromBytes](raw: u32): D => @bit_cast[D](raw);
             \\
             \\pub fn ok_same_module_secret(raw: u32): SecretId => @bit_cast[SecretId](raw);
-            ++ "\n";
+        ++ "\n";
         const bad_caller_src =
             \\use ./ids.SecretId;
             \\
             \\pub fn bad_cross_mod_forge(raw: u32): SecretId => @bit_cast[SecretId](raw);
-            ++ "\n";
+        ++ "\n";
         const bad_generic_caller_src =
             \\use ./ids.{SecretId, forge_from_u32};
             \\
             \\pub fn bad_cross_mod_generic_forge(raw: u32): SecretId => forge_from_u32[SecretId](raw);
-            ++ "\n";
+        ++ "\n";
         const ok_caller_src =
             \\use ./ids.PublicId;
             \\
             \\pub fn ok_cross_mod_public(raw: u32): PublicId => @bit_cast[PublicId](raw);
-            ++ "\n";
+        ++ "\n";
 
         const ids_fid = try vfs.setOverlay("D:/ws/src/ids.cx", ids_src, .root);
         const bad_fid = try vfs.setOverlay("D:/ws/src/bad_caller.cx", bad_caller_src, .root);
@@ -1641,12 +1641,12 @@ test "test_phase114b_rt_bug9_cross_module_and_pkg_tuple_struct_bit_cast_encapsul
             \\pub struct WatchId(pub(pkg) u32);
             \\
             \\pub fn ok_in_pkg_watch(raw: u32): WatchId => @bit_cast[WatchId](raw);
-            ++ "\n";
+        ++ "\n";
         const root_bad_src =
             \\use watch_dep.WatchId;
             \\
             \\pub fn bad_cross_pkg_watch(raw: u32): WatchId => @bit_cast[WatchId](raw);
-            ++ "\n";
+        ++ "\n";
 
         try db.setFilePackageId(dep_fid, dep_pkg);
         try db.setFilePath(dep_fid, "D:/ws/vendor/watch_dep/lib.cx");
@@ -1696,7 +1696,7 @@ test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_an
             \\    let opt_b = ((val +% extra) as? u64) orelse 0_u64;
             \\    return (opt_a orelse 0_u64) + opt_b;
             \\}
-            ++ "\n";
+        ++ "\n";
         var interner: StringInterner = undefined;
         var vfs: VfsSourceMap = undefined;
         var db: CompilerDb = undefined;
@@ -1742,7 +1742,7 @@ test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_an
             \\    }
             \\    return opt_a orelse 0_u64;
             \\}
-            ++ "\n";
+        ++ "\n";
         var ok_interner: StringInterner = undefined;
         var ok_vfs: VfsSourceMap = undefined;
         var ok_db: CompilerDb = undefined;
@@ -1781,7 +1781,7 @@ test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_an
             \\    _ = msg;
             \\    return true;
             \\}
-            ++ "\n";
+        ++ "\n";
         var interner: StringInterner = undefined;
         var vfs: VfsSourceMap = undefined;
         var db: CompilerDb = undefined;
@@ -1870,7 +1870,7 @@ test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_an
             \\}
             \\
             \\pub fn bad_enum_narrow(op: WideOp): u8 => op as u8;
-            ++ "\n";
+        ++ "\n";
         var interner: StringInterner = undefined;
         var vfs: VfsSourceMap = undefined;
         var db: CompilerDb = undefined;
@@ -1981,7 +1981,7 @@ test "test_phase114b_audit_w0218_autofix_fmt_hole_warnings_decl_spans_is_decl_an
             \\    }
             \\    return false;
             \\}
-            ++ "\n";
+        ++ "\n";
         var interner: StringInterner = undefined;
         var vfs: VfsSourceMap = undefined;
         var db: CompilerDb = undefined;

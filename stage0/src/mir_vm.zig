@@ -1503,6 +1503,8 @@ pub const MirVm = struct {
     def_to_callable: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Lookup map `SymbolIndex.asInt() -> callable_idx`.
     sym_to_callable: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Pass-1 revision-invariant map resolving backdated Early-Cutoff `impl` / `@derive` method `SymbolIndex` handles in $O(1)$.
+    impl_method_to_callable: std.AutoHashMapUnmanaged(symbol_resolver.ImplMethodLookupKey, u32) = .empty,
     /// Set of `DefId.asInt()` callables loaded on demand from `CompilerDb.buildDefMir`.
     db_backed_defs: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Transitive `CompilerDb` `QueryKey`s observed during frame execution.
@@ -1691,6 +1693,7 @@ pub const MirVm = struct {
         self.callables.deinit(self.allocator);
         self.def_to_callable.deinit(self.allocator);
         self.sym_to_callable.deinit(self.allocator);
+        self.impl_method_to_callable.deinit(self.allocator);
         self.db_backed_defs.deinit(self.allocator);
         self.observed_query_deps.deinit(self.allocator);
         self.drop_trace.deinit(self.allocator);
@@ -1815,6 +1818,11 @@ pub const MirVm = struct {
         }
         if (!effective_sym.isNone()) {
             try self.sym_to_callable.put(self.allocator, effective_sym.asInt(), idx);
+            if (self.sym_table.computeImplMethodLookupKey(effective_sym)) |method_key| {
+                if (!self.impl_method_to_callable.contains(method_key)) {
+                    try self.impl_method_to_callable.put(self.allocator, method_key, idx);
+                }
+            }
         }
         return ComptimeAllocId.fromFnIndex(idx);
     }
@@ -4431,6 +4439,14 @@ pub const MirVm = struct {
                 }
                 return found_idx;
             }
+            if (self.sym_table.computeImplMethodLookupKey(sym_idx)) |method_key| {
+                if (self.impl_method_to_callable.get(method_key)) |found_method_idx| {
+                    if (!resolved_def.isNone() and self.db_backed_defs.contains(resolved_def.asInt())) {
+                        try self.recordObservedQueryDep(query_db.QueryKey.forDef(.build_def_mir, resolved_def));
+                    }
+                    return found_method_idx;
+                }
+            }
             if (sym_idx.asInt() < self.sym_table.symbols.items.len) {
                 const sym = self.sym_table.getSymbol(sym_idx).*;
                 if (sym.flags.is_extern) {
@@ -4755,12 +4771,14 @@ pub const MirVm = struct {
 
         var owner_param_count: usize = 0;
         var fn_param_count: usize = 0;
+        var owner_tp_scope: symbol_resolver.ScopeId = .none;
         if (!eff_sym_idx.isNone() and eff_sym_idx.asInt() < self.sym_table.symbols.items.len) {
             const c_sym = self.sym_table.getSymbol(eff_sym_idx).*;
-            if (!c_sym.scope_id.isNone()) {
-                const enc_kind = self.sym_table.scope_arena.getScope(c_sym.scope_id).kind;
+            owner_tp_scope = self.sym_table.resolveEffectiveOwnerTypeParamScope(eff_sym_idx);
+            if (!owner_tp_scope.isNone()) {
+                const enc_kind = self.sym_table.scope_arena.getScope(owner_tp_scope).kind;
                 if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
-                    for (self.sym_table.getScopeMembers(c_sym.scope_id)) |mem_idx| {
+                    for (self.sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                         const mem_sym = self.sym_table.getSymbol(mem_idx).*;
                         if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
                             (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
@@ -4812,8 +4830,8 @@ pub const MirVm = struct {
                     const include_owner = owner_param_count > 0 and
                         (explicit_targs.items.len == owner_param_count + fn_param_count or
                             (fn_param_count == 0 and explicit_targs.items.len >= owner_param_count));
-                    if (include_owner and !c_sym.scope_id.isNone()) {
-                        for (self.sym_table.getScopeMembers(c_sym.scope_id)) |mem_idx| {
+                    if (include_owner and !owner_tp_scope.isNone()) {
+                        for (self.sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                             if (tp_ord >= explicit_targs.items.len) break;
                             const mem_sym = self.sym_table.getSymbol(mem_idx).*;
                             if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
@@ -8140,8 +8158,15 @@ pub const MirVm = struct {
                 fn_name;
             if (!std.mem.eql(u8, base_fn_name, "drop") and
                 !std.mem.endsWith(u8, base_fn_name, ".drop")) continue;
-            const raw_param_ty = self.pool.unwrapUnderlyingType(cand_body.locals.items[1].type_id);
+            const param_decl = cand_body.locals.items[1];
+            const raw_param_ty = self.pool.unwrapUnderlyingType(param_decl.type_id);
             const param_node = self.pool.getNode(raw_param_ty);
+            const is_ptr_self = param_decl.mode() == .inout_mode or
+                param_decl.mode() == .set_mode or
+                param_node.tag == .ref_ty or
+                param_node.tag == .mut_ref_ty or
+                param_node.tag == .raw_ptr_ty;
+            if (!is_ptr_self) continue;
             const self_ty = if (param_node.tag == .ref_ty or
                 param_node.tag == .mut_ref_ty or
                 param_node.tag == .raw_ptr_ty)
@@ -9267,7 +9292,15 @@ pub const MirVm = struct {
                 );
                 return old_slot;
             },
-            .atomic_rmw_add, .atomic_rmw_sub => {
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_and,
+            .atomic_rmw_nand,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_rmw_min,
+            .atomic_rmw_max,
+            => {
                 if (args.len < 2) return .{ .scalar_u64 = 0 };
                 if (args.len >= 3) {
                     try self.validateAtomicOrderOperand(frame_idx, args[2]);
@@ -9279,7 +9312,30 @@ pub const MirVm = struct {
                     self.call_stack.items[frame_idx].regs[args[1]],
                     inst.type_id,
                 );
-                const next_bits = if (kind == .atomic_rmw_add) old_bits +% rhs_bits else old_bits -% rhs_bits;
+                const next_bits: u128 = switch (kind) {
+                    .atomic_rmw_add => old_bits +% rhs_bits,
+                    .atomic_rmw_sub => old_bits -% rhs_bits,
+                    .atomic_rmw_and => old_bits & rhs_bits,
+                    .atomic_rmw_nand => ~(old_bits & rhs_bits),
+                    .atomic_rmw_or => old_bits | rhs_bits,
+                    .atomic_rmw_xor => old_bits ^ rhs_bits,
+                    .atomic_rmw_min, .atomic_rmw_max => blk_minmax: {
+                        const info_opt = resolveIntInfo(self.pool, inst.type_id, body.target_layout) orelse
+                            resolveIntInfo(self.pool, inst.type_id, self.options.target_layout);
+                        const info_bits: u16 = if (info_opt) |iv| iv.bits else 64;
+                        const info_signed = if (info_opt) |iv| iv.is_signed else false;
+                        const old_m = maskToBitsU128(old_bits, info_bits);
+                        const rhs_m = maskToBitsU128(rhs_bits, info_bits);
+                        if (info_signed) {
+                            const old_s = signExtendToI128(old_m, info_bits);
+                            const rhs_s = signExtendToI128(rhs_m, info_bits);
+                            const picked_s = if (kind == .atomic_rmw_min) @min(old_s, rhs_s) else @max(old_s, rhs_s);
+                            break :blk_minmax @bitCast(picked_s);
+                        }
+                        break :blk_minmax if (kind == .atomic_rmw_min) @min(old_m, rhs_m) else @max(old_m, rhs_m);
+                    },
+                    else => unreachable,
+                };
                 const next_slot = try self.makeIntSlot(inst.type_id, next_bits);
                 try self.storeAtomicTypedSlotToMemory(ptr, inst.type_id, next_slot);
                 return old_slot;
@@ -11693,6 +11749,55 @@ pub const MirVm = struct {
             .comptime_str_builder_op => {
                 return self.evalComptimeStrBuilderOp(frame_idx, args, inst.type_id);
             },
+            .int_arith_overflow => {
+                if (args.len < 3) return .{ .scalar_u64 = 0 };
+                const op_code: u64 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[0]], .u8_ty),
+                );
+                const val_ty = self.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[1])).type_id);
+                const info = resolveIntInfo(self.pool, val_ty, body.target_layout) orelse
+                    resolveIntInfo(self.pool, val_ty, self.options.target_layout) orelse
+                    return .{ .scalar_u64 = 0 };
+                const lu_raw = try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[1]], val_ty);
+                const ru_raw = try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[2]], val_ty);
+                const max_u: u128 = if (info.bits >= 128)
+                    std.math.maxInt(u128)
+                else
+                    (@as(u128, 1) << @intCast(info.bits)) - 1;
+                const lu: u128 = lu_raw & max_u;
+                const ru: u128 = ru_raw & max_u;
+                if (info.is_signed) {
+                    const ls = signExtendToI128(lu, info.bits);
+                    const rs = signExtendToI128(ru, info.bits);
+                    const min_s: i128 = if (info.bits >= 128)
+                        std.math.minInt(i128)
+                    else
+                        -(@as(i128, 1) << @intCast(info.bits - 1));
+                    const max_s: i128 = if (info.bits >= 128)
+                        std.math.maxInt(i128)
+                    else
+                        (@as(i128, 1) << @intCast(info.bits - 1)) - 1;
+                    const ov = switch (op_code) {
+                        0 => @addWithOverflow(ls, rs),
+                        1 => @subWithOverflow(ls, rs),
+                        else => @mulWithOverflow(ls, rs),
+                    };
+                    const did_ovf = ov[1] != 0 or ov[0] < min_s or ov[0] > max_s;
+                    return .{ .scalar_u64 = @intFromBool(did_ovf) };
+                }
+                const did_ovf = switch (op_code) {
+                    0 => blk_uadd: {
+                        const ov = @addWithOverflow(lu, ru);
+                        break :blk_uadd ov[1] != 0 or ov[0] > max_u;
+                    },
+                    1 => lu < ru,
+                    else => blk_umul: {
+                        const ov = @mulWithOverflow(lu, ru);
+                        break :blk_umul ov[1] != 0 or ov[0] > max_u;
+                    },
+                };
+                return .{ .scalar_u64 = @intFromBool(did_ovf) };
+            },
         }
     }
 
@@ -11959,6 +12064,117 @@ pub const MirVm = struct {
                     .{ .alloc_id = rodata_id, .byte_offset = 0 },
                     final_len,
                 );
+            },
+            9 => {
+                if (args.len < 3) return .{ .scalar_u64 = 0 };
+                const recv_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+                const handle_slot = try self.loadTypedSlotFromMemory(recv_ptr, .u32_ty);
+                const handle_u32: u32 = @truncate(handle_slot.scalar_u64);
+                if (handle_u32 == 0 or handle_u32 > self.comptime_str_builders.items.len) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "invalid or already-finished `ComptimeStrBuilder` handle at `comptime`",
+                        "invalid `ComptimeStrBuilder` handle",
+                        null,
+                    );
+                }
+                const span_info = try self.extractWireBytesSpan(
+                    body.getInst(MirValueId.fromInt(args[2])).type_id,
+                    self.call_stack.items[frame_idx].regs[args[2]],
+                );
+                if (span_info.byte_len > self.options.mem_limit) {
+                    return self.failWithTrap(
+                        error.ResourceLimitExceeded,
+                        .e0508_comptime_resource_limit_exceeded,
+                        "byte slice passed to `ComptimeStrBuilder.push_utf8` exceeds `comptime` memory budget",
+                        "oversized byte slice",
+                        null,
+                    );
+                }
+                const byte_len: usize = @intCast(span_info.byte_len);
+                const slice_bytes: []u8 = if (byte_len > 0)
+                    (self.allocator.alloc(u8, byte_len) catch return error.OutOfMemory)
+                else
+                    &.{};
+                defer if (byte_len > 0) self.allocator.free(slice_bytes);
+                if (byte_len > 0) {
+                    try self.readScalarBytes(span_info.data_ptr, 0, slice_bytes);
+                }
+                if (!std.unicode.utf8ValidateSlice(slice_bytes)) {
+                    return .{ .scalar_u64 = 0 };
+                }
+                const sb_buf = &self.comptime_str_builders.items[handle_u32 - 1];
+                if (self.total_comptime_str_bytes + slice_bytes.len > MAX_COMPTIME_STR_BYTES or
+                    sb_buf.items.len + slice_bytes.len > self.options.mem_limit)
+                {
+                    return self.failWithTrap(
+                        error.ResourceLimitExceeded,
+                        .e0508_comptime_resource_limit_exceeded,
+                        "`ComptimeStrBuilder` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                        "`ComptimeStrBuilder` capacity exceeded here",
+                        null,
+                    );
+                }
+                if (slice_bytes.len > 0) {
+                    sb_buf.appendSlice(self.allocator, slice_bytes) catch return error.OutOfMemory;
+                    self.total_comptime_str_bytes += slice_bytes.len;
+                    const updated_len: u32 = @intCast(sb_buf.items.len);
+                    try self.writeCompositeFieldSlot(recv_ptr, sb_ty, 1, .{ .scalar_u64 = updated_len });
+                }
+                return .{ .scalar_u64 = 1 };
+            },
+            10 => {
+                if (args.len < 4) return .{ .scalar_u64 = 0 };
+                const recv_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+                const handle_slot = try self.loadTypedSlotFromMemory(recv_ptr, .u32_ty);
+                const handle_u32: u32 = @truncate(handle_slot.scalar_u64);
+                if (handle_u32 == 0 or handle_u32 > self.comptime_str_builders.items.len) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "invalid or already-finished `ComptimeStrBuilder` handle at `comptime`",
+                        "invalid `ComptimeStrBuilder` handle",
+                        null,
+                    );
+                }
+                const ascii_byte: u8 = @truncate(
+                    try self.readIntBitsFromSlot(self.call_stack.items[frame_idx].regs[args[2]], .u8_ty),
+                );
+                if (ascii_byte >= 0x80) {
+                    return self.failWithTrap(
+                        error.ForbiddenOperation,
+                        .e0503_forbidden_comptime_operation,
+                        "`ComptimeStrBuilder.push_ascii_repeat` requires an ASCII byte in `0x00..=0x7F`",
+                        "non-ASCII byte passed to `push_ascii_repeat`",
+                        null,
+                    );
+                }
+                const count_ty = body.getInst(MirValueId.fromInt(args[3])).type_id;
+                const count_u128 = try self.readIntBitsFromSlot(
+                    self.call_stack.items[frame_idx].regs[args[3]],
+                    count_ty,
+                );
+                const sb_buf = &self.comptime_str_builders.items[handle_u32 - 1];
+                if (count_u128 > MAX_COMPTIME_STR_BYTES -| self.total_comptime_str_bytes or
+                    count_u128 > self.options.mem_limit -| sb_buf.items.len)
+                {
+                    return self.failWithTrap(
+                        error.ResourceLimitExceeded,
+                        .e0508_comptime_resource_limit_exceeded,
+                        "`ComptimeStrBuilder` exceeded 16 MiB `MAX_COMPTIME_STR_BYTES` limit (`ADR-26D`)",
+                        "`ComptimeStrBuilder` capacity exceeded here",
+                        null,
+                    );
+                }
+                const count_usize: usize = @intCast(count_u128);
+                if (count_usize > 0) {
+                    sb_buf.appendNTimes(self.allocator, ascii_byte, count_usize) catch return error.OutOfMemory;
+                    self.total_comptime_str_bytes += count_usize;
+                    const updated_len: u32 = @intCast(sb_buf.items.len);
+                    try self.writeCompositeFieldSlot(recv_ptr, sb_ty, 1, .{ .scalar_u64 = updated_len });
+                }
+                return .{ .scalar_u64 = 0 };
             },
             else => return .{ .scalar_u64 = 0 },
         }
@@ -20160,10 +20376,10 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\}
         \\impl LoggedArr {
         \\    pub subscript(log_ptr: *mut i32, idx: usize): i32 {
-        \\        let {
+        \\        & {
         \\            unsafe { log_ptr.* = log_ptr.* * 10 + 1; }
         \\            defer { unsafe { log_ptr.* = log_ptr.* * 10 + 2; } }
-        \\            yield self.arr[idx];
+        \\            yield &self.arr[idx];
         \\        }
         \\    }
         \\}
@@ -20325,25 +20541,24 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
     const source =
         \\pub enum MemoryOrder: u8 {
         \\    Relaxed = 0,
-        \\    Consume = 1,
-        \\    Acquire = 2,
-        \\    Release = 3,
-        \\    AcqRel = 4,
-        \\    SeqCst = 5,
+        \\    Acquire = 1,
+        \\    Release = 2,
+        \\    AcqRel = 3,
+        \\    SeqCst = 4,
         \\}
         \\pub struct AtomicBox {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
         \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
-        \\        return unsafe { @atomic_rmw_add((&raw self.val) as *mut u32, delta, order as u8) };
+        \\        return unsafe { @atomic_rmw_add((&raw self.val).cast_mut(), delta, order) };
         \\    }
         \\    pub fn load(&self, order: MemoryOrder): u32 {
-        \\        return unsafe { @atomic_load(&raw self.val, order as u8) };
+        \\        return unsafe { @atomic_load(&raw self.val, order) };
         \\    }
         \\}
         \\pub fn probe_source_loc(loc: SourceLoc = @caller_location()): u32 {
-        \\    let file_len: u32 = loc.file.len() as u32;
+        \\    let file_len: u32 = loc.file.len() as% u32;
         \\    return loc.line * 100 + (@caller_location().col) + file_len;
         \\}
         \\pub fn call_source_loc(): u32 {
@@ -20357,7 +20572,7 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
         \\    Low = -5,
         \\    High = 9,
         \\}
-        \\pub fn render_specs(num: u32, label: str): str {
+        \\pub comptime fn render_specs(num: u32, label: str): str {
         \\    let neg: i32 = -1;
         \\    let sk: SignedKind = .Low;
         \\    let dyn_fa: FmtArgs = f"k={num:02x},{sk:?}";
@@ -20366,13 +20581,13 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
         \\pub fn run_atomic_and_raw_and_bytes(): u32 {
         \\    let counter = AtomicBox { val: 10 };
         \\    let prev0: u32 = counter.fetch_add(5, .Relaxed);
-        \\    let prev1: u32 = counter.fetch_add(7, .Consume);
+        \\    let prev1: u32 = counter.fetch_add(7, .Acquire);
         \\    let prev2: u32 = counter.fetch_add(3, .SeqCst);
         \\    let cur: u32 = counter.load(.Acquire);
         \\    var scratch: u32 = 1;
         \\    let raw_mut_p: *mut u32 = &raw mut scratch;
-        \\    let opaque_p: *mut opaque = raw_mut_p as *mut opaque;
-        \\    unsafe { (opaque_p as *mut u32).* = 9; }
+        \\    let opaque_p: *mut opaque = raw_mut_p.cast[opaque]();
+        \\    unsafe { (opaque_p.cast[u32]()).* = 9; }
         \\    let bytes_ref: &[u8; 3] = b"ABC";
         \\    let vec: [u8; 4] = [0xF0, 0x0F, 0xAA, 0x55];
         \\    let inv: [u8; 4] = ~vec;
@@ -20418,7 +20633,7 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
     // [1] `SourceLoc` place `.field` projection (`loc.file`, `loc.line`) & RValue `aggregate_extract` (`@caller_location().col`):
     const loc_body = bundle.mir_bundle.findBodyByName(&bundle.hir_bundle.interner, "call_source_loc").?;
     const loc_res = try vm.evalBody(loc_body, &.{});
-    try std.testing.expect(loc_res.slot.scalar_u64 > 2500);
+    try std.testing.expect(loc_res.slot.scalar_u64 > 2400);
 
     // [2] 0-hole `FmtArgs` returned across stack frame boundary without dangling stack pointer (`E0506`):
     const static_fmt_body = bundle.mir_bundle.findBodyByName(&bundle.hir_bundle.interner, "static_fmt_args").?;
@@ -20453,7 +20668,7 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
         \\pub struct DropCounter {
         \\    pub tag_id: i64,
         \\}
-        \\impl Drop for DropCounter {
+        \\impl AutoDrop for DropCounter {
         \\    pub fn drop(&mut self) {
         \\        @drop_trace(self.tag_id);
         \\    }
@@ -20484,14 +20699,14 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
         \\pub fn probe_cmpxchg_six_arg(weak_flag: u8): u32 {
         \\    var cell: u32 = 10;
         \\    let (prev_val, is_ok) = unsafe {
-        \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, 5_u8, 5_u8, weak_flag != 0)
+        \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, .SeqCst, .SeqCst, weak_flag != 0)
         \\    };
         \\    if is_ok {
         \\        return prev_val + cell;
         \\    }
         \\    return cell;
         \\}
-        \\pub fn render_float_parity(seed_five: f64): str {
+        \\pub comptime fn render_float_parity(seed_five: f64): str {
         \\    let f_tiny: f64 = 1.0e-13;
         \\    let f_small: f64 = 1.0e-5;
         \\    let f_big: f64 = 1.0e16;
@@ -20613,9 +20828,9 @@ test "test_dr24_mir_vm_packed_cap_align_plain_braces_and_inline_if" {
         \\}
         \\pub fn eval_packed_and_inline_if(flag: bool, val: u32): u32 {
         \\    let hdr = PackedHeader { tag: 3, word: val };
-        \\    let json_len: u32 = "{\"ok\": true}".len() as u32;
+        \\    let json_len: u32 = "{\"ok\": true}".len() as% u32;
         \\    let picked: u32 = if flag => hdr.word + (hdr.tag as u32) else 99;
-        \\    return (@size_of[PackedHeader]() as u32) + (@align_of[PackedHeader]() as u32) + json_len + picked;
+        \\    return (@size_of[PackedHeader]() as% u32) + (@align_of[PackedHeader]() as% u32) + json_len + picked;
         \\}
     ;
 

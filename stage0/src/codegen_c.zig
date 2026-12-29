@@ -216,6 +216,8 @@ const CModuleEmitter = struct {
     def_to_body_idx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Map `SymbolIndex.asInt() -> body index` in `input.bodies`.
     sym_to_body_idx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Pass-1 revision-invariant map resolving backdated Early-Cutoff `impl` / `@derive` method `SymbolIndex` handles in $O(1)$.
+    impl_method_to_body_idx: std.AutoHashMapUnmanaged(symbol_resolver.ImplMethodLookupKey, u32) = .empty,
     /// C identifier assigned to each `MirBody` (`0 .. input.bodies.len - 1`).
     body_c_names: std.ArrayListUnmanaged([]u8) = .empty,
     /// Externally referenced `SymbolIndex` prototypes without a `MirBody` in `input.bodies`.
@@ -342,6 +344,7 @@ const CModuleEmitter = struct {
         self.source_loc_map.deinit(self.allocator);
         self.def_to_body_idx.deinit(self.allocator);
         self.sym_to_body_idx.deinit(self.allocator);
+        self.impl_method_to_body_idx.deinit(self.allocator);
         for (self.body_c_names.items) |owned_name| {
             self.allocator.free(owned_name);
         }
@@ -1330,6 +1333,86 @@ const C99_FREESTANDING_PREAMBLE: []const u8 =
     \\}
     \\
 ;
+
+/// On-demand 128-bit checked `{add,sub,mul}` overflow predicate helpers emitted only when `int_arith_overflow` targets `i128`/`u128`.
+const C99_ARITH_OVF_128_HELPERS: []const u8 =
+    \\#if defined(__SIZEOF_INT128__)
+    \\static inline uint8_t _cx_u128_add_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    cx_u128 res_v = 0;
+    \\    return __builtin_add_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_u128_sub_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    cx_u128 res_v = 0;
+    \\    return __builtin_sub_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_u128_mul_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    cx_u128 res_v = 0;
+    \\    return __builtin_mul_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_i128_add_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    cx_i128 res_v = 0;
+    \\    return __builtin_add_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_i128_sub_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    cx_i128 res_v = 0;
+    \\    return __builtin_sub_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_i128_mul_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    cx_i128 res_v = 0;
+    \\    return __builtin_mul_overflow(lhs_v, rhs_v, &res_v) ? 1u : 0u;
+    \\}
+    \\#else
+    \\static inline uint8_t _cx_u128_add_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    cx_u128 res_v = _cx_u128_add_wrap(lhs_v, rhs_v);
+    \\    return _cx_u128_ult(res_v, lhs_v);
+    \\}
+    \\static inline uint8_t _cx_u128_sub_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    return _cx_u128_ult(lhs_v, rhs_v);
+    \\}
+    \\static inline uint8_t _cx_u128_mul_ovf(cx_u128 lhs_v, cx_u128 rhs_v) {
+    \\    if (lhs_v.lo == 0ull && lhs_v.hi == 0ull) return 0u;
+    \\    cx_u128 prod_v = _cx_u128_mul_wrap(lhs_v, rhs_v);
+    \\    return _cx_u128_eq(_cx_u128_divrem(prod_v, lhs_v, NULL), rhs_v) ? 0u : 1u;
+    \\}
+    \\static inline uint8_t _cx_i128_add_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    cx_i128 res_v = _cx_u128_add_wrap(lhs_v, rhs_v);
+    \\    uint64_t l_s = lhs_v.hi >> 63, r_s = rhs_v.hi >> 63, o_s = res_v.hi >> 63;
+    \\    return (l_s == r_s && o_s != l_s) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_i128_sub_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    cx_i128 res_v = _cx_u128_sub_wrap(lhs_v, rhs_v);
+    \\    uint64_t l_s = lhs_v.hi >> 63, r_s = rhs_v.hi >> 63, o_s = res_v.hi >> 63;
+    \\    return (l_s != r_s && o_s != l_s) ? 1u : 0u;
+    \\}
+    \\static inline uint8_t _cx_i128_mul_ovf(cx_i128 lhs_v, cx_i128 rhs_v) {
+    \\    int is_neg = (((int64_t)lhs_v.hi < 0) != ((int64_t)rhs_v.hi < 0));
+    \\    cx_u128 mag_l = _cx_i128_abs(lhs_v), mag_r = _cx_i128_abs(rhs_v);
+    \\    if (_cx_u128_mul_ovf(mag_l, mag_r)) return 1u;
+    \\    cx_u128 prod_u = _cx_u128_mul_wrap(mag_l, mag_r);
+    \\    cx_u128 lim_u = _cx_u128_make(is_neg ? 0ull : 0xFFFFFFFFFFFFFFFFull, is_neg ? 0x8000000000000000ull : 0x7FFFFFFFFFFFFFFFull);
+    \\    return _cx_u128_ult(lim_u, prod_u);
+    \\}
+    \\#endif
+    \\
+;
+
+/// Returns `true` if any `MirBody` invokes `.int_arith_overflow` on a 128-bit integer operand.
+fn hasAny128BitArithOverflow(pool: *const InternPool, bodies: []const MirBody) bool {
+    for (bodies) |*body_ptr| {
+        for (0..body_ptr.insts.len) |raw_i| {
+            const inst = body_ptr.getInst(MirValueId.fromInt(@intCast(raw_i)));
+            if (inst.op != .intrinsic_op) continue;
+            const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+            if (ikind != .int_arith_overflow or inst.operands.rhs < 2) continue;
+            if (inst.operands.lhs + 1 >= body_ptr.extra_args.items.len) continue;
+            const arg1_raw = body_ptr.extra_args.items[inst.operands.lhs + 1];
+            if (arg1_raw >= body_ptr.insts.len) continue;
+            const val_ty = pool.unwrapUnderlyingType(body_ptr.getInst(MirValueId.fromInt(arg1_raw)).type_id);
+            if (val_ty == .i128_ty or val_ty == .u128_ty) return true;
+        }
+    }
+    return false;
+}
 
 /// Freestanding tail closing the runtime prelude after `C99_ARITH_HELPERS`.
 const C99_FREESTANDING_TAIL: []const u8 =
@@ -2759,6 +2842,11 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
         }
         if (!body_ptr.symbol_index.isNone()) {
             try emitter.sym_to_body_idx.put(emitter.allocator, body_ptr.symbol_index.asInt(), b_idx);
+            if (emitter.input.sym_table.computeImplMethodLookupKey(body_ptr.symbol_index)) |method_key| {
+                if (!emitter.impl_method_to_body_idx.contains(method_key)) {
+                    try emitter.impl_method_to_body_idx.put(emitter.allocator, method_key, b_idx);
+                }
+            }
         }
 
         const raw_name = emitter.input.interner.get(body_ptr.name);
@@ -3197,6 +3285,9 @@ fn resolveBodyIndex(
             const sym_rec = emitter.input.sym_table.getSymbol(sym_idx).*;
             if (!sym_rec.def_id.isNone()) {
                 if (emitter.def_to_body_idx.get(sym_rec.def_id.asInt())) |found_def| return found_def;
+            }
+            if (emitter.input.sym_table.computeImplMethodLookupKey(sym_idx)) |method_key| {
+                if (emitter.impl_method_to_body_idx.get(method_key)) |found_method| return found_method;
             }
         }
     }
@@ -5488,8 +5579,15 @@ fn lookupDropBodyIndexForType(emitter: *const CModuleEmitter, ty: TypeId) ?u32 {
             fn_name;
         if (!std.mem.eql(u8, base_fn_name, "drop") and
             !std.mem.endsWith(u8, base_fn_name, ".drop")) continue;
-        const raw_param_ty = emitter.input.pool.unwrapUnderlyingType(cand_body.locals.items[1].type_id);
+        const param_decl = cand_body.locals.items[1];
+        const raw_param_ty = emitter.input.pool.unwrapUnderlyingType(param_decl.type_id);
         const param_node = emitter.input.pool.getNode(raw_param_ty);
+        const is_ptr_self = param_decl.mode() == .inout_mode or
+            param_decl.mode() == .set_mode or
+            param_node.tag == .ref_ty or
+            param_node.tag == .mut_ref_ty or
+            param_node.tag == .raw_ptr_ty;
+        if (!is_ptr_self) continue;
         const self_ty = if (param_node.tag == .ref_ty or
             param_node.tag == .mut_ref_ty or
             param_node.tag == .raw_ptr_ty)
@@ -8578,7 +8676,9 @@ fn emitMirBody(emitter: *CModuleEmitter, body_idx: u32, body: *const MirBody) !v
                 try emitter.print("    {s} *_loc_{d} = _arg_{d}; (void)_loc_{d};\n", .{ loc_c, loc_i, loc_i, loc_i });
             }
         } else if (try isZeroSizedType(emitter, loc_decl.type_id)) {
-            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
+            const can_promote_static = loc_decl.flags().is_static_const_backing and
+                !emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table);
+            const storage_pfx: []const u8 = if (can_promote_static) "static " else "";
             try emitter.print("    {s}uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ storage_pfx, loc_i, loc_i });
         } else if (is_param) {
             const loc_c = try formatCType(emitter, loc_decl.type_id);
@@ -8593,7 +8693,9 @@ fn emitMirBody(emitter: *CModuleEmitter, body_idx: u32, body: *const MirBody) !v
         } else {
             const loc_c = try formatCType(emitter, loc_decl.type_id);
             defer emitter.allocator.free(loc_c);
-            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
+            const can_promote_static = loc_decl.flags().is_static_const_backing and
+                !emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table);
+            const storage_pfx: []const u8 = if (can_promote_static) "static " else "";
             try emitter.print(
                 "    {s}{s} _loc_{d}; memset(&_loc_{d}, 0, sizeof(_loc_{d})); (void)_loc_{d};\n",
                 .{ storage_pfx, loc_c, loc_i, loc_i, loc_i, loc_i },
@@ -8780,8 +8882,10 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
 
     // [1] ZST dummy locals & `'static` slice backing arrays (`non-ZST` frame locals reside at `_frame + off`):
     for (body.locals.items, 0..) |loc_decl, loc_i| {
+        const can_promote_static = loc_decl.flags().is_static_const_backing and
+            !emitter.input.pool.hasInteriorMut(loc_decl.type_id, emitter.input.sym_table);
         if (!(try isZeroSizedType(emitter, loc_decl.type_id))) {
-            if (loc_decl.flags().is_static_const_backing) {
+            if (can_promote_static) {
                 const loc_c = try formatCType(emitter, loc_decl.type_id);
                 defer emitter.allocator.free(loc_c);
                 try emitter.print(
@@ -8799,7 +8903,7 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
                 .{ loc_i, loc_i },
             );
         } else {
-            const storage_pfx: []const u8 = if (loc_decl.flags().is_static_const_backing) "static " else "";
+            const storage_pfx: []const u8 = if (can_promote_static) "static " else "";
             try emitter.print("    {s}uint8_t _loc_{d} = 0u; (void)_loc_{d};\n", .{ storage_pfx, loc_i, loc_i });
         }
     }
@@ -11467,25 +11571,19 @@ fn emitSingleOrderAtomicStmtC(
     try emitter.writeAll("    default: _cx_rt_trap(3u);\n    }\n");
 }
 
-/// Resolves a warning-free `(succ_macro, fail_macro)` pair for `__atomic_compare_exchange_n`.
+/// Resolves a C17 `(succ_macro, fail_macro)` pair across all 15 valid `(succ, clamped_fail)` orderings.
 fn resolveCmpxchgOrderMacrosC(
     succ_code: u64,
     fail_code: u64,
 ) ?struct { succ_macro: []const u8, fail_macro: []const u8 } {
     if (succ_code > 4 or fail_code > 4) return null;
-    if (fail_code == 4) {
-        return .{ .succ_macro = "__ATOMIC_SEQ_CST", .fail_macro = "__ATOMIC_SEQ_CST" };
-    }
-    if (fail_code == 1 or fail_code == 3) {
-        const succ_m = switch (succ_code) {
-            0, 1 => "__ATOMIC_ACQUIRE",
-            2, 3 => "__ATOMIC_ACQ_REL",
-            else => "__ATOMIC_SEQ_CST",
-        };
-        return .{ .succ_macro = succ_m, .fail_macro = "__ATOMIC_ACQUIRE" };
-    }
     const succ_m = resolveAtomicOrderMacroC(succ_code, .fence_or_rmw).?;
-    return .{ .succ_macro = succ_m, .fail_macro = "__ATOMIC_RELAXED" };
+    const fail_m = switch (fail_code) {
+        0, 2 => "__ATOMIC_RELAXED",
+        1, 3 => "__ATOMIC_ACQUIRE",
+        else => "__ATOMIC_SEQ_CST",
+    };
+    return .{ .succ_macro = succ_m, .fail_macro = fail_m };
 }
 
 /// Emits C99 statements evaluating a `MirOp.intrinsic_op` across all surface and internal intrinsics.
@@ -11910,13 +12008,31 @@ fn emitIntrinsicOpC(
         },
         .ghost_storage_free => {},
         .atomic_fence => {
-            try emitSingleOrderAtomicStmtC(
-                emitter,
-                body,
-                .fence_or_rmw,
-                if (args.len >= 1) args[0] else null,
-                "__atomic_thread_fence(",
-            );
+            if (args.len >= 1) {
+                if (extractConstUsizeFromBody(body, args[0])) |const_ord| {
+                    if (const_ord == 0) {
+                        try emitter.writeAll("    (void)0;\n");
+                    } else if (resolveAtomicOrderMacroC(const_ord, .fence_or_rmw)) |macro_s| {
+                        try emitter.print("    __atomic_thread_fence({s});\n", .{macro_s});
+                    } else {
+                        try emitter.writeAll("    _cx_rt_trap(3u);\n");
+                    }
+                } else {
+                    try emitter.print(
+                        "    switch ((uint32_t)_v_{d}) {{\n" ++
+                            "    case 0u: (void)0; break;\n" ++
+                            "    case 1u: __atomic_thread_fence(__ATOMIC_ACQUIRE); break;\n" ++
+                            "    case 2u: __atomic_thread_fence(__ATOMIC_RELEASE); break;\n" ++
+                            "    case 3u: __atomic_thread_fence(__ATOMIC_ACQ_REL); break;\n" ++
+                            "    case 4u: __atomic_thread_fence(__ATOMIC_SEQ_CST); break;\n" ++
+                            "    default: _cx_rt_trap(3u);\n" ++
+                            "    }}\n",
+                        .{args[0]},
+                    );
+                }
+            } else {
+                try emitter.writeAll("    __atomic_thread_fence(__ATOMIC_SEQ_CST);\n");
+            }
         },
         .atomic_load => {
             if (args.len < 1 or (try isZeroSizedType(emitter, inst.type_id))) return;
@@ -12000,6 +12116,92 @@ fn emitIntrinsicOpC(
                 stmt_pfx,
             );
         },
+        .atomic_rmw_and, .atomic_rmw_nand, .atomic_rmw_or, .atomic_rmw_xor => {
+            if (args.len < 2 or (try isZeroSizedType(emitter, inst.type_id))) return;
+            const fn_name = switch (ikind) {
+                .atomic_rmw_and => "__atomic_fetch_and",
+                .atomic_rmw_nand => "__atomic_fetch_nand",
+                .atomic_rmw_or => "__atomic_fetch_or",
+                else => "__atomic_fetch_xor",
+            };
+            const stmt_pfx = try std.fmt.allocPrint(
+                emitter.allocator,
+                "_v_{d} = {s}(_v_{d}, _v_{d}, ",
+                .{ dst_raw, fn_name, args[0], args[1] },
+            );
+            defer emitter.allocator.free(stmt_pfx);
+            try emitSingleOrderAtomicStmtC(
+                emitter,
+                body,
+                .fence_or_rmw,
+                if (args.len >= 3) args[2] else null,
+                stmt_pfx,
+            );
+        },
+        .atomic_rmw_min, .atomic_rmw_max => {
+            if (args.len < 2 or (try isZeroSizedType(emitter, inst.type_id))) return;
+            const val_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const val_c = try formatCType(emitter, val_ty);
+            defer emitter.allocator.free(val_c);
+            const info = (try resolveIntegerInfo(emitter, val_ty)) orelse
+                CIntInfo{ .bits = 64, .is_signed = false };
+            const cmp_c = if (info.bits >= 128)
+                val_c
+            else if (info.is_signed)
+                resolveSignedCTypeForBits(info.bits)
+            else
+                resolveUnsignedCTypeForBits(info.bits);
+            const cmp_op = if (ikind == .atomic_rmw_min) "<" else ">";
+            const tmp_id = emitter.nextTempId();
+            const maybe_ord = if (args.len >= 3) args[2] else null;
+            const const_ord: ?u64 = if (maybe_ord) |ord_v| extractConstUsizeFromBody(body, ord_v) else 4;
+            if (const_ord) |c_ord| {
+                const pair = resolveCmpxchgOrderMacrosC(c_ord, c_ord) orelse {
+                    try emitter.writeAll("    _cx_rt_trap(3u);\n");
+                    return;
+                };
+                try emitter.print(
+                    "    {{ {s} *_aptr_{d} = _v_{d}; {s} _aval_{d} = _v_{d}; " ++
+                        "{s} _acur_{d} = __atomic_load_n(_aptr_{d}, __ATOMIC_RELAXED);\n",
+                    .{ val_c, tmp_id, args[0], val_c, tmp_id, args[1], val_c, tmp_id, tmp_id },
+                );
+                try emitter.print(
+                    "      for (;;) {{ {s} _anxt_{d} = ((({s})_acur_{d} {s} ({s})_aval_{d}) ? _acur_{d} : _aval_{d}); " ++
+                        "if (__atomic_compare_exchange_n(_aptr_{d}, &_acur_{d}, _anxt_{d}, false, {s}, {s})) break; }}\n" ++
+                        "      _v_{d} = _acur_{d}; }}\n",
+                    .{
+                        val_c,           tmp_id,          cmp_c,   tmp_id, cmp_op, cmp_c,
+                        tmp_id,          tmp_id,          tmp_id,  tmp_id, tmp_id, tmp_id,
+                        pair.succ_macro, pair.fail_macro, dst_raw, tmp_id,
+                    },
+                );
+            } else {
+                const ord_vid = maybe_ord.?;
+                try emitter.print(
+                    "    {{ uint32_t _aord_{d} = (uint32_t)_v_{d}; if (_aord_{d} > 4u) _cx_rt_trap(3u);\n" ++
+                        "      {s} *_aptr_{d} = _v_{d}; {s} _aval_{d} = _v_{d}; " ++
+                        "{s} _acur_{d} = __atomic_load_n(_aptr_{d}, __ATOMIC_RELAXED);\n",
+                    .{ tmp_id, ord_vid, tmp_id, val_c, tmp_id, args[0], val_c, tmp_id, args[1], val_c, tmp_id, tmp_id },
+                );
+                try emitter.print(
+                    "      for (;;) {{ {s} _anxt_{d} = ((({s})_acur_{d} {s} ({s})_aval_{d}) ? _acur_{d} : _aval_{d}); " ++
+                        "bool _aok_{d} = false;\n        switch (_aord_{d}) {{\n",
+                    .{ val_c, tmp_id, cmp_c, tmp_id, cmp_op, cmp_c, tmp_id, tmp_id, tmp_id, tmp_id, tmp_id },
+                );
+                var ord_i: u64 = 0;
+                while (ord_i <= 4) : (ord_i += 1) {
+                    const pair = resolveCmpxchgOrderMacrosC(ord_i, ord_i).?;
+                    try emitter.print(
+                        "        case {d}u: _aok_{d} = __atomic_compare_exchange_n(_aptr_{d}, &_acur_{d}, _anxt_{d}, false, {s}, {s}); break;\n",
+                        .{ ord_i, tmp_id, tmp_id, tmp_id, tmp_id, pair.succ_macro, pair.fail_macro },
+                    );
+                }
+                try emitter.print(
+                    "        }} if (_aok_{d}) break; }} _v_{d} = _acur_{d}; }}\n",
+                    .{ tmp_id, dst_raw, tmp_id },
+                );
+            }
+        },
         .atomic_cmpxchg => {
             if (args.len < 3) return;
             const val_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
@@ -12044,52 +12246,38 @@ fn emitIntrinsicOpC(
                 try emitter.print(
                     "    {{ uint32_t _cso_{d} = {s}; uint32_t _cfo_{d} = {s}; bool _cwk_{d} = {s}; " ++
                         "if (_cso_{d} > 4u || _cfo_{d} > 4u) _cx_rt_trap(3u); " ++
-                        "{s} _cexp_{d} = _v_{d}; bool _cok_{d} = false;\n",
+                        "{s} _cexp_{d} = _v_{d}; bool _cok_{d} = false;\n" ++
+                        "      uint32_t _cfg_{d} = (_cfo_{d} == 4u) ? 2u : ((_cfo_{d} == 1u || _cfo_{d} == 3u) ? 1u : 0u);\n" ++
+                        "      switch (_cfg_{d} * 5u + _cso_{d}) {{\n",
                     .{
                         tmp_id, succ_expr, tmp_id, fail_expr, tmp_id,  weak_expr,
                         tmp_id, tmp_id,    val_c,  tmp_id,    args[1], tmp_id,
+                        tmp_id, tmp_id,    tmp_id, tmp_id,    tmp_id,  tmp_id,
                     },
                 );
-                try emitter.print(
-                    "      if (_cfo_{d} == 4u) {{ _cok_{d} = __atomic_compare_exchange_n(" ++
-                        "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }} " ++
-                        "else if (_cfo_{d} == 1u || _cfo_{d} == 3u) {{\n" ++
-                        "        if (_cso_{d} == 4u) _cok_{d} = __atomic_compare_exchange_n(" ++
-                        "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);\n" ++
-                        "        else if (_cso_{d} >= 2u) _cok_{d} = __atomic_compare_exchange_n(" ++
-                        "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n" ++
-                        "        else _cok_{d} = __atomic_compare_exchange_n(" ++
-                        "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);\n" ++
-                        "      }} else {{\n",
-                    .{
-                        tmp_id,  tmp_id, args[0], tmp_id,  args[2], tmp_id,
-                        tmp_id,  tmp_id, tmp_id,  tmp_id,  args[0], tmp_id,
-                        args[2], tmp_id, tmp_id,  tmp_id,  args[0], tmp_id,
-                        args[2], tmp_id, tmp_id,  args[0], tmp_id,  args[2],
-                        tmp_id,
-                    },
-                );
-                var succ_ord: u64 = 0;
-                while (succ_ord <= 4) : (succ_ord += 1) {
-                    const kw = if (succ_ord == 0) "        if" else "        else if";
-                    try emitter.print(
-                        "{s} (_cso_{d} == {d}u) _cok_{d} = __atomic_compare_exchange_n(" ++
-                            "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, {s}, __ATOMIC_RELAXED);\n",
-                        .{
-                            kw,
-                            tmp_id,
-                            succ_ord,
-                            tmp_id,
-                            args[0],
-                            tmp_id,
-                            args[2],
-                            tmp_id,
-                            resolveAtomicOrderMacroC(succ_ord, .fence_or_rmw).?,
-                        },
-                    );
+                const fail_reps = [3]u64{ 0, 1, 4 };
+                for (fail_reps, 0..) |f_rep, f_grp| {
+                    var succ_ord: u64 = 0;
+                    while (succ_ord <= 4) : (succ_ord += 1) {
+                        const pair = resolveCmpxchgOrderMacrosC(succ_ord, f_rep).?;
+                        try emitter.print(
+                            "      case {d}u: _cok_{d} = __atomic_compare_exchange_n(" ++
+                                "_v_{d}, &_cexp_{d}, _v_{d}, _cwk_{d}, {s}, {s}); break;\n",
+                            .{
+                                f_grp * 5 + succ_ord,
+                                tmp_id,
+                                args[0],
+                                tmp_id,
+                                args[2],
+                                tmp_id,
+                                pair.succ_macro,
+                                pair.fail_macro,
+                            },
+                        );
+                    }
                 }
                 try emitter.print(
-                    "      }} _v_{d}._f0 = _cexp_{d}; _v_{d}._f1 = _cok_{d} ? 1u : 0u; }}\n",
+                    "      default: break;\n      }} _v_{d}._f0 = _cexp_{d}; _v_{d}._f1 = _cok_{d} ? 1u : 0u; }}\n",
                     .{ dst_raw, tmp_id, dst_raw, tmp_id },
                 );
             }
@@ -12668,6 +12856,7 @@ fn emitIntrinsicOpC(
         .dyn_coerce,
         .dyn_call,
         .comptime_str_builder_op,
+        .int_arith_overflow,
         => try emitStd01IntrinsicOpC(emitter, body, dst_raw, ikind, inst, args),
     }
 }
@@ -14525,6 +14714,40 @@ fn emitStd01IntrinsicOpC(
         .comptime_str_builder_op => {
             try emitter.writeAll("    _cx_rt_trap(3u);\n");
         },
+        .int_arith_overflow => {
+            if (args.len < 3) return;
+            const op_code = extractConstUsizeFromBody(body, args[0]) orelse 0;
+            const val_ty = emitter.input.pool.unwrapUnderlyingType(
+                body.getInst(MirValueId.fromInt(args[1])).type_id,
+            );
+            const info = (try resolveIntegerInfo(emitter, val_ty)) orelse return;
+            if (info.bits == 128) {
+                const fn_ovf = switch (op_code) {
+                    0 => if (info.is_signed) "_cx_i128_add_ovf" else "_cx_u128_add_ovf",
+                    1 => if (info.is_signed) "_cx_i128_sub_ovf" else "_cx_u128_sub_ovf",
+                    else => if (info.is_signed) "_cx_i128_mul_ovf" else "_cx_u128_mul_ovf",
+                };
+                try emitter.print(
+                    "    _v_{d} = {s}(_v_{d}, _v_{d});\n",
+                    .{ dst_raw, fn_ovf, args[1], args[2] },
+                );
+            } else {
+                const c_ty = if (info.is_signed)
+                    resolveSignedCTypeForBits(info.bits)
+                else
+                    resolveUnsignedCTypeForBits(info.bits);
+                const builtin_fn = switch (op_code) {
+                    0 => "__builtin_add_overflow",
+                    1 => "__builtin_sub_overflow",
+                    else => "__builtin_mul_overflow",
+                };
+                const tmp_id = emitter.nextTempId();
+                try emitter.print(
+                    "    {{ {s} _iao_{d} = 0; _v_{d} = {s}(({s})_v_{d}, ({s})_v_{d}, &_iao_{d}) ? 1u : 0u; }}\n",
+                    .{ c_ty, tmp_id, dst_raw, builtin_fn, c_ty, args[1], c_ty, args[2], tmp_id },
+                );
+            }
+        },
         else => {},
     }
 }
@@ -15504,10 +15727,21 @@ fn compileCSourceWithZigDriver(
                 "void *calloc(size_t, size_t);\n" ++
                 "void *realloc(void *, size_t);\n" ++
                 "void free(void *);\n\n";
+            const ovf_128_slice = if (hasAny128BitArithOverflow(input.pool, input.bodies))
+                C99_ARITH_OVF_128_HELPERS
+            else
+                "";
             staged_fs_c = std.fmt.allocPrint(
                 allocator,
-                "{s}{s}{s}{s}{s}",
-                .{ C99_FREESTANDING_PREAMBLE, C99_ARITH_HELPERS, C99_FREESTANDING_TAIL, hosted_alloc_decls, user_tail },
+                "{s}{s}{s}{s}{s}{s}",
+                .{
+                    C99_FREESTANDING_PREAMBLE,
+                    C99_ARITH_HELPERS,
+                    ovf_128_slice,
+                    C99_FREESTANDING_TAIL,
+                    hosted_alloc_decls,
+                    user_tail,
+                },
             ) catch return error.OutOfMemory;
             break :blk_fs staged_fs_c.?;
         }
@@ -16178,13 +16412,16 @@ pub fn emitModule(
         formatC99BannerTargetName(cfg.target),
     }) catch return error.OutOfMemory;
 
+    const has_i128_ovf = hasAny128BitArithOverflow(input.pool, input.bodies);
     if (cfg.target.isFreestanding()) {
         emitter.writeAll(C99_FREESTANDING_PREAMBLE) catch return error.OutOfMemory;
         emitter.writeAll(C99_ARITH_HELPERS) catch return error.OutOfMemory;
+        if (has_i128_ovf) emitter.writeAll(C99_ARITH_OVF_128_HELPERS) catch return error.OutOfMemory;
         emitter.writeAll(C99_FREESTANDING_TAIL) catch return error.OutOfMemory;
     } else {
         emitter.writeAll(C99_RUNTIME_PREAMBLE) catch return error.OutOfMemory;
         emitter.writeAll(C99_ARITH_HELPERS) catch return error.OutOfMemory;
+        if (has_i128_ovf) emitter.writeAll(C99_ARITH_OVF_128_HELPERS) catch return error.OutOfMemory;
         emitter.writeAll(C99_HOSTED_ARITH_FMT) catch return error.OutOfMemory;
         emitter.writeAll(C99_FMT_HELPERS) catch return error.OutOfMemory;
     }
@@ -16358,10 +16595,10 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: core.atomic.MemoryOrder): u32 {
+        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_rmw_add((&raw self.val).cast_mut(), delta, order) };
         \\    }
-        \\    pub fn load(&self, order: core.atomic.MemoryOrder): u32 {
+        \\    pub fn load(&self, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_load(&raw self.val, order) };
         \\    }
         \\}
@@ -16406,7 +16643,7 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    };
         \\    let dyn_fa: FmtArgs = f"k={num:02x},{sk:?}";
         \\    _ = dyn_fa;
-        \\    let formatted: str = render_exec_banner();
+        \\    let formatted: str = comptime render_exec_banner();
         \\    let _written: isize = @sys_write(1, formatted);
         \\    let total: u32 = p0 + p1 + p2 + cur + scratch + (b_lit[0] as u32) + (inv[0] as u32) + sk_tag;
         \\    if total == 162 and loc_score > 200 {
@@ -16515,7 +16752,7 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\        .Low => 1,
         \\        .High => 2,
         \\    };
-        \\    let rendered: str = render_float_parity(5.0);
+        \\    let rendered: str = comptime render_float_parity(5.0);
         \\    let _wrote: isize = @sys_write(1, rendered);
         \\    if niche_sum == 49 and (cx_res == 35 or cx_res == 10) and m_tag == 2 {
         \\        return 0;

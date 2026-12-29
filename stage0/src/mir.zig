@@ -806,6 +806,20 @@ pub const MirIntrinsicKind = enum(u16) {
     dyn_call = 135,
     /// `ComptimeStrBuilder` intrinsic operation (`extra_args = [op_code, args…]`, `ADR-26D`).
     comptime_str_builder_op = 136,
+    /// Checked integer `{add,sub,mul}` overflow predicate (`extra_args = [op_kind_val, lhs_val, rhs_val]`).
+    int_arith_overflow = 137,
+    /// `@atomic_rmw_and[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_and = 138,
+    /// `@atomic_rmw_nand[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_nand = 139,
+    /// `@atomic_rmw_or[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_or = 140,
+    /// `@atomic_rmw_xor[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_xor = 141,
+    /// `@atomic_rmw_min[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_min = 142,
+    /// `@atomic_rmw_max[T](ptr, val, ordering) -> T` (`extra_args = [ptr_val, val, ordering_val]`).
+    atomic_rmw_max = 143,
 
     /// Returns `true` when `self` is a structured async / coroutine runtime intrinsic (`DR-08`, `STD-03`).
     pub inline fn isAsyncRuntimeOp(self: MirIntrinsicKind) bool {
@@ -882,6 +896,12 @@ pub const MirIntrinsicKind = enum(u16) {
             .atomic_rmw_add,
             .atomic_rmw_sub,
             .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_nand,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_rmw_min,
+            .atomic_rmw_max,
             .atomic_cmpxchg,
             .atomic_fence,
             .panic,
@@ -2774,10 +2794,19 @@ const ResolvedSubscriptMeta = struct {
     fn_meta_idx: usize,
 };
 
-/// Saved shadowed `(hir_slot -> prev_local / prev_place)` entry restored when exiting a `subscript` splice.
-const SubscriptRemapShadow = struct {
-    /// Shadowed `HirStore` local slot key.
+/// Store-qualified `HirStore` local slot key preventing cross-module `HirStore` slot ID collisions
+/// during inline `subscript` splicing, `match` guard aliasing, and deferred `post_yield_stmts`.
+const HirStoreSlotKey = struct {
+    /// Owning `HirStore` of `hir_slot`.
+    store: *const HirStore,
+    /// Local slot index inside `store.locals`.
     hir_slot: u32,
+};
+
+/// Saved shadowed `((store, hir_slot) -> prev_local / prev_place)` entry restored when exiting a `subscript` splice.
+const SubscriptRemapShadow = struct {
+    /// Store-qualified shadowed `HirStore` local slot key.
+    key: HirStoreSlotKey,
     /// Previous `hir_local_remap` binding (`null` if absent).
     prev_local: ?LocalId = null,
     /// Previous `hir_place_remap` binding (`null` if absent).
@@ -2837,10 +2866,10 @@ const MirLowerer = struct {
     base_hir_local: u32 = 0,
     /// Number of locals in the root function (`hir_local_to_mir` base range).
     root_local_len: u32 = 0,
-    /// Dynamic remapping table `(hir_local_id -> LocalId)` used during `subscript` splicing & errdefers.
-    hir_local_remap: std.AutoHashMapUnmanaged(u32, LocalId) = .empty,
-    /// Dynamic place alias table `(hir_local_id -> PlaceId)` used when splicing `subscript` place params.
-    hir_place_remap: std.AutoHashMapUnmanaged(u32, PlaceId) = .empty,
+    /// Dynamic remapping table `((store, hir_local_id) -> LocalId)` used during `subscript` splicing & closures.
+    hir_local_remap: std.AutoHashMapUnmanaged(HirStoreSlotKey, LocalId) = .empty,
+    /// Dynamic place alias table `((store, hir_local_id) -> PlaceId)` used when splicing `subscript` place params.
+    hir_place_remap: std.AutoHashMapUnmanaged(HirStoreSlotKey, PlaceId) = .empty,
     /// Concrete types of all `LocalId`s (`var_types` slice backing `MirSsaBuilder`).
     local_var_types: std.ArrayListUnmanaged(TypeId) = .empty,
 
@@ -2969,7 +2998,10 @@ const MirLowerer = struct {
             else => {},
         }
         const unwrapped = self.pool.unwrapUnderlyingType(ty);
-        if (unwrapped != ty) return self.isSsaScalarEligibleType(unwrapped);
+        if (unwrapped != ty) {
+            if (type_system.classifyOwnershipTier(self.pool, self.sym_table, ty) != .copy_tier) return false;
+            return self.isSsaScalarEligibleType(unwrapped);
+        }
         const node = self.pool.getNode(ty);
         return switch (node.tag) {
             .ref_ty, .raw_ptr_ty, .fn_ty => true,
@@ -3324,15 +3356,19 @@ const MirLowerer = struct {
                         const outer_slot = self.hir_store.extra_data.items[pair_off];
                         const inner_slot = self.hir_store.extra_data.items[pair_off + 1];
                         if (outer_slot < self.hir_store.locals.items.len and
-                            inner_slot < self.hir_store.locals.items.len and
-                            self.hir_store.locals.items[inner_slot].is_ref_capture !=
-                                self.hir_store.locals.items[outer_slot].is_ref_capture)
+                            inner_slot < self.hir_store.locals.items.len)
                         {
-                            const lid = self.mapHirLocal(outer_slot);
-                            if (!lid.isNone()) {
-                                var fl = self.body.locals.items[lid.asInt()].flags();
-                                fl.is_address_taken = true;
-                                self.body.locals.items[lid.asInt()].setFlags(fl);
+                            const is_ref_cap_diff = self.hir_store.locals.items[inner_slot].is_ref_capture !=
+                                self.hir_store.locals.items[outer_slot].is_ref_capture;
+                            const is_reborrowed_mut_ref = !fn_meta.is_move_closure and
+                                self.isSafeMutRefType(self.hir_store.locals.items[outer_slot].type_id);
+                            if (is_ref_cap_diff or is_reborrowed_mut_ref) {
+                                const lid = self.mapHirLocal(outer_slot);
+                                if (!lid.isNone()) {
+                                    var fl = self.body.locals.items[lid.asInt()].flags();
+                                    fl.is_address_taken = true;
+                                    self.body.locals.items[lid.asInt()].setFlags(fl);
+                                }
                             }
                         }
                     }
@@ -3441,9 +3477,24 @@ const MirLowerer = struct {
         }
     }
 
+    /// Returns the store-qualified `HirStoreSlotKey` for `hir_local_id` in `self.hir_store`.
+    fn currentStoreSlotKey(self: *const MirLowerer, hir_local_id: u32) HirStoreSlotKey {
+        return .{ .store = self.hir_store, .hir_slot = hir_local_id };
+    }
+
+    /// Looks up any active place alias for `hir_local_id` in `self.hir_store`.
+    fn lookupPlaceRemap(self: *const MirLowerer, hir_local_id: u32) ?PlaceId {
+        return self.hir_place_remap.get(self.currentStoreSlotKey(hir_local_id));
+    }
+
+    /// Returns whether `hir_local_id` in `self.hir_store` is currently place-aliased.
+    fn hasPlaceRemap(self: *const MirLowerer, hir_local_id: u32) bool {
+        return self.hir_place_remap.contains(self.currentStoreSlotKey(hir_local_id));
+    }
+
     /// Maps a `HirStore` local slot index into a `MirBody` `LocalId`.
     fn mapHirLocal(self: *const MirLowerer, hir_local_id: u32) LocalId {
-        if (self.hir_local_remap.get(hir_local_id)) |mapped| return mapped;
+        if (self.hir_local_remap.get(self.currentStoreSlotKey(hir_local_id))) |mapped| return mapped;
         if (hir_local_id >= self.base_hir_local and
             hir_local_id < self.base_hir_local + self.root_local_len)
         {
@@ -3651,41 +3702,49 @@ const MirLowerer = struct {
                 rev_idx -= 1;
                 const shadow = shadows.items[rev_idx];
                 if (shadow.prev_local) |prev_local| {
-                    self.hir_local_remap.putAssumeCapacity(shadow.hir_slot, prev_local);
+                    self.hir_local_remap.putAssumeCapacity(shadow.key, prev_local);
                 } else {
-                    _ = self.hir_local_remap.remove(shadow.hir_slot);
+                    _ = self.hir_local_remap.remove(shadow.key);
                 }
                 if (shadow.prev_place) |prev_place| {
-                    self.hir_place_remap.putAssumeCapacity(shadow.hir_slot, prev_place);
+                    self.hir_place_remap.putAssumeCapacity(shadow.key, prev_place);
                 } else {
-                    _ = self.hir_place_remap.remove(shadow.hir_slot);
+                    _ = self.hir_place_remap.remove(shadow.key);
                 }
             }
             shadows.deinit(self.allocator);
         }
 
         for (entry.local_bindings.items) |bind_pair| {
+            const slot_key: HirStoreSlotKey = .{ .store = active_store, .hir_slot = bind_pair.hir_slot };
             try shadows.append(self.allocator, .{
-                .hir_slot = bind_pair.hir_slot,
-                .prev_local = self.hir_local_remap.get(bind_pair.hir_slot),
-                .prev_place = self.hir_place_remap.get(bind_pair.hir_slot),
+                .key = slot_key,
+                .prev_local = self.hir_local_remap.get(slot_key),
+                .prev_place = self.hir_place_remap.get(slot_key),
             });
-            _ = self.hir_place_remap.remove(bind_pair.hir_slot);
-            try self.hir_local_remap.put(self.allocator, bind_pair.hir_slot, bind_pair.local_id);
+            _ = self.hir_place_remap.remove(slot_key);
+            try self.hir_local_remap.put(self.allocator, slot_key, bind_pair.local_id);
         }
         for (entry.place_bindings.items) |place_pair| {
+            const slot_key: HirStoreSlotKey = .{ .store = active_store, .hir_slot = place_pair.hir_slot };
             try shadows.append(self.allocator, .{
-                .hir_slot = place_pair.hir_slot,
-                .prev_local = self.hir_local_remap.get(place_pair.hir_slot),
-                .prev_place = self.hir_place_remap.get(place_pair.hir_slot),
+                .key = slot_key,
+                .prev_local = self.hir_local_remap.get(slot_key),
+                .prev_place = self.hir_place_remap.get(slot_key),
             });
-            _ = self.hir_local_remap.remove(place_pair.hir_slot);
-            try self.hir_place_remap.put(self.allocator, place_pair.hir_slot, place_pair.place_id);
+            _ = self.hir_local_remap.remove(slot_key);
+            try self.hir_place_remap.put(self.allocator, slot_key, place_pair.place_id);
         }
 
+        const post_borrow_floor = self.active_expr_borrows.items.len;
         for (entry.post_yield_stmts.items) |post_stmt| {
             if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) break;
             _ = try self.lowerRValue(post_stmt);
+        }
+        if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
+            try self.popAndCloseBorrowsTo(post_borrow_floor, .none);
+        } else {
+            self.active_expr_borrows.items.len = post_borrow_floor;
         }
     }
 
@@ -4551,7 +4610,7 @@ const MirLowerer = struct {
                 return self.lowerPlace(HirIndex.fromInt(node.data.rhs));
             },
             .hir_var_ref => {
-                if (self.hir_place_remap.get(node.data.lhs)) |aliased_place| {
+                if (self.lookupPlaceRemap(node.data.lhs)) |aliased_place| {
                     return aliased_place;
                 }
                 const lid = self.mapHirLocal(node.data.lhs);
@@ -4801,6 +4860,11 @@ const MirLowerer = struct {
         const rval = try self.lowerRValue(expr_hir);
         self.is_mut_place_context = saved_mut;
         const temp_lid = try self.allocTempLocal(node.type_id, tok, true, false);
+        if (!saved_mut and node.tag == .hir_const_val and !self.pool.hasInteriorMut(node.type_id, self.sym_table)) {
+            var temp_flags = self.body.locals.items[temp_lid.asInt()].flags();
+            temp_flags.is_static_const_backing = true;
+            self.body.locals.items[temp_lid.asInt()].setFlags(temp_flags);
+        }
         const temp_place = try self.makePlace(temp_lid, &.{});
         try self.markStorageInit(temp_lid, tok);
         try self.emitZeroPadIfRequired(temp_place, node.type_id, tok);
@@ -5123,14 +5187,14 @@ const MirLowerer = struct {
                 rev_idx -= 1;
                 const shadow = remap_shadows.items[rev_idx];
                 if (shadow.prev_local) |prev_local| {
-                    self.hir_local_remap.putAssumeCapacity(shadow.hir_slot, prev_local);
+                    self.hir_local_remap.putAssumeCapacity(shadow.key, prev_local);
                 } else {
-                    _ = self.hir_local_remap.remove(shadow.hir_slot);
+                    _ = self.hir_local_remap.remove(shadow.key);
                 }
                 if (shadow.prev_place) |prev_place| {
-                    self.hir_place_remap.putAssumeCapacity(shadow.hir_slot, prev_place);
+                    self.hir_place_remap.putAssumeCapacity(shadow.key, prev_place);
                 } else {
-                    _ = self.hir_place_remap.remove(shadow.hir_slot);
+                    _ = self.hir_place_remap.remove(shadow.key);
                 }
             }
             remap_shadows.deinit(self.allocator);
@@ -5158,15 +5222,39 @@ const MirLowerer = struct {
                 );
             }
         }
+        const fn_elem_ret_ty: TypeId = blk_sub_ret: {
+            if (!fn_meta.ret_ty.isError()) {
+                const ret_node = self.pool.getNode(fn_meta.ret_ty);
+                if (ret_node.tag == .ref_ty or ret_node.tag == .mut_ref_ty) {
+                    const inner_ty = TypeId.fromInt(ret_node.lhs);
+                    const inner_tag = self.pool.getTag(inner_ty);
+                    if (inner_tag != .slice_ty and inner_tag != .soa_slice_ty) {
+                        break :blk_sub_ret inner_ty;
+                    }
+                }
+            }
+            break :blk_sub_ret fn_meta.ret_ty;
+        };
         try unifySubscriptSpliceTypes(
             self.allocator,
             self.pool,
-            fn_meta.ret_ty,
+            fn_elem_ret_ty,
             call_node.type_id,
             &sub_subst,
             0,
         );
 
+        const PendingSubscriptParam = struct {
+            param_hir_slot: u32,
+            bound: union(enum) {
+                place: PlaceId,
+                local: LocalId,
+            },
+        };
+        var pending_params: std.ArrayListUnmanaged(PendingSubscriptParam) = .empty;
+        defer pending_params.deinit(self.allocator);
+
+        // Evaluate all caller arguments in `saved_hir_store` before installing `sub_store` parameter remaps:
         for (0..bind_count) |arg_i| {
             const param_hir_slot = fn_meta.param_local_start + @as(u32, @intCast(arg_i));
             const param_decl = sub_store.locals.items[param_hir_slot];
@@ -5194,14 +5282,10 @@ const MirLowerer = struct {
                     try self.lowerMutPlace(arg_hir)
                 else
                     try self.lowerPlace(arg_hir);
-                try bound_hir_slots.append(self.allocator, param_hir_slot);
-                try remap_shadows.append(self.allocator, .{
-                    .hir_slot = param_hir_slot,
-                    .prev_local = self.hir_local_remap.get(param_hir_slot),
-                    .prev_place = self.hir_place_remap.get(param_hir_slot),
+                try pending_params.append(self.allocator, .{
+                    .param_hir_slot = param_hir_slot,
+                    .bound = .{ .place = arg_place },
                 });
-                _ = self.hir_local_remap.remove(param_hir_slot);
-                try self.hir_place_remap.put(self.allocator, param_hir_slot, arg_place);
                 const unwrapped_param_ty = self.pool.unwrapUnderlyingType(spec_param_ty);
                 if (arg_mode == .let_mode and
                     (unwrapped_param_ty.isError() or self.pool.getNode(unwrapped_param_ty).tag != .mut_ref_ty))
@@ -5212,14 +5296,10 @@ const MirLowerer = struct {
                 const arg_val = try self.lowerRValue(arg_hir);
                 const is_place_needed = !self.isSsaScalarEligibleType(spec_param_ty) or param_decl.is_mut;
                 const param_lid = try self.allocTempLocal(spec_param_ty, tok, is_place_needed, false);
-                try bound_hir_slots.append(self.allocator, param_hir_slot);
-                try remap_shadows.append(self.allocator, .{
-                    .hir_slot = param_hir_slot,
-                    .prev_local = self.hir_local_remap.get(param_hir_slot),
-                    .prev_place = self.hir_place_remap.get(param_hir_slot),
+                try pending_params.append(self.allocator, .{
+                    .param_hir_slot = param_hir_slot,
+                    .bound = .{ .local = param_lid },
                 });
-                _ = self.hir_place_remap.remove(param_hir_slot);
-                try self.hir_local_remap.put(self.allocator, param_hir_slot, param_lid);
                 if (is_place_needed) {
                     const param_place = try self.makePlace(param_lid, &.{});
                     try self.markStorageInit(param_lid, tok);
@@ -5235,12 +5315,25 @@ const MirLowerer = struct {
                 }
             }
         }
-        if (self.active_expr_borrows.items.len > pre_args_borrow_len) {
-            try result.arg_ghost_tokens.appendSlice(
-                self.allocator,
-                self.active_expr_borrows.items[pre_args_borrow_len..],
-            );
-            self.active_expr_borrows.items.len = pre_args_borrow_len;
+
+        for (pending_params.items) |pending| {
+            const param_key: HirStoreSlotKey = .{ .store = sub_store, .hir_slot = pending.param_hir_slot };
+            try bound_hir_slots.append(self.allocator, pending.param_hir_slot);
+            try remap_shadows.append(self.allocator, .{
+                .key = param_key,
+                .prev_local = self.hir_local_remap.get(param_key),
+                .prev_place = self.hir_place_remap.get(param_key),
+            });
+            switch (pending.bound) {
+                .place => |arg_place| {
+                    _ = self.hir_local_remap.remove(param_key);
+                    try self.hir_place_remap.put(self.allocator, param_key, arg_place);
+                },
+                .local => |param_lid| {
+                    _ = self.hir_place_remap.remove(param_key);
+                    try self.hir_local_remap.put(self.allocator, param_key, param_lid);
+                },
+            }
         }
 
         const saved_hir_store = self.hir_store;
@@ -5273,14 +5366,15 @@ const MirLowerer = struct {
                 !self.isSsaScalarEligibleType(spec_local_ty) or local_meta.is_mut,
                 false,
             );
+            const local_key: HirStoreSlotKey = .{ .store = sub_store, .hir_slot = slot };
             try bound_hir_slots.append(self.allocator, slot);
             try remap_shadows.append(self.allocator, .{
-                .hir_slot = slot,
-                .prev_local = self.hir_local_remap.get(slot),
-                .prev_place = self.hir_place_remap.get(slot),
+                .key = local_key,
+                .prev_local = self.hir_local_remap.get(local_key),
+                .prev_place = self.hir_place_remap.get(local_key),
             });
-            _ = self.hir_place_remap.remove(slot);
-            try self.hir_local_remap.put(self.allocator, slot, fresh_lid);
+            _ = self.hir_place_remap.remove(local_key);
+            try self.hir_local_remap.put(self.allocator, local_key, fresh_lid);
         }
 
         // [3] Walk `fn_meta.body_hir` up to `hir_yield`, lower yielded place, and capture trailing + `defer` stmts (`Fix-06B`):
@@ -5438,30 +5532,44 @@ const MirLowerer = struct {
             break :blk try self.makePlace(fallback_lid, &.{});
         };
 
+        const is_post_yield_live = !self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb);
+        if (!is_post_yield_live) {
+            self.active_expr_borrows.items.len = pre_args_borrow_len;
+        } else if (self.active_expr_borrows.items.len > pre_args_borrow_len) {
+            try result.arg_ghost_tokens.appendSlice(
+                self.allocator,
+                self.active_expr_borrows.items[pre_args_borrow_len..],
+            );
+            self.active_expr_borrows.items.len = pre_args_borrow_len;
+        }
+
         const yielded_base = self.body.places.items[result.place_id.asInt()].base;
-        for (let_place_args.items) |let_place| {
-            if (access_mode == .let_mode or
-                self.body.places.items[let_place.asInt()].base != yielded_base)
-            {
-                const arg_tok = try self.emitGhostOpen(
-                    .ghost_access_let,
-                    let_place,
-                    .scoped_projection,
-                    tok,
-                );
-                try result.arg_ghost_tokens.append(self.allocator, arg_tok);
+        if (is_post_yield_live) {
+            for (let_place_args.items) |let_place| {
+                if (access_mode == .let_mode or
+                    self.body.places.items[let_place.asInt()].base != yielded_base)
+                {
+                    const arg_tok = try self.emitGhostOpen(
+                        .ghost_access_let,
+                        let_place,
+                        .scoped_projection,
+                        tok,
+                    );
+                    try result.arg_ghost_tokens.append(self.allocator, arg_tok);
+                }
             }
         }
 
         if (result.post_yield_stmts.items.len > 0) {
             for (bound_hir_slots.items) |b_slot| {
-                if (self.hir_local_remap.get(b_slot)) |mapped_lid| {
+                const bound_key: HirStoreSlotKey = .{ .store = sub_store, .hir_slot = b_slot };
+                if (self.hir_local_remap.get(bound_key)) |mapped_lid| {
                     try result.local_bindings.append(self.allocator, .{
                         .hir_slot = b_slot,
                         .local_id = mapped_lid,
                     });
                 }
-                if (self.hir_place_remap.get(b_slot)) |mapped_pid| {
+                if (self.hir_place_remap.get(bound_key)) |mapped_pid| {
                     try result.place_bindings.append(self.allocator, .{
                         .hir_slot = b_slot,
                         .place_id = mapped_pid,
@@ -5470,7 +5578,7 @@ const MirLowerer = struct {
             }
         }
 
-        if (is_emitting_yield_ghost) {
+        if (is_emitting_yield_ghost and is_post_yield_live) {
             const ghost_op: MirOp = switch (access_mode) {
                 .inout_mode => .ghost_access_inout,
                 .set_mode => .ghost_access_set,
@@ -5492,7 +5600,7 @@ const MirLowerer = struct {
                 type_system.classifyOwnershipTier(self.pool, self.sym_table, call_node.type_id) != .copy_tier;
             const is_self_vacated = if (fn_meta.param_len > 0) blk: {
                 const self_hir_slot = fn_meta.param_local_start;
-                if (self.hir_place_remap.get(self_hir_slot)) |self_place| {
+                if (self.hir_place_remap.get(.{ .store = sub_store, .hir_slot = self_hir_slot })) |self_place| {
                     break :blk self.body.places.items[self_place.asInt()].base != yielded_base;
                 }
                 break :blk false;
@@ -5682,7 +5790,7 @@ const MirLowerer = struct {
                     }, tok);
                     const arr_slot = try self.allocTempLocal(arr_ty, tok, true, false);
                     var arr_flags = self.body.locals.items[arr_slot.asInt()].flags();
-                    arr_flags.is_static_const_backing = true;
+                    arr_flags.is_static_const_backing = !self.pool.hasInteriorMut(arr_ty, self.sym_table);
                     self.body.locals.items[arr_slot.asInt()].setFlags(arr_flags);
                     const arr_place = try self.makePlace(arr_slot, &.{});
                     try self.markStorageInit(arr_slot, tok);
@@ -6074,7 +6182,7 @@ const MirLowerer = struct {
         const node = self.hir_store.getNode(expr_hir);
         switch (node.tag) {
             .hir_var_ref => {
-                if (self.hir_place_remap.get(node.data.lhs)) |aliased| {
+                if (self.lookupPlaceRemap(node.data.lhs)) |aliased| {
                     return self.loadPlaceValue(aliased, node.type_id, node.origin_token, false);
                 }
                 const lid = self.mapHirLocal(node.data.lhs);
@@ -6359,7 +6467,7 @@ const MirLowerer = struct {
                 return self.emitUnitVal(tok);
             },
             .hir_var_ref => {
-                if (self.hir_place_remap.get(node.data.lhs)) |aliased| {
+                if (self.lookupPlaceRemap(node.data.lhs)) |aliased| {
                     return self.loadPlaceValue(aliased, node.type_id, tok, !self.is_lowering_match_guard);
                 }
                 const lid = self.mapHirLocal(node.data.lhs);
@@ -6384,6 +6492,12 @@ const MirLowerer = struct {
             },
             .hir_local_decl => {
                 const lid = self.mapHirLocal(node.data.lhs);
+                if (!lid.isNone() and !tok.isNone() and
+                    lid.asInt() < self.body.locals.items.len and
+                    self.body.locals.items[lid.asInt()].origin_token.isNone())
+                {
+                    self.body.locals.items[lid.asInt()].origin_token = tok;
+                }
                 const decl_depth = self.resolveLocalDeclScopeDepth(node.data.lhs);
                 if (!lid.isNone() and lid.asInt() < self.body.local_scope_depths.items.len) {
                     self.body.local_scope_depths.items[lid.asInt()] =
@@ -6425,7 +6539,7 @@ const MirLowerer = struct {
                 const rhs_hir = HirIndex.fromInt(node.data.rhs);
                 const lhs_node = self.hir_store.getNode(lhs_hir);
 
-                if (lhs_node.tag == .hir_var_ref and !self.hir_place_remap.contains(lhs_node.data.lhs)) {
+                if (lhs_node.tag == .hir_var_ref and !self.hasPlaceRemap(lhs_node.data.lhs)) {
                     const lid = self.mapHirLocal(lhs_node.data.lhs);
                     if (!lid.isNone() and !self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                         const rhs_val = try self.lowerRValue(rhs_hir);
@@ -6707,7 +6821,7 @@ const MirLowerer = struct {
                 const new_val_hir = HirIndex.fromInt(self.hir_store.extra_data.items[node.data.rhs + 1]);
                 const lhs_node = self.hir_store.getNode(lhs_hir);
 
-                if (lhs_node.tag == .hir_var_ref and !self.hir_place_remap.contains(lhs_node.data.lhs)) {
+                if (lhs_node.tag == .hir_var_ref and !self.hasPlaceRemap(lhs_node.data.lhs)) {
                     const lid = self.mapHirLocal(lhs_node.data.lhs);
                     if (!lid.isNone() and !self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                         const old_backing = try self.ssa.readVariable(lid.asInt(), self.cur_bb);
@@ -7275,7 +7389,7 @@ const MirLowerer = struct {
                         if (!lid.isNone() and self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                             const place = try self.makePlace(lid, &.{});
                             const loaded_val = try self.loadPlaceValue(place, inner_node.type_id, tok, false);
-                            const is_mut_borrow_carrier = self.isDirectMutSliceRef(inner_node.type_id);
+                            const is_mut_borrow_carrier = self.isSafeMutRefType(inner_node.type_id);
                             try pending_call_borrows.append(self.allocator, .{
                                 .op = if (is_mut_borrow_carrier) .ghost_access_inout else .ghost_access_let,
                                 .place_id = place,
@@ -7744,6 +7858,7 @@ const MirLowerer = struct {
                 .dyn_coerce,
                 .dyn_call,
                 .comptime_str_builder_op,
+                .int_arith_overflow,
                 => blk_std01_int: {
                     const mir_kind: MirIntrinsicKind = switch (internal_kind) {
                         .scalar_clz => .scalar_clz,
@@ -7776,6 +7891,7 @@ const MirLowerer = struct {
                         .dyn_coerce => .dyn_coerce,
                         .dyn_call => .dyn_call,
                         .comptime_str_builder_op => .comptime_str_builder_op,
+                        .int_arith_overflow => .int_arith_overflow,
                         else => unreachable,
                     };
                     break :blk_std01_int self.ssa.emitInst(self.cur_bb, .{
@@ -8007,6 +8123,12 @@ const MirLowerer = struct {
             .atomic_rmw_add,
             .atomic_rmw_sub,
             .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_nand,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_rmw_min,
+            .atomic_rmw_max,
             .atomic_cmpxchg,
             .atomic_fence,
             .poll_reload,
@@ -8018,6 +8140,12 @@ const MirLowerer = struct {
                     .atomic_rmw_add => .atomic_rmw_add,
                     .atomic_rmw_sub => .atomic_rmw_sub,
                     .atomic_rmw_xchg => .atomic_rmw_xchg,
+                    .atomic_rmw_and => .atomic_rmw_and,
+                    .atomic_rmw_nand => .atomic_rmw_nand,
+                    .atomic_rmw_or => .atomic_rmw_or,
+                    .atomic_rmw_xor => .atomic_rmw_xor,
+                    .atomic_rmw_min => .atomic_rmw_min,
+                    .atomic_rmw_max => .atomic_rmw_max,
                     .atomic_cmpxchg => .atomic_cmpxchg,
                     .atomic_fence => .atomic_fence,
                     .poll_reload => .poll_reload,
@@ -8568,14 +8696,39 @@ const MirLowerer = struct {
                         );
                         try cap_vals.append(self.allocator, deref_val.asInt());
                     } else if (self.body.locals.items[lid.asInt()].flags().is_address_taken) {
-                        const place = try self.makePlace(lid, &.{});
-                        const val = try self.loadPlaceValue(
-                            place,
-                            self.body.locals.items[lid.asInt()].type_id,
-                            tok,
-                            fn_meta.is_move_closure,
-                        );
-                        try cap_vals.append(self.allocator, val.asInt());
+                        const outer_decl_ty = self.body.locals.items[lid.asInt()].type_id;
+                        if (!fn_meta.is_move_closure and self.isSafeMutRefType(outer_decl_ty)) {
+                            const inner_cap_ty = if (inner_hir_local < self.hir_store.locals.items.len)
+                                self.hir_store.locals.items[inner_hir_local].type_id
+                            else
+                                outer_decl_ty;
+                            const is_inner_mut_ref = self.pool.getNode(
+                                self.pool.unwrapUnderlyingType(inner_cap_ty),
+                            ).tag == .mut_ref_ty;
+                            const deref_place = try self.makePlace(
+                                lid,
+                                &[1]MirProjection{.{ .kind = .deref, .payload = 0 }},
+                            );
+                            const reborrowed_val = try self.ssa.emitInst(self.cur_bb, .{
+                                .op = .place_addr,
+                                .flags = .{ .is_synthetic = true },
+                                .type_id = inner_cap_ty,
+                                .operands = .{
+                                    .lhs = deref_place.asInt(),
+                                    .rhs = @intFromBool(is_inner_mut_ref),
+                                },
+                            }, tok);
+                            try cap_vals.append(self.allocator, reborrowed_val.asInt());
+                        } else {
+                            const place = try self.makePlace(lid, &.{});
+                            const val = try self.loadPlaceValue(
+                                place,
+                                outer_decl_ty,
+                                tok,
+                                fn_meta.is_move_closure,
+                            );
+                            try cap_vals.append(self.allocator, val.asInt());
+                        }
                     } else {
                         const val = try self.ssa.readVariable(lid.asInt(), self.cur_bb);
                         try cap_vals.append(self.allocator, val.asInt());
@@ -11027,17 +11180,12 @@ const MirLowerer = struct {
         }
     }
 
-    /// Returns `true` if `raw_ty` unwraps directly to `&mut [T]` or `&mut @soa [T]`.
-    fn isDirectMutSliceRef(self: *const MirLowerer, raw_ty: TypeId) bool {
+    /// Returns `true` if `raw_ty` unwraps to a safe `&mut T` reference (excluding `&out T`, `SW-051`).
+    fn isSafeMutRefType(self: *const MirLowerer, raw_ty: TypeId) bool {
         if (raw_ty.isError() or raw_ty.isPrimitiveOrSentinel()) return false;
         const unwrapped = self.pool.unwrapUnderlyingType(raw_ty);
         if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return false;
-        const node = self.pool.getNode(unwrapped);
-        if (node.tag != .mut_ref_ty) return false;
-        const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
-        if (pointee.isError() or pointee.isPrimitiveOrSentinel()) return false;
-        const p_tag = self.pool.getNode(pointee).tag;
-        return p_tag == .slice_ty or p_tag == .soa_slice_ty;
+        return self.pool.getNode(unwrapped).tag == .mut_ref_ty and !self.pool.isOutRef(unwrapped);
     }
 
     /// Returns `true` when `specs` contains at least two overlapping pattern borrows where at least one is `&mut`.
@@ -11770,18 +11918,19 @@ const MirLowerer = struct {
                 );
                 try self.active_expr_borrows.append(self.allocator, g_tok);
             }
-            const GuardRemapUndo = struct { hir_slot: u32, prev_place: ?PlaceId };
+            const GuardRemapUndo = struct { key: HirStoreSlotKey, prev_place: ?PlaceId };
             var guard_remap_undos: std.ArrayListUnmanaged(GuardRemapUndo) = .empty;
             defer guard_remap_undos.deinit(self.allocator);
             for (matched_row.bindings) |binding| {
                 if (!binding.is_ref and !binding.is_subslice and !binding.val_ty.isError() and
                     !self.pool.getFlags(binding.val_ty).is_copy)
                 {
+                    const slot_key = self.currentStoreSlotKey(binding.hir_local_id);
                     try guard_remap_undos.append(self.allocator, .{
-                        .hir_slot = binding.hir_local_id,
-                        .prev_place = self.hir_place_remap.get(binding.hir_local_id),
+                        .key = slot_key,
+                        .prev_place = self.hir_place_remap.get(slot_key),
                     });
-                    try self.hir_place_remap.put(self.allocator, binding.hir_local_id, binding.place_id);
+                    try self.hir_place_remap.put(self.allocator, slot_key, binding.place_id);
                 }
             }
             try self.emitPatternBindings(matched_row.bindings, false, true, arm.origin_token);
@@ -11827,9 +11976,9 @@ const MirLowerer = struct {
                             undo_i -= 1;
                             const undo_item = guard_remap_undos.items[undo_i];
                             if (undo_item.prev_place) |prev_pl| {
-                                self.hir_place_remap.putAssumeCapacity(undo_item.hir_slot, prev_pl);
+                                self.hir_place_remap.putAssumeCapacity(undo_item.key, prev_pl);
                             } else {
-                                _ = self.hir_place_remap.remove(undo_item.hir_slot);
+                                _ = self.hir_place_remap.remove(undo_item.key);
                             }
                         }
                     }
@@ -11879,9 +12028,9 @@ const MirLowerer = struct {
                             undo_i -= 1;
                             const undo_item = guard_remap_undos.items[undo_i];
                             if (undo_item.prev_place) |prev_pl| {
-                                self.hir_place_remap.putAssumeCapacity(undo_item.hir_slot, prev_pl);
+                                self.hir_place_remap.putAssumeCapacity(undo_item.key, prev_pl);
                             } else {
-                                _ = self.hir_place_remap.remove(undo_item.hir_slot);
+                                _ = self.hir_place_remap.remove(undo_item.key);
                             }
                         }
                     }
@@ -13522,6 +13671,8 @@ const MirLowerer = struct {
                         .is_synthetic_temp = h_loc.is_temp,
                         .is_address_taken = is_ret or (is_arg and (h_loc.mode == .inout_mode or h_loc.mode == .set_mode)),
                         .is_return_slot = is_ret,
+                        .is_static_const_backing = !is_ret and !is_arg and h_loc.is_static_const_backing and
+                            !self.pool.hasInteriorMut(mir_ty, self.sym_table),
                     },
                 ),
             );
@@ -13548,7 +13699,11 @@ const MirLowerer = struct {
             try self.local_var_types.append(self.allocator, fallback_ty);
         }
         if (is_recording_remap) {
-            try self.hir_local_remap.put(self.allocator, hir_slot, LocalId.fromInt(mir_slot));
+            try self.hir_local_remap.put(
+                self.allocator,
+                self.currentStoreSlotKey(hir_slot),
+                LocalId.fromInt(mir_slot),
+            );
         }
     }
 
@@ -13609,7 +13764,7 @@ const MirLowerer = struct {
             }
             for (1..self.root_local_len) |offset| {
                 const hir_slot = self.base_hir_local + @as(u32, @intCast(offset));
-                if (self.hir_local_remap.contains(hir_slot)) continue;
+                if (self.hir_local_remap.contains(self.currentStoreSlotKey(hir_slot))) continue;
                 try self.appendHirSlotAsMirLocal(hir_slot, false, false, .unit_ty, true);
             }
         } else {
@@ -16987,17 +17142,17 @@ test "test_mir_subscript_yield_splice_zero_yield_and_soa_bitfield_parity" {
         \\    pub y: f32,
         \\}
         \\pub bit_field Flags : u8 {
-        \\    pub active: bool | 1,
-        \\    pub level: u8 | 3,
-        \\    pub reserved: u8 | 4,
+        \\    pub active: bool,
+        \\    pub level: u8[3],
+        \\    pub reserved: u8[4],
         \\}
         \\pub struct SlotArr {
         \\    pub arr: [i32; 4],
         \\}
         \\impl SlotArr {
-        \\    pub subscript(idx: usize): i32 {
-        \\        let { yield self.arr[idx]; }
-        \\        inout { yield &mut self.arr[idx]; }
+        \\    pub subscript(idx: usize): &i32 {
+        \\        & { yield &self.arr[idx]; }
+        \\        &mut { yield &mut self.arr[idx]; }
         \\    }
         \\}
         \\pub fn mutate_via_subscript(): i32 {
@@ -17605,7 +17760,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\pub struct GuardedRes {
         \\    pub tag: i32,
         \\}
-        \\type TxnResult = distinct (i32!i32);
+        \\type TxnResult = i32!i32;
         \\pub fn fallible_step(ok_flag: bool): i32!i32 {
         \\    if ok_flag { return .Ok(5); }
         \\    return .Err(1);
@@ -17614,13 +17769,13 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    pub arr: [i32; 2],
         \\}
         \\impl TrackedArr {
-        \\    pub subscript(post_log: &mut i32, idx: usize): i32 {
-        \\        let {
+        \\    pub subscript(post_log: &mut i32, idx: usize): &i32 {
+        \\        & {
         \\            post_log.* = 10;
-        \\            yield self.arr[idx];
+        \\            yield &self.arr[idx];
         \\            post_log.* = post_log.* + self.arr[idx];
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            post_log.* = 10;
         \\            yield &mut self.arr[idx];
         \\            post_log.* = post_log.* + self.arr[idx];
@@ -17637,7 +17792,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    }
         \\    let outer_owned = GuardedRes { tag: 2 };
         \\    let v_b: i32 = fallible_step(flag_b)?;
-        \\    return (.Ok(v_b + outer_owned.tag + err_count)) as TxnResult;
+        \\    return .Ok(v_b + outer_owned.tag + err_count);
         \\}
         \\pub fn wide_ranges(s_val: i128, u_val: u128): i32 {
         \\    let s_cls: i32 = match s_val {
@@ -17662,7 +17817,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    return read_back + log_val;
         \\}
         \\pub fn unit_block_default() {
-        \\    let unit_v: () = {};
+        \\    let unit_v: unit = {};
         \\    return unit_v;
         \\}
     ;
@@ -17724,13 +17879,13 @@ test "test_phase6_mir_intrinsics_vacated_windows_and_subscript_defer" {
         \\    pub items: [NonCopyBox; 2],
         \\}
         \\impl BoxArr {
-        \\    pub subscript(log_slot: &mut i32, idx: usize): NonCopyBox {
-        \\        let {
+        \\    pub subscript(log_slot: &mut i32, idx: usize): &NonCopyBox {
+        \\        & {
         \\            defer { log_slot.* = log_slot.* + 100; }
-        \\            yield self.items[idx];
+        \\            yield &self.items[idx];
         \\            log_slot.* = log_slot.* + 1;
         \\        }
-        \\        inout {
+        \\        &mut {
         \\            defer { log_slot.* = log_slot.* + 100; }
         \\            yield &mut self.items[idx];
         \\            log_slot.* = log_slot.* + 1;
@@ -17788,12 +17943,12 @@ test "test_phase76_stage4_mir_cross_store_subscript_and_nested_fsm_continue" {
             \\    pub slots: [i64; 2],
             \\}
             \\impl CounterPair {
-            \\    pub subscript(post_hits: &mut i64, idx: usize): i64 {
-            \\        let {
-            \\            yield self.slots[idx];
+            \\    pub subscript(post_hits: &mut i64, idx: usize): &i64 {
+            \\        & {
+            \\            yield &self.slots[idx];
             \\            post_hits.* = post_hits.* + 10;
             \\        }
-            \\        inout {
+            \\        &mut {
             \\            yield &mut self.slots[idx];
             \\            post_hits.* = post_hits.* + 100;
             \\        }
@@ -17976,4 +18131,149 @@ test "test_dr24_mir_inline_cond_if_ref_borrow_lifetime_soundness" {
         error.V4GhostExclusivityConflict,
         lowerSourceToMir(alloc, FileId.fromInt(93), invalid_mutation_src, TargetLayout.NATIVE_64, .{}),
     );
+}
+
+test "test_mir_cross_store_subscript_colliding_hir_local_slot_regression" {
+    const alloc = std.testing.allocator;
+    const mir_vm = @import("mir_vm.zig");
+
+    // Reproduces cross-`HirStore` `subscript` `param_local_start` collision with caller `HirStore` local slots:
+    // `sub_only_store` compacts `CounterVec.subscript` `&mut` arm parameters down to slot `1` (`self: &mut CounterVec`)
+    // and slot `2` (`idx: usize`), colliding directly with `caller_only_store`'s `run_colliding_subscript` local slot `1`
+    // (`idx: usize`) evaluated in argument position `1` (`vec[idx].left -%= delta;`).
+    const src =
+        \\pub struct PairItem {
+        \\    pub left: u32,
+        \\    pub right: u32,
+        \\}
+        \\pub struct CounterVec {
+        \\    pub items: [PairItem; 3],
+        \\}
+        \\impl CounterVec {
+        \\    pub subscript(idx: usize, /): PairItem {
+        \\        & {
+        \\            yield self.items[idx];
+        \\        }
+        \\        &mut {
+        \\            yield &mut self.items[idx];
+        \\        }
+        \\    }
+        \\}
+        \\pub fn run_colliding_subscript(idx: usize, delta: u32, /): u32 {
+        \\    var work = CounterVec {
+        \\        items: [
+        \\            PairItem { left: 10_u32, right: 20_u32 },
+        \\            PairItem { left: 30_u32, right: 40_u32 },
+        \\            PairItem { left: 50_u32, right: 60_u32 },
+        \\        ],
+        \\    };
+        \\    work[idx -% 1_usize].right -%= delta;
+        \\    work[idx].left -%= delta;
+        \\    work[idx].right +%= delta;
+        \\    return work[0_usize].right +% work[1_usize].left *% 100_u32 +% work[1_usize].right *% 10_000_u32;
+        \\}
+    ;
+    var full_hir = try hir.lowerSourceToHir(alloc, src, TargetLayout.NATIVE_64);
+    defer full_hir.deinit();
+    try std.testing.expect(!full_hir.diagnostics.hasErrors());
+
+    // Build `caller_only_store` relocating `run_colliding_subscript` locals to start at HIR slot `0`
+    // (`idx` -> slot `1`, `delta` -> slot `2`), and `sub_only_store` relocating `CounterVec.subscript`
+    // `&mut` arm locals to ALSO start at HIR slot `0` (`self: &mut CounterVec` -> slot `1`, `idx` -> slot `2`):
+    const remapSingleFnStore = struct {
+        fn build(
+            gpa: std.mem.Allocator,
+            orig: *const HirStore,
+            keep_subscripts: bool,
+        ) !HirStore {
+            var out = HirStore.init(gpa, if (keep_subscripts) FileId.fromInt(201) else FileId.fromInt(200));
+            errdefer out.deinit();
+            out.target_layout = orig.target_layout;
+            for (0..orig.nodes.len) |ni| {
+                _ = try out.appendNode(orig.nodes.get(ni), .none);
+            }
+            try out.extra_data.appendSlice(gpa, orig.extra_data.items);
+            try out.const_pool.appendSlice(gpa, orig.const_pool.items);
+            try out.patterns.appendSlice(gpa, orig.patterns.items);
+            try out.match_arms.appendSlice(gpa, orig.match_arms.items);
+
+            var slot_map = try gpa.alloc(u32, orig.locals.items.len);
+            defer gpa.free(slot_map);
+            @memset(slot_map, std.math.maxInt(u32));
+
+            for (orig.functions.items) |fn_meta| {
+                if (fn_meta.is_subscript != keep_subscripts) continue;
+                var remapped_meta = fn_meta;
+                const new_base: u32 = @intCast(out.locals.items.len);
+                const old_base = fn_meta.return_local_id;
+                for (0..fn_meta.total_local_len) |off| {
+                    const old_slot = old_base + @as(u32, @intCast(off));
+                    slot_map[old_slot] = new_base + @as(u32, @intCast(off));
+                    try out.locals.append(gpa, orig.locals.items[old_slot]);
+                }
+                remapped_meta.return_local_id = new_base;
+                remapped_meta.param_local_start = new_base + (fn_meta.param_local_start - old_base);
+                try out.functions.append(gpa, remapped_meta);
+            }
+
+            for (0..out.nodes.len) |ni| {
+                var nd = out.nodes.get(ni);
+                if (nd.tag == .hir_var_ref or nd.tag == .hir_local_decl) {
+                    if (nd.data.lhs < slot_map.len and slot_map[nd.data.lhs] != std.math.maxInt(u32)) {
+                        nd.data.lhs = slot_map[nd.data.lhs];
+                        out.nodes.set(ni, nd);
+                    }
+                }
+            }
+            return out;
+        }
+    }.build;
+
+    var caller_store = try remapSingleFnStore(alloc, &full_hir.hir_store, false);
+    defer caller_store.deinit();
+    var sub_store = try remapSingleFnStore(alloc, &full_hir.hir_store, true);
+    defer sub_store.deinit();
+
+    // Assert the exact colliding precondition: both `caller_store.functions[0]` and `sub_store.functions[0]`
+    // have `param_local_start == 1`:
+    try std.testing.expectEqual(@as(u32, 1), caller_store.functions.items[0].param_local_start);
+    try std.testing.expectEqual(@as(u32, 1), sub_store.functions.items[0].param_local_start);
+
+    const ext_stores = [1]*const HirStore{&sub_store};
+    var mir_sink = DiagnosticSink.init(alloc);
+    defer mir_sink.deinit();
+    var spliced_mod = try lowerHirToMirWithSubscripts(
+        alloc,
+        &caller_store,
+        &ext_stores,
+        &full_hir.pool,
+        &full_hir.sym_table,
+        &full_hir.interner,
+        &mir_sink,
+    );
+    defer spliced_mod.deinit();
+    try std.testing.expect(!mir_sink.hasErrors());
+
+    var rodata_pool = mir_vm.RodataPool.init(alloc);
+    defer rodata_pool.deinit();
+    var vm = try mir_vm.MirVm.init(
+        alloc,
+        &full_hir.interner,
+        &full_hir.pool,
+        &full_hir.sym_table,
+        &rodata_pool,
+        null,
+        null,
+        .{},
+    );
+    defer vm.deinit();
+    const run_body = spliced_mod.findBodyByName(&full_hir.interner, "run_colliding_subscript").?;
+    _ = try vm.registerBody(run_body, .none);
+    const args = [2]mir_vm.RegSlot{
+        .{ .scalar_u64 = 1 },
+        .{ .scalar_u64 = 3 },
+    };
+    const vm_out = try vm.evalBody(run_body, &args);
+    // `work[0].right == 17`, `work[1].left == 27`, `work[1].right == 43` -> `17 + 2700 + 430000 == 432717`:
+    try std.testing.expectEqual(@as(u64, 432_717), vm_out.slot.scalar_u64);
 }

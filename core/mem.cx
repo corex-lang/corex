@@ -1,8 +1,8 @@
-/# Memory Layout Queries, Safe Slot Operations, and Cache-Line Padding (`core.mem`)
+/# Memory Layout Queries, Interior-Mutable Cells, and Safe Slot Operations (`core.mem`)
 /#
 /# Wraps CoreX's compile-time type layout intrinsics (`@size_of`, `@align_of`, `@default_init`),
-/# zero-unsafe MVS slot operations (`swap`, `init_slot`, `copy_nonoverlapping`), and `@cache_aligned`
-/# `CachePadded[T]` containers (`64B` on `x86_64` / `aarch64-linux`, `128B` on `aarch64-macos`).
+/# `@interior_mutable` `UnsafeCell[T]`, explicit `drop[T]`, zero-unsafe MVS slot operations
+/# (`swap`, `init_slot`, `copy_nonoverlapping`), and `@cache_aligned` `CachePadded[T]` containers.
 /#
 /# Alignment helpers use bitwise complement `~mask` and wrapping arithmetic so power-of-two rounding
 /# is branch-minimal and `@no_panic`-verified (`DR-22` §4.2).
@@ -15,7 +15,45 @@ pub struct CachePadded[T] {
     pub value: T,
 }
 
+/| Zero-overhead interior-mutability primitive suppressing `readonly` and `noalias` assumptions behind shared borrows.
+@repr(transparent) @interior_mutable
+pub struct UnsafeCell[T] {
+    /| Backing payload mutated only through synchronized `unsafe` raw-pointer protocols.
+    value: T,
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
+impl[T] UnsafeCell[T] {
+    /| Wraps `value` in an interior-mutable cell with identical memory layout.
+    @no_alloc @no_panic @must_use
+    pub fn new(value: own T, /): UnsafeCell[T] => UnsafeCell[T] { value: own value };
+
+    /| Returns a mutable raw pointer to the backing payload behind a shared borrow.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    pub fn get(&self): *mut T => unsafe {
+        (&raw self.value).cast_mut()
+    };
+
+    /| Borrows the backing payload mutably when holding an exclusive reference to the cell.
+    @no_alloc @no_panic @must_use
+    pub fn get_mut(&mut self): &mut T => &mut self.value;
+
+    /| Unwraps the cell by value and returns the inner payload without synchronization overhead.
+    @no_alloc @no_panic @must_use
+    pub fn into_inner(own self): T {
+        let UnsafeCell { value } = self;
+        return own value;
+    }
+
+    /| Projects a mutable raw pointer to the backing payload from a raw cell pointer without creating a reference.
+    /|
+    /| : cell_ptr: Raw pointer to an allocated cell.
+    /| => Mutable raw pointer to the cell's backing payload.
+    /| unsafe: `cell_ptr` must be valid for raw address projection of the backing payload.
+    @no_alloc @no_panic @must_use
+    pub unsafe fn raw_get(cell_ptr: *UnsafeCell[T], /): *mut T => cell_ptr.cast_mut[T]();
+}
+
 /| Returns the byte stride (`sizeof(T)`) of `T` on the active compilation target.
 @no_alloc @no_panic
 pub fn size_of_type[T](): usize {
@@ -63,6 +101,15 @@ pub fn align_up(byte_offset: usize, alignment: usize, /): usize {
 @inline @no_alloc @no_panic
 pub fn align_up_usize(byte_offset: usize, alignment: usize, /): usize {
     return align_up(byte_offset, alignment);
+}
+
+/| Transfers ownership of `value` and runs its destructor immediately before returning.
+/|
+/| : value: Owned `Copy` or `AutoDrop` value to dispose of at this point in scope.
+pub fn drop[T](value: own T, /) {
+    var slot: T = own value;
+    @drop_in_place(&mut slot);
+    @forget(own slot);
 }
 
 /| Exchanges the values in `left_slot` and `right_slot` via safe MVS parallel assignment (`SE-15`).

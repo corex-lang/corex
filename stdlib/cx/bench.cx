@@ -921,7 +921,7 @@ fn build_baseline_file_path(dir: str, name: str, path_buf: &mut [u8; 512], /): s
     var fba = FixedBuffer.init(&mut stack_mem);
     var out_len = 0_usize;
     with context.allocator = fba.as_handle() {
-        let full_pb: PathBuf = (Path(dir) / name).as_path().with_added_suffix(".json");
+        let full_pb: PathBuf = (Path(dir) / name).with_added_suffix(".json");
         let raw: &[u8] = full_pb.as_os_bytes();
         if raw.is_empty() or raw.len() > path_buf.len() {
             return .Err(.InvalidBaselineName);
@@ -1956,24 +1956,25 @@ pub fn finish_bench_suite(): i32 {
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(
-        256_usize + @size_of[cx.mem.AllocTelemetryTls]() <= 344_usize,
-        "AllocTelemetryTls must fit within 256..344 ahead of cx.test TLS slot (344..352)",
-    );
-    @compile_assert(
-        352_usize <= BENCH_TLS_SLAB_PTR_OFFSET,
-        "cx.test TLS slot (344..352) must not overlap cx.bench TLS word 48 (offset 384..392)",
-    );
-    @compile_assert(
-        BENCH_TLS_SLAB_PTR_OFFSET + @size_of[*mut BenchSuiteSlab]() <= 1_024_usize,
-        "cx.bench TLS pointer slot must fit within 1024-byte @tls_alloc_state()",
-    );
-    @compile_assert(
-        @size_of[BenchSuiteSlab]() <= BENCH_SUITE_PAGE_BYTES,
-        "BenchSuiteSlab must fit inside a single 64 KiB OS virtual page",
-    );
-}
+@compile_assert(
+    256_usize + @size_of[cx.mem.AllocTelemetryTls]() <= 344_usize,
+    "AllocTelemetryTls must fit within 256..344 ahead of cx.test TLS slot (344..352)",
+);
+
+@compile_assert(
+    352_usize <= BENCH_TLS_SLAB_PTR_OFFSET,
+    "cx.test TLS slot (344..352) must not overlap cx.bench TLS word 48 (offset 384..392)",
+);
+
+@compile_assert(
+    BENCH_TLS_SLAB_PTR_OFFSET + @size_of[*mut BenchSuiteSlab]() <= 1_024_usize,
+    "cx.bench TLS pointer slot must fit within 1024-byte @tls_alloc_state()",
+);
+
+@compile_assert(
+    @size_of[BenchSuiteSlab]() <= BENCH_SUITE_PAGE_BYTES,
+    "BenchSuiteSlab must fit inside a single 64 KiB OS virtual page",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Non-Copy `AutoDrop` payload used to verify move-safe `black_box` and `iter_batched` semantics.

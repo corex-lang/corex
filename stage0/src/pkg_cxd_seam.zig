@@ -785,7 +785,7 @@ pub const CxdView = struct {
             if ((aligned_bytes[rec_base + 51] & 0xF0) != 0) {
                 return error.InvalidEnumTag;
             }
-            if (aligned_bytes[rec_base + 55] > @intFromEnum(CxdSymbolKind.constant)) {
+            if (aligned_bytes[rec_base + 55] > @backingInt(CxdSymbolKind.constant)) {
                 return error.InvalidEnumDiscriminant;
             }
             for (aligned_bytes[rec_base + 57 .. rec_base + 64]) |pad_byte| {
@@ -795,14 +795,14 @@ pub const CxdView = struct {
         i = 0;
         while (i < entry_count) : (i += 1) {
             const ent_base = entry_off + i * @sizeOf(CxdDocEntry);
-            if (aligned_bytes[ent_base + 13] > @intFromEnum(CxdDocEntryKind.unsafe_contract)) {
+            if (aligned_bytes[ent_base + 13] > @backingInt(CxdDocEntryKind.unsafe_contract)) {
                 return error.InvalidEnumDiscriminant;
             }
             const raw_param_meta = aligned_bytes[ent_base + 14];
-            if ((raw_param_meta & 0x03) > @intFromEnum(CxdParamZone.kw_only)) {
+            if ((raw_param_meta & 0x03) > @backingInt(CxdParamZone.kw_only)) {
                 return error.InvalidEnumDiscriminant;
             }
-            if (((raw_param_meta >> 2) & 0x07) > @intFromEnum(CxdParamPassMode.out_param)) {
+            if (((raw_param_meta >> 2) & 0x07) > @backingInt(CxdParamPassMode.out_param)) {
                 return error.InvalidEnumDiscriminant;
             }
             if ((raw_param_meta & 0xC0) != 0 or aligned_bytes[ent_base + 15] != 0) {

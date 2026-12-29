@@ -3769,7 +3769,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    }
         \\    return 2;
         \\}
-        ++ "\n",
+    ++ "\n",
         null,
         0,
     );

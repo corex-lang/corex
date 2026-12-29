@@ -7,7 +7,7 @@
 /# Executes with zero OS syscalls and `EffectCapabilityMask == 0x0000` (`PURE`) across native and `wasm32` targets.
 
 use ./col.Vec;
-use ./io.{IoError, Writer, WriterVTable};
+use ./io.{IoError, Writer};
 
 @cfg(test)
 use ./io.SliceWriter;
@@ -95,20 +95,9 @@ pub struct Uri {
     _pad: u32 = 0_u32,
 }
 
-/| Growable `Vec[u8]` sink adapting [Path.write_file_uri] for [Path.to_file_uri].
-struct UriVecSink {
-    /| Owned byte accumulator transferred into [String] on completion.
-    buf: Vec[u8],
-}
-
 // --------------------------------------- CONSTS ----------------------------------------
-/| Expected compile-time byte size of [Uri] on 64-bit targets (`48 B`).
-@cfg(target.ptr_width == 64)
-const EXPECTED_URI_SIZE: usize = 48_usize;
-
-/| Expected compile-time byte size of [Uri] on 32-bit (`wasm32`) targets (`40 B`).
-@cfg(target.ptr_width == 32)
-const EXPECTED_URI_SIZE: usize = 40_usize;
+/| Expected compile-time byte size of [Uri] (`48 B` on 64-bit targets, `40 B` on `wasm32`).
+const EXPECTED_URI_SIZE: usize = if @cfg(target.ptr_width == 64) => 48_usize else 40_usize;
 
 /| Maximum `RFC 3986` input byte length addressable by `Span16` (`65,535 B`).
 const MAX_URI_BYTES: usize = 65_535_usize;
@@ -118,26 +107,9 @@ const MAX_URI_BYTES: usize = 65_535_usize;
 /| Reads `slice[idx]` without bounds-trap codegen (`0` fallback).
 fn read_u8(slice: &[u8], idx: usize, /): u8 => slice.get_copy(idx) orelse 0_u8;
 
-/| Writes `val` to `slice[idx]` without bounds-trap codegen.
-fn write_u8(slice: &mut [u8], idx: usize, val: u8, /) {
-    if slice.get_mut(idx) is .Some(slot) {
-        slot.* = val;
-    }
-}
-
 /| Slices `slice[start..end]` without bounds-trap codegen (`b""` fallback).
 fn slice_u8(slice: &[u8], start: usize, end: usize, /): &[u8] =>
     slice.get_range(start, end) orelse b"";
-
-/| Converts lowercase ASCII `'a'..'z'` to uppercase `'A'..'Z'`.
-fn ascii_upper_byte(byte_val: u8, /): u8 =>
-    if byte_val >= b'a' and byte_val <= b'z' => byte_val -% 32_u8 else byte_val;
-
-/| Returns `true` when `byte_val` is an ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`).
-fn is_ascii_hexdig(byte_val: u8, /): bool =>
-    (byte_val >= b'0' and byte_val <= b'9')
-        or (byte_val >= b'a' and byte_val <= b'f')
-        or (byte_val >= b'A' and byte_val <= b'F');
 
 /| Decodes a single hexadecimal ASCII digit into `0..=15`, or `.None` on invalid byte.
 fn decode_hex_nibble(byte_val: u8, /): u8? {
@@ -201,13 +173,10 @@ fn is_preserved_in_encode_set(byte_val: u8, encode_set: PercentEncodeSet, /): bo
 
 /| Returns `true` when `byte_val` is valid at position `is_first` of an `RFC 3986` §3.1 scheme.
 fn is_valid_scheme_byte(byte_val: u8, is_first: bool, /): bool {
-    let is_alpha: bool = (byte_val >= b'a' and byte_val <= b'z')
-        or (byte_val >= b'A' and byte_val <= b'Z');
     if is_first {
-        return is_alpha;
+        return byte_val.is_ascii_alphabetic();
     }
-    return is_alpha
-        or (byte_val >= b'0' and byte_val <= b'9')
+    return byte_val.is_ascii_alphanumeric()
         or byte_val == b'+'
         or byte_val == b'-'
         or byte_val == b'.';
@@ -220,8 +189,8 @@ fn is_valid_authority_subcomponent(slice: &[u8], allow_colon: bool, /): bool {
         let ch: u8 = read_u8(slice, idx);
         if ch == b'%' {
             if idx +% 2_usize >= slice.len()
-                or not is_ascii_hexdig(read_u8(slice, idx +% 1_usize))
-                or not is_ascii_hexdig(read_u8(slice, idx +% 2_usize)) {
+                or not read_u8(slice, idx +% 1_usize).is_ascii_hexdigit()
+                or not read_u8(slice, idx +% 2_usize).is_ascii_hexdigit() {
                 return false;
             }
             idx +%= 3_usize;
@@ -243,7 +212,7 @@ fn parse_uri_port(port_bytes: &[u8], /): u16!UriError {
     var p_idx = 0_usize;
     while p_idx < port_bytes.len() {
         let byte_val: u8 = read_u8(port_bytes, p_idx);
-        if byte_val < b'0' or byte_val > b'9' {
+        if not byte_val.is_ascii_digit() {
             return .Err(.InvalidAuthority);
         }
         acc = acc *% 10_u32 +% ((byte_val -% b'0') as u32);
@@ -264,7 +233,7 @@ fn is_valid_bracketed_ip_literal(lit: &[u8], /): bool {
     if first == b'v' or first == b'V' {
         // `IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`:
         var idx = 1_usize;
-        while idx < lit.len() and is_ascii_hexdig(read_u8(lit, idx)) {
+        while idx < lit.len() and read_u8(lit, idx).is_ascii_hexdigit() {
             idx +%= 1_usize;
         }
         if idx == 1_usize or idx +% 1_usize >= lit.len() or read_u8(lit, idx) != b'.' {
@@ -300,7 +269,7 @@ fn is_valid_rfc3986_ipv4_tail(bytes: &[u8], /): bool {
         var val = 0_u32;
         while cursor < bytes.len() and read_u8(bytes, cursor) != b'.' {
             let ch: u8 = read_u8(bytes, cursor);
-            if ch < b'0' or ch > b'9' {
+            if not ch.is_ascii_digit() {
                 return false;
             }
             val = (val *% 10_u32) +% ((ch -% b'0') as u32);
@@ -360,7 +329,7 @@ fn is_valid_rfc3986_ipv6_bytes(lit: &[u8], /): bool {
             let ch: u8 = read_u8(lit, idx);
             if ch == b'.' {
                 saw_dot = true;
-            } else if not is_ascii_hexdig(ch) {
+            } else if not ch.is_ascii_hexdigit() {
                 return false;
             }
             idx +%= 1_usize;
@@ -402,14 +371,9 @@ fn is_valid_rfc3986_ipv6_bytes(lit: &[u8], /): bool {
 }
 
 /| Projects ASCII-delimited `span` onto validated UTF-8 `raw` in `O(1)`.
-@std_cap_boundary(clears: [unsafe_op])
 fn project_uri_span(raw: str, span: Span16, /): str {
-    if span.slice(raw.as_bytes()) is .Some(sub_bytes) {
-        return unsafe {
-            @str_from_utf8_unchecked(sub_bytes)
-        };
-    }
-    return "";
+    let start = span.off as usize;
+    return raw.get_range(start, start +% (span.len as usize)) orelse "";
 }
 
 // --------------- Flavor-Parameterized `file://` ---------------
@@ -545,7 +509,7 @@ fn decode_file_uri_into_vec_with_flavor(
 ): unit!UriError {
     let parsed: Uri = Uri.parse(uri_text)?;
     let scheme: str = parsed.scheme() orelse return .Err(.InvalidFileUri);
-    if not scheme.equals("file", ignore_ascii_case: true) {
+    if not scheme.eq_ignore_ascii_case("file") {
         return .Err(.InvalidFileUri);
     }
     if parsed.flags.has_query
@@ -557,8 +521,7 @@ fn decode_file_uri_into_vec_with_flavor(
     }
 
     let host_raw: str = parsed.host() orelse "";
-    let is_local_host: bool = host_raw.is_empty()
-        or host_raw.equals("localhost", ignore_ascii_case: true);
+    let is_local_host: bool = host_raw.is_empty() or host_raw.eq_ignore_ascii_case("localhost");
     let enc_path: &[u8] = parsed.path_raw().as_bytes();
     if enc_path.is_empty() or read_u8(enc_path, 0_usize) != b'/' {
         return .Err(.InvalidFileUri);
@@ -684,7 +647,7 @@ fn decode_file_uri_into_vec_with_flavor(
 
     // [3] DOS drive `/C:/Users/…`, `/c%3A/Users/…` (decoded `/c:/…`), or legacy `/c|/Users/…`:
     if dec_bytes.len() >= 3_usize and read_u8(dec_bytes, 0_usize) == b'/' {
-        let drive_upper: u8 = ascii_upper_byte(read_u8(dec_bytes, 1_usize));
+        let drive_upper: u8 = read_u8(dec_bytes, 1_usize).to_ascii_uppercase();
         let sep_mark: u8 = read_u8(dec_bytes, 2_usize);
         if drive_upper >= b'A' and drive_upper <= b'Z' and (sep_mark == b':' or sep_mark == b'|') {
             if dec_bytes.len() > 3_usize and read_u8(dec_bytes, 3_usize) != b'/' {
@@ -765,7 +728,7 @@ fn write_win_path_tail_encoded(out: &mut Writer, tail: &[u8], /): unit!IoError {
         if seg_end > cursor {
             out.write_byte(b'/')?;
             write_percent_encoded(
-                &mut out.*,
+                out,
                 slice_u8(tail, cursor, seg_end),
                 encode_set: .PathPreservingSlashes,
             )?;
@@ -777,25 +740,6 @@ fn write_win_path_tail_encoded(out: &mut Writer, tail: &[u8], /): unit!IoError {
         out.write_byte(b'/')?;
     }
     return .Ok(());
-}
-
-/| Compares two byte slices for ASCII case-insensitive equality (`A..=Z` <-> `a..=z`).
-fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    var idx = 0_usize;
-    while idx < lhs.len() {
-        let lb: u8 = read_u8(lhs, idx);
-        let rb: u8 = read_u8(rhs, idx);
-        let lf: u8 = if lb >= b'A' and lb <= b'Z' => lb | 0x20_u8 else lb;
-        let rf: u8 = if rb >= b'A' and rb <= b'Z' => rb | 0x20_u8 else rb;
-        if lf != rf {
-            return false;
-        }
-        idx +%= 1_usize;
-    }
-    return true;
 }
 
 /| Validates Windows UNC `server\share[\rest]` against optional `host`, returning `(srv_bytes, sh_bytes, sh_end)`.
@@ -810,7 +754,7 @@ fn validate_win_unc_uri_body(unc_body: &[u8], host: str, /): (&[u8], &[u8], usiz
         return .Err(.NotAbsolutePath);
     }
     let srv_bytes: &[u8] = slice_u8(unc_body, 0_usize, srv_end);
-    if not host.is_empty() and not is_ascii_eq_ignore_case(host.as_bytes(), srv_bytes) {
+    if not host.is_empty() and not host.as_bytes().eq_ignore_ascii_case(srv_bytes) {
         return .Err(.InvalidFileUri);
     }
 
@@ -835,9 +779,9 @@ fn validate_win_unc_uri_body(unc_body: &[u8], host: str, /): (&[u8], &[u8], usiz
 fn write_win_unc_uri_body(out: &mut Writer, unc_body: &[u8], host: str, /): unit!UriError {
     let (srv_bytes, sh_bytes, sh_end) = validate_win_unc_uri_body(unc_body, host)?;
     out.write_all(b"file://")?;
-    write_percent_encoded(&mut out.*, srv_bytes, encode_set: .Component)?;
+    write_percent_encoded(out, srv_bytes, encode_set: .Component)?;
     out.write_byte(b'/')?;
-    write_percent_encoded(&mut out.*, sh_bytes, encode_set: .Component)?;
+    write_percent_encoded(out, sh_bytes, encode_set: .Component)?;
     if sh_end < unc_body.len() {
         let rest: &[u8] = slice_u8(unc_body, sh_end, unc_body.len());
         var cursor = 0_usize;
@@ -855,7 +799,7 @@ fn write_win_unc_uri_body(out: &mut Writer, unc_body: &[u8], host: str, /): unit
             if seg_end > cursor {
                 out.write_byte(b'/')?;
                 write_percent_encoded(
-                    &mut out.*,
+                    out,
                     slice_u8(rest, cursor, seg_end),
                     encode_set: .PathPreservingSlashes,
                 )?;
@@ -914,9 +858,7 @@ fn validate_file_uri_target_with_flavor(
         and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
         and read_u8(win_bytes, 2_usize) == b'?'
         and (read_u8(win_bytes, 3_usize) == b'\\' or read_u8(win_bytes, 3_usize) == b'/')
-        and ascii_upper_byte(read_u8(win_bytes, 4_usize)) == b'U'
-        and ascii_upper_byte(read_u8(win_bytes, 5_usize)) == b'N'
-        and ascii_upper_byte(read_u8(win_bytes, 6_usize)) == b'C'
+        and slice_u8(win_bytes, 4_usize, 7_usize).eq_ignore_ascii_case(b"UNC")
         and (read_u8(win_bytes, 7_usize) == b'\\' or read_u8(win_bytes, 7_usize) == b'/') {
         _ = validate_win_unc_uri_body(slice_u8(win_bytes, 8_usize, win_bytes.len()), host)?;
         return .Ok(());
@@ -940,10 +882,9 @@ fn validate_file_uri_target_with_flavor(
 
     let clean: &[u8] = strip_win_verbatim_drive_prefix(win_bytes);
     if clean.len() >= 3_usize {
-        let drive_upper: u8 = ascii_upper_byte(read_u8(clean, 0_usize));
+        let drive_upper: u8 = read_u8(clean, 0_usize).to_ascii_uppercase();
         let sep_after_colon: u8 = read_u8(clean, 2_usize);
-        if drive_upper >= b'A'
-            and drive_upper <= b'Z'
+        if drive_upper.is_ascii_uppercase()
             and read_u8(clean, 1_usize) == b':'
             and (sep_after_colon == b'\\' or sep_after_colon == b'/') {
             return .Ok(());
@@ -974,7 +915,7 @@ fn write_file_uri_with_flavor(
         if not host.is_empty() {
             out.write_all(host.as_bytes())?;
         }
-        write_percent_encoded(&mut out.*, raw, encode_set: .PathPreservingSlashes)?;
+        write_percent_encoded(out, raw, encode_set: .PathPreservingSlashes)?;
         return .Ok(());
     }
 
@@ -987,9 +928,7 @@ fn write_file_uri_with_flavor(
         and (read_u8(win_bytes, 1_usize) == b'\\' or read_u8(win_bytes, 1_usize) == b'/')
         and read_u8(win_bytes, 2_usize) == b'?'
         and (read_u8(win_bytes, 3_usize) == b'\\' or read_u8(win_bytes, 3_usize) == b'/')
-        and ascii_upper_byte(read_u8(win_bytes, 4_usize)) == b'U'
-        and ascii_upper_byte(read_u8(win_bytes, 5_usize)) == b'N'
-        and ascii_upper_byte(read_u8(win_bytes, 6_usize)) == b'C'
+        and slice_u8(win_bytes, 4_usize, 7_usize).eq_ignore_ascii_case(b"UNC")
         and (read_u8(win_bytes, 7_usize) == b'\\' or read_u8(win_bytes, 7_usize) == b'/') {
         return write_win_unc_uri_body(out, slice_u8(win_bytes, 8_usize, win_bytes.len()), host);
     }
@@ -1007,10 +946,9 @@ fn write_file_uri_with_flavor(
     let clean: &[u8] = strip_win_verbatim_drive_prefix(win_bytes);
 
     if clean.len() >= 3_usize {
-        let drive_upper: u8 = ascii_upper_byte(read_u8(clean, 0_usize));
+        let drive_upper: u8 = read_u8(clean, 0_usize).to_ascii_uppercase();
         let sep_after_colon: u8 = read_u8(clean, 2_usize);
-        if drive_upper >= b'A'
-            and drive_upper <= b'Z'
+        if drive_upper.is_ascii_uppercase()
             and read_u8(clean, 1_usize) == b':'
             and (sep_after_colon == b'\\' or sep_after_colon == b'/') {
             out.write_all(b"file://")?;
@@ -1020,53 +958,21 @@ fn write_file_uri_with_flavor(
             out.write_byte(b'/')?;
             out.write_byte(drive_upper)?;
             out.write_byte(b':')?;
-            write_win_path_tail_encoded(&mut out.*, slice_u8(clean, 2_usize, clean.len()))?;
+            write_win_path_tail_encoded(out, slice_u8(clean, 2_usize, clean.len()))?;
             return .Ok(());
         }
     }
     return .Err(.NotAbsolutePath);
 }
 
-/| `WriterVTable.write` callback appending streamed URI bytes into `UriVecSink`.
-@std_cap_boundary(clears: [unsafe_op])
-fn uri_vec_write_cb(ctx: *mut opaque, buf: &[u8]): usize!IoError {
-    let sink_ptr = ctx.cast[UriVecSink]();
-    if sink_ptr.is_null() {
-        return .Ok(buf.len());
-    }
-    if buf.is_empty() {
-        return .Ok(0_usize);
-    }
-    let sink: &mut UriVecSink = unsafe {
-        &mut sink_ptr.*
-    };
-    sink.buf.try_reserve(buf.len()) catch {
-        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
-    };
-    for byte_val in buf {
-        sink.buf.push(byte_val);
-    }
-    return .Ok(buf.len());
-}
-
 /| Formats `path` into an owned `RFC 8089` `file://` [String] under explicit `flavor`.
-@std_cap_boundary(clears: [unsafe_op])
 fn to_file_uri_with_flavor(path: Path, host: str, flavor: PathFlavor, /): String!UriError {
     validate_file_uri_target_with_flavor(path, host, flavor)?;
-    var sink = UriVecSink {
-        buf: Vec[u8].with_capacity(path.len() +% 16_usize),
-    };
-    let vtable = WriterVTable {
-        write: uri_vec_write_cb,
-        write_vectored: .None,
-        flush: .None,
-    };
-    var writer: Writer = unsafe {
-        Writer.from_raw((&raw mut sink) as *mut opaque, &raw vtable)
-    };
+    var out_buf = Vec[u8].with_capacity(path.len() +% 16_usize);
+    var writer: Writer = out_buf.as_writer();
     write_file_uri_with_flavor(path, &mut writer, host, flavor)?;
     return .Ok(
-        String.from_utf8(own sink.buf) catch {
+        String.from_utf8(own out_buf) catch {
             return .Err(.NotAbsolutePath);
         },
     );
@@ -1475,11 +1381,11 @@ pub fn percent_decode_in(
         if ch == b'%' {
             let hi: u8 = decode_hex_nibble(read_u8(raw, r_i +% 1_usize)) orelse 0_u8;
             let lo: u8 = decode_hex_nibble(read_u8(raw, r_i +% 2_usize)) orelse 0_u8;
-            write_u8(dst, w_i, (hi << 4_u8) | lo);
+            _ = dst.set(w_i, (hi << 4_u8) | lo);
             r_i +%= 3_usize;
             w_i +%= 1_usize;
         } else {
-            write_u8(dst, w_i, if plus_as_space and ch == b'+' => b' ' else ch);
+            _ = dst.set(w_i, if plus_as_space and ch == b'+' => b' ' else ch);
             r_i +%= 1_usize;
             w_i +%= 1_usize;
         }
@@ -1496,25 +1402,26 @@ impl Path {
     /| Arena-backed counterpart to [Path.from_file_uri].
     pub fn from_file_uri_in(arena: &mut Arena, uri_text: str, /): Path!UriError =>
         from_file_uri_in_with_flavor(arena, uri_text, ACTIVE_FLAVOR);
+}
 
+impl Path | PathBuf {
     /| Streams `self` as a canonical `RFC 8089` `file://` URI into `out` (`0` heap allocs; used by `OSC 7` / `OSC 8`).
     @std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
-    pub fn write_file_uri(self, out: &mut Writer, /, *, host: str = ""): unit!UriError =>
-        write_file_uri_with_flavor(self, out, host, ACTIVE_FLAVOR);
+    pub fn write_file_uri(&self, out: &mut Writer, /, *, host: str = ""): unit!UriError =>
+        write_file_uri_with_flavor(self.as_path(), out, host, ACTIVE_FLAVOR);
 
     /| Formats absolute `self` into an owned `RFC 8089` `file://` URI [String].
-    pub fn to_file_uri(self, *, host: str = ""): String!UriError =>
-        to_file_uri_with_flavor(self, host, ACTIVE_FLAVOR);
+    pub fn to_file_uri(&self, *, host: str = ""): String!UriError =>
+        to_file_uri_with_flavor(self.as_path(), host, ACTIVE_FLAVOR);
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(
-        @size_of[PercentEncodeSet]() == 1_usize and @align_of[PercentEncodeSet]() == 1_usize,
-    );
-    @compile_assert(@size_of[UriFlags]() == 2_usize and @align_of[UriFlags]() == 2_usize);
-    @compile_assert(@size_of[Uri]() == EXPECTED_URI_SIZE);
-}
+@compile_assert(
+    @size_of[PercentEncodeSet]() == 1_usize and @align_of[PercentEncodeSet]() == 1_usize,
+);
+
+@compile_assert(@size_of[UriFlags]() == 2_usize and @align_of[UriFlags]() == 2_usize);
+@compile_assert(@size_of[Uri]() == EXPECTED_URI_SIZE);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "Uri.parse RFC 3986 components, relative refs, `;` params, and CVE-2025-0938 bracket hardening" {
@@ -1690,4 +1597,16 @@ test "percent_decode_in zero-alloc borrow fast path, write_percent_encoded sets,
         validate_file_uri_target_with_flavor(Path("\\\\srv\\share"), "other", .Windows)
             == .Err(.InvalidFileUri),
     );
+
+    // [4] `PathBuf` direct `to_file_uri` / `write_file_uri` parity (`impl Path | PathBuf`):
+    let host_abs = if @cfg(target.os == "windows") => PathBuf.from("C:\\corex\\lib.cx")
+        else PathBuf.from("/corex/lib.cx");
+    let host_uri: String = host_abs.to_file_uri() catch unreachable;
+    assert(host_uri.ends_with("/corex/lib.cx"));
+    var uri_sink = Vec[u8].new();
+    {
+        var uri_writer: Writer = uri_sink.as_writer();
+        host_abs.write_file_uri(&mut uri_writer) catch unreachable;
+    }
+    assert(uri_sink.as_slice() == host_uri.as_bytes());
 }

@@ -697,16 +697,6 @@ fn byte_at(slice: &[u8], idx: usize, /): u8 {
     return 0_u8;
 }
 
-/| Bounds-checked byte write into `slice[idx]` when `idx < slice.len()`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_byte_at(slice: &mut [u8], idx: usize, val: u8, /) {
-    if idx < slice.len() {
-        unsafe {
-            slice.as_mut_ptr().add(idx).write(val);
-        }
-    }
-}
-
 /| Bounds-checked `u16` read returning `slice[idx]` when `idx < slice.len()`, or `0` otherwise.
 @std_cap_boundary(clears: [unsafe_op])
 fn u16_at(slice: &[u16], idx: usize, /): u16 {
@@ -716,16 +706,6 @@ fn u16_at(slice: &[u16], idx: usize, /): u16 {
         };
     }
     return 0_u16;
-}
-
-/| Bounds-checked `u16` write into `slice[idx]` when `idx < slice.len()`.
-@std_cap_boundary(clears: [unsafe_op])
-fn write_u16_at(slice: &mut [u16], idx: usize, val: u16, /) {
-    if idx < slice.len() {
-        unsafe {
-            slice.as_mut_ptr().add(idx).write(val);
-        }
-    }
 }
 
 /| Bounds-checked `CertSliceRange` read returning `.Some(slice[idx])` when `idx < slice.len()`.
@@ -833,26 +813,6 @@ fn zeroize_key16(key16: &mut Key128, /) {
     zeroize(slice);
 }
 
-/| Converts an uppercase ASCII letter `b'A'..=b'Z'` to lowercase; returns all other bytes unchanged.
-fn ascii_to_lower(byte_val: u8, /): u8 {
-    return if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val;
-}
-
-/| Compares two byte slices for ASCII case-insensitive equality in $O(n)$ without allocations.
-fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    var i: usize = 0;
-    while i < lhs.len() and i < rhs.len() {
-        if ascii_to_lower(lhs[i]) != ascii_to_lower(rhs[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
-}
-
 /| Decodes a single hexadecimal digit byte into `0..=15`, or returns `.None`.
 fn decode_hex_nibble(byte_val: u8, /): u16? {
     return match byte_val {
@@ -872,7 +832,7 @@ fn parse_port_bytes(port_bytes: &[u8], /): u16!AddrParseError {
     var i: usize = 0;
     while i < port_bytes.len() {
         let ch: u8 = byte_at(port_bytes, i);
-        if ch < b'0' or ch > b'9' {
+        if not ch.is_ascii_digit() {
             return .Err(.MissingPort);
         }
         acc = (acc *% 10_u32) +% ((ch -% b'0') as u32);
@@ -888,7 +848,7 @@ fn parse_port_bytes(port_bytes: &[u8], /): u16!AddrParseError {
 fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
     if val == 0_u16 {
         if pos < out.len() {
-            write_byte_at(out, pos, b'0');
+            _ = out.set(pos, b'0');
             pos += 1;
         }
         return pos;
@@ -897,14 +857,14 @@ fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
     var rem = val as u32;
     var count: usize = 0;
     while rem > 0_u32 and count < 5_usize {
-        write_byte_at(&mut tmp, count, b'0' +% ((rem % 10_u32) as% u8));
+        _ = tmp.set(count, b'0' +% ((rem % 10_u32) as% u8));
         rem /= 10_u32;
         count += 1;
     }
     while count > 0_usize {
         count -= 1;
         if pos < out.len() {
-            write_byte_at(out, pos, byte_at(&tmp, count));
+            _ = out.set(pos, byte_at(&tmp, count));
             pos += 1;
         }
     }
@@ -3532,7 +3492,7 @@ fn extract_hosts_file_matches(
                     }
                     if cur > alias_start {
                         let alias_bytes: &[u8] = subslice_bytes(hosts_bytes, alias_start, cur);
-                        if is_ascii_eq_ignore_case(alias_bytes, target_host) {
+                        if alias_bytes.eq_ignore_ascii_case(target_host) {
                             let sock_cand: SocketAddr = match parsed_ip {
                                 .V4(v4) => .V4(SocketAddrV4.new(v4, port)),
                                 .V6(v6) => .V6(SocketAddrV6.new(v6, port)),
@@ -3592,7 +3552,7 @@ fn load_nameservers(out_servers: &mut [SocketAddr; 4], /): usize {
                     }
                     cur += 1;
                 }
-                if is_ascii_eq_ignore_case(subslice_bytes(raw, kw_start, cur), b"nameserver") {
+                if subslice_bytes(raw, kw_start, cur).eq_ignore_ascii_case(b"nameserver") {
                     while cur < cut {
                         let w_ch2: u8 = byte_at(raw, cur);
                         if w_ch2 != b' ' and w_ch2 != b'\t' and w_ch2 != b'\r' {
@@ -3661,7 +3621,7 @@ fn encode_dns_query(
             if pos +% 1_usize +% label_len +% 5_usize > 512_usize {
                 return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
             }
-            write_byte_at(&mut pkt_local, pos, label_len as% u8);
+            _ = pkt_local.set(pos, label_len as% u8);
             pos += 1;
             var k: usize = 0;
             while k < label_len {
@@ -3669,7 +3629,7 @@ fn encode_dns_query(
                 if ch <= 0x20_u8 or ch >= 0x7F_u8 {
                     return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
                 }
-                write_byte_at(&mut pkt_local, pos, ch);
+                _ = pkt_local.set(pos, ch);
                 pos += 1;
                 k += 1;
             }
@@ -3677,12 +3637,12 @@ fn encode_dns_query(
         }
         i += 1;
     }
-    write_byte_at(&mut pkt_local, pos, 0_u8);  // Root label terminator.
+    _ = pkt_local.set(pos, 0_u8);  // Root label terminator.
     pos += 1;
-    write_byte_at(&mut pkt_local, pos, (qtype >> 8_u16) as% u8);
-    write_byte_at(&mut pkt_local, pos +% 1_usize, (qtype & 0xFF_u16) as% u8);
-    write_byte_at(&mut pkt_local, pos +% 2_usize, (DNS_QCLASS_IN >> 8_u16) as% u8);
-    write_byte_at(&mut pkt_local, pos +% 3_usize, (DNS_QCLASS_IN & 0xFF_u16) as% u8);
+    _ = pkt_local.set(pos, (qtype >> 8_u16) as% u8);
+    _ = pkt_local.set(pos +% 1_usize, (qtype & 0xFF_u16) as% u8);
+    _ = pkt_local.set(pos +% 2_usize, (DNS_QCLASS_IN >> 8_u16) as% u8);
+    _ = pkt_local.set(pos +% 3_usize, (DNS_QCLASS_IN & 0xFF_u16) as% u8);
     out_pkt.* = pkt_local;
     return .Ok(pos +% 4_usize);
 }
@@ -3775,12 +3735,12 @@ fn decode_dns_wire_name(
             return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
         }
         if out_len > 0_usize {
-            write_byte_at(out_name, out_len, b'.');
+            _ = out_name.set(out_len, b'.');
             out_len += 1;
         }
         var k: usize = 0;
         while k < label_len {
-            write_byte_at(out_name, out_len, byte_at(packet, cur_pos +% k));
+            _ = out_name.set(out_len, byte_at(packet, cur_pos +% k));
             out_len += 1;
             k += 1;
         }
@@ -3842,7 +3802,7 @@ fn parse_dns_response_packet(
         else 253_usize;
     var copy_i: usize = 0;
     while copy_i < canonical_len {
-        write_byte_at(&mut canonical_target, copy_i, byte_at(queried_host, copy_i));
+        _ = canonical_target.set(copy_i, byte_at(queried_host, copy_i));
         copy_i += 1;
     }
     var cname_hops: usize = 0;
@@ -3865,10 +3825,8 @@ fn parse_dns_response_packet(
             return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
         }
 
-        let matches_target: bool = is_ascii_eq_ignore_case(
-            subslice_bytes(&scratch_name, 0_usize, rr_name_len),
-            subslice_bytes(&canonical_target, 0_usize, canonical_len),
-        );
+        let matches_target: bool = subslice_bytes(&scratch_name, 0_usize, rr_name_len)
+            .eq_ignore_ascii_case(subslice_bytes(&canonical_target, 0_usize, canonical_len));
         if rr_class == DNS_QCLASS_IN and matches_target {
             if rr_type == DNS_QTYPE_CNAME and cname_hops < MAX_DNS_CNAME_HOPS {
                 let (_, cname_len) = decode_dns_wire_name(packet, rdata_off, &mut canonical_target)?;
@@ -5003,7 +4961,7 @@ fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /): bool {
     if dns_pattern.is_empty() or host.is_empty() {
         return false;
     }
-    if is_ascii_eq_ignore_case(dns_pattern, host) {
+    if dns_pattern.eq_ignore_ascii_case(host) {
         return true;
     }
     // Wildcard must start with `"*."` and contain no other `'*'` anywhere:
@@ -5048,11 +5006,11 @@ fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /): bool {
     let left_label: &[u8] = subslice_bytes(host, 0_usize, first_dot);
     // Reject `xn--*` punycode IDN A-labels from wildcard matching (`RFC 6125` §6.4.3):
     if left_label.len() >= 4_usize
-        and is_ascii_eq_ignore_case(subslice_bytes(left_label, 0_usize, 4_usize), b"xn--") {
+        and subslice_bytes(left_label, 0_usize, 4_usize).eq_ignore_ascii_case(b"xn--") {
         return false;
     }
     let host_rest: &[u8] = subslice_bytes(host, first_dot +% 1_usize, host.len());
-    return is_ascii_eq_ignore_case(host_rest, suffix);
+    return host_rest.eq_ignore_ascii_case(suffix);
 }
 
 /| Verifies leaf certificate `SubjectAltName` (`iPAddress` vs `dNSName`) against `server_name`.
@@ -5193,7 +5151,7 @@ fn decode_base64_block(b64_slice: &[u8], out_der: &mut Vec[u8], /): unit!TlsErro
         if code == 64_u8 {
             pad_seen = true;
         }
-        write_byte_at(&mut quad, q_len, code);
+        _ = quad.set(q_len, code);
         q_len += 1;
         if q_len == 4_usize {
             if quad[0] == 64_u8 or quad[1] == 64_u8 {
@@ -5461,16 +5419,16 @@ fn aead_seal_tls13_record(
     ];
     var h_i: usize = 0;
     while h_i < 5_usize {
-        write_byte_at(record_buf, h_i, hdr5[h_i]);
+        _ = record_buf.set(h_i, hdr5[h_i]);
         h_i += 1;
     }
     var p_i: usize = 0;
     while p_i < plaintext.len() {
-        write_byte_at(record_buf, 5_usize +% p_i, byte_at(plaintext, p_i));
+        _ = record_buf.set(5_usize +% p_i, byte_at(plaintext, p_i));
         p_i += 1;
     }
     let inner_end: usize = 5_usize +% plaintext.len();
-    write_byte_at(record_buf, inner_end, inner_type);
+    _ = record_buf.set(inner_end, inner_type);
 
     let nonce: Nonce96 = build_tls13_record_nonce(iv_bytes, seq);
     let inner_len: usize = plaintext.len() +% 1_usize;
@@ -5502,7 +5460,7 @@ fn aead_seal_tls13_record(
 
     var t_i: usize = 0;
     while t_i < 16_usize {
-        write_byte_at(record_buf, 5_usize +% inner_len +% t_i, tag[t_i]);
+        _ = record_buf.set(5_usize +% inner_len +% t_i, tag[t_i]);
         t_i += 1;
     }
     return .Ok(total_len);
@@ -6429,7 +6387,7 @@ fn tls_hs_consume_encrypted_record(
         var m_i: usize = 0;
         while m_i < rem_hs {
             let moved_b: u8 = byte_at(hs.hs_assemble.as_slice(), cursor +% m_i);
-            write_byte_at(hs.hs_assemble.as_mut_slice(), m_i, moved_b);
+            _ = hs.hs_assemble.as_mut_slice().set(m_i, moved_b);
             m_i += 1;
         }
         vec_resize_u8(&mut hs.hs_assemble, rem_hs);
@@ -6580,7 +6538,7 @@ impl Ipv4Addr {
             let seg_start: usize = pos;
             while pos < raw.len() and byte_at(raw, pos) != b'.' {
                 let ch: u8 = byte_at(raw, pos);
-                if ch < b'0' or ch > b'9' {
+                if not ch.is_ascii_digit() {
                     return .Err(.InvalidIpv4Octet);
                 }
                 pos +%= 1_usize;
@@ -6604,7 +6562,7 @@ impl Ipv4Addr {
             if val > 255_u32 {
                 return .Err(.InvalidIpv4Octet);
             }
-            write_byte_at(&mut octs, oct_idx, val as% u8);
+            _ = octs.set(oct_idx, val as% u8);
             oct_idx +%= 1_usize;
 
             if oct_idx < 4_usize {
@@ -6704,14 +6662,12 @@ impl Ipv6Addr {
                     return .Err(.InvalidIpv6Group);
                 }
                 let v4_part: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_as_str(raw, pos, raw.len()))?;
-                write_u16_at(
-                    &mut segs,
+                _ = segs.set(
                     seg_count,
                     ((byte_at(&v4_part.octets, 0_usize) as u16) *% 256_u16)
                         | (byte_at(&v4_part.octets, 1_usize) as u16),
                 );
-                write_u16_at(
-                    &mut segs,
+                _ = segs.set(
                     seg_count +% 1_usize,
                     ((byte_at(&v4_part.octets, 2_usize) as u16) *% 256_u16)
                         | (byte_at(&v4_part.octets, 3_usize) as u16),
@@ -6736,7 +6692,7 @@ impl Ipv6Addr {
             if grp_digits == 0_usize {
                 return .Err(.InvalidIpv6Group);
             }
-            write_u16_at(&mut segs, seg_count, grp_val);
+            _ = segs.set(seg_count, grp_val);
             seg_count +%= 1_usize;
 
             if pos < raw.len() {
@@ -6765,11 +6721,11 @@ impl Ipv6Addr {
             while rev_k > ins_idx {
                 rev_k -%= 1_usize;
                 let prev_seg: u16 = u16_at(&segs, rev_k);
-                write_u16_at(&mut segs, rev_k +% zeros_len, prev_seg);
+                _ = segs.set(rev_k +% zeros_len, prev_seg);
             }
             var z_k: usize = 0;
             while z_k < zeros_len {
-                write_u16_at(&mut segs, ins_idx +% z_k, 0_u16);
+                _ = segs.set(ins_idx +% z_k, 0_u16);
                 z_k +%= 1_usize;
             }
         } else if seg_count != 8_usize {
@@ -6786,8 +6742,8 @@ impl Ipv6Addr {
         var i: usize = 0;
         while i < 8_usize {
             let seg_val: u16 = u16_at(&self.segments, i);
-            write_byte_at(&mut out, i *% 2_usize, (seg_val >> 8_u16) as% u8);
-            write_byte_at(&mut out, (i *% 2_usize) +% 1_usize, (seg_val & 0xFF_u16) as% u8);
+            _ = out.set(i *% 2_usize, (seg_val >> 8_u16) as% u8);
+            _ = out.set((i *% 2_usize) +% 1_usize, (seg_val & 0xFF_u16) as% u8);
             i +%= 1_usize;
         }
         return out;
@@ -6922,9 +6878,9 @@ impl Display for SocketAddrV4 {
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 24] = [0; 24];
         var pos: usize = format_ipv4_into(&mut raw_buf, 0_usize, self.*.ip);
-        write_byte_at(&mut raw_buf, pos, b':');
+        _ = raw_buf.set(pos, b':');
         pos = append_u16_dec(&mut raw_buf, pos +% 1_usize, self.*.port);
-        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec);
+        return out.write_padded(raw_buf.get_range(0_usize, pos) orelse b"", spec);
     }
 }
 
@@ -6981,7 +6937,7 @@ impl SocketAddrV6 {
                 var s_i: usize = 0;
                 while s_i < scope_slice.len() {
                     let ch: u8 = byte_at(scope_slice, s_i);
-                    if ch < b'0' or ch > b'9' {
+                    if not ch.is_ascii_digit() {
                         return .Err(.InvalidIpv6Group);
                     }
                     s_acc = (s_acc *% 10_u64) +% ((ch -% b'0') as u64);
@@ -7015,12 +6971,12 @@ impl Display for SocketAddrV6 {
     @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 56] = [0; 56];
-        write_byte_at(&mut raw_buf, 0_usize, b'[');
+        _ = raw_buf.set(0_usize, b'[');
         var pos: usize = format_ipv6_into(&mut raw_buf, 1_usize, &self.ip);
-        write_byte_at(&mut raw_buf, pos, b']');
-        write_byte_at(&mut raw_buf, pos +% 1_usize, b':');
+        _ = raw_buf.set(pos, b']');
+        _ = raw_buf.set(pos +% 1_usize, b':');
         pos = append_u16_dec(&mut raw_buf, pos +% 2_usize, self.port);
-        return out.write_padded(subslice_bytes(&raw_buf, 0_usize, pos), spec);
+        return out.write_padded(raw_buf.get_range(0_usize, pos) orelse b"", spec);
     }
 }
 
@@ -7203,7 +7159,7 @@ pub async fn resolve_host(
         );
         return .Ok(out);
     }
-    if is_ascii_eq_ignore_case(host_raw, b"localhost") {
+    if host_raw.eq_ignore_ascii_case(b"localhost") {
         push_unique_resolved(&mut out, .V6(SocketAddrV6.new(Ipv6Addr.LOCALHOST, port)));
         push_unique_resolved(&mut out, .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, port)));
         return .Ok(out);
@@ -7456,6 +7412,13 @@ impl TcpStream {
     }
 }
 
+impl Scoped for TcpStream {
+    /| Closes the TCP stream socket at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
+    }
+}
+
 impl TcpListener {
     /| Binds and listens on `addr` (`reuse_addr = true`, `dual_stack = false`, `backlog = 128` defaults).
     pub fn bind(
@@ -7510,6 +7473,13 @@ impl TcpListener {
     pub fn close(own self) {
         let Self { raw_handle } = self;
         net_close_raw_handle(raw_handle);
+    }
+}
+
+impl Scoped for TcpListener {
+    /| Closes the listening TCP socket at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -7585,6 +7555,13 @@ impl UdpSocket {
     pub fn close(own self) {
         let Self { raw_handle } = self;
         net_close_raw_handle(raw_handle);
+    }
+}
+
+impl Scoped for UdpSocket {
+    /| Closes the UDP datagram socket at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -7854,19 +7831,19 @@ pub fn tls13_hkdf_expand_label(
     let prefix: [u8; 6] = [b't', b'l', b's', b'1', b'3', b' '];
     var p_i: usize = 0;
     while p_i < 6_usize {
-        write_byte_at(&mut info_buf, 3_usize +% p_i, byte_at(&prefix, p_i));
+        _ = info_buf.set(3_usize +% p_i, byte_at(&prefix, p_i));
         p_i +%= 1_usize;
     }
     var l_i: usize = 0;
     while l_i < label_bytes.len() {
-        write_byte_at(&mut info_buf, 9_usize +% l_i, byte_at(label_bytes, l_i));
+        _ = info_buf.set(9_usize +% l_i, byte_at(label_bytes, l_i));
         l_i +%= 1_usize;
     }
     let ctx_off: usize = 9_usize +% label_bytes.len();
-    write_byte_at(&mut info_buf, ctx_off, context_hash.len() as% u8);
+    _ = info_buf.set(ctx_off, context_hash.len() as% u8);
     var c_i: usize = 0;
     while c_i < context_hash.len() {
-        write_byte_at(&mut info_buf, ctx_off +% 1_usize +% c_i, byte_at(context_hash, c_i));
+        _ = info_buf.set(ctx_off +% 1_usize +% c_i, byte_at(context_hash, c_i));
         c_i +%= 1_usize;
     }
 
@@ -8261,7 +8238,7 @@ impl TlsClientStream {
                 let src_buf: &[u8] = self.record_buf.as_slice();
                 var i: usize = 0;
                 while i < copy_n {
-                    write_byte_at(out, i, byte_at(src_buf, pos +% i));
+                    _ = out.set(i, byte_at(src_buf, pos +% i));
                     i += 1;
                 }
                 let next_pos: usize = pos +% copy_n;
@@ -8363,8 +8340,7 @@ impl TlsClientStream {
                             self.pending_nst_hdr[0] = hdr_byte;
                             self.pending_nst_hdr_len = 1_u8;
                         } else if self.pending_nst_hdr_len < 3_u8 {
-                            write_byte_at(
-                                &mut self.pending_nst_hdr,
+                            _ = self.pending_nst_hdr.set(
                                 self.pending_nst_hdr_len as usize,
                                 hdr_byte,
                             );
@@ -8500,6 +8476,13 @@ impl TlsClientStream {
         let Self { tcp, var record_buf, .. } = own self;
         zeroize(record_buf.as_mut_slice());
         tcp.close();
+    }
+}
+
+impl Scoped for TlsClientStream {
+    /| Zeroizes record buffers and closes the TLS stream at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close_abort();
     }
 }
 

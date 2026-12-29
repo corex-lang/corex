@@ -4,7 +4,7 @@
 /# zero-copy RFC 6901 JSON Pointer navigation, streaming JSON Serde, and bounded LSP JSON-RPC 2.0 framing (`STD-04` §2.3).
 
 use ../col.Vec;
-use ../io.{BufReader, IoError, Reader, Writer, WriterVTable};
+use ../io.{BufReader, IoError, Reader, Writer};
 use ../mem.{Arena, Layout};
 use ../serde.{
     Deserialize,
@@ -16,7 +16,6 @@ use ../serde.{
     Serialize,
     Serializer,
     SerializerVTable,
-    ascii_to_lower,
     deserialize_value,
     read_byte_at,
     serialize_value,
@@ -79,9 +78,7 @@ pub struct TapeWord {
     pub raw: u64,
 }
 
-comptime {
-    @compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must be exactly 8 bytes");
-}
+@compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must be exactly 8 bytes");
 
 /| Arena-allocated flat 64-bit JSON document tape borrowing unescaped strings directly from `raw_utf8`.
 pub struct JsonTape {
@@ -137,9 +134,7 @@ pub enum LspFrameError {
     Json(LspJsonError),
 }
 
-comptime {
-    @compile_assert(@size_of[LspFrameError]() <= 16_usize, "LspFrameError must fit in 16 bytes");
-}
+@compile_assert(@size_of[LspFrameError]() <= 16_usize, "LspFrameError must fit in 16 bytes");
 
 /| Stage-1 64-byte character class bitmasks produced identically by SIMD and SWAR classifiers.
 @derive(Copy, Equatable, Debug)
@@ -1423,14 +1418,10 @@ fn parse_rfc6901_array_index(seg: &[u8], /): usize? {
     var i = 1_usize;
     while i < len {
         let db: u8 = read_byte_at(seg, i)?;
-        if db < b'0' or db > b'9' {
+        if not db.is_ascii_digit() {
             return .None;
         }
-        let digit = (db - b'0') as usize;
-        if acc > (usize.MAX - digit) / 10_usize {
-            return .None;
-        }
-        acc = (acc * 10_usize) + digit;
+        acc = acc.checked_mul(10_usize)?.checked_add((db - b'0') as usize)?;
         i += 1_usize;
     }
     return .Some(acc);
@@ -1903,14 +1894,10 @@ fn parse_exact_u128_ascii(slice: &[u8], /): u128? {
     var i = 0_usize;
     while i < slice.len() {
         let db: u8 = read_byte_at(slice, i)?;
-        if db < b'0' or db > b'9' {
+        if not db.is_ascii_digit() {
             return .None;
         }
-        let d_u128 = (db - b'0') as u128;
-        if acc > (u128.MAX - d_u128) / 10_u128 {
-            return .None;
-        }
-        acc = (acc * 10_u128) + d_u128;
+        acc = acc.checked_mul(10_u128)?.checked_add((db - b'0') as u128)?;
         i += 1_usize;
     }
     return .Some(acc);
@@ -2273,23 +2260,6 @@ fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
 }
 
 // ----------------- LSP Header Parsing Helpers -----------------
-/| Case-insensitive ASCII slice equality (`used for Content-Length header matching`).
-fn is_ascii_bytes_case_equal(lhs: &[u8], rhs: &[u8], /): bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    var i = 0_usize;
-    while i < lhs.len() {
-        let lb: u8 = ascii_to_lower(read_byte_at(lhs, i) orelse 0_u8);
-        let rb: u8 = ascii_to_lower(read_byte_at(rhs, i) orelse 0_u8);
-        if lb != rb {
-            return false;
-        }
-        i += 1_usize;
-    }
-    return true;
-}
-
 /| Trims leading and trailing ASCII `' '` / `'\t'` horizontal whitespace from `slice`.
 @std_cap_boundary(clears: [unsafe_op])
 fn trim_ascii_hws(slice: &[u8], /): &[u8] {
@@ -2319,23 +2289,6 @@ fn trim_ascii_hws(slice: &[u8], /): &[u8] {
 
 /| Clamps `val` (`usize`) to `u32` for `LspFrameError.FrameTooLarge`.
 fn clamp_usize_to_u32(val: usize, /): u32 => val as| u32;
-
-/| `WriterVTable.write` callback appending emitted JSON bytes into a `Vec[u8]` buffer.
-@std_cap_boundary(clears: [unsafe_op])
-fn json_vec_writer_cb(wctx: *mut opaque, chunk: &[u8], /): usize!IoError {
-    let vp = wctx.cast[Vec[u8]]();
-    if vp.is_null() {
-        return .Ok(0_usize);
-    }
-    let vref: &mut Vec[u8] = unsafe {
-        &mut vp.*
-    };
-    vref.try_reserve(chunk.len()) catch {
-        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
-    };
-    vref.extend_from_slice(chunk);
-    return .Ok(chunk.len());
-}
 
 /| Constructs the `SerializerVTable` for `JsonSerializerState`.
 fn make_json_ser_vtable(): SerializerVTable {
@@ -2402,17 +2355,9 @@ fn make_json_de_vtable(): DeserializerVTable {
 }
 
 /| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, and `to_string`).
-@std_cap_boundary(clears: [unsafe_op])
 fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeError {
     var vec_buf = Vec[u8].with_capacity(128_usize);
-    let vec_wt = WriterVTable {
-        write: json_vec_writer_cb,
-        write_vectored: .None,
-        flush: .None,
-    };
-    var writer = unsafe {
-        Writer.from_raw((&raw mut vec_buf) as *mut opaque, &raw vec_wt)
-    };
+    var writer: Writer = vec_buf.as_writer();
     var state = JsonSerializerState {
         writer_ptr: &raw mut writer,
         scratch: [0_u8; 512],
@@ -2421,7 +2366,7 @@ fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeE
     };
     let local_vtable: SerializerVTable = make_json_ser_vtable();
     var ser = Serializer {
-        ctx: (&raw mut state) as *mut opaque,
+        ctx: &raw mut state,
         vtable: &raw local_vtable,
     };
     serialize_value[T](val, &mut ser)?;
@@ -3105,7 +3050,7 @@ pub fn read_lsp_frame(
         };
         let val_trimmed: &[u8] = trim_ascii_hws(val_raw);
 
-        if is_ascii_bytes_case_equal(name_bytes, b"Content-Length") {
+        if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
             if val_trimmed.is_empty() or content_length is .Some(_) {
                 return .Err(.MalformedHeader);
             }
@@ -3114,14 +3059,13 @@ pub fn read_lsp_frame(
             while d_idx < val_trimmed.len() {
                 let db: u8 = read_byte_at(val_trimmed, d_idx)
                     orelse return .Err(.MalformedHeader);
-                if db < b'0' or db > b'9' {
+                if not db.is_ascii_digit() {
                     return .Err(.MalformedHeader);
                 }
-                let d_val = (db - b'0') as usize;
-                if parsed_len > (usize.MAX - d_val) / 10_usize {
-                    return .Err(.MalformedHeader);
-                }
-                parsed_len = (parsed_len * 10_usize) + d_val;
+                let next_mul: usize = parsed_len.checked_mul(10_usize)
+                    orelse return .Err(.MalformedHeader);
+                parsed_len = next_mul.checked_add((db - b'0') as usize)
+                    orelse return .Err(.MalformedHeader);
                 d_idx += 1_usize;
             }
             content_length = .Some(parsed_len);

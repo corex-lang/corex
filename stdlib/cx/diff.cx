@@ -8,7 +8,7 @@
 /# bidirectional blank-line and indentation hunk slider with `EffectCapabilityMask == 0x0000` (`PURE`).
 
 use ./col.{Map, Vec, WyHasher};
-use ./io.{IoError, Writer, WriterVTable};
+use ./io.{ArenaWriter, IoError, Writer};
 use ./mem.{Arena, with_scratch};
 
 // ---------------------------------------- TYPES ----------------------------------------
@@ -125,12 +125,6 @@ pub(pkg) struct UnifiedHunkRange {
     pub(pkg) new_count: usize,
 }
 
-/| Arena-backed `Writer` byte sink backing [unified_diff_in].
-struct ArenaDiffSink {
-    /| Growable byte buffer allocated inside the caller's `Arena`.
-    buf: Vec[u8],
-}
-
 // --------------------------------------- CONSTS ----------------------------------------
 /| Maximum occurrence count (`64`) considered when selecting a Git Histogram anchor (`xhistogram.c`).
 const MAX_HISTOGRAM_CHAIN: u32 = 64_u32;
@@ -176,37 +170,11 @@ const INDENT_WEIGHT: i32 = 60;
 /| Reads `slice[idx]` without bounds-trap codegen (`u32.MAX` fallback when out of range).
 fn read_u32_at(slice: &[u32], idx: usize, /): u32 => slice.get_copy(idx) orelse u32.MAX;
 
-/| Writes `val` to `slice[idx]` without bounds-trap codegen.
-fn write_u32_at(slice: &mut [u32], idx: usize, val: u32, /) {
-    if slice.get_mut(idx) is .Some(slot) {
-        slot.* = val;
-    }
-}
-
 /| Reads `slice[idx]` without bounds-trap codegen (`-1` fallback).
 fn read_isize_at(slice: &[isize], idx: usize, /): isize => slice.get_copy(idx) orelse -1_isize;
 
-/| Writes `val` to `slice[idx]` without bounds-trap codegen.
-fn write_isize_at(slice: &mut [isize], idx: usize, val: isize, /) {
-    if slice.get_mut(idx) is .Some(slot) {
-        slot.* = val;
-    }
-}
-
 /| Reads `lines[idx]` without bounds-trap codegen (`""` fallback).
 fn read_line_at(lines: &[str], idx: usize, /): str => lines.get_copy(idx) orelse "";
-
-/| Slices `source[start..end]` from a validated UTF-8 `str` on exact ASCII newline boundaries.
-@std_cap_boundary(clears: [unsafe_op])
-fn subslice_utf8_ascii_bounds(source: str, start: usize, end: usize, /): str {
-    let sub_bytes: &[u8] = source.as_bytes().get_range(start, end) orelse return "";
-    if sub_bytes.is_empty() {
-        return "";
-    }
-    return unsafe {
-        @str_from_utf8_unchecked(sub_bytes)
-    };
-}
 
 // --------------- Collision-Free Token Interning ---------------
 impl[T] Copy for TokenKey[T] {}
@@ -281,12 +249,12 @@ fn find_histogram_anchor(
         let tok: u32 = read_u32_at(old_ids, idx);
         let tok_idx = tok as usize;
         let prev_cnt: u32 = read_u32_at(counts, tok_idx);
-        write_u32_at(counts, tok_idx, prev_cnt +| 1_u32);
+        _ = counts.set(tok_idx, prev_cnt +| 1_u32);
         if prev_cnt < MAX_HISTOGRAM_CHAIN {
-            write_u32_at(next_chain, rel_pos, read_u32_at(first_pos, tok_idx));
-            write_u32_at(first_pos, tok_idx, rel_pos as% u32);
+            _ = next_chain.set(rel_pos, read_u32_at(first_pos, tok_idx));
+            _ = first_pos.set(tok_idx, rel_pos as% u32);
         } else {
-            write_u32_at(next_chain, rel_pos, u32.MAX);
+            _ = next_chain.set(rel_pos, u32.MAX);
         }
     }
 
@@ -366,8 +334,8 @@ fn find_histogram_anchor(
     var clear_idx: usize = a0;
     while clear_idx < a1 {
         let tok_idx = read_u32_at(old_ids, clear_idx) as usize;
-        write_u32_at(counts, tok_idx, 0_u32);
-        write_u32_at(first_pos, tok_idx, u32.MAX);
+        _ = counts.set(tok_idx, 0_u32);
+        _ = first_pos.set(tok_idx, u32.MAX);
         clear_idx +%= 1_usize;
     }
     return best_anchor;
@@ -416,8 +384,8 @@ fn myers_middle_snake(
     let grid_diags: usize = sub_a.len() +% sub_b.len() +% 3_usize;
     var init_i = 0_usize;
     while init_i < grid_diags {
-        write_isize_at(vf, init_i, -1_isize);
-        write_isize_at(vb, init_i, isize.MAX);
+        _ = vf.set(init_i, -1_isize);
+        _ = vb.set(init_i, isize.MAX);
         init_i += 1_usize;
     }
 
@@ -433,7 +401,7 @@ fn myers_middle_snake(
         and read_u32_at(sub_a, fx0 as% usize) == read_u32_at(sub_b, fx0 as% usize) {
         fx0 += 1_isize;
     }
-    write_isize_at(vf, off as% usize, fx0);
+    _ = vf.set(off as% usize, fx0);
 
     var bx0: isize = old_len;
     var by0: isize = new_len;
@@ -444,7 +412,7 @@ fn myers_middle_snake(
         bx0 -= 1_isize;
         by0 -= 1_isize;
     }
-    write_isize_at(vb, (off + delta) as% usize, bx0);
+    _ = vb.set((off + delta) as% usize, bx0);
 
     if not is_odd and delta == 0_isize and fx0 >= bx0 {
         return MiddleSnake {
@@ -500,7 +468,7 @@ fn myers_middle_snake(
                 }
 
                 if best_x < 0_isize {
-                    write_isize_at(vf, idx, -1_isize);
+                    _ = vf.set(idx, -1_isize);
                 } else {
                     let x0: isize = best_x;
                     let y0: isize = x0 - k_fwd;
@@ -513,7 +481,7 @@ fn myers_middle_snake(
                         x_cur += 1_isize;
                         y_cur += 1_isize;
                     }
-                    write_isize_at(vf, idx, x_cur);
+                    _ = vf.set(idx, x_cur);
 
                     if is_odd and k_fwd >= delta - prev_d and k_fwd <= delta + prev_d {
                         let bwd_x: isize = read_isize_at(vb, idx);
@@ -559,7 +527,7 @@ fn myers_middle_snake(
                 }
 
                 if best_bx > old_len {
-                    write_isize_at(vb, idx, isize.MAX);
+                    _ = vb.set(idx, isize.MAX);
                 } else {
                     let u0: isize = best_bx;
                     let v0: isize = u0 - k_bwd;
@@ -572,7 +540,7 @@ fn myers_middle_snake(
                         bx_cur -= 1_isize;
                         by_cur -= 1_isize;
                     }
-                    write_isize_at(vb, idx, bx_cur);
+                    _ = vb.set(idx, bx_cur);
 
                     if not is_odd and k_bwd >= -d_i and k_bwd <= d_i {
                         let fwd_x: isize = read_isize_at(vf, idx);
@@ -1092,7 +1060,7 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
                 _ = intern_map.insert(own key, fresh_id);
                 fresh_id
             };
-            write_u32_at(old_ids, ia, assigned_id);
+            _ = old_ids.set(ia, assigned_id);
         }
         ia += 1_usize;
     }
@@ -1103,7 +1071,7 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
             let key: TokenKey[T] = make_token_key[T](item_ref);
             let mapped_id: u32 = if intern_map.get(&key) is .Some(existing_ref) => existing_ref.*
                 else u32.MAX;
-            write_u32_at(new_ids, ib, mapped_id);
+            _ = new_ids.set(ib, mapped_id);
         }
         ib += 1_usize;
     }
@@ -1113,7 +1081,7 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
     let first_pos: &mut [u32] = scratch.alloc_slice[u32](distinct_cap, zeroed: false);
     var fp_i = 0_usize;
     while fp_i < first_pos.len() {
-        write_u32_at(first_pos, fp_i, u32.MAX);
+        _ = first_pos.set(fp_i, u32.MAX);
         fp_i += 1_usize;
     }
     let next_chain: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed: false);
@@ -1325,28 +1293,6 @@ pub(pkg) fn compute_line_diff_ops_with_scratch(
     slide_and_compact_line_ops_into(scratch, old_lines, new_lines, raw_ops.as_slice(), out_ops);
 }
 
-/| `WriterVTable.write` callback appending unified diff chunks into an `ArenaDiffSink`.
-@std_cap_boundary(clears: [unsafe_op])
-fn arena_diff_write_cb(ctx: *mut opaque, buf: &[u8]): usize!IoError {
-    let sink_ptr = ctx.cast[ArenaDiffSink]();
-    if sink_ptr.is_null() {
-        return .Ok(buf.len());
-    }
-    if buf.is_empty() {
-        return .Ok(0_usize);
-    }
-    let sink: &mut ArenaDiffSink = unsafe {
-        &mut sink_ptr.*
-    };
-    sink.buf.try_reserve(buf.len()) catch {
-        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
-    };
-    for byte_val in buf {
-        sink.buf.push(byte_val);
-    }
-    return .Ok(buf.len());
-}
-
 /| Splits `text` on `\n` / `\r\n` into `arena` without adding a phantom trailing empty line, returning `(lines, has_trailing_newline)`.
 pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool) {
     if text.is_empty() {
@@ -1375,9 +1321,7 @@ pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool)
             if idx > line_start and (bytes.get_copy(idx -% 1_usize) orelse 0_u8) == b'\r' {
                 line_end = idx -% 1_usize;
             }
-            if out_lines.get_mut(out_idx) is .Some(slot) {
-                slot.* = subslice_utf8_ascii_bounds(text, line_start, line_end);
-            }
+            _ = out_lines.set(out_idx, text.get_range(line_start, line_end) orelse "");
             out_idx += 1_usize;
             line_start = idx +% 1_usize;
         }
@@ -1388,9 +1332,7 @@ pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool)
         if (bytes.get_copy(bytes.len() -% 1_usize) orelse 0_u8) == b'\r' {
             tail_end = bytes.len() -% 1_usize;
         }
-        if out_lines.get_mut(out_idx) is .Some(slot) {
-            slot.* = subslice_utf8_ascii_bounds(text, line_start, tail_end);
-        }
+        _ = out_lines.set(out_idx, text.get_range(line_start, tail_end) orelse "");
     }
     return (out_lines, has_trailing_nl);
 }
@@ -1622,16 +1564,18 @@ pub fn diff_slices_in[T: Equatable & Hash](
     }
     if old_n == 0_usize {
         let single_ins: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
-        if single_ins.get_mut(0_usize) is .Some(slot) {
-            slot.* = DiffOp { kind: .Insert, old_idx: 0_u32, new_idx: 0_u32, len: new_n as% u32, .. };
-        }
+        _ = single_ins.set(
+            0_usize,
+            DiffOp { kind: .Insert, old_idx: 0_u32, new_idx: 0_u32, len: new_n as% u32, .. },
+        );
         return single_ins;
     }
     if new_n == 0_usize {
         let single_del: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
-        if single_del.get_mut(0_usize) is .Some(slot) {
-            slot.* = DiffOp { kind: .Delete, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. };
-        }
+        _ = single_del.set(
+            0_usize,
+            DiffOp { kind: .Delete, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. },
+        );
         return single_del;
     }
 
@@ -1647,9 +1591,10 @@ pub fn diff_slices_in[T: Equatable & Hash](
     }
     if prefix_len == old_n and prefix_len == new_n {
         let single_eq: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
-        if single_eq.get_mut(0_usize) is .Some(slot) {
-            slot.* = DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. };
-        }
+        _ = single_eq.set(
+            0_usize,
+            DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. },
+        );
         return single_eq;
     }
 
@@ -1671,36 +1616,35 @@ pub fn diff_slices_in[T: Equatable & Hash](
         let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed: false);
         var w_i = 0_usize;
         if prefix_len > 0_usize {
-            if fast_ops.get_mut(w_i) is .Some(slot) {
-                slot.* = DiffOp {
-                    kind: .Equal,
-                    old_idx: 0_u32,
-                    new_idx: 0_u32,
-                    len: prefix_len as% u32,
-                    ..
-                };
-            }
+            _ = fast_ops.set(
+                w_i,
+                DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: prefix_len as% u32, .. },
+            );
             w_i += 1_usize;
         }
         let ins_len: usize = new_n -% old_n;
-        if fast_ops.get_mut(w_i) is .Some(slot) {
-            slot.* = DiffOp {
+        _ = fast_ops.set(
+            w_i,
+            DiffOp {
                 kind: .Insert,
                 old_idx: prefix_len as% u32,
                 new_idx: prefix_len as% u32,
                 len: ins_len as% u32,
                 ..
-            };
-        }
+            },
+        );
         w_i += 1_usize;
-        if suffix_len > 0_usize and fast_ops.get_mut(w_i) is .Some(slot) {
-            slot.* = DiffOp {
-                kind: .Equal,
-                old_idx: prefix_len as% u32,
-                new_idx: (prefix_len +% ins_len) as% u32,
-                len: suffix_len as% u32,
-                ..
-            };
+        if suffix_len > 0_usize {
+            _ = fast_ops.set(
+                w_i,
+                DiffOp {
+                    kind: .Equal,
+                    old_idx: prefix_len as% u32,
+                    new_idx: (prefix_len +% ins_len) as% u32,
+                    len: suffix_len as% u32,
+                    ..
+                },
+            );
         }
         return fast_ops;
     }
@@ -1712,36 +1656,35 @@ pub fn diff_slices_in[T: Equatable & Hash](
         let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed: false);
         var w_i = 0_usize;
         if prefix_len > 0_usize {
-            if fast_ops.get_mut(w_i) is .Some(slot) {
-                slot.* = DiffOp {
-                    kind: .Equal,
-                    old_idx: 0_u32,
-                    new_idx: 0_u32,
-                    len: prefix_len as% u32,
-                    ..
-                };
-            }
+            _ = fast_ops.set(
+                w_i,
+                DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: prefix_len as% u32, .. },
+            );
             w_i += 1_usize;
         }
         let del_len: usize = old_n -% new_n;
-        if fast_ops.get_mut(w_i) is .Some(slot) {
-            slot.* = DiffOp {
+        _ = fast_ops.set(
+            w_i,
+            DiffOp {
                 kind: .Delete,
                 old_idx: prefix_len as% u32,
                 new_idx: prefix_len as% u32,
                 len: del_len as% u32,
                 ..
-            };
-        }
+            },
+        );
         w_i += 1_usize;
-        if suffix_len > 0_usize and fast_ops.get_mut(w_i) is .Some(slot) {
-            slot.* = DiffOp {
-                kind: .Equal,
-                old_idx: (prefix_len +% del_len) as% u32,
-                new_idx: prefix_len as% u32,
-                len: suffix_len as% u32,
-                ..
-            };
+        if suffix_len > 0_usize {
+            _ = fast_ops.set(
+                w_i,
+                DiffOp {
+                    kind: .Equal,
+                    old_idx: (prefix_len +% del_len) as% u32,
+                    new_idx: prefix_len as% u32,
+                    len: suffix_len as% u32,
+                    ..
+                },
+            );
         }
         return fast_ops;
     }
@@ -1872,7 +1815,7 @@ pub fn write_unified_diff(
 }
 
 /| Formats a unified diff string directly into `arena` (`""` when no logical diff hunks exist).
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+@std_cap_boundary(clears: [indirect_opaque]) @must_use
 pub fn unified_diff_in(
     arena: &mut Arena,
     old_text: str,
@@ -1886,17 +1829,8 @@ pub fn unified_diff_in(
     if old_text == new_text {
         return "";
     }
-    var sink = ArenaDiffSink {
-        buf: Vec[u8].in_arena(arena, 256_usize),
-    };
-    let vtable = WriterVTable {
-        write: arena_diff_write_cb,
-        write_vectored: .None,
-        flush: .None,
-    };
-    var writer: Writer = unsafe {
-        Writer.from_raw((&raw mut sink) as *mut opaque, &raw vtable)
-    };
+    var aw = ArenaWriter.with_capacity_in(arena, 256_usize);
+    var writer: Writer = aw.as_writer();
     let changed: bool = write_unified_diff(
         &mut writer,
         old_text,
@@ -1907,22 +1841,17 @@ pub fn unified_diff_in(
     ) catch {
         return "";
     };
-    if not changed or sink.buf.is_empty() {
+    if not changed or aw.is_empty() {
         return "";
     }
-    let (ptr, len, _, _) = (own sink.buf).into_raw_parts();
-    return unsafe {
-        @str_from_utf8_unchecked(@slice_from_raw_parts(ptr as *u8, len))
-    };
+    return (own aw).into_str_lossy();
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(@size_of[DiffAlgorithm]() == 1_usize and @align_of[DiffAlgorithm]() == 1_usize);
-    @compile_assert(@size_of[DiffOpKind]() == 1_usize and @align_of[DiffOpKind]() == 1_usize);
-    @compile_assert(@size_of[DiffOp]() == 16_usize and @align_of[DiffOp]() == 4_usize);
-    @compile_assert(@implements[DiffOp, IntoBytes]());
-}
+@compile_assert(@size_of[DiffAlgorithm]() == 1_usize and @align_of[DiffAlgorithm]() == 1_usize);
+@compile_assert(@size_of[DiffOpKind]() == 1_usize and @align_of[DiffOpKind]() == 1_usize);
+@compile_assert(@size_of[DiffOp]() == 16_usize and @align_of[DiffOp]() == 4_usize);
+@compile_assert(@implements[DiffOp, IntoBytes]());
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Non-`Copy` test item forcing 100% hash collisions to verify collision-free `TokenKey[T]` interning.
@@ -1968,20 +1897,14 @@ fn exact_dp_lcs_len(seq_a: &[u8], seq_b: &[u8], /): usize {
                 let left: usize = curr_row.get_copy(j) orelse 0_usize;
                 if up > left => up else left
             };
-            if curr_row.get_mut(j +% 1_usize) is .Some(slot) {
-                slot.* = next_val;
-            }
+            _ = curr_row.set(j +% 1_usize, next_val);
             j += 1_usize;
         }
         var copy_j = 0_usize;
         while copy_j <= len_b {
             let val_j: usize = curr_row.get_copy(copy_j) orelse 0_usize;
-            if prev_row.get_mut(copy_j) is .Some(p_slot) {
-                p_slot.* = val_j;
-            }
-            if curr_row.get_mut(copy_j) is .Some(c_slot) {
-                c_slot.* = 0_usize;
-            }
+            _ = prev_row.set(copy_j, val_j);
+            _ = curr_row.set(copy_j, 0_usize);
             copy_j += 1_usize;
         }
         i += 1_usize;
@@ -2080,17 +2003,19 @@ test "diff_slices_in MyersMinimal DP-LCS optimality, max_myers_d: 0 termination,
         var ia = 0_usize;
         while ia < len_a {
             prng_state = prng_state *% 6_364_136_223_846_793_005_u64 +% 1_u64;
-            if buf_a.get_mut(ia) is .Some(slot) {
-                slot.* = (b'a' as usize +% (((prng_state >> 40_u64) as% usize) % alpha_mod)) as% u8;
-            }
+            _ = buf_a.set(
+                ia,
+                (b'a' as usize +% (((prng_state >> 40_u64) as% usize) % alpha_mod)) as% u8,
+            );
             ia += 1_usize;
         }
         var ib = 0_usize;
         while ib < len_b {
             prng_state = prng_state *% 6_364_136_223_846_793_005_u64 +% 1_u64;
-            if buf_b.get_mut(ib) is .Some(slot) {
-                slot.* = (b'a' as usize +% (((prng_state >> 40_u64) as% usize) % alpha_mod)) as% u8;
-            }
+            _ = buf_b.set(
+                ib,
+                (b'a' as usize +% (((prng_state >> 40_u64) as% usize) % alpha_mod)) as% u8,
+            );
             ib += 1_usize;
         }
 
@@ -2225,11 +2150,11 @@ test "diff_slices_in bounds adversarial K = 2048 unbalanced freq == 1 Histogram 
     while i < seq_len {
         let half = (i / 2_usize) as% u32;
         if (i & 1_usize) == 1_usize {
-            write_u32_at(old_seq, i, half);
-            write_u32_at(new_seq, i, half);
+            _ = old_seq.set(i, half);
+            _ = new_seq.set(i, half);
         } else {
-            write_u32_at(old_seq, i, 0x1000_0000_u32 +% half);
-            write_u32_at(new_seq, i, 0x2000_0000_u32 +% half);
+            _ = old_seq.set(i, 0x1000_0000_u32 +% half);
+            _ = new_seq.set(i, 0x2000_0000_u32 +% half);
         }
         i += 1_usize;
     }

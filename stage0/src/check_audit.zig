@@ -2432,7 +2432,7 @@ fn hasUnreachableArmWarning(sink_opt: ?*const DiagnosticSink, arm_span: Span) bo
     return false;
 }
 
-/// Returns `true` if `arm_cst` contains an `if <guard>` clause before `=>`.
+/// Returns `true` if `arm_cst` contains a `where <guard>` (or recovered `if <guard>`) clause before `=>`.
 fn hasMatchArmGuardCst(
     cst_arena: *const LosslessCstArena,
     token_buffer: *const TokenBuffer,
@@ -2451,7 +2451,7 @@ fn hasMatchArmGuardCst(
         if (child.subtree_size <= 1 and !child.token.isNone() and child.token.asInt() < tok_count) {
             const kind = token_buffer.getToken(child.token).kind;
             if (kind == .fat_arrow) return false;
-            if (kind == .kw_if) return true;
+            if (kind == .kw_where or kind == .kw_if) return true;
         }
         cursor += @max(@as(usize, child.subtree_size), 1);
     }
@@ -7340,10 +7340,12 @@ fn walkAndLintCstSubtree(
                 }
                 if (has_passed_const_eq) continue;
             }
-            if (node.kind == .file_end and child_node.kind == .block) {
+            if ((node.kind == .file_end or node.kind == .mod_item) and
+                (child_node.kind == .block or child_node.kind == .compile_assert_item))
+            {
                 continue;
             }
-            if (node.kind == .file_end and
+            if ((node.kind == .file_end or node.kind == .mod_item) and
                 child_node.subtree_size == 1 and !child_node.token.isNone() and
                 checker.token_buffer.getToken(child_node.token).kind == .kw_comptime and
                 child_pos + 1 < children.items.len and
@@ -7353,7 +7355,7 @@ fn walkAndLintCstSubtree(
             }
         }
         const next_in_no_struct_lit_header = switch (child_node.kind) {
-            .if_cond, .while_header, .for_header, .context_binding => true,
+            .if_cond, .while_header, .for_header, .context_binding, .with_resource_binding => true,
             .tuple_or_paren_expr,
             .block,
             .array_expr,
@@ -10103,8 +10105,8 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
         "    let _val: i32 = 1;\n" ++
         "    return;\n" ++
         "}\n\n" ++
-        "@allow(W0202, W0209, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
-        "pub fn suppressed_fn(flag: bool): Option[i32] {\n" ++
+        "@allow(W0202, reason: \"intentional idiomatic test fixture\")\n" ++
+        "pub fn suppressed_fn(flag: bool): i32? {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++
         "    }\n" ++
@@ -10117,20 +10119,20 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
 
     // Generated and non-root files must emit zero `W0202` warnings:
     const gen_fid = FileId.fromInt(10);
-    _ = try db.setInput(gen_fid, "// @generated\npub fn gen_fn(x_val: Option[i32]) { return; }\n", .low);
+    _ = try db.setInput(gen_fid, "// @generated\npub fn gen_fn(x_val: i32?) { return; }\n", .low);
     const gen_sig = try db.resolveSignatures(gen_fid);
     try std.testing.expectEqual(@as(u32, 0), gen_sig.warning_count);
 
     const dep_fid = FileId.fromInt(11);
-    _ = try db.setInput(dep_fid, "pub fn dep_fn(x_val: Option[i32]) { return; }\n", .medium);
+    _ = try db.setInput(dep_fid, "pub fn dep_fn(x_val: i32?) { return; }\n", .medium);
     try db.setFilePackageId(dep_fid, PackageId.fromInt(2));
     const dep_sig = try db.resolveSignatures(dep_fid);
     try std.testing.expectEqual(@as(u32, 0), dep_sig.warning_count);
 
-    // Dedicated `@expect(W0202, W0209, W0407, …)` file must emit zero warnings and remain 100% unedited:
+    // Dedicated `@expect(W0202, W0407, …)` file must emit zero warnings and remain 100% unedited:
     const sup_only_src =
-        "@expect(W0202, W0209, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
-        "pub fn untouched_suppressed(flag: bool): Option[i32] {\n" ++
+        "@expect(W0202, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
+        "pub fn untouched_suppressed(flag: bool): i32? {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++
         "    }\n" ++

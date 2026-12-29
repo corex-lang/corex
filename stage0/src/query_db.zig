@@ -850,8 +850,10 @@ pub const ItemKind = enum(u8) {
     bench_decl = 13,
     /// Foreign ABI block declaration (`extern ["C"] { … }`; flattened into member `DefId` entries).
     ffi_extern_block = 14,
-    /// Foreign or exported static global declaration (`extern ["C"] static [mut] NAME: T;`).
+    /// Foreign or exported static global declaration (`extern ["C"] let/var NAME: T;`).
     extern_static = 15,
+    /// Inline `mod Name { … }` sub-module declaration (`SW-047`).
+    mod_decl = 16,
 };
 
 /// Compact 8-byte token-anchored doc-comment span cached on `ItemTree` and `ItemTreeEntry` (`DR-23` §2.4).
@@ -2217,6 +2219,7 @@ comptime {
 const DEFERRED_STD_TRAIT_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "apply_cli_flag", {} },
     .{ "arbitrary", {} },
+    .{ "close_scoped", {} },
     .{ "deserialize", {} },
     .{ "fill_bytes", {} },
     .{ "flush", {} },
@@ -3161,6 +3164,7 @@ fn astTagToItemKind(tag: AstTag) ?ItemKind {
         .bench_decl => .bench_decl,
         .extern_block_decl => .ffi_extern_block,
         .extern_static_decl => .extern_static,
+        .mod_decl => .mod_decl,
         else => null,
     };
 }
@@ -3379,6 +3383,18 @@ fn extractItemNameSlice(
     if (item_kind == .extern_static) {
         if (!main_token.isNone() and main_token.asInt() < token_buffer.countTokens()) {
             return getTokenLexeme(source, token_buffer, main_token);
+        }
+        return "";
+    }
+    if (item_kind == .mod_decl) {
+        const name_tok = symbol_resolver.findItemNameToken(
+            token_buffer,
+            cst_arena,
+            item_cst_node,
+            main_token,
+        );
+        if (!name_tok.isNone() and name_tok.asInt() < token_buffer.countTokens()) {
+            return getTokenLexeme(source, token_buffer, name_tok);
         }
         return "";
     }
@@ -3761,6 +3777,266 @@ fn extractItemOuterDocSpan(
     };
 }
 
+/// Finds the inner `.call_expr` CST child of a `.compile_assert_item` (skipping leading `.attribute` nodes).
+fn findCompileAssertCallCst(
+    cst_arena: *const LosslessCstArena,
+    item_cst_node: CstNodeIndex,
+) CstNodeIndex {
+    if (item_cst_node.isNone() or item_cst_node.asInt() >= cst_arena.countNodes()) return item_cst_node;
+    const start_idx: usize = item_cst_node.asInt();
+    const root_rec = cst_arena.getNode(item_cst_node);
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    var cursor = start_idx + 1;
+    while (cursor < end_idx) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
+        const sub = cst_arena.getNode(sub_id);
+        if (sub.kind == .attribute) {
+            cursor += @max(@as(usize, sub.subtree_size), 1);
+            continue;
+        }
+        if (sub.subtree_size > 1) return sub_id;
+        cursor += 1;
+    }
+    return item_cst_node;
+}
+
+/// Computes the Early-Cutoff signature fingerprint of an inline `mod Name { … }` item (`SW-047`).
+fn computeModDeclSigFingerprint(
+    source: []const u8,
+    parsed: *const ParsedCstArtifact,
+    is_including_tests: bool,
+    mod_ast_node: NodeIndex,
+    mod_cst_node: CstNodeIndex,
+    mod_name: []const u8,
+    mod_vis: Visibility,
+    depth: u32,
+) Fingerprint128 {
+    var hasher = StructuralHasher.init();
+    hasher.updateU8(0x4D);
+    hasher.updateU8(@backingInt(mod_vis));
+    hasher.updateBytes(mod_name);
+    if (depth > 32 or mod_ast_node.asInt() >= parsed.ast_arena.countNodes()) return hasher.final();
+
+    if (!mod_cst_node.isNone() and mod_cst_node.asInt() < parsed.cst_arena.countNodes()) {
+        const start_idx: usize = mod_cst_node.asInt();
+        const end_idx: usize = @min(
+            start_idx + @max(@as(usize, parsed.cst_arena.getNode(mod_cst_node).subtree_size), 1),
+            parsed.cst_arena.countNodes(),
+        );
+        var header_end = end_idx;
+        var cur = start_idx + 1;
+        while (cur < end_idx) {
+            const sub = parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (sub.kind == .attribute or sub.kind == .visibility_modifier) {
+                cur += @max(@as(usize, sub.subtree_size), 1);
+                continue;
+            }
+            if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+                !sub.token.isNone() and sub.token.asInt() < parsed.token_buffer.countTokens() and
+                parsed.token_buffer.getToken(sub.token).kind == .lbrace)
+            {
+                header_end = cur;
+                break;
+            }
+            cur += 1;
+        }
+        CompilerDb.hashContainerHeaderRangeForCxi(
+            &hasher,
+            source,
+            &parsed.token_buffer,
+            &parsed.cst_arena,
+            start_idx + 1,
+            header_end,
+        );
+    }
+
+    const mod_ast = parsed.ast_arena.getNode(mod_ast_node);
+    if (mod_ast.lhs.tag == .extra and mod_ast.rhs.tag == .extra and mod_ast.rhs.payload > 0) {
+        const inner_items = parsed.ast_arena.getExtraSlice(
+            ExtraIndex.fromInt(mod_ast.lhs.payload),
+            mod_ast.rhs.payload,
+        );
+        for (inner_items) |raw_child_idx| {
+            const child_ast_id = NodeIndex.fromInt(raw_child_idx);
+            if (child_ast_id.asInt() >= parsed.ast_arena.countNodes()) continue;
+            const child_ast = parsed.ast_arena.getNode(child_ast_id);
+            const child_kind = astTagToItemKind(child_ast.tag) orelse continue;
+            if (!is_including_tests and (child_kind == .test_decl or child_kind == .bench_decl)) continue;
+            if (child_kind == .ffi_extern_block) {
+                const block_hdr = parsed.ast_arena.getExternBlockHeader(child_ast_id);
+                const block_ctx = computeExternBlockContext(source, parsed, child_ast_id, block_hdr);
+                hasher.updateU8(@backingInt(child_kind));
+                hasher.updateFingerprint(block_ctx.header_fingerprint);
+                for (parsed.ast_arena.getExternBlockItems(child_ast_id)) |ext_raw| {
+                    const ext_id = NodeIndex.fromInt(ext_raw);
+                    if (ext_id.asInt() >= parsed.ast_arena.countNodes()) continue;
+                    const ext_ast = parsed.ast_arena.getNode(ext_id);
+                    const ext_kind = astTagToItemKind(ext_ast.tag) orelse continue;
+                    const ext_cst = parsed.ast_arena.getCstOrigin(ext_id);
+                    const ext_name = extractItemNameSlice(
+                        source,
+                        &parsed.token_buffer,
+                        &parsed.cst_arena,
+                        ext_kind,
+                        ext_ast.main_token,
+                        ext_cst,
+                    );
+                    var ext_vis = if (ext_kind == .extern_static)
+                        externVisToVisibility(parsed.ast_arena.getExternStaticExtra(ext_id).flags.visibility)
+                    else
+                        extractItemVisibility(source, &parsed.token_buffer, &parsed.cst_arena, ext_cst, ext_ast.main_token);
+                    if (ext_vis == .private and block_ctx.visibility != .private) ext_vis = block_ctx.visibility;
+                    hasher.updateU8(@backingInt(ext_kind));
+                    hasher.updateU8(@backingInt(ext_vis));
+                    hasher.updateBytes(ext_name);
+                    const ext_sig = if (ext_kind == .extern_static)
+                        computeExternStaticSigFingerprint(source, parsed, ext_id, ext_cst, ext_name, ext_vis, block_ctx)
+                    else
+                        computeItemSignatureFingerprint(
+                            source,
+                            &parsed.token_buffer,
+                            &parsed.cst_arena,
+                            ext_cst,
+                            CompilerDb.resolveNestedAstItemBodyCst(parsed, ext_kind, ext_ast, ext_cst),
+                        );
+                    hasher.updateFingerprint(ext_sig);
+                }
+                continue;
+            }
+            const child_cst = parsed.ast_arena.getCstOrigin(child_ast_id);
+            const child_name = extractItemNameSlice(
+                source,
+                &parsed.token_buffer,
+                &parsed.cst_arena,
+                child_kind,
+                child_ast.main_token,
+                child_cst,
+            );
+            const child_vis = extractItemVisibility(
+                source,
+                &parsed.token_buffer,
+                &parsed.cst_arena,
+                child_cst,
+                child_ast.main_token,
+            );
+            hasher.updateU8(@backingInt(child_kind));
+            hasher.updateU8(@backingInt(child_vis));
+            hasher.updateBytes(child_name);
+            if (child_kind == .mod_decl) {
+                hasher.updateFingerprint(computeModDeclSigFingerprint(
+                    source,
+                    parsed,
+                    is_including_tests,
+                    child_ast_id,
+                    child_cst,
+                    child_name,
+                    child_vis,
+                    depth + 1,
+                ));
+            } else if (child_kind == .extern_static) {
+                hasher.updateFingerprint(computeExternStaticSigFingerprint(
+                    source,
+                    parsed,
+                    child_ast_id,
+                    child_cst,
+                    child_name,
+                    child_vis,
+                    null,
+                ));
+            } else {
+                const child_body_cst = if (child_kind == .extern_block and
+                    !child_cst.isNone() and child_cst.asInt() < parsed.cst_arena.countNodes() and
+                    parsed.cst_arena.getNode(child_cst).kind == .compile_assert_item)
+                    findCompileAssertCallCst(&parsed.cst_arena, child_cst)
+                else if (child_kind == .extern_block)
+                    child_cst
+                else
+                    CompilerDb.resolveNestedAstItemBodyCst(parsed, child_kind, child_ast, child_cst);
+                hasher.updateFingerprint(computeItemSignatureFingerprint(
+                    source,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    child_cst,
+                    child_body_cst,
+                ));
+            }
+        }
+    }
+    return hasher.final();
+}
+
+/// Computes the combined body fingerprint of all items inside an inline `mod Name { … }` (`SW-047`).
+fn computeModDeclBodyFingerprint(
+    source: []const u8,
+    parsed: *const ParsedCstArtifact,
+    is_including_tests: bool,
+    mod_ast_node: NodeIndex,
+    depth: u32,
+) Fingerprint128 {
+    var hasher = StructuralHasher.init();
+    hasher.updateU8(0x4E);
+    if (depth > 32 or mod_ast_node.asInt() >= parsed.ast_arena.countNodes()) return hasher.final();
+    const mod_ast = parsed.ast_arena.getNode(mod_ast_node);
+    if (mod_ast.lhs.tag == .extra and mod_ast.rhs.tag == .extra and mod_ast.rhs.payload > 0) {
+        const inner_items = parsed.ast_arena.getExtraSlice(
+            ExtraIndex.fromInt(mod_ast.lhs.payload),
+            mod_ast.rhs.payload,
+        );
+        for (inner_items) |raw_child_idx| {
+            const child_ast_id = NodeIndex.fromInt(raw_child_idx);
+            if (child_ast_id.asInt() >= parsed.ast_arena.countNodes()) continue;
+            const child_ast = parsed.ast_arena.getNode(child_ast_id);
+            const child_kind = astTagToItemKind(child_ast.tag) orelse continue;
+            if (!is_including_tests and (child_kind == .test_decl or child_kind == .bench_decl)) continue;
+            if (child_kind == .mod_decl) {
+                hasher.updateFingerprint(computeModDeclBodyFingerprint(
+                    source,
+                    parsed,
+                    is_including_tests,
+                    child_ast_id,
+                    depth + 1,
+                ));
+                continue;
+            }
+            const child_cst = parsed.ast_arena.getCstOrigin(child_ast_id);
+            const child_body_cst = if (child_kind == .extern_block and
+                !child_cst.isNone() and child_cst.asInt() < parsed.cst_arena.countNodes() and
+                parsed.cst_arena.getNode(child_cst).kind == .compile_assert_item)
+                findCompileAssertCallCst(&parsed.cst_arena, child_cst)
+            else if (child_kind == .extern_block)
+                child_cst
+            else
+                CompilerDb.resolveNestedAstItemBodyCst(parsed, child_kind, child_ast, child_cst);
+            hasher.updateFingerprint(computeItemBodyFingerprint(
+                source,
+                &parsed.token_buffer,
+                &parsed.cst_arena,
+                child_cst,
+                child_body_cst,
+            ));
+        }
+    }
+    return hasher.final();
+}
+
+/// Returns `true` if `mod_ast_node` recursively contains any nested `.impl_decl` item.
+fn hasNestedImplDeclInModAst(ast_arena: *const AstArena, mod_ast_node: NodeIndex, depth: u32) bool {
+    if (depth > 32 or mod_ast_node.isNone() or mod_ast_node.asInt() >= ast_arena.countNodes()) return false;
+    const mod_ast = ast_arena.getNode(mod_ast_node);
+    if (mod_ast.lhs.tag != .extra or mod_ast.rhs.tag != .extra or mod_ast.rhs.payload == 0) return false;
+    for (ast_arena.getExtraSlice(ExtraIndex.fromInt(mod_ast.lhs.payload), mod_ast.rhs.payload)) |raw_child| {
+        const child_id = NodeIndex.fromInt(raw_child);
+        if (child_id.asInt() >= ast_arena.countNodes()) continue;
+        const child_tag = ast_arena.getNode(child_id).tag;
+        if (child_tag == .impl_decl) return true;
+        if (child_tag == .mod_decl and hasNestedImplDeclInModAst(ast_arena, child_id, depth + 1)) return true;
+    }
+    return false;
+}
+
 /// Appends a single top-level or flattened `extern` member `ItemTreeEntry` into `entries_list`.
 fn appendExtractedAstItemEntry(
     allocator: std.mem.Allocator,
@@ -3842,17 +4118,25 @@ fn appendExtractedAstItemEntry(
         }
     } else if (item_kind == .extern_block) {
         body_ast_node = item_ast_node;
-        body_cst_node = item_cst_node;
-        if (!item_cst_node.isNone() and item_cst_node.asInt() >= 2) {
-            const parent_cand = CstNodeIndex.fromInt(item_cst_node.asInt() - 2);
-            const parent_rec = parsed.cst_arena.getNode(parent_cand);
-            if (parent_rec.kind == .block and
-                parent_cand.asInt() + parent_rec.subtree_size >=
-                    item_cst_node.asInt() + parsed.cst_arena.getNode(item_cst_node).subtree_size)
-            {
-                item_cst_node = parent_cand;
+        if (!item_cst_node.isNone() and item_cst_node.asInt() < parsed.cst_arena.countNodes() and
+            parsed.cst_arena.getNode(item_cst_node).kind == .compile_assert_item)
+        {
+            body_cst_node = findCompileAssertCallCst(&parsed.cst_arena, item_cst_node);
+        } else {
+            body_cst_node = item_cst_node;
+            if (!item_cst_node.isNone() and item_cst_node.asInt() >= 2) {
+                const parent_cand = CstNodeIndex.fromInt(item_cst_node.asInt() - 2);
+                const parent_rec = parsed.cst_arena.getNode(parent_cand);
+                if (parent_rec.kind == .block and
+                    parent_cand.asInt() + parent_rec.subtree_size >=
+                        item_cst_node.asInt() + parsed.cst_arena.getNode(item_cst_node).subtree_size)
+                {
+                    item_cst_node = parent_cand;
+                }
             }
         }
+    } else if (item_kind == .mod_decl) {
+        body_ast_node = item_ast_node;
     }
 
     const raw_name = extractItemNameSlice(
@@ -3897,6 +4181,17 @@ fn appendExtractedAstItemEntry(
             visibility,
             enclosing_ctx,
         )
+    else if (item_kind == .mod_decl)
+        computeModDeclSigFingerprint(
+            source,
+            parsed,
+            is_including_tests,
+            item_ast_node,
+            item_cst_node,
+            interned_name,
+            visibility,
+            0,
+        )
     else blk_sig: {
         const base_sig_fp = computeItemSignatureFingerprint(
             source,
@@ -3917,6 +4212,14 @@ fn appendExtractedAstItemEntry(
 
     const body_fp = if (item_kind == .extern_static)
         Fingerprint128.ZERO
+    else if (item_kind == .mod_decl)
+        computeModDeclBodyFingerprint(
+            source,
+            parsed,
+            is_including_tests,
+            item_ast_node,
+            0,
+        )
     else
         computeItemBodyFingerprint(
             source,
@@ -4044,7 +4347,11 @@ fn extractItemTreeFromAst(
     }
     var has_impl_decl = false;
     for (entries_list.items) |entry| {
-        if (entry.kind == .impl_decl) has_impl_decl = true;
+        if (entry.kind == .impl_decl or
+            (entry.kind == .mod_decl and hasNestedImplDeclInModAst(&parsed.ast_arena, entry.ast_node, 0)))
+        {
+            has_impl_decl = true;
+        }
         sig_tree_hasher.updateU32(entry.def_id.asInt());
         sig_tree_hasher.updateU8(@backingInt(entry.kind));
         sig_tree_hasher.updateU8(@backingInt(entry.visibility));
@@ -4285,7 +4592,7 @@ fn findMemberIdentSpanInOwnerCst(
             .union_sym => sub.kind == .union_item,
             .bit_field_sym => sub.kind == .bit_field_item,
             .trait_sym => sub.kind == .trait_item,
-            .module_sym => sub.kind == .use_item,
+            .module_sym => sub.kind == .use_item or sub.kind == .mod_item,
             .extern_static_sym => sub.kind == .extern_static_item,
             .use_alias_sym => sub.kind == .use_item or symbol_resolver.isUseSymbolTreeKind(sub.kind),
             .local_let_sym, .local_var_sym => sub.kind == .ident_pat or
@@ -10472,15 +10779,18 @@ pub const CompilerDb = struct {
             &local_diag,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => mir.lowerHirToMirForSastWithSubscripts(
-                self.allocator,
-                &spec_store,
-                ext_sub_stores.items,
-                &self.type_pool,
-                &self.symbol_table,
-                &self.interner,
-                &local_diag,
-            ) catch return error.OutOfMemory,
+            else => blk_sast: {
+                local_diag.resetRetainingCapacity();
+                break :blk_sast mir.lowerHirToMirForSastWithSubscripts(
+                    self.allocator,
+                    &spec_store,
+                    ext_sub_stores.items,
+                    &self.type_pool,
+                    &self.symbol_table,
+                    &self.interner,
+                    &local_diag,
+                ) catch return error.OutOfMemory;
+            },
         };
         errdefer bundle_ptr.deinit();
 
@@ -13185,6 +13495,156 @@ pub const CompilerDb = struct {
         );
     }
 
+    /// Appends externally `.public` inline `mod Name { … }` headers and public children into `public_hasher` (`SW-047`).
+    fn hashInlineModForPublicCxi(
+        self: *CompilerDb,
+        public_hasher: *StructuralHasher,
+        opt_checker: ?*TypeChecker,
+        enclosing_scope: ScopeId,
+        source: []const u8,
+        parsed: *const ParsedCstArtifact,
+        mod_ast_id: NodeIndex,
+        mod_cst_id: CstNodeIndex,
+        mod_name: []const u8,
+        depth: u32,
+    ) void {
+        if (depth > 32 or mod_ast_id.asInt() >= parsed.ast_arena.countNodes()) return;
+        if (opt_checker) |chk| {
+            if (!chk.isCstNodeCfgEnabled(mod_cst_id)) return;
+        }
+        public_hasher.updateU8(0xCD);
+        public_hasher.updateBytes(mod_name);
+        if (!mod_cst_id.isNone() and mod_cst_id.asInt() < parsed.cst_arena.countNodes()) {
+            const start_idx: usize = mod_cst_id.asInt();
+            const end_idx: usize = @min(
+                start_idx + @max(@as(usize, parsed.cst_arena.getNode(mod_cst_id).subtree_size), 1),
+                parsed.cst_arena.countNodes(),
+            );
+            var header_end = end_idx;
+            var cur = start_idx + 1;
+            while (cur < end_idx) {
+                const sub = parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (sub.kind == .attribute or sub.kind == .visibility_modifier) {
+                    cur += @max(@as(usize, sub.subtree_size), 1);
+                    continue;
+                }
+                if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+                    !sub.token.isNone() and sub.token.asInt() < parsed.token_buffer.countTokens() and
+                    parsed.token_buffer.getToken(sub.token).kind == .lbrace)
+                {
+                    header_end = cur;
+                    break;
+                }
+                cur += 1;
+            }
+            hashContainerHeaderRangeForCxi(
+                public_hasher,
+                source,
+                &parsed.token_buffer,
+                &parsed.cst_arena,
+                start_idx + 1,
+                header_end,
+            );
+        }
+
+        var child_mod_scope = enclosing_scope;
+        if (!enclosing_scope.isNone()) {
+            if (self.interner.lookup(mod_name)) |mod_sym_id| {
+                const mod_sym_idx = self.symbol_table.lookupInScopeDirect(
+                    enclosing_scope,
+                    mod_sym_id,
+                    symbol_resolver.NamespaceMask.VALUE_ONLY,
+                );
+                if (!mod_sym_idx.isNone() and !self.symbol_table.getSymbol(mod_sym_idx).target_scope.isNone()) {
+                    child_mod_scope = self.symbol_table.getSymbol(mod_sym_idx).target_scope;
+                }
+            }
+        }
+
+        const mod_ast = parsed.ast_arena.getNode(mod_ast_id);
+        var pub_child_count: u32 = 0;
+        if (mod_ast.lhs.tag == .extra and mod_ast.rhs.tag == .extra and mod_ast.rhs.payload > 0) {
+            for (parsed.ast_arena.getExtraSlice(
+                ExtraIndex.fromInt(mod_ast.lhs.payload),
+                mod_ast.rhs.payload,
+            )) |raw_child_id| {
+                const child_ast_id = NodeIndex.fromInt(raw_child_id);
+                if (child_ast_id.asInt() >= parsed.ast_arena.countNodes()) continue;
+                const child_ast = parsed.ast_arena.getNode(child_ast_id);
+                const child_kind = astTagToItemKind(child_ast.tag) orelse continue;
+                if (child_kind == .test_decl or child_kind == .bench_decl) continue;
+                if (child_kind == .impl_decl) {
+                    if (opt_checker) |chk| {
+                        self.hashImplDeclForPublicCxi(
+                            public_hasher,
+                            chk,
+                            child_mod_scope,
+                            source,
+                            parsed,
+                            child_ast_id,
+                        );
+                    }
+                    continue;
+                }
+                const child_cst = parsed.ast_arena.getCstOrigin(child_ast_id);
+                if (opt_checker) |chk| {
+                    if (!chk.isCstNodeCfgEnabled(child_cst)) continue;
+                }
+                const child_vis = extractItemVisibility(
+                    source,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    child_cst,
+                    child_ast.main_token,
+                );
+                if (child_vis != .public) continue;
+                const child_name = extractItemNameSlice(
+                    source,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    child_kind,
+                    child_ast.main_token,
+                    child_cst,
+                );
+                pub_child_count += 1;
+                if (child_kind == .mod_decl) {
+                    self.hashInlineModForPublicCxi(
+                        public_hasher,
+                        opt_checker,
+                        child_mod_scope,
+                        source,
+                        parsed,
+                        child_ast_id,
+                        child_cst,
+                        child_name,
+                        depth + 1,
+                    );
+                    continue;
+                }
+                const child_body_cst = resolveNestedAstItemBodyCst(parsed, child_kind, child_ast, child_cst);
+                public_hasher.updateU8(@backingInt(child_kind));
+                public_hasher.updateBytes(child_name);
+                public_hasher.updateFingerprint(computeItemSignatureFingerprint(
+                    source,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    child_cst,
+                    child_body_cst,
+                ));
+                if (child_kind == .const_decl) {
+                    public_hasher.updateFingerprint(computeItemBodyFingerprint(
+                        source,
+                        &parsed.token_buffer,
+                        &parsed.cst_arena,
+                        child_cst,
+                        child_body_cst,
+                    ));
+                }
+            }
+        }
+        public_hasher.updateU32(pub_child_count);
+    }
+
     /// Appends externally `.public` `impl` headers and member signatures/consts into `public_hasher`.
     fn hashImplDeclForPublicCxi(
         self: *CompilerDb,
@@ -14775,6 +15235,20 @@ pub const CompilerDb = struct {
                     if (!checker.isCstNodeCfgEnabled(entry.cst_node)) continue;
                     public_count += 1;
 
+                    if (entry.kind == .mod_decl) {
+                        self.hashInlineModForPublicCxi(
+                            &public_cxi_hasher,
+                            &checker,
+                            mod_scope,
+                            post_input_ptr.owned_text,
+                            post_parsed_ptr,
+                            entry.ast_node,
+                            entry.cst_node,
+                            entry.name_text,
+                            0,
+                        );
+                        continue;
+                    }
                     public_cxi_hasher.updateU8(@backingInt(entry.kind));
                     public_cxi_hasher.updateBytes(entry.name_text);
                     public_cxi_hasher.updateFingerprint(entry.signature_fingerprint);
@@ -14861,9 +15335,25 @@ pub const CompilerDb = struct {
                 }
             }
         } else {
+            const fallback_input_opt = self.source_inputs.getPtr(file_id.asInt());
+            const fallback_parsed_opt = self.parsed_artifacts.getPtr(file_id.asInt());
             for ((try self.extractItemTree(file_id)).entries) |entry| {
                 if (entry.isPublicOutsidePkg()) {
                     public_count += 1;
+                    if (entry.kind == .mod_decl and fallback_input_opt != null and fallback_parsed_opt != null) {
+                        self.hashInlineModForPublicCxi(
+                            &public_cxi_hasher,
+                            null,
+                            mod_scope,
+                            fallback_input_opt.?.owned_text,
+                            fallback_parsed_opt.?,
+                            entry.ast_node,
+                            entry.cst_node,
+                            entry.name_text,
+                            0,
+                        );
+                        continue;
+                    }
                     public_cxi_hasher.updateU8(@backingInt(entry.kind));
                     public_cxi_hasher.updateBytes(entry.name_text);
                     public_cxi_hasher.updateFingerprint(entry.signature_fingerprint);
@@ -15090,6 +15580,181 @@ pub const CompilerDb = struct {
         return list.toOwnedSlice(allocator);
     }
 
+    /// Recursively refreshes live `ast_node`, `cst_node`, and `decl_span` handles inside an inline `mod` (`SW-047`).
+    fn refreshInlineModLiveAstAndCstRecursive(
+        self: *CompilerDb,
+        file_id: FileId,
+        source: []const u8,
+        parsed_ptr: *const ParsedCstArtifact,
+        is_including_tests: bool,
+        mod_scope: ScopeId,
+        mod_ast_id: NodeIndex,
+        depth: u32,
+    ) QueryError!void {
+        if (depth > 32 or mod_scope.isNone() or mod_ast_id.isNone() or
+            mod_ast_id.asInt() >= parsed_ptr.ast_arena.countNodes())
+        {
+            return;
+        }
+        const mod_ast = parsed_ptr.ast_arena.getNode(mod_ast_id);
+        if (mod_ast.lhs.tag != .extra or mod_ast.rhs.tag != .extra or mod_ast.rhs.payload == 0) return;
+        const inner_items = parsed_ptr.ast_arena.getExtraSlice(
+            ExtraIndex.fromInt(mod_ast.lhs.payload),
+            mod_ast.rhs.payload,
+        );
+        const scope_members = self.symbol_table.getScopeMembers(mod_scope);
+
+        for (inner_items) |raw_child_id| {
+            const child_ast_id = NodeIndex.fromInt(raw_child_id);
+            if (child_ast_id.asInt() >= parsed_ptr.ast_arena.countNodes()) continue;
+            const child_ast = parsed_ptr.ast_arena.getNode(child_ast_id);
+            if (child_ast.tag == .item_hole or child_ast.tag == .use_decl or child_ast.tag == .file_cfg_decl) continue;
+            if (!is_including_tests and (child_ast.tag == .test_decl or child_ast.tag == .bench_decl)) continue;
+
+            const child_cst = parsed_ptr.ast_arena.getCstOrigin(child_ast_id);
+            if (child_ast.tag == .impl_decl) {
+                const live_impl_view = parsed_ptr.ast_arena.getImplDeclView(child_ast_id, parsed_ptr.node_extra_end);
+                const impl_span_opt = symbol_resolver.computeCstSubtreeSpan(
+                    file_id,
+                    &parsed_ptr.token_buffer,
+                    &parsed_ptr.cst_arena,
+                    child_cst,
+                );
+                if (impl_span_opt) |impl_span| {
+                    var target_it = self.symbol_table.impl_member_target_ord.iterator();
+                    while (target_it.next()) |target_kv| {
+                        const mem_raw = target_kv.key_ptr.*;
+                        if (mem_raw >= self.symbol_table.countSymbols()) continue;
+                        const mem_sym = self.symbol_table.getSymbol(SymbolIndex.fromInt(mem_raw)).*;
+                        if (mem_sym.decl_span.file_id != file_id) continue;
+                        if (mem_sym.decl_span.start_byte >= impl_span.start_byte and
+                            mem_sym.decl_span.start_byte < impl_span.end_byte)
+                        {
+                            const t_ord = target_kv.value_ptr.*;
+                            if (t_ord < live_impl_view.countTargets()) {
+                                self.symbol_table.impl_member_target_node.put(
+                                    self.symbol_table.allocator,
+                                    mem_raw,
+                                    live_impl_view.getTarget(t_ord),
+                                ) catch return error.OutOfMemory;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (child_ast.tag == .extern_block_decl) continue;
+
+            const child_kind = astTagToItemKind(child_ast.tag) orelse continue;
+            const child_name = extractItemNameSlice(
+                source,
+                &parsed_ptr.token_buffer,
+                &parsed_ptr.cst_arena,
+                child_kind,
+                child_ast.main_token,
+                child_cst,
+            );
+            if (child_name.len == 0) continue;
+            const live_hdr_span = findHeaderIdentSpanInCst(
+                source,
+                file_id,
+                &parsed_ptr.token_buffer,
+                &parsed_ptr.cst_arena,
+                child_cst,
+                child_name,
+                false,
+            );
+
+            var best_sym_idx: SymbolIndex = .none;
+            var best_dist: u32 = std.math.maxInt(u32);
+            for (scope_members) |cand_idx| {
+                const cand = self.symbol_table.getSymbol(cand_idx).*;
+                if (cand.flags.is_builtin or cand.flags.is_imported) continue;
+                if (cand.decl_span.file_id != file_id) continue;
+                if (!std.mem.eql(u8, cand.name_text, child_name)) continue;
+                const kind_ok = switch (child_kind) {
+                    .mod_decl => cand.kind == .module_sym,
+                    .struct_decl => cand.kind == .struct_sym or cand.kind == .bit_field_sym,
+                    .enum_decl => cand.kind == .enum_sym,
+                    .union_decl => cand.kind == .union_sym,
+                    .trait_decl => cand.kind == .trait_sym,
+                    .type_alias_decl => cand.kind == .type_alias_sym or
+                        cand.kind == .type_group_sym or
+                        cand.kind == .bit_field_sym,
+                    .const_decl => cand.kind == .const_sym,
+                    .fn_decl, .subscript_decl, .test_decl, .bench_decl => cand.kind == .fn_sym,
+                    .extern_static => cand.kind == .extern_static_sym,
+                    else => false,
+                };
+                if (!kind_ok) continue;
+                const dist: u32 = if (live_hdr_span) |sp|
+                    (if (sp.start_byte >= cand.decl_span.start_byte)
+                        sp.start_byte - cand.decl_span.start_byte
+                    else
+                        cand.decl_span.start_byte - sp.start_byte)
+                else
+                    0;
+                if (best_sym_idx.isNone() or dist < best_dist) {
+                    best_sym_idx = cand_idx;
+                    best_dist = dist;
+                }
+            }
+            if (best_sym_idx.isNone()) continue;
+
+            const child_mut = self.symbol_table.getSymbolMut(best_sym_idx);
+            child_mut.ast_node = child_ast_id;
+            child_mut.cst_node = child_cst;
+            if (live_hdr_span) |sp| {
+                child_mut.decl_span = sp;
+            }
+            const child_target_scope = child_mut.target_scope;
+            if (child_kind == .mod_decl and !child_target_scope.isNone()) {
+                try self.refreshInlineModLiveAstAndCstRecursive(
+                    file_id,
+                    source,
+                    parsed_ptr,
+                    is_including_tests,
+                    child_target_scope,
+                    child_ast_id,
+                    depth + 1,
+                );
+            } else if (!child_target_scope.isNone()) {
+                for (self.symbol_table.getScopeMembers(child_target_scope)) |sub_mem_idx| {
+                    const sub_rec = self.symbol_table.getSymbol(sub_mem_idx).*;
+                    if (sub_rec.flags.is_builtin or sub_rec.decl_span.file_id != file_id) continue;
+                    if (sub_rec.kind != .field_sym and
+                        sub_rec.kind != .enum_variant_sym and
+                        sub_rec.kind != .fn_sym)
+                    {
+                        continue;
+                    }
+                    if (findMemberIdentSpanInOwnerCst(
+                        source,
+                        file_id,
+                        &parsed_ptr.token_buffer,
+                        &parsed_ptr.cst_arena,
+                        child_cst,
+                        sub_rec.kind,
+                        sub_rec.name_text,
+                        sub_rec.decl_span.start_byte,
+                    )) |sub_sp| {
+                        const sub_mut = self.symbol_table.getSymbolMut(sub_mem_idx);
+                        sub_mut.decl_span = sub_sp;
+                        if (findEnclosingMemberDeclCst(
+                            &parsed_ptr.token_buffer,
+                            &parsed_ptr.cst_arena,
+                            child_cst,
+                            sub_rec.kind,
+                            sub_sp.start_byte,
+                        )) |sub_cst| {
+                            sub_mut.cst_node = sub_cst;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Synchronizes item/member/import AST/CST handles, `decl_span`s, and `file_side_tables` after Early Cutoff.
     fn ensureFreshSignatureAstAndSideTables(self: *CompilerDb, file_id: FileId) QueryError!void {
         const sync_ptr = self.file_sig_sync_states.getPtr(file_id.asInt()) orelse return;
@@ -15126,8 +15791,19 @@ pub const CompilerDb = struct {
                                 sym_mut.decl_span = live_sp;
                             }
                         }
-                        if (!sym_mut.target_scope.isNone()) {
-                            for (self.symbol_table.getScopeMembers(sym_mut.target_scope)) |mem_idx| {
+                        const target_scope_snap = sym_mut.target_scope;
+                        if (entry.kind == .mod_decl and !target_scope_snap.isNone()) {
+                            try self.refreshInlineModLiveAstAndCstRecursive(
+                                file_id,
+                                input_ptr.owned_text,
+                                parsed_ptr,
+                                is_including_tests,
+                                target_scope_snap,
+                                entry.ast_node,
+                                0,
+                            );
+                        } else if (!target_scope_snap.isNone()) {
+                            for (self.symbol_table.getScopeMembers(target_scope_snap)) |mem_idx| {
                                 const mem_rec = self.symbol_table.getSymbol(mem_idx).*;
                                 if (mem_rec.flags.is_builtin or mem_rec.decl_span.file_id != file_id) continue;
                                 if (mem_rec.kind != .field_sym and mem_rec.kind != .enum_variant_sym and mem_rec.kind != .fn_sym) continue;
@@ -15400,9 +16076,23 @@ pub const CompilerDb = struct {
             const cid = CstNodeIndex.fromInt(@intCast(cur));
             const crec = cst_arena.getNode(cid);
             const matches_kind = switch (sym_kind) {
-                .field_sym => crec.kind == .struct_field,
+                .field_sym => crec.kind == .struct_field or
+                    crec.kind == .tuple_struct_field or
+                    crec.kind == .bit_field_member,
                 .enum_variant_sym => crec.kind == .enum_variant,
-                .fn_sym => crec.kind == .fn_item or crec.kind == .subscript_item,
+                .fn_sym => crec.kind == .fn_item or
+                    crec.kind == .subscript_item or
+                    crec.kind == .trait_member or
+                    crec.kind == .impl_member,
+                .module_sym => crec.kind == .mod_item or crec.kind == .use_item,
+                .struct_sym => crec.kind == .struct_item,
+                .enum_sym => crec.kind == .enum_item,
+                .union_sym => crec.kind == .union_item,
+                .bit_field_sym => crec.kind == .bit_field_item,
+                .trait_sym => crec.kind == .trait_item,
+                .const_sym => crec.kind == .const_item,
+                .type_alias_sym, .type_group_sym => crec.kind == .type_alias_item,
+                .extern_static_sym => crec.kind == .extern_static_item,
                 else => false,
             };
             if (!matches_kind) continue;
@@ -16269,6 +16959,32 @@ pub const CompilerDb = struct {
                 }
             }
 
+            // Hash `with_clause_finalizers` and `for_close_finalizers` so `Scoped` signature edits invalidate callers:
+            hasher.updateU32(st_ptr.with_clause_finalizers.count());
+            var with_fin_it = st_ptr.with_clause_finalizers.valueIterator();
+            while (with_fin_it.next()) |fin_sym_ptr| {
+                const fin_sym_idx = fin_sym_ptr.*;
+                if (!fin_sym_idx.isNone() and fin_sym_idx.asInt() < self.symbol_table.countSymbols()) {
+                    const fin_rec = self.symbol_table.getSymbol(fin_sym_idx).*;
+                    const fin_def = if (!fin_rec.def_id.isNone()) fin_rec.def_id else fin_rec.owner_def_id;
+                    if (!fin_def.isNone() and fin_def != def_id) {
+                        try referenced_defs.put(self.allocator, fin_def.asInt(), {});
+                    }
+                }
+            }
+            hasher.updateU32(st_ptr.for_close_finalizers.count());
+            var for_fin_it = st_ptr.for_close_finalizers.valueIterator();
+            while (for_fin_it.next()) |fin_sym_ptr| {
+                const fin_sym_idx = fin_sym_ptr.*;
+                if (!fin_sym_idx.isNone() and fin_sym_idx.asInt() < self.symbol_table.countSymbols()) {
+                    const fin_rec = self.symbol_table.getSymbol(fin_sym_idx).*;
+                    const fin_def = if (!fin_rec.def_id.isNone()) fin_rec.def_id else fin_rec.owner_def_id;
+                    if (!fin_def.isNone() and fin_def != def_id) {
+                        try referenced_defs.put(self.allocator, fin_def.asInt(), {});
+                    }
+                }
+            }
+
             // Record fine-grained `def_signature` dependencies on referenced callees/items:
             sorted_keys.clearRetainingCapacity();
             var ref_iter = referenced_defs.keyIterator();
@@ -16479,7 +17195,7 @@ pub const CompilerDb = struct {
     }
 
     /// Resolves a per-symbol or revision-invariant `(owner_def_id, name)` `FnRegionSummary` for `sym_idx`.
-    fn lookupMethodSastSummary(self: *const CompilerDb, sym_idx: SymbolIndex) ?mir_sast.FnRegionSummary {
+    pub fn lookupMethodSastSummary(self: *const CompilerDb, sym_idx: SymbolIndex) ?mir_sast.FnRegionSummary {
         if (sym_idx.isNone()) return null;
         if (self.sast_sym_summaries.get(sym_idx.asInt())) |method_sum| {
             return method_sum;
@@ -19860,15 +20576,51 @@ pub const CompilerDb = struct {
         return false;
     }
 
-    /// Recursively marks nominal/alias symbols referenced inside `ty_id` as used from `caller_scope`.
-    /// Marks lexical `cli` / `serde` module imports used when `schema_ty` resolves via `@cli_*` / `@serde` fallback.
-    fn replayAttrSchemaModuleUsage(self: *CompilerDb, caller_scope: ScopeId, schema_ty: TypeId) void {
+    /// Marks selective `@attribute_schema` aliases and `cli` / `serde` module imports used on `attr_inst`.
+    fn replayAttrSchemaModuleUsage(
+        self: *CompilerDb,
+        caller_scope: ScopeId,
+        attr_inst: type_system.AttrInstance,
+    ) void {
+        if (!attr_inst.invoked_name.isNone()) {
+            switch (self.symbol_table.lookupLexical(
+                caller_scope,
+                attr_inst.invoked_name,
+                symbol_resolver.NamespaceMask.TYPE_ONLY,
+            )) {
+                .found => |found_attr_idx| {
+                    self.symbol_table.markLexicalSymbolUsed(
+                        caller_scope,
+                        attr_inst.invoked_name,
+                        found_attr_idx,
+                    );
+                },
+                else => {},
+            }
+        }
+        const schema_ty = attr_inst.schema_type_id;
         if (schema_ty.isError() or schema_ty.toU32() < TypeId.first_dynamic.toU32()) return;
         const tnode = self.type_pool.getNode(schema_ty);
         if (tnode.tag != .struct_ty) return;
         const sym_idx = SymbolIndex.fromInt(tnode.rhs);
         if (sym_idx.isNone() or sym_idx.asInt() >= self.symbol_table.countSymbols()) return;
         const schema_sym = self.symbol_table.getSymbol(sym_idx).*;
+        if (!schema_sym.name.isNone()) {
+            switch (self.symbol_table.lookupLexical(
+                caller_scope,
+                schema_sym.name,
+                symbol_resolver.NamespaceMask.TYPE_ONLY,
+            )) {
+                .found => |found_schema_idx| {
+                    self.symbol_table.markLexicalSymbolUsed(
+                        caller_scope,
+                        schema_sym.name,
+                        found_schema_idx,
+                    );
+                },
+                else => {},
+            }
+        }
         if (schema_sym.scope_id.isNone() or
             self.symbol_table.scope_arena.getScope(schema_sym.scope_id).pkg_id != .std_core)
         {
@@ -20260,8 +21012,8 @@ pub const CompilerDb = struct {
                 for (file_st.attr_instances) |attr_inst| {
                     if (!attr_inst.schema_type_id.isError()) {
                         self.replayTypeNominalUsage(file_mod_sc, attr_inst.schema_type_id, 0);
-                        self.replayAttrSchemaModuleUsage(file_mod_sc, attr_inst.schema_type_id);
                     }
+                    self.replayAttrSchemaModuleUsage(file_mod_sc, attr_inst);
                 }
             }
 
@@ -20397,7 +21149,19 @@ pub const CompilerDb = struct {
                 for (st_ptr.attr_instances) |attr_inst| {
                     if (!attr_inst.schema_type_id.isError()) {
                         self.replayTypeNominalUsage(caller_scope, attr_inst.schema_type_id, 0);
-                        self.replayAttrSchemaModuleUsage(caller_scope, attr_inst.schema_type_id);
+                    }
+                    self.replayAttrSchemaModuleUsage(caller_scope, attr_inst);
+                }
+                var with_fin_it = st_ptr.with_clause_finalizers.valueIterator();
+                while (with_fin_it.next()) |fin_sym_ptr| {
+                    if (!fin_sym_ptr.*.isNone()) {
+                        self.symbol_table.markTargetScopeSymbolUsed(caller_scope, fin_sym_ptr.*);
+                    }
+                }
+                var for_fin_it = st_ptr.for_close_finalizers.valueIterator();
+                while (for_fin_it.next()) |fin_sym_ptr| {
+                    if (!fin_sym_ptr.*.isNone()) {
+                        self.symbol_table.markTargetScopeSymbolUsed(caller_scope, fin_sym_ptr.*);
                     }
                 }
                 var interp_it = st_ptr.string_interps.iterator();
@@ -21002,6 +21766,19 @@ pub const CompilerDb = struct {
                 }
 
                 if (eff_rules.isEnabled(.unused_import)) {
+                    const is_file_including_tests = try self.isIncludingTestsForFile(file_id);
+                    var file_skipped_test_idents: std.AutoHashMapUnmanaged(SymbolId, void) = .empty;
+                    defer file_skipped_test_idents.deinit(self.allocator);
+                    if (!is_file_including_tests) {
+                        symbol_resolver.collectFileSkippedTestBenchIdents(
+                            self.allocator,
+                            &self.interner,
+                            source,
+                            &parsed_ptr.token_buffer,
+                            &parsed_ptr.cst_arena,
+                            &file_skipped_test_idents,
+                        ) catch return error.OutOfMemory;
+                    }
                     symbol_resolver.emitFileUnusedImportWarnings(
                         &self.symbol_table,
                         &self.interner,
@@ -21010,6 +21787,7 @@ pub const CompilerDb = struct {
                         &parsed_ptr.token_buffer,
                         &parsed_ptr.cst_arena,
                         &file_inactive_cfg_idents,
+                        if (!is_file_including_tests) &file_skipped_test_idents else null,
                         sup_table_ptr,
                         &tracker,
                         eff_rules,
@@ -22555,6 +23333,38 @@ pub const CompilerDb = struct {
             var path_hasher = std.hash.Wyhash.init(0);
             path_hasher.update(vpath);
             if (!sym.scope_id.isNone() and sym.scope_id.asInt() < self.symbol_table.scope_arena.scopes.len) {
+                var inline_mod_names: [16][]const u8 = undefined;
+                var inline_mod_count: usize = 0;
+                var walk_mod = self.symbol_table.scope_arena.scopes.get(sym.scope_id.asInt()).enclosing_module;
+                var mod_hops: u8 = 0;
+                while (!walk_mod.isNone() and
+                    walk_mod.asInt() < self.symbol_table.scope_arena.scopes.len and
+                    mod_hops < 16) : (mod_hops += 1)
+                {
+                    const parent_mod = self.symbol_table.scope_arena.findImmediateParentModule(walk_mod);
+                    if (parent_mod.isNone()) break;
+                    const walk_rec = self.symbol_table.scope_arena.scopes.get(walk_mod.asInt());
+                    if (walk_rec.file_id != sym.decl_span.file_id) break;
+                    for (self.symbol_table.getScopeMembers(parent_mod)) |pm_idx| {
+                        const pm_sym = self.symbol_table.getSymbol(pm_idx).*;
+                        if (pm_sym.kind == .module_sym and !pm_sym.flags.is_imported and
+                            pm_sym.target_scope == walk_mod)
+                        {
+                            if (inline_mod_count < inline_mod_names.len) {
+                                inline_mod_names[inline_mod_count] = pm_sym.name_text;
+                                inline_mod_count += 1;
+                            }
+                            break;
+                        }
+                    }
+                    walk_mod = parent_mod;
+                }
+                while (inline_mod_count > 0) {
+                    inline_mod_count -= 1;
+                    path_hasher.update("::");
+                    path_hasher.update(inline_mod_names[inline_mod_count]);
+                }
+
                 const sym_scope_rec = self.symbol_table.scope_arena.scopes.get(sym.scope_id.asInt());
                 if (sym_scope_rec.kind == .nominal_type_scope and !sym_scope_rec.owner_def_id.isNone()) {
                     if (self.symbol_table.def_to_symbol.get(sym_scope_rec.owner_def_id.asInt())) |owner_sym_idx| {
@@ -22616,7 +23426,8 @@ pub const CompilerDb = struct {
                 if (mem_sym_idx.isNone() or mem_sym_idx.asInt() >= self.symbol_table.countSymbols()) continue;
                 const mem_sym = self.symbol_table.getSymbol(mem_sym_idx).*;
 
-                if (mem_sym.kind == .module_sym and !mem_sym.flags.is_imported and !mem_sym.target_scope.isNone() and
+                if (mem_sym.kind == .module_sym and mem_sym.visibility == .public and
+                    !mem_sym.flags.is_imported and !mem_sym.target_scope.isNone() and
                     file_set.contains(mem_sym.decl_span.file_id.asInt()))
                 {
                     if (!(try visited_scopes.getOrPut(self.allocator, mem_sym.target_scope.asInt())).found_existing) {
@@ -24145,7 +24956,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
         \\pub fn helper_fn(): i32 { return 7; }
         \\test "alpha case" { _ = helper_fn(); }
         \\test "beta case" { _ = helper_fn(); }
-        \\bench "throughput loop" (bencher: &var Bencher) { _ = bencher; }
+        \\bench "throughput loop" (bencher: &mut Bencher) { _ = bencher; }
     ;
     _ = try db.setInput(tb_file, tb_src, .low);
     const tb_tree_with = try db.extractItemTree(tb_file);
@@ -24441,11 +25252,11 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
         \\    let check_val: i32 = 1;
         \\}
         \\pub extern "C" {
-        \\    fn c_open(path: *const u8, flags: i32): i32;
-        \\    static mut ERRNO: i32;
+        \\    fn c_open(path: *u8, flags: i32): i32;
+        \\    var ERRNO: i32;
         \\}
         \\@thread_local
-        \\extern "C" static LAST_CODE: u32;
+        \\extern "C" let LAST_CODE: u32;
     ;
     const rev_ffi_1 = try db.setInput(ffi_file, ffi_src_v1, .low);
     const tree_ffi_1 = try db.extractItemTree(ffi_file);
@@ -24472,11 +25283,11 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
         \\    let check_val: i32 = 1;
         \\}
         \\pub extern "C" {
-        \\    fn c_open(path: *const u8, flags: i32, mode: u32): i32;
-        \\    static mut ERRNO: i32;
+        \\    fn c_open(path: *u8, flags: i32, mode: u32): i32;
+        \\    var ERRNO: i32;
         \\}
         \\@thread_local
-        \\extern "C" static LAST_CODE: u32;
+        \\extern "C" let LAST_CODE: u32;
     ;
     const rev_ffi_2 = try db.setInput(ffi_file, ffi_src_v2, .low);
     try std.testing.expect(rev_ffi_2.isAfter(rev_ffi_1));
@@ -24506,7 +25317,7 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
     const vfid_first = try db.storeCImportTranslation(
         "int puts(const char*);",
         &defines_a,
-        "pub extern \"C\" fn puts(msg: *const i8): i32;\n",
+        "pub extern \"C\" fn puts(msg: *i8): i32;\n",
         null,
     );
     try std.testing.expectEqual(Durability.medium, db.source_inputs.get(vfid_first.asInt()).?.durability);

@@ -7,6 +7,8 @@
 /# All thread-local scratch and size-class allocator states (`16 B .. 32 KiB`) initialize from
 /# zeroed `.tbss`/`.bss` memory (`@tls_scratch_ptr`, `@tls_alloc_state`) with zero pre-`main` code.
 
+pub use core/mem.{UnsafeCell, drop};
+
 // ---------------------------------------- TYPES ----------------------------------------
 // ---------------- Layouts & Allocator Handles -----------------
 /| Validated byte size and power-of-two alignment descriptor (`16 B` on 64-bit, `8 B` on `wasm32`).
@@ -397,7 +399,7 @@ impl AllocTelemetryTls {
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn is_tls_scratch_arena(arena_ptr: *Arena, /): bool {
-        let pair_raw = @tls_scratch_ptr().cast_const().cast[Arena]();
+        let pair_raw = @tls_scratch_ptr().cast_const[Arena]();
         if pair_raw.is_null() or arena_ptr.is_null() {
             return false;
         }
@@ -812,7 +814,7 @@ fn os_alloc_pages(byte_len: usize, /): *mut u8!AllocError {
             }
             let raw_bytes = head_node.cast[u8]();
             unsafe {
-                @memset(raw_bytes as *mut opaque, 0_u8, pow2_pages * PAGE_GRANULARITY);
+                @memset(raw_bytes, 0_u8, pow2_pages * PAGE_GRANULARITY);
             }
             return .Ok(raw_bytes);
         }
@@ -1025,7 +1027,7 @@ fn arena_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
             };
             if sink.len > 0_usize {
                 unsafe {
-                    @memcpy(new_ptr as *mut opaque, sink.ptr as *opaque, sink.len);
+                    @memcpy(new_ptr, sink.ptr, sink.len);
                 }
             }
             sink.ptr = new_ptr;
@@ -1033,7 +1035,7 @@ fn arena_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
         }
     }
     unsafe {
-        @memcpy(sink.ptr.add(sink.len) as *mut opaque, chunk.as_ptr() as *opaque, chunk.len());
+        @memcpy(sink.ptr.add(sink.len), chunk.as_ptr(), chunk.len());
     }
     sink.len = needed;
     return .Ok(());
@@ -1048,7 +1050,7 @@ fn is_valid_utf8_bytes(bytes: &[u8], /): bool {
     while i +% 8_usize <= n {
         var word_bytes: [u8; 8] = [0_u8; 8];
         unsafe {
-            @memcpy(&raw mut word_bytes[0] as *mut opaque, ptr.add(i) as *opaque, 8_usize);
+            @memcpy(&raw mut word_bytes[0], ptr.add(i), 8_usize);
         }
         if (@from_le_bytes[u64](word_bytes) & 0x8080_8080_8080_8080_u64) == 0_u64 {
             i += 8_usize;
@@ -1197,17 +1199,17 @@ impl Layout {
     }
 
     /| Computes the contiguous `Layout` for `[T; count]`, guarding `count * @size_of[T]()` overflow.
-    @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+    @no_alloc @no_panic
     pub fn array[T](count: usize, /): Layout!AllocError {
-        let elem_sz: usize = @size_of[T]();
         let align_val: usize = @align_of[T]();
-        let max_bytes = isize.MAX as% usize;
-        if elem_sz != 0_usize and count > (max_bytes -| (align_val -% 1_usize)) / elem_sz {
+        let total_bytes: usize = count.checked_mul(@size_of[T]())
+            orelse return .Err(.InvalidLayout);
+        if total_bytes > (isize.MAX as% usize) -| (align_val -% 1_usize) {
             return .Err(.InvalidLayout);
         }
         return .Ok(
             Layout {
-                size: count *% elem_sz,
+                size: total_bytes,
                 alignment: align_val,
             },
         );
@@ -1379,7 +1381,7 @@ impl AllocatorHandle {
         let copy_len: usize = if old_layout.size < new_size => old_layout.size else new_size;
         if copy_len > 0_usize {
             unsafe {
-                @memcpy(next_ptr as *mut opaque, ptr as *opaque, copy_len);
+                @memcpy(next_ptr, ptr, copy_len);
             }
         }
         self.dealloc(ptr, old_layout);
@@ -1485,6 +1487,30 @@ impl Arena {
         return AllocatorHandle { raw_tagged_ptr: (&raw mut self.*).addr() | 0x1_usize };
     }
 
+    /| Attempts an in-place bump allocation of validated non-zero `valid` inside `self.current_slab`.
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+    fn try_bump_in_current_slab(&mut self, valid: Layout, eff_cap: usize, /): (*mut u8)? {
+        let slab: *mut SlabHeader = self.current_slab;
+        if not slab.is_null() {
+            if valid.size <= eff_cap / 2_usize and valid.alignment <= 4_096_usize {
+                let slab_addr = slab.addr();
+                if align_up(slab_addr +% (self.used_offset as usize), valid.alignment) is .Some(
+                    aligned_addr,
+                ) {
+                    let rel_off: usize = aligned_addr -% slab_addr;
+                    let slab_cap = unsafe {
+                        slab.*.cap
+                    } as usize;
+                    if valid.size <= slab_cap -| rel_off and rel_off +% valid.size <= slab_cap {
+                        self.used_offset = (rel_off +% valid.size) as% u32;
+                        return .Some((*mut u8).from_addr(aligned_addr));
+                    }
+                }
+            }
+        }
+        return .None;
+    }
+
     /| Fast-path 4-instruction bump allocation inside `current_slab` with cold slab/bypass fallback.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
     pub fn alloc_raw(&mut self, layout: Layout, /): *mut u8!AllocError {
@@ -1494,23 +1520,8 @@ impl Arena {
         }
         let eff_cap: usize = if self.default_cap == 0_u32 => ARENA_DEFAULT_SLAB_BYTES
             else self.default_cap as usize;
-        let slab: *mut SlabHeader = self.current_slab;
-        if not slab.is_null() and valid.size <= eff_cap / 2_usize and valid.alignment <= 4_096_usize {
-            let slab_addr = slab.addr();
-            if align_up(slab_addr +% (self.used_offset as usize), valid.alignment) is .Some(
-                aligned_addr,
-            ) {
-                let rel_off: usize = aligned_addr -% slab_addr;
-                if not slab.is_null() {
-                    let slab_cap = unsafe {
-                        slab.*.cap
-                    } as usize;
-                    if valid.size <= slab_cap -| rel_off and rel_off +% valid.size <= slab_cap {
-                        self.used_offset = (rel_off +% valid.size) as% u32;
-                        return .Ok((*mut u8).from_addr(aligned_addr));
-                    }
-                }
-            }
+        if self.try_bump_in_current_slab(valid, eff_cap) is .Some(bumped_ptr) {
+            return .Ok(bumped_ptr);
         }
         return self.alloc_slow(valid, eff_cap);
     }
@@ -1527,10 +1538,9 @@ impl Arena {
             }
             let hdr_aligned: usize = align_up(BYPASS_HDR_SIZE, layout.alignment)
                 orelse return .Err(.InvalidLayout);
-            if layout.size > usize.MAX - hdr_aligned {
-                return .Err(.OutOfMemory);
-            }
-            let map_bytes: usize = align_up(hdr_aligned + layout.size, PAGE_GRANULARITY)
+            let total_bypass: usize = hdr_aligned.checked_add(layout.size)
+                orelse return .Err(.OutOfMemory);
+            let map_bytes: usize = align_up(total_bypass, PAGE_GRANULARITY)
                 orelse return .Err(.OutOfMemory);
             let tagged_page: *mut u8 = AllocTelemetryTls.alloc_arena_pages(
                 .null,
@@ -1557,26 +1567,7 @@ impl Arena {
             );
         }
 
-        if not self.current_slab.is_null() {
-            let next_slab: *mut SlabHeader = unsafe {
-                self.current_slab.*.next
-            };
-            if not next_slab.is_null() {
-                let next_cap = unsafe {
-                    next_slab.*.cap
-                } as usize;
-                unsafe {
-                    @memset(
-                        (next_slab.cast[u8]()).add(SLAB_HDR_SIZE) as *mut opaque,
-                        0_u8,
-                        next_cap -| SLAB_HDR_SIZE,
-                    );
-                }
-                self.current_slab = next_slab;
-                self.used_offset = SLAB_HDR_SIZE as% u32;
-                return self.alloc_raw(layout);
-            }
-        } else {
+        if self.current_slab.is_null() {
             let head_slab: *mut SlabHeader = self.first_slab;
             if not head_slab.is_null() {
                 let head_cap = unsafe {
@@ -1584,14 +1575,40 @@ impl Arena {
                 } as usize;
                 unsafe {
                     @memset(
-                        (head_slab.cast[u8]()).add(SLAB_HDR_SIZE) as *mut opaque,
+                        (head_slab.cast[u8]()).add(SLAB_HDR_SIZE),
                         0_u8,
                         head_cap -| SLAB_HDR_SIZE,
                     );
                 }
                 self.current_slab = head_slab;
                 self.used_offset = SLAB_HDR_SIZE as% u32;
-                return self.alloc_raw(layout);
+                if self.try_bump_in_current_slab(layout, eff_cap) is .Some(reused_ptr) {
+                    return .Ok(reused_ptr);
+                }
+            }
+        }
+
+        while not self.current_slab.is_null() {
+            let next_slab: *mut SlabHeader = unsafe {
+                self.current_slab.*.next
+            };
+            if next_slab.is_null() {
+                break;
+            }
+            let next_cap = unsafe {
+                next_slab.*.cap
+            } as usize;
+            unsafe {
+                @memset(
+                    (next_slab.cast[u8]()).add(SLAB_HDR_SIZE),
+                    0_u8,
+                    next_cap -| SLAB_HDR_SIZE,
+                );
+            }
+            self.current_slab = next_slab;
+            self.used_offset = SLAB_HDR_SIZE as% u32;
+            if self.try_bump_in_current_slab(layout, eff_cap) is .Some(reused_ptr) {
+                return .Ok(reused_ptr);
             }
         }
 
@@ -1619,7 +1636,10 @@ impl Arena {
         }
         self.current_slab = hdr;
         self.used_offset = SLAB_HDR_SIZE as% u32;
-        return self.alloc_raw(layout);
+        return match self.try_bump_in_current_slab(layout, eff_cap) {
+            .Some(fresh_ptr) => .Ok(fresh_ptr),
+            .None => .Err(.OutOfMemory),
+        };
     }
 
     /| Captures an `O(1)` `ArenaCheckpoint` snapshot of the current bump and bypass state.
@@ -1665,7 +1685,7 @@ impl Arena {
                 } as usize;
                 unsafe {
                     @memset(
-                        (first.cast[u8]()).add(SLAB_HDR_SIZE) as *mut opaque,
+                        (first.cast[u8]()).add(SLAB_HDR_SIZE),
                         0_u8,
                         cap_bytes -| SLAB_HDR_SIZE,
                     );
@@ -1687,7 +1707,7 @@ impl Arena {
         if wipe_start < slab_cap {
             unsafe {
                 @memset(
-                    (cp.slab_ptr.cast[u8]()).add(wipe_start) as *mut opaque,
+                    (cp.slab_ptr.cast[u8]()).add(wipe_start),
                     0_u8,
                     slab_cap - wipe_start,
                 );
@@ -1766,7 +1786,7 @@ impl Arena {
         let raw_ptr: *mut u8 = self.alloc_raw(arr_layout)?;
         if zeroed {
             unsafe {
-                @memset(raw_ptr as *mut opaque, 0_u8, arr_layout.size);
+                @memset(raw_ptr, 0_u8, arr_layout.size);
             }
         }
         return .Ok(
@@ -1793,7 +1813,7 @@ impl Arena {
         }
         let raw_dst: *mut T = self.alloc_slice[T](count, zeroed: false).as_mut_ptr();
         unsafe {
-            @memcpy(raw_dst as *mut opaque, src.as_ptr() as *opaque, byte_len);
+            @memcpy(raw_dst, src.as_ptr(), byte_len);
             return @slice_from_raw_parts_mut(raw_dst, count);
         }
     }
@@ -1819,7 +1839,7 @@ impl Arena {
             cap: 0_usize,
         };
         var writer = FmtWriter {
-            ctx: (&mut sink) as *mut opaque,
+            ctx: &mut sink,
             write_fn: arena_fmt_write_cb,
         };
         @fmt_write(&mut writer, args) catch {
@@ -1849,6 +1869,14 @@ impl Arena {
         return unsafe {
             @str_from_utf8_unchecked(written)
         };
+    }
+}
+
+impl Scoped for Arena {
+    /| Consumes `self` at lexical scope exit and releases all mapped slabs and bypass blocks.
+    @inline @no_panic
+    pub fn close_scoped(own self) {
+        (own self).release();
     }
 }
 
@@ -1997,6 +2025,14 @@ impl[T] OwnPtr[T] {
     }
 }
 
+impl[T] Scoped for OwnPtr[T] {
+    /| Consumes `self` at lexical scope exit, dropping the owned payload in place and freeing backing storage.
+    @inline
+    pub fn close_scoped(own self) {
+        (own self).free();
+    }
+}
+
 impl[T] Pool[T] {
     /| Constructs an empty `@linear Pool[T]` (`0` OS page mappings until first `alloc`/`try_alloc`).
     @no_alloc @no_panic
@@ -2038,10 +2074,8 @@ impl[T] Pool[T] {
             orelse return .Err(.InvalidLayout);
         let items_n: usize = if self.slab_items == 0_u32 => 1_024_usize
             else self.slab_items as usize;
-        if items_n > (usize.MAX - hdr_off) / stride {
-            return .Err(.OutOfMemory);
-        }
-        let slots_end: usize = hdr_off + items_n * stride;
+        let slots_bytes: usize = items_n.checked_mul(stride) orelse return .Err(.OutOfMemory);
+        let slots_end: usize = hdr_off.checked_add(slots_bytes) orelse return .Err(.OutOfMemory);
         let map_bytes: usize = align_up(slots_end, PAGE_GRANULARITY)
             orelse return .Err(.OutOfMemory);
         let is_metered: bool = AllocTelemetryTls.pre_alloc(1_u8, map_bytes)?;
@@ -2184,15 +2218,18 @@ impl[T] Pool[T] {
     }
 }
 
+impl[T] Scoped for Pool[T] {
+    /| Consumes `self` at lexical scope exit, unlinking all slabs from TLS and unmapping backing pages.
+    @inline @no_panic
+    pub fn close_scoped(own self) {
+        (own self).release();
+    }
+}
+
 impl FixedBuffer {
     /| Wraps `backing` in a stack/static bump allocator publishing its `AllocatorHeader` at `@tls_alloc_state() + 352`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn init(backing: &mut [u8], /): Self {
-        @compile_assert(
-            ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]()
-                <= FIXED_BUFFER_TLS_VTABLE_OFFSET
-                and FIXED_BUFFER_TLS_VTABLE_OFFSET + @size_of[AllocatorHeader]() <= 384_usize,
-        );
         var hdr_ptr: *AllocatorHeader = .null;
         let tls_base = @tls_alloc_state().cast[u8]();
         if not tls_base.is_null() {
@@ -2298,7 +2335,7 @@ impl Allocator for FixedBuffer {
         let copy_len: usize = if old_layout.size < new_size => old_layout.size else new_size;
         if copy_len > 0_usize {
             unsafe {
-                @memcpy(next_ptr as *mut opaque, ptr as *opaque, copy_len);
+                @memcpy(next_ptr, ptr, copy_len);
             }
         }
         return .Ok(next_ptr);
@@ -2371,7 +2408,7 @@ impl System {
                 };
                 if AllocTelemetryTls.has_hosted_telemetry() {
                     unsafe {
-                        @memset(free_node as *mut opaque, 0_u8, slot_sz);
+                        @memset(free_node, 0_u8, slot_sz);
                     }
                 }
                 return .Ok(free_node.cast[u8]());
@@ -2754,10 +2791,7 @@ pub fn view_bytes[T: FromBytes](buf: &[u8], /): (&T)!WireError {
 @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
 pub fn view_slice_bytes[T: FromBytes](buf: &[u8], count: usize, /): (&[T])!WireError {
     let elem_size: usize = @size_of[T]();
-    if elem_size != 0_usize and count > usize.MAX / elem_size {
-        return .Err(.SizeMismatch);
-    }
-    let needed: usize = count *% elem_size;
+    let needed: usize = count.checked_mul(elem_size) orelse return .Err(.SizeMismatch);
     if buf.len() < needed {
         return .Err(.UnexpectedEof);
     }
@@ -2826,7 +2860,7 @@ pub fn write_le[T: Integer | Float](
     }
     let encoded = @to_le_bytes[T](value);
     unsafe {
-        @memcpy(buf.as_mut_ptr().add(offset) as *mut opaque, (&encoded) as *opaque, elem_size);
+        @memcpy(buf.as_mut_ptr().add(offset), &encoded, elem_size);
     }
     return .Ok(());
 }
@@ -2845,7 +2879,7 @@ pub fn write_be[T: Integer | Float](
     }
     let encoded = @to_be_bytes[T](value);
     unsafe {
-        @memcpy(buf.as_mut_ptr().add(offset) as *mut opaque, (&encoded) as *opaque, elem_size);
+        @memcpy(buf.as_mut_ptr().add(offset), &encoded, elem_size);
     }
     return .Ok(());
 }
@@ -2920,17 +2954,18 @@ impl ByteCursor {
 }
 
 // ---------------------------------------- MAIN -----------------------------------------
-comptime {
-    @compile_assert(
-        @size_of[SystemTlsState]() <= 224_usize,
-        "SystemTlsState must fit within @tls_alloc_state() bytes 0..224",
-    );
-    @compile_assert(
-        ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]() <= 384_usize,
-        "AllocTelemetryTls must fit within @tls_alloc_state() bytes 256..384",
-    );
-    @compile_assert(
-        @align_of[AllocTelemetryTls]() == 8_usize,
-        "AllocTelemetryTls must maintain 8-byte alignment across 64-bit and wasm32",
-    );
-}
+@compile_assert(
+    @size_of[SystemTlsState]() <= 224_usize,
+    "SystemTlsState must fit within @tls_alloc_state() bytes 0..224",
+);
+
+@compile_assert(
+    ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]() <= FIXED_BUFFER_TLS_VTABLE_OFFSET
+        and FIXED_BUFFER_TLS_VTABLE_OFFSET + @size_of[AllocatorHeader]() <= 384_usize,
+    "AllocTelemetryTls and FixedBuffer vtable must fit within @tls_alloc_state() bytes 256..384",
+);
+
+@compile_assert(
+    @align_of[AllocTelemetryTls]() == 8_usize,
+    "AllocTelemetryTls must maintain 8-byte alignment across 64-bit and wasm32",
+);

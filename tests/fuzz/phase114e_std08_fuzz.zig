@@ -58,7 +58,7 @@ const STD08_PROBE_SRC =
     \\/| Evaluates a POSIX `$TZ` rule string at `unix_secs`.
     \\pub fn probe_posix_tz(rule_str: str, unix_secs: i64, /): i32? =>
     \\    time.eval_posix_tz_str_offset_secs(rule_str, unix_secs);
-    ++ "\n";
+++ "\n";
 
 /// Embedded `.cx` structure-aware fuzz harness exercising `color`, `ansi`, `cli` v2, `plural`, and `time`.
 const FUZZ_STD08_SRC =
@@ -646,7 +646,7 @@ const FUZZ_STD08_SRC =
     \\    if not is_fuzz_time_ok(&mut rng) { return 4; }
     \\    return 0;
     \\}
-    ++ "\n";
+++ "\n";
 
 // -------------------------------------- INTERNALS --------------------------------------
 

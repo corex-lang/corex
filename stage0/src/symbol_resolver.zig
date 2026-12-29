@@ -603,7 +603,9 @@ pub const SymbolFlags = packed struct(u32) {
     /// Leading modifier on a shorthand `.field_pat` (`0 = none`, `1 = var`, `2 = &`, `3 = &mut`).
     shorthand_field_mod: u2 = 0,
     /// Byte distance `decl_span.start_byte - field_pat_start_byte` when `shorthand_field_mod != 0`.
-    shorthand_lead_bytes: u8 = 0,
+    shorthand_lead_bytes: u7 = 0,
+    /// `true` if annotated with `@interior_mutable` (`SW-037`).
+    is_interior_mutable: bool = false,
     /// `true` if pruned by a false `@cfg(…)` predicate during module signature resolution (`SE-18`).
     is_cfg_disabled: bool = false,
 };
@@ -1057,6 +1059,18 @@ pub const ExtractedFnParams = struct {
     is_variadic: bool = false,
 };
 
+/// Pass-1 revision-invariant $O(1)$ lookup key identifying an `impl`, `@derive`, or tuple-ctor method across Early-Cutoff re-collections.
+pub const ImplMethodLookupKey = struct {
+    /// Enclosing `impl` block or nominal type `DefId.asInt()`.
+    owner_def_raw: u32,
+    /// Interned method identifier `SymbolId.asInt()`.
+    name_raw: u32,
+    /// Multi-target `impl T_0 | T_1` target ordinal (`0` for single-target `impl`s and `@derive` methods).
+    target_ord: u16,
+    /// Zero-based source declaration rank among `@overload` siblings sharing `(owner_def_raw, target_ord, name_raw)`.
+    overload_rank: u16,
+};
+
 /// Per-generic-parameter metadata stored on `SymbolTable` for generic defaults (`SE-10`).
 pub const GenericParamSpec = struct {
     /// Interned generic parameter identifier (`T` or `N`).
@@ -1155,6 +1169,8 @@ const HeaderAttrKind = enum(u8) {
     ifunc,
     /// `@inline`, `@inline(always)`, or `@inline(never)` inlining directive (`ADR-24C`).
     inline_attr,
+    /// `@interior_mutable` stdlib interior-mutability cell marker (`SW-037`).
+    interior_mutable,
     /// `@linear` Tier 3 must-consume ownership attribute (`DR-06`).
     linear,
     /// `@link(name: "…", section: "…")` consolidated symbol linkage attribute (`ADR-24C`).
@@ -1332,6 +1348,7 @@ pub const BUILTIN_TRAIT_NAMES = [_][]const u8{
     "Hash",
     "Hasher",
     "Iterator",
+    "Scoped",
     "Send",
     "Sync",
 };
@@ -1626,6 +1643,7 @@ const HEADER_ATTR_MAP = std.StaticStringMap(HeaderAttrKind).initComptime(.{
     .{ "from", .from },
     .{ "ifunc", .ifunc },
     .{ "inline", .inline_attr },
+    .{ "interior_mutable", .interior_mutable },
     .{ "linear", .linear },
     .{ "link", .link },
     .{ "link_lib", .link_lib },
@@ -1716,6 +1734,8 @@ pub const ALLOW_LINT_NAMES = [_][]const u8{
     "redundant_private_contract",
     "style",
     "uninterpolated_fmt_placeholder",
+    "unreachable-code",
+    "unreachable_code",
     "unreachable_pattern",
     "unused",
     "unused_binding",
@@ -1740,6 +1760,8 @@ pub const ALLOW_LINT_NAME_MAP = std.StaticStringMap(AllowLintMask).initComptime(
     .{ "redundant_private_contract", AllowLintMask{ .has_allow_redundant_contract_w0333 = true } },
     .{ "style", AllowLintMask{ .has_allow_idiom_w0202 = true } },
     .{ "uninterpolated_fmt_placeholder", AllowLintMask{ .has_allow_uninterp_fmt_w0120 = true } },
+    .{ "unreachable-code", AllowLintMask{ .has_allow_unreachable_w0401 = true } },
+    .{ "unreachable_code", AllowLintMask{ .has_allow_unreachable_w0401 = true } },
     .{ "unreachable_pattern", AllowLintMask{ .has_allow_unreachable_w0401 = true } },
     .{ "unused", AllowLintMask{ .has_allow_unused_w0402 = true } },
     .{ "unused_binding", AllowLintMask{ .has_allow_unused_w0402 = true } },
@@ -1767,6 +1789,7 @@ const FORBIDDEN_EXTERNAL_PKG_ATTR_MAP = std.StaticStringMap(void).initComptime(.
     .{ "allow_unsafe_in_safe", {} },
     .{ "export_section", {} },
     .{ "ifunc", {} },
+    .{ "interior_mutable", {} },
     .{ "link_section", {} },
     .{ "naked", {} },
     .{ "std_cap_boundary", {} },
@@ -2257,6 +2280,24 @@ fn collectFnDeclHandlesInSlice(
                     depth + 1,
                 );
             },
+            .mod_decl => {
+                const name_tok = findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
+                if (extractTokenSlice(source, token_buffer, name_tok).len == 0) continue;
+                if (ast_node.lhs.tag == .extra and ast_node.rhs.tag == .extra and ast_node.rhs.payload > 0) {
+                    try collectFnDeclHandlesInSlice(
+                        allocator,
+                        ast_arena.getExtraSlice(ExtraIndex.fromInt(ast_node.lhs.payload), ast_node.rhs.payload),
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        ast_arena,
+                        extra_ends,
+                        is_including_tests,
+                        out_handles,
+                        depth + 1,
+                    );
+                }
+            },
             else => {},
         }
     }
@@ -2617,6 +2658,7 @@ fn collectItemSliceInScopeWithOrdinal(
             header_meta.contract_flags.is_std_cap_boundary = false;
             header_meta.cap_emits_mask = 0;
             header_meta.cap_clears_mask = 0;
+            header_meta.flags.is_interior_mutable = false;
         }
         if (is_external_pkg) {
             header_meta.is_trusted = false;
@@ -2650,6 +2692,77 @@ fn collectItemSliceInScopeWithOrdinal(
                     .ast_node = item_node_idx,
                     .cst_node = item_cst,
                 });
+            },
+            .mod_decl => {
+                const name_tok = findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
+                const name_str = extractTokenSlice(source, token_buffer, name_tok);
+                if (name_str.len == 0) continue;
+                const name_sym = try interner.intern(name_str);
+                const name_span = token_buffer.getTokenSpan(file_id, name_tok);
+                const effective_owner_def = if (!def_id.isNone()) def_id else enclosing_owner_def;
+
+                const mod_scope = try sym_table.scope_arena.allocScope(
+                    .module_scope,
+                    enclosing_scope,
+                    effective_owner_def,
+                    file_id,
+                    .{},
+                );
+                const defined_sym_idx = try sym_table.defineSymbol(.{
+                    .name = name_sym,
+                    .name_text = interner.get(name_sym),
+                    .kind = .module_sym,
+                    .namespace = .value_ns,
+                    .visibility = visibility,
+                    .flags = flags,
+                    .extra_flags = extra_flags,
+                    .scope_id = enclosing_scope,
+                    .def_id = def_id,
+                    .owner_def_id = enclosing_owner_def,
+                    .ast_node = item_node_idx,
+                    .cst_node = item_cst,
+                    .decl_span = name_span,
+                    .target_scope = mod_scope,
+                    .contract_flags = header_meta.contract_flags,
+                    .has_cfg_attr = header_meta.has_cfg_attr,
+                    .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
+                }, diagnostic_sink);
+                try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, mod_scope, &header_meta);
+
+                if (ast_node.lhs.tag == .extra and ast_node.rhs.tag == .extra and ast_node.rhs.payload > 0) {
+                    const inner_items = ast_arena.getExtraSlice(
+                        ExtraIndex.fromInt(ast_node.lhs.payload),
+                        ast_node.rhs.payload,
+                    );
+                    const pre_mod_sym_len = sym_table.symbols.items.len;
+                    try collectItemSliceInScopeWithOrdinal(
+                        sym_table,
+                        interner,
+                        file_id,
+                        mod_scope,
+                        null,
+                        effective_owner_def,
+                        inner_items,
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        ast_arena,
+                        extra_ends,
+                        diagnostic_sink,
+                    );
+                    if (header_meta.has_cfg_attr) {
+                        var child_i = pre_mod_sym_len;
+                        while (child_i < sym_table.symbols.items.len) : (child_i += 1) {
+                            const child_sym = &sym_table.symbols.items[child_i];
+                            if (child_sym.kind == .overload_group_sym) continue;
+                            child_sym.has_cfg_attr = true;
+                            if (child_sym.enclosing_cfg_cst.isNone()) {
+                                child_sym.enclosing_cfg_cst = item_cst;
+                            }
+                        }
+                    }
+                }
             },
             .struct_decl, .union_decl, .bit_field_decl => {
                 const is_bit_field = ast_node.tag == .bit_field_decl or
@@ -4472,6 +4585,10 @@ pub const SymbolTable = struct {
     core_kernel_files: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Inherent member `ScopeId` table indexed by static `TypeId` (`0..63`, e.g., `str` `16`, `SourceLoc` `45`, `FmtSpec` `46`).
     prim_inherent_scopes: [mem_foundation.TypeId.first_dynamic.toU32()]ScopeId = @splat(.none),
+    /// Inherent member `ScopeId` populated by `stdlib` `impl[T] [T]` blocks (`SW-041`).
+    generic_slice_inherent_scope: ScopeId = .none,
+    /// Inherent member `ScopeId` populated by `stdlib` `impl [u8]` blocks (`SW-041`).
+    u8_slice_inherent_scope: ScopeId = .none,
     /// Lazily resolved or synthesized `cx.sync.atomic` / `cx.atomic` module `ScopeId`.
     cx_atomic_scope: ScopeId = .none,
     /// Active binary entrypoint `FileId` during codegen `main` wrapper emission (`.none` when unset).
@@ -4674,6 +4791,8 @@ pub const SymbolTable = struct {
         self.cx_root_scope = .none;
         self.cx_prelude_scope = .none;
         self.prim_inherent_scopes = @splat(.none);
+        self.generic_slice_inherent_scope = .none;
+        self.u8_slice_inherent_scope = .none;
         self.cx_atomic_scope = .none;
         self.active_entry_file_id = .none;
         self.is_internal_core = false;
@@ -4827,6 +4946,54 @@ pub const SymbolTable = struct {
         return self.classifyModuleImportAccess(caller_fid, target_fid) == .allowed;
     }
 
+    /// Resolves the enclosing `ScopeId` holding owner generic parameters (`T`, `const N`) for `fn_sym_idx`.
+    ///
+    /// Handles shared inherent target scopes (`generic_slice_inherent_scope`, `prim_inherent_scopes`)
+    /// where per-`impl` generic parameters live on an ancestor `.impl_scope` above `fn_sym.target_scope`.
+    pub fn resolveEffectiveOwnerTypeParamScope(
+        self: *const SymbolTable,
+        fn_sym_idx: SymbolIndex,
+    ) ScopeId {
+        if (fn_sym_idx.isNone() or fn_sym_idx.asInt() >= self.symbols.items.len) return .none;
+        const fn_sym = self.getSymbol(fn_sym_idx).*;
+        if (!fn_sym.scope_id.isNone()) {
+            const direct_kind = self.scope_arena.getScope(fn_sym.scope_id).kind;
+            if (direct_kind == .nominal_type_scope or
+                direct_kind == .trait_scope or
+                direct_kind == .impl_scope)
+            {
+                for (self.getScopeMembers(fn_sym.scope_id)) |mem_idx| {
+                    const mem_sym = self.getSymbol(mem_idx).*;
+                    if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                        (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                    {
+                        return fn_sym.scope_id;
+                    }
+                }
+            }
+        }
+        if (!fn_sym.target_scope.isNone()) {
+            var cur_scope = self.scope_arena.getScope(fn_sym.target_scope).parent;
+            var hop: u32 = 0;
+            while (!cur_scope.isNone() and hop < 8) : (hop += 1) {
+                const sc_rec = self.scope_arena.getScope(cur_scope);
+                if (sc_rec.kind != .impl_scope and cur_scope != self.generic_slice_inherent_scope) {
+                    break;
+                }
+                for (self.getScopeMembers(cur_scope)) |mem_idx| {
+                    const mem_sym = self.getSymbol(mem_idx).*;
+                    if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                        (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                    {
+                        return cur_scope;
+                    }
+                }
+                cur_scope = sc_rec.parent;
+            }
+        }
+        return fn_sym.scope_id;
+    }
+
     /// Evaluates whether `vis` declared in `(def_fid, def_mod_scope, def_pkg_id)` is accessible from `(caller_fid, caller_scope, caller_pkg_id)`.
     pub fn isVisibilityAllowedForFile(
         self: *const SymbolTable,
@@ -4838,6 +5005,8 @@ pub const SymbolTable = struct {
         caller_scope: ScopeId,
         caller_pkg_id: PackageId,
     ) bool {
+        const is_inline_mod = !def_fid.isNone() and !def_mod_scope.isNone() and
+            (self.file_module_scopes.get(def_fid.asInt()) orelse def_mod_scope) != def_mod_scope;
         return switch (vis) {
             .public => true,
             .pub_pkg => def_pkg_id == caller_pkg_id or
@@ -4847,6 +5016,16 @@ pub const SymbolTable = struct {
                 if (def_pkg_id != caller_pkg_id) return false;
                 if (!def_fid.isNone() and !caller_fid.isNone()) {
                     if (self.isCoreKernelFile(def_fid) != self.isCoreKernelFile(caller_fid)) return false;
+                }
+                if (is_inline_mod) {
+                    return def_fid == caller_fid and
+                        Visibility.pub_super.isVisibleFrom(
+                            def_mod_scope,
+                            def_pkg_id,
+                            caller_scope,
+                            caller_pkg_id,
+                            &self.scope_arena,
+                        );
                 }
                 if (!def_fid.isNone() and !caller_fid.isNone() and
                     (self.file_mod_stems.contains(def_fid.asInt()) or self.file_mod_stems.contains(caller_fid.asInt())))
@@ -4866,6 +5045,10 @@ pub const SymbolTable = struct {
             },
             .private => {
                 if (def_pkg_id != caller_pkg_id) return false;
+                if (is_inline_mod) {
+                    return def_fid == caller_fid and
+                        self.scope_arena.isWithinModule(caller_scope, def_mod_scope);
+                }
                 if (!def_fid.isNone() and !caller_fid.isNone() and
                     (self.file_mod_stems.contains(def_fid.asInt()) or self.file_mod_stems.contains(caller_fid.asInt())))
                 {
@@ -5361,6 +5544,44 @@ pub const SymbolTable = struct {
         return self.unwrapAliasSymbolIdx(sym_idx);
     }
 
+    /// Computes a Pass-1 revision-invariant `ImplMethodLookupKey` for `impl`, `@derive`, or tuple-ctor `.fn_sym` handles (`def_id == .NONE`).
+    pub fn computeImplMethodLookupKey(self: *const SymbolTable, raw_sym_idx: SymbolIndex) ?ImplMethodLookupKey {
+        const sym_idx = self.unwrapAliasSymbolIdx(raw_sym_idx);
+        if (sym_idx.isNone() or sym_idx.asInt() >= self.symbols.items.len) return null;
+        const sym = self.getSymbol(sym_idx).*;
+        if (sym.kind != .fn_sym or !sym.def_id.isNone() or sym.owner_def_id.isNone() or sym.name.isNone()) {
+            return null;
+        }
+        const target_ord = self.impl_member_target_ord.get(sym_idx.asInt()) orelse 0;
+        var overload_rank: u16 = 0;
+        if (sym.flags.is_overload) {
+            var min_start_byte = sym.decl_span.start_byte;
+            var scan_raw = sym_idx.asInt();
+            while (scan_raw > 0) {
+                scan_raw -= 1;
+                const prev_sym = self.symbols.items[scan_raw];
+                if (prev_sym.owner_def_id != sym.owner_def_id) break;
+                const prev_ord = self.impl_member_target_ord.get(scan_raw) orelse 0;
+                if (prev_ord != target_ord) break;
+                if (prev_sym.decl_span.file_id == sym.decl_span.file_id and
+                    prev_sym.decl_span.start_byte >= min_start_byte)
+                {
+                    break;
+                }
+                min_start_byte = prev_sym.decl_span.start_byte;
+                if (prev_sym.kind == .fn_sym and prev_sym.name == sym.name) {
+                    overload_rank +|= 1;
+                }
+            }
+        }
+        return .{
+            .owner_def_raw = sym.owner_def_id.asInt(),
+            .name_raw = sym.name.asInt(),
+            .target_ord = target_ord,
+            .overload_rank = overload_rank,
+        };
+    }
+
     /// Applies extracted item-header `@allow(…)` and `@deprecated`/`@fix_inline` metadata to `sym_idx` and `owned_scope`.
     pub fn applyItemHeaderLintAndDeprecation(
         self: *SymbolTable,
@@ -5614,7 +5835,6 @@ pub const SymbolTable = struct {
         };
         const atomic_order_variants = [_][]const u8{
             "Relaxed",
-            "Consume",
             "Acquire",
             "Release",
             "AcqRel",
@@ -6441,71 +6661,82 @@ pub const SymbolTable = struct {
         list_ptr.items.len = write_idx;
     }
 
-    /// Purges prior symbols declared in `target_fid` from shared `prim_inherent_scopes` before file Pass-1 re-collection.
+    /// Purges prior symbols declared in `target_fid` from a single shared inherent `ScopeId`.
+    fn purgeFileMembersFromInherentScope(
+        self: *SymbolTable,
+        inh_scope: ScopeId,
+        target_fid: FileId,
+    ) !void {
+        if (inh_scope.isNone()) return;
+        const list_ptr = self.scope_members.getPtr(inh_scope.asInt()) orelse return;
+        var has_removed = false;
+        for (list_ptr.items) |mem_idx| {
+            const mem_sym = self.getSymbol(mem_idx).*;
+            if (!mem_sym.flags.is_builtin and mem_sym.decl_span.file_id == target_fid) {
+                has_removed = true;
+                break;
+            }
+        }
+        if (!has_removed) return;
+
+        for (list_ptr.items) |mem_idx| {
+            const mem_sym = self.getSymbol(mem_idx).*;
+            if (mem_sym.flags.is_builtin) continue;
+            _ = self.scoped_map.remove(packScopedSymbolKey(inh_scope, mem_sym.name, mem_sym.namespace));
+        }
+
+        var write_idx: usize = 0;
+        for (list_ptr.items) |mem_idx| {
+            const mem_sym = self.getSymbol(mem_idx).*;
+            if (mem_sym.flags.is_builtin) {
+                list_ptr.items[write_idx] = mem_idx;
+                write_idx += 1;
+                continue;
+            }
+            if (mem_sym.kind == .overload_group_sym and !mem_sym.target_symbol.isNone() and
+                mem_sym.target_symbol.asInt() < self.overload_sets.items.len)
+            {
+                const ov_set = &self.overload_sets.items[mem_sym.target_symbol.asInt()];
+                var ov_write: usize = 0;
+                for (ov_set.members.items) |ov_mem_idx| {
+                    if (self.getSymbol(ov_mem_idx).decl_span.file_id != target_fid) {
+                        ov_set.members.items[ov_write] = ov_mem_idx;
+                        ov_write += 1;
+                    }
+                }
+                ov_set.members.items.len = ov_write;
+                if (ov_write > 0) {
+                    const scoped_key = packScopedSymbolKey(inh_scope, mem_sym.name, mem_sym.namespace);
+                    const mapped_idx = if (ov_write == 1) ov_set.members.items[0] else mem_idx;
+                    try self.scoped_map.put(self.allocator, scoped_key, mapped_idx);
+                    list_ptr.items[write_idx] = mem_idx;
+                    write_idx += 1;
+                }
+                continue;
+            }
+            if (mem_sym.decl_span.file_id != target_fid) {
+                const scoped_key = packScopedSymbolKey(inh_scope, mem_sym.name, mem_sym.namespace);
+                if (!self.scoped_map.contains(scoped_key)) {
+                    try self.scoped_map.put(self.allocator, scoped_key, mem_idx);
+                }
+                list_ptr.items[write_idx] = mem_idx;
+                write_idx += 1;
+            }
+        }
+        list_ptr.items.len = write_idx;
+    }
+
+    /// Purges prior symbols declared in `target_fid` from shared primitive and slice inherent scopes before Pass-1 re-collection.
     pub fn purgeFileMembersFromPrimInherentScopes(
         self: *SymbolTable,
         target_fid: FileId,
     ) !void {
         if (target_fid.isNone()) return;
         for (self.prim_inherent_scopes) |prim_scope| {
-            if (prim_scope.isNone()) continue;
-            const list_ptr = self.scope_members.getPtr(prim_scope.asInt()) orelse continue;
-            var has_removed = false;
-            for (list_ptr.items) |mem_idx| {
-                const mem_sym = self.getSymbol(mem_idx).*;
-                if (!mem_sym.flags.is_builtin and mem_sym.decl_span.file_id == target_fid) {
-                    has_removed = true;
-                    break;
-                }
-            }
-            if (!has_removed) continue;
-
-            for (list_ptr.items) |mem_idx| {
-                const mem_sym = self.getSymbol(mem_idx).*;
-                if (mem_sym.flags.is_builtin) continue;
-                _ = self.scoped_map.remove(packScopedSymbolKey(prim_scope, mem_sym.name, mem_sym.namespace));
-            }
-
-            var write_idx: usize = 0;
-            for (list_ptr.items) |mem_idx| {
-                const mem_sym = self.getSymbol(mem_idx).*;
-                if (mem_sym.flags.is_builtin) {
-                    list_ptr.items[write_idx] = mem_idx;
-                    write_idx += 1;
-                    continue;
-                }
-                if (mem_sym.kind == .overload_group_sym and !mem_sym.target_symbol.isNone() and
-                    mem_sym.target_symbol.asInt() < self.overload_sets.items.len)
-                {
-                    const ov_set = &self.overload_sets.items[mem_sym.target_symbol.asInt()];
-                    var ov_write: usize = 0;
-                    for (ov_set.members.items) |ov_mem_idx| {
-                        if (self.getSymbol(ov_mem_idx).decl_span.file_id != target_fid) {
-                            ov_set.members.items[ov_write] = ov_mem_idx;
-                            ov_write += 1;
-                        }
-                    }
-                    ov_set.members.items.len = ov_write;
-                    if (ov_write > 0) {
-                        const scoped_key = packScopedSymbolKey(prim_scope, mem_sym.name, mem_sym.namespace);
-                        const mapped_idx = if (ov_write == 1) ov_set.members.items[0] else mem_idx;
-                        try self.scoped_map.put(self.allocator, scoped_key, mapped_idx);
-                        list_ptr.items[write_idx] = mem_idx;
-                        write_idx += 1;
-                    }
-                    continue;
-                }
-                if (mem_sym.decl_span.file_id != target_fid) {
-                    const scoped_key = packScopedSymbolKey(prim_scope, mem_sym.name, mem_sym.namespace);
-                    if (!self.scoped_map.contains(scoped_key)) {
-                        try self.scoped_map.put(self.allocator, scoped_key, mem_idx);
-                    }
-                    list_ptr.items[write_idx] = mem_idx;
-                    write_idx += 1;
-                }
-            }
-            list_ptr.items.len = write_idx;
+            try self.purgeFileMembersFromInherentScope(prim_scope, target_fid);
         }
+        try self.purgeFileMembersFromInherentScope(self.generic_slice_inherent_scope, target_fid);
+        try self.purgeFileMembersFromInherentScope(self.u8_slice_inherent_scope, target_fid);
     }
 
     /// Returns the total number of symbols in `self.symbols`.
@@ -6691,6 +6922,43 @@ pub const SymbolTable = struct {
                 try self.def_to_symbol.put(self.allocator, record.def_id.asInt(), fallback_idx);
             }
             return fallback_idx;
+        }
+
+        // Guard against cross-namespace inline `mod Name` <-> `.type_ns` `Name` ambiguity (`SW-047`, `E0408`):
+        if (!record.flags.is_builtin and !record.flags.is_imported) {
+            if (record.kind == .module_sym) {
+                if (self.scoped_map.get(packScopedSymbolKey(record.scope_id, record.name, .type_ns))) |ty_idx| {
+                    const existing_ty = self.getSymbol(ty_idx).*;
+                    if (!existing_ty.flags.is_builtin and !existing_ty.has_cfg_attr and !record.has_cfg_attr) {
+                        if (diagnostic_sink) |sink| {
+                            try emitDuplicateDefinitionDiagnostic(
+                                sink,
+                                record.name_text,
+                                record.decl_span,
+                                existing_ty.decl_span,
+                                false,
+                            );
+                        }
+                    }
+                }
+            } else if (record.namespace == .type_ns) {
+                if (self.scoped_map.get(packScopedSymbolKey(record.scope_id, record.name, .value_ns))) |val_idx| {
+                    const existing_val = self.getSymbol(val_idx).*;
+                    if (existing_val.kind == .module_sym and !existing_val.flags.is_imported and
+                        !existing_val.flags.is_builtin and !existing_val.has_cfg_attr and !record.has_cfg_attr)
+                    {
+                        if (diagnostic_sink) |sink| {
+                            try emitDuplicateDefinitionDiagnostic(
+                                sink,
+                                record.name_text,
+                                record.decl_span,
+                                existing_val.decl_span,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         const sym_idx = try self.appendSymbol(record);
@@ -6931,6 +7199,53 @@ pub const SymbolTable = struct {
         const sym_idx = self.lookupInScopeDirect(target_scope, name, mask);
         if (sym_idx.isNone()) return .not_found;
         return self.checkSymbolVisibility(sym_idx, caller_scope);
+    }
+
+    /// Probes `target_scope` for an `@attribute_schema` struct matching `snake_lex` (`<PascalCase>Attr` / `<PascalCase>`).
+    pub fn lookupAttributeSchemaInTargetScope(
+        self: *const SymbolTable,
+        interner: *StringInterner,
+        target_scope: ScopeId,
+        caller_scope: ScopeId,
+        snake_lex: []const u8,
+    ) !LookupResult {
+        if (target_scope.isNone() or snake_lex.len == 0 or snake_lex.len > 116) return .not_found;
+        if (snake_lex[0] < 'a' or snake_lex[0] > 'z') return .not_found;
+
+        var pascal_buf: [128]u8 = undefined;
+        var pascal_len: usize = 0;
+        var should_cap = true;
+        for (snake_lex) |byte_val| {
+            if (byte_val == '_') {
+                should_cap = true;
+                continue;
+            }
+            if (pascal_len >= 120) return .not_found;
+            pascal_buf[pascal_len] = if (should_cap and byte_val >= 'a' and byte_val <= 'z')
+                byte_val - 32
+            else
+                byte_val;
+            pascal_len += 1;
+            should_cap = false;
+        }
+        if (pascal_len == 0) return .not_found;
+
+        @memcpy(pascal_buf[pascal_len .. pascal_len + 4], "Attr");
+        const candidate_slices = [2][]const u8{
+            pascal_buf[0 .. pascal_len + 4],
+            pascal_buf[0..pascal_len],
+        };
+        for (candidate_slices) |cand_name| {
+            const cand_id = interner.lookup(cand_name) orelse continue;
+            const cand_idx = self.lookupInScopeDirect(target_scope, cand_id, NamespaceMask.TYPE_ONLY);
+            if (cand_idx.isNone()) continue;
+            const unwrapped_idx = self.unwrapAliasSymbolIdx(cand_idx);
+            const target_idx = if (!unwrapped_idx.isNone()) unwrapped_idx else cand_idx;
+            if (!self.getSymbol(target_idx).flags.is_attribute_schema) continue;
+            _ = try interner.intern(cand_name);
+            return self.checkSymbolVisibility(cand_idx, caller_scope);
+        }
+        return .not_found;
     }
 
     /// Verifies whether `sym_idx` is visible from `caller_scope` under `ADR-30D`, unwrapping `use_alias_sym` chains.
@@ -9957,6 +10272,7 @@ fn extractItemHeaderMetadataWithInterner(
                                     attr_end,
                                     &meta,
                                 ),
+                                .interior_mutable => meta.flags.is_interior_mutable = true,
                                 .not_send => meta.extra_flags.is_not_send = true,
                                 .not_sync => meta.extra_flags.is_not_sync = true,
                                 .linear => meta.contract_flags.is_linear = true,
@@ -10819,10 +11135,33 @@ fn evaluateSingleCfgAttrRangeWithEnv(
     else
         Span.init(file_id, 0, 0);
 
-    if (!has_seen_lparen or tok_count == 0) {
+    return evaluateCfgTokenSliceWithEnv(
+        cfg_env,
+        file_id,
+        source,
+        token_buffer,
+        tokens[0..tok_count],
+        has_seen_lparen,
+        attr_span,
+        diagnostic_sink,
+    );
+}
+
+/// Evaluates a pre-extracted slice of `@cfg(…)` predicate tokens against `cfg_env` (`SE-18`, `SW-029`).
+pub fn evaluateCfgTokenSliceWithEnv(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    tokens: []const TokenIndex,
+    has_seen_lparen: bool,
+    fallback_span: Span,
+    diagnostic_sink: ?*DiagnosticSink,
+) anyerror!bool {
+    if (!has_seen_lparen or tokens.len == 0) {
         try emitCfgPredicateDiagnostic(
             diagnostic_sink,
-            attr_span,
+            fallback_span,
             "`@cfg(…)` requires a non-empty boolean target or feature predicate",
             "expected `@cfg(…)` boolean predicate",
         );
@@ -10858,12 +11197,17 @@ fn evaluateSingleCfgAttrRangeWithEnv(
         file_id,
         source,
         token_buffer,
-        tokens[0..tok_count],
+        tokens,
         &pos,
         &has_cfg_err,
         diagnostic_sink,
     );
-    if (!has_cfg_err and pos < tok_count) {
+    if (!has_cfg_err and pos + 1 == tokens.len and
+        token_buffer.getToken(tokens[pos]).kind == .comma)
+    {
+        pos += 1;
+    }
+    if (!has_cfg_err and pos < tokens.len) {
         try emitCfgPredicateDiagnostic(
             diagnostic_sink,
             token_buffer.getTokenSpan(file_id, tokens[pos]),
@@ -11722,19 +12066,29 @@ pub fn enforceExternalPackageCstHygiene(
                                 is_in_sec_val = false;
                             }
                         }
-                    } else if (!is_stdlib_privileged and std.mem.eql(u8, attr_name, "std_cap_boundary")) {
+                    } else if (!is_stdlib_privileged and
+                        (std.mem.eql(u8, attr_name, "std_cap_boundary") or
+                            std.mem.eql(u8, attr_name, "interior_mutable")))
+                    {
                         const attr_span = token_buffer.getTokenSpan(file_id, leaf.token);
                         if (!hasDiagnosticAtSpan(sink, .e0327_forbidden_sandbox_bypass_attribute, attr_span)) {
+                            const is_int_mut = std.mem.eql(u8, attr_name, "interior_mutable");
                             const labels = [1]LabeledSpan{.{
                                 .span = attr_span,
-                                .label = "forbidden capability-boundary attribute in user code",
+                                .label = if (is_int_mut)
+                                    "forbidden interior-mutability primitive attribute in user code"
+                                else
+                                    "forbidden capability-boundary attribute in user code",
                                 .style = .primary,
                             }};
                             _ = try sink.emit(.{
                                 .code = .e0327_forbidden_sandbox_bypass_attribute,
                                 .severity = .err,
                                 .primary_span = attr_span,
-                                .message = "`@std_cap_boundary` is restricted to privileged `cx` / `core` library modules",
+                                .message = if (is_int_mut)
+                                    "`@interior_mutable` is restricted to privileged `cx` / `core` library modules"
+                                else
+                                    "`@std_cap_boundary` is restricted to privileged `cx` / `core` library modules",
                                 .labels = &labels,
                             });
                         }
@@ -12505,6 +12859,8 @@ fn extractTypeAstPathTokens(
     out_toks: *[16]TokenIndex,
 ) usize {
     if (type_node_idx.isNone() or type_node_idx.asInt() >= ast_arena.countNodes()) return 0;
+    const type_tag = ast_arena.getNode(type_node_idx).tag;
+    if (type_tag != .prim_type and type_tag != .named_type and type_tag != .generic_type) return 0;
     const type_cst = ast_arena.getCstOrigin(type_node_idx);
     if (!type_cst.isNone() and type_cst.asInt() < cst_arena.countNodes()) {
         const start_idx: usize = type_cst.asInt();
@@ -12623,6 +12979,48 @@ fn resolveImplTargetScopeForTargetNode(
                     else => {},
                 }
             }
+        }
+    }
+
+    // Route privileged `stdlib` `impl [u8]` and `impl[T] [T]` blocks into shared slice inherent scopes (`SW-041`):
+    if (trait_type_node.isNone() and sym_table.isCoreAllowedForFile(file_id) and
+        target_type_node.asInt() < ast_arena.countNodes())
+    {
+        const target_ast = ast_arena.getNode(target_type_node);
+        if (target_ast.tag == .slice_type) {
+            var is_u8_elem = false;
+            if (target_ast.lhs.tag == .node) {
+                const elem_idx = NodeIndex.fromInt(target_ast.lhs.payload);
+                if (!elem_idx.isNone() and elem_idx.asInt() < ast_arena.countNodes()) {
+                    const elem_ast = ast_arena.getNode(elem_idx);
+                    if ((elem_ast.tag == .prim_type or elem_ast.tag == .named_type) and
+                        std.mem.eql(u8, extractTokenSlice(source, token_buffer, elem_ast.main_token), "u8"))
+                    {
+                        is_u8_elem = true;
+                    }
+                }
+            }
+            const slice_scope_ptr = if (is_u8_elem)
+                &sym_table.u8_slice_inherent_scope
+            else
+                &sym_table.generic_slice_inherent_scope;
+            if (slice_scope_ptr.*.isNone()) {
+                const parent_sc = if (!sym_table.prelude_scope.isNone())
+                    sym_table.prelude_scope
+                else
+                    enclosing_scope;
+                slice_scope_ptr.* = try sym_table.scope_arena.allocScope(
+                    .nominal_type_scope,
+                    parent_sc,
+                    .NONE,
+                    .none,
+                    .{},
+                );
+            }
+            return .{
+                .target_scope = slice_scope_ptr.*,
+                .trait_sym_idx = .none,
+            };
         }
     }
 
@@ -14156,7 +14554,7 @@ fn resolveDualAxisSymbolTreeCst(
                                 sym_table.markSymbolUsed(owner_idx);
                                 sym_table.recordCrossModuleAccess(dest_module_scope, owner_idx);
                                 const owner_rec = sym_table.getSymbol(owner_idx).*;
-                                if (owner_rec.kind == .module_sym) {
+                                if (owner_rec.kind == .module_sym and owner_rec.ast_node.isNone()) {
                                     if (active_sink) |sink| {
                                         if (!hasDiagnosticAtSpan(sink, .e0254_retired_dot_or_super_module_path, owner_span)) {
                                             const labels = [1]LabeledSpan{.{
@@ -14277,7 +14675,26 @@ fn resolveDualAxisSymbolTreeCst(
                 sym_table.markSymbolUsed(owner_idx);
                 sym_table.recordCrossModuleAccess(dest_module_scope, owner_idx);
                 const owner_rec = sym_table.getSymbol(owner_idx).*;
-                if (owner_rec.kind == .module_sym or owner_rec.target_scope.isNone()) return;
+                if (owner_rec.kind == .module_sym and owner_rec.ast_node.isNone()) {
+                    if (active_sink) |sink| {
+                        if (!hasDiagnosticAtSpan(sink, .e0254_retired_dot_or_super_module_path, owner_span)) {
+                            const labels = [1]LabeledSpan{.{
+                                .span = owner_span,
+                                .label = "navigate modules with `/` before `.` (`use pkg/sub.Item`)",
+                                .style = .primary,
+                            }};
+                            _ = try sink.emit(.{
+                                .code = .e0254_retired_dot_or_super_module_path,
+                                .severity = .err,
+                                .primary_span = owner_span,
+                                .message = "module paths in `use` must use `/` separators rather than `.`",
+                                .labels = &labels,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if (owner_rec.target_scope.isNone()) return;
                 target_scope_for_leaf = owner_rec.target_scope;
                 effective_depth = 1;
             },
@@ -14317,7 +14734,16 @@ fn resolveDualAxisSymbolTreeCst(
     const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
     if (bind_lex.len == 0) return;
 
-    switch (sym_table.lookupInTargetScope(target_scope_for_leaf, dest_module_scope, final_sym_id, NamespaceMask.ALL)) {
+    var leaf_lookup = sym_table.lookupInTargetScope(target_scope_for_leaf, dest_module_scope, final_sym_id, NamespaceMask.ALL);
+    if (leaf_lookup == .not_found and effective_depth == 0) {
+        leaf_lookup = try sym_table.lookupAttributeSchemaInTargetScope(
+            interner,
+            target_scope_for_leaf,
+            dest_module_scope,
+            final_lex,
+        );
+    }
+    switch (leaf_lookup) {
         .found => |resolved_idx| {
             const unwrapped_idx = sym_table.unwrapAliasSymbolIdx(resolved_idx);
             const target_idx = if (!unwrapped_idx.isNone()) unwrapped_idx else resolved_idx;
@@ -14368,7 +14794,10 @@ fn resolveDualAxisSymbolTreeCst(
                 diagnostic_sink,
             );
 
-            const direct_idx = sym_table.lookupInScopeDirect(target_scope_for_leaf, final_sym_id, NamespaceMask.ALL);
+            var direct_idx = sym_table.lookupInScopeDirect(target_scope_for_leaf, final_sym_id, NamespaceMask.ALL);
+            if (direct_idx.isNone()) {
+                direct_idx = sym_table.lookupInScopeDirect(target_scope_for_leaf, target_rec.name, NamespaceMask.TYPE_ONLY);
+            }
             const direct_vis_raw: u2 = if (!direct_idx.isNone() and !sym_table.getSymbol(direct_idx).flags.is_builtin)
                 @backingInt(sym_table.getSymbol(direct_idx).visibility)
             else
@@ -15230,10 +15659,18 @@ fn resolveUseTreeCst(
 
     const final_sym_id = try interner.intern(final_lexeme);
 
-    const lookup_res = if (seg_count == 1 and prefix_scope == dest_module_scope)
+    var lookup_res = if (seg_count == 1 and prefix_scope == dest_module_scope)
         sym_table.lookupLexical(prefix_scope, final_sym_id, NamespaceMask.ALL)
     else
         sym_table.lookupInTargetScope(prefix_scope, dest_module_scope, final_sym_id, NamespaceMask.ALL);
+    if (lookup_res == .not_found and !(seg_count == 1 and prefix_scope == dest_module_scope)) {
+        lookup_res = try sym_table.lookupAttributeSchemaInTargetScope(
+            interner,
+            prefix_scope,
+            dest_module_scope,
+            final_lexeme,
+        );
+    }
 
     switch (lookup_res) {
         .found => |resolved_idx| {
@@ -15267,7 +15704,10 @@ fn resolveUseTreeCst(
                 return;
             }
 
-            const direct_idx = sym_table.lookupInScopeDirect(prefix_scope, final_sym_id, NamespaceMask.ALL);
+            var direct_idx = sym_table.lookupInScopeDirect(prefix_scope, final_sym_id, NamespaceMask.ALL);
+            if (direct_idx.isNone()) {
+                direct_idx = sym_table.lookupInScopeDirect(prefix_scope, target_rec.name, NamespaceMask.TYPE_ONLY);
+            }
             const direct_vis_raw: u2 = if (!direct_idx.isNone() and !sym_table.getSymbol(direct_idx).flags.is_builtin)
                 @backingInt(sym_table.getSymbol(direct_idx).visibility)
             else
@@ -16628,6 +17068,632 @@ pub fn emitFileConfusableIdentifierWarnings(
     try checkModuleOrMemberScopeConfusablesRecursive(sym_table, file_id, file_mod_scope, settings, sink, 0);
 }
 
+/// Non-backtracking stack frame for `collectFmtStringHoleIdents` (`SW-028`).
+const FmtHoleScanFrame = struct {
+    /// `true` while scanning outer/nested format-string text; `false` inside `{ … }` expression code.
+    is_string_text: bool,
+    /// Leading `#` delimiter count when `is_string_text == true`.
+    hash_count: u8 = 0,
+    /// Active `{` nesting depth inside a `{ … }` hole when `is_string_text == false`.
+    brace_depth: u16 = 0,
+    /// `true` after hitting top-level `:` format specifier separator inside `{ expr : spec }`.
+    is_in_format_spec: bool = false,
+};
+
+/// Returns `true` if `byte_val` can start an identifier (`A..Z`, `a..z`, `_`, or UTF-8 lead byte `>= 0x80`).
+inline fn isIdentStartByte(byte_val: u8) bool {
+    return (byte_val >= 'A' and byte_val <= 'Z') or
+        (byte_val >= 'a' and byte_val <= 'z') or
+        byte_val == '_' or
+        byte_val >= 0x80;
+}
+
+/// Returns `true` if `byte_val` can continue an identifier (`A..Z`, `a..z`, `0..9`, `_`, or UTF-8 byte `>= 0x80`).
+inline fn isIdentContinueByte(byte_val: u8) bool {
+    return isIdentStartByte(byte_val) or (byte_val >= '0' and byte_val <= '9');
+}
+
+/// Scans `{ … }` interpolation holes in `lit_bytes` (`f"…"` / `f#"…"#`) and records pre-interned `SymbolId`s (`SW-028`).
+pub fn collectFmtStringHoleIdents(
+    allocator: std.mem.Allocator,
+    interner: *const StringInterner,
+    lit_bytes: []const u8,
+    out_idents: *std.AutoHashMapUnmanaged(SymbolId, void),
+) !void {
+    if (lit_bytes.len < 3 or lit_bytes[0] != 'f') return;
+    var init_hashes: usize = 0;
+    var cursor: usize = 1;
+    while (cursor < lit_bytes.len and lit_bytes[cursor] == '#' and init_hashes < 255) : (cursor += 1) {
+        init_hashes += 1;
+    }
+    if (cursor >= lit_bytes.len or lit_bytes[cursor] != '"') return;
+    cursor += 1;
+    const end_limit = lit_bytes.len -| (1 + init_hashes);
+    if (cursor >= end_limit) return;
+
+    var stack: [8]FmtHoleScanFrame = undefined;
+    stack[0] = .{ .is_string_text = true, .hash_count = @intCast(init_hashes) };
+    var stack_len: usize = 1;
+
+    while (cursor < end_limit and stack_len > 0) {
+        const top = &stack[stack_len - 1];
+        if (top.is_string_text) {
+            const cur_byte = lit_bytes[cursor];
+            if (top.hash_count == 0 and cur_byte == '\\') {
+                cursor = @min(cursor + 2, end_limit);
+                continue;
+            }
+            if (cur_byte == '"') {
+                var matched_hashes: usize = 0;
+                while (matched_hashes < top.hash_count and
+                    cursor + 1 + matched_hashes < end_limit and
+                    lit_bytes[cursor + 1 + matched_hashes] == '#')
+                {
+                    matched_hashes += 1;
+                }
+                if (matched_hashes == top.hash_count) {
+                    cursor += 1 + matched_hashes;
+                    stack_len -= 1;
+                    continue;
+                }
+            }
+            if (cur_byte == '{') {
+                if (cursor + 1 < end_limit and lit_bytes[cursor + 1] == '{') {
+                    cursor += 2;
+                    continue;
+                }
+                cursor += 1;
+                if (stack_len < stack.len) {
+                    stack[stack_len] = .{
+                        .is_string_text = false,
+                        .brace_depth = 1,
+                        .is_in_format_spec = false,
+                    };
+                    stack_len += 1;
+                }
+                continue;
+            }
+            if (cur_byte == '}' and cursor + 1 < end_limit and lit_bytes[cursor + 1] == '}') {
+                cursor += 2;
+                continue;
+            }
+            cursor += 1;
+            continue;
+        }
+
+        // Hole code mode (`{ expr [: spec] }`):
+        const cur_byte = lit_bytes[cursor];
+        if (cur_byte == '{') {
+            top.brace_depth +|= 1;
+            cursor += 1;
+            continue;
+        }
+        if (cur_byte == '}') {
+            if (top.brace_depth <= 1) {
+                stack_len -= 1;
+            } else {
+                top.brace_depth -= 1;
+            }
+            cursor += 1;
+            continue;
+        }
+        if (top.brace_depth == 1 and !top.is_in_format_spec and cur_byte == ':') {
+            const next_byte: u8 = if (cursor + 1 < end_limit) lit_bytes[cursor + 1] else 0;
+            if (next_byte != ':' and next_byte != '=') {
+                top.is_in_format_spec = true;
+                cursor += 1;
+                continue;
+            }
+        }
+        if (top.is_in_format_spec) {
+            if (cur_byte == '$') {
+                cursor += 1;
+                const param_start = cursor;
+                while (cursor < end_limit and isIdentContinueByte(lit_bytes[cursor])) : (cursor += 1) {}
+                if (cursor > param_start) {
+                    if (interner.lookup(lit_bytes[param_start..cursor])) |sym_id| {
+                        try out_idents.put(allocator, sym_id, {});
+                    }
+                }
+                if (cursor < end_limit and lit_bytes[cursor] == '$') cursor += 1;
+                continue;
+            }
+            cursor += 1;
+            continue;
+        }
+
+        // Nested `f"…"` / `f#"…"#` inside hole expression:
+        if (cur_byte == 'f' and cursor + 1 < end_limit and
+            (lit_bytes[cursor + 1] == '"' or lit_bytes[cursor + 1] == '#') and
+            (cursor == 0 or !isIdentContinueByte(lit_bytes[cursor - 1])))
+        {
+            var sub_hashes: usize = 0;
+            var scan_pos = cursor + 1;
+            while (scan_pos < end_limit and lit_bytes[scan_pos] == '#' and sub_hashes < 255) : (scan_pos += 1) {
+                sub_hashes += 1;
+            }
+            if (scan_pos < end_limit and lit_bytes[scan_pos] == '"') {
+                cursor = scan_pos + 1;
+                if (stack_len < stack.len) {
+                    stack[stack_len] = .{ .is_string_text = true, .hash_count = @intCast(sub_hashes) };
+                    stack_len += 1;
+                }
+                continue;
+            }
+        }
+
+        // Skip plain/raw/byte string and char literals inside hole code so their text isn't treated as identifiers:
+        if ((cur_byte == 'r' or cur_byte == 'b') and cursor + 1 < end_limit and
+            (cursor == 0 or !isIdentContinueByte(lit_bytes[cursor - 1])))
+        {
+            var p_pos = cursor + 1;
+            if (cur_byte == 'b' and p_pos < end_limit and lit_bytes[p_pos] == 'r') p_pos += 1;
+            var raw_hashes: usize = 0;
+            while (p_pos < end_limit and lit_bytes[p_pos] == '#' and raw_hashes < 255) : (p_pos += 1) {
+                raw_hashes += 1;
+            }
+            if (p_pos < end_limit and (lit_bytes[p_pos] == '"' or (raw_hashes == 0 and lit_bytes[p_pos] == '\''))) {
+                const quote_ch = lit_bytes[p_pos];
+                const is_raw_lit = (lit_bytes[cursor] == 'r') or
+                    (cursor + 1 < p_pos and lit_bytes[cursor + 1] == 'r') or
+                    raw_hashes > 0;
+                cursor = p_pos + 1;
+                while (cursor < end_limit) {
+                    if (!is_raw_lit and lit_bytes[cursor] == '\\') {
+                        cursor = @min(cursor + 2, end_limit);
+                        continue;
+                    }
+                    if (lit_bytes[cursor] == quote_ch) {
+                        var close_hashes: usize = 0;
+                        while (close_hashes < raw_hashes and
+                            cursor + 1 + close_hashes < end_limit and
+                            lit_bytes[cursor + 1 + close_hashes] == '#')
+                        {
+                            close_hashes += 1;
+                        }
+                        if (close_hashes == raw_hashes) {
+                            cursor += 1 + close_hashes;
+                            break;
+                        }
+                    }
+                    cursor += 1;
+                }
+                continue;
+            }
+        }
+        if (cur_byte == '"' or cur_byte == '\'') {
+            const quote_ch = cur_byte;
+            cursor += 1;
+            while (cursor < end_limit) {
+                if (lit_bytes[cursor] == '\\') {
+                    cursor = @min(cursor + 2, end_limit);
+                    continue;
+                }
+                if (lit_bytes[cursor] == quote_ch) {
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+
+        // Extract identifier tokens (skipping numeric suffixes like `42_usize` when preceded by `[0-9]`):
+        if (isIdentStartByte(cur_byte)) {
+            const prev_is_digit = cursor > 0 and lit_bytes[cursor - 1] >= '0' and lit_bytes[cursor - 1] <= '9';
+            const ident_start = cursor;
+            cursor += 1;
+            while (cursor < end_limit and isIdentContinueByte(lit_bytes[cursor])) : (cursor += 1) {}
+            if (!prev_is_digit) {
+                if (interner.lookup(lit_bytes[ident_start..cursor])) |sym_id| {
+                    try out_idents.put(allocator, sym_id, {});
+                }
+            }
+            continue;
+        }
+        cursor += 1;
+    }
+}
+
+/// Evaluates a pure `@cfg(…)` boolean token expression (`not`, `and`, `or`, `(…)`, `@cfg(…)`); returns `null` if non-`@cfg` atoms exist.
+fn evalPureInlineCfgTokens(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cond_tokens: []const TokenIndex,
+    pos: *usize,
+    depth: u32,
+) ?bool {
+    if (depth > 16) return null;
+    var lhs = evalPureInlineCfgAndTokens(cfg_env, file_id, source, token_buffer, cond_tokens, pos, depth) orelse
+        return null;
+    while (pos.* < cond_tokens.len and token_buffer.getToken(cond_tokens[pos.*]).kind == .kw_or) {
+        pos.* += 1;
+        const rhs = evalPureInlineCfgAndTokens(cfg_env, file_id, source, token_buffer, cond_tokens, pos, depth) orelse
+            return null;
+        lhs = lhs or rhs;
+    }
+    return lhs;
+}
+
+/// Evaluates `and`-chained atoms inside `evalPureInlineCfgTokens`.
+fn evalPureInlineCfgAndTokens(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cond_tokens: []const TokenIndex,
+    pos: *usize,
+    depth: u32,
+) ?bool {
+    var lhs = evalPureInlineCfgAtomTokens(cfg_env, file_id, source, token_buffer, cond_tokens, pos, depth) orelse
+        return null;
+    while (pos.* < cond_tokens.len and token_buffer.getToken(cond_tokens[pos.*]).kind == .kw_and) {
+        pos.* += 1;
+        const rhs = evalPureInlineCfgAtomTokens(cfg_env, file_id, source, token_buffer, cond_tokens, pos, depth) orelse
+            return null;
+        lhs = lhs and rhs;
+    }
+    return lhs;
+}
+
+/// Evaluates a single `not`, `(…)`, or `@cfg(…)` atom inside `evalPureInlineCfgTokens`.
+fn evalPureInlineCfgAtomTokens(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cond_tokens: []const TokenIndex,
+    pos: *usize,
+    depth: u32,
+) ?bool {
+    if (pos.* >= cond_tokens.len or depth > 16) return null;
+    const tok = cond_tokens[pos.*];
+    const kind = token_buffer.getToken(tok).kind;
+    if (kind == .kw_not) {
+        pos.* += 1;
+        const inner = evalPureInlineCfgAtomTokens(
+            cfg_env,
+            file_id,
+            source,
+            token_buffer,
+            cond_tokens,
+            pos,
+            depth + 1,
+        ) orelse return null;
+        return !inner;
+    }
+    if (kind == .lparen) {
+        pos.* += 1;
+        const inner = evalPureInlineCfgTokens(
+            cfg_env,
+            file_id,
+            source,
+            token_buffer,
+            cond_tokens,
+            pos,
+            depth + 1,
+        ) orelse return null;
+        if (pos.* >= cond_tokens.len or token_buffer.getToken(cond_tokens[pos.*]).kind != .rparen) return null;
+        pos.* += 1;
+        return inner;
+    }
+    if (kind == .at and pos.* + 2 < cond_tokens.len) {
+        const name_tok = cond_tokens[pos.* + 1];
+        const lp_tok = cond_tokens[pos.* + 2];
+        if (isIdentifierToken(token_buffer.getToken(name_tok).kind) and
+            std.mem.eql(u8, extractTokenSlice(source, token_buffer, name_tok), "cfg") and
+            token_buffer.getToken(lp_tok).kind == .lparen)
+        {
+            pos.* += 3;
+            const pred_start = pos.*;
+            var paren_depth: u32 = 1;
+            while (pos.* < cond_tokens.len and paren_depth > 0) : (pos.* += 1) {
+                const sub_k = token_buffer.getToken(cond_tokens[pos.*]).kind;
+                if (sub_k == .lparen) {
+                    paren_depth += 1;
+                } else if (sub_k == .rparen) {
+                    paren_depth -= 1;
+                    if (paren_depth == 0) {
+                        const pred_slice = cond_tokens[pred_start..pos.*];
+                        pos.* += 1;
+                        return evaluateCfgTokenSliceWithEnv(
+                            cfg_env,
+                            file_id,
+                            source,
+                            token_buffer,
+                            pred_slice,
+                            true,
+                            Span.ZERO,
+                            null,
+                        ) catch null;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Records all pre-interned identifier and `f"…"` hole `SymbolId`s inside CST range `[range_start .. range_end)`.
+fn recordIdentsInCstRange(
+    allocator: std.mem.Allocator,
+    interner: *const StringInterner,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    range_start: usize,
+    range_end: usize,
+    is_skipping_attrs: bool,
+    out_idents: *std.AutoHashMapUnmanaged(SymbolId, void),
+) !void {
+    const tok_total = token_buffer.countTokens();
+    var scan_cur = range_start;
+    while (scan_cur < range_end) {
+        const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_cur)));
+        if (is_skipping_attrs and sub.kind == .attribute) {
+            scan_cur += @max(@as(usize, sub.subtree_size), 1);
+            continue;
+        }
+        if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < tok_total)
+        {
+            const tok_rec = token_buffer.getToken(sub.token);
+            if (!tok_rec.flags.is_synthesized) {
+                if (isIdentifierToken(tok_rec.kind) or isModuleSegmentExtraToken(tok_rec.kind)) {
+                    const lex = extractTokenSlice(source, token_buffer, sub.token);
+                    if (interner.lookup(lex)) |sym_id| {
+                        try out_idents.put(allocator, sym_id, {});
+                    }
+                } else if (tok_rec.kind == .fmt_string_lit) {
+                    try collectFmtStringHoleIdents(
+                        allocator,
+                        interner,
+                        extractTokenSlice(source, token_buffer, sub.token),
+                        out_idents,
+                    );
+                }
+            }
+        }
+        scan_cur += 1;
+    }
+}
+
+/// Scans inactive branches of inline `if @cfg(…) => A else B` / `if @cfg(…) { A } else { B }` inside `[node_start .. node_end)` (`SW-029`).
+fn collectInactiveInlineCfgBranchesInCstNode(
+    allocator: std.mem.Allocator,
+    cfg_env: *const CfgEnv,
+    interner: *const StringInterner,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    node_start: usize,
+    node_end: usize,
+    out_idents: *std.AutoHashMapUnmanaged(SymbolId, void),
+) !void {
+    const tok_total = token_buffer.countTokens();
+    var leaf_toks: [256]struct { cst_pos: usize, tok: TokenIndex } = undefined;
+    var leaf_len: usize = 0;
+
+    var cur = node_start + 1;
+    while (cur < node_end and leaf_len < leaf_toks.len) : (cur += 1) {
+        const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+        if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < tok_total and
+            !token_buffer.getToken(sub.token).flags.is_synthesized)
+        {
+            leaf_toks[leaf_len] = .{ .cst_pos = cur, .tok = sub.token };
+            leaf_len += 1;
+        }
+    }
+    if (leaf_len < 5) return;
+
+    var idx: usize = 0;
+    while (idx < leaf_len) {
+        if (token_buffer.getToken(leaf_toks[idx].tok).kind != .kw_if) {
+            idx += 1;
+            continue;
+        }
+        var cond_toks: [128]TokenIndex = undefined;
+        var cond_len: usize = 0;
+        var paren_depth: u32 = 0;
+        var scan_i = idx + 1;
+        var body_opener: TokenKind = .eof;
+        while (scan_i < leaf_len) : (scan_i += 1) {
+            const tk = token_buffer.getToken(leaf_toks[scan_i].tok).kind;
+            if (paren_depth == 0 and (tk == .fat_arrow or tk == .lbrace)) {
+                body_opener = tk;
+                break;
+            }
+            if (tk == .lparen) {
+                paren_depth += 1;
+            } else if (tk == .rparen and paren_depth > 0) {
+                paren_depth -= 1;
+            }
+            if (cond_len < cond_toks.len) {
+                cond_toks[cond_len] = leaf_toks[scan_i].tok;
+                cond_len += 1;
+            }
+        }
+        if (body_opener == .eof or cond_len == 0) {
+            idx += 1;
+            continue;
+        }
+        var eval_pos: usize = 0;
+        const cond_opt = evalPureInlineCfgTokens(
+            cfg_env,
+            file_id,
+            source,
+            token_buffer,
+            cond_toks[0..cond_len],
+            &eval_pos,
+            0,
+        );
+        if (cond_opt == null or eval_pos != cond_len) {
+            idx += 1;
+            continue;
+        }
+        const is_cond_true = cond_opt.?;
+
+        // Locate end of `then` branch and optional matching `else` branch:
+        const then_first_i = scan_i + 1;
+        var then_end_i = leaf_len;
+        var else_kw_i: ?usize = null;
+        if (body_opener == .lbrace) {
+            var brace_d: u32 = 1;
+            var bi = scan_i + 1;
+            while (bi < leaf_len and brace_d > 0) : (bi += 1) {
+                const bk = token_buffer.getToken(leaf_toks[bi].tok).kind;
+                if (bk == .lbrace) {
+                    brace_d += 1;
+                } else if (bk == .rbrace) {
+                    brace_d -= 1;
+                }
+            }
+            then_end_i = bi;
+            if (bi < leaf_len and token_buffer.getToken(leaf_toks[bi].tok).kind == .kw_else) {
+                else_kw_i = bi;
+            }
+        } else {
+            var brace_d: u32 = 0;
+            var paren_d: u32 = 0;
+            var brack_d: u32 = 0;
+            var bi = scan_i + 1;
+            while (bi < leaf_len) : (bi += 1) {
+                const bk = token_buffer.getToken(leaf_toks[bi].tok).kind;
+                if (bk == .lbrace) {
+                    brace_d += 1;
+                } else if (bk == .rbrace and brace_d > 0) {
+                    brace_d -= 1;
+                } else if (bk == .lparen) {
+                    paren_d += 1;
+                } else if (bk == .rparen and paren_d > 0) {
+                    paren_d -= 1;
+                } else if (bk == .lbracket) {
+                    brack_d += 1;
+                } else if (bk == .rbracket and brack_d > 0) {
+                    brack_d -= 1;
+                } else if (brace_d == 0 and paren_d == 0 and brack_d == 0) {
+                    if (bk == .kw_else) {
+                        then_end_i = bi;
+                        else_kw_i = bi;
+                        break;
+                    }
+                    if (bk == .semi) {
+                        then_end_i = bi;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!is_cond_true) {
+            if (then_first_i < then_end_i) {
+                try recordIdentsInCstRange(
+                    allocator,
+                    interner,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    leaf_toks[then_first_i].cst_pos,
+                    leaf_toks[then_end_i - 1].cst_pos + 1,
+                    false,
+                    out_idents,
+                );
+            }
+            idx = if (else_kw_i) |ek| ek + 1 else then_end_i;
+            continue;
+        }
+
+        // `is_cond_true == true`: `else` branch (up to top-level `;` or end of `if_expr`) is inactive:
+        if (else_kw_i) |ek| {
+            const else_first_i = ek + 1;
+            var else_end_i = leaf_len;
+            var brace_d: u32 = 0;
+            var paren_d: u32 = 0;
+            var brack_d: u32 = 0;
+            var ei = else_first_i;
+            while (ei < leaf_len) : (ei += 1) {
+                const ek_kind = token_buffer.getToken(leaf_toks[ei].tok).kind;
+                if (ek_kind == .lbrace) {
+                    brace_d += 1;
+                } else if (ek_kind == .rbrace and brace_d > 0) {
+                    brace_d -= 1;
+                } else if (ek_kind == .lparen) {
+                    paren_d += 1;
+                } else if (ek_kind == .rparen and paren_d > 0) {
+                    paren_d -= 1;
+                } else if (ek_kind == .lbracket) {
+                    brack_d += 1;
+                } else if (ek_kind == .rbracket and brack_d > 0) {
+                    brack_d -= 1;
+                } else if (brace_d == 0 and paren_d == 0 and brack_d == 0 and ek_kind == .semi) {
+                    else_end_i = ei;
+                    break;
+                }
+            }
+            if (else_first_i < else_end_i) {
+                try recordIdentsInCstRange(
+                    allocator,
+                    interner,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    leaf_toks[else_first_i].cst_pos,
+                    leaf_toks[else_end_i - 1].cst_pos + 1,
+                    false,
+                    out_idents,
+                );
+            }
+            idx = else_end_i;
+            continue;
+        }
+        idx = then_end_i;
+    }
+}
+
+/// Collects pre-interned `SymbolId`s referenced inside skipped `.test_item` / `.bench_item` CST subtrees (`SW-028`).
+pub fn collectFileSkippedTestBenchIdents(
+    allocator: std.mem.Allocator,
+    interner: *const StringInterner,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    out_idents: *std.AutoHashMapUnmanaged(SymbolId, void),
+) !void {
+    const cst_count = cst_arena.countNodes();
+    if (cst_count <= 1) return;
+
+    var cursor: usize = 1;
+    while (cursor < cst_count) {
+        const node = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+        const step = @max(@as(usize, node.subtree_size), 1);
+        const subtree_end = @min(cursor + step, cst_count);
+        if (node.kind == .test_item or node.kind == .bench_item) {
+            try recordIdentsInCstRange(
+                allocator,
+                interner,
+                source,
+                token_buffer,
+                cst_arena,
+                cursor + 1,
+                subtree_end,
+                false,
+                out_idents,
+            );
+            cursor = subtree_end;
+            continue;
+        }
+        if (node.kind == .mod_item) {
+            cursor += 1;
+            continue;
+        }
+        cursor = subtree_end;
+    }
+}
+
 /// Collects interned `SymbolId` handles referenced inside `@cfg`-disabled CST subtrees of `file_id` (`wasmtime` guard).
 pub fn collectFileInactiveCfgIdents(
     allocator: std.mem.Allocator,
@@ -16659,28 +17725,33 @@ pub fn collectFileInactiveCfgIdents(
                 null,
             );
             if (!is_enabled) {
-                var scan_cur = cursor + 1;
-                while (scan_cur < subtree_end) {
-                    const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_cur)));
-                    if (sub.kind == .attribute) {
-                        scan_cur += @max(@as(usize, sub.subtree_size), 1);
-                        continue;
-                    }
-                    if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
-                        !sub.token.isNone() and sub.token.asInt() < token_buffer.countTokens())
-                    {
-                        const tok_rec = token_buffer.getToken(sub.token);
-                        if (!tok_rec.flags.is_synthesized and isIdentifierToken(tok_rec.kind)) {
-                            const lex = extractTokenSlice(source, token_buffer, sub.token);
-                            if (interner.lookup(lex)) |sym_id| {
-                                try out_idents.put(allocator, sym_id, {});
-                            }
-                        }
-                    }
-                    scan_cur += 1;
-                }
+                try recordIdentsInCstRange(
+                    allocator,
+                    interner,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    cursor + 1,
+                    subtree_end,
+                    true,
+                    out_idents,
+                );
                 cursor = subtree_end;
                 continue;
+            }
+            if (node.kind == .type_alias_item or node.kind == .if_expr) {
+                try collectInactiveInlineCfgBranchesInCstNode(
+                    allocator,
+                    &effective_cfg,
+                    interner,
+                    file_id,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    cursor,
+                    subtree_end,
+                    out_idents,
+                );
             }
         }
         cursor += 1;
@@ -17510,6 +18581,25 @@ pub fn refreshFileUseLeafRecordsLiveCst(
     }
 }
 
+/// Returns `true` if `ident_set` contains `trait_sym`'s name or any method `.fn_sym` declared inside `trait_sym.target_scope`.
+fn isTraitOrMethodInIdentSet(
+    sym_table: *const SymbolTable,
+    raw_sym_idx: SymbolIndex,
+    ident_set: *const std.AutoHashMapUnmanaged(SymbolId, void),
+) bool {
+    if (raw_sym_idx.isNone() or ident_set.count() == 0) return false;
+    const unwrapped_idx = sym_table.unwrapAliasSymbolIdx(raw_sym_idx);
+    const target_idx = if (!unwrapped_idx.isNone()) unwrapped_idx else raw_sym_idx;
+    if (target_idx.isNone() or target_idx.asInt() >= sym_table.countSymbols()) return false;
+    const target_sym = sym_table.getSymbol(target_idx).*;
+    if (target_sym.kind != .trait_sym or target_sym.target_scope.isNone()) return false;
+    for (sym_table.getScopeMembers(target_sym.target_scope)) |mem_idx| {
+        const mem_sym = sym_table.getSymbol(mem_idx).*;
+        if (mem_sym.kind == .fn_sym and ident_set.contains(mem_sym.name)) return true;
+    }
+    return false;
+}
+
 /// Emits `W0404` (`unused-import`, `Auto`) with surgical `UseTree` specifier pruning for `file_id`.
 pub fn emitFileUnusedImportWarnings(
     sym_table: *const SymbolTable,
@@ -17519,6 +18609,7 @@ pub fn emitFileUnusedImportWarnings(
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
     inactive_cfg_idents: *const std.AutoHashMapUnmanaged(SymbolId, void),
+    skipped_test_idents: ?*const std.AutoHashMapUnmanaged(SymbolId, void),
     sup_table: *const lint_filter.SuppressionTable,
     tracker: *lint_filter.FulfillmentTracker,
     eff_rules: lint_filter.EffectiveFileRules,
@@ -17548,18 +18639,40 @@ pub fn emitFileUnusedImportWarnings(
                     break;
                 }
             }
-            if (!is_used and inactive_cfg_idents.count() > 0 and !rec.glob_target_scope.isNone()) {
+            if (!is_used and !rec.glob_target_scope.isNone()) {
                 for (sym_table.getScopeMembers(rec.glob_target_scope)) |m_idx| {
-                    if (inactive_cfg_idents.contains(sym_table.getSymbol(m_idx).name)) {
+                    const m_name = sym_table.getSymbol(m_idx).name;
+                    if (inactive_cfg_idents.contains(m_name) or
+                        isTraitOrMethodInIdentSet(sym_table, m_idx, inactive_cfg_idents))
+                    {
                         is_used = true;
                         break;
+                    }
+                    if (skipped_test_idents) |skip_set| {
+                        if (skip_set.contains(m_name) or
+                            isTraitOrMethodInIdentSet(sym_table, m_idx, skip_set))
+                        {
+                            is_used = true;
+                            break;
+                        }
                     }
                 }
             }
         } else if (!is_used and !rec.alias_sym.isNone()) {
             is_used = sym_table.getSymbol(rec.alias_sym).flags.is_used;
-            if (!is_used and !rec.bound_name.isNone() and inactive_cfg_idents.contains(rec.bound_name)) {
-                is_used = true;
+            if (!is_used and !rec.bound_name.isNone()) {
+                if (inactive_cfg_idents.contains(rec.bound_name)) {
+                    is_used = true;
+                } else if (skipped_test_idents) |skip_set| {
+                    if (skip_set.contains(rec.bound_name)) is_used = true;
+                }
+            }
+            if (!is_used and !rec.target_sym.isNone()) {
+                if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, inactive_cfg_idents)) {
+                    is_used = true;
+                } else if (skipped_test_idents) |skip_set| {
+                    if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, skip_set)) is_used = true;
+                }
             }
         }
         if (is_used) continue;
@@ -18213,10 +19326,12 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
             } else if (sym.flags.has_parent_mod_ref) {
                 const def_fid = sym_table.scope_arena.getScope(def_mod).file_id;
                 const def_stem = if (!def_fid.isNone()) sym_table.getFileModStem(def_fid) else "";
-                const has_super_parent = if (def_stem.len > 0)
+                const is_inline_def_mod = !def_fid.isNone() and !def_mod.isNone() and
+                    (sym_table.file_module_scopes.get(def_fid.asInt()) orelse def_mod) != def_mod;
+                const has_super_parent = is_inline_def_mod or (if (def_stem.len > 0)
                     (computeSuperPrefix(def_stem).len > 0)
                 else
-                    (!def_mod.isNone() and !sym_table.scope_arena.findImmediateParentModule(def_mod).isNone());
+                    (!def_mod.isNone() and !sym_table.scope_arena.findImmediateParentModule(def_mod).isNone()));
                 const parent_req: Visibility = if (has_super_parent) .pub_super else .pub_pkg;
                 req = @fromBackingInt(@max(@backingInt(req), @backingInt(parent_req)));
             }
@@ -19012,7 +20127,7 @@ test "test_edit_distance_and_symbol_table_overload_and_visibility" {
     const atomic_sym = sym_table.lookupInScopeDirect(sync_scope, try interner.intern("atomic"), NamespaceMask.VALUE_ONLY);
     const atomic_scope = sym_table.getSymbol(atomic_sym).target_scope;
 
-    const expected_orders = [_][]const u8{ "Relaxed", "Consume", "Acquire", "Release", "AcqRel", "SeqCst" };
+    const expected_orders = [_][]const u8{ "Relaxed", "Acquire", "Release", "AcqRel", "SeqCst" };
     for ([_][]const u8{ "MemoryOrder", "Ordering" }) |enum_name| {
         const enum_idx = sym_table.lookupInScopeDirect(atomic_scope, try interner.intern(enum_name), NamespaceMask.TYPE_ONLY);
         try std.testing.expect(!enum_idx.isNone());
@@ -19206,7 +20321,7 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
 
     // [2] Verify `@cfg(target.abi == "musl")` / `freestanding` / `none`, `c_*` casing exemption, `.kw_async`, & `extern` blocks:
     const ffi_src =
-        \\use ./self_mod.{Mode.{Fast}};
+        \\use ./self_mod.Mode.Fast;
         \\
         \\@cfg(target.abi == "musl")
         \\pub fn only_on_musl(): i32 { return 11; }
@@ -19237,12 +20352,12 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
         \\extern "C" {
         \\    pub fn zlib_version(): *c_char;
         \\    @thread_local
-        \\    pub static mut ERRNO_TLS: c_int;
-        \\    pub static ZLIB_MAGIC: c_uint;
+        \\    pub var ERRNO_TLS: c_int;
+        \\    pub let ZLIB_MAGIC: c_uint;
         \\    pub const Z_OK: c_int = 0;
         \\}
         \\@trusted
-        \\pub extern "C" static TOP_EXTERN_VAL: c_int;
+        \\pub extern "C" let TOP_EXTERN_VAL: c_int;
     ;
 
     var tok_buf = TokenBuffer.init(allocator);
@@ -19351,7 +20466,7 @@ test "test_symbol_resolver_not_send_not_sync_flags_and_cx_ffi_target_refresh" {
         \\}
         \\@thread_local
         \\extern "C" {
-        \\    pub static mut TLS_COUNTER: i32;
+        \\    pub var TLS_COUNTER: i32;
         \\}
     ;
 

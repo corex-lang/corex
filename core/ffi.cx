@@ -8,13 +8,8 @@
 /# to `const char*` across `MirVm`, Tier A (`-ofmt=c`), and Tier B (`LLVM`).
 
 // ---------------------------------------- TYPES ----------------------------------------
-/| Target-calibrated C `char` (`u8` on `aarch64-linux-*` AAPCS64).
-@cfg(target.arch == "aarch64" and target.os == "linux")
-pub type c_char = u8;
-
-/| Target-calibrated C `char` (`i8` on `x86_64`, `macos`, `windows`, and `wasm32`).
-@cfg(not (target.arch == "aarch64" and target.os == "linux"))
-pub type c_char = i8;
+/| Target-calibrated C `char` (`u8` on `aarch64-linux-*` AAPCS64, `i8` on all other targets).
+pub type c_char = if @cfg(target.arch == "aarch64" and target.os == "linux") => u8 else i8;
 
 /| Target C `signed char` (`i8` across all targets).
 pub type c_schar = i8;
@@ -34,21 +29,11 @@ pub type c_int = i32;
 /| Target C `unsigned int` (`u32` across all LP64, LLP64, and ILP32 targets).
 pub type c_uint = u32;
 
-/| Target-calibrated C `long` (`i32` on Windows LLP64 and `wasm32` ILP32).
-@cfg(target.os == "windows" or target.arch == "wasm32")
-pub type c_long = i32;
+/| Target-calibrated C `long` (`i32` on Windows LLP64 and `wasm32` ILP32, `i64` on 64-bit LP64).
+pub type c_long = if @cfg(target.os == "windows" or target.arch == "wasm32") => i32 else i64;
 
-/| Target-calibrated C `long` (`i64` on 64-bit Linux and macOS LP64).
-@cfg(not (target.os == "windows" or target.arch == "wasm32"))
-pub type c_long = i64;
-
-/| Target-calibrated C `unsigned long` (`u32` on Windows LLP64 and `wasm32` ILP32).
-@cfg(target.os == "windows" or target.arch == "wasm32")
-pub type c_ulong = u32;
-
-/| Target-calibrated C `unsigned long` (`u64` on 64-bit Linux and macOS LP64).
-@cfg(not (target.os == "windows" or target.arch == "wasm32"))
-pub type c_ulong = u64;
+/| Target-calibrated C `unsigned long` (`u32` on Windows LLP64 and `wasm32` ILP32, `u64` on 64-bit LP64).
+pub type c_ulong = if @cfg(target.os == "windows" or target.arch == "wasm32") => u32 else u64;
 
 /| Target C `long long` (`i64` across all targets).
 pub type c_longlong = i64;
@@ -84,13 +69,11 @@ pub struct VaList {
     _storage: *mut u8,
 }
 
-/| Decayed System V AMD64 C `va_list` parameter ABI alias (`8` bytes on `x86_64-linux-*` and `x86_64-apple-darwin`).
-@cfg(target.arch == "x86_64" and (target.os == "linux" or target.os == "macos"))
-pub type VaListParam = *mut VaList;
-
-/| By-value C `va_list` parameter ABI alias (`aarch64-linux-*`, `windows`, `aarch64-apple-darwin`, and `wasm32`).
-@cfg(not (target.arch == "x86_64" and (target.os == "linux" or target.os == "macos")))
-pub type VaListParam = VaList;
+/| Target C `va_list` parameter ABI alias (`*mut VaList` on System V `x86_64`, by-value `VaList` elsewhere).
+pub type VaListParam = if @cfg(
+    target.arch == "x86_64" and (target.os == "linux" or target.os == "macos"),
+) => *mut VaList
+    else VaList;
 
 /| Zero-overhead NUL-terminated C string wrapper ABI-identical to `const char*`.
 @repr(C)
@@ -172,3 +155,10 @@ impl CStr {
         };
     }
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[c_char]() == 1_usize, "c_char must occupy 1 byte across all targets");
+@compile_assert(@size_of[c_short]() == 2_usize, "c_short must occupy 2 bytes across all targets");
+@compile_assert(@size_of[c_int]() == 4_usize, "c_int must occupy 4 bytes across all targets");
+@compile_assert(@size_of[c_longlong]() == 8_usize, "c_longlong must occupy 8 bytes");
+@compile_assert(@size_of[CStr]() == @size_of[*u8](), "CStr must match const char* pointer width");

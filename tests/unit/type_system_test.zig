@@ -2299,4 +2299,3 @@ test "test_intern_pool_extra_word_arena_pins_live_views_across_slab_growth_and_r
     const post_reset_fn = try pool.internFn(.fn_ty, &.{.f64_ty}, &.{.let_mode}, .i64_ty, false);
     try std.testing.expectEqual(TypeId.f64_ty, pool.getFnSignatureView(post_reset_fn).?.getParamType(0));
 }
-

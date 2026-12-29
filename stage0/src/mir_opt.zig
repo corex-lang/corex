@@ -664,7 +664,11 @@ fn computeDeepTypeSemanticsDigestMemo(
     const shape = computeLayoutShapeKey(pool, sym_table, resolved_ty, target_layout);
     const sem = classifyOpSemantics(pool, resolved_ty, target_layout);
     hasher.update(std.mem.asBytes(&shape));
-    hasher.update(&[_]u8{@backingInt(sem)});
+    hasher.update(&[_]u8{
+        @backingInt(sem),
+        @intFromBool(pool.hasInteriorMut(resolved_ty, sym_table)),
+        @intFromBool(pool.pointeeHasInteriorMut(resolved_ty, sym_table)),
+    });
 
     const ty = pool.unwrapUnderlyingType(resolved_ty);
     const node = pool.getNode(ty);
@@ -1883,19 +1887,33 @@ const BodyDefMap = struct {
     def_to_body: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     /// Hash map from `SymbolIndex.asInt()` to first matching `bodies` index (for `impl` / `@derive` methods).
     sym_to_body: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    /// Pass-1 revision-invariant map resolving backdated Early-Cutoff `impl` / `@derive` method `SymbolIndex` handles in $O(1)$.
+    impl_method_to_body: std.AutoHashMapUnmanaged(symbol_resolver.ImplMethodLookupKey, usize) = .empty,
 
-    /// Builds `def_to_body` and `sym_to_body` in $O(B)$ over `bodies`.
-    fn initFromBodies(allocator: std.mem.Allocator, bodies: []const MirBody) !BodyDefMap {
+    /// Builds `def_to_body`, `sym_to_body`, and `impl_method_to_body` in $O(B)$ over `bodies`.
+    fn initFromBodies(
+        allocator: std.mem.Allocator,
+        bodies: []const MirBody,
+        sym_table: *const SymbolTable,
+    ) !BodyDefMap {
         var body_map = BodyDefMap{};
         errdefer body_map.deinit(allocator);
         try body_map.def_to_body.ensureTotalCapacity(allocator, @intCast(bodies.len));
         try body_map.sym_to_body.ensureTotalCapacity(allocator, @intCast(bodies.len));
+        try body_map.impl_method_to_body.ensureTotalCapacity(allocator, @intCast(bodies.len));
         for (bodies, 0..) |cand, idx| {
             if (!cand.def_id.isNone() and !body_map.def_to_body.contains(cand.def_id.asInt())) {
                 body_map.def_to_body.putAssumeCapacity(cand.def_id.asInt(), idx);
             }
-            if (!cand.symbol_index.isNone() and !body_map.sym_to_body.contains(cand.symbol_index.asInt())) {
-                body_map.sym_to_body.putAssumeCapacity(cand.symbol_index.asInt(), idx);
+            if (!cand.symbol_index.isNone()) {
+                if (!body_map.sym_to_body.contains(cand.symbol_index.asInt())) {
+                    body_map.sym_to_body.putAssumeCapacity(cand.symbol_index.asInt(), idx);
+                }
+                if (sym_table.computeImplMethodLookupKey(cand.symbol_index)) |method_key| {
+                    if (!body_map.impl_method_to_body.contains(method_key)) {
+                        body_map.impl_method_to_body.putAssumeCapacity(method_key, idx);
+                    }
+                }
             }
         }
         return body_map;
@@ -1907,12 +1925,20 @@ const BodyDefMap = struct {
         allocator: std.mem.Allocator,
         cand: *const MirBody,
         idx: usize,
+        sym_table: *const SymbolTable,
     ) !void {
         if (!cand.def_id.isNone() and !self.def_to_body.contains(cand.def_id.asInt())) {
             try self.def_to_body.put(allocator, cand.def_id.asInt(), idx);
         }
-        if (!cand.symbol_index.isNone() and !self.sym_to_body.contains(cand.symbol_index.asInt())) {
-            try self.sym_to_body.put(allocator, cand.symbol_index.asInt(), idx);
+        if (!cand.symbol_index.isNone()) {
+            if (!self.sym_to_body.contains(cand.symbol_index.asInt())) {
+                try self.sym_to_body.put(allocator, cand.symbol_index.asInt(), idx);
+            }
+            if (sym_table.computeImplMethodLookupKey(cand.symbol_index)) |method_key| {
+                if (!self.impl_method_to_body.contains(method_key)) {
+                    try self.impl_method_to_body.put(allocator, method_key, idx);
+                }
+            }
         }
     }
 
@@ -1920,21 +1946,28 @@ const BodyDefMap = struct {
     fn deinit(self: *BodyDefMap, allocator: std.mem.Allocator) void {
         self.def_to_body.deinit(allocator);
         self.sym_to_body.deinit(allocator);
+        self.impl_method_to_body.deinit(allocator);
     }
 
     /// Resolves `(def_id, sym_idx)` to a `bodies` index in $O(1)$.
     fn lookup(
         self: *const BodyDefMap,
         def_id: DefId,
-        sym_idx: SymbolIndex,
+        raw_sym_idx: SymbolIndex,
         sym_table: *const SymbolTable,
     ) ?usize {
+        const sym_idx = if (!raw_sym_idx.isNone()) sym_table.unwrapAliasSymbolIdx(raw_sym_idx) else .none;
         if (!sym_idx.isNone()) {
             if (self.sym_to_body.get(sym_idx.asInt())) |idx| return idx;
             if (sym_idx.asInt() < sym_table.symbols.items.len) {
                 const sym_def = sym_table.getSymbol(sym_idx).def_id;
                 if (!sym_def.isNone()) {
                     return self.def_to_body.get(sym_def.asInt());
+                }
+                if (sym_table.computeImplMethodLookupKey(sym_idx)) |method_key| {
+                    if (self.impl_method_to_body.get(method_key)) |found_method_idx| {
+                        return found_method_idx;
+                    }
                 }
             }
             return null;
@@ -1998,7 +2031,7 @@ fn runPassD1InlineAlways(
     }
     if (!has_any_always) return;
 
-    var body_map = try BodyDefMap.initFromBodies(allocator, bodies);
+    var body_map = try BodyDefMap.initFromBodies(allocator, bodies, sym_table);
     defer body_map.deinit(allocator);
 
     var warned_recursive: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -3263,9 +3296,13 @@ fn inferPlaceTypeInBody(
 
 /// Unifies `pattern_ty` (from a generic template) with `concrete_ty` (from a caller), recording
 /// `type_var_raw -> concrete_ty` bindings into `subst`.
+/// High-bit tag in `subst` mapping a template nominal `SymbolIndex` to a backdated caller's canonical nominal `TypeId`.
+const NOMINAL_SYM_SUBST_TAG: u32 = 0x8000_0000;
+
 fn unifyTemplateTypeBinding(
     allocator: std.mem.Allocator,
     pool: *InternPool,
+    sym_table: *const SymbolTable,
     pattern_ty: TypeId,
     concrete_ty: TypeId,
     subst: *std.AutoHashMapUnmanaged(u32, TypeId),
@@ -3296,6 +3333,7 @@ fn unifyTemplateTypeBinding(
         try unifyTemplateTypeBinding(
             allocator,
             pool,
+            sym_table,
             TypeId.fromInt(p_node.rhs),
             c_unwrapped,
             subst,
@@ -3320,6 +3358,7 @@ fn unifyTemplateTypeBinding(
             try unifyTemplateTypeBinding(
                 allocator,
                 pool,
+                sym_table,
                 TypeId.fromInt(p_node.lhs),
                 TypeId.fromInt(c_node.lhs),
                 subst,
@@ -3344,6 +3383,7 @@ fn unifyTemplateTypeBinding(
             try unifyTemplateTypeBinding(
                 allocator,
                 pool,
+                sym_table,
                 TypeId.fromInt(p_node.lhs),
                 TypeId.fromInt(c_node.lhs),
                 subst,
@@ -3355,6 +3395,7 @@ fn unifyTemplateTypeBinding(
             try unifyTemplateTypeBinding(
                 allocator,
                 pool,
+                sym_table,
                 TypeId.fromInt(p_node.lhs),
                 TypeId.fromInt(c_node.lhs),
                 subst,
@@ -3364,6 +3405,7 @@ fn unifyTemplateTypeBinding(
             try unifyTemplateTypeBinding(
                 allocator,
                 pool,
+                sym_table,
                 TypeId.fromInt(p_node.rhs),
                 TypeId.fromInt(c_node.rhs),
                 subst,
@@ -3379,6 +3421,7 @@ fn unifyTemplateTypeBinding(
                 try unifyTemplateTypeBinding(
                     allocator,
                     pool,
+                    sym_table,
                     TypeId.fromInt(p_elems[i]),
                     TypeId.fromInt(c_elems[i]),
                     subst,
@@ -3388,7 +3431,20 @@ fn unifyTemplateTypeBinding(
             }
         },
         .struct_ty, .enum_ty, .union_ty => {
-            if (p_node.rhs == c_node.rhs) {
+            const is_same_nominal = if (p_node.rhs == c_node.rhs)
+                true
+            else if (p_node.rhs < sym_table.symbols.items.len and c_node.rhs < sym_table.symbols.items.len) blk_nom: {
+                const p_def = sym_table.getSymbol(SymbolIndex.fromInt(p_node.rhs)).def_id;
+                const c_def = sym_table.getSymbol(SymbolIndex.fromInt(c_node.rhs)).def_id;
+                break :blk_nom !p_def.isNone() and p_def == c_def;
+            } else false;
+            if (is_same_nominal) {
+                if (p_node.rhs != c_node.rhs) {
+                    const nom_key = NOMINAL_SYM_SUBST_TAG | p_node.rhs;
+                    if (!subst.contains(nom_key)) {
+                        try subst.put(allocator, nom_key, c_unwrapped);
+                    }
+                }
                 const p_args = pool.getGenericTypeArgs(pattern_ty);
                 const c_args = pool.getGenericTypeArgs(c_unwrapped);
                 const n = @min(p_args.len, c_args.len);
@@ -3396,6 +3452,7 @@ fn unifyTemplateTypeBinding(
                     try unifyTemplateTypeBinding(
                         allocator,
                         pool,
+                        sym_table,
                         TypeId.fromInt(p_args[i]),
                         TypeId.fromInt(c_args[i]),
                         subst,
@@ -3412,6 +3469,7 @@ fn unifyTemplateTypeBinding(
                 try unifyTemplateTypeBinding(
                     allocator,
                     pool,
+                    sym_table,
                     TypeId.fromInt(p_node.lhs),
                     TypeId.fromInt(c_node.lhs),
                     subst,
@@ -3424,6 +3482,7 @@ fn unifyTemplateTypeBinding(
             try unifyTemplateTypeBinding(
                 allocator,
                 pool,
+                sym_table,
                 TypeId.fromInt(p_node.lhs),
                 TypeId.fromInt(c_node.lhs),
                 subst,
@@ -3562,14 +3621,15 @@ fn substituteMirTypeMemo(
         },
         .struct_ty, .enum_ty, .union_ty => blk: {
             const arity = pool.getGenericTypeArgs(ty).len;
-            if (arity == 0) break :blk ty;
+            const base_nom_ty = subst.get(NOMINAL_SYM_SUBST_TAG | node.rhs) orelse ty;
+            if (arity == 0) break :blk base_nom_ty;
             const new_args = try allocator.alloc(TypeId, arity);
             defer allocator.free(new_args);
             for (0..arity) |i| {
                 const raw_arg = pool.getGenericTypeArgs(ty)[i];
                 new_args[i] = try substituteMirTypeMemo(allocator, pool, TypeId.fromInt(raw_arg), subst, depth + 1, memo);
             }
-            break :blk try pool.internNominalInstantiation(ty, new_args, node.flags.is_copy, node.flags.has_drop);
+            break :blk try pool.internNominalInstantiation(base_nom_ty, new_args, node.flags.is_copy, node.flags.has_drop);
         },
         .fn_ty, .closure_ty => blk: {
             const init_sig = pool.getFnSignatureView(ty) orelse break :blk ty;
@@ -5423,6 +5483,41 @@ fn extractArrayToSliceCastLen(pool: *const InternPool, src_ty: TypeId, dst_ty: T
     return null;
 }
 
+/// Resolves the concrete dropped value `TypeId` of a destructor-dispatching `.intrinsic_op`, if any.
+fn resolveIntrinsicDroppedType(
+    body: *const MirBody,
+    inst: MirInst,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+) ?TypeId {
+    if (inst.op != .intrinsic_op) return null;
+    const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+    switch (ikind) {
+        .drop_in_place, .drop_if_live => {
+            const raw_ty = if (inst.type_id != .unit_ty and !inst.type_id.isError())
+                inst.type_id
+            else
+                inferPlaceTypeInBody(body, PlaceId.fromInt(inst.operands.lhs), pool, sym_table);
+            const unwrapped = pool.unwrapUnderlyingType(raw_ty);
+            return if (unwrapped.isError()) null else unwrapped;
+        },
+        .ptr_drop_in_place, .soa_vec_push, .soa_vec_clear => {
+            if (inst.operands.rhs >= 1 and inst.operands.lhs < body.extra_args.items.len) {
+                const arg0_raw = body.extra_args.items[inst.operands.lhs];
+                if (arg0_raw < body.insts.len) {
+                    const ptr_ty = pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(arg0_raw)).type_id);
+                    if (!ptr_ty.isError() and !ptr_ty.isPrimitiveOrSentinel() and !pool.isDynTraitPointee(ptr_ty)) {
+                        const elem_ty = pool.unwrapUnderlyingType(TypeId.fromInt(pool.getNode(ptr_ty).lhs));
+                        return if (elem_ty.isError()) null else elem_ty;
+                    }
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 /// Computes a 64-bit `Wyhash(0)` digest of all projected field byte offsets, interior field shapes,
 /// folded constants, and resolved callees inside a specialized `MirBody`.
 fn computeFieldOffsetsAndCalleesDigest(
@@ -5608,6 +5703,14 @@ fn computeFieldOffsetsAndCalleesDigest(
         if (inst.op != .intrinsic_op) continue;
         hasher.update(std.mem.asBytes(&inst.aux_u16));
         const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+        if (resolveIntrinsicDroppedType(body, inst, pool, sym_table)) |dropped_ty| {
+            const drop_shape = computeLayoutShapeKey(pool, sym_table, dropped_ty, target_layout);
+            hasher.update(&[_]u8{drop_shape.is_trivial_copy});
+            if (drop_shape.is_trivial_copy == 0) {
+                var drop_tbuf: [512]u8 = undefined;
+                hasher.update(pool.formatType(dropped_ty, sym_table, &drop_tbuf));
+            }
+        }
         if (ikind.hasExtraArgs()) {
             const out_dig = computeDeepTypeSemanticsDigest(
                 pool,
@@ -5711,7 +5814,7 @@ fn promoteContextlessTarjanScc(
     const count = bodies.len;
     if (count == 0) return;
 
-    var body_map = try BodyDefMap.initFromBodies(allocator, bodies);
+    var body_map = try BodyDefMap.initFromBodies(allocator, bodies, sym_table);
     defer body_map.deinit(allocator);
 
     const index_arr = try allocator.alloc(u32, count);
@@ -6193,7 +6296,7 @@ fn specializeClosureTemplateRecursive(
 
     const new_body_idx = concrete_bodies.items.len;
     try concrete_bodies.append(allocator, spec);
-    try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx);
+    try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx, sym_table);
     try dedup_entries.append(allocator, .{
         .template_key = tmpl_key,
         .specialized_body_idx = new_body_idx,
@@ -6401,7 +6504,7 @@ fn ensureCrossDefFmtTemplatesLoadedForType(
                             errdefer cloned_t.deinit();
                             const t_idx = templates.items.len;
                             try templates.append(allocator, cloned_t);
-                            try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx);
+                            try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx, sym_table);
                         }
                     }
                 }
@@ -6538,7 +6641,7 @@ fn ensureCrossDefCalleesLoadedInD5(
                 errdefer cloned_t.deinit();
                 const t_idx = templates.items.len;
                 try templates.append(allocator, cloned_t);
-                try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx);
+                try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx, sym_table);
             } else if (is_pulling_concrete) {
                 var cloned_c = try src_b.clone(allocator);
                 errdefer cloned_c.deinit();
@@ -6547,7 +6650,7 @@ fn ensureCrossDefCalleesLoadedInD5(
                 try runPassD4BranchFoldAndPrune(allocator, &cloned_c);
                 const c_idx = concrete_bodies.items.len;
                 try concrete_bodies.append(allocator, cloned_c);
-                try concrete_map.insert(allocator, &concrete_bodies.items[c_idx], c_idx);
+                try concrete_map.insert(allocator, &concrete_bodies.items[c_idx], c_idx, sym_table);
                 if (depth < MAX_MONOMORPH_DEPTH) {
                     var scan_copy = try concrete_bodies.items[c_idx].clone(allocator);
                     defer scan_copy.deinit();
@@ -6625,9 +6728,9 @@ fn runPassD5MonomorphizeAndPromote(
     in_bodies.clearRetainingCapacity();
 
     if (templates.items.len > 0 or config.compiler_db != null) {
-        var tmpl_map = try BodyDefMap.initFromBodies(allocator, templates.items);
+        var tmpl_map = try BodyDefMap.initFromBodies(allocator, templates.items, sym_table);
         defer tmpl_map.deinit(allocator);
-        var concrete_map = try BodyDefMap.initFromBodies(allocator, concrete_bodies.items);
+        var concrete_map = try BodyDefMap.initFromBodies(allocator, concrete_bodies.items, sym_table);
         defer concrete_map.deinit(allocator);
 
         var worklist: std.ArrayListUnmanaged(MonoWorkItem) = .empty;
@@ -6787,6 +6890,7 @@ fn runPassD5MonomorphizeAndPromote(
                                 try unifyTemplateTypeBinding(
                                     allocator,
                                     pool,
+                                    sym_table,
                                     mem_sym.type_id,
                                     arg_ta,
                                     &subst,
@@ -6817,6 +6921,7 @@ fn runPassD5MonomorphizeAndPromote(
                     try unifyTemplateTypeBinding(
                         allocator,
                         pool,
+                        sym_table,
                         tmpl_self_ty,
                         item.drop_ty,
                         &subst,
@@ -6842,6 +6947,7 @@ fn runPassD5MonomorphizeAndPromote(
                     try unifyTemplateTypeBinding(
                         allocator,
                         pool,
+                        sym_table,
                         tmpl.locals.items[1 + arg_k].type_id,
                         arg_ty,
                         &subst,
@@ -6854,6 +6960,7 @@ fn runPassD5MonomorphizeAndPromote(
                     try unifyTemplateTypeBinding(
                         allocator,
                         pool,
+                        sym_table,
                         tmpl.ret_ty,
                         pool.getFutureOutputType(fut_unwrapped) orelse .unit_ty,
                         &subst,
@@ -6882,12 +6989,13 @@ fn runPassD5MonomorphizeAndPromote(
                     }
                     if (!tmpl_sym_idx.isNone() and tmpl_sym_idx.asInt() < sym_table.symbols.items.len) {
                         const tmpl_sym = sym_table.getSymbol(tmpl_sym_idx).*;
+                        const owner_tp_scope = sym_table.resolveEffectiveOwnerTypeParamScope(tmpl_sym_idx);
                         var owner_param_count: usize = 0;
                         var fn_param_count: usize = 0;
-                        if (!tmpl_sym.scope_id.isNone()) {
-                            const enc_kind = sym_table.scope_arena.getScope(tmpl_sym.scope_id).kind;
+                        if (!owner_tp_scope.isNone()) {
+                            const enc_kind = sym_table.scope_arena.getScope(owner_tp_scope).kind;
                             if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
-                                for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                                for (sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                                     const mem_sym = sym_table.getSymbol(mem_idx).*;
                                     if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
                                         (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
@@ -6912,8 +7020,8 @@ fn runPassD5MonomorphizeAndPromote(
                         const include_owner_params = owner_param_count > 0 and
                             (cs_snapshot.type_args_len == owner_param_count + fn_param_count or
                                 (fn_param_count == 0 and cs_snapshot.type_args_len >= owner_param_count));
-                        if (include_owner_params and !tmpl_sym.scope_id.isNone()) {
-                            for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                        if (include_owner_params and !owner_tp_scope.isNone()) {
+                            for (sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                                 const mem_sym = sym_table.getSymbol(mem_idx).*;
                                 if (tp_ord >= cs_snapshot.type_args_len) break;
                                 if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
@@ -6924,6 +7032,7 @@ fn runPassD5MonomorphizeAndPromote(
                                     try unifyTemplateTypeBinding(
                                         allocator,
                                         pool,
+                                        sym_table,
                                         mem_sym.type_id,
                                         call_ta,
                                         &subst,
@@ -6955,6 +7064,7 @@ fn runPassD5MonomorphizeAndPromote(
                                     try unifyTemplateTypeBinding(
                                         allocator,
                                         pool,
+                                        sym_table,
                                         mem_sym.type_id,
                                         call_ta,
                                         &subst,
@@ -6988,6 +7098,7 @@ fn runPassD5MonomorphizeAndPromote(
                     try unifyTemplateTypeBinding(
                         allocator,
                         pool,
+                        sym_table,
                         tmpl_p_ty,
                         caller_arg_ty,
                         &subst,
@@ -6998,6 +7109,7 @@ fn runPassD5MonomorphizeAndPromote(
                 try unifyTemplateTypeBinding(
                     allocator,
                     pool,
+                    sym_table,
                     tmpl.ret_ty,
                     cs_snapshot.ret_ty,
                     &subst,
@@ -7117,7 +7229,7 @@ fn runPassD5MonomorphizeAndPromote(
                                 clos_clone.symbol_index = .none;
                                 const c_body_idx = concrete_bodies.items.len;
                                 try concrete_bodies.append(allocator, clos_clone);
-                                try concrete_map.insert(allocator, &concrete_bodies.items[c_body_idx], c_body_idx);
+                                try concrete_map.insert(allocator, &concrete_bodies.items[c_body_idx], c_body_idx, sym_table);
                                 try enqueueBodyGenericWorkItems(
                                     allocator,
                                     &concrete_bodies.items[c_body_idx],
@@ -7583,7 +7695,7 @@ fn runPassD5MonomorphizeAndPromote(
 
             const new_body_idx = concrete_bodies.items.len;
             try concrete_bodies.append(allocator, spec);
-            try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx);
+            try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx, sym_table);
             try dedup_entries.append(allocator, .{
                 .template_key = tmpl_key,
                 .specialized_body_idx = new_body_idx,
@@ -7843,7 +7955,7 @@ fn runPassR1CostModelInliner(
         directives[idx] = extractInlineDirective(cand.def_id, cand.symbol_index, sym_table, config);
     }
 
-    var body_map = try BodyDefMap.initFromBodies(allocator, bodies);
+    var body_map = try BodyDefMap.initFromBodies(allocator, bodies, sym_table);
     defer body_map.deinit(allocator);
 
     var warned_w0501: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -8080,6 +8192,7 @@ fn decomposeSmallCompositeFields(
     raw_ty: TypeId,
     out_fields: *[MAX_SROA_COMPOSITE_FIELDS]TypeId,
 ) ?struct { count: u8, is_struct: bool } {
+    if (pool.hasInteriorMut(raw_ty, sym_table)) return null;
     const ty = pool.unwrapUnderlyingType(raw_ty);
     const node = pool.getNode(ty);
     if (node.tag == .tuple_ty) {
@@ -10190,7 +10303,11 @@ fn computeMirBodyStructuralHashWithInterner(
     hasher.update(std.mem.asBytes(&lc_count));
     const ret_shape = computeLayoutShapeKey(pool, sym_table, body.ret_ty, target_layout);
     hasher.update(std.mem.asBytes(&ret_shape));
-    hasher.update(&[_]u8{@backingInt(classifyOpSemantics(pool, body.ret_ty, target_layout))});
+    hasher.update(&[_]u8{
+        @backingInt(classifyOpSemantics(pool, body.ret_ty, target_layout)),
+        @intFromBool(pool.hasInteriorMut(body.ret_ty, sym_table)),
+        @intFromBool(pool.pointeeHasInteriorMut(body.ret_ty, sym_table)),
+    });
 
     for (body.locals.items) |loc| {
         const loc_shape = computeLayoutShapeKey(pool, sym_table, loc.type_id, target_layout);
@@ -10198,6 +10315,8 @@ fn computeMirBodyStructuralHashWithInterner(
         hasher.update(&[_]u8{
             loc.mode_raw,
             @backingInt(classifyOpSemantics(pool, loc.type_id, target_layout)),
+            @intFromBool(pool.hasInteriorMut(loc.type_id, sym_table)),
+            @intFromBool(pool.pointeeHasInteriorMut(loc.type_id, sym_table)),
         });
     }
 
@@ -10238,7 +10357,11 @@ fn computeMirBodyStructuralHashWithInterner(
             const param_ty = body.getInst(pv).type_id;
             const param_shape = computeLayoutShapeKey(pool, sym_table, param_ty, target_layout);
             hasher.update(std.mem.asBytes(&param_shape));
-            hasher.update(&[_]u8{@backingInt(classifyOpSemantics(pool, param_ty, target_layout))});
+            hasher.update(&[_]u8{
+                @backingInt(classifyOpSemantics(pool, param_ty, target_layout)),
+                @intFromBool(pool.hasInteriorMut(param_ty, sym_table)),
+                @intFromBool(pool.pointeeHasInteriorMut(param_ty, sym_table)),
+            });
         }
 
         for (body.getBlockInsts(bb_id)) |iv| {
@@ -10458,6 +10581,14 @@ fn computeMirBodyStructuralHashWithInterner(
                 },
                 .intrinsic_op => {
                     const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                    if (resolveIntrinsicDroppedType(body, inst, pool, sym_table)) |dropped_ty| {
+                        const drop_shape = computeLayoutShapeKey(pool, sym_table, dropped_ty, target_layout);
+                        hasher.update(&[_]u8{drop_shape.is_trivial_copy});
+                        if (drop_shape.is_trivial_copy == 0) {
+                            var drop_tbuf: [512]u8 = undefined;
+                            hasher.update(pool.formatType(dropped_ty, sym_table, &drop_tbuf));
+                        }
+                    }
                     if (ikind.hasPlaceInLhs()) {
                         const pdig = computeSinglePlaceByteDigest(
                             body,
@@ -10684,7 +10815,11 @@ pub fn isMirBodyStructurallyEqual(
     if (!computeLayoutShapeKey(pool, sym_table, body_a.ret_ty, target_layout).isEqual(
         computeLayoutShapeKey(pool, sym_table, body_b.ret_ty, target_layout),
     ) or classifyOpSemantics(pool, body_a.ret_ty, target_layout) !=
-        classifyOpSemantics(pool, body_b.ret_ty, target_layout))
+        classifyOpSemantics(pool, body_b.ret_ty, target_layout) or
+        pool.hasInteriorMut(body_a.ret_ty, sym_table) !=
+            pool.hasInteriorMut(body_b.ret_ty, sym_table) or
+        pool.pointeeHasInteriorMut(body_a.ret_ty, sym_table) !=
+            pool.pointeeHasInteriorMut(body_b.ret_ty, sym_table))
     {
         return false;
     }
@@ -10695,7 +10830,11 @@ pub fn isMirBodyStructurallyEqual(
                 computeLayoutShapeKey(pool, sym_table, loc_b.type_id, target_layout),
             ) or
             classifyOpSemantics(pool, loc_a.type_id, target_layout) !=
-                classifyOpSemantics(pool, loc_b.type_id, target_layout))
+                classifyOpSemantics(pool, loc_b.type_id, target_layout) or
+            pool.hasInteriorMut(loc_a.type_id, sym_table) !=
+                pool.hasInteriorMut(loc_b.type_id, sym_table) or
+            pool.pointeeHasInteriorMut(loc_a.type_id, sym_table) !=
+                pool.pointeeHasInteriorMut(loc_b.type_id, sym_table))
         {
             return false;
         }
@@ -10740,7 +10879,11 @@ pub fn isMirBodyStructurallyEqual(
             if (!computeLayoutShapeKey(pool, sym_table, param_ty_a, target_layout).isEqual(
                 computeLayoutShapeKey(pool, sym_table, param_ty_b, target_layout),
             ) or classifyOpSemantics(pool, param_ty_a, target_layout) !=
-                classifyOpSemantics(pool, param_ty_b, target_layout))
+                classifyOpSemantics(pool, param_ty_b, target_layout) or
+                pool.hasInteriorMut(param_ty_a, sym_table) !=
+                    pool.hasInteriorMut(param_ty_b, sym_table) or
+                pool.pointeeHasInteriorMut(param_ty_a, sym_table) !=
+                    pool.pointeeHasInteriorMut(param_ty_b, sym_table))
             {
                 return false;
             }
@@ -10970,6 +11113,18 @@ pub fn isMirBodyStructurallyEqual(
                 },
                 .intrinsic_op => {
                     const ikind: MirIntrinsicKind = @fromBackingInt(inst_a.aux_u16);
+                    const dropped_a = resolveIntrinsicDroppedType(body_a, inst_a, pool, sym_table);
+                    const dropped_b = resolveIntrinsicDroppedType(body_b, inst_b, pool, sym_table);
+                    const is_nontrivial_drop_a = if (dropped_a) |drop_ty_a|
+                        computeLayoutShapeKey(pool, sym_table, drop_ty_a, target_layout).is_trivial_copy == 0
+                    else
+                        false;
+                    const is_nontrivial_drop_b = if (dropped_b) |drop_ty_b|
+                        computeLayoutShapeKey(pool, sym_table, drop_ty_b, target_layout).is_trivial_copy == 0
+                    else
+                        false;
+                    if (is_nontrivial_drop_a != is_nontrivial_drop_b) return false;
+                    if (is_nontrivial_drop_a and dropped_a.? != dropped_b.?) return false;
                     if (ikind.hasPlaceInLhs()) {
                         if (!isPlaceStructurallyEqual(
                             body_a,
@@ -11452,12 +11607,13 @@ pub fn inferDirectCallConcreteTypeArgs(
         }
         if (!tmpl_sym_idx.isNone() and tmpl_sym_idx.asInt() < sym_table.symbols.items.len) {
             const tmpl_sym = sym_table.getSymbol(tmpl_sym_idx).*;
+            const owner_tp_scope = sym_table.resolveEffectiveOwnerTypeParamScope(tmpl_sym_idx);
             var owner_param_count: usize = 0;
             var fn_param_count: usize = 0;
-            if (!tmpl_sym.scope_id.isNone()) {
-                const enc_kind = sym_table.scope_arena.getScope(tmpl_sym.scope_id).kind;
+            if (!owner_tp_scope.isNone()) {
+                const enc_kind = sym_table.scope_arena.getScope(owner_tp_scope).kind;
                 if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
-                    for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                    for (sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                         const mem_sym = sym_table.getSymbol(mem_idx).*;
                         if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
                             (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
@@ -11482,14 +11638,14 @@ pub fn inferDirectCallConcreteTypeArgs(
             const include_owner = owner_param_count > 0 and
                 (cs_snapshot.type_args_len == owner_param_count + fn_param_count or
                     (fn_param_count == 0 and cs_snapshot.type_args_len >= owner_param_count));
-            if (include_owner and !tmpl_sym.scope_id.isNone()) {
-                for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+            if (include_owner and !owner_tp_scope.isNone()) {
+                for (sym_table.getScopeMembers(owner_tp_scope)) |mem_idx| {
                     const mem_sym = sym_table.getSymbol(mem_idx).*;
                     if (tp_ord >= cs_snapshot.type_args_len) break;
                     if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
                         const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
                         tp_ord += 1;
-                        try unifyTemplateTypeBinding(allocator, pool, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
+                        try unifyTemplateTypeBinding(allocator, pool, sym_table, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
                     } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
                         const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
                         tp_ord += 1;
@@ -11508,7 +11664,7 @@ pub fn inferDirectCallConcreteTypeArgs(
                     if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
                         const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
                         tp_ord += 1;
-                        try unifyTemplateTypeBinding(allocator, pool, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
+                        try unifyTemplateTypeBinding(allocator, pool, sym_table, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
                     } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
                         const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
                         tp_ord += 1;
@@ -11535,9 +11691,9 @@ pub fn inferDirectCallConcreteTypeArgs(
             caller_body.getInst(MirValueId.fromInt(word)).type_id
         else
             inferPlaceTypeInBody(caller_body, PlaceId.fromInt(word), pool, sym_table);
-        try unifyTemplateTypeBinding(allocator, pool, tmpl_p_ty, caller_arg_ty, &subst, &ordered_vars, 0);
+        try unifyTemplateTypeBinding(allocator, pool, sym_table, tmpl_p_ty, caller_arg_ty, &subst, &ordered_vars, 0);
     }
-    try unifyTemplateTypeBinding(allocator, pool, tmpl.ret_ty, cs_snapshot.ret_ty, &subst, &ordered_vars, 0);
+    try unifyTemplateTypeBinding(allocator, pool, sym_table, tmpl.ret_ty, cs_snapshot.ret_ty, &subst, &ordered_vars, 0);
 
     try collectCanonicalTemplateTypeArgs(
         allocator,
@@ -11581,7 +11737,7 @@ pub fn auditInlineBudgetLintsForBodies(
     }
     if (!has_any_explicit) return;
 
-    var body_map = try BodyDefMap.initFromBodies(allocator, bodies);
+    var body_map = try BodyDefMap.initFromBodies(allocator, bodies, sym_table);
     defer body_map.deinit(allocator);
 
     for (bodies[0..limit], 0..) |*cand_body, idx| {
@@ -12755,7 +12911,7 @@ test "test_phase6_mir_opt_place_intrinsics_d3_strip_sroa_dce_icf_and_vrp" {
         \\    let picked: i32 = fixed[dyn_idx];
         \\    if in_val >= 0 {
         \\        if in_val <= 200 {
-        \\            return in_val.narrow[u8]() +% (picked as u8);
+        \\            return in_val.narrow[u8]() +% (picked as% u8);
         \\        }
         \\    }
         \\    return 0;
@@ -13037,7 +13193,7 @@ test "test_phase76_stage4_mir_opt_layout_ptr_masks_and_union_bound_casts" {
         \\    let unsigned_ops: i64 = shift_and_sat_i64[u8](250_u8, 1_u8, 10_u8);
         \\    let as_int: i64 = cast_num[i64](-7);
         \\    let as_flt: f64 = cast_num[f64](-7);
-        \\    return neg_wide * 1000000 + pos_wide * 1000 + signed_ops + unsigned_ops + as_int + (as_flt as i64);
+        \\    return neg_wide * 1000000 + pos_wide * 1000 + signed_ops + unsigned_ops + as_int + (as_flt as| i64);
         \\}
     ;
 

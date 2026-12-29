@@ -156,9 +156,7 @@ pub struct SerdeError {
     pub byte_offset: usize = 0,
 }
 
-comptime {
-    @compile_assert(@size_of[SerdeError]() <= 16_usize, "SerdeError must fit in <= 16 bytes");
-}
+@compile_assert(@size_of[SerdeError]() <= 16_usize, "SerdeError must fit in <= 16 bytes");
 
 // ---------- VTable-Erased Serializer & Deserializer -----------
 /| Decoded enum discriminant returned by `Deserializer.enum_begin` (`Index` in binary, `Name` in text).
@@ -235,12 +233,10 @@ pub struct Serializer {
     pub vtable: *SerializerVTable,
 }
 
-comptime {
-    @compile_assert(
-        @size_of[Serializer]() == 2_usize * @size_of[usize](),
-        "Serializer must be 16 B on 64-bit and 8 B on wasm32",
-    );
-}
+@compile_assert(
+    @size_of[Serializer]() == 2_usize * @size_of[usize](),
+    "Serializer must be 16 B on 64-bit and 8 B on wasm32",
+);
 
 /| Static function-pointer dispatch table for `Deserializer`.
 @repr(C)
@@ -311,12 +307,10 @@ pub struct Deserializer {
     pub vtable: *DeserializerVTable,
 }
 
-comptime {
-    @compile_assert(
-        @size_of[Deserializer]() == 2_usize * @size_of[usize](),
-        "Deserializer must be 16 B on 64-bit and 8 B on wasm32",
-    );
-}
+@compile_assert(
+    @size_of[Deserializer]() == 2_usize * @size_of[usize](),
+    "Deserializer must be 16 B on 64-bit and 8 B on wasm32",
+);
 
 /| Format-agnostic streaming serialization trait (`dyn Serialize`-safe; `type_system.zig:13578`).
 pub trait Serialize {
@@ -352,29 +346,6 @@ const MAX_PREALLOC_ELEMS: usize = 1_024_usize;
 
 // -------------------------------------- INTERNALS --------------------------------------
 // -------------- Identifier Case Transformations ---------------
-/| Converts ASCII uppercase `byte_val` (`'A'..'Z'`) to lowercase (`'a'..'z'`).
-pub(super) fn ascii_to_lower(byte_val: u8, /): u8 {
-    return if byte_val >= b'A' and byte_val <= b'Z' => byte_val + 32_u8 else byte_val;
-}
-
-/| Converts ASCII lowercase `byte_val` (`'a'..'z'`) to uppercase (`'A'..'Z'`).
-fn ascii_to_upper(byte_val: u8, /): u8 {
-    return if byte_val >= b'a' and byte_val <= b'z' => byte_val - 32_u8 else byte_val;
-}
-
-/| Returns `true` when `byte_val` is an ASCII uppercase letter (`'A'..'Z'`).
-fn is_ascii_upper(byte_val: u8, /): bool => byte_val >= b'A' and byte_val <= b'Z';
-
-/| Returns `true` when `byte_val` is an ASCII lowercase letter (`'a'..'z'`).
-fn is_ascii_lower(byte_val: u8, /): bool => byte_val >= b'a' and byte_val <= b'z';
-
-/| Returns `true` when `byte_val` is an ASCII alphanumeric character.
-fn is_ascii_alnum(byte_val: u8, /): bool {
-    return is_ascii_lower(byte_val)
-        or is_ascii_upper(byte_val)
-        or (byte_val >= b'0' and byte_val <= b'9');
-}
-
 /| Reads `slice[idx]` with a statically discharged bounds check (`returns .None` when `idx >= slice.len()`).
 pub(super) fn read_byte_at(slice: &[u8], idx: usize, /): u8? {
     if idx < slice.len() {
@@ -402,7 +373,7 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
             while i < src_len {
                 let ch_b: u8 = src[i];
                 if ch_b != b'_' and ch_b != b'-' {
-                    builder.push_char(ascii_to_lower(ch_b) as char);
+                    builder.push_char(ch_b.to_ascii_lowercase() as char);
                 }
                 i += 1_usize;
             }
@@ -412,7 +383,7 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
             while i < src_len {
                 let ch_b: u8 = src[i];
                 if ch_b != b'_' and ch_b != b'-' {
-                    builder.push_char(ascii_to_upper(ch_b) as char);
+                    builder.push_char(ch_b.to_ascii_uppercase() as char);
                 }
                 i += 1_usize;
             }
@@ -435,17 +406,21 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
                     let next_b: u8 = if next_idx < src_len => src[next_idx] else 0_u8;
                     if pending_sep
                         or (
-                            is_ascii_upper(ch_b)
+                            ch_b.is_ascii_uppercase()
                                 and seen_char
                                 and (
-                                    is_ascii_lower(prev_b)
-                                        or (is_ascii_upper(prev_b) and is_ascii_lower(next_b))
+                                    prev_b.is_ascii_lowercase()
+                                        or (
+                                            prev_b.is_ascii_uppercase()
+                                                and next_b.is_ascii_lowercase()
+                                        )
                                 )
                         ) {
                         builder.push_char(sep_char);
                         pending_sep = false;
                     }
-                    let out_b: u8 = if use_upper => ascii_to_upper(ch_b) else ascii_to_lower(ch_b);
+                    let out_b: u8 = if use_upper => ch_b.to_ascii_uppercase()
+                        else ch_b.to_ascii_lowercase();
                     builder.push_char(out_b as char);
                     seen_char = true;
                 }
@@ -458,7 +433,7 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
             var i = 0_usize;
             while i < src_len {
                 let ch_b: u8 = src[i];
-                if not is_ascii_alnum(ch_b) {
+                if not ch_b.is_ascii_alphanumeric() {
                     if seen_word {
                         cap_next = true;
                     }
@@ -466,12 +441,13 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
                     let prev_b: u8 = if i > 0_usize => src[i - 1_usize] else 0_u8;
                     let next_idx: usize = i + 1_usize;
                     let next_b: u8 = if next_idx < src_len => src[next_idx] else 0_u8;
-                    if is_ascii_upper(ch_b)
+                    if ch_b.is_ascii_uppercase()
                         and seen_word
-                        and (not is_ascii_upper(prev_b) or is_ascii_lower(next_b)) {
+                        and (not prev_b.is_ascii_uppercase() or next_b.is_ascii_lowercase()) {
                         cap_next = true;
                     }
-                    let out_b: u8 = if cap_next => ascii_to_upper(ch_b) else ascii_to_lower(ch_b);
+                    let out_b: u8 = if cap_next => ch_b.to_ascii_uppercase()
+                        else ch_b.to_ascii_lowercase();
                     builder.push_char(out_b as char);
                     cap_next = false;
                     seen_word = true;

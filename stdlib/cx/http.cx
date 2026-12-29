@@ -378,16 +378,15 @@ const FRAMING_CHUNKED: u8 = 2;
 /| Compact `Response.framing_kind` code for `BodyFraming.CloseDelimited` (`3`).
 const FRAMING_CLOSE_DELIMITED: u8 = 3;
 
-comptime {
-    @compile_assert(
-        @size_of[HeaderSpan]() == 8_usize,
-        "HeaderSpan must occupy exactly 8 bytes (two Span16 views)",
-    );
-    @compile_assert(
-        @size_of[Response]() <= 256_usize,
-        "Response must stay <= 256 bytes",
-    );
-}
+@compile_assert(
+    @size_of[HeaderSpan]() == 8_usize,
+    "HeaderSpan must occupy exactly 8 bytes (two Span16 views)",
+);
+
+@compile_assert(
+    @size_of[Response]() <= 256_usize,
+    "Response must stay <= 256 bytes",
+);
 
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- Character Classes & Scanners ----------------
@@ -417,7 +416,7 @@ fn copy_into_raw_bytes(dst_ptr: *mut u8, src: &[u8], /) {
         return;
     }
     unsafe {
-        @memcpy(dst_ptr as *mut opaque, src.as_ptr() as *opaque, src.len());
+        @memcpy(dst_ptr, src.as_ptr(), src.len());
     }
 }
 
@@ -480,25 +479,6 @@ fn is_tchar(byte_val: u8, /): bool => match byte_val {
     _ => false,
 };
 
-/| Folds ASCII uppercase `A..Z` to lowercase `a..z`, leaving all other bytes unchanged.
-fn ascii_to_lower(byte_val: u8, /): u8 =>
-    if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val;
-
-/| Compares `lhs` and `rhs` for ASCII case-insensitive byte equality in `O(N)`.
-fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    var i: usize = 0;
-    while i < lhs.len() {
-        if i < rhs.len() and ascii_to_lower(lhs[i]) != ascii_to_lower(rhs[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
-}
-
 /| Returns `true` when `byte_val` is valid inside an HTTP header field value (`HTAB` / `0x20..0x7E` / `obs-text`).
 fn is_valid_field_value_byte(byte_val: u8, /): bool =>
     (byte_val >= 0x20_u8 or byte_val == b'\t') and byte_val != 0x7F_u8;
@@ -536,14 +516,11 @@ fn parse_decimal_u64(digits: &[u8], /): u64? {
     var i: usize = 0;
     while i < digits.len() {
         let byte_val: u8 = digits[i];
-        if byte_val < b'0' or byte_val > b'9' {
+        if not byte_val.is_ascii_digit() {
             return .None;
         }
         let digit = (byte_val -% b'0') as u64;
-        if acc > (u64.MAX -% digit) / 10_u64 {
-            return .None;
-        }
-        acc = (acc *% 10_u64) +% digit;
+        acc = acc.checked_mul(10_u64)?.checked_add(digit)?;
         i += 1;
     }
     return .Some(acc);
@@ -607,7 +584,7 @@ fn has_connection_token(val_slice: &[u8], token_lower: &[u8], /): bool {
         }
         if tok_start < tok_end
             and tok_end <= total
-            and is_ascii_eq_ignore_case(subslice_bytes(val_slice, tok_start, tok_end), token_lower) {
+            and subslice_bytes(val_slice, tok_start, tok_end).eq_ignore_ascii_case(token_lower) {
             return true;
         }
         pos = seg_end +% 1_usize;
@@ -780,11 +757,11 @@ fn compute_origin_hash(parsed: &ParsedUrl, /): u64 {
         while i < chunk_n and i < lower_block.len() {
             let src_idx: usize = offset +% i;
             if src_idx < host_bytes.len() {
-                lower_block[i] = ascii_to_lower(host_bytes[src_idx]);
+                lower_block[i] = host_bytes[src_idx].to_ascii_lowercase();
             }
             i += 1;
         }
-        hash_acc = wyhash_bytes(subslice_bytes(&lower_block, 0_usize, chunk_n), hash_acc);
+        hash_acc = wyhash_bytes(lower_block.get_range(0_usize, chunk_n) orelse b"", hash_acc);
         offset += chunk_n;
     }
     return hash_acc;
@@ -1068,14 +1045,14 @@ fn build_http11_request_bytes(
         let (hdr_name, hdr_val) = extra_headers[i];
         validate_outgoing_header(hdr_name, hdr_val)?;
         let name_bytes: &[u8] = hdr_name.as_bytes();
-        let skip_reserved: bool = is_ascii_eq_ignore_case(name_bytes, b"host")
-            or is_ascii_eq_ignore_case(name_bytes, b"content-length")
-            or is_ascii_eq_ignore_case(name_bytes, b"transfer-encoding");
+        let skip_reserved: bool = name_bytes.eq_ignore_ascii_case(b"host")
+            or name_bytes.eq_ignore_ascii_case(b"content-length")
+            or name_bytes.eq_ignore_ascii_case(b"transfer-encoding");
         let skip_auth: bool = strip_sensitive_auth and is_sensitive_redirect_header(hdr_name);
         if not skip_reserved and not skip_auth {
-            if is_ascii_eq_ignore_case(name_bytes, b"user-agent") {
+            if name_bytes.eq_ignore_ascii_case(b"user-agent") {
                 has_custom_ua = true;
-            } else if is_ascii_eq_ignore_case(name_bytes, b"connection") {
+            } else if name_bytes.eq_ignore_ascii_case(b"connection") {
                 has_custom_conn = true;
             }
             out_req.extend_from_slice(name_bytes);
@@ -1343,7 +1320,7 @@ impl ResponseHead {
         while i < limit and i < 64_usize {
             let hdr: HeaderSpan = self.headers[i];
             if hdr.name.slice(raw_buf) is .Some(name_bytes)
-                and is_ascii_eq_ignore_case(name_bytes, target_bytes) {
+                and name_bytes.eq_ignore_ascii_case(target_bytes) {
                 if hdr.value.slice(raw_buf) is .Some(val_bytes)
                     and from_utf8(val_bytes) is .Ok(valid_str) {
                     return .Some(valid_str);
@@ -1528,7 +1505,7 @@ pub fn parse_response_head(
         let name_slice: &[u8] = subslice_bytes(raw_buf, pos, colon_pos);
         let val_slice: &[u8] = subslice_bytes(raw_buf, val_start, val_end);
 
-        if is_ascii_eq_ignore_case(name_slice, b"content-length") {
+        if name_slice.eq_ignore_ascii_case(b"content-length") {
             if has_te {
                 return .Err(.ConflictingFramingHeaders);
             }
@@ -1537,16 +1514,16 @@ pub fn parse_response_head(
                 return .Err(.ConflictingFramingHeaders);
             }
             parsed_cl = .Some(cl_val);
-        } else if is_ascii_eq_ignore_case(name_slice, b"transfer-encoding") {
+        } else if name_slice.eq_ignore_ascii_case(b"transfer-encoding") {
             if has_te or parsed_cl is .Some(_) {
                 return .Err(.ConflictingFramingHeaders);
             }
-            if not is_ascii_eq_ignore_case(val_slice, b"chunked") {
+            if not val_slice.eq_ignore_ascii_case(b"chunked") {
                 return .Err(.ConflictingFramingHeaders);
             }
             has_te = true;
             has_chunked = true;
-        } else if is_ascii_eq_ignore_case(name_slice, b"connection") {
+        } else if name_slice.eq_ignore_ascii_case(b"connection") {
             if has_connection_token(val_slice, b"close") {
                 conn_close = true;
             }
@@ -1874,8 +1851,8 @@ pub fn parse_url(url: str, /): ParsedUrl!HttpError {
         }
         let prefix_only: &[u8] = subslice_bytes(trimmed_bytes, 0_usize, colon_only);
         if colon_only < trimmed_bytes.len() and is_valid_scheme_syntax(prefix_only) {
-            if not is_ascii_eq_ignore_case(prefix_only, b"http")
-                and not is_ascii_eq_ignore_case(prefix_only, b"https") {
+            if not prefix_only.eq_ignore_ascii_case(b"http")
+                and not prefix_only.eq_ignore_ascii_case(b"https") {
                 return .Err(.UnsupportedScheme);
             }
         }
@@ -1883,9 +1860,9 @@ pub fn parse_url(url: str, /): ParsedUrl!HttpError {
     }
 
     let scheme_slice: &[u8] = subslice_bytes(trimmed_bytes, 0_usize, delim_pos);
-    let parsed_scheme: Scheme = if is_ascii_eq_ignore_case(scheme_slice, b"http") {
+    let parsed_scheme: Scheme = if scheme_slice.eq_ignore_ascii_case(b"http") {
         .Http
-    } else if is_ascii_eq_ignore_case(scheme_slice, b"https") {
+    } else if scheme_slice.eq_ignore_ascii_case(b"https") {
         .Https
     } else if is_valid_scheme_syntax(scheme_slice) {
         return .Err(.UnsupportedScheme);
@@ -2023,16 +2000,14 @@ pub fn is_same_origin(lhs: &ParsedUrl, rhs: &ParsedUrl, /): bool =>
     lhs.scheme == rhs.scheme
         and lhs.port == rhs.port
         and lhs.is_ipv6 == rhs.is_ipv6
-        and is_ascii_eq_ignore_case(lhs.host.as_bytes(), rhs.host.as_bytes());
+        and lhs.host.eq_ignore_ascii_case(rhs.host);
 
 /| Returns `true` when `name` is an ambient credential header stripped across cross-origin redirects.
 @no_alloc @no_panic @no_block
-pub fn is_sensitive_redirect_header(name: str, /): bool {
-    let raw: &[u8] = name.as_bytes();
-    return is_ascii_eq_ignore_case(raw, b"authorization")
-        or is_ascii_eq_ignore_case(raw, b"cookie")
-        or is_ascii_eq_ignore_case(raw, b"proxy-authorization");
-}
+pub fn is_sensitive_redirect_header(name: str, /): bool =>
+    name.eq_ignore_ascii_case("authorization")
+        or name.eq_ignore_ascii_case("cookie")
+        or name.eq_ignore_ascii_case("proxy-authorization");
 
 /| Resolves a `3xx` `Location` header against `base` into `out_buf`, blocking `https → http` downgrades.
 pub fn resolve_redirect_url(
@@ -2142,7 +2117,7 @@ impl Response {
         while i < span_list.len() {
             let entry: HeaderSpan = span_list[i];
             if entry.name.slice(head_bytes) is .Some(name_bytes)
-                and is_ascii_eq_ignore_case(name_bytes, target_bytes) {
+                and name_bytes.eq_ignore_ascii_case(target_bytes) {
                 if entry.value.slice(head_bytes) is .Some(val_bytes)
                     and from_utf8(val_bytes) is .Ok(valid_val) {
                     return .Some(valid_val);
@@ -2443,6 +2418,13 @@ impl Response {
             body_done: _done,
         } = self;
         conn.close();
+    }
+}
+
+impl Scoped for Response {
+    /| Closes the HTTP response stream at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 
@@ -2797,7 +2779,7 @@ impl Client {
             var redir_opt: Response? = .None;
             (resp_slot, redir_opt) = (redir_opt, resp_slot);
             match redir_opt {
-                .Some(redir_resp) => redir_resp.finish_into_pool(&mut self.*).await,
+                .Some(redir_resp) => redir_resp.finish_into_pool(self).await,
                 .None => {},
             }
 
@@ -2911,7 +2893,7 @@ impl Client {
         var done_opt: Response? = .None;
         (resp_slot, done_opt) = (done_opt, resp_slot);
         match done_opt {
-            .Some(done_resp) => done_resp.finish_into_pool(&mut self.*).await,
+            .Some(done_resp) => done_resp.finish_into_pool(self).await,
             .None => {},
         }
         return .Ok(total_bytes);
@@ -3018,7 +3000,7 @@ impl Client {
         var done_opt: Response? = .None;
         (resp_slot, done_opt) = (done_opt, resp_slot);
         match done_opt {
-            .Some(done_resp) => done_resp.finish_into_pool(&mut self.*).await,
+            .Some(done_resp) => done_resp.finish_into_pool(self).await,
             .None => {},
         }
         return .Ok(verified_len);
@@ -3032,6 +3014,13 @@ impl Client {
             pool,
         } = self;
         pool.into_inner().close_all();
+    }
+}
+
+impl Scoped for Client {
+    /| Drains and closes all idle pooled connections at `with` scope exit.
+    pub fn close_scoped(own self) {
+        self.close();
     }
 }
 

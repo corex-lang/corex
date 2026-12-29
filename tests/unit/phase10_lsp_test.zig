@@ -8263,7 +8263,7 @@ test "test_lsp_phase11_4b_hover_navigation_completions_quickfixes_and_sw035_unus
     try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast_const\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"cast_mut\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "unsafe fn(self): *mut u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "unsafe fn[U = u32](self): *mut U") != null);
     try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"addr\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ptr_comp, "\"label\":\"with_addr\"") != null);
 
