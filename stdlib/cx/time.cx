@@ -1494,8 +1494,7 @@ fn first_standard_ttinfo_utoff(raw_tzif: &[u8], ttinfo_off: usize, typecnt: usiz
     }
     var idx = 0_usize;
     while idx < typecnt {
-        let is_dst_b: u8 = raw_tzif.get_copy(ttinfo_off +% (idx *% 6_usize) +% 4_usize)?;
-        if is_dst_b == 0_u8 {
+        if raw_tzif.get_copy(ttinfo_off +% (idx *% 6_usize) +% 4_usize)? == 0_u8 {
             return read_tzif_utoff(raw_tzif, ttinfo_off, typecnt, idx);
         }
         idx += 1_usize;
@@ -2027,10 +2026,6 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
 @std_cap_boundary(clears: [unsafe_op])
 fn get_or_alloc_posix_tz_cache(): *mut PosixTzTlsCache {
-    @compile_assert(
-        @size_of[PosixTzTlsCache]() <= 65_536_usize,
-        "PosixTzTlsCache must fit inside one 64 KiB virtual page",
-    );
     let tls_raw: *mut opaque = @tls_alloc_state();
     if tls_raw.is_null() {
         return .null;
@@ -2463,8 +2458,10 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
                     cache.has_tz_env = false;
                     cache.tz_env_len = 0_u16;
                 }
-                let fresh_slice: &[u8] = cache.tzif_bytes.get_range(0_usize, read_len) orelse b"";
-                if resolve_tzif_offset_secs_inner(fresh_slice, unix_secs) is .Some(off_secs) {
+                if resolve_tzif_offset_secs_inner(
+                    cache.tzif_bytes.get_range(0_usize, read_len) orelse b"",
+                    unix_secs,
+                ) is .Some(off_secs) {
                     return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
                 }
             }
@@ -2480,8 +2477,10 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
         and st_size <= 4_096_i64 {
         var stack_tzif: [u8; 4_096] = [0_u8; 4_096];
         if posix_read_tzif_bytes(stack_cpath.as_ptr(), &mut stack_tzif) is .Some(read_len) {
-            let stack_slice: &[u8] = stack_tzif.get_range(0_usize, read_len) orelse b"";
-            if resolve_tzif_offset_secs_inner(stack_slice, unix_secs) is .Some(off_secs) {
+            if resolve_tzif_offset_secs_inner(
+                stack_tzif.get_range(0_usize, read_len) orelse b"",
+                unix_secs,
+            ) is .Some(off_secs) {
                 return UtcOffset.from_seconds(off_secs) catch UtcOffset.UTC;
             }
         }
@@ -4031,6 +4030,12 @@ pub fn parse_toml_temporal(
 @compile_assert(@implements[DateTime, IntoBytes](), "DateTime must satisfy IntoBytes");
 @compile_assert(RATA_SHIFT == 2_147_468_786_u32, "RATA_SHIFT must equal 2_147_468_786");
 @compile_assert(YEAR_SHIFT == 5_877_600_u32, "YEAR_SHIFT must equal 5_877_600");
+
+@cfg(target.os == "macos" or (not sim_mode and target.os == "linux"))
+@compile_assert(
+    @size_of[PosixTzTlsCache]() <= 65_536_usize,
+    "PosixTzTlsCache must fit inside one 64 KiB virtual page",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 /| Deterministic simulation clock state used by inline `context.reactor` unit tests.

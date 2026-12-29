@@ -14882,11 +14882,10 @@ fn path_read_text_in_impl(
 /| Monomorphic `Path.mmap` implementation.
 fn path_mmap_impl(path_bytes: &[u8], require_nul_sentinel: bool, /): Mmap!FsError {
     with file := path_open_impl(path_bytes, OpenOptions.read_only())? {
-        let mapped: Mmap = Mmap.open_read_only(&file, require_nul_sentinel: require_nul_sentinel)
-            catch |err_val| {
-                return .Err(attach_failed_path(err_val, path_bytes));
-            };
-        return .Ok(own mapped);
+        return match Mmap.open_read_only(&file, require_nul_sentinel: require_nul_sentinel) {
+            .Ok(mapped) => .Ok(own mapped),
+            .Err(err_val) => .Err(attach_failed_path(err_val, path_bytes)),
+        };
     }
 }
 
@@ -14909,7 +14908,7 @@ fn path_load_thresholded_impl(
             var first_n = 0_usize;
             while true {
                 var probe_out = OutBuf.over_slice(&mut probe_buf);
-                let got_probe: usize = file.read_out(&mut probe_out) catch |probe_err| {
+                first_n = file.read_out(&mut probe_out) catch |probe_err| {
                     if probe_err.is_interrupted() {
                         continue;
                     }
@@ -14917,7 +14916,6 @@ fn path_load_thresholded_impl(
                         attach_failed_path(FsError.from_io(probe_err, op: .Read), path_bytes),
                     );
                 };
-                first_n = got_probe;
                 break;
             }
             if first_n == 0_usize {

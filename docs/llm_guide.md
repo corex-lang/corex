@@ -18,7 +18,7 @@
 | Bindings | `let mut x = 1`, `let _ = f()` | `let x = 1`, `var x = 1`, `const MAX: u32 = 8`, `_ = f()` |
 | Functions | `fn f() -> T`, `{ x }` | `fn f(): T => x;`, `fn f(): T { return x; }` |
 | Params | `mut x: &T`, `sink x` | `x: T`, `var x: T`, `&T`, `&mut T`, `own T` (`own v`), `&out T` |
-| Pointers | `*ptr`, `p as usize` | `ptr.*`, `.null`, `as`, `as%`, `as\|`, `as?` |
+| Pointers | `*ptr`, `p as usize` | `ptr.*`, `.null`, `UnsafeCell[T]` (`.get()/.raw_get()`), `as`, `as%`, `as\|`, `as?` |
 | Errors | `Result<T, E>`, `x?: T`, `try x` | `T!E`, `T?`, `.Ok(v)`/`.Err(e)`, `.Some(v)`/`.None`, `res?`, `catch`, `orelse` |
 | Control | `if let`, `P if c =>` | `if x is .Some(v) and (n := f()) > 0`, `with r := f()? { … }`, `for x in own? it`, `P where c =>`, `^lbl` |
 | Strings | `"x={x}"`, `/* … */`, `///`, `/\| ->`, `"a" / "b"` | `f"x={x}"`, `//`, `/#`, `/\|`, `Path("a") / "b"` |
@@ -26,9 +26,9 @@
 
 ## 3. Lexical, MVS & `/|` Rules
 
--   **Style:** 4 spaces, `<= 100` cols; `PascalCase` types/traits/variants, `snake_case` fns/vars/fields/mods/`@attrs` (`i`, `j`, `k`, `n`, `x`, `y`, `z`, `w`; `bool` fns: `is_`/`has_`/`can_`/`should_`), `SCREAMING_SNAKE_CASE` `const`s; block `fn`s need `return`, 1-liners `=>`.
+-   **Style:** 4 spaces, `<= 100` cols; `PascalCase` types/traits/variants, `snake_case` fns/vars/fields/file stems/`@attrs` (`PascalCase/SCREAMING_SNAKE_CASE/snake_case` inline `mod`; `i,j,k,n,x,y,z,w`; `bool` fns: `is_/has_/can_/should_`), `SCREAMING_SNAKE_CASE` `const`s; block `fn`s need `return`, 1-liners `=>`.
 -   **Types:** Scalars: `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, `bool`, `char`, `str`, `unit`, `never`, `opaque`. Groups: `Number`, `Integer`, `Signed`, `Unsigned`, `Float`, `Scalar`, `Bytes`, `Equatable`, `Comparable`, `Copy`, `FromBytes`, `IntoBytes`, `TrivialDrop`. `MemoryOrder`: `Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`.
--   **MVS & `/|`:** `Copy`, `AutoDrop` (`Vec[T]`, `String`), `@linear` (`File`, `Arena`, `TaskHandle[T]` – `with`/`own`/`errdefer`); `as_*`/`to_*`/`into_*`; `get(i)`. Start files with `/#`; items/members need type-free `/|` docs. `/|` sigils: `: param:`, `=>`, `! Variant:`, `?`, `unsafe:` (links: `[SymbolPath]`).
+-   **MVS & `/|`:** `Copy`, `AutoDrop` (`Vec[T]`, `String`), `@linear` (`File`, `Arena`, `TaskHandle[T]` – `with/own/errdefer`); `as_*/to_*/into_*`; `get(i)`. Start files with `/#`; items/members need type-free `/|` docs. `/|` sigils: `: param:`, `=>`, `! Variant:`, `?`, `unsafe:` (links: `[SymbolPath]`).
 
 ## 4. Canonical CoreX v1.0 Exemplars
 

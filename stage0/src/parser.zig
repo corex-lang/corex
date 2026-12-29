@@ -16289,7 +16289,7 @@ pub const Parser = struct {
                 if (self.isAttributedClosureExpr()) {
                     return self.parseClosureExpr(is_struct_lit_allowed);
                 }
-                if (self.isAttributedBlockExpr()) {
+                if (is_struct_lit_allowed and self.isAttributedBlockExpr()) {
                     return self.parseAttributedBlockExpr();
                 }
                 const intr_cst = try self.startCstNode(.path_pat);
@@ -17898,7 +17898,11 @@ pub const Parser = struct {
             self.peekKind() != .eof)
         {
             const loop_start = self.cursor;
-            if (self.peekKind() == .kw_context and self.peekKindNth(1) == .dot) {
+            if (self.peekKind() == .kw_context and self.peekKindNth(1) == .dot and
+                (!isIdentifierKind(self.peekKindNth(2)) or
+                    self.peekKindNth(3) == .eq or
+                    self.peekKindNth(3) == .colon_eq))
+            {
                 const bind_cst = try self.startCstNode(.context_binding);
                 var has_bind_err = false;
                 _ = try self.consumeLeaf(.token_leaf, .{});

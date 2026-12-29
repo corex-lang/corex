@@ -479,11 +479,6 @@ const CHAN_WAIT_HANDOFF: u32 = 1;
 /| `ChanWaiter` state after `Channel.close()` unlinked and woke the waiter (`2`).
 const CHAN_WAIT_CLOSED: u32 = 2;
 
-@compile_assert(
-    @size_of[InFlightOpSlot]() == 64_usize,
-    "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
-);
-
 // -------------------------------------- INTERNALS --------------------------------------
 // ----------------- Spinlock & Pointer Helpers -----------------
 /| Returns a well-aligned non-null sentinel pointer `@align_of[T]()` for empty or ZST channel buffers.
@@ -3438,6 +3433,12 @@ impl[T] AutoDrop for Channel[T] {
         }
     }
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(
+    @size_of[InFlightOpSlot]() == 64_usize,
+    "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "InFlightOpSlot 64-byte layout and CompletionReaper quarantine lifecycle" {

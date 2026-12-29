@@ -156,8 +156,6 @@ pub struct SerdeError {
     pub byte_offset: usize = 0,
 }
 
-@compile_assert(@size_of[SerdeError]() <= 16_usize, "SerdeError must fit in <= 16 bytes");
-
 // ---------- VTable-Erased Serializer & Deserializer -----------
 /| Decoded enum discriminant returned by `Deserializer.enum_begin` (`Index` in binary, `Name` in text).
 @derive(Copy, Equatable, Clone, Debug)
@@ -233,11 +231,6 @@ pub struct Serializer {
     pub vtable: *SerializerVTable,
 }
 
-@compile_assert(
-    @size_of[Serializer]() == 2_usize * @size_of[usize](),
-    "Serializer must be 16 B on 64-bit and 8 B on wasm32",
-);
-
 /| Static function-pointer dispatch table for `Deserializer`.
 @repr(C)
 pub struct DeserializerVTable {
@@ -306,11 +299,6 @@ pub struct Deserializer {
     @non_null
     pub vtable: *DeserializerVTable,
 }
-
-@compile_assert(
-    @size_of[Deserializer]() == 2_usize * @size_of[usize](),
-    "Deserializer must be 16 B on 64-bit and 8 B on wasm32",
-);
 
 /| Format-agnostic streaming serialization trait (`dyn Serialize`-safe; `type_system.zig:13578`).
 pub trait Serialize {
@@ -419,9 +407,11 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
                         builder.push_char(sep_char);
                         pending_sep = false;
                     }
-                    let out_b: u8 = if use_upper => ch_b.to_ascii_uppercase()
-                        else ch_b.to_ascii_lowercase();
-                    builder.push_char(out_b as char);
+                    if use_upper {
+                        builder.push_char(ch_b.to_ascii_uppercase() as char);
+                    } else {
+                        builder.push_char(ch_b.to_ascii_lowercase() as char);
+                    }
                     seen_char = true;
                 }
                 i += 1_usize;
@@ -446,9 +436,11 @@ comptime fn compute_wire_name(base_name: str, rename_opt: str?, rule: RenameRule
                         and (not prev_b.is_ascii_uppercase() or next_b.is_ascii_lowercase()) {
                         cap_next = true;
                     }
-                    let out_b: u8 = if cap_next => ch_b.to_ascii_uppercase()
-                        else ch_b.to_ascii_lowercase();
-                    builder.push_char(out_b as char);
+                    if cap_next {
+                        builder.push_char(ch_b.to_ascii_uppercase() as char);
+                    } else {
+                        builder.push_char(ch_b.to_ascii_lowercase() as char);
+                    }
                     cap_next = false;
                     seen_word = true;
                 }
@@ -2826,6 +2818,19 @@ pub fn derive_deserialize[T](de: &mut Deserializer, /): T!SerdeError {
         @compile_error("`@derive(Deserialize)` requires a `struct` or `enum` type");
     };
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[SerdeError]() <= 16_usize, "SerdeError must fit in <= 16 bytes");
+
+@compile_assert(
+    @size_of[Serializer]() == 2_usize * @size_of[usize](),
+    "Serializer must be 16 B on 64-bit and 8 B on wasm32",
+);
+
+@compile_assert(
+    @size_of[Deserializer]() == 2_usize * @size_of[usize](),
+    "Deserializer must be 16 B on 64-bit and 8 B on wasm32",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 // ------------- Derive & Codec Test Fixture Types --------------

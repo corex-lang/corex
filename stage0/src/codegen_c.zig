@@ -242,6 +242,10 @@ const CModuleEmitter = struct {
     type_name_ids: std.ArrayListUnmanaged(u32) = .empty,
     /// Set deduplicating `type_name_ids`.
     type_name_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Set of `RodataPool` blob indices transitively reachable from `input.bodies` when `const_rodata_map != null`.
+    reachable_rodata_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// BFS worklist of reachable `RodataPool` blob indices seeded from `MirOp.fn_addr` `const_sym` loads.
+    reachable_rodata_queue: std.ArrayListUnmanaged(u32) = .empty,
     /// Synthesized closure thunks keyed by `(body_idx << 32) | inst_raw`.
     closure_thunk_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Ordered list of synthesized closure thunks.
@@ -360,6 +364,8 @@ const CModuleEmitter = struct {
         self.raw_blob_set.deinit(self.allocator);
         self.type_name_ids.deinit(self.allocator);
         self.type_name_set.deinit(self.allocator);
+        self.reachable_rodata_set.deinit(self.allocator);
+        self.reachable_rodata_queue.deinit(self.allocator);
         self.closure_thunk_map.deinit(self.allocator);
         for (self.closure_thunks.items) |thunk_item| {
             if (thunk_item.capture_types.len > 0) {
@@ -2491,6 +2497,68 @@ fn maybeRegisterResultErrCheckType(emitter: *CModuleEmitter, raw_ty: TypeId) !vo
     }
 }
 
+/// Returns `true` when zero-sized `raw_ty` owns an explicit `Drop.drop` body or constituent ZST destructor.
+fn hasZstDropGlueC(emitter: *CModuleEmitter, raw_ty: TypeId, depth: u32) !bool {
+    if (depth >= MAX_C_TYPE_DEPTH) return false;
+    const ty = emitter.input.pool.unwrapUnderlyingType(raw_ty);
+    if (ty.isError() or
+        ty == .unit_ty or
+        ty == .never_ty or
+        ty.isPrimitive() or
+        isBuiltInRuntimeType(emitter.input.pool, ty)) return false;
+    if (lookupDropBodyIndexForType(emitter, ty) != null) return true;
+    const node = emitter.input.pool.getNode(ty);
+    return switch (node.tag) {
+        .struct_ty, .tuple_ty => blk: {
+            const lay = try emitter.resolver.resolveTypeBounded(ty, depth);
+            var fld_i: u32 = 0;
+            while (fld_i < lay.aux_len) : (fld_i += 1) {
+                const fld_ty = emitter.resolver.fields_by_decl.items[lay.aux_start + fld_i].field_ty;
+                if (try hasZstDropGlueC(emitter, fld_ty, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .array_ty => blk: {
+            const arr_len: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+            if (arr_len == 0) break :blk false;
+            break :blk try hasZstDropGlueC(emitter, TypeId.fromInt(node.lhs), depth + 1);
+        },
+        .soa_array_ty => blk: {
+            const cap: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+            if (cap == 0) break :blk false;
+            break :blk try hasZstDropGlueC(emitter, TypeId.fromInt(node.lhs), depth + 1);
+        },
+        .optional_ty => try hasZstDropGlueC(emitter, TypeId.fromInt(node.lhs), depth + 1),
+        .result_ty => (try hasZstDropGlueC(emitter, TypeId.fromInt(node.lhs), depth + 1)) or
+            (try hasZstDropGlueC(emitter, TypeId.fromInt(node.rhs), depth + 1)),
+        .enum_ty => blk: {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (!sym_idx.isNone() and sym_idx.asInt() < emitter.input.sym_table.symbols.items.len) {
+                const enum_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
+                if (!enum_sym.target_scope.isNone()) {
+                    var var_ord: u32 = 0;
+                    for (emitter.input.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                        if (emitter.input.sym_table.getSymbol(mem_idx).kind != .enum_variant_sym) continue;
+                        const var_pay = resolveEnumVariantPayloadType(emitter, ty, var_ord);
+                        if (try hasZstDropGlueC(emitter, var_pay, depth + 1)) break :blk true;
+                        var_ord += 1;
+                    }
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns `true` when `raw_ty` is registered in `drop_type_set` and requires runtime `_cx_drop_ty_<id>` execution.
+fn hasActiveDropHelperC(emitter: *CModuleEmitter, raw_ty: TypeId) !bool {
+    const ty = emitter.input.pool.unwrapUnderlyingType(raw_ty);
+    if (!emitter.drop_type_set.contains(ty.toU32())) return false;
+    if (!(try isZeroSizedType(emitter, ty))) return true;
+    return hasZstDropGlueC(emitter, ty, 0);
+}
+
 /// Registers `raw_ty` and its constituent field/element/variant types for synthesized `_cx_drop_ty_<id>`.
 fn registerDropTypeRecursive(emitter: *CModuleEmitter, raw_ty: TypeId, depth: u32) !void {
     if (depth >= MAX_C_TYPE_DEPTH) return;
@@ -2998,6 +3066,27 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
                             try emitter.c_abi_reify_bodies.append(emitter.allocator, target_b);
                         }
                     }
+                } else if (emitter.input.const_rodata_map) |crm| {
+                    if (emitter.input.rodata_pool) |rpool| {
+                        const canon_sym = unwrapCanonicalSymC(emitter.input.sym_table, target_sym);
+                        if (!canon_sym.isNone() and canon_sym.asInt() < emitter.input.sym_table.symbols.items.len) {
+                            const sym_rec = emitter.input.sym_table.getSymbol(canon_sym).*;
+                            if (sym_rec.kind == .const_sym) {
+                                const resolved_def = if (!target_def.isNone()) target_def else sym_rec.def_id;
+                                const rodata_idx_opt = if (!resolved_def.isNone())
+                                    crm.get(resolved_def.asInt())
+                                else
+                                    crm.get(0x8000_0000 | canon_sym.asInt());
+                                if (rodata_idx_opt) |r_idx| {
+                                    if (r_idx < rpool.blobs.items.len and
+                                        !(try emitter.reachable_rodata_set.getOrPut(emitter.allocator, r_idx)).found_existing)
+                                    {
+                                        try emitter.reachable_rodata_queue.append(emitter.allocator, r_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (inst.op == .bin_op) {
                 const bkind: BinOpKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
@@ -3183,7 +3272,26 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
     }
 
     if (emitter.input.rodata_pool) |rpool| {
-        for (rpool.blobs.items) |rblob| {
+        if (emitter.input.const_rodata_map != null) {
+            var q_cursor: usize = 0;
+            while (q_cursor < emitter.reachable_rodata_queue.items.len) : (q_cursor += 1) {
+                const cur_idx = emitter.reachable_rodata_queue.items[q_cursor];
+                if (cur_idx >= rpool.blobs.items.len) continue;
+                for (rpool.blobs.items[cur_idx].relocs) |reloc| {
+                    if (!reloc.target_alloc.isNullOrNone() and reloc.target_alloc.domain() == .rodata_blob) {
+                        const child_idx = reloc.target_alloc.payloadIndex();
+                        if (child_idx < rpool.blobs.items.len and
+                            !(try emitter.reachable_rodata_set.getOrPut(emitter.allocator, child_idx)).found_existing)
+                        {
+                            try emitter.reachable_rodata_queue.append(emitter.allocator, child_idx);
+                        }
+                    }
+                }
+            }
+        }
+        for (rpool.blobs.items, 0..) |rblob, r_idx| {
+            if (emitter.input.const_rodata_map != null and
+                !emitter.reachable_rodata_set.contains(@intCast(r_idx))) continue;
             for (rblob.relocs) |reloc| {
                 if (reloc.target_alloc.isNullOrNone()) continue;
                 switch (reloc.target_alloc.domain()) {
@@ -6016,7 +6124,7 @@ fn emitCallablePrototypesAndDrops(emitter: *CModuleEmitter) !void {
     try emitRelocatedRodataPoolC(emitter);
 
     for (emitter.ordered_drop_types.items) |drop_ty| {
-        if (try isZeroSizedType(emitter, drop_ty)) continue;
+        if (!(try hasActiveDropHelperC(emitter, drop_ty))) continue;
         const drop_c = try formatCType(emitter, drop_ty);
         defer emitter.allocator.free(drop_c);
         try emitter.print("static void _cx_drop_ty_{d}({s} *_self_ptr);\n", .{ drop_ty.toU32(), drop_c });
@@ -6059,7 +6167,7 @@ fn emitCallablePrototypesAndDrops(emitter: *CModuleEmitter) !void {
     }
 
     for (emitter.ordered_drop_types.items) |drop_ty| {
-        if (try isZeroSizedType(emitter, drop_ty)) continue;
+        if (!(try hasActiveDropHelperC(emitter, drop_ty))) continue;
         try emitDropHelperDefinition(emitter, drop_ty);
     }
 
@@ -6173,11 +6281,14 @@ fn formatRodataRelocExprC(
 fn emitRelocatedRodataPoolC(emitter: *CModuleEmitter) !void {
     const rpool = emitter.input.rodata_pool orelse return;
     if (rpool.blobs.items.len == 0) return;
+    if (emitter.input.const_rodata_map != null and emitter.reachable_rodata_set.count() == 0) return;
 
     const ptr_bytes: usize = emitter.cfg.target.ptrBytes();
 
     // [1] Emit struct layouts and forward tentative declarations so mutual/forward `.rodata` pointers resolve:
     for (rpool.blobs.items, 0..) |rblob, r_idx| {
+        if (emitter.input.const_rodata_map != null and
+            !emitter.reachable_rodata_set.contains(@intCast(r_idx))) continue;
         const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
         if (rblob.relocs.len == 0) {
             try emitter.print(
@@ -6240,6 +6351,8 @@ fn emitRelocatedRodataPoolC(emitter: *CModuleEmitter) !void {
 
     // [2] Emit full constant definitions with relocated function and `.rodata` symbol addresses:
     for (rpool.blobs.items, 0..) |rblob, r_idx| {
+        if (emitter.input.const_rodata_map != null and
+            !emitter.reachable_rodata_set.contains(@intCast(r_idx))) continue;
         const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
         if (rblob.relocs.len == 0) {
             try emitter.print(
@@ -6466,7 +6579,7 @@ fn emitDynShimsAndVtablesC(emitter: *CModuleEmitter) !void {
     defer emitted_dyn_drops.deinit(emitter.allocator);
     for (emitter.dyn_vtables.items) |vt_spec| {
         if (vt_spec.drop_ty) |drop_ty| {
-            if (!emitter.drop_type_set.contains(drop_ty.toU32()) or (try isZeroSizedType(emitter, drop_ty))) continue;
+            if (!(try hasActiveDropHelperC(emitter, drop_ty))) continue;
             if ((try emitted_dyn_drops.getOrPut(emitter.allocator, drop_ty.toU32())).found_existing) continue;
             const drop_c = try formatCType(emitter, drop_ty);
             defer emitter.allocator.free(drop_c);
@@ -6479,7 +6592,7 @@ fn emitDynShimsAndVtablesC(emitter: *CModuleEmitter) !void {
 
     for (emitter.dyn_vtables.items) |vt_spec| {
         const has_drop_fn = if (vt_spec.drop_ty) |drop_ty|
-            emitter.drop_type_set.contains(drop_ty.toU32()) and !(try isZeroSizedType(emitter, drop_ty))
+            try hasActiveDropHelperC(emitter, drop_ty)
         else
             false;
         var has_fn_slot = has_drop_fn;
@@ -6844,8 +6957,16 @@ fn emitClosureEnvDropDefinition(emitter: *CModuleEmitter, thunk: ClosureThunkSpe
     while (rev_i > 0) {
         rev_i -= 1;
         const cap_ty = emitter.input.pool.unwrapUnderlyingType(thunk.capture_types[rev_i]);
-        if (emitter.drop_type_set.contains(cap_ty.toU32()) and !(try isZeroSizedType(emitter, cap_ty))) {
-            try emitter.print("    _cx_drop_ty_{d}(&_env->_c{d});\n", .{ cap_ty.toU32(), rev_i });
+        if (try hasActiveDropHelperC(emitter, cap_ty)) {
+            if (try isZeroSizedType(emitter, cap_ty)) {
+                const cap_lay = try emitter.resolver.resolveType(cap_ty);
+                try emitter.print(
+                    "    _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                    .{ cap_ty.toU32(), @max(cap_lay.alignBytes(), 1) },
+                );
+            } else {
+                try emitter.print("    _cx_drop_ty_{d}(&_env->_c{d});\n", .{ cap_ty.toU32(), rev_i });
+            }
         }
     }
     try emitter.writeAll("    free(_env);\n}\n");
@@ -6892,8 +7013,14 @@ fn emitDropHelperDefinition(emitter: *CModuleEmitter, drop_ty: TypeId) !void {
                 const fld_ty = emitter.input.pool.unwrapUnderlyingType(
                     emitter.resolver.fields_by_decl.items[fld_start + rev_i].field_ty,
                 );
-                if (emitter.drop_type_set.contains(fld_ty.toU32()) and !(try isZeroSizedType(emitter, fld_ty))) {
-                    if (is_packed) {
+                if (try hasActiveDropHelperC(emitter, fld_ty)) {
+                    if (try isZeroSizedType(emitter, fld_ty)) {
+                        const fld_lay = try emitter.resolver.resolveType(fld_ty);
+                        try emitter.print(
+                            "    _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                            .{ fld_ty.toU32(), @max(fld_lay.alignBytes(), 1) },
+                        );
+                    } else if (is_packed) {
                         const fld_c = try formatCType(emitter, fld_ty);
                         defer emitter.allocator.free(fld_c);
                         try emitter.print(
@@ -6913,14 +7040,19 @@ fn emitDropHelperDefinition(emitter: *CModuleEmitter, drop_ty: TypeId) !void {
         .array_ty => {
             const elem_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
             const arr_len: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
-            if (arr_len > 0 and
-                emitter.drop_type_set.contains(elem_ty.toU32()) and
-                !(try isZeroSizedType(emitter, elem_ty)))
-            {
-                try emitter.print(
-                    "    {{ size_t _di = {d}u; while (_di > 0u) {{ _di -= 1u; _cx_drop_ty_{d}(&_self_ptr->_elems[_di]); }} }}\n",
-                    .{ arr_len, elem_ty.toU32() },
-                );
+            if (arr_len > 0 and (try hasActiveDropHelperC(emitter, elem_ty))) {
+                if (try isZeroSizedType(emitter, elem_ty)) {
+                    const elem_lay = try emitter.resolver.resolveType(elem_ty);
+                    try emitter.print(
+                        "    {{ size_t _di = {d}u; while (_di > 0u) {{ _di -= 1u; _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u)); }} }}\n",
+                        .{ arr_len, elem_ty.toU32(), @max(elem_lay.alignBytes(), 1) },
+                    );
+                } else {
+                    try emitter.print(
+                        "    {{ size_t _di = {d}u; while (_di > 0u) {{ _di -= 1u; _cx_drop_ty_{d}(&_self_ptr->_elems[_di]); }} }}\n",
+                        .{ arr_len, elem_ty.toU32() },
+                    );
+                }
             }
         },
         .soa_vec_ty => {
@@ -6942,7 +7074,14 @@ fn emitDropHelperDefinition(emitter: *CModuleEmitter, drop_ty: TypeId) !void {
                     rev_col -= 1;
                     const fld = emitter.resolver.fields_by_decl.items[lay.aux_start + rev_col];
                     const fld_ty = emitter.input.pool.unwrapUnderlyingType(fld.field_ty);
-                    if (fld.size_bytes == 0 or !emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                    if (!(try hasActiveDropHelperC(emitter, fld_ty))) continue;
+                    if (fld.size_bytes == 0) {
+                        try emitter.print(
+                            "            _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                            .{ fld_ty.toU32(), @as(u32, 1) << @intCast(fld.align_log2) },
+                        );
+                        continue;
+                    }
                     const off_e = try formatDynamicSoaColOffsetExpr(emitter, elem_struct, rev_col, "_self_ptr->cap");
                     defer emitter.allocator.free(off_e);
                     const fld_c = try formatCType(emitter, fld_ty);
@@ -6986,8 +7125,15 @@ fn emitDropHelperDefinition(emitter: *CModuleEmitter, drop_ty: TypeId) !void {
                 var var_ord: u32 = 0;
                 while (var_ord < variant_count) : (var_ord += 1) {
                     const var_pay = resolveEnumVariantPayloadType(emitter, drop_ty, var_ord);
-                    if (!emitter.drop_type_set.contains(var_pay.toU32()) or
-                        (try isZeroSizedType(emitter, var_pay))) continue;
+                    if (!(try hasActiveDropHelperC(emitter, var_pay))) continue;
+                    if (try isZeroSizedType(emitter, var_pay)) {
+                        const pay_lay = try emitter.resolver.resolveType(var_pay);
+                        try emitter.print(
+                            "    if ({s} == {d}u) {{ _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u)); }}\n",
+                            .{ discr_expr, var_ord, var_pay.toU32(), @max(pay_lay.alignBytes(), 1) },
+                        );
+                        continue;
+                    }
                     const pay_access = switch (sum_detail.repr) {
                         .transparent_ok, .niche_single => "_pay",
                         .explicit_tag => "",
@@ -9111,15 +9257,22 @@ fn emitAsyncCoroPollBodyC(emitter: *CModuleEmitter, body_idx: u32, body: *const 
         if (p_mode != .inout_mode and p_mode != .set_mode) {
             const unwrapped_p = emitter.input.pool.unwrapUnderlyingType(p_decl.type_id);
             if (!emitter.input.pool.getFlags(unwrapped_p).is_copy and
-                emitter.drop_type_set.contains(unwrapped_p.toU32()) and
-                !(try isZeroSizedType(emitter, unwrapped_p)))
+                (try hasActiveDropHelperC(emitter, unwrapped_p)))
             {
-                const p_c = try formatCType(emitter, unwrapped_p);
-                defer emitter.allocator.free(p_c);
-                try emitter.print(
-                    "            _cx_drop_ty_{d}(({s} *)(_frame + {d}u));\n",
-                    .{ unwrapped_p.toU32(), p_c, plan.getLocalOffset(rev_p) },
-                );
+                if (try isZeroSizedType(emitter, unwrapped_p)) {
+                    const p_lay = try emitter.resolver.resolveType(unwrapped_p);
+                    try emitter.print(
+                        "            _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                        .{ unwrapped_p.toU32(), @max(p_lay.alignBytes(), 1) },
+                    );
+                } else {
+                    const p_c = try formatCType(emitter, unwrapped_p);
+                    defer emitter.allocator.free(p_c);
+                    try emitter.print(
+                        "            _cx_drop_ty_{d}(({s} *)(_frame + {d}u));\n",
+                        .{ unwrapped_p.toU32(), p_c, plan.getLocalOffset(rev_p) },
+                    );
+                }
             }
         }
         rev_p -= 1;
@@ -11986,16 +12139,31 @@ fn emitIntrinsicOpC(
                         else
                             lv.pointee_ty,
                     );
-                    if (emitter.drop_type_set.contains(dropped_ty.toU32()) and
-                        !(try isZeroSizedType(emitter, dropped_ty)))
-                    {
+                    if (try hasActiveDropHelperC(emitter, dropped_ty)) {
+                        const is_zst_drop = try isZeroSizedType(emitter, dropped_ty);
+                        const zst_align: u32 = if (is_zst_drop)
+                            @max((try emitter.resolver.resolveType(dropped_ty)).alignBytes(), 1)
+                        else
+                            1;
                         if (ikind == .drop_if_live) {
                             if (inst.operands.rhs != mir.NONE_U32) {
-                                try emitter.print(
-                                    "    if ((_v_{d} & 1u) != 0u) _cx_drop_ty_{d}(&({s}));\n",
-                                    .{ inst.operands.rhs, dropped_ty.toU32(), lv.expr_str },
-                                );
+                                if (is_zst_drop) {
+                                    try emitter.print(
+                                        "    if ((_v_{d} & 1u) != 0u) _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                                        .{ inst.operands.rhs, dropped_ty.toU32(), zst_align },
+                                    );
+                                } else {
+                                    try emitter.print(
+                                        "    if ((_v_{d} & 1u) != 0u) _cx_drop_ty_{d}(&({s}));\n",
+                                        .{ inst.operands.rhs, dropped_ty.toU32(), lv.expr_str },
+                                    );
+                                }
                             }
+                        } else if (is_zst_drop) {
+                            try emitter.print(
+                                "    _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                                .{ dropped_ty.toU32(), zst_align },
+                            );
                         } else {
                             try emitter.print(
                                 "    _cx_drop_ty_{d}(&({s}));\n",
@@ -13722,11 +13890,18 @@ fn emitStd01IntrinsicOpC(
                     .{ args[0], col_off, args[0], fld.size_bytes, args[1], col_i, fld.size_bytes },
                 );
             }
-            if (emitter.drop_type_set.contains(elem_struct.toU32())) {
-                try emitter.print(
-                    "        _v_{d}->len += 1u;\n    }} else {{\n        _cx_drop_ty_{d}(&_v_{d});\n    }}\n",
-                    .{ args[0], elem_struct.toU32(), args[1] },
-                );
+            if (try hasActiveDropHelperC(emitter, elem_struct)) {
+                if (try isZeroSizedType(emitter, elem_struct)) {
+                    try emitter.print(
+                        "        _v_{d}->len += 1u;\n    }} else {{\n        _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n    }}\n",
+                        .{ args[0], elem_struct.toU32(), @max(lay.alignBytes(), 1) },
+                    );
+                } else {
+                    try emitter.print(
+                        "        _v_{d}->len += 1u;\n    }} else {{\n        _cx_drop_ty_{d}(&_v_{d});\n    }}\n",
+                        .{ args[0], elem_struct.toU32(), args[1] },
+                    );
+                }
             } else {
                 try emitter.print("        _v_{d}->len += 1u;\n    }}\n", .{args[0]});
             }
@@ -13805,7 +13980,14 @@ fn emitStd01IntrinsicOpC(
                     rev_col -= 1;
                     const fld = emitter.resolver.fields_by_decl.items[lay.aux_start + rev_col];
                     const fld_ty = emitter.input.pool.unwrapUnderlyingType(fld.field_ty);
-                    if (fld.size_bytes == 0 or !emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                    if (!(try hasActiveDropHelperC(emitter, fld_ty))) continue;
+                    if (fld.size_bytes == 0) {
+                        try emitter.print(
+                            "            _cx_drop_ty_{d}((uint8_t *)((uintptr_t){d}u));\n",
+                            .{ fld_ty.toU32(), @as(u32, 1) << @intCast(fld.align_log2) },
+                        );
+                        continue;
+                    }
                     const col_off = try formatDynamicSoaColOffsetExpr(emitter, elem_struct, rev_col, cap_s);
                     defer emitter.allocator.free(col_off);
                     const fld_c = try formatCType(emitter, fld_ty);
@@ -13991,7 +14173,7 @@ fn emitStd01IntrinsicOpC(
                 return;
             }
             const elem_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(emitter.input.pool.getNode(ptr_ty).lhs));
-            if (emitter.drop_type_set.contains(elem_ty.toU32()) and !(try isZeroSizedType(emitter, elem_ty))) {
+            if (try hasActiveDropHelperC(emitter, elem_ty)) {
                 const elem_c = try formatCType(emitter, elem_ty);
                 defer emitter.allocator.free(elem_c);
                 try emitter.print("    if (_v_{d} != NULL) _cx_drop_ty_{d}(({s} *)_v_{d});\n", .{

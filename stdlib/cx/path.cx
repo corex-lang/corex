@@ -1771,34 +1771,100 @@ pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): Pa
     return out;
 }
 
-/| Returns a copy of `path` keeping its final suffix while replacing `stem` with `new_stem` under `flavor`.
-fn with_stem_with_flavor(path: Path, new_stem: str, flavor: PathFlavor, /): PathBuf {
+/| Panics when `part` contains `\0`, `/` (or `\` on `.Windows`), or (when `require_normal_name` is `true`) is `""`, `"."`, or `".."`.
+fn validate_path_replacement_part(
+    part: str,
+    flavor: PathFlavor,
+    op_name: str,
+    require_normal_name: bool,
+    /,
+) {
+    let raw: &[u8] = part.as_bytes();
+    if require_normal_name
+        and (raw.is_empty() or is_bytes_equal(raw, b".") or is_bytes_equal(raw, b"..")) {
+        panic(f"{op_name}: invalid replacement filename {part:?}");
+    }
+    var idx: usize = 0;
+    while idx < raw.len() {
+        let ch_b: u8 = byte_at(raw, idx);
+        if ch_b == 0_u8 or ch_b == b'/' or (flavor == .Windows and ch_b == b'\\') {
+            panic(f"{op_name}: replacement {part:?} must not contain path separators or NUL");
+        }
+        idx +%= 1;
+    }
+}
+
+/| Appends a validated single-segment `child_name` onto `trimmed_dir` under `flavor` without parsing `child_name` as a drive prefix.
+fn append_validated_filename_to_dir(
+    trimmed_dir: &[u8],
+    child_name: &[u8],
+    flavor: PathFlavor,
+    /,
+): PathBuf {
+    if child_name.is_empty() {
+        var empty_out = PathBuf.with_capacity(trimmed_dir.len());
+        assign_normalized_raw_with_flavor(&mut empty_out, trimmed_dir, flavor);
+        return empty_out;
+    }
+    var out = PathBuf.with_capacity(trimmed_dir.len() +% 1_usize +% child_name.len());
+    assign_normalized_raw_with_flavor(&mut out, trimmed_dir, flavor);
+    if not out.is_empty() {
+        let cur_bytes: &[u8] = out.as_os_bytes();
+        let cur_len: usize = cur_bytes.len();
+        let last_b: u8 = byte_at(cur_bytes, cur_len -% 1);
+        let (_, is_verb) = non_root_trim_floor(cur_bytes, flavor);
+        let is_bare_win_disk: bool = flavor == .Windows
+            and cur_len == 2_usize
+            and byte_at(cur_bytes, 0).is_ascii_alphabetic()
+            and last_b == b':';
+        if not is_bare_win_disk and not is_sep_for_flavor(last_b, flavor, is_verb) {
+            out.push_raw_byte(main_sep_for_flavor(flavor));
+        }
+    }
+    out.push_raw_slice(child_name);
+    return out;
+}
+
+/| Returns a copy of `path` with its final filename replaced by `new_name` under `flavor`.
+fn with_name_with_flavor(path: Path, new_name: str, flavor: PathFlavor, /): PathBuf {
+    validate_path_replacement_part(new_name, flavor, "Path.with_name", true);
     let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
     let trimmed_view = Path { bytes: trimmed };
     let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
     let cur_name: &[u8] = name_bytes_with_flavor(trimmed_view, flavor);
+    let name_raw: &[u8] = new_name.as_bytes();
     if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
-        return join_with_flavor(
-            trimmed_view,
-            Path { bytes: trim_trailing_non_root_seps(new_stem.as_bytes(), flavor) },
-            flavor,
-        );
+        return append_validated_filename_to_dir(trimmed, name_raw, flavor);
+    }
+    let prefix_slice: &[u8] = subslice_u8(trimmed, 0, comps.back_idx -% cur_name.len());
+    var out = PathBuf.with_capacity(prefix_slice.len() +% name_raw.len());
+    out.push_raw_slice(prefix_slice);
+    out.push_raw_slice(name_raw);
+    return out;
+}
+
+/| Returns a copy of `path` keeping its final suffix while replacing `stem` with `new_stem` under `flavor`.
+fn with_stem_with_flavor(path: Path, new_stem: str, flavor: PathFlavor, /): PathBuf {
+    validate_path_replacement_part(new_stem, flavor, "Path.with_stem", false);
+    let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
+    let trimmed_view = Path { bytes: trimmed };
+    let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
+    let cur_name: &[u8] = name_bytes_with_flavor(trimmed_view, flavor);
+    let stem_raw: &[u8] = new_stem.as_bytes();
+    if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") {
+        if is_bytes_equal(stem_raw, b".") or is_bytes_equal(stem_raw, b"..") {
+            panic(f"Path.with_stem: invalid replacement stem {new_stem:?}");
+        }
+        return append_validated_filename_to_dir(trimmed, stem_raw, flavor);
     }
     let (_, _, cur_suffix, _) = dissect_filename_bytes(cur_name);
+    if cur_suffix.is_empty() and (is_bytes_equal(stem_raw, b".") or is_bytes_equal(stem_raw, b"..")) {
+        panic(f"Path.with_stem: invalid replacement stem {new_stem:?}");
+    }
     let prefix_slice: &[u8] = subslice_u8(trimmed, 0, comps.back_idx -% cur_name.len());
-    let stem_raw: &[u8] = new_stem.as_bytes();
     var out = PathBuf.with_capacity(prefix_slice.len() +% stem_raw.len() +% cur_suffix.len());
     out.push_raw_slice(prefix_slice);
-    if flavor == .Windows and not comps.is_verbatim {
-        var idx: usize = 0;
-        while idx < stem_raw.len() {
-            let ch_b: u8 = byte_at(stem_raw, idx);
-            out.push_raw_byte(if ch_b == b'/' => b'\\' else ch_b);
-            idx +%= 1;
-        }
-    } else {
-        out.push_raw_slice(stem_raw);
-    }
+    out.push_raw_slice(stem_raw);
     out.push_raw_slice(cur_suffix);
     if stem_raw.is_empty() and cur_suffix.is_empty() {
         trim_buf_trailing_non_root_seps(&mut out, flavor);
@@ -1808,6 +1874,7 @@ fn with_stem_with_flavor(path: Path, new_stem: str, flavor: PathFlavor, /): Path
 
 /| Returns a copy of `path` with its final suffix replaced under `flavor` (`".o"` or `"o"` -> `".o"`; `""` removes suffix).
 fn with_suffix_with_flavor(path: Path, new_suffix: str, flavor: PathFlavor, /): PathBuf {
+    validate_path_replacement_part(new_suffix, flavor, "Path.with_suffix", false);
     let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
     let trimmed_view = Path { bytes: trimmed };
     let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
@@ -1832,6 +1899,30 @@ fn with_suffix_with_flavor(path: Path, new_suffix: str, flavor: PathFlavor, /): 
         out.push_raw_byte(b'.');
         out.push_raw_slice(clean_ext);
     }
+    return out;
+}
+
+/| Appends an additional suffix to `path` under `flavor` without removing its existing suffix (`"corex.lock"` -> `"corex.lock.tmp"`).
+fn with_added_suffix_with_flavor(path: Path, extra_suffix: str, flavor: PathFlavor, /): PathBuf {
+    validate_path_replacement_part(extra_suffix, flavor, "Path.with_added_suffix", false);
+    let trimmed: &[u8] = trim_trailing_non_root_seps(path.bytes, flavor);
+    let trimmed_view = Path { bytes: trimmed };
+    let comps: ComponentsIter = components_with_flavor(trimmed_view, flavor);
+    let cur_name: &[u8] = name_bytes_with_flavor(trimmed_view, flavor);
+    if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") or extra_suffix.is_empty() {
+        return path_buf_from_slice(trimmed);
+    }
+    let raw_ext: &[u8] = extra_suffix.as_bytes();
+    let clean_ext: &[u8] = if byte_at(raw_ext, 0) == b'.' => subslice_u8(raw_ext, 1, raw_ext.len())
+        else raw_ext;
+    if clean_ext.is_empty() {
+        return path_buf_from_slice(trimmed);
+    }
+    let base_slice: &[u8] = subslice_u8(trimmed, 0, comps.back_idx);
+    var out = PathBuf.with_capacity(base_slice.len() +% 1_usize +% clean_ext.len());
+    out.push_raw_slice(base_slice);
+    out.push_raw_byte(b'.');
+    out.push_raw_slice(clean_ext);
     return out;
 }
 
@@ -3385,12 +3476,8 @@ impl Path | PathBuf {
 
     /| Returns a copy of `self` with its final filename replaced by `new_name`.
     @must_use
-    pub fn with_name(&self, new_name: str, /): PathBuf {
-        let view: Path = self.as_path();
-        let base_dir: Path = if view.name_bytes().is_empty() => view
-            else (view.parent() orelse Path { bytes: empty_u8_slice() });
-        return join_with_flavor(base_dir, Path(new_name), ACTIVE_FLAVOR);
-    }
+    pub fn with_name(&self, new_name: str, /): PathBuf =>
+        with_name_with_flavor(self.as_path(), new_name, ACTIVE_FLAVOR);
 
     /| Returns a copy of `self` keeping its final suffix while replacing `stem` with `new_stem`.
     @must_use
@@ -3404,28 +3491,8 @@ impl Path | PathBuf {
 
     /| Appends an additional suffix without removing the existing suffix (`"corex.lock"` -> `"corex.lock.tmp"`).
     @must_use
-    pub fn with_added_suffix(&self, extra_suffix: str, /): PathBuf {
-        let view: Path = self.as_path();
-        let cur_name: &[u8] = view.name_bytes();
-        let trimmed: &[u8] = trim_trailing_non_root_seps(view.bytes, ACTIVE_FLAVOR);
-        if cur_name.is_empty() or is_bytes_equal(cur_name, b"..") or extra_suffix.is_empty() {
-            return path_buf_from_slice(trimmed);
-        }
-        let raw_ext: &[u8] = extra_suffix.as_bytes();
-        let clean_ext: &[u8] = if byte_at(raw_ext, 0) == b'.' {
-            subslice_u8(raw_ext, 1, raw_ext.len())
-        } else {
-            raw_ext
-        };
-        if clean_ext.is_empty() {
-            return path_buf_from_slice(trimmed);
-        }
-        var out = PathBuf.with_capacity(trimmed.len() +% 1_usize +% clean_ext.len());
-        out.push_raw_slice(trimmed);
-        out.push_raw_byte(b'.');
-        out.push_raw_slice(clean_ext);
-        return out;
-    }
+    pub fn with_added_suffix(&self, extra_suffix: str, /): PathBuf =>
+        with_added_suffix_with_flavor(self.as_path(), extra_suffix, ACTIVE_FLAVOR);
 
     /| Collapses redundant separators, `.`, and non-escaping `..` lexically (`0` OS syscalls, `PURE`).
     @must_use
@@ -4977,6 +5044,46 @@ test "lexical dissection matrix, suffix mutations, join_in, and relative_to(walk
             .Windows,
         ).as_str()
             == .Some("dir\\C:bundle.txt"),
+    );
+    assert(
+        with_name_with_flavor(
+            test_flavor_path("dir\\file.txt", .Windows),
+            "C:other.txt",
+            .Windows,
+        ).as_str()
+            == .Some("dir\\C:other.txt"),
+    );
+    assert(
+        with_name_with_flavor(
+            test_flavor_path("dir\\C:file.txt", .Windows),
+            "C:other.txt",
+            .Windows,
+        ).as_str()
+            == .Some("dir\\C:other.txt"),
+    );
+    assert(
+        with_name_with_flavor(
+            test_flavor_path("a/..", .Posix),
+            "foo.cx",
+            .Posix,
+        ).as_str()
+            == .Some("a/../foo.cx"),
+    );
+    assert(
+        with_name_with_flavor(
+            test_flavor_path("..", .Posix),
+            "foo.cx",
+            .Posix,
+        ).as_str()
+            == .Some("../foo.cx"),
+    );
+    assert(
+        with_name_with_flavor(
+            test_flavor_path("a\\..", .Windows),
+            "C:other.txt",
+            .Windows,
+        ).as_str()
+            == .Some("a\\..\\C:other.txt"),
     );
 
     // `starts_with` / `strip_prefix` with `"."` against `""`, `"."`, `"a/b"`, and `"../a"`:

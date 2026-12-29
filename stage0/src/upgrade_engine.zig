@@ -1018,15 +1018,18 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
     .{
         .id = .ur_30_01_remove_mod_declarations,
         .explanation = "Module discovery is driven directly by '/' header 'use' specifiers in O(1) VFS lookup, " ++
-            "retiring 'mod <name>;' registrations and unwrapping inline 'mod <name> { … }' helper blocks.",
+            "retiring out-of-line 'mod <name>;' file registrations while preserving inline '[pub] mod Name { … }' sub-modules.",
         .before_cx =
         \\pub mod parser;
-        \\mod tests {
-        \\    test "smoke" {}
+        \\mod internal;
+        \\pub mod detail {
+        \\    pub fn helper(): u32 => 1_u32;
         \\}
         ,
         .after_cx =
-        \\test "smoke" {}
+        \\pub mod detail {
+        \\    pub fn helper(): u32 => 1_u32;
+        \\}
         ,
     },
     .{

@@ -882,9 +882,8 @@ fn validate_file_uri_target_with_flavor(
 
     let clean: &[u8] = strip_win_verbatim_drive_prefix(win_bytes);
     if clean.len() >= 3_usize {
-        let drive_upper: u8 = read_u8(clean, 0_usize).to_ascii_uppercase();
         let sep_after_colon: u8 = read_u8(clean, 2_usize);
-        if drive_upper.is_ascii_uppercase()
+        if read_u8(clean, 0_usize).to_ascii_uppercase().is_ascii_uppercase()
             and read_u8(clean, 1_usize) == b':'
             and (sep_after_colon == b'\\' or sep_after_colon == b'/') {
             return .Ok(());

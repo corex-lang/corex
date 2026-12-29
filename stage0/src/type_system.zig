@@ -10013,12 +10013,8 @@ pub fn isStdUninitBackingBorrowCtor(sym_table: *const SymbolTable, sym_idx: Symb
     if (fn_sym.scope_id.isNone() or fn_sym.scope_id.asInt() >= sym_table.scope_arena.countScopes()) return false;
     const sc_rec = sym_table.scope_arena.getScope(fn_sym.scope_id);
     if (sc_rec.kind != .nominal_type_scope and sc_rec.kind != .impl_scope) return false;
-    if (!sc_rec.owner_def_id.isNone()) {
-        if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
-            if (!owner_idx.isNone() and owner_idx.asInt() < sym_table.symbols.items.len) {
-                return STD_UNINIT_BACKING_BORROW_TYPE_MAP.has(sym_table.getSymbol(owner_idx).name_text);
-            }
-        }
+    if (sym_table.resolveScopeOwnerSymbol(fn_sym.scope_id)) |owner_idx| {
+        return STD_UNINIT_BACKING_BORROW_TYPE_MAP.has(sym_table.getSymbol(owner_idx).name_text);
     }
     if (!sc_rec.parent.isNone() and sc_rec.parent.asInt() < sym_table.scope_arena.countScopes()) {
         for (sym_table.getScopeMembers(sc_rec.parent)) |cand_idx| {
@@ -14559,6 +14555,61 @@ pub const TypeChecker = struct {
         return self.evaluateCstNodeCfgAttributesMode(cst_node, false) catch true;
     }
 
+    /// Returns `true` if `cst_node` carries at least one leading `@cfg(…)` attribute before its body/signature.
+    fn hasLeadingCfgAttrInCst(self: *const TypeChecker, cst_node: CstNodeIndex) bool {
+        if (cst_node.isNone() or cst_node.asInt() >= self.cst_arena.countNodes()) return false;
+        const start_idx: usize = cst_node.asInt();
+        const root_rec = self.cst_arena.getNode(cst_node);
+        const end_idx: usize = @min(
+            start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+            self.cst_arena.countNodes(),
+        );
+        const tok_total = self.token_buffer.countTokens();
+
+        var cursor: usize = start_idx + 1;
+        while (cursor < end_idx) : (cursor += 1) {
+            const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (sub.kind == .block or sub.kind == .fn_expr_body or sub.kind == .param_list or
+                sub.kind == .type_params or sub.kind == .struct_introducer or
+                sub.kind == .enum_introducer or sub.kind == .union_introducer)
+            {
+                break;
+            }
+            if (sub.subtree_size <= 1 and !sub.token.isNone() and
+                sub.token.asInt() < tok_total and
+                self.token_buffer.getToken(sub.token).kind == .lbrace)
+            {
+                break;
+            }
+            if (sub.kind == .attribute) {
+                const attr_end = @min(cursor + @max(@as(usize, sub.subtree_size), 1), end_idx);
+                var attr_cur = cursor + 1;
+                while (attr_cur < attr_end) : (attr_cur += 1) {
+                    const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(attr_cur)));
+                    if (leaf.subtree_size <= 1 and !leaf.token.isNone() and leaf.token.asInt() < tok_total) {
+                        const lk = self.token_buffer.getToken(leaf.token).kind;
+                        if (lk == .at) continue;
+                        if (symbol_resolver.isIdentifierToken(lk)) {
+                            const attr_lex = symbol_resolver.extractTokenSlice(
+                                self.source,
+                                self.token_buffer,
+                                leaf.token,
+                            );
+                            if (std.mem.eql(u8, attr_lex, "cfg")) return true;
+                        }
+                        break;
+                    }
+                }
+                if (sub.subtree_size > 1) cursor += @as(usize, sub.subtree_size) - 1;
+                continue;
+            }
+            if (sub.subtree_size <= 1 and !sub.token.isNone() and sub.token.asInt() < tok_total) {
+                break;
+            }
+        }
+        return false;
+    }
+
     /// Evaluates `@cfg(…)` attributes on `cst_node` with configurable diagnostic emission (`is_emitting_diags`).
     fn evaluateCstNodeCfgAttributesMode(
         self: *TypeChecker,
@@ -14683,7 +14734,9 @@ pub const TypeChecker = struct {
         if (default_ast.isNone() or default_ast.asInt() >= self.ast_arena.countNodes()) return;
 
         var is_attr_schema_field = false;
-        if (!field_sym.owner_def_id.isNone()) {
+        if (self.sym_table.resolveScopeOwnerSymbol(field_sym.scope_id)) |owner_idx| {
+            is_attr_schema_field = self.sym_table.getSymbol(owner_idx).flags.is_attribute_schema;
+        } else if (!field_sym.owner_def_id.isNone()) {
             if (self.sym_table.def_to_symbol.get(field_sym.owner_def_id.asInt())) |owner_idx| {
                 is_attr_schema_field = self.sym_table.getSymbol(owner_idx).flags.is_attribute_schema;
             }
@@ -24385,6 +24438,7 @@ pub const TypeChecker = struct {
                 );
                 const ctor_mut = self.sym_table.getSymbolMut(cand_idx);
                 ctor_mut.target_scope = ctor_scope;
+                self.sym_table.scope_arena.setScopeOwnerSymbol(ctor_scope, cand_idx);
                 ctor_mut.type_id = ctor_fn_ty;
                 ctor_mut.contract_flags.is_no_alloc = true;
                 ctor_mut.contract_flags.is_no_panic = true;
@@ -25030,6 +25084,7 @@ pub const TypeChecker = struct {
             .{},
         );
         self.sym_table.getSymbolMut(fn_sym_idx).target_scope = fn_scope;
+        self.sym_table.scope_arena.setScopeOwnerSymbol(fn_scope, fn_sym_idx);
         self.current_scope = fn_scope;
 
         var param_types: std.ArrayListUnmanaged(TypeId) = .empty;
@@ -30087,6 +30142,7 @@ pub const TypeChecker = struct {
         const is_copy_nom = is_allocator or is_copy_handle;
         const sym_idx = if (!existing_idx.isNone()) blk_existing: {
             self.sym_table.getSymbolMut(existing_idx).target_scope = member_scope;
+            self.sym_table.scope_arena.setScopeOwnerSymbol(member_scope, existing_idx);
             if (is_linear) self.sym_table.getSymbolMut(existing_idx).contract_flags.is_linear = true;
             break :blk_existing existing_idx;
         } else try self.sym_table.defineSymbol(.{
@@ -30227,6 +30283,7 @@ pub const TypeChecker = struct {
             else
                 try self.sym_table.scope_arena.allocScope(.nominal_type_scope, sym.scope_id, .NONE, .none, .{});
             self.sym_table.getSymbolMut(sym_idx).target_scope = struct_scope;
+            self.sym_table.scope_arena.setScopeOwnerSymbol(struct_scope, sym_idx);
             const tid = try self.pool.internNominal(
                 .struct_ty,
                 0xFD00_0000 | (sym_idx.asInt() & 0x00FF_FFFF),
@@ -30245,6 +30302,7 @@ pub const TypeChecker = struct {
         else
             try self.sym_table.scope_arena.allocScope(.nominal_type_scope, sym.scope_id, .NONE, .none, .{});
         self.sym_table.getSymbolMut(sym_idx).target_scope = enum_scope;
+        self.sym_table.scope_arena.setScopeOwnerSymbol(enum_scope, sym_idx);
         const enum_ty = try self.pool.internNominal(
             .enum_ty,
             0xFD00_0000 | (sym_idx.asInt() & 0x00FF_FFFF),
@@ -30334,6 +30392,7 @@ pub const TypeChecker = struct {
         );
         const sym_idx = if (!existing_idx.isNone()) blk_ex: {
             self.sym_table.getSymbolMut(existing_idx).target_scope = enum_scope;
+            self.sym_table.scope_arena.setScopeOwnerSymbol(enum_scope, existing_idx);
             break :blk_ex existing_idx;
         } else try self.sym_table.defineSymbol(.{
             .name = fe_id,
@@ -32685,7 +32744,8 @@ pub const TypeChecker = struct {
                 };
                 break :blk_chk_stmt try self.checkStmt(stmt_id);
             };
-            const did_ct_single_branch_diverge = self.did_last_stmt_diverge_via_comptime_branch;
+            const did_ct_single_branch_diverge = self.did_last_stmt_diverge_via_comptime_branch or
+                self.hasLeadingCfgAttrInCst(stmt_cst);
             self.did_last_stmt_diverge_via_comptime_branch = false;
 
             if (stmt_ty == .never_ty or self.hasAstNodeDiverged(stmt_id)) {
@@ -32771,6 +32831,7 @@ pub const TypeChecker = struct {
                     result_ty = self.materializeUntypedType(tail_ty);
                 }
                 if (self.hasAstNodeDiverged(tail_id)) has_diverged = true;
+                self.did_last_stmt_diverge_via_comptime_branch = false;
             } else if (!tail_id.isNone() and tail_id.asInt() < self.ast_arena.countNodes()) {
                 _ = self.recordNodeType(tail_id, .unit_ty);
             }
@@ -32882,7 +32943,7 @@ pub const TypeChecker = struct {
 
         const has_valid_origin = !origin_span.file_id.isNone() and
             origin_span.end_byte > origin_span.start_byte and
-            origin_span.end_byte <= dead_span.start_byte;
+            (origin_span.end_byte <= dead_span.start_byte or dead_span.end_byte <= origin_span.start_byte);
         const labels = try arena_alloc.alloc(LabeledSpan, if (has_valid_origin) 2 else 1);
         labels[0] = .{
             .span = dead_span,
@@ -34345,14 +34406,7 @@ pub const TypeChecker = struct {
                     (!prelude_scoped_idx.isNone() and
                         (self.sym_table.trait_impl_pairs.contains(packTraitImplPair(unwrapped, prelude_scoped_idx)) or
                             self.sym_table.trait_impl_pairs.contains(packTraitImplPair(base_nom_ty, prelude_scoped_idx))));
-                const is_accessible_inherent = is_core_ctx and
-                    self.sym_table.lookupInTargetScope(
-                        owner_scope,
-                        self.current_scope,
-                        cs_id,
-                        NamespaceMask.VALUE_ONLY,
-                    ) == .found;
-                if (is_scoped_impl or is_accessible_inherent) {
+                if (is_scoped_impl) {
                     if (try self.isValidOwnSelfCloseMethod(cs_idx, unwrapped)) {
                         return cs_idx;
                     }
@@ -34360,24 +34414,31 @@ pub const TypeChecker = struct {
             }
         }
 
-        // [2] Fallback: inherent `fn close(own self): unit` (strictly for `--internal-core` or `for … in own` iterators):
-        if (allow_inherent_close_fallback or is_core_ctx) {
-            if (self.interner.lookup("close")) |close_id| {
-                if (self.sym_table.lookupInTargetScope(
+        // [2] Inherent fallback (`--internal-core` `close_scoped` or `@linear` `close`), never hijacking `AutoDrop` types:
+        const ownership_tier = classifyOwnershipTier(self.pool, self.sym_table, unwrapped);
+        if (ownership_tier == .auto_drop_tier) return .none;
+
+        const candidate_names = [2][]const u8{ "close_scoped", "close" };
+        for (candidate_names, 0..) |cand_name, cand_i| {
+            if (cand_i == 0 and !is_core_ctx) continue;
+            if (cand_i == 1 and (!(allow_inherent_close_fallback or is_core_ctx) or ownership_tier != .linear_tier)) {
+                continue;
+            }
+            const cand_id = self.interner.lookup(cand_name) orelse continue;
+            if (self.sym_table.lookupInTargetScope(
+                owner_scope,
+                self.current_scope,
+                cand_id,
+                NamespaceMask.VALUE_ONLY,
+            ) == .found) {
+                const raw_cand_idx = self.sym_table.lookupInScopeDirect(
                     owner_scope,
-                    self.current_scope,
-                    close_id,
+                    cand_id,
                     NamespaceMask.VALUE_ONLY,
-                ) == .found) {
-                    const raw_close_idx = self.sym_table.lookupInScopeDirect(
-                        owner_scope,
-                        close_id,
-                        NamespaceMask.VALUE_ONLY,
-                    );
-                    const close_idx = self.unwrapAliasSymbolIdx(raw_close_idx);
-                    if (!close_idx.isNone() and try self.isValidOwnSelfCloseMethod(close_idx, unwrapped)) {
-                        return close_idx;
-                    }
+                );
+                const cand_idx = self.unwrapAliasSymbolIdx(raw_cand_idx);
+                if (!cand_idx.isNone() and try self.isValidOwnSelfCloseMethod(cand_idx, unwrapped)) {
+                    return cand_idx;
                 }
             }
         }
@@ -34610,6 +34671,7 @@ pub const TypeChecker = struct {
                 break :eval_iter try self.synthExpr(iter_id);
             };
 
+            var is_borrowed_or_slice_iter = false;
             if (ref_mode == 2 and !iter_ty.isError()) {
                 try self.checkGuardOrErrdeferMutationAllowed(iter_id, self.getAstNodeSpan(iter_id));
                 const iter_tag = self.pool.getTag(self.pool.unwrapUnderlyingType(iter_ty));
@@ -34632,11 +34694,15 @@ pub const TypeChecker = struct {
                 const is_borrowed_or_slice = iter_tag == .ref_ty or iter_tag == .mut_ref_ty or
                     iter_tag == .raw_ptr_ty or iter_tag == .slice_ty or
                     iter_tag == .soa_slice_ty or under_iter == .str_ty;
-                if (is_borrowed_or_slice and ref_mode == 3) {
+                if (is_borrowed_or_slice) {
+                    is_borrowed_or_slice_iter = true;
                     try self.emitDiagnosticSimple(
                         .e0459_invalid_error_capture_or_for_own,
                         self.getAstNodeSpan(iter_id),
-                        "`for … in own` requires an owned container value rather than a borrowed slice or reference (`ADR-32C`)",
+                        if (ref_mode == 4)
+                            "`for … in own?` requires an owned fallible iterator value rather than a borrowed slice or reference (`SW-050`)"
+                        else
+                            "`for … in own` requires an owned container value rather than a borrowed slice or reference (`ADR-32C`)",
                         "iterate by borrow (`for &item in …`) or pass an owned container value",
                     );
                 }
@@ -34670,7 +34736,7 @@ pub const TypeChecker = struct {
             var is_fallible_next_iter = false;
             const raw_elem_ty: TypeId = switch (iter_node.tag) {
                 .slice_ty, .soa_slice_ty, .array_ty, .soa_array_ty, .soa_vec_ty => blk_seq: {
-                    if (ref_mode == 4 and !iter_ty.isError()) {
+                    if (ref_mode == 4 and !iter_ty.isError() and !is_borrowed_or_slice_iter) {
                         var it_buf: [96]u8 = undefined;
                         const it_str = self.pool.formatType(iter_ty, self.sym_table, &it_buf);
                         var msg_buf: [240]u8 = undefined;
@@ -34683,7 +34749,7 @@ pub const TypeChecker = struct {
                             self.pool.getTag(self.pool.unwrapUnderlyingType(iter_ty)) == iter_node.tag;
                         if (is_owned_arr and for_mod_spans.modifier_span != null) {
                             try self.emitDiagnosticWithSingleFix(
-                                .e0410_try_outside_fallible_fn,
+                                .e0459_invalid_error_capture_or_for_own,
                                 for_mod_spans.modifier_span.?,
                                 msg,
                                 "replace `own?` with `own` on infallible array",
@@ -34693,7 +34759,7 @@ pub const TypeChecker = struct {
                             );
                         } else if (for_mod_spans.modifier_with_trailing_space_span) |rem_sp| {
                             try self.emitDiagnosticWithSingleFix(
-                                .e0410_try_outside_fallible_fn,
+                                .e0459_invalid_error_capture_or_for_own,
                                 for_mod_spans.modifier_span orelse rem_sp,
                                 msg,
                                 "sequence is infallible; remove `own?`",
@@ -34703,7 +34769,7 @@ pub const TypeChecker = struct {
                             );
                         } else {
                             try self.emitDiagnosticSimple(
-                                .e0410_try_outside_fallible_fn,
+                                .e0459_invalid_error_capture_or_for_own,
                                 self.getAstNodeSpan(iter_id),
                                 msg,
                                 "infallible sequence cannot use `in own?`",
@@ -34820,34 +34886,36 @@ pub const TypeChecker = struct {
                                                 is_pre_wrapped_elem = true;
 
                                                 if (ref_mode == 4) {
-                                                    var it_buf: [80]u8 = undefined;
-                                                    var ret_buf: [80]u8 = undefined;
-                                                    const it_str = self.pool.formatType(unwrapped_iter, self.sym_table, &it_buf);
-                                                    const ret_str = self.pool.formatType(next_sig.ret_ty, self.sym_table, &ret_buf);
-                                                    var msg_buf: [240]u8 = undefined;
-                                                    const msg = std.fmt.bufPrint(
-                                                        &msg_buf,
-                                                        "`in own?` cannot be used on infallible iterator `{s}` whose " ++
-                                                            "`next(&mut self)` returns `{s}`; use `in own` instead",
-                                                        .{ it_str, ret_str },
-                                                    ) catch "`in own?` cannot be used on infallible iterator; use `in own`";
-                                                    if (for_mod_spans.modifier_span) |mod_sp| {
-                                                        try self.emitDiagnosticWithSingleFix(
-                                                            .e0410_try_outside_fallible_fn,
-                                                            mod_sp,
-                                                            msg,
-                                                            "iterator is infallible; replace `own?` with `own`",
-                                                            "replace `own?` with `own`",
-                                                            mod_sp,
-                                                            "own",
-                                                        );
-                                                    } else {
-                                                        try self.emitDiagnosticSimple(
-                                                            .e0410_try_outside_fallible_fn,
-                                                            self.getAstNodeSpan(iter_id),
-                                                            msg,
-                                                            "replace `in own?` with `in own`",
-                                                        );
+                                                    if (!is_borrowed_or_slice_iter) {
+                                                        var it_buf: [80]u8 = undefined;
+                                                        var ret_buf: [80]u8 = undefined;
+                                                        const it_str = self.pool.formatType(unwrapped_iter, self.sym_table, &it_buf);
+                                                        const ret_str = self.pool.formatType(next_sig.ret_ty, self.sym_table, &ret_buf);
+                                                        var msg_buf: [240]u8 = undefined;
+                                                        const msg = std.fmt.bufPrint(
+                                                            &msg_buf,
+                                                            "`in own?` cannot be used on infallible iterator `{s}` whose " ++
+                                                                "`next(&mut self)` returns `{s}`; use `in own` instead",
+                                                            .{ it_str, ret_str },
+                                                        ) catch "`in own?` cannot be used on infallible iterator; use `in own`";
+                                                        if (for_mod_spans.modifier_span) |mod_sp| {
+                                                            try self.emitDiagnosticWithSingleFix(
+                                                                .e0459_invalid_error_capture_or_for_own,
+                                                                mod_sp,
+                                                                msg,
+                                                                "iterator is infallible; replace `own?` with `own`",
+                                                                "replace `own?` with `own`",
+                                                                mod_sp,
+                                                                "own",
+                                                            );
+                                                        } else {
+                                                            try self.emitDiagnosticSimple(
+                                                                .e0459_invalid_error_capture_or_for_own,
+                                                                self.getAstNodeSpan(iter_id),
+                                                                msg,
+                                                                "replace `in own?` with `in own`",
+                                                            );
+                                                        }
                                                     }
                                                 } else if (ref_mode <= 2 and !is_comptime_for and
                                                     hasLinearObligation(self.pool, self.sym_table, unwrapped_iter))
@@ -34902,7 +34970,7 @@ pub const TypeChecker = struct {
                             (std.mem.eql(u8, owner_sym.name_text, "Vec") or
                                 std.mem.eql(u8, owner_sym.name_text, "SmallVec"));
                         if ((ref_mode != 3 and ref_mode != 4) or is_std_owned_slice_col) {
-                            if (ref_mode == 4 and is_std_owned_slice_col) {
+                            if (ref_mode == 4 and is_std_owned_slice_col and !is_borrowed_or_slice_iter) {
                                 var it_buf: [80]u8 = undefined;
                                 const it_str = self.pool.formatType(unwrapped_iter, self.sym_table, &it_buf);
                                 var msg_buf: [224]u8 = undefined;
@@ -34913,7 +34981,7 @@ pub const TypeChecker = struct {
                                 ) catch "`in own?` cannot be used on infallible collection; use `in own`";
                                 if (for_mod_spans.modifier_span) |mod_sp| {
                                     try self.emitDiagnosticWithSingleFix(
-                                        .e0410_try_outside_fallible_fn,
+                                        .e0459_invalid_error_capture_or_for_own,
                                         mod_sp,
                                         msg,
                                         "replace `own?` with `own`",
@@ -34923,7 +34991,7 @@ pub const TypeChecker = struct {
                                     );
                                 } else {
                                     try self.emitDiagnosticSimple(
-                                        .e0410_try_outside_fallible_fn,
+                                        .e0459_invalid_error_capture_or_for_own,
                                         self.getAstNodeSpan(iter_id),
                                         msg,
                                         "replace `in own?` with `in own`",
@@ -35009,7 +35077,7 @@ pub const TypeChecker = struct {
                     break :blk self.materializeUntypedType(unwrapped_iter);
                 },
                 else => blk_other: {
-                    if (ref_mode == 4 and !iter_ty.isError()) {
+                    if (ref_mode == 4 and !iter_ty.isError() and !is_borrowed_or_slice_iter) {
                         var it_buf: [80]u8 = undefined;
                         const it_str = self.pool.formatType(
                             self.materializeUntypedType(iter_ty),
@@ -35024,7 +35092,7 @@ pub const TypeChecker = struct {
                         ) catch "`in own?` requires a fallible iterator returning `Item?!E`";
                         if (for_mod_spans.modifier_with_trailing_space_span) |rem_sp| {
                             try self.emitDiagnosticWithSingleFix(
-                                .e0410_try_outside_fallible_fn,
+                                .e0459_invalid_error_capture_or_for_own,
                                 for_mod_spans.modifier_span orelse rem_sp,
                                 msg,
                                 "range or value is infallible; remove `own?`",
@@ -35034,7 +35102,7 @@ pub const TypeChecker = struct {
                             );
                         } else {
                             try self.emitDiagnosticSimple(
-                                .e0410_try_outside_fallible_fn,
+                                .e0459_invalid_error_capture_or_for_own,
                                 self.getAstNodeSpan(iter_id),
                                 msg,
                                 "infallible range or value cannot use `in own?`",
@@ -35044,13 +35112,37 @@ pub const TypeChecker = struct {
                     break :blk_other self.materializeUntypedType(unwrapped_iter);
                 },
             };
-            if (is_pre_wrapped_elem and (ref_mode == 3 or ref_mode == 4 or is_fallible_next_iter) and !unwrapped_iter.isError()) {
+            if (is_pre_wrapped_elem and !is_borrowed_or_slice_iter and
+                (ref_mode == 3 or ref_mode == 4 or is_fallible_next_iter) and !unwrapped_iter.isError())
+            {
                 const close_sym = try self.resolveScopedCloseFinalizer(unwrapped_iter, true);
                 if (!close_sym.isNone()) {
                     self.sym_table.markTargetScopeSymbolUsed(self.current_scope, close_sym);
                     try self.for_close_finalizers.put(self.allocator, stmt_id.asInt(), close_sym);
+                } else if (self.pool.getFlags(unwrapped_iter).has_type_vars) {
+                    const exp_iter_bound = self.resolveTypeVarExplicitBound(unwrapped_iter);
+                    const scoped_iter_tr = if (exp_iter_bound) |b_ty|
+                        self.findScopedTraitInBound(b_ty, 0)
+                    else
+                        SymbolIndex.none;
+                    if (!scoped_iter_tr.isNone()) {
+                        self.sym_table.markImportedTraitUsed(self.current_scope, scoped_iter_tr);
+                        const tr_scope = self.sym_table.getSymbol(scoped_iter_tr).target_scope;
+                        if (!tr_scope.isNone()) {
+                            if (self.interner.lookup("close_scoped")) |cs_id| {
+                                const proto_idx = self.sym_table.lookupInScopeDirect(
+                                    tr_scope,
+                                    cs_id,
+                                    NamespaceMask.VALUE_ONLY,
+                                );
+                                if (!proto_idx.isNone()) {
+                                    self.sym_table.markTargetScopeSymbolUsed(self.current_scope, proto_idx);
+                                    try self.for_close_finalizers.put(self.allocator, stmt_id.asInt(), proto_idx);
+                                }
+                            }
+                        }
+                    }
                 } else if ((ref_mode == 3 or ref_mode == 4) and
-                    !self.pool.getFlags(unwrapped_iter).has_type_vars and
                     hasLinearObligation(self.pool, self.sym_table, unwrapped_iter))
                 {
                     var it_buf: [80]u8 = undefined;
@@ -41387,9 +41479,8 @@ pub const TypeChecker = struct {
                     self.diagnostic_sink,
                 );
                 if (taken_then_ty == .never_ty or self.hasAstNodeDiverged(then_id)) {
-                    if (else_id.isNone()) {
-                        self.did_last_stmt_diverge_via_comptime_branch = true;
-                    } else {
+                    self.did_last_stmt_diverge_via_comptime_branch = true;
+                    if (!else_id.isNone()) {
                         self.markAstNodeDiverged(if_node_id);
                     }
                 }
@@ -41407,6 +41498,7 @@ pub const TypeChecker = struct {
             else
                 try self.checkBlock(else_id, expected_ty, false);
             if (taken_else_ty == .never_ty or self.hasAstNodeDiverged(else_id)) {
+                self.did_last_stmt_diverge_via_comptime_branch = true;
                 self.markAstNodeDiverged(if_node_id);
             }
             const mat_else = if (taken_else_ty == .never_ty)
@@ -43731,6 +43823,271 @@ pub const TypeChecker = struct {
         return true;
     }
 
+    /// Returns `true` when `raw_sym_idx` resolves to standalone `.std_core` `core/mem.drop[T](value: own T)` (or its `use` alias).
+    fn isStdCoreMemDropFn(self: *const TypeChecker, raw_sym_idx: SymbolIndex) bool {
+        const unwrapped_idx = self.unwrapAliasSymbolIdx(raw_sym_idx);
+        if (unwrapped_idx.isNone() or unwrapped_idx.asInt() >= self.sym_table.symbols.items.len) return false;
+        const drop_sym = self.sym_table.getSymbol(unwrapped_idx).*;
+        if (drop_sym.kind != .fn_sym or !std.mem.eql(u8, drop_sym.name_text, "drop")) return false;
+        if (!self.sym_table.isStdCoreOrBuiltinSymbol(unwrapped_idx)) return false;
+        if (!drop_sym.scope_id.isNone() and drop_sym.scope_id.asInt() < self.sym_table.scope_arena.countScopes()) {
+            const sc_kind = self.sym_table.scope_arena.getScope(drop_sym.scope_id).kind;
+            if (sc_kind != .module_scope and sc_kind != .global_prelude) return false;
+        }
+        if (!drop_sym.type_id.isError()) {
+            if (self.pool.getFnSignatureView(drop_sym.type_id)) |sig| {
+                if (sig.paramCount() != 1 or sig.getParamMode(0) != .sink_mode) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Emits `E0304` and returns `true` when uninstantiated `core/mem.drop` is reified as a first-class function value.
+    fn rejectBareMemDropReification(self: *TypeChecker, sym_idx: SymbolIndex, span: Span) !bool {
+        if (!self.isStdCoreMemDropFn(sym_idx)) return false;
+        try self.emitDiagnosticSimple(
+            .e0304_resource_or_memory_leak,
+            span,
+            "cannot reify uninstantiated `mem.drop` without a concrete non-`@linear` type argument `[T]`",
+            "`mem.drop` only accepts `Copy` or `AutoDrop` values",
+        );
+        return true;
+    }
+
+    /// Resolves the explicit constraint `TypeId` on an in-scope generic type parameter `tp_ty` (`null` when unconstrained).
+    fn resolveTypeVarExplicitBound(self: *const TypeChecker, tp_ty: TypeId) ?TypeId {
+        if (tp_ty.isError()) return null;
+        const node = self.pool.getNode(tp_ty);
+        if (node.tag == .bind_once_group_var or node.tag == .bind_many_any_var) {
+            return TypeId.fromInt(node.lhs);
+        }
+        if (node.tag != .type_param) return null;
+
+        const tp_name = SymbolId.fromInt(node.rhs);
+        if (!tp_name.isNone()) {
+            switch (self.sym_table.lookupLexical(self.current_scope, tp_name, NamespaceMask.TYPE_ONLY)) {
+                .found => |tp_sym_idx| {
+                    const tp_sym = self.sym_table.getSymbol(tp_sym_idx).*;
+                    if (tp_sym.kind == .type_param_sym) {
+                        if (tp_sym.sym_extra_flags.has_explicit_bound) {
+                            const sym_tp_node = self.pool.getNode(
+                                if (!tp_sym.type_id.isError()) tp_sym.type_id else tp_ty,
+                            );
+                            return TypeId.fromInt(sym_tp_node.lhs);
+                        }
+                        if (!self.current_checking_sym.isNone()) {
+                            if (self.method_predicates.get(self.current_checking_sym.asInt())) |preds| {
+                                for (preds.items) |pred| {
+                                    if (!pred.is_equality and !pred.is_self_subject and
+                                        pred.subject_tp_name == tp_name and pred.assoc_name.isNone())
+                                    {
+                                        return pred.bound_ty;
+                                    }
+                                }
+                            }
+                        }
+                        return null;
+                    }
+                },
+                else => {},
+            }
+        }
+        return if (node.lhs != TypeId.group_copy.toU32()) TypeId.fromInt(node.lhs) else null;
+    }
+
+    /// Returns `true` if explicit bound `raw_bound_ty` statically proves every satisfying type is non-`@linear`.
+    fn isBoundProvingNonLinear(self: *const TypeChecker, raw_bound_ty: TypeId, depth: u32) bool {
+        if (depth >= 16 or raw_bound_ty.isError()) return false;
+        const bound_ty = self.pool.unwrapUnderlyingType(raw_bound_ty);
+        if (isGroupImplyingCopy(self.pool, self.sym_table, bound_ty, 0) or
+            isGroupImplyingTrivialDrop(self.pool, self.sym_table, bound_ty, 0))
+        {
+            return true;
+        }
+        const b_node = self.pool.getNode(bound_ty);
+        switch (b_node.tag) {
+            .trait_ty => {
+                const tr_idx = SymbolIndex.fromInt(b_node.rhs);
+                if (tr_idx.isNone() or tr_idx.asInt() >= self.sym_table.symbols.items.len) return false;
+                const tr_name = self.sym_table.getSymbol(tr_idx).name_text;
+                if (std.mem.eql(u8, tr_name, "AutoDrop") or
+                    std.mem.eql(u8, tr_name, "Copy") or
+                    std.mem.eql(u8, tr_name, "TrivialDrop") or
+                    std.mem.eql(u8, tr_name, "Clone"))
+                {
+                    return true;
+                }
+                if (self.sym_table.trait_super_bounds.get(tr_idx.asInt())) |super_ty| {
+                    if (self.isBoundProvingNonLinear(super_ty, depth + 1)) return true;
+                }
+                return false;
+            },
+            .tilde_approx => return self.isBoundProvingNonLinear(TypeId.fromInt(b_node.lhs), depth + 1),
+            .user_group => {
+                const ug_view = self.pool.getUserGroupView(bound_ty) orelse return false;
+                if (ug_view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL or b_node.rhs == INTERSECT_GROUP_SENTINEL) {
+                    if (ug_view.prim_mask != 0) return true;
+                    for (ug_view.exact_members) |raw_mem| {
+                        if (self.isBoundProvingNonLinear(TypeId.fromInt(raw_mem), depth + 1)) return true;
+                    }
+                    return false;
+                }
+                const has_any = ug_view.prim_mask != 0 or ug_view.tilde_prim_mask != 0 or
+                    ug_view.exact_members.len > 0 or ug_view.tilde_members.len > 0;
+                if (!has_any) return false;
+                for (ug_view.exact_members) |raw_mem| {
+                    const mem_ty = TypeId.fromInt(raw_mem);
+                    if (!self.isBoundProvingNonLinear(mem_ty, depth + 1) and
+                        (self.pool.getFlags(mem_ty).has_type_vars or
+                            hasLinearObligation(self.pool, self.sym_table, mem_ty)))
+                    {
+                        return false;
+                    }
+                }
+                for (ug_view.tilde_members) |raw_mem| {
+                    const mem_ty = TypeId.fromInt(raw_mem);
+                    if (!self.isBoundProvingNonLinear(mem_ty, depth + 1) and
+                        (self.pool.getFlags(mem_ty).has_type_vars or
+                            hasLinearObligation(self.pool, self.sym_table, mem_ty)))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            else => return !b_node.flags.has_type_vars and !hasLinearObligation(self.pool, self.sym_table, bound_ty),
+        }
+    }
+
+    /// Returns `true` iff `raw_ty` is statically proven free of any `@linear` obligation (including generic parameters).
+    fn isTypeProvenNonLinearForMemDrop(self: *const TypeChecker, raw_ty: TypeId, depth: u32) bool {
+        if (depth >= 16) return false;
+        if (raw_ty.isError()) return true;
+        const ty = self.pool.unwrapUnderlyingType(raw_ty);
+        if (ty.isError() or ty == .never_ty) return true;
+        if (!self.pool.getFlags(ty).has_type_vars) {
+            return !hasLinearObligation(self.pool, self.sym_table, ty);
+        }
+        if (hasLinearObligation(self.pool, self.sym_table, ty)) return false;
+
+        const node = self.pool.getNode(ty);
+        return switch (node.tag) {
+            .ref_ty, .mut_ref_ty, .raw_ptr_ty, .fn_ty, .slice_ty, .soa_slice_ty, .bit_field_ty => true,
+            .refined_ty => if (self.pool.getRefinementBounds(ty)) |bounds|
+                self.isTypeProvenNonLinearForMemDrop(bounds.base_ty, depth + 1)
+            else
+                self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(node.rhs), depth + 1),
+            .distinct_ty, .tilde_approx, .array_ty, .soa_array_ty, .soa_vec_ty, .optional_ty => {
+                return self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(node.lhs), depth + 1);
+            },
+            .result_ty => self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(node.lhs), depth + 1) and
+                self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(node.rhs), depth + 1),
+            .tuple_ty => blk_tup: {
+                for (self.pool.getTupleElements(ty)) |raw_elem| {
+                    if (!self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(raw_elem), depth + 1)) {
+                        break :blk_tup false;
+                    }
+                }
+                break :blk_tup true;
+            },
+            .struct_ty, .enum_ty, .union_ty => blk_nom: {
+                for (self.pool.getGenericTypeArgs(ty)) |raw_arg| {
+                    if (!self.isTypeProvenNonLinearForMemDrop(TypeId.fromInt(raw_arg), depth + 1)) {
+                        break :blk_nom false;
+                    }
+                }
+                break :blk_nom true;
+            },
+            .type_param, .bind_once_group_var, .bind_many_any_var => blk_tp: {
+                const exp_bound = self.resolveTypeVarExplicitBound(ty) orelse break :blk_tp false;
+                break :blk_tp self.isBoundProvingNonLinear(exp_bound, depth + 1);
+            },
+            else => false,
+        };
+    }
+
+    /// Returns the `Scoped` trait `SymbolIndex` if explicit bound `raw_bound_ty` implies `Scoped` (`.none` otherwise).
+    fn findScopedTraitInBound(self: *const TypeChecker, raw_bound_ty: TypeId, depth: u32) SymbolIndex {
+        if (depth >= 16 or raw_bound_ty.isError()) return .none;
+        const bound_ty = self.pool.unwrapUnderlyingType(raw_bound_ty);
+        const b_node = self.pool.getNode(bound_ty);
+        switch (b_node.tag) {
+            .trait_ty => {
+                const tr_idx = SymbolIndex.fromInt(b_node.rhs);
+                if (tr_idx.isNone() or tr_idx.asInt() >= self.sym_table.symbols.items.len) return .none;
+                const tr_sym = self.sym_table.getSymbol(tr_idx).*;
+                if (std.mem.eql(u8, tr_sym.name_text, "Scoped")) {
+                    return tr_idx;
+                }
+                if (self.sym_table.trait_super_bounds.get(tr_idx.asInt())) |super_ty| {
+                    return self.findScopedTraitInBound(super_ty, depth + 1);
+                }
+                return .none;
+            },
+            .user_group => {
+                const ug_view = self.pool.getUserGroupView(bound_ty) orelse return .none;
+                if (ug_view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL or b_node.rhs == INTERSECT_GROUP_SENTINEL) {
+                    for (ug_view.exact_members) |raw_mem| {
+                        const found = self.findScopedTraitInBound(TypeId.fromInt(raw_mem), depth + 1);
+                        if (!found.isNone()) return found;
+                    }
+                    return .none;
+                }
+                if (ug_view.prim_mask != 0 or ug_view.tilde_prim_mask != 0 or
+                    ug_view.tilde_members.len > 0 or ug_view.exact_members.len == 0)
+                {
+                    return .none;
+                }
+                var first_found: SymbolIndex = .none;
+                for (ug_view.exact_members) |raw_mem| {
+                    const found = self.findScopedTraitInBound(TypeId.fromInt(raw_mem), depth + 1);
+                    if (found.isNone()) return .none;
+                    if (first_found.isNone()) first_found = found;
+                }
+                return first_found;
+            },
+            else => return .none,
+        }
+    }
+
+    /// Returns `true` if explicit bound `raw_bound_ty` implies `AutoDrop`.
+    fn isBoundImplyingAutoDrop(self: *const TypeChecker, raw_bound_ty: TypeId, depth: u32) bool {
+        if (depth >= 16 or raw_bound_ty.isError()) return false;
+        const bound_ty = self.pool.unwrapUnderlyingType(raw_bound_ty);
+        const b_node = self.pool.getNode(bound_ty);
+        return switch (b_node.tag) {
+            .trait_ty => blk_tr: {
+                const tr_idx = SymbolIndex.fromInt(b_node.rhs);
+                if (tr_idx.isNone() or tr_idx.asInt() >= self.sym_table.symbols.items.len) break :blk_tr false;
+                if (std.mem.eql(u8, self.sym_table.getSymbol(tr_idx).name_text, "AutoDrop")) break :blk_tr true;
+                if (self.sym_table.trait_super_bounds.get(tr_idx.asInt())) |super_ty| {
+                    break :blk_tr self.isBoundImplyingAutoDrop(super_ty, depth + 1);
+                }
+                break :blk_tr false;
+            },
+            .user_group => blk_ug: {
+                const ug_view = self.pool.getUserGroupView(bound_ty) orelse break :blk_ug false;
+                if (ug_view.tilde_prim_mask == INTERSECT_GROUP_SENTINEL or b_node.rhs == INTERSECT_GROUP_SENTINEL) {
+                    if (ug_view.prim_mask != 0) break :blk_ug false;
+                    for (ug_view.exact_members) |raw_mem| {
+                        if (self.isBoundImplyingAutoDrop(TypeId.fromInt(raw_mem), depth + 1)) break :blk_ug true;
+                    }
+                    break :blk_ug false;
+                }
+                if (ug_view.prim_mask != 0 or ug_view.tilde_prim_mask != 0 or
+                    ug_view.tilde_members.len > 0 or ug_view.exact_members.len == 0)
+                {
+                    break :blk_ug false;
+                }
+                for (ug_view.exact_members) |raw_mem| {
+                    if (!self.isBoundImplyingAutoDrop(TypeId.fromInt(raw_mem), depth + 1)) break :blk_ug false;
+                }
+                break :blk_ug true;
+            },
+            else => false,
+        };
+    }
+
     /// Returns `true` when `member_sym` is a same-name `@constructor` or tuple-struct constructor on `owner_name`.
     fn isSameNameNominalConstructorMember(
         self: *const TypeChecker,
@@ -44094,6 +44451,7 @@ pub const TypeChecker = struct {
                     if (expr_id != self.suppress_ident_deprecated_node) {
                         if (sym.kind == .fn_sym) {
                             if (try self.rejectUninitBackingCtorReification(target_idx, span)) return .err_ty;
+                            if (try self.rejectBareMemDropReification(target_idx, span)) return .err_ty;
                             self.sym_table.getSymbolMut(target_idx).layout_inline_flags.is_fn_value_reified = true;
                         }
                         const is_in_compound = self.isAstNodeInsideCompoundExpr(expr_id);
@@ -44217,6 +44575,7 @@ pub const TypeChecker = struct {
                 const sym = self.sym_table.getSymbol(target_idx).*;
                 if (sym.kind == .fn_sym and expr_id != self.suppress_ident_deprecated_node) {
                     if (try self.rejectUninitBackingCtorReification(target_idx, last_span)) return .err_ty;
+                    if (try self.rejectBareMemDropReification(target_idx, last_span)) return .err_ty;
                     self.sym_table.getSymbolMut(target_idx).layout_inline_flags.is_fn_value_reified = true;
                 }
                 if (sym.kind == .fn_sym and sym.type_id.isError()) {
@@ -48570,7 +48929,7 @@ pub const TypeChecker = struct {
                                 }
                             }
 
-                            if (!val_ty.isError() and val_ty != .never_ty and !self.pool.getFlags(val_ty).has_type_vars) {
+                            if (!val_ty.isError() and val_ty != .never_ty) {
                                 const finalizer_sym = try self.resolveScopedCloseFinalizer(val_ty, false);
                                 if (!finalizer_sym.isNone()) {
                                     self.sym_table.markTargetScopeSymbolUsed(self.current_scope, finalizer_sym);
@@ -48580,57 +48939,105 @@ pub const TypeChecker = struct {
                                         finalizer_sym,
                                     );
                                 } else {
-                                    const is_linear_val = hasLinearObligation(self.pool, self.sym_table, val_ty);
-                                    const is_autodrop_val = !is_linear_val and
-                                        !self.isCopyType(val_ty) and
-                                        !isTrivialDropType(self.pool, self.sym_table, val_ty);
-                                    if (!is_autodrop_val) {
-                                        var ty_buf: [96]u8 = undefined;
-                                        const ty_str = self.pool.formatType(val_ty, self.sym_table, &ty_buf);
-                                        var msg_buf: [224]u8 = undefined;
-                                        const msg = std.fmt.bufPrint(
-                                            &msg_buf,
-                                            "type `{s}` cannot be managed by `with` because it does not implement `Scoped` (or `AutoDrop`)",
-                                            .{ty_str},
-                                        ) catch "type cannot be managed by `with` because it does not implement `Scoped`";
-                                        const err_span = if (!val_id.isNone())
-                                            self.getAstSubtreeSpan(val_id)
-                                        else if (!tok.isNone())
-                                            self.token_buffer.getTokenSpan(self.file_id, tok)
-                                        else
-                                            self.getAstNodeSpan(expr_id);
-                                        if (is_linear_val and self.diagnostic_sink != null) {
-                                            const sink = self.diagnostic_sink.?;
-                                            const arena_alloc = sink.arena.asAllocator();
-                                            const labels = try arena_alloc.alloc(LabeledSpan, 1);
-                                            labels[0] = .{
-                                                .span = err_span,
-                                                .label = "does not implement `Scoped`",
-                                                .style = .primary,
-                                            };
-                                            var help_buf: [200]u8 = undefined;
-                                            const help_txt = std.fmt.bufPrint(
-                                                &help_buf,
-                                                "help: implement `Scoped` (`fn close_scoped(own self)`) or finalize `{s}` explicitly with `defer`",
+                                    const unwrapped_val = self.pool.unwrapUnderlyingType(val_ty);
+                                    const has_val_vars = self.pool.getFlags(unwrapped_val).has_type_vars;
+                                    const exp_tp_bound = if (has_val_vars)
+                                        self.resolveTypeVarExplicitBound(unwrapped_val)
+                                    else
+                                        null;
+                                    const scoped_bound_tr = if (exp_tp_bound) |b_ty|
+                                        self.findScopedTraitInBound(b_ty, 0)
+                                    else
+                                        SymbolIndex.none;
+                                    if (!scoped_bound_tr.isNone()) {
+                                        self.sym_table.markImportedTraitUsed(self.current_scope, scoped_bound_tr);
+                                        const tr_scope = self.sym_table.getSymbol(scoped_bound_tr).target_scope;
+                                        if (!tr_scope.isNone()) {
+                                            if (self.interner.lookup("close_scoped")) |cs_id| {
+                                                const proto_idx = self.sym_table.lookupInScopeDirect(
+                                                    tr_scope,
+                                                    cs_id,
+                                                    NamespaceMask.VALUE_ONLY,
+                                                );
+                                                if (!proto_idx.isNone()) {
+                                                    self.sym_table.markTargetScopeSymbolUsed(self.current_scope, proto_idx);
+                                                    try self.with_clause_finalizers.put(
+                                                        self.allocator,
+                                                        BodySemanticSideTables.packWithClauseKey(expr_id.asInt(), @intCast(i)),
+                                                        proto_idx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        const is_linear_val = hasLinearObligation(self.pool, self.sym_table, val_ty);
+                                        const is_autodrop_val = if (has_val_vars) blk_gen_ad: {
+                                            if (is_linear_val) break :blk_gen_ad false;
+                                            const val_tag = self.pool.getTag(unwrapped_val);
+                                            if (val_tag == .type_param or val_tag == .bind_once_group_var or
+                                                val_tag == .bind_many_any_var)
+                                            {
+                                                break :blk_gen_ad if (exp_tp_bound) |b_ty|
+                                                    self.isBoundImplyingAutoDrop(b_ty, 0)
+                                                else
+                                                    false;
+                                            }
+                                            break :blk_gen_ad !self.isCopyType(val_ty) and
+                                                !isTrivialDropType(self.pool, self.sym_table, val_ty) and
+                                                self.isTypeProvenNonLinearForMemDrop(val_ty, 0);
+                                        } else (!is_linear_val and
+                                            !self.isCopyType(val_ty) and
+                                            !isTrivialDropType(self.pool, self.sym_table, val_ty));
+                                        if (!is_autodrop_val) {
+                                            var ty_buf: [96]u8 = undefined;
+                                            const ty_str = self.pool.formatType(val_ty, self.sym_table, &ty_buf);
+                                            var msg_buf: [224]u8 = undefined;
+                                            const msg = std.fmt.bufPrint(
+                                                &msg_buf,
+                                                "type `{s}` cannot be managed by `with` because it does not implement `Scoped` (or `AutoDrop`)",
                                                 .{ty_str},
-                                            ) catch "help: implement `Scoped` (`fn close_scoped(own self)`) or finalize explicitly with `defer`";
-                                            const notes = try arena_alloc.alloc([]const u8, 1);
-                                            notes[0] = try arena_alloc.dupe(u8, help_txt);
-                                            _ = try sink.emit(.{
-                                                .code = .e0402_unsatisfied_trait_bound,
-                                                .severity = .err,
-                                                .primary_span = err_span,
-                                                .message = try arena_alloc.dupe(u8, msg),
-                                                .labels = labels,
-                                                .notes = notes,
-                                            });
-                                        } else {
-                                            try self.emitDiagnosticSimple(
-                                                .e0402_unsatisfied_trait_bound,
-                                                err_span,
-                                                msg,
-                                                "implement `Scoped` (`fn close_scoped(own self)`) to manage this resource with `with`",
-                                            );
+                                            ) catch "type cannot be managed by `with` because it does not implement `Scoped`";
+                                            const err_span = if (!val_id.isNone())
+                                                self.getAstSubtreeSpan(val_id)
+                                            else if (!tok.isNone())
+                                                self.token_buffer.getTokenSpan(self.file_id, tok)
+                                            else
+                                                self.getAstNodeSpan(expr_id);
+                                            if (is_linear_val and self.diagnostic_sink != null) {
+                                                const sink = self.diagnostic_sink.?;
+                                                const arena_alloc = sink.arena.asAllocator();
+                                                const labels = try arena_alloc.alloc(LabeledSpan, 1);
+                                                labels[0] = .{
+                                                    .span = err_span,
+                                                    .label = "does not implement `Scoped`",
+                                                    .style = .primary,
+                                                };
+                                                var help_buf: [200]u8 = undefined;
+                                                const help_txt = std.fmt.bufPrint(
+                                                    &help_buf,
+                                                    "help: implement `Scoped` (`fn close_scoped(own self)`) " ++
+                                                        "or finalize `{s}` explicitly with `defer`",
+                                                    .{ty_str},
+                                                ) catch "help: implement `Scoped` (`fn close_scoped(own self)`) " ++
+                                                    "or finalize explicitly with `defer`";
+                                                const notes = try arena_alloc.alloc([]const u8, 1);
+                                                notes[0] = try arena_alloc.dupe(u8, help_txt);
+                                                _ = try sink.emit(.{
+                                                    .code = .e0402_unsatisfied_trait_bound,
+                                                    .severity = .err,
+                                                    .primary_span = err_span,
+                                                    .message = try arena_alloc.dupe(u8, msg),
+                                                    .labels = labels,
+                                                    .notes = notes,
+                                                });
+                                            } else {
+                                                try self.emitDiagnosticSimple(
+                                                    .e0402_unsatisfied_trait_bound,
+                                                    err_span,
+                                                    msg,
+                                                    "implement `Scoped` (`fn close_scoped(own self)`) to manage this resource with `with`",
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -49366,6 +49773,7 @@ pub const TypeChecker = struct {
                         const sym = self.sym_table.getSymbol(target_idx).*;
                         if (sym.kind == .fn_sym and expr_id != self.suppress_ident_deprecated_node) {
                             if (try self.rejectUninitBackingCtorReification(target_idx, member_span)) return .err_ty;
+                            if (try self.rejectBareMemDropReification(target_idx, member_span)) return .err_ty;
                             self.sym_table.getSymbolMut(target_idx).layout_inline_flags.is_fn_value_reified = true;
                         }
                         if (sym.kind == .fn_sym and sym.type_id.isError()) {
@@ -51096,6 +51504,7 @@ pub const TypeChecker = struct {
                     }
                     try idx_type_args.appendSlice(self.allocator, explicit_type_args);
                     const member_span = self.token_buffer.getTokenSpan(self.file_id, member_tok);
+                    var is_idx_value_recv = false;
                     const m_ret_ty = try self.synthOrCheckMethodCallExprInner(
                         expr_id,
                         ast_node,
@@ -51108,7 +51517,12 @@ pub const TypeChecker = struct {
                         .err_ty,
                         self.expected_carrier_ok_hint,
                         has_call_walrus,
+                        &is_idx_value_recv,
                     );
+                    if (!self.hasAstNodeDiverged(expr_id)) {
+                        try self.coalesceDivergedCallArgTailW0401(expr_id, args);
+                    }
+                    try self.checkDeferredValueMethodReceiverW0401(expr_id, recv_id, args, is_idx_value_recv);
                     _ = self.recordNodeType(callee_id, m_ret_ty);
                     return m_ret_ty;
                 }
@@ -53613,6 +54027,14 @@ pub const TypeChecker = struct {
                 return self.recordNodeType(callee_id, .unit_ty);
             },
             .drop_in_place => {
+                if (self.unsafe_depth == 0) {
+                    try self.emitDiagnosticSimple(
+                        .e0324_package_capability_violation,
+                        self.getAstNodeSpan(call_id),
+                        "`@drop_in_place` requires an `unsafe` block or `unsafe fn`",
+                        "in-place destructor invoked outside `unsafe` context",
+                    );
+                }
                 if (type_arg_nodes.len > 1 or val_args.len != 1) {
                     try self.emitDiagnosticSimple(
                         .e0401_type_mismatch,
@@ -53626,14 +54048,6 @@ pub const TypeChecker = struct {
                 const ptr_ty = try self.synthExpr(val_args[0]);
                 if (!ptr_ty.isError()) {
                     const p_node = self.pool.getNode(self.pool.unwrapUnderlyingType(ptr_ty));
-                    if (p_node.tag == .raw_ptr_ty and self.unsafe_depth == 0 and self.pure_comptime_depth == 0) {
-                        try self.emitDiagnosticSimple(
-                            .e0324_package_capability_violation,
-                            self.getAstNodeSpan(call_id),
-                            "`@drop_in_place` on a raw pointer requires an `unsafe` block or `unsafe fn`",
-                            "raw pointer drop outside `unsafe` context",
-                        );
-                    }
                     const is_mut_dst = p_node.tag == .mut_ref_ty or
                         (p_node.tag == .raw_ptr_ty and p_node.rhs != 0);
                     if (!is_mut_dst and !self.pool.getFlags(ptr_ty).has_type_vars) {
@@ -55271,6 +55685,7 @@ pub const TypeChecker = struct {
         self.current_scope = mcall_walrus_scope;
         defer self.current_scope = saved_mcall_scope;
 
+        var is_value_recv_mcall = false;
         const mcall_result_ty = try self.synthOrCheckMethodCallExprInner(
             expr_id,
             ast_node,
@@ -55283,14 +55698,50 @@ pub const TypeChecker = struct {
             expected_ty,
             incoming_ok_hint,
             has_mcall_walrus,
+            &is_value_recv_mcall,
         );
         if (!self.hasAstNodeDiverged(expr_id)) {
             try self.coalesceDivergedCallArgTailW0401(expr_id, args);
         }
+        try self.checkDeferredValueMethodReceiverW0401(expr_id, recv_id, args, is_value_recv_mcall);
         if (has_mcall_walrus) {
             try self.checkScopeUnusedAndMutBindings(mcall_walrus_scope);
         }
         return mcall_result_ty;
+    }
+
+    /// Checks `DR-02` deferred method-receiver reachability when explicit `args` evaluate before `recv_id` (`W0401`).
+    fn checkDeferredValueMethodReceiverW0401(
+        self: *TypeChecker,
+        expr_id: NodeIndex,
+        recv_id: NodeIndex,
+        args: []const NodeIndex,
+        is_value_recv_mcall: bool,
+    ) !void {
+        if (!is_value_recv_mcall or args.len == 0 or self.exprContainsConstructWalrus(recv_id, 0)) return;
+        var first_div_arg_sp: ?Span = null;
+        for (args) |arg_id| {
+            if (arg_id.isNone() or arg_id.asInt() >= self.ast_arena.countNodes()) continue;
+            const uw_id = self.unwrapCallArgExpr(arg_id);
+            if (self.hasAstNodeDiverged(uw_id) or self.hasAstNodeDiverged(arg_id)) {
+                first_div_arg_sp = self.computeFullAstSubtreeSpan(arg_id);
+                break;
+            }
+        }
+        if (first_div_arg_sp) |div_arg_sp| {
+            self.markAstNodeDiverged(expr_id);
+            if (!recv_id.isNone() and recv_id.asInt() < self.ast_arena.countNodes() and
+                self.ast_arena.getNode(recv_id).tag != .expr_hole)
+            {
+                try self.emitUnreachableCodeW0401(
+                    self.computeFullAstSubtreeSpan(recv_id),
+                    div_arg_sp,
+                    false,
+                );
+            }
+        } else if (!recv_id.isNone() and self.hasAstNodeDiverged(recv_id)) {
+            self.markAstNodeDiverged(expr_id);
+        }
     }
 
     /// Scans `args` in source order; if an argument diverged, marks `call_id` diverged and emits 1 coalesced `W0401` on trailing args.
@@ -55446,6 +55897,7 @@ pub const TypeChecker = struct {
         expected_ty: TypeId,
         incoming_ok_hint: TypeId,
         has_mcall_walrus: bool,
+        out_is_value_recv: ?*bool,
     ) !TypeId {
         _ = member_tok;
 
@@ -56261,14 +56713,16 @@ pub const TypeChecker = struct {
             .value_expr => {},
         }
 
+        if (out_is_value_recv) |flag_ptr| flag_ptr.* = true;
+        const does_recv_eval_first = (args.len == 0) or self.exprContainsConstructWalrus(recv_id, 0);
         const saved_recv_walrus = self.is_dominating_walrus_pos;
         self.is_dominating_walrus_pos = has_mcall_walrus;
         const recv_ty = blk_mcall_recv: {
             defer self.is_dominating_walrus_pos = saved_recv_walrus;
             break :blk_mcall_recv try self.synthExpr(recv_id);
         };
-        const did_recv_diverge = self.hasAstNodeDiverged(recv_id);
-        if (did_recv_diverge) {
+        const did_recv_diverge_first = does_recv_eval_first and self.hasAstNodeDiverged(recv_id);
+        if (did_recv_diverge_first) {
             self.markAstNodeDiverged(expr_id);
             var first_dead_arg: ?Span = null;
             var last_dead_arg: ?Span = null;
@@ -56289,7 +56743,7 @@ pub const TypeChecker = struct {
             }
             self.in_unreachable_code_depth += 1;
         }
-        defer if (did_recv_diverge) {
+        defer if (did_recv_diverge_first) {
             self.in_unreachable_code_depth -= 1;
         };
         if (recv_ty.isError()) {
@@ -59369,8 +59823,29 @@ pub const TypeChecker = struct {
         var wrapper_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer wrapper_nodes.deinit(self.allocator);
         var has_mapping_error = false;
+        const is_reified_generic_fn_val = !is_incomplete_call and
+            optional_self_recv == null and
+            args.len == 0 and
+            explicit_type_args.len > 0 and
+            !callee_sym_idx.isNone() and blk_reify_fn: {
+            const unwrapped_fn_idx = self.unwrapAliasSymbolIdx(callee_sym_idx);
+            if (unwrapped_fn_idx.isNone() or unwrapped_fn_idx.asInt() >= self.sym_table.symbols.items.len) {
+                break :blk_reify_fn false;
+            }
+            const unwrapped_fn_sym = self.sym_table.getSymbol(unwrapped_fn_idx).*;
+            break :blk_reify_fn unwrapped_fn_sym.kind == .fn_sym and
+                !unwrapped_fn_sym.extra_flags.is_constructor and
+                !unwrapped_fn_sym.sym_extra_flags.is_tuple_struct_ctor and
+                !self.hasCallParensOrViewBlockOnAstNode(call_id);
+        };
+        if (is_reified_generic_fn_val) {
+            const unwrapped_fn_idx = self.unwrapAliasSymbolIdx(callee_sym_idx);
+            self.sym_table.getSymbolMut(unwrapped_fn_idx).layout_inline_flags.is_fn_value_reified = true;
+        }
 
-        if (!has_any_named_arg and !has_any_default_param and !has_any_kw_only_param and !sig.is_variadic) {
+        if (is_reified_generic_fn_val) {
+            // Reified generic function value (`let f = fn_item[T];`): skip value-argument arity mapping.
+        } else if (!has_any_named_arg and !has_any_default_param and !has_any_kw_only_param and !sig.is_variadic) {
             if (args.len != total_params and !(is_incomplete_call and args.len < total_params)) {
                 try self.checkDeprecatedCallSite(
                     call_id,
@@ -60136,42 +60611,57 @@ pub const TypeChecker = struct {
             }
         }
 
-        // Reject `@linear` resources passed to `core/mem.drop` / `cx/mem.drop` (`SW-042`, `E0304`),
+        // Reject `@linear` or unconstrained generic resources passed to / instantiated on `core/mem.drop` (`SW-042`, `E0304`),
+        // validate compile-time-known `MemoryOrder` arguments on `.std_core` `Atomic*` methods (`E0448`),
         // and reject instantiated `.let_mode` non-`Copy` parameters produced by unbounded generic substitution (`E0421`):
+        var did_reject_mem_drop = false;
         if (!is_incomplete_call and !callee_sym_idx.isNone()) {
             const final_sig = self.pool.getFnSignatureView(fn_ty).?;
             const unwrapped_callee_sym = self.unwrapAliasSymbolIdx(callee_sym_idx);
-            if (!unwrapped_callee_sym.isNone() and final_sig.paramCount() == 1 and
-                final_sig.getParamMode(0) == .sink_mode)
+            if (!unwrapped_callee_sym.isNone() and self.isStdCoreMemDropFn(unwrapped_callee_sym) and
+                final_sig.paramCount() == 1)
             {
-                const drop_sym = self.sym_table.getSymbol(unwrapped_callee_sym).*;
-                if (drop_sym.kind == .fn_sym and std.mem.eql(u8, drop_sym.name_text, "drop") and
-                    self.sym_table.isStdCoreOrBuiltinSymbol(unwrapped_callee_sym))
-                {
-                    const drop_arg_ty = try subst.apply(self.pool, final_sig.getParamType(0));
-                    if (!drop_arg_ty.isError() and !self.pool.getFlags(drop_arg_ty).has_type_vars and
-                        hasLinearObligation(self.pool, self.sym_table, drop_arg_ty))
-                    {
-                        const drop_span = if (args.len > 0)
-                            self.getAstSubtreeSpan(args[0])
-                        else
-                            self.getAstNodeSpan(call_id);
-                        var d_buf: [96]u8 = undefined;
-                        const d_str = self.pool.formatType(drop_arg_ty, self.sym_table, &d_buf);
-                        var d_msg_buf: [224]u8 = undefined;
-                        const d_msg = std.fmt.bufPrint(
+                const drop_arg_ty = try subst.apply(self.pool, final_sig.getParamType(0));
+                if (!drop_arg_ty.isError() and !self.isTypeProvenNonLinearForMemDrop(drop_arg_ty, 0)) {
+                    did_reject_mem_drop = true;
+                    const drop_span = if (args.len > 0)
+                        self.getAstSubtreeSpan(args[0])
+                    else if (explicit_type_args.len > 0)
+                        self.getAstSubtreeSpan(explicit_type_args[0])
+                    else
+                        self.getAstNodeSpan(call_id);
+                    var d_buf: [96]u8 = undefined;
+                    const d_str = self.pool.formatType(drop_arg_ty, self.sym_table, &d_buf);
+                    var d_msg_buf: [240]u8 = undefined;
+                    const is_concrete_linear = !self.pool.getFlags(drop_arg_ty).has_type_vars and
+                        hasLinearObligation(self.pool, self.sym_table, drop_arg_ty);
+                    const d_msg = if (is_concrete_linear)
+                        (std.fmt.bufPrint(
                             &d_msg_buf,
                             "cannot pass `@linear` resource of type `{s}` to `mem.drop`; consume or close it explicitly",
                             .{d_str},
-                        ) catch "cannot pass `@linear` resource to `mem.drop`; consume or close it explicitly";
-                        try self.emitDiagnosticSimple(
-                            .e0304_resource_or_memory_leak,
-                            drop_span,
-                            d_msg,
-                            "`mem.drop` only accepts `Copy` or `AutoDrop` values",
-                        );
-                    }
+                        ) catch "cannot pass `@linear` resource to `mem.drop`; consume or close it explicitly")
+                    else
+                        (std.fmt.bufPrint(
+                            &d_msg_buf,
+                            "cannot instantiate `mem.drop` with potentially `@linear` type `{s}`; add a `Copy` or `AutoDrop` bound",
+                            .{d_str},
+                        ) catch "cannot instantiate `mem.drop` with unconstrained generic type");
+                    try self.emitDiagnosticSimple(
+                        .e0304_resource_or_memory_leak,
+                        drop_span,
+                        d_msg,
+                        "`mem.drop` only accepts types statically proven non-`@linear` (`Copy` or `AutoDrop`)",
+                    );
                 }
+            }
+            if (!is_reified_generic_fn_val and !unwrapped_callee_sym.isNone()) {
+                try self.validateStdAtomicMethodMemoryOrderArgs(
+                    unwrapped_callee_sym,
+                    param_offset,
+                    param_specs,
+                    mapped_slots.items,
+                );
             }
             const is_generic_fn_callee = !final_sig.is_c_abi and !unwrapped_callee_sym.isNone() and blk_ex: {
                 const c_sym = self.sym_table.getSymbol(unwrapped_callee_sym).*;
@@ -60696,6 +61186,11 @@ pub const TypeChecker = struct {
             }
         }
 
+        if (is_reified_generic_fn_val) {
+            if (did_reject_mem_drop) return .err_ty;
+            return subst.apply(self.pool, fn_ty);
+        }
+
         const final_sig = self.pool.getFnSignatureView(fn_ty).?;
         const is_final_async = final_sig.is_async;
         const raw_inst_ret_ty = try subst.apply(self.pool, final_sig.ret_ty);
@@ -60726,6 +61221,145 @@ pub const TypeChecker = struct {
             return self.pool.internFuture(inst_ret_ty, producer_id);
         }
         return inst_ret_ty;
+    }
+
+    /// Classification of `.std_core` `Atomic*` ordering-constrained methods (`ADR-26F`, `E0448`).
+    const AtomicMethodOrderCheckKind = enum(u8) {
+        /// `Atomic*.load(&self, *, order: Ordering = .SeqCst)`.
+        load,
+        /// `Atomic*.store(&self, val: T, /, *, order: Ordering = .SeqCst)`.
+        store,
+        /// `Atomic*.compare_exchange[_weak](&self, cur: T, next: T, /, *, success: Ordering, failure: Ordering, …)`.
+        compare_exchange,
+    };
+
+    /// Static $O(1)$ lookup table mapping `Atomic*` method names to `AtomicMethodOrderCheckKind`.
+    const ATOMIC_METHOD_ORDER_CHECK_MAP = std.StaticStringMap(AtomicMethodOrderCheckKind).initComptime(.{
+        .{ "compare_exchange", .compare_exchange },
+        .{ "compare_exchange_weak", .compare_exchange },
+        .{ "load", .load },
+        .{ "store", .store },
+    });
+
+    /// Extracts a compile-time-known `MemoryOrderKind` from `raw_arg_id` (`null` for runtime bindings/expressions).
+    fn extractCompileTimeMemoryOrder(self: *TypeChecker, raw_arg_id: NodeIndex) !?MemoryOrderKind {
+        var arg_id = self.unwrapCallArgExpr(raw_arg_id);
+        var unwrap_depth: u8 = 0;
+        while (!arg_id.isNone() and arg_id.asInt() < self.ast_arena.countNodes() and unwrap_depth < 8) : (unwrap_depth += 1) {
+            const node = self.ast_arena.getNode(arg_id);
+            if (node.tag == .tuple_lit) {
+                const elems = self.getNodeExtraSlice(arg_id, false);
+                if (elems.len == 1 and !hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.token_buffer,
+                    self.ast_arena.getCstOrigin(arg_id),
+                )) {
+                    arg_id = NodeIndex.fromInt(elems[0]);
+                    continue;
+                }
+            }
+            break;
+        }
+        if (arg_id.isNone() or arg_id.asInt() >= self.ast_arena.countNodes()) return null;
+
+        const arg_node = self.ast_arena.getNode(arg_id);
+        if (arg_node.tag == .contextual_variant) {
+            const var_tok = if (arg_node.lhs.tag == .token)
+                TokenIndex.fromInt(arg_node.lhs.payload)
+            else
+                arg_node.main_token;
+            const var_name = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, var_tok);
+            return classifyMemoryOrderVariantName(var_name);
+        }
+
+        const sym_idx = if (arg_id.asInt() < self.node_symbols.len)
+            self.unwrapAliasSymbolIdx(self.node_symbols[arg_id.asInt()])
+        else
+            SymbolIndex.none;
+        if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) {
+            const sym = self.sym_table.getSymbol(sym_idx).*;
+            if (sym.kind == .enum_variant_sym) {
+                return classifyMemoryOrderVariantName(sym.name_text);
+            }
+            if (sym.kind == .const_sym) {
+                if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
+                    if (disc_val >= 0 and disc_val <= 4) {
+                        return @fromBackingInt(@intCast(@as(u8, @intCast(disc_val))));
+                    }
+                }
+            }
+            return null;
+        }
+
+        if (arg_node.tag == .unary_expr and !arg_node.main_token.isNone() and
+            self.token_buffer.getToken(arg_node.main_token).kind == .kw_comptime)
+        {
+            if (try self.evalConstIntExpr(arg_id, false)) |disc_val| {
+                if (disc_val >= 0 and disc_val <= 4) {
+                    return @fromBackingInt(@intCast(@as(u8, @intCast(disc_val))));
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Rejects compile-time-known invalid `MemoryOrder` arguments on `.std_core` `Atomic*` methods (`E0448`).
+    fn validateStdAtomicMethodMemoryOrderArgs(
+        self: *TypeChecker,
+        unwrapped_callee_sym: SymbolIndex,
+        param_offset: usize,
+        param_specs: []const symbol_resolver.FnParamSpec,
+        mapped_slots: []const CallArgSlot,
+    ) !void {
+        if (mapped_slots.len == 0 or unwrapped_callee_sym.asInt() >= self.sym_table.symbols.items.len) return;
+        const fn_sym = self.sym_table.getSymbol(unwrapped_callee_sym).*;
+        if (fn_sym.kind != .fn_sym or !self.sym_table.isStdCoreOrBuiltinSymbol(unwrapped_callee_sym)) return;
+        const check_kind = ATOMIC_METHOD_ORDER_CHECK_MAP.get(fn_sym.name_text) orelse return;
+
+        const owner_idx = self.sym_table.resolveScopeOwnerSymbol(fn_sym.scope_id) orelse return;
+        const owner_sym = self.sym_table.getSymbol(owner_idx).*;
+        if (owner_sym.kind != .struct_sym or !std.mem.startsWith(u8, owner_sym.name_text, "Atomic")) return;
+
+        const target_param_name: []const u8 = switch (check_kind) {
+            .load, .store => "order",
+            .compare_exchange => "failure",
+        };
+        const fallback_abs_idx: usize = switch (check_kind) {
+            .load => 1,
+            .store => 2,
+            .compare_exchange => 4,
+        };
+
+        for (mapped_slots) |slot| {
+            const abs_param_idx: usize = param_offset + @as(usize, slot.param_index);
+            const is_target_slot = if (abs_param_idx < param_specs.len and param_specs[abs_param_idx].name_text.len > 0)
+                std.mem.eql(u8, param_specs[abs_param_idx].name_text, target_param_name)
+            else
+                (abs_param_idx == fallback_abs_idx);
+            if (!is_target_slot) continue;
+
+            const ord = (try self.extractCompileTimeMemoryOrder(slot.arg_ast_node)) orelse continue;
+            const is_invalid = switch (check_kind) {
+                .load, .compare_exchange => (ord == .release or ord == .acq_rel),
+                .store => (ord == .acquire or ord == .acq_rel),
+            };
+            if (!is_invalid) continue;
+
+            const err_msg: []const u8 = switch (check_kind) {
+                .load => "atomic `load` cannot use `.Release` or `.AcqRel` ordering (`ADR-26F`); " ++
+                    "use `.Relaxed`, `.Acquire`, or `.SeqCst`",
+                .store => "atomic `store` cannot use `.Acquire` or `.AcqRel` ordering (`ADR-26F`); " ++
+                    "use `.Relaxed`, `.Release`, or `.SeqCst`",
+                .compare_exchange => "atomic `compare_exchange` failure ordering cannot be `.Release` or `.AcqRel` " ++
+                    "(`ADR-26F`); use `.Relaxed`, `.Acquire`, or `.SeqCst`",
+            };
+            try self.emitDiagnosticSimple(
+                .e0448_invalid_memory_order,
+                self.getAstSubtreeSpan(slot.arg_ast_node),
+                err_msg,
+                "invalid `MemoryOrder` for this atomic operation",
+            );
+        }
     }
 
     /// Enforces `ADR-22B` `E0420`: passing a named variable/place of `~Copy` type to an `own T` parameter requires `own`.
@@ -61347,9 +61981,8 @@ pub const TypeChecker = struct {
                             _ = self.recordNodeType(cfg_else_id, active_ty);
                         }
                         if (active_ty == .never_ty or self.hasAstNodeDiverged(cfg_then_id)) {
-                            if (cfg_else_id.isNone()) {
-                                self.did_last_stmt_diverge_via_comptime_branch = true;
-                            } else {
+                            self.did_last_stmt_diverge_via_comptime_branch = true;
+                            if (!cfg_else_id.isNone()) {
                                 self.markAstNodeDiverged(expr_id);
                             }
                         }
@@ -61372,6 +62005,7 @@ pub const TypeChecker = struct {
                         } else try self.checkBlock(cfg_else_id, expected_ty, false);
                         _ = self.recordNodeType(cfg_then_id, active_else_ty);
                         if (active_else_ty == .never_ty or self.hasAstNodeDiverged(cfg_else_id)) {
+                            self.did_last_stmt_diverge_via_comptime_branch = true;
                             self.markAstNodeDiverged(expr_id);
                         }
                         const mat_else = if (active_else_ty == .never_ty)
@@ -62091,7 +62725,7 @@ pub const TypeChecker = struct {
         const node = self.pool.getNode(ty);
         return switch (node.tag) {
             .distinct_ty => self.isTypeUninhabitedBounded(TypeId.fromInt(node.lhs), depth + 1),
-            .refined_ty => if (self.pool.getRefinementBounds(ty)) |b| (b.min_val > b.max_val) else false,
+            .refined_ty => if (self.pool.getRefinementBounds(ty)) |bounds| (bounds.min_val > bounds.max_val) else false,
             .optional_ty => false,
             .result_ty => self.isTypeUninhabitedBounded(TypeId.fromInt(node.lhs), depth + 1) and
                 self.isTypeUninhabitedBounded(TypeId.fromInt(node.rhs), depth + 1),
@@ -63198,12 +63832,12 @@ pub const TypeChecker = struct {
         try cuts.append(arena, query_iv.min_val);
         for (rows) |row| {
             if (row.len == 0 or row[0] != .int_range) continue;
-            const r = row[0].int_range;
-            if (r.min_val > query_iv.min_val and r.min_val <= query_iv.max_val) {
-                try cuts.append(arena, r.min_val);
+            const range = row[0].int_range;
+            if (range.min_val > query_iv.min_val and range.min_val <= query_iv.max_val) {
+                try cuts.append(arena, range.min_val);
             }
-            if (r.max_val >= query_iv.min_val and r.max_val < query_iv.max_val) {
-                try cuts.append(arena, r.max_val + 1);
+            if (range.max_val >= query_iv.min_val and range.max_val < query_iv.max_val) {
+                try cuts.append(arena, range.max_val + 1);
             }
         }
         std.mem.sort(i128, cuts.items, {}, std.sort.asc(i128));
@@ -63948,15 +64582,15 @@ pub const TypeChecker = struct {
             var shown: usize = 0;
             var omitted = false;
             for (v_spec.field_names, 0..) |f_name, idx| {
-                const w = if (idx < arg_witnesses.len) arg_witnesses[idx] else "_";
-                if (std.mem.eql(u8, w, "_") and v_spec.field_names.len > 1) {
+                const witness = if (idx < arg_witnesses.len) arg_witnesses[idx] else "_";
+                if (std.mem.eql(u8, witness, "_") and v_spec.field_names.len > 1) {
                     omitted = true;
                     continue;
                 }
                 if (shown > 0) try buf.appendSlice(arena, ", ");
                 try buf.appendSlice(arena, f_name);
                 try buf.appendSlice(arena, ": ");
-                try buf.appendSlice(arena, w);
+                try buf.appendSlice(arena, witness);
                 shown += 1;
             }
             if (shown == 0) {
@@ -63997,8 +64631,8 @@ pub const TypeChecker = struct {
         sub_witnesses: []const []const u8,
     ) ![]const u8 {
         var all_wc = true;
-        for (sub_witnesses) |w| {
-            if (!std.mem.eql(u8, w, "_")) {
+        for (sub_witnesses) |witness| {
+            if (!std.mem.eql(u8, witness, "_")) {
                 all_wc = false;
                 break;
             }
@@ -64009,9 +64643,9 @@ pub const TypeChecker = struct {
             .tuple_ty => {
                 var buf: std.ArrayListUnmanaged(u8) = .empty;
                 try buf.append(arena, '(');
-                for (sub_witnesses, 0..) |w, i| {
+                for (sub_witnesses, 0..) |witness, i| {
                     if (i > 0) try buf.appendSlice(arena, ", ");
-                    try buf.appendSlice(arena, w);
+                    try buf.appendSlice(arena, witness);
                 }
                 if (sub_witnesses.len == 1) try buf.append(arena, ',');
                 try buf.append(arena, ')');
@@ -64020,9 +64654,9 @@ pub const TypeChecker = struct {
             .array_ty, .soa_array_ty => {
                 var buf: std.ArrayListUnmanaged(u8) = .empty;
                 try buf.append(arena, '[');
-                for (sub_witnesses, 0..) |w, i| {
+                for (sub_witnesses, 0..) |witness, i| {
                     if (i > 0) try buf.appendSlice(arena, ", ");
-                    try buf.appendSlice(arena, w);
+                    try buf.appendSlice(arena, witness);
                 }
                 try buf.append(arena, ']');
                 return buf.items;
@@ -64036,9 +64670,9 @@ pub const TypeChecker = struct {
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     try buf.appendSlice(arena, nom_sym.name_text);
                     try buf.append(arena, '(');
-                    for (sub_witnesses, 0..) |w, i| {
+                    for (sub_witnesses, 0..) |witness, i| {
                         if (i > 0) try buf.appendSlice(arena, ", ");
-                        try buf.appendSlice(arena, w);
+                        try buf.appendSlice(arena, witness);
                     }
                     try buf.append(arena, ')');
                     return buf.items;
@@ -64054,16 +64688,16 @@ pub const TypeChecker = struct {
                     if (self.isSymbolCfgDisabled(m_idx)) continue;
                     const m_sym = self.sym_table.getSymbol(m_idx).*;
                     if (m_sym.kind != .field_sym) continue;
-                    const w = if (f_ord < sub_witnesses.len) sub_witnesses[f_ord] else "_";
+                    const witness = if (f_ord < sub_witnesses.len) sub_witnesses[f_ord] else "_";
                     f_ord += 1;
-                    if (std.mem.eql(u8, w, "_")) {
+                    if (std.mem.eql(u8, witness, "_")) {
                         omitted = true;
                         continue;
                     }
                     if (shown > 0) try buf.appendSlice(arena, ", ");
                     try buf.appendSlice(arena, m_sym.name_text);
                     try buf.appendSlice(arena, ": ");
-                    try buf.appendSlice(arena, w);
+                    try buf.appendSlice(arena, witness);
                     shown += 1;
                 }
                 if (omitted) {
@@ -67156,10 +67790,11 @@ pub const TypeChecker = struct {
         var steps: u32 = 0;
         while (!cur.isNone() and steps < 128) : (steps += 1) {
             const scope_rec = self.sym_table.scope_arena.getScope(cur);
-            if (scope_rec.kind == .fn_scope and !scope_rec.owner_def_id.isNone()) {
-                for (self.sym_table.symbols.items) |sym| {
-                    if (sym.kind == .fn_sym and sym.def_id == scope_rec.owner_def_id) {
-                        return std.mem.startsWith(u8, sym.name_text, "is_nan");
+            if (scope_rec.kind == .fn_scope) {
+                if (self.sym_table.resolveScopeOwnerSymbol(cur)) |owner_idx| {
+                    const owner_sym = self.sym_table.getSymbol(owner_idx).*;
+                    if (owner_sym.kind == .fn_sym) {
+                        return std.mem.startsWith(u8, owner_sym.name_text, "is_nan");
                     }
                 }
                 break;

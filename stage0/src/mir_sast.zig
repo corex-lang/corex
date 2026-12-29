@@ -23172,6 +23172,11 @@ fn isUnmutatedCallableLocal(
                 const unwrapped = pool.unwrapUnderlyingType(inst.type_id);
                 if (unwrapped.isError() or pool.getNode(unwrapped).tag != .ref_ty) return false;
             }
+        } else if (inst.op == .intrinsic_op and
+            @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) == .place_replace and
+            inst.operands.lhs < body.places.items.len)
+        {
+            if (body.places.items[inst.operands.lhs].base == base_local) return false;
         }
     }
     for (body.calls.items) |call_site| {
@@ -23214,16 +23219,22 @@ fn classifyStdAllocatorVtableFieldCall(
         const pl_rec = body.places.items[inst.operands.lhs];
         if (pl_rec.base >= body.locals.items.len) return null;
         if (pl_rec.proj_len == 0) {
+            if (body.locals.items[pl_rec.base].flags().is_arg or
+                !isUnmutatedCallableLocal(body, pool, pl_rec.base, 1))
+            {
+                return null;
+            }
             var single_rhs: ?u32 = null;
             var store_hits: u32 = 0;
             for (0..body.insts.len) |scan_i| {
                 const scan_inst = body.getInst(MirValueId.fromInt(@intCast(scan_i)));
                 if (scan_inst.op == .place_store and scan_inst.operands.lhs < body.places.items.len) {
                     const st_pl = body.places.items[scan_inst.operands.lhs];
-                    if (st_pl.base == pl_rec.base and st_pl.proj_len == 0) {
+                    if (st_pl.base == pl_rec.base) {
+                        if (st_pl.proj_len != 0) return null;
                         single_rhs = scan_inst.operands.rhs;
                         store_hits += 1;
-                        if (store_hits > 1) break;
+                        if (store_hits > 1) return null;
                     }
                 }
             }
@@ -27613,6 +27624,38 @@ fn buildShortestWorkspaceCapWitness(
     return try note_buf.toOwnedSlice(allocator);
 }
 
+/// Returns `true` when every enclosing inline `mod` around `sym` up to its file module root has `.public` visibility.
+fn isEnclosingInlineModuleChainPublic(
+    sym_table: *const SymbolTable,
+    sym: SymbolRecord,
+) bool {
+    if (sym.scope_id.isNone() or sym.scope_id.asInt() >= sym_table.scope_arena.scopes.len) return true;
+    var walk_mod = sym_table.scope_arena.scopes.get(sym.scope_id.asInt()).enclosing_module;
+    var mod_hops: u8 = 0;
+    while (!walk_mod.isNone() and
+        walk_mod.asInt() < sym_table.scope_arena.scopes.len and
+        mod_hops < 16) : (mod_hops += 1)
+    {
+        const parent_mod = sym_table.scope_arena.findImmediateParentModule(walk_mod);
+        if (parent_mod.isNone()) break;
+        const walk_rec = sym_table.scope_arena.scopes.get(walk_mod.asInt());
+        if (walk_rec.file_id != sym.decl_span.file_id) break;
+        if (!walk_rec.owner_symbol.isNone() and walk_rec.owner_symbol.asInt() < sym_table.symbols.items.len) {
+            if (sym_table.getSymbol(walk_rec.owner_symbol).visibility != .public) return false;
+        } else {
+            for (sym_table.getScopeMembers(parent_mod)) |pm_idx| {
+                const pm_sym = sym_table.getSymbol(pm_idx).*;
+                if (pm_sym.kind == .module_sym and !pm_sym.flags.is_imported and pm_sym.target_scope == walk_mod) {
+                    if (pm_sym.visibility != .public) return false;
+                    break;
+                }
+            }
+        }
+        walk_mod = parent_mod;
+    }
+    return true;
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 
 /// Returns `true` when `sym` is externally callable across package boundaries (`pub` item, or `Drop` /
@@ -27622,7 +27665,18 @@ pub fn isSymbolExternallyCallableSurface(
     sym_idx: SymbolIndex,
     sym: SymbolRecord,
 ) bool {
-    if (sym.visibility == .public) return true;
+    if (!isEnclosingInlineModuleChainPublic(sym_table, sym)) return false;
+    if (sym.visibility == .public) {
+        if (!sym.scope_id.isNone() and sym.scope_id.asInt() < sym_table.scope_arena.scopes.len) {
+            const sc_rec = sym_table.scope_arena.scopes.get(sym.scope_id.asInt());
+            if (sc_rec.kind == .nominal_type_scope) {
+                if (sym_table.resolveScopeOwnerSymbol(sym.scope_id)) |owner_idx| {
+                    return sym_table.getSymbol(owner_idx).visibility == .public;
+                }
+            }
+        }
+        return true;
+    }
     if (sym.kind != .fn_sym) return false;
 
     const is_drop_method = std.mem.eql(u8, sym.name_text, "drop");

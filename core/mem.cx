@@ -106,9 +106,12 @@ pub fn align_up_usize(byte_offset: usize, alignment: usize, /): usize {
 /| Transfers ownership of `value` and runs its destructor immediately before returning.
 /|
 /| : value: Owned `Copy` or `AutoDrop` value to dispose of at this point in scope.
+@std_cap_boundary(clears: [unsafe_op])
 pub fn drop[T](value: own T, /) {
     var slot: T = own value;
-    @drop_in_place(&mut slot);
+    unsafe {
+        @drop_in_place(&mut slot);
+    }
     @forget(own slot);
 }
 

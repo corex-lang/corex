@@ -8,7 +8,7 @@ This document is the canonical engineering roadmap and architectural Single Sour
 
 ## 1. Architectural Overview & Research Decision Gates (`RDG`)
 
-To guarantee that no compiler or standard library subsystem prematurely hardcodes algorithms or syntax choices that belong to `Deep research`, the repository is architected around strict **representation boundaries**, **33 Compiler Research Decision Gates (`RDG-01`–`RDG-33`)**, and **9 Standard Library Research Specifications (`STD-01`–`STD-09`)**. Compiler gates map 1-to-1 to [docs/research/PROMPTS.md](docs/research/PROMPTS.md) (`docs/research/DR-XX.md`), while standard library modules map to [docs/research/stdlib/PROMPTS.md](docs/research/stdlib/PROMPTS.md) (`docs/research/stdlib/STD-XX.md`).
+To guarantee that no compiler or standard library subsystem prematurely hardcodes algorithms or syntax choices that belong to `Deep research`, the repository is architected around strict **representation boundaries**, **34 Compiler Research Decision Gates (`RDG-01`–`RDG-34`)**, and **9 Standard Library Research Specifications (`STD-01`–`STD-09`)**. Compiler gates map 1-to-1 to [docs/research/PROMPTS.md](docs/research/PROMPTS.md) (`docs/research/DR-XX.md`), while standard library modules map to [docs/research/stdlib/PROMPTS.md](docs/research/stdlib/PROMPTS.md) (`docs/research/stdlib/STD-XX.md`).
 
 ```mermaid
 flowchart TD
@@ -61,6 +61,7 @@ flowchart TD
 | **`RDG-31`** | [`docs/research/DR-31.md`](docs/research/DR-31.md) | Phase 11.4a–b / Ph. 12–13 | Modal casts (`as`/`as%`/`as\|`/`as?`), `&`/`\|` bounds, `@soa`, `bit_field` `Int[W]`, tuple newtypes & `&`/`&mut` `subscript` |
 | **`RDG-32`** | [`docs/research/DR-32.md`](docs/research/DR-32.md) | Phase 11.4a / Phases 12–13 | Symmetric `^label` jumps, `x := Pat` sub-bindings, `Pat where c =>` guards, `[..&mid]` & `\|>`/`let…else` pruning |
 | **`RDG-33`** | [`docs/research/DR-33.md`](docs/research/DR-33.md) | Phase 11.4c / Phases 12–13 | Spaced `& .` dual module+symbol `use` (`use ./fs & .FsError;`) & universal `arity >= 2` `{…}` brace law (`W0202`) |
+| **`RDG-34`** | [`docs/research/DR-34.md`](docs/research/DR-34.md) | Phase 11.4h / Phases 12–13 | Keyword call/`@attr` args (`=` vs. `:`), call-site punning & first-principles fixed-array `[T; N]` syntax audit |
 
 ---
 
@@ -423,7 +424,7 @@ To maintain maximum rigor and bounded session complexity prior to `Phase 12.1a`,
 
 ### Phase 12: Modular Self-Hosting Compiler Rewrite (`compiler/**/*.cx`) & 3-Stage Fixed-Point Bootstrap (`Phase 12.1a`–`12.7d`)
 
--   **Prerequisite Gate:** All prior phases (`Phase 0`–`Phase 11.4h`, including local IDE support in `Phase 10.5`, surface locks in `Phase 10.6`, `Phase 11.1b`, and `Phase 11.4a`–`11.4h`, the warning-only style linter in `Phase 11.1c`, and `0` open items in `.agents/SYNTAX_WISHLIST.md` & `.agents/ISSUE_TRACKER.md`), `RDG-01`–`RDG-15`, `RDG-17`, `RDG-18`, `RDG-20`–`RDG-33`, `STD-01`–`STD-04`, `STD-08`, `STD-09`, and all seven `Pre-v0.0.1` seams (`195 LOC` per [`docs/research/DR-20.md`](docs/research/DR-20.md)) complete.
+-   **Prerequisite Gate:** All prior phases (`Phase 0`–`Phase 11.4h`, including local IDE support in `Phase 10.5`, surface locks in `Phase 10.6`, `Phase 11.1b`, and `Phase 11.4a`–`11.4h`, the warning-only style linter in `Phase 11.1c`, and `0` open items in `.agents/SYNTAX_WISHLIST.md` & `.agents/ISSUE_TRACKER.md`), `RDG-01`–`RDG-15`, `RDG-17`, `RDG-18`, `RDG-20`–`RDG-34`, `STD-01`–`STD-04`, `STD-08`, `STD-09`, and all seven `Pre-v0.0.1` seams (`195 LOC` per [`docs/research/DR-20.md`](docs/research/DR-20.md)) complete.
 -   **Zero-Breakage Side-by-Side Rewrite & Modular Decomposition Strategy (`29` Balanced Sub-Phases):**
     -   Throughout `Phase 12.1a`–`12.6d`, the verified Stage-0 Zig compiler (`stage0/` → `build/stage0/corex`) remains **100% intact on `main`** side-by-side with the new self-hosted `compiler/**/*.cx` tree, so an in-progress `.cx` compiler change can never break the host toolchain.
     -   To uphold maximum architectural quality and zero rushed shortcuts across `~460K` production LOC (`~490K` total LOC) of Stage-0 compiler/tooling logic (`~295K–330K` projected `.cx` production LOC), `Phase 12` executes across **`29` tightly scoped, independently differential-gated sub-phases** (`~5,000`–`14,000` projected `.cx` LOC each), decomposing Stage-0's large files (`type_system.zig` `65K`, `hir.zig` `37K`, `lsp_server.zig` `32K`, `mir_sast.zig` `30K`, `codegen_llvm.zig` `29K`, `query_db.zig` `25K`, `parser.zig` `23K`, `mir_vm.zig` `21K`) into focused `1,000`–`3,500`-LOC `compiler/<subsystem>/*.cx` modules (`1 File = 1 Module` per `DR-30`, maximizing `CompilerDb` `.cxi` Early-Cutoff caching).

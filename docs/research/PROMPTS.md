@@ -1,6 +1,6 @@
-# Upfront `Deep Research` Prompts (`DR-01`–`DR-33`)
+# Upfront `Deep Research` Prompts (`DR-01`–`DR-34`)
 
-This catalog contains the 33 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-33` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-09` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
+This catalog contains the 34 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-34` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-09` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
 
 ---
 
@@ -41,6 +41,7 @@ This catalog contains the 33 self-contained, copy-pasteable compiler `Deep resea
 | **`DR-31`** | **`RDG-31`** | `docs/research/DR-31.md` | Wave 9E | `PLAN.md`, `AGENTS.md`, `DR-{03,04,10,22,24,26,29}.md`                               | Phase 11.4a–b (Pre-12)   | Modal Casts (`as`/`as%`/`as\|`/`as?`), `&` Bounds, `@soa`, `bit_field` `Int[W]` & FFI    |
 | **`DR-32`** | **`RDG-32`** | `docs/research/DR-32.md` | Wave 9E | `PLAN.md`, `AGENTS.md`, `DR-{03,07,21,22,24,26,29}.md`                               | Phase 11.4a (Pre-Ph. 12) | Symmetric `^label` Jumps, `:=` Sub-Patterns, `where` Guards & `\|>`/`let…else` Pruning   |
 | **`DR-33`** | **`RDG-33`** | `docs/research/DR-33.md` | Wave 9F | `PLAN.md`, `AGENTS.md`, `DR-{24–26,30,31}.md`, `STD-09.md`                           | Phase 11.4c (Pre-Ph. 12) | Dual Module + Symbol `use` Connector (`&{…}` / `, .` / 2-Line) & `{…}` Brace Law         |
+| **`DR-34`** | **`RDG-34`** | `docs/research/DR-34.md` | Wave 9G | `PLAN.md`, `AGENTS.md`, `DR-{22,24,26,29,31–33}.md`, `STD-08.md`                     | Phase 11.4h (Pre-Ph. 12) | Keyword Call/`@attr` Args (`=` vs. `:`), Call-Site Punning & Fixed-Array `[T; N]` Audit  |
 
 ---
 
@@ -798,3 +799,59 @@ Output your entire completed specification report wrapped inside **one single ou
 ## `DR-33` (Plugs into `RDG-33` → `docs/research/DR-33.md`): Dual Module + Symbol `use` Micro-Grammar (`as fs.{…}` Replacement) & Canonical Single-Symbol `{…}` Delimiter Law
 
 > Resolved in [DR-33.md](DR-33.md) (`ADR-33A`–`33B` dual module+symbol `use` & exception-free single-symbol brace normalization – `0` `TokenKind` delta [`123 / 128`, `5` spare bits `123..127` in `TokenSet128`], `0` `RuleMask64` delta [`64 / 64`], and `0` pre-`v0.0.1` `UR-*` rules; **`ADR-33A` spaced intersection-and-projection dual connector** `[Vis] use <ModuleSpec> [as <IDENT>] & .<SymbolTree>;` [`use ./fs & .FsError;`, `pub use ./col & .{Deque, Map, Set, SlotMap, Vec};`, `use cx/fs as vfs & .BufReader as Reader;`, retiring `as fs.{…}` via 1-pass `E0253` fix and recovering `&{…}` / `& {…}` via `E0252`]; **`ADR-33B` Regime 1 universal `arity >= 2` `{…}` brace law** unwrapping 1-item `.{Sym}` → `.Sym` and `Type.{Variant}` → `Type.Variant` [plus stripping identity `use ./fs as fs;`] across 5-step comment-preserving `corex fmt`, 1-pass `W0202` `RuleId 13` auto-fixes, and `W0404` 2-to-1 pruning [`-69.2%` `{}` glyphs, `32%` vs. `96%` rainbow-braced lines]; and quiet `punctuation.*.import.corex` scoping on `./`, `../`, `/`, `.`, and `&` in `vscode-ext-corex` & `corex lsp`).
+
+---
+
+## `DR-34` (Plugs into `RDG-34` → `docs/research/DR-34.md`): Keyword Call & `@attribute` Arguments (`=` vs. `:`), Call-Site Argument Punning & First-Principles Fixed-Size Array Syntax (`[T; N]` vs. Alternatives)
+
+`````markdown
+# Deep Research Request (DR-34): Empirical & Compiler-Engineering Investigation of Keyword Argument / `@attribute` Punctuation (`=` vs. `:`), Call-Site Same-Name Argument Punning, and Fixed-Size Array / Repeat-Literal Syntax (`[T; N]` vs. Alternatives) for CoreX (.cx)
+
+> **Research Execution Requirement:** Conduct a multi-source external literature, language-specification, and production compiler-frontend `Deep research` investigation before synthesizing the final CoreX ADR specification. Survey published programming-language human-factors and eye-tracking literature (Green & Petre's *Cognitive Dimensions of Notations*, Stefik & Siebert's empirical syntax trials, Dorn's readability model, *Atoms of Confusion*, and ICPC type-annotation gaze studies) alongside official grammars, RFCs/PEPs/SEPs, and production recursive-descent parser implementations across **Python** (`CPython` `python.gram`, `PEP 3102`, `PEP 570`, `PEP 572`, `PEP 736` rejected/debated keyword shorthands), **Rust** (`rustc_parse`, `RFC 1682` field init shorthand, `RFC 3289` / named-arg proposals, `[T; N]` / `[val; N]`), **Swift** (`swift-syntax`, `SE-0341`), **Kotlin**, **Scala 3**, **C# 12/13**, **Ruby 3.1+** (`foo(x:)` punning), **OCaml** (`~loc` labeled punning), **Gleam**, **TypeScript** (`{ x }` object punning), **Zig** (`zig/src/Parse.zig` `[N]T` & `[_]T`), **Odin** (`Odin/src/parser.cpp` `[N]T` & `arg = val`), **Go** (`[N]T`), **Mojo**, and **Hylo**.
+>
+> **First-Principles Novelty Mandate (CRITICAL):** Popularity or mainstream familiarity must **never** bias the winner. Evaluate **novel, first-principles CoreX syntax candidates** on equal footing with established language designs across both research axes (`ADR-34A` and `ADR-34B`). If a novel or newly synthesized syntax achieves demonstrably superior punctuation role clarity, horizontal compactness, `LL(1)`/`LL(2)` non-backtracking determinism (`>= 2.0 GB/s`), and IDE ergonomics with zero collisions, the novel design **must** win; conversely, if an existing or current CoreX syntax objectively wins across all engineering and human-factors criteria, prove why rigorously.
+>
+> **Attached Baseline Files (`PLAN.md`, `AGENTS.md`, `DR-{22,24,26,29,31–33}.md`, `STD-08.md`):**
+> - **Repository:** [corex-lang/corex](https://github.com/corex-lang/corex) (`123 / 128` `TokenKind`s with `5` spare bits `123..127` in `16 B` `TokenSet128`; `64 / 64` `RuleMask64` warning slots; 14 Pratt precedence tiers `2..28`; pre-`v0.0.1` zero-legacy rule in `AGENTS.md` §2 requiring `0` new `UR-*` upgrade rules and direct corpus updates before `Phase 12`).
+
+## Context & Problem Statement
+Before launching `Phase 12` (rewriting the `~300K`-LOC self-hosted `compiler/**/*.cx` toolchain in CoreX), two remaining surface-grammar questions must be resolved from first principles so every punctuation mark in CoreX v1.0 has a crystal-clear, non-overlapping cognitive role:
+
+1. **Axis A (`ADR-34A`) – Role Separation of `:` vs. `=` Across Keyword Call Arguments, `@attribute` Arguments, Struct Literals & Call-Site Same-Name Punning:**
+   - Following `DR-29` (which retired `->` and unified all return-type annotations onto `:`, e.g., `fn assert(cond: bool, msg: FmtArgs = "", /, *, loc: SourceLoc = @caller_location()): unit`), `:` is now CoreX's universal **type-annotation / trait-bound** operator (`x: T`, `fn(): T`, `[T: Bound]`).
+   - Meanwhile, parameter and field **default values** in declarations already use `=` (`loc: SourceLoc = @caller_location()`), variable bindings use `=` / `:=` (`let x = 1;`, `(x := expr)`), and associated-type constraints use `=` (`[I: Iterator[Item = T]]`). Crucially, plain `=` (`TokenKind.eq`) is **not** an expression operator in CoreX (assignment `a = b;` is strictly a statement, walrus expression binding is `:=`, and equality is `==`).
+   - Yet call-site keyword arguments (`panic(message, loc: loc)`), `@attribute` arguments (`@std_cap_boundary(clears: [may_panic])`, `@opt(short: 'o')`), and struct literals (`Point { x: 1, y: 2 }`) still use `:` from `DR-21`.
+   - Furthermore, while struct literals and patterns support `{ x, y }` same-name field punning (`Point { x, y }`), call sites have **no same-name keyword punning** because bare `panic(message, loc)` is a positional argument – forcing repetitive `panic(message, loc: loc)` / `panic(message, loc=loc)` boilerplate whenever forwarding `loc`, `alloc`, `timeout`, or `flags` by name.
+
+2. **Axis B (`ADR-34B`) – First-Principles Audit of Fixed-Size Array Type & Repeat-Initializer Syntax (`[T; N]` & `[val; N]` vs. Alternatives):**
+   - `const H384_INIT: [u64; 8] = […];` and `let buf = [0_u8; 64];` were carried over verbatim from Rust in `DR-03` and were **never** subjected to a dedicated first-principles comparative syntax study in `DR-21`–`DR-33`.
+   - After `DR-22` retired `;` from all `struct`, `enum`, `union`, and `bit_field` member lists in favor of `,`, fixed-size arrays (`[T; N]`) and array repeat initializers (`[val; N]`) are the **sole remaining non-statement use of `;` inside delimiters** in the entire CoreX grammar.
+
+## Research Objectives
+1. **`ADR-34A` – Exhaustive Punctuation Role Matrix (`:` vs. `=`) & Call-Site Keyword Punning:**
+   - Compare keeping `:` vs. adopting `=` (compact `k=v` vs. spaced `k = v` in `corex fmt`) across all three named key-value surfaces:
+     (i) **Call-site keyword arguments** (`panic(message, loc=loc)` vs. `panic(message, loc: loc)`),
+     (ii) **`@attribute` & `@attribute_schema` arguments** (`@std_cap_boundary(clears=[may_panic])` / `@opt("-o", env="OUT")` vs. `clears: […]`), and
+     (iii) **Struct / union variant literals & destructuring patterns** (`Point { x: 1, y: 2 }` vs. `Point { x = 1, y = 2 }` – testing whether keeping `:` on data literals while using `=` on call/attribute parameter binding improves or degrades visual distinction, `with` struct-literal lookahead `DR-32`, and JSON/TS ergonomics).
+   - Evaluate **established and novel call-site same-name keyword punning designs** (alongside the null hypothesis of **no call-site punning** if every shorthand harms readability or refactor safety):
+     - Postfix `=` (`panic(message, loc=)` – explicitly verify zero lexical/syntactic collision with `DR-24` `f"{expr=}"` self-documenting f-string interpolation when calls appear inside holes, e.g., `f"{compute(loc=)}"` and `f"{compute(loc=)=}"`!),
+     - Prefix `=` (`panic(message, =loc)`),
+     - Postfix `:` (`panic(message, loc:)`, Ruby 3.1+ precedent),
+     - Prefix `:` or sigil (`panic(message, :loc)`, `~loc`),
+     - Novel CoreX designs (e.g., trailing keyword pack or delimiter forms),
+     - Analyze `LL(1)`/`LL(2)` parser lookahead, `corex fmt` / `W0xxx` canonicalization (should `loc=loc` auto-fold or stay author-controlled?), `corex lsp` hover/inlay-hints, and **`F2` rename soundness** (renaming local `loc` vs. renaming `fn` parameter `loc` must automatically expand `loc=` → `loc=new_local` or `new_param=loc` without breaking semantics!).
+2. **`ADR-34B` – Exhaustive Fixed-Size Array Type & Value Repeat-Initializer Evaluation:**
+   - Benchmark `[T; N]` / `[val; N]` against **all established and novel first-principles alternatives** across 1D arrays, 2D/3D nested matrices (`mat[row][col]` indexing order vs. type declaration order!), `@soa` fixed arrays, inferred-length arrays (`[T; _]` / `[_]T`), slice symmetry (`&[T]`, `&mut [T]`), and value/pattern repeat forms:
+     - **Baseline:** `[T; N]` & `[val; N]` (Rust),
+     - **Prefix Dimension:** `[N]T` & `[N][M]T` (Zig / Go / Odin – analyze compatibility with CoreX `&[T]` slices vs. `&[]T`, `@soa [N]T`, and value repeat syntax),
+     - **In-Bracket Separators & Juxtaposition:** `[T, N]`, `[T * N]` / `[N * T]`, `[T x N]`, `[T: N]`, whitespace-juxtaposed **`[T N]`** (e.g., `[u64 8]`, testing arbitrary complex element types like `[&mut Entry[u32] MAX_CAP]` and `[fn(u32): bool 4]`), postfix `T[N]` (testing collision with `[T]` generics `Vec[N]` and `DR-31` `bit_field` `u8[7]` bit-width types!), and nominal/hybrid or novel CoreX forms ( plus paired repeat-initializer expressions so `[a, b]` 2-element literals never collide with repeat syntax!).
+   - Prove `LL(k)` lookahead bounds, zero backtracking (`>= 2.0 GB/s`), `TokenKind` delta (`<= 128`, targeting `0` new tokens), and `RuleMask64` (`<= 64` rules) compliance.
+
+## Required Deliverables
+1. **Scored Comparative Evaluation Matrices & Formal ADRs (`ADR-34A` & `ADR-34B`)** ranking all existing and novel designs with concrete multi-line `.cx` before/after code showcases (`core/`, `stdlib/cx/cli.cx`, `stdlib/cx/crypto.cx`, `compiler/`).
+2. **Complete Formal EBNF Grammar Diff, `LL(1)`/`LL(2)` Disjointness Proofs & Corner-Case Torture Matrix** (covering `f"{foo(x=)=}"`, nested callable/pointer/generic element types in fixed arrays, `bit_field` `u8[7]`, `@soa`, `with` blocks, and `F2` rename expansion/contraction).
+3. **Exact Pre-`Phase 12` Stage-0 Implementation, `corex fmt`, `corex lsp`, `docs/llm_guide.md` (`<= 4,096 B` raw DEFLATE) & `vscode-ext-corex` TextMate Synchronization Blueprint** (adhering strictly to `AGENTS.md` §2's `0`-`UR-*` pre-`v0.0.1` direct-update rule).
+
+## Output Formatting Requirement (CRITICAL)
+Output your entire completed specification report wrapped inside **one single outer 4-backtick ````markdown … ```` code block** (using standard 3-backtick ``` fences for any inner code blocks or diagrams, monochrome Unicode glyphs `╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠` with zero colored emojis, Unicode ellipsis `…` in prose, and en dashes ` – ` instead of em dashes) so the entire report can be copied and pasted directly into `docs/research/DR-34.md`.
+`````

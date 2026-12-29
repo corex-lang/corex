@@ -1643,8 +1643,8 @@ test "test_phase114d_four_tier_diff_backends_scaffold_exemplars_and_cx_test_dev_
             \\test "llm_guide_exemplars_four_tier_parity" {
             \\    let borrowed = CowStr.Borrowed("corex-v1");
             \\    let owned = CowStr.Owned(String.from_str("owned-mvs"));
-            \\    assert_str_eq("corex-v1", borrowed.as_str());
-            \\    assert_str_eq("owned-mvs", owned.as_str());
+            \\    assert_str_eq(borrowed.as_str(), "corex-v1");
+            \\    assert_str_eq(owned.as_str(), "owned-mvs");
             \\    assert_eq((7_u8).mix(11_u64), (7_u32).mix(11_u64));
             \\    assert_eq((7_u16).mix(11_u64), (7_u32).mix(11_u64));
             \\    assert_eq(count_units[SaveError](), 1_u32);

@@ -746,7 +746,7 @@ fn runSixCombinationDifferentialCheckOnDb(
     }
 }
 
-// ---------------------------------------- MAIN -----------------------------------------
+// ---------------------------------------- TESTS ----------------------------------------
 
 test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
     const allocator = std.testing.allocator;
@@ -809,6 +809,41 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    tag_id: u64,
         \\    /| Shared interior-mutable trace accumulator.
         \\    log_cell: *mut u64,
+        \\}
+        \\
+        \\/| File-local `AutoDrop` guard with a private inherent `fn close_scoped(own self)` (`[B-T1-5]`).
+        \\struct LocalAutoWithPrivClose {
+        \\    /| Shared interior-mutable trace accumulator.
+        \\    log_cell: *mut u64,
+        \\}
+        \\
+        \\/| Submodule exposing an `AutoDrop` guard whose inherent `close_scoped` is module-private (`[B-T1-5]`).
+        \\mod priv_close_mod {
+        \\    /| Non-`Scoped` `AutoDrop` guard carrying a private inherent `close_scoped`.
+        \\    pub(super) struct ModAutoWithPrivClose {
+        \\        /| Shared interior-mutable trace accumulator.
+        \\        pub(super) log_cell: *mut u64,
+        \\    }
+        \\
+        \\    impl ModAutoWithPrivClose {
+        \\        /| Private inherent method that `with` MUST NOT dispatch over `AutoDrop.drop`.
+        \\        fn close_scoped(own self) {
+        \\            let ModAutoWithPrivClose { log_cell } = self;
+        \\            unsafe {
+        \\                log_cell.write(999_u64);
+        \\            }
+        \\        }
+        \\    }
+        \\
+        \\    impl AutoDrop for ModAutoWithPrivClose {
+        \\        /| Appends `4` onto `self.log_cell` on `with` exit.
+        \\        pub fn drop(&mut self) {
+        \\            unsafe {
+        \\                let prev: u64 = self.log_cell.read();
+        \\                self.log_cell.write(prev *% 10_u64 +% 4_u64);
+        \\            }
+        \\        }
+        \\    }
         \\}
         \\
         \\/| Infallible `@linear` iterator finalized automatically by `for item in own iter` (`SW-050`).
@@ -876,7 +911,7 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    };
         \\
         \\    /| Appends `self.tag_id` in reverse-LIFO order at `with` scope exit.
-        \\    pub fn close(own self) {
+        \\    fn close(own self) {
         \\        let InherentCloseGuard { tag_id, log_cell } = self;
         \\        unsafe {
         \\            let prev: u64 = log_cell.read();
@@ -900,6 +935,33 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\            let prev: u64 = self.log_cell.read();
         \\            self.log_cell.write(prev *% 10_u64 +% self.tag_id);
         \\        }
+        \\    }
+        \\}
+        \\
+        \\impl LocalAutoWithPrivClose {
+        \\    /| Private inherent `close_scoped` that `with` MUST NOT invoke when `Scoped` is unimplemented (`[B-T1-5]`).
+        \\    fn close_scoped(own self) {
+        \\        let LocalAutoWithPrivClose { log_cell } = self;
+        \\        unsafe {
+        \\            log_cell.write(888_u64);
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\impl AutoDrop for LocalAutoWithPrivClose {
+        \\    /| Appends `7` onto `self.log_cell` on `with` exit (`[B-T1-5]`).
+        \\    pub fn drop(&mut self) {
+        \\        unsafe {
+        \\            let prev: u64 = self.log_cell.read();
+        \\            self.log_cell.write(prev *% 10_u64 +% 7_u64);
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\/| Generic `[T: Scoped]` resource consumer finalized via `with r := own res` (`[B-T1-5]`).
+        \\fn run_generic_scoped_guard[T: Scoped](res: own T, /) {
+        \\    with active_res := own res {
+        \\        _ = &active_res;
         \\    }
         \\}
         \\
@@ -943,7 +1005,7 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    };
         \\
         \\    /| Yields the next element in `0..self.limit`, or `.None` when exhausted.
-        \\    pub fn next(&mut self): u32? {
+        \\    fn next(&mut self): u32? {
         \\        if self.cursor >= self.limit {
         \\            return .None;
         \\        }
@@ -978,7 +1040,7 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    };
         \\
         \\    /| Yields `.Ok(.Some(v))`, `.Ok(.None)`, or `.Err(.IterBoom)`.
-        \\    pub fn next(&mut self): u32?!GuardError {
+        \\    fn next(&mut self): u32?!GuardError {
         \\        if self.cursor == self.fail_at {
         \\            return .Err(.IterBoom);
         \\        }
@@ -991,7 +1053,7 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    }
         \\
         \\    /| Increments `*close_log` by `10` via inherent `close` when `for … in own?` exits on any edge.
-        \\    pub fn close(own self) {
+        \\    fn close(own self) {
         \\        let FallibleLinearIter { close_log, .. } = self;
         \\        unsafe {
         \\            close_log.write(close_log.read() +% 10_u32);
@@ -1135,6 +1197,21 @@ test "test_phase114g_scoped_with_and_for_own_four_tier_parity" {
         \\    let err_mid = run_fallible_for_own(4_u32, 2_u32, 99_u32, close_ptr);
         \\    check(err_mid == .Err(.IterBoom));
         \\    check(unsafe { close_ptr.read() } == 32_u32);
+        \\
+        \\    // [6] `[B-T1-5]` Non-`Scoped` `AutoDrop` structs with private inherent `close_scoped` run `AutoDrop.drop`,
+        \\    //     plus generic `fn[T: Scoped]` `with r := own x {}`:
+        \\    unsafe {
+        \\        log_ptr.write(0_u64);
+        \\    }
+        \\    with mod_auto := (priv_close_mod.ModAutoWithPrivClose { log_cell: log_ptr }),
+        \\        loc_auto := (LocalAutoWithPrivClose { log_cell: log_ptr })
+        \\    {
+        \\        _ = &mod_auto;
+        \\        _ = &loc_auto;
+        \\    }
+        \\    check(unsafe { log_ptr.read() } == 74_u64);
+        \\    run_generic_scoped_guard(ScopedTraceGuard.new(9_u64, log_ptr));
+        \\    check(unsafe { log_ptr.read() } == 749_u64);
         \\    return 0;
         \\}
     ++ "\n";
@@ -1526,7 +1603,77 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\    }
         \\    return seed +% 1_u32;
         \\    @cfg(false)
-        \\    777_u32
+        \\    return 777_u32;
+        \\}
+        \\
+        \\/| Active `@cfg(target.ptr_width == …)` early `return` before fallback `return` (`0` `W0401`, `[B-T1-6]`).
+        \\fn cfg_active_stmt_return_no_w0401(): u32 {
+        \\    @cfg(target.ptr_width == 64)
+        \\    return 1_u32;
+        \\    return 2_u32;
+        \\}
+        \\
+        \\/| `if @cfg(target.ptr_width == …)` single-branch `return` before fallback `return` (`0` `W0401`, `[B-T1-6]`).
+        \\fn cfg_if_branch_return_no_w0401(): u32 {
+        \\    if @cfg(target.ptr_width == 64) {
+        \\        return 1_u32;
+        \\    } else {
+        \\        let _unused = 0_u32;
+        \\    }
+        \\    return 2_u32;
+        \\}
+        \\
+        \\/| Mutates `32 B` (`> 16 B`) `UnsafeCell[[u64; 4]]` passed indirectly by value (`own`) via `UnsafeCell.raw_get` (`[B-T1-1]`).
+        \\@noinline
+        \\fn mutate_wide_cell_own_mode(cell: own UnsafeCell[[u64; 4]], delta: u64, /): u64 {
+        \\    let before_words: [u64; 4] = unsafe { cell.get().cast_const().read() };
+        \\    let raw_words_ptr: *mut [u64; 4] = unsafe { UnsafeCell.raw_get(&raw cell) };
+        \\    unsafe {
+        \\        var updated: [u64; 4] = raw_words_ptr.read();
+        \\        updated[0_usize] +%= delta;
+        \\        updated[3_usize] +%= delta *% 2_u64;
+        \\        raw_words_ptr.write(updated);
+        \\    }
+        \\    let after_words: [u64; 4] = (own cell).into_inner();
+        \\    return before_words[0_usize] +% after_words[0_usize] +% after_words[3_usize];
+        \\}
+        \\
+        \\/| Exercises runtime `MemoryOrder` across `@atomic_fence` & `@atomic_rmw_{sub,and,nand,or,xor,min,max}` (`[C-HIGH-3]`).
+        \\fn run_dynamic_atomic_fence_and_all_rmw_ops(selector: u32, /): u32 {
+        \\    let fence_ord: MemoryOrder = match selector % 4_u32 {
+        \\        0_u32 => .Acquire,
+        \\        1_u32 => .Release,
+        \\        2_u32 => .AcqRel,
+        \\        _ => .SeqCst,
+        \\    };
+        \\    let rmw_ord: MemoryOrder = match selector % 5_u32 {
+        \\        0_u32 => .Relaxed,
+        \\        1_u32 => .Acquire,
+        \\        2_u32 => .Release,
+        \\        3_u32 => .AcqRel,
+        \\        _ => .SeqCst,
+        \\    };
+        \\    let cell = UnsafeCell.new(30_u32);
+        \\    let ptr: *mut u32 = cell.get();
+        \\    unsafe {
+        \\        @atomic_fence(fence_ord);
+        \\        let p_sub: u32 = @atomic_rmw_sub(ptr, 6_u32, rmw_ord);
+        \\        check(p_sub == 30_u32, "rmw_sub");
+        \\        let p_and: u32 = @atomic_rmw_and(ptr, 0x1C_u32, rmw_ord);
+        \\        check(p_and == 24_u32, "rmw_and");
+        \\        let p_or: u32 = @atomic_rmw_or(ptr, 0x03_u32, rmw_ord);
+        \\        check(p_or == 24_u32, "rmw_or");
+        \\        let p_xor: u32 = @atomic_rmw_xor(ptr, 0x0F_u32, rmw_ord);
+        \\        check(p_xor == 27_u32, "rmw_xor");
+        \\        let p_min: u32 = @atomic_rmw_min(ptr, 12_u32, rmw_ord);
+        \\        check(p_min == 20_u32, "rmw_min");
+        \\        let p_max: u32 = @atomic_rmw_max(ptr, 19_u32, rmw_ord);
+        \\        check(p_max == 12_u32, "rmw_max");
+        \\        let p_nand: u32 = @atomic_rmw_nand(ptr, 0xFF_u32, rmw_ord);
+        \\        check(p_nand == 19_u32, "rmw_nand");
+        \\        @atomic_fence(fence_ord);
+        \\        return @atomic_load(ptr.cast_const(), .SeqCst) & 0xFF_u32;
+        \\    }
         \\}
         \\
         \\/| Accepts read-only `*opaque` via implicit `*T -> *opaque` and `*mut T -> *opaque` coercion (`SW-036`).
@@ -1859,6 +2006,21 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\
         \\    let ptr_bonus: usize = if @cfg(target.ptr_width == 64,) => 8_usize else 4_usize;
         \\    check(ptr_bonus == @size_of[usize]() and OS_COMMA_PROBE == 10_u32, "8c_cfg_comma");
+        \\
+        \\    // [9] `[B-T1-1]`, `[B-T1-6]`, & `[C-HIGH-3]` 4-tier (`LLVM -O2` included) regressions:
+        \\    let expected_cfg_ret: u32 = if @size_of[usize]() == 8_usize => 1_u32 else 2_u32;
+        \\    check(cfg_active_stmt_return_no_w0401() == expected_cfg_ret, "9a_cfg_stmt_ret");
+        \\    check(cfg_if_branch_return_no_w0401() == expected_cfg_ret, "9b_cfg_if_ret");
+        \\    let wide_res: u64 = mutate_wide_cell_own_mode(
+        \\        UnsafeCell.new([10_u64, 20_u64, 30_u64, 40_u64]),
+        \\        7_u64,
+        \\    );
+        \\    check(wide_res == 81_u64, "9c_wide_unsafe_cell_own_mode");
+        \\    var ord_sel = 0_u32;
+        \\    while ord_sel < 5_u32 {
+        \\        check(run_dynamic_atomic_fence_and_all_rmw_ops(ord_sel) == 0xEC_u32, "9d_dyn_rmw_nand_fence");
+        \\        ord_sel += 1_u32;
+        \\    }
         \\    return 0;
         \\}
     ++ "\n";
@@ -1919,7 +2081,7 @@ test "test_phase114g_stdlib_io_path_and_arena_four_tier_parity" {
         \\
         \\use cx/col.Vec;
         \\use cx/io.{ArenaWriter, Writer};
-        \\use cx/mem.Arena;
+        \\use cx/mem & .{AllocatorHandle, Arena, ArenaCheckpoint, Layout, UnsafeCell};
         \\use cx/path.{Path, PathBuf};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
@@ -1932,7 +2094,51 @@ test "test_phase114g_stdlib_io_path_and_arena_four_tier_parity" {
         \\    len: u32,
         \\}
         \\
+        \\/| `AutoDrop` guard created from `context.allocator` inside anonymous `with context.…` (`[A2]`).
+        \\struct CtxDropGuard {
+        \\    /| Decimal digit appended onto `log_ptr` when `AutoDrop.drop` fires.
+        \\    tag: u64,
+        \\    /| Shared interior-mutable decimal trace accumulator.
+        \\    log_ptr: *mut u64,
+        \\}
+        \\
+        \\/| Extension trait enabling `with context.allocator.into_ctx_guard(…)` anonymous `with` guards (`[A2]`).
+        \\trait IntoCtxGuard {
+        \\    /| Constructs a `CtxDropGuard` rooted at `context.allocator`.
+        \\    fn into_ctx_guard(self, tag: u64, log_ptr: *mut u64, /): CtxDropGuard;
+        \\}
+        \\
+        \\/| `0`-byte zero-sized `AutoDrop` guard verifying `mem.drop` & scope-exit destruction (`[C-HIGH-1]`).
+        \\struct ZstGuard {}
+        \\
         \\// -------------------------------------- INTERNALS --------------------------------------
+        \\impl AutoDrop for CtxDropGuard {
+        \\    /| Appends `self.tag` onto `self.log_ptr` on `with` exit.
+        \\    pub fn drop(&mut self) {
+        \\        unsafe {
+        \\            self.log_ptr.write(self.log_ptr.read() *% 10_u64 +% self.tag);
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\impl IntoCtxGuard for AllocatorHandle {
+        \\    /| Projects `self` into a `CtxDropGuard` without consuming ambient `context`.
+        \\    fn into_ctx_guard(self, tag: u64, log_ptr: *mut u64, /): CtxDropGuard => CtxDropGuard {
+        \\        tag: if self.raw_tagged_ptr == usize.MAX => 0_u64 else tag,
+        \\        log_ptr,
+        \\    };
+        \\}
+        \\
+        \\/| Helper constructing a `CtxDropGuard` from implicit `context.allocator` (`[A2]`).
+        \\fn make_guard_via_ctx(tag: u64, log_ptr: *mut u64, /): CtxDropGuard =>
+        \\    context.allocator.into_ctx_guard(tag, log_ptr);
+        \\
+        \\impl AutoDrop for ZstGuard {
+        \\    /| Allocates an 8-byte marker in ambient `context.allocator` each time a `0 B` `ZstGuard` drops (`[C-HIGH-1]`).
+        \\    pub fn drop(&mut self) {
+        \\        _ = context.allocator.alloc(Layout.of[u64]()).ok();
+        \\    }
+        \\}
         \\/| Increments `*failures` when `cond` is `false` without `FmtArgs` or `--internal-core` imports.
         \\fn check(cond: bool, failures: &mut i32, /) {
         \\    if not cond {
@@ -1968,6 +2174,8 @@ test "test_phase114g_stdlib_io_path_and_arena_four_tier_parity" {
         \\}
         \\
         \\// ---------------------------------------- MAIN -----------------------------------------
+        \\@compile_assert(@size_of[ZstGuard]() == 0_usize, "ZstGuard must remain a 0-byte ZST");
+        \\
         \\pub fn main(): i32 {
         \\    var fail_count = 0_i32;
         \\
@@ -2029,6 +2237,68 @@ test "test_phase114g_stdlib_io_path_and_arena_four_tier_parity" {
         \\    fixed_arr.fill(9_u32);
         \\    check(fixed_arr.get_copy(0_usize) == .Some(9_u32) and fixed_arr.get_copy(2_usize) == .Some(9_u32), &mut fail_count);
         \\    check(slide_vec_ops_in_arena(&mut arena, 1_usize, 1_u32) == 433_u32, &mut fail_count);
+        \\
+        \\    // [5] `[A2]` Anonymous `with` resource expressions rooted at `context.allocator` & `make_guard_via_ctx`:
+        \\    let ctx_log_cell = UnsafeCell.new(0_u64);
+        \\    let ctx_log_ptr: *mut u64 = ctx_log_cell.get();
+        \\    with make_guard_via_ctx(2_u64, ctx_log_ptr),
+        \\        context.allocator.into_ctx_guard(5_u64, ctx_log_ptr)
+        \\    {
+        \\        check(unsafe { ctx_log_ptr.read() } == 0_u64, &mut fail_count);
+        \\    }
+        \\    check(unsafe { ctx_log_ptr.read() } == 52_u64, &mut fail_count);
+        \\    with mut scoped_arena := Arena.new(),
+        \\        context.allocator = scoped_arena.as_handle(),
+        \\        context.allocator.into_ctx_guard(8_u64, ctx_log_ptr)
+        \\    {
+        \\        check(unsafe { ctx_log_ptr.read() } == 52_u64, &mut fail_count);
+        \\    }
+        \\    check(unsafe { ctx_log_ptr.read() } == 528_u64, &mut fail_count);
+        \\
+        \\    // [6] `[C-HIGH-1]` `0`-byte `ZstGuard` `AutoDrop` parity across `mem.drop(own g)` and scope exit:
+        \\    with mut zst_arena := Arena.new() {
+        \\        let cp_init: ArenaCheckpoint = zst_arena.checkpoint();
+        \\        with context.allocator = zst_arena.as_handle() {
+        \\            let early_zst = ZstGuard {};
+        \\            mem.drop(own early_zst);
+        \\        }
+        \\        let cp_after_drop: ArenaCheckpoint = zst_arena.checkpoint();
+        \\        check(cp_after_drop != cp_init, &mut fail_count);
+        \\        with context.allocator = zst_arena.as_handle() {
+        \\            let scope_zst = ZstGuard {};
+        \\            _ = &scope_zst;
+        \\        }
+        \\        let cp_after_scope: ArenaCheckpoint = zst_arena.checkpoint();
+        \\        check(cp_after_scope != cp_after_drop, &mut fail_count);
+        \\    }
+        \\
+        \\    // [7] `[C-HIGH-4]` Interleaved `Vec[u8].as_writer()` and `ArenaWriter.as_writer()` streams:
+        \\    var inter_vec_a = Vec[u8].new();
+        \\    var inter_vec_b = Vec[u8].new();
+        \\    var inter_arena_a = Arena.new();
+        \\    defer inter_arena_a.release();
+        \\    var inter_arena_b = Arena.new();
+        \\    defer inter_arena_b.release();
+        \\    var inter_aw_a = ArenaWriter.with_capacity_in(&mut inter_arena_a, 4_usize);
+        \\    var inter_aw_b = ArenaWriter.with_capacity_in(&mut inter_arena_b, 4_usize);
+        \\    {
+        \\        var w_va: Writer = inter_vec_a.as_writer();
+        \\        var w_aa: Writer = inter_aw_a.as_writer();
+        \\        var w_vb: Writer = inter_vec_b.as_writer();
+        \\        var w_ab: Writer = inter_aw_b.as_writer();
+        \\        check(w_va.write_all(b"vA1:") is .Ok(_), &mut fail_count);
+        \\        check(w_aa.write_all(b"aA1:") is .Ok(_), &mut fail_count);
+        \\        check(w_vb.write_all(b"vB1:") is .Ok(_), &mut fail_count);
+        \\        check(w_ab.write_all(b"aB1:") is .Ok(_), &mut fail_count);
+        \\        check(w_va.write_all(b"grow-vec-alpha") is .Ok(_), &mut fail_count);
+        \\        check(w_aa.write_all(b"grow-arena-alpha") is .Ok(_), &mut fail_count);
+        \\        check(w_vb.write_all(b"grow-vec-beta") is .Ok(_), &mut fail_count);
+        \\        check(w_ab.write_all(b"grow-arena-beta") is .Ok(_), &mut fail_count);
+        \\    }
+        \\    check(inter_vec_a.as_slice() == b"vA1:grow-vec-alpha", &mut fail_count);
+        \\    check(inter_vec_b.as_slice() == b"vB1:grow-vec-beta", &mut fail_count);
+        \\    check((own inter_aw_a).into_bytes() == b"aA1:grow-arena-alpha", &mut fail_count);
+        \\    check((own inter_aw_b).into_bytes() == b"aB1:grow-arena-beta", &mut fail_count);
         \\    return fail_count;
         \\}
     ++ "\n";
@@ -2393,6 +2663,154 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\}
                 ++ "\n",
             },
+            .{
+                .label = "bt1_4_for_own_try_on_borrowed_mut_ref_e0459",
+                .expected_code = .e0459_invalid_error_capture_or_for_own,
+                .source =
+                \\@linear
+                \\struct StepIter {
+                \\    rem: u32,
+                \\}
+                \\impl StepIter {
+                \\    pub fn next(&mut self): u32?!u32 => .Ok(.None);
+                \\    pub fn close(own self) {
+                \\        let StepIter { rem } = self;
+                \\        _ = rem;
+                \\    }
+                \\}
+                \\pub fn borrowed_mut_for_own_try(iter_ref: &mut StepIter, /): u32!u32 {
+                \\    for item in own? iter_ref {
+                \\        _ = item;
+                \\    }
+                \\    return .Ok(0_u32);
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "bt1_4_for_own_try_on_infallible_iter_e0459",
+                .expected_code = .e0459_invalid_error_capture_or_for_own,
+                .source =
+                \\@linear
+                \\struct InfallibleIter {
+                \\    rem: u32,
+                \\}
+                \\impl InfallibleIter {
+                \\    pub fn next(&mut self): u32? => .None;
+                \\    pub fn close(own self) {
+                \\        let InfallibleIter { rem } = self;
+                \\        _ = rem;
+                \\    }
+                \\}
+                \\pub fn infallible_for_own_try(): u32!u32 {
+                \\    for item in own? (InfallibleIter { rem: 1_u32 }) {
+                \\        _ = item;
+                \\    }
+                \\    return .Ok(0_u32);
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "bt1_5_unconstrained_generic_in_with_e0402",
+                .expected_code = .e0402_unsatisfied_trait_bound,
+                .source =
+                \\pub fn bad_unconstrained_with[T](item: T, /) {
+                \\    with res := item {
+                \\        _ = &res;
+                \\    }
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "c_crit_1_drop_in_place_mut_ref_outside_unsafe_e0324",
+                .expected_code = .e0324_package_capability_violation,
+                .source =
+                \\struct PlainSlot {
+                \\    val: u32,
+                \\}
+                \\pub fn call_drop_in_place_safe() {
+                \\    var slot = PlainSlot { val: 3_u32 };
+                \\    @drop_in_place(&mut slot);
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "sw029_runtime_bool_in_type_alias_if_e0435",
+                .expected_code = .e0435_invalid_cfg_predicate,
+                .source =
+                \\const runtime_b: bool = true;
+                \\pub type Bad = if runtime_b => u32 else u64;
+                \\pub fn entry(): u32 => 0_u32;
+                ++ "\n",
+            },
+            .{
+                .label = "sw047_use_inside_inline_mod_rejected_e0252",
+                .expected_code = .e0252_invalid_use_placement_or_alias,
+                .source =
+                \\mod Sub {
+                \\    use core/mem.UnsafeCell;
+                \\}
+                \\pub fn entry(): u32 => 0_u32;
+                ++ "\n",
+            },
+            .{
+                .label = "sw047_function_local_mod_rejected_e0250",
+                .expected_code = .e0250_retired_mod_declaration,
+                .source =
+                \\pub fn host_fn(): u32 {
+                \\    mod Inner {}
+                \\    return 0_u32;
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "sw050_with_var_keyword_rejected_e0221",
+                .expected_code = .e0221_retired_mutability_or_param_mode,
+                .source =
+                \\struct BoxGuard {
+                \\    val: u32,
+                \\}
+                \\impl AutoDrop for BoxGuard {
+                \\    pub fn drop(&mut self) {
+                \\        self.val = 0_u32;
+                \\    }
+                \\}
+                \\pub fn bad_with_var(): u32 {
+                \\    with var guard := (BoxGuard { val: 1_u32 }) {
+                \\        return guard.val;
+                \\    }
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "sw050_mutate_immutable_with_binding_e0305",
+                .expected_code = .e0305_exclusivity_violation,
+                .source =
+                \\struct BoxGuard {
+                \\    val: u32,
+                \\}
+                \\impl AutoDrop for BoxGuard {
+                \\    pub fn drop(&mut self) {
+                \\        self.val = 0_u32;
+                \\    }
+                \\}
+                \\pub fn mutate_imm_with_guard(): u32 {
+                \\    with guard := (BoxGuard { val: 1_u32 }) {
+                \\        guard.val = 9_u32;
+                \\        return guard.val;
+                \\    }
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "sw041_immutable_array_set_rejected_e0305",
+                .expected_code = .e0305_exclusivity_violation,
+                .source =
+                \\pub fn imm_array_set(): bool {
+                \\    let arr = [1_u32, 2_u32];
+                \\    return arr.set(0_usize, 9_u32);
+                \\}
+                ++ "\n",
+            },
         };
 
         for (core_neg_cases, 0..) |case_spec, i| {
@@ -2401,14 +2819,10 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
         }
 
         // Verify `E0313` rejects manual consumption of a `with`-managed `@linear` binding
-        // with the dedicated ``with` automatically finalizes` diagnostic note:
+        // with the dedicated ``with` automatically finalizes` diagnostic note, plus `--internal-core`
+        // `[C-CRIT-2]` `core/mem.drop` `@linear` rejection and `[C-HIGH-3]` `core/atomic` `E0448` checks:
         try core_db.setInternalCore(true);
-        try assertCompileFailCaseOnDb(
-            allocator,
-            &core_db,
-            &core_vfs,
-            FileId.fromInt(300),
-            "src/with_e0313.cx",
+        const internal_core_neg_cases = [_]CompileFailCase{
             .{
                 .label = "with_manual_consume_e0313",
                 .expected_code = .e0313_double_free_or_close,
@@ -2432,7 +2846,194 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\}
                 ++ "\n",
             },
-        );
+            .{
+                .label = "c_crit_2_mem_drop_fn_item_reification_on_linear_e0304",
+                .expected_code = .e0304_resource_or_memory_leak,
+                .source =
+                \\use core/mem;
+                \\@linear
+                \\struct LinearRes {
+                \\    fd: i32,
+                \\}
+                \\pub fn reify_linear_drop() {
+                \\    let drop_fn = mem.drop[LinearRes];
+                \\    _ = drop_fn;
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "c_crit_2_generic_unconstrained_mem_drop_e0304",
+                .expected_code = .e0304_resource_or_memory_leak,
+                .source =
+                \\use core/mem;
+                \\pub fn leak_unconstrained[U](val: own U, /) {
+                \\    mem.drop(own val);
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "c_high_3_atomic_load_release_rejected_e0448",
+                .expected_code = .e0448_invalid_memory_order,
+                .source =
+                \\use core/atomic.AtomicU32;
+                \\pub fn bad_atomic_load_release(): u32 {
+                \\    let atom = AtomicU32.new(1_u32);
+                \\    return atom.load(order: .Release);
+                \\}
+                ++ "\n",
+            },
+            .{
+                .label = "c_high_3_atomic_store_acquire_rejected_e0448",
+                .expected_code = .e0448_invalid_memory_order,
+                .source =
+                \\use core/atomic.AtomicU32;
+                \\pub fn bad_atomic_store_acquire() {
+                \\    let atom = AtomicU32.new(0_u32);
+                \\    atom.store(1_u32, order: .Acquire);
+                \\}
+                ++ "\n",
+            },
+        };
+        for (internal_core_neg_cases, 0..) |ic_spec, ic_idx| {
+            try assertCompileFailCaseOnDb(
+                allocator,
+                &core_db,
+                &core_vfs,
+                FileId.fromInt(300 + @as(u32, @intCast(ic_idx))),
+                "src/internal_core_neg.cx",
+                ic_spec,
+            );
+        }
+
+        // `[A1]` Private inline `mod internal { struct Helper {} pub fn run(h: Helper) {} }` inside an exported
+        // package module (`src/lib.cx`) incurs `0` false-positive public-signature-leak errors, and two sibling
+        // structs with `pub fn new()` inside `pub mod Outer` produce distinct `.cxi` `symbol_path_hash` records:
+        {
+            try core_db.setInternalCore(false);
+            try core_db.setPackageSourceRoot(.root, "src");
+            const a1_lib_fid = FileId.fromInt(305);
+            const a1_lib_src =
+                \\/# `[A1]` Exported Package Module Inline `mod` Encapsulation & `.cxi` Path Hash Probe
+                \\/#
+                \\/# Verifies private inline `mod` `pub fn` encapsulation and distinct `Outer::*::new` `.cxi` hashes.
+                \\
+                \\// -------------------------------------- INTERNALS --------------------------------------
+                \\/| Private inline sub-module whose `pub fn run` uses private `Helper` without leaking externally.
+                \\mod internal {
+                \\    /| Private helper confined to `internal`.
+                \\    struct Helper {
+                \\        /| Stored weight.
+                \\        weight: u32,
+                \\    }
+                \\
+                \\    /| Callable from enclosing file (`internal.run`) without entering `.cxi`.
+                \\    @expect(unused-pkg-visibility, reason: "verifies pub fn inside private inline mod triggers W0406 without E0410")
+                \\    pub fn run(helper: Helper, /): u32 => helper.weight;
+                \\
+                \\    /| Exercises `Helper` + `run` internally so `0` unused-item lints fire.
+                \\    pub(super) fn invoke_default(): u32 => run(Helper { weight: 11_u32 });
+                \\}
+                \\
+                \\// ------------------------------------- PUBLIC API --------------------------------------
+                \\/| Exported inline sub-module containing two sibling structs each exposing `pub fn new()`.
+                \\pub mod Outer {
+                \\    /| First exported struct inside `Outer`.
+                \\    pub struct AlphaWidget {
+                \\        /| Identifier payload.
+                \\        pub id: u32,
+                \\    }
+                \\
+                \\    /| Second exported struct inside `Outer`.
+                \\    pub struct BetaWidget {
+                \\        /| Identifier payload.
+                \\        pub id: u32,
+                \\    }
+                \\
+                \\    impl AlphaWidget {
+                \\        /| Constructs an `AlphaWidget`.
+                \\        pub fn new(): AlphaWidget => AlphaWidget { id: 1_u32 };
+                \\    }
+                \\
+                \\    impl BetaWidget {
+                \\        /| Constructs a `BetaWidget`.
+                \\        pub fn new(): BetaWidget => BetaWidget { id: 2_u32 };
+                \\    }
+                \\}
+                \\
+                \\/| Uses `internal.invoke_default` from the enclosing exported module.
+                \\pub fn exported_entry(): u32 => internal.invoke_default();
+            ++ "\n";
+            try assertZeroErrorsAndZeroWarningsOnDb(
+                allocator,
+                &core_db,
+                &core_vfs,
+                a1_lib_fid,
+                "src/lib.cx",
+                "a1_private_inline_mod_and_cxi_hashes",
+                a1_lib_src,
+            );
+
+            var cxi_art = try core_db.computePackageCxiSummary(allocator, .root, &.{a1_lib_fid});
+            defer cxi_art.deinit(allocator);
+            try std.testing.expect(cxi_art.bytes.len >= @sizeOf(corex.pkg_cxi_seam.CxiHeader));
+            const cxi_hdr = std.mem.bytesAsValue(corex.pkg_cxi_seam.CxiHeader, cxi_art.bytes[0..64]);
+            try std.testing.expectEqual(@as(u32, 3), cxi_hdr.pub_fn_count);
+            const fn_bytes = cxi_art.bytes[64 .. 64 + @as(usize, cxi_hdr.pub_fn_count) * 64];
+            const fn_recs = std.mem.bytesAsSlice(corex.pkg_cxi_seam.CxiFnRecord, fn_bytes);
+            try std.testing.expect(fn_recs[0].symbol_path_hash < fn_recs[1].symbol_path_hash);
+            try std.testing.expect(fn_recs[1].symbol_path_hash < fn_recs[2].symbol_path_hash);
+        }
+
+        // `[A3]` Selective `use ./a3_schemas.my_attr;` used solely on `@cfg(target.os == "nonexistent_os")`
+        // produces `0` `W0404` unused-import warnings:
+        {
+            const a3_schema_fid = FileId.fromInt(306);
+            const a3_schema_src =
+                \\/# `[A3]` Attribute Schema Exported for Inactive-`@cfg` Usage Probe
+                \\/#
+                \\/# Supplies `MyAttr` imported selectively via `use ./a3_schemas.my_attr;`.
+                \\
+                \\// ---------------------------------------- TYPES ----------------------------------------
+                \\/| Function annotation schema.
+                \\@attribute_schema(targets: [.Fn])
+                \\pub struct MyAttr {
+                \\    /| Tag code.
+                \\    pub code: u32 = 1_u32,
+                \\}
+            ++ "\n";
+            try core_db.setFilePackageId(a3_schema_fid, .root);
+            try core_db.setFilePath(a3_schema_fid, "src/a3_schemas.cx");
+            _ = try core_db.setInput(a3_schema_fid, a3_schema_src, .low);
+            _ = try core_db.parseCst(a3_schema_fid);
+            _ = try core_db.resolveSignatures(a3_schema_fid);
+
+            const a3_user_fid = FileId.fromInt(307);
+            const a3_user_src =
+                \\/# `[A3]` Selective `@attribute_schema` `use` Solely on Inactive `@cfg` Item
+                \\/#
+                \\/# Must emit `0` `W0404` warnings even though `dormant_fn` is `@cfg`-pruned on native hosts.
+                \\
+                \\use ./a3_schemas.my_attr;
+                \\
+                \\// ------------------------------------- PUBLIC API --------------------------------------
+                \\/| Pruned on every native x86_64/aarch64 host while still referencing `@my_attr`.
+                \\@cfg(target.arch == "wasm32")
+                \\@my_attr(code: 9_u32)
+                \\pub fn dormant_fn(): u32 => 9_u32;
+                \\
+                \\/| Active sibling item.
+                \\pub fn active_fn(): u32 => 4_u32;
+            ++ "\n";
+            try assertZeroErrorsAndZeroWarningsOnDb(
+                allocator,
+                &core_db,
+                &core_vfs,
+                a3_user_fid,
+                "src/a3_user.cx",
+                "a3_selective_attr_on_inactive_cfg_item",
+                a3_user_src,
+            );
+        }
     }
 
     // [2] Full `stdlib/cx/` `CompilerDb` strictly for `SW-028` and `cx/*`-importing negative safety cases:
@@ -2684,6 +3285,58 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
             \\}
             ++ "\n",
         },
+        .{
+            .label = "sw041_immutable_array_fill_rejected_e0305",
+            .expected_code = .e0305_exclusivity_violation,
+            .source =
+            \\pub fn imm_array_fill() {
+            \\    let arr = [1_u32, 2_u32];
+            \\    arr.fill(9_u32);
+            \\}
+            ++ "\n",
+        },
+        .{
+            .label = "bt1_3_cond_vtable_fn_ptr_param_rejects_no_panic_e0321",
+            .expected_code = .e0321_no_panic_contract_violation,
+            .source =
+            \\use cx/mem.{AllocError, AllocatorHeader, Layout};
+            \\@no_panic
+            \\pub fn cond_vtable_no_panic(
+            \\    var callback: fn(*mut opaque, Layout): *mut u8!AllocError,
+            \\    hdr: &AllocatorHeader,
+            \\    use_vtable: bool,
+            \\    ctx: *mut opaque,
+            \\    lay: Layout,
+            \\    /,
+            \\): *mut u8!AllocError {
+            \\    if use_vtable {
+            \\        callback = hdr.alloc_fn;
+            \\    }
+            \\    return callback(ctx, lay);
+            \\}
+            ++ "\n",
+        },
+        .{
+            .label = "bt1_3_cond_vtable_fn_ptr_param_rejects_no_block_e0322",
+            .expected_code = .e0322_no_block_contract_violation,
+            .source =
+            \\use cx/mem.{AllocError, AllocatorHeader, Layout};
+            \\@no_block
+            \\pub fn cond_vtable_no_block(
+            \\    var callback: fn(*mut opaque, Layout): *mut u8!AllocError,
+            \\    hdr: &AllocatorHeader,
+            \\    use_vtable: bool,
+            \\    ctx: *mut opaque,
+            \\    lay: Layout,
+            \\    /,
+            \\): *mut u8!AllocError {
+            \\    if use_vtable {
+            \\        callback = hdr.alloc_fn;
+            \\    }
+            \\    return callback(ctx, lay);
+            \\}
+            ++ "\n",
+        },
     };
 
     for (std_neg_cases, 0..) |case_spec, i| {
@@ -2762,4 +3415,176 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
             try std.testing.expect(found_fn);
         }
     }
+
+    // [4] `[B-T1-3]`: Indirect function-pointer parameter `var callback: fn(*mut u8)` / `AllocatorHeader`
+    //     conditionally assigned an allocator vtable pointer on only one branch MUST still infer
+    //     `may_panic`, `blocking_sync`, and `STACK_UNBOUNDED`:
+    {
+        const bt13_fid = FileId.fromInt(295);
+        const bt13_src =
+            \\/# `[B-T1-3]` Conditional Branch VTable Assignment to Function-Pointer Parameter Probe
+            \\/#
+            \\/# Ensures `FnRegionSummary` retains conservative `may_panic`, `blocking_sync`, & `STACK_UNBOUNDED`.
+            \\
+            \\use cx/mem.{AllocError, AllocatorHeader, Layout};
+            \\
+            \\// -------------------------------------- INTERNALS --------------------------------------
+            \\/| Adapter matching `fn(*mut u8)` forwarding through an `AllocatorHeader.dealloc_fn` style no-op.
+            \\fn vtable_byte_noop(raw_ptr: *mut u8, /) {
+            \\    _ = raw_ptr;
+            \\}
+            \\
+            \\// ------------------------------------- PUBLIC API --------------------------------------
+            \\/| Conditionally overwrites `callback: fn(*mut opaque, Layout): *mut u8!AllocError` with `hdr.alloc_fn`.
+            \\pub fn dispatch_cond_alloc_vtable(
+            \\    var callback: fn(*mut opaque, Layout): *mut u8!AllocError,
+            \\    hdr: &AllocatorHeader,
+            \\    take_vtable: bool,
+            \\    ctx: *mut opaque,
+            \\    lay: Layout,
+            \\    /,
+            \\): *mut u8!AllocError {
+            \\    if take_vtable {
+            \\        callback = hdr.alloc_fn;
+            \\    }
+            \\    return callback(ctx, lay);
+            \\}
+            \\
+            \\/| Conditionally overwrites `callback: fn(*mut u8)` on one branch only.
+            \\pub fn dispatch_cond_raw_fn_ptr(
+            \\    var callback: fn(*mut u8),
+            \\    take_local: bool,
+            \\    ptr: *mut u8,
+            \\    /,
+            \\) {
+            \\    if take_local {
+            \\        callback = vtable_byte_noop;
+            \\    }
+            \\    callback(ptr);
+            \\}
+        ++ "\n";
+        try mountUserSourceIntoDb(&db, &vfs_map, bt13_fid, "src/bt13_probe.cx", bt13_src);
+        _ = try db.parseCst(bt13_fid);
+        _ = try db.resolveSignatures(bt13_fid);
+        const bt13_tree = try db.extractItemTree(bt13_fid);
+
+        const may_panic_bit = (corex.mir_sast.EffectCapabilityMask{ .may_panic = true }).asBits();
+        const blocking_bit = (corex.mir_sast.EffectCapabilityMask{ .blocking_sync = true }).asBits();
+        var checked_fn_count: usize = 0;
+        for (bt13_tree.entries) |ent| {
+            if (ent.kind != .fn_decl or !std.mem.startsWith(u8, ent.name_text, "dispatch_cond_")) continue;
+            _ = try db.typecheckBody(ent.def_id);
+            const sast_out = try db.verifySastMir(ent.def_id);
+            const eff_bits = sast_out.summary.inferred_effects_bits | sast_out.summary.direct_effects_bits;
+            try std.testing.expect((eff_bits & may_panic_bit) != 0);
+            try std.testing.expect((eff_bits & blocking_bit) != 0);
+            try std.testing.expectEqual(
+                corex.mir_sast.FnRegionSummary.STACK_UNBOUNDED,
+                sast_out.summary.max_subtree_bytes,
+            );
+            checked_fn_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), checked_fn_count);
+    }
+}
+
+test "test_phase114g_shared_db_unused_rodata_fn_table_four_tier_dce" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Evaluating a module-level `.rodata` function-pointer table (`VEC_WRITER_VTABLE` or user `[DispatchVTable; 1]`)
+    // on a shared `CompilerDb` must never leak dead-stripped non-`extern` function relocations into subsequent
+    // `--dev` or `--release` compilations that do not reference that `.rodata` table:
+    var ro_db = try CompilerDb.init(allocator);
+    defer ro_db.deinit();
+    ro_db.setTargetSpec(TargetSpec.host());
+    ro_db.setSastStrict(true);
+    try ro_db.setInternalCore(true);
+
+    var ro_vfs = VfsSourceMap.init(allocator, &ro_db.interner);
+    defer ro_vfs.deinit(io);
+    ro_db.setVfsSourceMap(&ro_vfs);
+    const ro_core = try mountCoreTreeIntoDb(allocator, io, &ro_db, &ro_vfs, 1);
+
+    const mod_a_fid = FileId.fromInt(310);
+    const mod_a_src =
+        \\/# Module A: Static `.rodata` Function-Pointer Table Producer
+        \\/#
+        \\/# Populates `CompilerDb.rodata_pool` with a relocated function-pointer table.
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Single-callback dispatch table.
+        \\pub struct DispatchVTable {
+        \\    /| Callback computing an adjusted u32 result.
+        \\    pub apply: fn(u32): u32,
+        \\}
+        \\
+        \\// --------------------------------------- CONSTS ----------------------------------------
+        \\/| Static `.rodata` dispatch table holding a relocation to `internal_apply_cb`.
+        \\pub const SHARED_DISPATCH_VTABLE: [DispatchVTable; 1] = [
+        \\    DispatchVTable { apply: internal_apply_cb },
+        \\];
+        \\
+        \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Private callback referenced exclusively via `SHARED_DISPATCH_VTABLE`.
+        \\fn internal_apply_cb(seed: u32, /): u32 => seed +% 41_u32;
+        \\
+        \\// ---------------------------------------- MAIN -----------------------------------------
+        \\/| Exercises `SHARED_DISPATCH_VTABLE` across all 4 execution tiers.
+        \\pub fn main(): i32 {
+        \\    let vt_ptr: *DispatchVTable = SHARED_DISPATCH_VTABLE.as_slice().as_ptr();
+        \\    if vt_ptr.is_null() {
+        \\        return 2;
+        \\    }
+        \\    let out_val: u32 = (unsafe { vt_ptr.* }).apply(1_u32);
+        \\    return if out_val == 42_u32 => 0 else 1;
+        \\}
+    ++ "\n";
+    try assertZeroErrorsAndZeroWarningsOnDb(
+        allocator,
+        &ro_db,
+        &ro_vfs,
+        mod_a_fid,
+        "src/rodata_mod_a.cx",
+        "rodata_mod_a",
+        mod_a_src,
+    );
+    try runSixCombinationDifferentialCheckOnDb(
+        allocator,
+        io,
+        &ro_db,
+        &ro_vfs,
+        mod_a_fid,
+        &ro_core,
+        "rodata_mod_a",
+    );
+
+    const mod_b_fid = FileId.fromInt(311);
+    const mod_b_src =
+        \\/# Module B: Independent Entrypoint on the Same `CompilerDb` (`0` `.rodata` Table References)
+        \\/#
+        \\/# Verifies `codegen_c` and `codegen_llvm` prune `SHARED_DISPATCH_VTABLE` from `rodata_pool`.
+        \\
+        \\// ---------------------------------------- MAIN -----------------------------------------
+        \\/| Standalone entrypoint that does not reference `rodata_mod_a`.
+        \\pub fn main(): i32 => 0;
+    ++ "\n";
+    try assertZeroErrorsAndZeroWarningsOnDb(
+        allocator,
+        &ro_db,
+        &ro_vfs,
+        mod_b_fid,
+        "src/rodata_mod_b.cx",
+        "rodata_mod_b",
+        mod_b_src,
+    );
+    try runSixCombinationDifferentialCheckOnDb(
+        allocator,
+        io,
+        &ro_db,
+        &ro_vfs,
+        mod_b_fid,
+        &ro_core,
+        "rodata_mod_b",
+    );
 }

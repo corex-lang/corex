@@ -65,8 +65,14 @@ const LspTranscriptOutcome = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
+/// Semantic token legend index for `namespace` (`entity.name.namespace.corex`).
+const SEM_TOK_NAMESPACE: u32 = 0;
+
 /// Semantic token legend index for `method` (`entity.name.function.member.corex` func-cyan).
 const SEM_TOK_METHOD: u32 = 11;
+
+/// Semantic token legend index for `keyword` (`keyword.control.corex` / contextual `mod`).
+const SEM_TOK_KEYWORD: u32 = 13;
 
 /// Semantic token legend index for `operator` (`keyword.operator.corex` operator-red).
 const SEM_TOK_OPERATOR: u32 = 18;
@@ -457,7 +463,7 @@ fn resolvePathToFileUri(allocator: std.mem.Allocator, io: std.Io, disk_path: []c
     return std.fmt.allocPrint(allocator, "file:///{s}", .{norm_buf});
 }
 
-// ---------------------------------------- MAIN -----------------------------------------
+// ---------------------------------------- TESTS ----------------------------------------
 
 test "test_lsp_phase114g_custom_method_operators_and_stdlib_sast_hover_footers" {
     const allocator = std.testing.allocator;
@@ -1185,4 +1191,539 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
             prev_res_id = try allocator.dupe(u8, next_id);
         }
     }
+}
+
+test "test_lsp_phase114g_inline_mod_lexical_scopes_with_guard_and_spaced_dual_use_tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "inline_mod_scopes");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase114g-inline-mod\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    const sub_cx =
+        "/# Exported Submodule for Spaced Dual-Binding `use ./sub & .Item;` Verification\n" ++
+        "/#\n" ++
+        "/# Supplies `Item` imported simultaneously alongside the `sub` module namespace.\n\n" ++
+        "// ---------------------------------------- TYPES ----------------------------------------\n" ++
+        "/| Simple exported payload item.\n" ++
+        "pub struct Item {\n" ++
+        "    /| Stored count.\n" ++
+        "    pub count: u32,\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/sub.cx", sub_cx);
+
+    const mod_cx =
+        "/# Nested Inline `mod` Lexical Scopes, `with` Guard Navigation & Dual `use` Tokens Fixture\n" ++
+        "/#\n" ++
+        "/# Exercises `[BUG-D1]` lexical resolution inside `Outer` and `Inner` plus quiet `/` and `&`.\n\n" ++
+        "use ./sub & .Item;\n\n" ++
+        "// ---------------------------------------- TYPES ----------------------------------------\n" ++
+        "/| RAII guard used inside `with guard := …` navigation tests.\n" ++
+        "pub struct LocalGuard {\n" ++
+        "    /| Payload value.\n" ++
+        "    pub val: u32,\n" ++
+        "}\n\n" ++
+        "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
+        "impl LocalGuard {\n" ++
+        "    /| Creates a `LocalGuard`.\n" ++
+        "    pub fn new(val: u32, /): LocalGuard => LocalGuard { val };\n" ++
+        "}\n\n" ++
+        "impl AutoDrop for LocalGuard {\n" ++
+        "    /| Zeroes `self.val` on scope exit.\n" ++
+        "    pub fn drop(&mut self) {\n" ++
+        "        self.val = 0_u32;\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| Outer inline sub-module (`SW-047`).\n" ++
+        "pub mod Outer {\n" ++
+        "    /| Private `@attribute_schema` visible inside `Outer` and nested `Inner`.\n" ++
+        "    @attribute_schema(targets: [.Fn])\n" ++
+        "    struct InOuterAttr {\n" ++
+        "        /| Per-invocation quota inside `Outer`.\n" ++
+        "        pub quota: u32 = 5_u32,\n" ++
+        "    }\n\n" ++
+        "    /| Private helper visible to `Outer` and `Inner`.\n" ++
+        "    fn outer_secret_fn(): u32 => 10_u32;\n\n" ++
+        "    /| Nested private inline sub-module (`SW-047`).\n" ++
+        "    mod Inner {\n" ++
+        "        /| Private box type visible only inside `Inner`.\n" ++
+        "        struct InnerPrivBox {\n" ++
+        "            /| Boxed tag.\n" ++
+        "            tag: u32,\n" ++
+        "        }\n\n" ++
+        "        /| Private mode enum tested via `inner_pick(.` completion.\n" ++
+        "        enum InnerMode {\n" ++
+        "            /| Fast branch.\n" ++
+        "            Fast,\n" ++
+        "            /| Safe branch.\n" ++
+        "            Safe,\n" ++
+        "        }\n\n" ++
+        "        /| Private helper inside `Inner`.\n" ++
+        "        fn inner_pick(mode: InnerMode, /): u32 => match mode {\n" ++
+        "            .Fast => 1_u32,\n" ++
+        "            .Safe => 2_u32,\n" ++
+        "        };\n\n" ++
+        "        /| Exercises `@in_outer(quota: …)`, `with guard := …`, and `Inner` lexical completions.\n" ++
+        "        @in_outer(quota: 9_u32)\n" ++
+        "        pub(super) fn run_inner(seed: Item, /): u32 {\n" ++
+        "            let boxed = InnerPrivBox { tag: seed.count +% (sub.Item { count: 2_u32 }).count };\n" ++
+        "            with guard := LocalGuard.new(boxed.tag) {\n" ++
+        "                return guard.val +% outer_secret_fn() +% inner_pick(.Fast);\n" ++
+        "            }\n" ++
+        "        }\n" ++
+        "    }\n\n" ++
+        "    /| Public entrypoint inside `Outer` calling `Inner.run_inner`.\n" ++
+        "    pub fn probe_outer(item: Item, /): u32 {\n" ++
+        "        return outer_secret_fn() +% Inner.run_inner(item);\n" ++
+        "    }\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", mod_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const lib_disk = try std.fmt.allocPrint(allocator, "{s}/src/lib.cx", .{ws_dir});
+    defer allocator.free(lib_disk);
+    const lib_uri = try resolvePathToFileUri(allocator, io, lib_disk);
+    defer allocator.free(lib_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    const outer_decl_pos = locateUtf8Offset(mod_cx, "pub mod Outer", "pub mod ".len + 1);
+    const guard_decl_pos = locateUtf8Offset(mod_cx, "with guard := LocalGuard", "with ".len);
+    const guard_use_pos = locateUtf8Offset(mod_cx, "return guard.val", "return ".len + 2);
+    const in_mod_attr_key_pos = locateUtf8Offset(mod_cx, "@in_outer(quota: 9_u32)", "@in_outer(".len + 2);
+    const outer_comp_pos = locateUtf8Offset(mod_cx, "return outer_secret_fn() +% Inner", "return ".len);
+    const inner_comp_pos = locateUtf8Offset(mod_cx, "return guard.val +%", "return ".len);
+    const inner_call_dot_pos = locateUtf8Offset(mod_cx, "inner_pick(.Fast)", "inner_pick(.".len);
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, lib_uri, 1, mod_cx);
+
+    const reqs = [_][]u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"textDocument/documentSymbol\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{lib_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{lib_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, outer_decl_pos.line, outer_decl_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, guard_use_pos.line, guard_use_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, guard_use_pos.line, guard_use_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, in_mod_attr_key_pos.line, in_mod_attr_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, outer_comp_pos.line, outer_comp_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, inner_comp_pos.line, inner_comp_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, inner_call_dot_pos.line, inner_call_dot_pos.character },
+        ),
+    };
+    defer for (reqs) |req_buf| allocator.free(req_buf);
+    for (reqs) |req_buf| {
+        try appendLspFrame(allocator, &inbound, req_buf);
+    }
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+
+    const pub_diag = findLastPublishDiagnosticsForUri(out.frames, lib_uri).?;
+    if (std.mem.indexOf(u8, pub_diag, "\"diagnostics\":[]") == null) {
+        std.debug.print("unexpected inline mod diagnostics:\n{s}\n", .{pub_diag});
+    }
+    try std.testing.expect(std.mem.indexOf(u8, pub_diag, "\"diagnostics\":[]") != null);
+
+    // [1] `documentSymbol`: `Outer` & nested `Inner` carry `SymbolKind.Module` (`"kind":2`, omitting empty `detail`):
+    const doc_sym_frame = findFrameByIdFragment(out.frames, "\"id\":40").?;
+    try std.testing.expect(std.mem.indexOf(u8, doc_sym_frame, "\"name\":\"Outer\",\"kind\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_sym_frame, "\"name\":\"Inner\",\"kind\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_sym_frame, "\"name\":\"InnerPrivBox\"") != null);
+
+    // [2] `semanticTokens/full`: `SEM_TOK_KEYWORD` on `mod`, `SEM_TOK_NAMESPACE` on `Outer`/`Inner`,
+    //     and quiet punctuation (`null`) on `/` and `&` in `use ./sub & .Item;`:
+    const sem_frame = findFrameByIdFragment(out.frames, "\"id\":41").?;
+    const raw_data = try extractJsonU32Array(allocator, sem_frame, "\"data\":[");
+    defer allocator.free(raw_data);
+    const tokens = try decodeSemanticTokensAlloc(allocator, raw_data);
+    defer allocator.free(tokens);
+
+    const outer_mod_kw_pos = locateUtf8Offset(mod_cx, "pub mod Outer", "pub ".len);
+    const outer_name_pos = locateUtf8Offset(mod_cx, "pub mod Outer", "pub mod ".len);
+    const inner_mod_kw_pos = locateUtf8Offset(mod_cx, "mod Inner", 0);
+    const inner_name_pos = locateUtf8Offset(mod_cx, "mod Inner", "mod ".len);
+    try std.testing.expectEqual(SEM_TOK_KEYWORD, findSemanticTokenAt(tokens, outer_mod_kw_pos, 3).?.tok_type);
+    try std.testing.expectEqual(SEM_TOK_NAMESPACE, findSemanticTokenAt(tokens, outer_name_pos, 5).?.tok_type);
+    try std.testing.expectEqual(SEM_TOK_KEYWORD, findSemanticTokenAt(tokens, inner_mod_kw_pos, 3).?.tok_type);
+    try std.testing.expectEqual(SEM_TOK_NAMESPACE, findSemanticTokenAt(tokens, inner_name_pos, 5).?.tok_type);
+
+    const use_slash_pos = locateUtf8Offset(mod_cx, "use ./sub & .Item;", "use .".len);
+    const use_amp_pos = locateUtf8Offset(mod_cx, "use ./sub & .Item;", "use ./sub ".len);
+    const use_sub_pos = locateUtf8Offset(mod_cx, "use ./sub & .Item;", "use ./".len);
+    try std.testing.expect(findSemanticTokenAt(tokens, use_slash_pos, 1) == null);
+    try std.testing.expect(findSemanticTokenAt(tokens, use_amp_pos, 1) == null);
+    try std.testing.expectEqual(SEM_TOK_NAMESPACE, findSemanticTokenAt(tokens, use_sub_pos, 3).?.tok_type);
+
+    // [3] Hover on `Outer`, hover/definition on `with guard := …`, and in-mod `@in_outer(quota: …)` hover:
+    const hover_outer = findFrameByIdFragment(out.frames, "\"id\":42").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_outer, "Outer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_outer, "Outer inline sub-module") != null);
+
+    const hover_guard = findFrameByIdFragment(out.frames, "\"id\":43").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_guard, "guard") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_guard, "LocalGuard") != null);
+
+    const def_guard = findFrameByIdFragment(out.frames, "\"id\":44").?;
+    var guard_def_buf: [80]u8 = undefined;
+    const expected_guard_def = try std.fmt.bufPrint(
+        &guard_def_buf,
+        "\"start\":{{\"line\":{d},\"character\":{d}}}",
+        .{ guard_decl_pos.line, guard_decl_pos.character },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, def_guard, expected_guard_def) != null);
+
+    const hover_in_mod_attr = findFrameByIdFragment(out.frames, "\"id\":45").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_in_mod_attr, "InOuterAttr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_in_mod_attr, "quota: u32 = 5_u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_in_mod_attr, "Per-invocation quota inside `Outer`.") != null);
+
+    // [4] `Ctrl+Space` `textDocument/completion` inside `Outer` vs. `Inner` (`[BUG-D1]`):
+    const comp_outer = findFrameByIdFragment(out.frames, "\"id\":46").?;
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"outer_secret_fn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"InOuterAttr\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"Inner\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"inner_pick\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"InnerPrivBox\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_outer, "\"label\":\"boxed\"") == null);
+
+    const comp_inner = findFrameByIdFragment(out.frames, "\"id\":47").?;
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"inner_pick\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"InnerPrivBox\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"InnerMode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"outer_secret_fn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"InOuterAttr\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner, "\"label\":\"guard\"") != null);
+
+    const comp_inner_call_dot = findFrameByIdFragment(out.frames, "\"id\":48").?;
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner_call_dot, "\"label\":\"Fast\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_inner_call_dot, "\"label\":\"Safe\"") != null);
+}
+
+test "test_lsp_phase114g_max_unused_ranges_cap_on_large_dead_tail" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "unused_cap_1024");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase114g-cap\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    var src_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer src_buf.deinit(allocator);
+    try src_buf.appendSlice(
+        allocator,
+        "/# `MAX_UNUSED_RANGES = 1024` Bounded Dead-Tail Fixture (`[BUG-D2]`)\n" ++
+            "/#\n" ++
+            "/# Precedes `1,300` unreachable lines with an early `return` to test `unusedRanges` capping.\n\n" ++
+            "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
+            "/| Function with an early `return` followed by `1,300` unreachable lines.\n" ++
+            "pub fn huge_dead_tail(): u32 {\n" ++
+            "    var acc: u32 = 1_u32;\n" ++
+            "    return acc;\n",
+    );
+    var line_i: usize = 0;
+    while (line_i < 1300) : (line_i += 1) {
+        try src_buf.appendSlice(allocator, "    acc +%= 1_u32;\n");
+    }
+    try src_buf.appendSlice(allocator, "}\n");
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", src_buf.items);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const lib_disk = try std.fmt.allocPrint(allocator, "{s}/src/lib.cx", .{ws_dir});
+    defer allocator.free(lib_disk);
+    const lib_uri = try resolvePathToFileUri(allocator, io, lib_disk);
+    defer allocator.free(lib_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, lib_uri, 1, src_buf.items);
+    {
+        const diag_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{lib_uri},
+        );
+        defer allocator.free(diag_req);
+        try appendLspFrame(allocator, &inbound, diag_req);
+    }
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1024), lsp_server.MAX_UNUSED_RANGES);
+
+    for ([_][]const u8{
+        findLastPublishDiagnosticsForUri(out.frames, lib_uri).?,
+        findFrameByIdFragment(out.frames, "\"id\":50").?,
+    }) |diag_frame| {
+        try std.testing.expect(std.mem.indexOf(u8, diag_frame, "W0401") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"tags\":[1]") != null);
+        const unused_pos = std.mem.indexOf(u8, diag_frame, "\"unusedRanges\":[").?;
+        const unused_slice = diag_frame[unused_pos..];
+        try std.testing.expectEqual(
+            lsp_server.MAX_UNUSED_RANGES,
+            countOccurrences(unused_slice, "{\"start\":{"),
+        );
+    }
+}
+
+test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_references" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "cross_file_attr_rename");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase114g-cross-attr\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    const schema_cx =
+        "/# Cross-Module `@attribute_schema` Declaration Fixture\n" ++
+        "/#\n" ++
+        "/# Exports `WorkerJobAttr` (`field_key`) imported selectively by `src/handlers.cx`.\n\n" ++
+        "// ---------------------------------------- TYPES ----------------------------------------\n" ++
+        "/| Worker job routing schema.\n" ++
+        "@attribute_schema(targets: [.Fn])\n" ++
+        "pub struct WorkerJobAttr {\n" ++
+        "    /| Logical queue routing key.\n" ++
+        "    pub field_key: str = \"default\",\n" ++
+        "    /| Retry ceiling.\n" ++
+        "    pub retries: u32 = 2_u32,\n" ++
+        "}\n";
+    const handlers_cx =
+        "/# Cross-Module `@worker_job(field_key: …)` Consumer Fixture\n" ++
+        "/#\n" ++
+        "/# Exercises bidirectional `F2` rename and cross-file `references` across `schema.cx` and `handlers.cx`.\n\n" ++
+        "use ./schema.worker_job;\n\n" ++
+        "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
+        "/| First worker handler.\n" ++
+        "@worker_job(field_key: \"alpha\", retries: 4_u32)\n" ++
+        "pub fn first_job(): u32 => 1_u32;\n\n" ++
+        "/| Second worker handler.\n" ++
+        "@worker_job(field_key: \"beta\")\n" ++
+        "pub fn second_job(): u32 => 2_u32;\n";
+
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/schema.cx", schema_cx);
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/handlers.cx", handlers_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const schema_disk = try std.fmt.allocPrint(allocator, "{s}/src/schema.cx", .{ws_dir});
+    defer allocator.free(schema_disk);
+    const schema_uri = try resolvePathToFileUri(allocator, io, schema_disk);
+    defer allocator.free(schema_uri);
+    const handlers_disk = try std.fmt.allocPrint(allocator, "{s}/src/handlers.cx", .{ws_dir});
+    defer allocator.free(handlers_disk);
+    const handlers_uri = try resolvePathToFileUri(allocator, io, handlers_disk);
+    defer allocator.free(handlers_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    const decl_key_pos = locateUtf8Offset(schema_cx, "pub field_key: str", "pub ".len + 2);
+    const use_key_pos = locateUtf8Offset(handlers_cx, "field_key: \"alpha\"", 3);
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, schema_uri, 1, schema_cx);
+    try appendDidOpenFrame(allocator, &inbound, handlers_uri, 1, handlers_cx);
+
+    const reqs = [_][]u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"textDocument/references\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"context\":{{\"includeDeclaration\":true}}}}}}",
+            .{ schema_uri, decl_key_pos.line, decl_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"textDocument/references\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"context\":{{\"includeDeclaration\":true}}}}}}",
+            .{ handlers_uri, use_key_pos.line, use_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ schema_uri, decl_key_pos.line, decl_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"newName\":\"queue_key\"}}}}",
+            .{ schema_uri, decl_key_pos.line, decl_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ handlers_uri, use_key_pos.line, use_key_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"newName\":\"topic_key\"}}}}",
+            .{ handlers_uri, use_key_pos.line, use_key_pos.character },
+        ),
+    };
+    defer for (reqs) |req_buf| allocator.free(req_buf);
+    for (reqs) |req_buf| {
+        try appendLspFrame(allocator, &inbound, req_buf);
+    }
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(
+        std.mem.indexOf(u8, findLastPublishDiagnosticsForUri(out.frames, schema_uri).?, "\"diagnostics\":[]") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, findLastPublishDiagnosticsForUri(out.frames, handlers_uri).?, "\"diagnostics\":[]") != null,
+    );
+
+    // Cross-file `references` from both `schema.cx` declaration and `handlers.cx` `@worker_job(field_key: …)` site:
+    for ([_][]const u8{ "\"id\":60", "\"id\":61" }) |ref_id| {
+        const ref_frame = findFrameByIdFragment(out.frames, ref_id).?;
+        try std.testing.expectEqual(@as(usize, 3), countOccurrences(ref_frame, "\"uri\":"));
+        try std.testing.expectEqual(@as(usize, 1), countOccurrences(ref_frame, schema_uri));
+        try std.testing.expectEqual(@as(usize, 2), countOccurrences(ref_frame, handlers_uri));
+    }
+
+    // Direction 1 (`schema.cx` `pub field_key:` -> `@worker_job(field_key: …)` in `handlers.cx`):
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":62").?, "\"placeholder\":\"field_key\"") != null,
+    );
+    const rename_from_schema = findFrameByIdFragment(out.frames, "\"id\":63").?;
+    try std.testing.expect(std.mem.indexOf(u8, rename_from_schema, schema_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rename_from_schema, handlers_uri) != null);
+    try std.testing.expectEqual(@as(usize, 3), countOccurrences(rename_from_schema, "\"newText\":\"queue_key\""));
+
+    // Direction 2 (`handlers.cx` `@worker_job(field_key: …)` -> `pub field_key:` in `schema.cx`):
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":64").?, "\"placeholder\":\"field_key\"") != null,
+    );
+    const rename_from_handler = findFrameByIdFragment(out.frames, "\"id\":65").?;
+    try std.testing.expect(std.mem.indexOf(u8, rename_from_handler, schema_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rename_from_handler, handlers_uri) != null);
+    try std.testing.expectEqual(@as(usize, 3), countOccurrences(rename_from_handler, "\"newText\":\"topic_key\""));
 }

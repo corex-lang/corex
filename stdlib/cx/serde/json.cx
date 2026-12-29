@@ -78,8 +78,6 @@ pub struct TapeWord {
     pub raw: u64,
 }
 
-@compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must be exactly 8 bytes");
-
 /| Arena-allocated flat 64-bit JSON document tape borrowing unescaped strings directly from `raw_utf8`.
 pub struct JsonTape {
     /| Original validated UTF-8 input slice.
@@ -133,8 +131,6 @@ pub enum LspFrameError {
     /| Payload failed UTF-8 or RFC 8259 `JsonTape` validation.
     Json(LspJsonError),
 }
-
-@compile_assert(@size_of[LspFrameError]() <= 16_usize, "LspFrameError must fit in 16 bytes");
 
 /| Stage-1 64-byte character class bitmasks produced identically by SIMD and SWAR classifiers.
 @derive(Copy, Equatable, Debug)
@@ -3062,10 +3058,12 @@ pub fn read_lsp_frame(
                 if not db.is_ascii_digit() {
                     return .Err(.MalformedHeader);
                 }
-                let next_mul: usize = parsed_len.checked_mul(10_usize)
-                    orelse return .Err(.MalformedHeader);
-                parsed_len = next_mul.checked_add((db - b'0') as usize)
-                    orelse return .Err(.MalformedHeader);
+                if parsed_len.checked_mul(10_usize) is .Some(next_mul)
+                    and next_mul.checked_add((db - b'0') as usize) is .Some(next_len) {
+                    parsed_len = next_len;
+                } else {
+                    return .Err(.MalformedHeader);
+                }
                 d_idx += 1_usize;
             }
             content_length = .Some(parsed_len);
@@ -3139,3 +3137,7 @@ pub fn write_lsp_frame[T: Serialize](out: &mut Writer, payload: &T, /): unit!IoE
     out.write_all(json_bytes.as_slice())?;
     return out.flush();
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must be exactly 8 bytes");
+@compile_assert(@size_of[LspFrameError]() <= 16_usize, "LspFrameError must fit in 16 bytes");

@@ -2385,7 +2385,8 @@ pub const AbiClassifier = struct {
                     .piece_count = 2,
                 };
             } else {
-                const has_interior_mut = resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
+                const has_interior_mut = resolver.pool.hasInteriorMut(param.type_id, resolver.sym_table) or
+                    resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
                 const ref_attrs: ParamAttrFlags = .{
                     .is_noalias = !has_interior_mut,
                     .is_nonnull = true,
@@ -2846,7 +2847,8 @@ pub const AbiClassifier = struct {
                     .piece_count = 1,
                 };
             } else {
-                const has_interior_mut = resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
+                const has_interior_mut = resolver.pool.hasInteriorMut(param.type_id, resolver.sym_table) or
+                    resolver.pool.hasInteriorMut(param_abi_ty, resolver.sym_table);
                 const ref_attrs: ParamAttrFlags = .{
                     .is_noalias = !has_interior_mut,
                     .is_nonnull = true,

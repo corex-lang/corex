@@ -378,16 +378,6 @@ const FRAMING_CHUNKED: u8 = 2;
 /| Compact `Response.framing_kind` code for `BodyFraming.CloseDelimited` (`3`).
 const FRAMING_CLOSE_DELIMITED: u8 = 3;
 
-@compile_assert(
-    @size_of[HeaderSpan]() == 8_usize,
-    "HeaderSpan must occupy exactly 8 bytes (two Span16 views)",
-);
-
-@compile_assert(
-    @size_of[Response]() <= 256_usize,
-    "Response must stay <= 256 bytes",
-);
-
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- Character Classes & Scanners ----------------
 /| Returns a canonical static zero-length `&[(str, str)]` slice with zero frame provenance.
@@ -3023,6 +3013,17 @@ impl Scoped for Client {
         self.close();
     }
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(
+    @size_of[HeaderSpan]() == 8_usize,
+    "HeaderSpan must occupy exactly 8 bytes (two Span16 views)",
+);
+
+@compile_assert(
+    @size_of[Response]() <= 256_usize,
+    "Response must stay <= 256 bytes",
+);
 
 // ---------------------------------------- TESTS ----------------------------------------
 test "RFC 9112 1xx and 204 framing anti-smuggling rejections" {

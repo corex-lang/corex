@@ -155,7 +155,7 @@ pub const UpgradeRuleId = enum(u8) {
     ur_29_02_return_docstring_fat_arrow = 31,
     /// `UR-30-00`: Relocates `root.cx`/`src/mod.cx` to `lib.cx` and nested `**/mod.cx` to `<dir>.cx` with `@cfg(…);` headers (`E0023`).
     ur_30_00_relocate_mod_and_root_files = 32,
-    /// `UR-30-01`: Removes retired `mod <name>;` declarations and unwraps inline `mod <name> { … }` blocks (`E0250`).
+    /// `UR-30-01`: Removes retired out-of-line `mod <name>;` file declarations (`E0250`).
     ur_30_01_remove_mod_declarations = 33,
     /// `UR-30-02`: Splits dotted `use` paths at the resolved `ModuleId` boundary into `/` module specs + `.` symbol trees (`E0254`).
     ur_30_02_dual_axis_slash_module_paths = 34,
@@ -673,7 +673,7 @@ pub const UPGRADE_RULE_CATALOG: [UPGRADE_RULE_COUNT]UpgradeRuleDescriptor = .{
         .applicability = .machine_applicable,
         .is_mandatory_syntax = true,
         .related_diagnostic = .e0250_retired_mod_declaration,
-        .summary = "Remove retired 'mod <name>;' declarations and unwrap inline 'mod <name> { … }' helper blocks.",
+        .summary = "Remove retired out-of-line 'mod <name>;' file declarations.",
     },
     .{
         .id = .ur_30_02_dual_axis_slash_module_paths,

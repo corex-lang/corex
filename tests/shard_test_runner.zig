@@ -224,6 +224,7 @@ fn runTerminalMode(init: std.process.Init.Minimal, shard_spec: ShardSpec) void {
     var skip_count: usize = 0;
     var fail_count: usize = 0;
     var leak_total: usize = 0;
+    var total_log_err_count: usize = 0;
 
     for (shard_indices, 0..) |real_idx, i| {
         const test_fn = builtin.test_functions[real_idx];
@@ -237,6 +238,7 @@ fn runTerminalMode(init: std.process.Init.Minimal, shard_spec: ShardSpec) void {
             .environ = init.environ,
         });
         std.testing.log_level = .warn;
+        active_log_err_count = 0;
 
         std.debug.print("{d}/{d} {s}...", .{ i + 1, shard_indices.len, test_fn.name });
         if (test_fn.func()) |_| {
@@ -260,14 +262,21 @@ fn runTerminalMode(init: std.process.Init.Minimal, shard_spec: ShardSpec) void {
         if (std.testing.allocator_instance.deinit() != 0) {
             leak_total += 1;
         }
+        total_log_err_count +|= active_log_err_count;
     }
 
-    if (ok_count == shard_indices.len) {
+    if (ok_count == shard_indices.len and leak_total == 0 and total_log_err_count == 0) {
         std.debug.print("All {d} tests passed.\n", .{ok_count});
     } else {
         std.debug.print("{d} passed; {d} skipped; {d} failed.\n", .{ ok_count, skip_count, fail_count });
+        if (leak_total != 0 or total_log_err_count != 0) {
+            std.debug.print(
+                "{d} tests leaked memory; {d} unexpected error logs.\n",
+                .{ leak_total, total_log_err_count },
+            );
+        }
     }
-    if (leak_total != 0 or active_log_err_count != 0 or fail_count != 0) {
+    if (leak_total != 0 or total_log_err_count != 0 or fail_count != 0) {
         std.process.exit(1);
     }
 }

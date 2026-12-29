@@ -55,6 +55,21 @@ pub struct AtomicUsize {
     inner: UnsafeCell[usize],
 }
 
+// -------------------------------------- INTERNALS --------------------------------------
+/| Upgrades invalid dynamic runtime `load` / `compare_exchange` `failure` orderings without dropping barriers.
+fn normalize_load_order(order: Ordering, /): Ordering => match order {
+    .Relaxed => .Relaxed,
+    .Acquire | .AcqRel => .Acquire,
+    .Release | .SeqCst => .SeqCst,
+};
+
+/| Upgrades invalid dynamic runtime `store` orderings without dropping barriers.
+fn normalize_store_order(order: Ordering, /): Ordering => match order {
+    .Relaxed => .Relaxed,
+    .Release | .AcqRel => .Release,
+    .Acquire | .SeqCst => .SeqCst,
+};
+
 // ------------------------------------- PUBLIC API --------------------------------------
 impl AtomicBool {
     /| Constructs an `AtomicBool` initialized to `is_initial_set`.
@@ -70,17 +85,17 @@ impl AtomicBool {
         return (own inner).into_inner() != 0_u8;
     }
 
-    /| Atomically loads the boolean flag with `order` (`default: .SeqCst`).
+    /| Atomically loads the boolean flag with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): bool => unsafe {
-        @atomic_load(self.inner.get().cast_const(), order) != 0_u8
+        @atomic_load(self.inner.get().cast_const(), normalize_load_order(order)) != 0_u8
     };
 
-    /| Atomically stores `is_next_set` into `self` with `order` (`default: .SeqCst`).
+    /| Atomically stores `is_next_set` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, is_next_set: bool, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store(self.inner.get(), is_next_set as u8, order);
+            @atomic_store(self.inner.get(), is_next_set as u8, normalize_store_order(order));
         }
     }
 
@@ -109,6 +124,7 @@ impl AtomicBool {
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior flag.
+    /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
@@ -126,7 +142,7 @@ impl AtomicBool {
                 current_val as u8,
                 desired_val as u8,
                 success,
-                failure,
+                normalize_load_order(failure),
                 is_weak,
             )
         };
@@ -153,17 +169,17 @@ impl AtomicU32 {
         return (own inner).into_inner();
     }
 
-    /| Atomically loads the `u32` value with `order` (`default: .SeqCst`).
+    /| Atomically loads the `u32` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u32 => unsafe {
-        @atomic_load(self.inner.get().cast_const(), order)
+        @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
-    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
+    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u32, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store(self.inner.get(), next_val, order);
+            @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
         }
     }
 
@@ -216,6 +232,7 @@ impl AtomicU32 {
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
+    /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
@@ -233,7 +250,7 @@ impl AtomicU32 {
                 current_val,
                 desired_val,
                 success,
-                failure,
+                normalize_load_order(failure),
                 is_weak,
             )
         };
@@ -259,17 +276,17 @@ impl AtomicU64 {
         return (own inner).into_inner();
     }
 
-    /| Atomically loads the `u64` value with `order` (`default: .SeqCst`).
+    /| Atomically loads the `u64` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u64 => unsafe {
-        @atomic_load(self.inner.get().cast_const(), order)
+        @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
-    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
+    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u64, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store(self.inner.get(), next_val, order);
+            @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
         }
     }
 
@@ -322,6 +339,7 @@ impl AtomicU64 {
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
+    /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
@@ -339,7 +357,7 @@ impl AtomicU64 {
                 current_val,
                 desired_val,
                 success,
-                failure,
+                normalize_load_order(failure),
                 is_weak,
             )
         };
@@ -365,17 +383,17 @@ impl AtomicUsize {
         return (own inner).into_inner();
     }
 
-    /| Atomically loads the `usize` value with `order` (`default: .SeqCst`).
+    /| Atomically loads the `usize` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): usize => unsafe {
-        @atomic_load(self.inner.get().cast_const(), order)
+        @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
-    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`).
+    /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: usize, /, *, order: Ordering = .SeqCst) {
         unsafe {
-            @atomic_store(self.inner.get(), next_val, order);
+            @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
         }
     }
 
@@ -428,6 +446,7 @@ impl AtomicUsize {
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
+    /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
@@ -445,7 +464,7 @@ impl AtomicUsize {
                 current_val,
                 desired_val,
                 success,
-                failure,
+                normalize_load_order(failure),
                 is_weak,
             )
         };
@@ -494,4 +513,33 @@ test "atomic u32/bool UnsafeCell interior mutability, bitwise/minmax RMW, and ru
     }
     fence(order: .Relaxed);
     fence(order: rt_ord);
+
+    // Dynamic runtime invalid `load` / `store` / `failure` orderings conservatively upgrade without dropping barriers:
+    if normalize_load_order(.Relaxed) != .Relaxed
+        or normalize_load_order(.Acquire) != .Acquire
+        or normalize_load_order(.AcqRel) != .Acquire
+        or normalize_load_order(.Release) != .SeqCst
+        or normalize_load_order(.SeqCst) != .SeqCst {
+        @panic("normalize_load_order must upgrade .AcqRel -> .Acquire and .Release -> .SeqCst");
+    }
+    if normalize_store_order(.Relaxed) != .Relaxed
+        or normalize_store_order(.Release) != .Release
+        or normalize_store_order(.AcqRel) != .Release
+        or normalize_store_order(.Acquire) != .SeqCst
+        or normalize_store_order(.SeqCst) != .SeqCst {
+        @panic("normalize_store_order must upgrade .AcqRel -> .Release and .Acquire -> .SeqCst");
+    }
+    var dyn_order: Ordering = .Relaxed;
+    let dyn_cell = AtomicUsize.new(7_usize);
+    dyn_order = .Acquire;
+    dyn_cell.store(19_usize, order: dyn_order);
+    dyn_order = .Release;
+    if dyn_cell.load(order: dyn_order) != 19_usize {
+        @panic("AtomicUsize.load with dynamic .Release must observe stored value 19");
+    }
+    if dyn_cell.compare_exchange(0_usize, 1_usize, success: .AcqRel, failure: dyn_order) is not .Err(
+        19_usize,
+    ) {
+        @panic("AtomicUsize.compare_exchange with dynamic failure .Release must return .Err(19)");
+    }
 }

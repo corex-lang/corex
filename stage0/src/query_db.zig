@@ -11602,8 +11602,8 @@ pub const CompilerDb = struct {
                     const cm_sym = ctx.db.symbol_table.getSymbol(SymbolIndex.fromInt(impl_kv.key_ptr.*)).*;
                     if (cm_sym.kind == .fn_sym and cm_sym.name == method_name and !cm_sym.scope_id.isNone()) {
                         const cm_scope = ctx.db.symbol_table.scope_arena.getScope(cm_sym.scope_id);
-                        if (cm_scope.kind == .nominal_type_scope and !cm_scope.owner_def_id.isNone()) {
-                            if (ctx.db.symbol_table.def_to_symbol.get(cm_scope.owner_def_id.asInt())) |nom_owner_idx| {
+                        if (cm_scope.kind == .nominal_type_scope) {
+                            if (ctx.db.symbol_table.resolveScopeOwnerSymbol(cm_sym.scope_id)) |nom_owner_idx| {
                                 if (!ctx.seen_noms.contains(nom_owner_idx.asInt())) continue;
                             }
                         }
@@ -12395,12 +12395,26 @@ pub const CompilerDb = struct {
         const load_ty = if (!expected_ty.isError()) expected_ty else artifact.type_id;
         const unwrapped_load = self.type_pool.unwrapUnderlyingType(load_ty);
         const unwrapped_art = self.type_pool.unwrapUnderlyingType(artifact.type_id);
-        if (unwrapped_load != unwrapped_art and !unwrapped_load.isPrimitiveOrSentinel()) {
+        var live_art_ty = unwrapped_art;
+        if (!target_def.isNone()) {
+            if (self.symbol_table.def_to_symbol.get(target_def.asInt())) |live_sym_idx| {
+                if (!live_sym_idx.isNone() and live_sym_idx.asInt() < self.symbol_table.countSymbols()) {
+                    const sym_ty = self.type_pool.unwrapUnderlyingType(
+                        self.symbol_table.getSymbol(live_sym_idx).type_id,
+                    );
+                    if (!sym_ty.isError()) live_art_ty = sym_ty;
+                }
+            }
+        }
+        if ((unwrapped_load != unwrapped_art or unwrapped_load != live_art_ty) and
+            !unwrapped_load.isPrimitiveOrSentinel())
+        {
             const load_node = self.type_pool.getNode(unwrapped_load);
-            if ((load_node.tag == .ref_ty or load_node.tag == .raw_ptr_ty) and
-                self.type_pool.unwrapUnderlyingType(TypeId.fromInt(load_node.lhs)) == unwrapped_art)
-            {
-                return .{ .sym_ptr = .{ .alloc_id = artifact.rodata_id, .byte_offset = 0 } };
+            if (load_node.tag == .ref_ty or load_node.tag == .mut_ref_ty or load_node.tag == .raw_ptr_ty) {
+                const load_pointee = self.type_pool.unwrapUnderlyingType(TypeId.fromInt(load_node.lhs));
+                if (load_pointee == unwrapped_art or load_pointee == live_art_ty) {
+                    return .{ .sym_ptr = .{ .alloc_id = artifact.rodata_id, .byte_offset = 0 } };
+                }
             }
         }
         return vm.loadTypedSlotFromMemory(.{ .alloc_id = artifact.rodata_id, .byte_offset = 0 }, load_ty);
@@ -19348,15 +19362,10 @@ pub const CompilerDb = struct {
                                                 callee_sym = st_ptr.getNodeSymbol(NodeIndex.fromInt(ast_node.lhs.payload));
                                             }
                                             const unwrapped_callee = unwrapToCanonicalRenameTarget(&self.symbol_table, callee_sym);
-                                            const param_sc_owner = if (!target_sym.scope_id.isNone() and
-                                                target_sym.scope_id.asInt() < self.symbol_table.scope_arena.countScopes())
-                                                self.symbol_table.scope_arena.getScope(target_sym.scope_id).owner_def_id
-                                            else
-                                                DefId.NONE;
+                                            const param_sc_owner_sym = self.symbol_table.resolveScopeOwnerSymbol(target_sym.scope_id);
                                             const is_matching_callee = !unwrapped_callee.isNone() and
                                                 (self.symbol_table.getSymbol(unwrapped_callee).target_scope == target_sym.scope_id or
-                                                    (!param_sc_owner.isNone() and
-                                                        self.symbol_table.def_to_symbol.get(param_sc_owner.asInt()) == unwrapped_callee));
+                                                    (param_sc_owner_sym != null and param_sc_owner_sym.? == unwrapped_callee));
                                             const call_cst = scan_parsed.ast_arena.getCstOrigin(ast_id);
                                             if (is_matching_callee and !call_cst.isNone() and
                                                 call_cst.asInt() < scan_parsed.cst_arena.countNodes())
@@ -20752,8 +20761,8 @@ pub const CompilerDb = struct {
         if (srec.kind == .local_let_sym or srec.kind == .local_var_sym or srec.kind == .param_sym) return;
         if (!srec.scope_id.isNone() and srec.scope_id.asInt() < self.symbol_table.scope_arena.countScopes()) {
             const sc = self.symbol_table.scope_arena.getScope(srec.scope_id);
-            if (sc.kind == .trait_scope and !sc.owner_def_id.isNone()) {
-                if (self.symbol_table.def_to_symbol.get(sc.owner_def_id.asInt())) |tr_idx| {
+            if (sc.kind == .trait_scope) {
+                if (self.symbol_table.resolveScopeOwnerSymbol(srec.scope_id)) |tr_idx| {
                     self.symbol_table.markImportedTraitUsed(caller_scope, tr_idx);
                 }
             }
@@ -21185,8 +21194,8 @@ pub const CompilerDb = struct {
                             const hrec = self.symbol_table.getSymbol(htok.symbol_index).*;
                             if (!hrec.scope_id.isNone() and hrec.scope_id.asInt() < self.symbol_table.scope_arena.countScopes()) {
                                 const hsc = self.symbol_table.scope_arena.getScope(hrec.scope_id);
-                                if (hsc.kind == .trait_scope and !hsc.owner_def_id.isNone()) {
-                                    if (self.symbol_table.def_to_symbol.get(hsc.owner_def_id.asInt())) |tr_idx| {
+                                if (hsc.kind == .trait_scope) {
+                                    if (self.symbol_table.resolveScopeOwnerSymbol(hrec.scope_id)) |tr_idx| {
                                         self.symbol_table.markImportedTraitUsed(caller_scope, tr_idx);
                                     }
                                 }
@@ -23335,7 +23344,8 @@ pub const CompilerDb = struct {
             if (!sym.scope_id.isNone() and sym.scope_id.asInt() < self.symbol_table.scope_arena.scopes.len) {
                 var inline_mod_names: [16][]const u8 = undefined;
                 var inline_mod_count: usize = 0;
-                var walk_mod = self.symbol_table.scope_arena.scopes.get(sym.scope_id.asInt()).enclosing_module;
+                const sym_enclosing_mod = self.symbol_table.scope_arena.scopes.get(sym.scope_id.asInt()).enclosing_module;
+                var walk_mod = sym_enclosing_mod;
                 var mod_hops: u8 = 0;
                 while (!walk_mod.isNone() and
                     walk_mod.asInt() < self.symbol_table.scope_arena.scopes.len and
@@ -23345,16 +23355,23 @@ pub const CompilerDb = struct {
                     if (parent_mod.isNone()) break;
                     const walk_rec = self.symbol_table.scope_arena.scopes.get(walk_mod.asInt());
                     if (walk_rec.file_id != sym.decl_span.file_id) break;
-                    for (self.symbol_table.getScopeMembers(parent_mod)) |pm_idx| {
-                        const pm_sym = self.symbol_table.getSymbol(pm_idx).*;
-                        if (pm_sym.kind == .module_sym and !pm_sym.flags.is_imported and
-                            pm_sym.target_scope == walk_mod)
-                        {
-                            if (inline_mod_count < inline_mod_names.len) {
-                                inline_mod_names[inline_mod_count] = pm_sym.name_text;
-                                inline_mod_count += 1;
+                    if (!walk_rec.owner_symbol.isNone() and walk_rec.owner_symbol.asInt() < self.symbol_table.countSymbols()) {
+                        if (inline_mod_count < inline_mod_names.len) {
+                            inline_mod_names[inline_mod_count] = self.symbol_table.getSymbol(walk_rec.owner_symbol).name_text;
+                            inline_mod_count += 1;
+                        }
+                    } else {
+                        for (self.symbol_table.getScopeMembers(parent_mod)) |pm_idx| {
+                            const pm_sym = self.symbol_table.getSymbol(pm_idx).*;
+                            if (pm_sym.kind == .module_sym and !pm_sym.flags.is_imported and
+                                pm_sym.target_scope == walk_mod)
+                            {
+                                if (inline_mod_count < inline_mod_names.len) {
+                                    inline_mod_names[inline_mod_count] = pm_sym.name_text;
+                                    inline_mod_count += 1;
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
                     walk_mod = parent_mod;
@@ -23365,14 +23382,33 @@ pub const CompilerDb = struct {
                     path_hasher.update(inline_mod_names[inline_mod_count]);
                 }
 
-                const sym_scope_rec = self.symbol_table.scope_arena.scopes.get(sym.scope_id.asInt());
-                if (sym_scope_rec.kind == .nominal_type_scope and !sym_scope_rec.owner_def_id.isNone()) {
-                    if (self.symbol_table.def_to_symbol.get(sym_scope_rec.owner_def_id.asInt())) |owner_sym_idx| {
-                        if (!owner_sym_idx.isNone() and owner_sym_idx.asInt() < self.symbol_table.countSymbols()) {
-                            path_hasher.update("::");
-                            path_hasher.update(self.symbol_table.getSymbol(owner_sym_idx).name_text);
+                var container_names: [16][]const u8 = undefined;
+                var container_count: usize = 0;
+                var last_owner_sym: symbol_resolver.SymbolIndex = .none;
+                var walk_sc = sym.scope_id;
+                var sc_hops: u8 = 0;
+                while (!walk_sc.isNone() and
+                    walk_sc != sym_enclosing_mod and
+                    walk_sc.asInt() < self.symbol_table.scope_arena.scopes.len and
+                    sc_hops < 16) : (sc_hops += 1)
+                {
+                    const walk_sc_rec = self.symbol_table.scope_arena.scopes.get(walk_sc.asInt());
+                    if (walk_sc_rec.kind == .module_scope or walk_sc_rec.kind == .global_prelude) break;
+                    if (walk_sc_rec.kind == .nominal_type_scope or walk_sc_rec.kind == .trait_scope) {
+                        if (self.symbol_table.resolveScopeOwnerSymbol(walk_sc)) |owner_sym_idx| {
+                            if (owner_sym_idx != last_owner_sym and container_count < container_names.len) {
+                                container_names[container_count] = self.symbol_table.getSymbol(owner_sym_idx).name_text;
+                                container_count += 1;
+                                last_owner_sym = owner_sym_idx;
+                            }
                         }
                     }
+                    walk_sc = walk_sc_rec.parent;
+                }
+                while (container_count > 0) {
+                    container_count -= 1;
+                    path_hasher.update("::");
+                    path_hasher.update(container_names[container_count]);
                 }
             }
             if (self.symbol_table.impl_method_trait.get(sym_i)) |trait_sym_idx| {

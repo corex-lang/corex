@@ -18137,10 +18137,8 @@ test "test_mir_cross_store_subscript_colliding_hir_local_slot_regression" {
     const alloc = std.testing.allocator;
     const mir_vm = @import("mir_vm.zig");
 
-    // Reproduces cross-`HirStore` `subscript` `param_local_start` collision with caller `HirStore` local slots:
-    // `sub_only_store` compacts `CounterVec.subscript` `&mut` arm parameters down to slot `1` (`self: &mut CounterVec`)
-    // and slot `2` (`idx: usize`), colliding directly with `caller_only_store`'s `run_colliding_subscript` local slot `1`
-    // (`idx: usize`) evaluated in argument position `1` (`vec[idx].left -%= delta;`).
+    // Reproduces cross-`HirStore` `subscript` `param_local_start` collision with caller `HirStore` local slots;
+    // `sub_only_store` and `caller_only_store` both map parameters (`self: &mut CounterVec`, `idx: usize`) to slots `1`..`2`:
     const src =
         \\pub struct PairItem {
         \\    pub left: u32,
@@ -18177,9 +18175,8 @@ test "test_mir_cross_store_subscript_colliding_hir_local_slot_regression" {
     defer full_hir.deinit();
     try std.testing.expect(!full_hir.diagnostics.hasErrors());
 
-    // Build `caller_only_store` relocating `run_colliding_subscript` locals to start at HIR slot `0`
-    // (`idx` -> slot `1`, `delta` -> slot `2`), and `sub_only_store` relocating `CounterVec.subscript`
-    // `&mut` arm locals to ALSO start at HIR slot `0` (`self: &mut CounterVec` -> slot `1`, `idx` -> slot `2`):
+    // Build `caller_only_store` and `sub_only_store` so both `run_colliding_subscript` and `CounterVec.subscript`
+    // `&mut` arm locals start at HIR slot `0` (`idx`/`self: &mut CounterVec` -> slot `1`, `delta`/`idx` -> slot `2`):
     const remapSingleFnStore = struct {
         fn build(
             gpa: std.mem.Allocator,
@@ -18234,8 +18231,7 @@ test "test_mir_cross_store_subscript_colliding_hir_local_slot_regression" {
     var sub_store = try remapSingleFnStore(alloc, &full_hir.hir_store, true);
     defer sub_store.deinit();
 
-    // Assert the exact colliding precondition: both `caller_store.functions[0]` and `sub_store.functions[0]`
-    // have `param_local_start == 1`:
+    // Assert the exact colliding precondition; both `caller_store.functions[0]` and `sub_store.functions[0]` have `param_local_start == 1`:
     try std.testing.expectEqual(@as(u32, 1), caller_store.functions.items[0].param_local_start);
     try std.testing.expectEqual(@as(u32, 1), sub_store.functions.items[0].param_local_start);
 

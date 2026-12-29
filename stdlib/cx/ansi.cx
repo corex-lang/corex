@@ -1835,9 +1835,10 @@ fn os_restore_raw_mode(
 // ---------------- ANSI Escape & Layout Helpers ----------------
 /| Slices `text[start..end_idx]`, advancing/clamping to valid UTF-8 scalar boundaries.
 fn subslice_utf8_safe(text: str, start: usize, end_idx: usize, /): str {
-    let lo: usize = text.ceil_char_boundary(start);
-    let hi: usize = text.floor_char_boundary(end_idx);
-    return text.get_range(lo, hi) orelse "";
+    return text.get_range(
+        text.ceil_char_boundary(start),
+        text.floor_char_boundary(end_idx),
+    ) orelse "";
 }
 
 /| Non-backtracking ECMA-48 escape sequence length scanner (`CSI`, `OSC`/`DCS`/`APC` `BEL` or `ST`, `nF` `\x1b(B`, `Fp`/`Fe`).

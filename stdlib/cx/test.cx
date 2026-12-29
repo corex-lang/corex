@@ -289,36 +289,6 @@ const MAX_FUZZ_REPLAY_BYTES: usize = 65_536_usize;
 /| Maximum hexadecimal character length accepted in `COREX_FUZZ_INPUT_HEX` (`131,072`).
 const MAX_FUZZ_REPLAY_HEX_CHARS: usize = MAX_FUZZ_REPLAY_BYTES * 2_usize;
 
-@compile_assert(
-    @size_of[ChoiceSpan]() == 12_usize,
-    "ChoiceSpan must remain exactly 12 bytes (STD-04 §3.3, §3.5)",
-);
-
-@compile_assert(
-    TEST_HARNESS_TLS_OFFSET == 344_usize,
-    "TestHarnessTlsHeader must remain anchored at @tls_alloc_state() byte offset 344",
-);
-
-@compile_assert(
-    TEST_HARNESS_TLS_OFFSET + @size_of[TestHarnessTlsHeader]() <= 352_usize,
-    "TestHarnessTlsHeader must fit within @tls_alloc_state() bytes 344..352 ahead of cx.bench (376..384)",
-);
-
-@compile_assert(
-    @type_info[TestHarnessSlab]().as_struct().fields[0].byte_offset == 0_usize,
-    "TestHarnessSlab.magic must remain at byte offset 0",
-);
-
-@compile_assert(
-    @type_info[TestHarnessSlab]().as_struct().fields[1].byte_offset == @size_of[u64](),
-    "TestHarnessSlab.on_panic_hook must remain at byte offset 8",
-);
-
-@compile_assert(
-    @size_of[TestHarnessSlab]() <= 65_536_usize,
-    "TestHarnessSlab must fit within a single 64 KiB OS virtual page",
-);
-
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- TLS Harness & SanCov Helpers ----------------
 /| C runtime `atexit` registration import on Windows (`_crt_atexit` in `ucrtbase`).
@@ -3883,6 +3853,37 @@ pub fn finish_test_suite(): i32 {
     return 0;
 }
 
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(
+    @size_of[ChoiceSpan]() == 12_usize,
+    "ChoiceSpan must remain exactly 12 bytes (STD-04 §3.3, §3.5)",
+);
+
+@compile_assert(
+    TEST_HARNESS_TLS_OFFSET == 344_usize,
+    "TestHarnessTlsHeader must remain anchored at @tls_alloc_state() byte offset 344",
+);
+
+@compile_assert(
+    TEST_HARNESS_TLS_OFFSET + @size_of[TestHarnessTlsHeader]() <= 352_usize,
+    "TestHarnessTlsHeader must fit within @tls_alloc_state() bytes 344..352 ahead of cx.bench (376..384)",
+);
+
+@compile_assert(
+    @type_info[TestHarnessSlab]().as_struct().fields[0].byte_offset == 0_usize,
+    "TestHarnessSlab.magic must remain at byte offset 0",
+);
+
+@compile_assert(
+    @type_info[TestHarnessSlab]().as_struct().fields[1].byte_offset == @size_of[u64](),
+    "TestHarnessSlab.on_panic_hook must remain at byte offset 8",
+);
+
+@compile_assert(
+    @size_of[TestHarnessSlab]() <= 65_536_usize,
+    "TestHarnessSlab must fit within a single 64 KiB OS virtual page",
+);
+
 // ---------------------------------------- TESTS ----------------------------------------
 /| Sample `@derive(Arbitrary)` struct exercising nested primitives, `Option`, `Vec`, and `String`.
 @derive(Arbitrary, Equatable, Clone, Debug)
@@ -4342,7 +4343,7 @@ test "fuzz: SIMD 32B AFL counter bucketing, TORC4/TORC8/DIV8 I2S mutator, and 5-
         },
     );
     let expected_min: [u8; 2] = [1_u8, b'!'];
-    assert_bytes_eq(&expected_min, minimized.as_slice());
+    assert_bytes_eq(minimized.as_slice(), &expected_min);
 }
 
 test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and cx.bench TLS coexistence" {
@@ -4664,7 +4665,7 @@ test "regression: disjoint SanCov spans, SimWorld Map[u64, u64] determinism, and
 /| Helper callback validating single-run `COREX_FUZZ_INPUT_HEX` replay on `run_fuzz_bytes`.
 fn _replay_fuzz_bytes_cb(data: &[u8], /) {
     let expected: [u8; 4] = [0xFF_u8, 0x00_u8, 0xFE_u8, 0x01_u8];
-    assert_bytes_eq(&expected, data);
+    assert_bytes_eq(data, &expected);
 }
 
 /| Helper callback validating single-run `COREX_FUZZ_INPUT_HEX` replay on `run_fuzz_bytes_fallible`.
@@ -4688,7 +4689,7 @@ test "COREX_FUZZ_INPUT_HEX deterministic single-run decoding and JSON escaping" 
     }
     if decode_fuzz_input_hex_bytes("0Xff00FE01") is .Some(four_bytes) {
         let expected_four: [u8; 4] = [0xFF_u8, 0x00_u8, 0xFE_u8, 0x01_u8];
-        assert_bytes_eq(&expected_four, four_bytes.as_slice());
+        assert_bytes_eq(four_bytes.as_slice(), &expected_four);
     } else {
         assert(false);
     }
@@ -4698,7 +4699,7 @@ test "COREX_FUZZ_INPUT_HEX deterministic single-run decoding and JSON escaping" 
     var json_buf = Vec[u8].new();
     append_json_string(&mut json_buf, "a\"b\\c\n\t");
     if str_from_valid_utf8(json_buf.as_slice()) is .Some(escaped_txt) {
-        assert_str_eq("\"a\\\"b\\\\c\\n\\t\"", escaped_txt);
+        assert_str_eq(escaped_txt, "\"a\\\"b\\\\c\\n\\t\"");
     } else {
         assert(false);
     }

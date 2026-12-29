@@ -1992,8 +1992,7 @@ fn host_spawn_child(
         let attr_ptr: *mut opaque = if req_attr_bytes <= 192_usize {
             &raw mut attr_words[0]
         } else {
-            let word_cnt: usize = req_attr_bytes.div_ceil(8_usize);
-            grow_zeroed_u64(&mut dyn_attr, word_cnt);
+            grow_zeroed_u64(&mut dyn_attr, req_attr_bytes.div_ceil(8_usize));
             dyn_attr.as_mut_ptr()
         };
         var actual_bytes: usize = if req_attr_bytes <= 192_usize => 192_usize else req_attr_bytes;
@@ -3885,6 +3884,14 @@ impl ChildProcess {
     }
 }
 
+impl Scoped for ChildProcess {
+    /| Terminates and reaps `self` if still running, closing its OS process handle on `with` exit.
+    @std_cap_boundary(emits: [process, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    pub fn close_scoped(own self) {
+        _ = (self.kill_and_wait()).ok();
+    }
+}
+
 // ------------------- Command & Process Exit -------------------
 impl Command {
     /| Creates an infallible builder for `program`, flagging `.bat`/`.cmd` targets for fail-closed `InvalidScriptExtension` rejection.
@@ -4349,6 +4356,17 @@ test "ExitStatus predicates, Stdio linear cleanup, and SimReactor lifecycle" {
             (own child_four).detach();
             assert(sim_state.detach_calls == 1_usize);
             assert(sim_state.spawn_calls == 4_usize);
+
+            with
+                scoped_child := Command
+                    .new("mock-worker")
+                    .arg("--scoped")
+                    .spawn() catch unreachable,
+            {
+                assert(scoped_child.pid == 4_104_u32);
+            }
+            assert(sim_state.kill_calls == 2_usize);
+            assert(sim_state.spawn_calls == 5_usize);
         }
     }
 }

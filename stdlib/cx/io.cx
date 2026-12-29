@@ -368,6 +368,7 @@ pub struct BufReader {
 }
 
 /| Non-generic `32 B` (64-bit) `@linear` buffered writer requiring explicit `close` or `discard` (`E0304`).
+/| Inside `with`, `close_scoped` flushes best-effort on exit; call `bw.flush()?` or `bw.close()?` explicitly to propagate `ENOSPC` / `EIO`.
 @repr(C) @linear
 pub struct BufWriter {
     /| Downstream unbuffered `Writer` handle.
@@ -610,8 +611,14 @@ const WRITER_SENTINEL_STDIO: usize = 7_usize;
 /| Non-null odd `Writer.vtable` sentinel (`0x9`) identifying `cx.fs.File.as_writer()`.
 pub(super) const WRITER_SENTINEL_FILE: usize = 9_usize;
 
-/| Fixed byte offset (`800`) inside `1024 B` `@tls_alloc_state()` storing `Vec[u8].as_writer()`'s `WriterVTable`.
-const VEC_WRITER_TLS_VTABLE_OFFSET: usize = 800_usize;
+/| Static `.rodata` `WriterVTable` for `Vec[u8].as_writer()` (`0` TLS state, dead-stripped when unused).
+const VEC_WRITER_VTABLE: [WriterVTable; 1] = [
+    WriterVTable {
+        write: vec_writer_write_cb,
+        write_vectored: .Some(vec_writer_write_vectored_cb),
+        flush: .None,
+    },
+];
 
 /| Non-null odd `Seek.vtable` sentinel (`0x1`) identifying `ByteReader.as_seeker()` (`@align_of[SeekVTable]() >= 4`).
 const SEEK_SENTINEL_BYTES: usize = 1_usize;
@@ -1390,8 +1397,7 @@ fn transcode_utf8_lossy_with_handle(
         .None => total_in,
     };
     while scan_pos < total_in {
-        let rem: &[u8] = raw_bytes.get_range(scan_pos, total_in) orelse b"";
-        match from_utf8(rem) {
+        match from_utf8(raw_bytes.get_range(scan_pos, total_in) orelse b"") {
             .Ok(tail_str) => {
                 out_len = out_len.checked_add(tail_str.len()) orelse {
                     panic("ArenaWriter.into_str_lossy length overflow");
@@ -4776,6 +4782,7 @@ impl BufWriter {
 
 impl Scoped for BufWriter {
     /| Flushes pending buffered bytes best-effort and releases any `System`-owned buffer on `with` exit.
+    /| Callers writing durable files should call `bw.flush()?` or `bw.close()?` inside the `with` block to propagate `ENOSPC` / `EIO` errors.
     pub fn close_scoped(own self) {
         self.close() catch {};
     }
@@ -4977,30 +4984,11 @@ impl SliceWriter {
 
 impl Vec[u8] {
     /| Borrows this byte buffer mutably as a growable [Writer] appending to its tail.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    @inline @no_alloc @no_panic @must_use
     pub fn as_writer(&mut self): Writer {
-        var vt_ptr: *WriterVTable = (*WriterVTable).from_addr(WRITER_SENTINEL_SINK);
-        let raw_tls: *mut u8 = @tls_alloc_state().cast[u8]();
-        if not raw_tls.is_null() {
-            let slot_ptr: *mut WriterVTable = unsafe {
-                raw_tls.add(VEC_WRITER_TLS_VTABLE_OFFSET)
-            }.cast[WriterVTable]();
-            if not slot_ptr.is_null() {
-                unsafe {
-                    slot_ptr.write(
-                        WriterVTable {
-                            write: vec_writer_write_cb,
-                            write_vectored: .Some(vec_writer_write_vectored_cb),
-                            flush: .None,
-                        },
-                    );
-                    vt_ptr = slot_ptr.cast_const();
-                }
-            }
-        }
         return Writer {
             ctx: (&raw mut self.*) as *mut opaque,
-            vtable: vt_ptr,
+            vtable: VEC_WRITER_VTABLE.as_slice().as_ptr(),
         };
     }
 }
@@ -5378,11 +5366,6 @@ pub fn eprintln(args: FmtArgs = "", /) {
 @compile_assert(
     ACTIVE_STDIO_FMT_FD_OFFSET + 1_usize <= 408_usize,
     "Active stdio format TLS slots (392..408) must not overlap AnsiFmtTlsState at 408",
-);
-
-@compile_assert(
-    VEC_WRITER_TLS_VTABLE_OFFSET + @size_of[WriterVTable]() <= 1_024_usize,
-    "Vec[u8].as_writer TLS WriterVTable slot (800..840) must fit within 1024-byte @tls_alloc_state()",
 );
 
 // ---------------------------------------- TESTS ----------------------------------------

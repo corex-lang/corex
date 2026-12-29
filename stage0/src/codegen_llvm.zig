@@ -495,6 +495,10 @@ const LlvmModuleEmitter = struct {
     type_name_ids: std.ArrayListUnmanaged(u32) = .empty,
     /// Referenced `MirBlobStore` `blob_id` values sorted ascending.
     blob_ids: std.ArrayListUnmanaged(u32) = .empty,
+    /// Set of `RodataPool` blob indices transitively reachable from `input.bodies` when `const_rodata_map != null`.
+    reachable_rodata_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// BFS worklist of reachable `RodataPool` blob indices seeded from `MirOp.fn_addr` `const_sym` loads.
+    reachable_rodata_queue: std.ArrayListUnmanaged(u32) = .empty,
     /// Discovered `.closure_make` thunks.
     closure_thunks: std.ArrayListUnmanaged(ClosureThunkSpec) = .empty,
     /// Map `(body_idx << 32) | inst_val_raw -> thunk_idx`.
@@ -611,6 +615,8 @@ const LlvmModuleEmitter = struct {
         self.str_sym_ids.deinit(self.allocator);
         self.type_name_ids.deinit(self.allocator);
         self.blob_ids.deinit(self.allocator);
+        self.reachable_rodata_set.deinit(self.allocator);
+        self.reachable_rodata_queue.deinit(self.allocator);
         for (self.closure_thunks.items) |thunk| {
             if (thunk.capture_types.len > 0) self.allocator.free(thunk.capture_types);
         }
@@ -714,13 +720,17 @@ const LlvmModuleEmitter = struct {
 
 /// Captured field slot inside a heap closure environment requiring reverse-order `Drop` execution.
 const CapDropSlot = struct {
-    /// Byte offset of the captured field within the heap environment block.
+    /// Byte offset of the captured field within the heap environment block (`0` for ZSTs).
     byte_offset: u64,
     /// Unwrapped concrete `TypeId` whose destructor must run.
     drop_ty: TypeId,
+    /// `true` when `drop_ty` is zero-sized and has no physical storage inside `%_env`.
+    is_zst: bool = false,
+    /// Alignment in bytes (`>= 1`) used to form a non-null aligned ZST pointer when `is_zst`.
+    align_bytes: u32 = 1,
 };
 
-/// Classifies single-ordering atomic operations for `MemoryOrder` (`0..5`) clamping.
+/// Classifies single-ordering atomic operations for `MemoryOrder` (`0..4`) clamping.
 const AtomicOpClass = enum {
     /// Standalone `@atomic_fence(order)` barrier operation.
     fence_op,
@@ -1374,11 +1384,63 @@ fn computeSourceLocKey(sloc: mir.SourceLocConst) u128 {
         @as(u128, sloc.col);
 }
 
+/// Returns `true` when zero-sized `raw_ty` owns an explicit `Drop.drop` body or constituent ZST destructor.
+fn hasZstDropGlueLlvm(emitter: *LlvmModuleEmitter, raw_ty: TypeId, depth: u32) !bool {
+    if (depth >= 64) return false;
+    const ty = try unwrapTransparentType(emitter, raw_ty);
+    if (ty.isError() or
+        ty.isPrimitiveOrSentinel() or
+        isBuiltInRuntimeTypeLlvm(emitter.input.pool, ty)) return false;
+    if (lookupDropBodyIndexForType(emitter, ty) != null) return true;
+    const node = emitter.input.pool.getNode(ty);
+    return switch (node.tag) {
+        .struct_ty, .tuple_ty => blk: {
+            const lay = try emitter.resolver.resolveTypeBounded(ty, depth);
+            var fld_i: u32 = 0;
+            while (fld_i < lay.aux_len) : (fld_i += 1) {
+                const fld = emitter.resolver.fields_by_decl.items[lay.aux_start + fld_i];
+                if (try hasZstDropGlueLlvm(emitter, fld.field_ty, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .array_ty => blk: {
+            const arr_len: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+            if (arr_len == 0) break :blk false;
+            break :blk try hasZstDropGlueLlvm(emitter, TypeId.fromInt(node.lhs), depth + 1);
+        },
+        .soa_array_ty => blk: {
+            const cap: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+            if (cap == 0) break :blk false;
+            break :blk try hasZstDropGlueLlvm(emitter, TypeId.fromInt(node.lhs), depth + 1);
+        },
+        .optional_ty => try hasZstDropGlueLlvm(emitter, TypeId.fromInt(node.lhs), depth + 1),
+        .result_ty => (try hasZstDropGlueLlvm(emitter, TypeId.fromInt(node.lhs), depth + 1)) or
+            (try hasZstDropGlueLlvm(emitter, TypeId.fromInt(node.rhs), depth + 1)),
+        .enum_ty => blk: {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (!sym_idx.isNone() and sym_idx.asInt() < emitter.input.sym_table.symbols.items.len) {
+                const enum_sym = emitter.input.sym_table.getSymbol(sym_idx).*;
+                if (!enum_sym.target_scope.isNone()) {
+                    var var_ord: u32 = 0;
+                    for (emitter.input.sym_table.getScopeMembers(enum_sym.target_scope)) |mem_idx| {
+                        if (emitter.input.sym_table.getSymbol(mem_idx).kind != .enum_variant_sym) continue;
+                        const var_pay = resolveEnumVariantPayloadType(emitter, ty, var_ord);
+                        if (try hasZstDropGlueLlvm(emitter, var_pay, depth + 1)) break :blk true;
+                        var_ord += 1;
+                    }
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 /// Registers `raw_ty` and its constituent fields/elements/variants for `@_cx_drop_ty_<id>` generation.
 fn registerDropTypeRecursive(emitter: *LlvmModuleEmitter, raw_ty: TypeId, depth: u32) !void {
     if (depth >= 64) return;
     const ty = try unwrapTransparentType(emitter, raw_ty);
-    if (try isZeroSizedType(emitter, ty)) return;
+    if ((try isZeroSizedType(emitter, ty)) and !(try hasZstDropGlueLlvm(emitter, ty, 0))) return;
     if (ty.isPrimitiveOrSentinel()) return;
 
     if ((try emitter.drop_type_set.getOrPut(emitter.allocator, ty.toU32())).found_existing) return;
@@ -1513,8 +1575,12 @@ fn maybeRegisterExternSymbol(
     emitter: *LlvmModuleEmitter,
     seen_set: *std.AutoHashMapUnmanaged(u32, void),
     def_id: DefId,
-    sym_idx: SymbolIndex,
+    raw_sym_idx: SymbolIndex,
 ) !void {
+    const sym_idx = if (!raw_sym_idx.isNone())
+        emitter.input.sym_table.unwrapAliasSymbolIdx(raw_sym_idx)
+    else
+        .none;
     if (resolveBodyIndex(emitter, def_id, sym_idx) != null) return;
     if (sym_idx.isNone() or sym_idx.asInt() >= emitter.input.sym_table.symbols.items.len) return;
     const sym_rec = emitter.input.sym_table.getSymbol(sym_idx).*;
@@ -2090,6 +2156,30 @@ fn indexModuleEntities(emitter: *LlvmModuleEmitter) !void {
                             try emitter.ctx_wrap_bodies.append(emitter.allocator, target_b);
                         }
                     }
+                } else if (emitter.input.const_rodata_map) |crm| {
+                    if (emitter.input.rodata_pool) |rpool| {
+                        const canon_sym = if (!fn_sym_idx.isNone())
+                            emitter.input.sym_table.unwrapAliasSymbolIdx(fn_sym_idx)
+                        else
+                            .none;
+                        if (!canon_sym.isNone() and canon_sym.asInt() < emitter.input.sym_table.symbols.items.len) {
+                            const sym_rec = emitter.input.sym_table.getSymbol(canon_sym).*;
+                            if (sym_rec.kind == .const_sym) {
+                                const resolved_def = if (!fn_def_id.isNone()) fn_def_id else sym_rec.def_id;
+                                const rodata_idx_opt = if (!resolved_def.isNone())
+                                    crm.get(resolved_def.asInt())
+                                else
+                                    crm.get(0x8000_0000 | canon_sym.asInt());
+                                if (rodata_idx_opt) |r_idx| {
+                                    if (r_idx < rpool.blobs.items.len and
+                                        !(try emitter.reachable_rodata_set.getOrPut(emitter.allocator, r_idx)).found_existing)
+                                    {
+                                        try emitter.reachable_rodata_queue.append(emitter.allocator, r_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (inst.op == .aggregate_make) {
                 const agg_kind: mir.AggregateKind = @fromBackingInt(
@@ -2374,13 +2464,32 @@ fn indexModuleEntities(emitter: *LlvmModuleEmitter) !void {
         }
     }
 
-    // Pre-scan `RodataPool` relocations for interned string literals, `extern` function targets, and stateful `fn` wrappers:
+    // Pre-scan reachable `RodataPool` relocations for interned string literals, `extern` targets, and stateful `fn` wrappers:
     if (emitter.input.rodata_pool) |rpool| {
+        if (emitter.input.const_rodata_map != null) {
+            var q_cursor: usize = 0;
+            while (q_cursor < emitter.reachable_rodata_queue.items.len) : (q_cursor += 1) {
+                const cur_idx = emitter.reachable_rodata_queue.items[q_cursor];
+                if (cur_idx >= rpool.blobs.items.len) continue;
+                for (rpool.blobs.items[cur_idx].relocs) |reloc| {
+                    if (!reloc.target_alloc.isNullOrNone() and reloc.target_alloc.domain() == .rodata_blob) {
+                        const child_idx = reloc.target_alloc.payloadIndex();
+                        if (child_idx < rpool.blobs.items.len and
+                            !(try emitter.reachable_rodata_set.getOrPut(emitter.allocator, child_idx)).found_existing)
+                        {
+                            try emitter.reachable_rodata_queue.append(emitter.allocator, child_idx);
+                        }
+                    }
+                }
+            }
+        }
         var rodata_root_ty_map: std.AutoHashMapUnmanaged(u32, TypeId) = .empty;
         defer rodata_root_ty_map.deinit(emitter.allocator);
         try buildRodataRootTypeMapLlvm(emitter, &rodata_root_ty_map);
 
         for (rpool.blobs.items, 0..) |rblob, r_idx| {
+            if (emitter.input.const_rodata_map != null and
+                !emitter.reachable_rodata_set.contains(@intCast(r_idx))) continue;
             for (rblob.relocs) |reloc| {
                 if (reloc.target_alloc.isNullOrNone()) continue;
                 switch (reloc.target_alloc.domain()) {
@@ -3029,104 +3138,108 @@ fn emitRodataPoolAndDynVtablesLlvm(emitter: *LlvmModuleEmitter) !void {
     const ptr_bytes: usize = emitter.cfg.target.ptrBytes();
 
     if (emitter.input.rodata_pool) |rpool| {
-        var rodata_root_ty_map: std.AutoHashMapUnmanaged(u32, TypeId) = .empty;
-        defer rodata_root_ty_map.deinit(emitter.allocator);
-        try buildRodataRootTypeMapLlvm(emitter, &rodata_root_ty_map);
+        if (emitter.input.const_rodata_map == null or emitter.reachable_rodata_set.count() > 0) {
+            var rodata_root_ty_map: std.AutoHashMapUnmanaged(u32, TypeId) = .empty;
+            defer rodata_root_ty_map.deinit(emitter.allocator);
+            try buildRodataRootTypeMapLlvm(emitter, &rodata_root_ty_map);
 
-        for (rpool.blobs.items, 0..) |rblob, r_idx| {
-            const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
-            if (rblob.relocs.len == 0) {
-                const eff_bytes = if (rblob.bytes.len > 0) rblob.bytes else &[_]u8{0};
-                try emitter.print(
-                    "@_cx_rodata_{d} = private unnamed_addr constant [{d} x i8] ",
-                    .{ r_idx, eff_bytes.len },
-                );
-                try writeLlvmByteStringLiteral(emitter, eff_bytes);
-                try emitter.print(", align {d}\n", .{align_bytes});
-                continue;
-            }
-
-            const sorted_relocs = try emitter.allocator.dupe(mir_vm.RodataReloc, rblob.relocs);
-            defer emitter.allocator.free(sorted_relocs);
-            std.mem.sort(mir_vm.RodataReloc, sorted_relocs, {}, struct {
-                /// Orders `RodataReloc` entries ascending by `byte_offset`.
-                fn lessThan(_: void, lhs_r: mir_vm.RodataReloc, rhs_r: mir_vm.RodataReloc) bool {
-                    return lhs_r.byte_offset < rhs_r.byte_offset;
+            for (rpool.blobs.items, 0..) |rblob, r_idx| {
+                if (emitter.input.const_rodata_map != null and
+                    !emitter.reachable_rodata_set.contains(@intCast(r_idx))) continue;
+                const align_bytes: u32 = @as(u32, 1) << @intCast(rblob.align_log2);
+                if (rblob.relocs.len == 0) {
+                    const eff_bytes = if (rblob.bytes.len > 0) rblob.bytes else &[_]u8{0};
+                    try emitter.print(
+                        "@_cx_rodata_{d} = private unnamed_addr constant [{d} x i8] ",
+                        .{ r_idx, eff_bytes.len },
+                    );
+                    try writeLlvmByteStringLiteral(emitter, eff_bytes);
+                    try emitter.print(", align {d}\n", .{align_bytes});
+                    continue;
                 }
-            }.lessThan);
 
-            var type_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer type_buf.deinit(emitter.allocator);
-            var val_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer val_buf.deinit(emitter.allocator);
+                const sorted_relocs = try emitter.allocator.dupe(mir_vm.RodataReloc, rblob.relocs);
+                defer emitter.allocator.free(sorted_relocs);
+                std.mem.sort(mir_vm.RodataReloc, sorted_relocs, {}, struct {
+                    /// Orders `RodataReloc` entries ascending by `byte_offset`.
+                    fn lessThan(_: void, lhs_r: mir_vm.RodataReloc, rhs_r: mir_vm.RodataReloc) bool {
+                        return lhs_r.byte_offset < rhs_r.byte_offset;
+                    }
+                }.lessThan);
 
-            var cursor: usize = 0;
-            var field_count: usize = 0;
-            var has_sym_reloc = false;
+                var type_buf: std.ArrayListUnmanaged(u8) = .empty;
+                defer type_buf.deinit(emitter.allocator);
+                var val_buf: std.ArrayListUnmanaged(u8) = .empty;
+                defer val_buf.deinit(emitter.allocator);
 
-            for (sorted_relocs) |reloc| {
-                const rel_off: usize = reloc.byte_offset;
-                if (rel_off < cursor or rel_off + ptr_bytes > rblob.bytes.len) continue;
-                if (rel_off > cursor) {
-                    const gap_bytes = rblob.bytes[cursor..rel_off];
+                var cursor: usize = 0;
+                var field_count: usize = 0;
+                var has_sym_reloc = false;
+
+                for (sorted_relocs) |reloc| {
+                    const rel_off: usize = reloc.byte_offset;
+                    if (rel_off < cursor or rel_off + ptr_bytes > rblob.bytes.len) continue;
+                    if (rel_off > cursor) {
+                        const gap_bytes = rblob.bytes[cursor..rel_off];
+                        if (field_count > 0) {
+                            try type_buf.appendSlice(emitter.allocator, ", ");
+                            try val_buf.appendSlice(emitter.allocator, ", ");
+                        }
+                        const gap_ty = try std.fmt.allocPrint(emitter.allocator, "[{d} x i8]", .{gap_bytes.len});
+                        defer emitter.allocator.free(gap_ty);
+                        try type_buf.appendSlice(emitter.allocator, gap_ty);
+                        try val_buf.appendSlice(emitter.allocator, gap_ty);
+                        try val_buf.append(emitter.allocator, ' ');
+                        try appendByteStringLiteralToBuf(emitter.allocator, &val_buf, gap_bytes);
+                        field_count += 1;
+                    }
+
+                    const ptr_expr = try formatRodataRelocPtrExprLlvm(
+                        emitter,
+                        rpool,
+                        r_idx,
+                        reloc,
+                        &rodata_root_ty_map,
+                    );
+                    defer emitter.allocator.free(ptr_expr);
+                    if (!std.mem.eql(u8, ptr_expr, "null")) {
+                        has_sym_reloc = true;
+                    }
                     if (field_count > 0) {
                         try type_buf.appendSlice(emitter.allocator, ", ");
                         try val_buf.appendSlice(emitter.allocator, ", ");
                     }
-                    const gap_ty = try std.fmt.allocPrint(emitter.allocator, "[{d} x i8]", .{gap_bytes.len});
-                    defer emitter.allocator.free(gap_ty);
-                    try type_buf.appendSlice(emitter.allocator, gap_ty);
-                    try val_buf.appendSlice(emitter.allocator, gap_ty);
-                    try val_buf.append(emitter.allocator, ' ');
-                    try appendByteStringLiteralToBuf(emitter.allocator, &val_buf, gap_bytes);
+                    try type_buf.appendSlice(emitter.allocator, "ptr");
+                    try val_buf.appendSlice(emitter.allocator, "ptr ");
+                    try val_buf.appendSlice(emitter.allocator, ptr_expr);
                     field_count += 1;
+                    cursor = rel_off + ptr_bytes;
                 }
 
-                const ptr_expr = try formatRodataRelocPtrExprLlvm(
-                    emitter,
-                    rpool,
-                    r_idx,
-                    reloc,
-                    &rodata_root_ty_map,
+                if (cursor < rblob.bytes.len) {
+                    const tail_bytes = rblob.bytes[cursor..];
+                    if (field_count > 0) {
+                        try type_buf.appendSlice(emitter.allocator, ", ");
+                        try val_buf.appendSlice(emitter.allocator, ", ");
+                    }
+                    const tail_ty = try std.fmt.allocPrint(emitter.allocator, "[{d} x i8]", .{tail_bytes.len});
+                    defer emitter.allocator.free(tail_ty);
+                    try type_buf.appendSlice(emitter.allocator, tail_ty);
+                    try val_buf.appendSlice(emitter.allocator, tail_ty);
+                    try val_buf.append(emitter.allocator, ' ');
+                    try appendByteStringLiteralToBuf(emitter.allocator, &val_buf, tail_bytes);
+                    field_count += 1;
+                } else if (field_count == 0) {
+                    try type_buf.appendSlice(emitter.allocator, "[1 x i8]");
+                    try val_buf.appendSlice(emitter.allocator, "[1 x i8] zeroinitializer");
+                }
+
+                const sec_suffix = if (has_sym_reloc) resolveRelRoSectionLlvm(emitter.cfg.target) else "";
+                try emitter.print(
+                    "@_cx_rodata_{d} = private unnamed_addr constant <{{ {s} }}> <{{ {s} }}>{s}, align {d}\n",
+                    .{ r_idx, type_buf.items, val_buf.items, sec_suffix, align_bytes },
                 );
-                defer emitter.allocator.free(ptr_expr);
-                if (!std.mem.eql(u8, ptr_expr, "null")) {
-                    has_sym_reloc = true;
-                }
-                if (field_count > 0) {
-                    try type_buf.appendSlice(emitter.allocator, ", ");
-                    try val_buf.appendSlice(emitter.allocator, ", ");
-                }
-                try type_buf.appendSlice(emitter.allocator, "ptr");
-                try val_buf.appendSlice(emitter.allocator, "ptr ");
-                try val_buf.appendSlice(emitter.allocator, ptr_expr);
-                field_count += 1;
-                cursor = rel_off + ptr_bytes;
             }
-
-            if (cursor < rblob.bytes.len) {
-                const tail_bytes = rblob.bytes[cursor..];
-                if (field_count > 0) {
-                    try type_buf.appendSlice(emitter.allocator, ", ");
-                    try val_buf.appendSlice(emitter.allocator, ", ");
-                }
-                const tail_ty = try std.fmt.allocPrint(emitter.allocator, "[{d} x i8]", .{tail_bytes.len});
-                defer emitter.allocator.free(tail_ty);
-                try type_buf.appendSlice(emitter.allocator, tail_ty);
-                try val_buf.appendSlice(emitter.allocator, tail_ty);
-                try val_buf.append(emitter.allocator, ' ');
-                try appendByteStringLiteralToBuf(emitter.allocator, &val_buf, tail_bytes);
-                field_count += 1;
-            } else if (field_count == 0) {
-                try type_buf.appendSlice(emitter.allocator, "[1 x i8]");
-                try val_buf.appendSlice(emitter.allocator, "[1 x i8] zeroinitializer");
-            }
-
-            const sec_suffix = if (has_sym_reloc) resolveRelRoSectionLlvm(emitter.cfg.target) else "";
-            try emitter.print(
-                "@_cx_rodata_{d} = private unnamed_addr constant <{{ {s} }}> <{{ {s} }}>{s}, align {d}\n",
-                .{ r_idx, type_buf.items, val_buf.items, sec_suffix, align_bytes },
-            );
         }
     }
 
@@ -3150,7 +3263,7 @@ fn emitRodataPoolAndDynVtablesLlvm(emitter: *LlvmModuleEmitter) !void {
         var has_fn_slot = false;
         try vt_ty_buf.appendSlice(emitter.allocator, ", ptr");
         if (vt_spec.drop_ty) |drop_ty| {
-            if (emitter.drop_type_set.contains(drop_ty.toU32()) and !(try isZeroSizedType(emitter, drop_ty))) {
+            if (emitter.drop_type_set.contains(drop_ty.toU32())) {
                 has_fn_slot = true;
                 const drop_s = try std.fmt.allocPrint(emitter.allocator, ", ptr @_cx_drop_ty_{d}", .{drop_ty.toU32()});
                 defer emitter.allocator.free(drop_s);
@@ -9925,7 +10038,7 @@ fn emitDropHelpersAndClosureThunks(emitter: *LlvmModuleEmitter) !void {
 
     // [2] Synthesized recursive drop glue `@_cx_drop_ty_<id>`:
     for (emitter.drop_type_list.items) |drop_ty| {
-        if (try isZeroSizedType(emitter, drop_ty)) continue;
+        if ((try isZeroSizedType(emitter, drop_ty)) and !(try hasZstDropGlueLlvm(emitter, drop_ty, 0))) continue;
         try emitter.print(
             "define internal void @_cx_drop_ty_{d}(ptr %_self_ptr) {s} {{\n" ++
                 "entry:\n" ++
@@ -10068,32 +10181,64 @@ fn emitDropHelpersAndClosureThunks(emitter: *LlvmModuleEmitter) !void {
                     rev_i -= 1;
                     const fld = emitter.resolver.fields_by_decl.items[lay.aux_start + rev_i];
                     const fld_ty = try unwrapTransparentType(emitter, fld.field_ty);
-                    if (fld.size_bytes > 0 and emitter.drop_type_set.contains(fld_ty.toU32())) {
-                        const t_id = state.nextTmp();
-                        try state.print(
-                            "  %_dfld_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
-                                "  call void @_cx_drop_ty_{d}(ptr %_dfld_{d})\n",
-                            .{ t_id, ptr_int, fld.byte_offset, fld_ty.toU32(), t_id },
-                        );
+                    if (emitter.drop_type_set.contains(fld_ty.toU32())) {
+                        if (fld.size_bytes > 0) {
+                            const t_id = state.nextTmp();
+                            try state.print(
+                                "  %_dfld_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
+                                    "  call void @_cx_drop_ty_{d}(ptr %_dfld_{d})\n",
+                                .{ t_id, ptr_int, fld.byte_offset, fld_ty.toU32(), t_id },
+                            );
+                        } else {
+                            try state.print(
+                                "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n",
+                                .{ fld_ty.toU32(), ptr_int, @as(u32, 1) << @intCast(fld.align_log2) },
+                            );
+                        }
                     }
                 }
             },
             .array_ty => {
                 const elem_ty = try unwrapTransparentType(emitter, TypeId.fromInt(node.lhs));
                 const arr_len: u64 = node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
-                if (arr_len > 0 and emitter.drop_type_set.contains(elem_ty.toU32()) and
-                    !(try isZeroSizedType(emitter, elem_ty)))
-                {
+                if (arr_len > 0 and emitter.drop_type_set.contains(elem_ty.toU32())) {
                     const elem_lay = try emitter.resolver.resolveType(elem_ty);
-                    var elem_k: u64 = arr_len;
-                    while (elem_k > 0) {
-                        elem_k -= 1;
+                    if (try isZeroSizedType(emitter, elem_ty)) {
                         const t_id = state.nextTmp();
+                        const prev_lbl = try emitter.allocator.dupe(u8, state.cur_label);
+                        defer emitter.allocator.free(prev_lbl);
                         try state.print(
-                            "  %_darr_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
-                                "  call void @_cx_drop_ty_{d}(ptr %_darr_{d})\n",
-                            .{ t_id, ptr_int, elem_k * elem_lay.stride_bytes, elem_ty.toU32(), t_id },
+                            "  br label %_zda_lp_{d}\n" ++
+                                "_zda_lp_{d}:\n" ++
+                                "  %_zda_i_{d} = phi {s} [ {d}, %{s} ], [ %_zda_nx_{d}, %_zda_bd_{d} ]\n" ++
+                                "  %_zda_go_{d} = icmp ugt {s} %_zda_i_{d}, 0\n" ++
+                                "  br i1 %_zda_go_{d}, label %_zda_bd_{d}, label %_zda_dn_{d}\n" ++
+                                "_zda_bd_{d}:\n" ++
+                                "  %_zda_nx_{d} = sub {s} %_zda_i_{d}, 1\n" ++
+                                "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n" ++
+                                "  br label %_zda_lp_{d}\n" ++
+                                "_zda_dn_{d}:\n",
+                            .{
+                                t_id,                           t_id,     t_id,            ptr_int,
+                                arr_len,                        prev_lbl, t_id,            t_id,
+                                t_id,                           ptr_int,  t_id,            t_id,
+                                t_id,                           t_id,     t_id,            t_id,
+                                ptr_int,                        t_id,     elem_ty.toU32(), ptr_int,
+                                @max(elem_lay.alignBytes(), 1), t_id,     t_id,
+                            },
                         );
+                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_zda_dn_{d}", .{t_id}));
+                    } else {
+                        var elem_k: u64 = arr_len;
+                        while (elem_k > 0) {
+                            elem_k -= 1;
+                            const t_id = state.nextTmp();
+                            try state.print(
+                                "  %_darr_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
+                                    "  call void @_cx_drop_ty_{d}(ptr %_darr_{d})\n",
+                                .{ t_id, ptr_int, elem_k * elem_lay.stride_bytes, elem_ty.toU32(), t_id },
+                            );
+                        }
                     }
                 }
             },
@@ -10173,7 +10318,14 @@ fn emitDropHelpersAndClosureThunks(emitter: *LlvmModuleEmitter) !void {
                         rev_col -= 1;
                         const fld = emitter.resolver.fields_by_decl.items[st_lay.aux_start + rev_col];
                         const fld_ty = try unwrapTransparentType(emitter, fld.field_ty);
-                        if (fld.size_bytes == 0 or !emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                        if (!emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                        if (fld.size_bytes == 0) {
+                            try state.print(
+                                "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n",
+                                .{ fld_ty.toU32(), ptr_int, @as(u32, 1) << @intCast(fld.align_log2) },
+                            );
+                            continue;
+                        }
                         const dyn_col = try emitDynamicSoaColByteOffset(emitter, &state, elem_struct, rev_col, cap_ssa);
                         defer emitter.allocator.free(dyn_col.off_ssa);
                         const sub_t = state.nextTmp();
@@ -10273,35 +10425,60 @@ fn emitDropHelpersAndClosureThunks(emitter: *LlvmModuleEmitter) !void {
                             emitter,
                             resolveEnumVariantPayloadType(emitter, drop_ty, var_ord),
                         );
-                        if (emitter.drop_type_set.contains(v_pay.toU32()) and
-                            !(try isZeroSizedType(emitter, v_pay)))
-                        {
+                        if (emitter.drop_type_set.contains(v_pay.toU32())) {
                             const t_id = state.nextTmp();
-                            try state.print(
-                                "  %_dvc_{d} = icmp eq i32 {s}, {d}\n" ++
-                                    "  br i1 %_dvc_{d}, label %_dv_hit_{d}, label %_dv_nxt_{d}\n" ++
-                                    "_dv_hit_{d}:\n" ++
-                                    "  %_dvp_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
-                                    "  call void @_cx_drop_ty_{d}(ptr %_dvp_{d})\n" ++
-                                    "  br label %_dv_nxt_{d}\n" ++
-                                    "_dv_nxt_{d}:\n",
-                                .{
-                                    t_id,
-                                    discr_s,
-                                    var_ord,
-                                    t_id,
-                                    t_id,
-                                    t_id,
-                                    t_id,
-                                    t_id,
-                                    ptr_int,
-                                    sum_detail.payload_offset,
-                                    v_pay.toU32(),
-                                    t_id,
-                                    t_id,
-                                    t_id,
-                                },
-                            );
+                            if (try isZeroSizedType(emitter, v_pay)) {
+                                const pay_lay = try emitter.resolver.resolveType(v_pay);
+                                try state.print(
+                                    "  %_dvc_{d} = icmp eq i32 {s}, {d}\n" ++
+                                        "  br i1 %_dvc_{d}, label %_dv_hit_{d}, label %_dv_nxt_{d}\n" ++
+                                        "_dv_hit_{d}:\n" ++
+                                        "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n" ++
+                                        "  br label %_dv_nxt_{d}\n" ++
+                                        "_dv_nxt_{d}:\n",
+                                    .{
+                                        t_id,
+                                        discr_s,
+                                        var_ord,
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                        v_pay.toU32(),
+                                        ptr_int,
+                                        @max(pay_lay.alignBytes(), 1),
+                                        t_id,
+                                        t_id,
+                                    },
+                                );
+                            } else {
+                                try state.print(
+                                    "  %_dvc_{d} = icmp eq i32 {s}, {d}\n" ++
+                                        "  br i1 %_dvc_{d}, label %_dv_hit_{d}, label %_dv_nxt_{d}\n" ++
+                                        "_dv_hit_{d}:\n" ++
+                                        "  %_dvp_{d} = getelementptr inbounds i8, ptr %_self_ptr, {s} {d}\n" ++
+                                        "  call void @_cx_drop_ty_{d}(ptr %_dvp_{d})\n" ++
+                                        "  br label %_dv_nxt_{d}\n" ++
+                                        "_dv_nxt_{d}:\n",
+                                    .{
+                                        t_id,
+                                        discr_s,
+                                        var_ord,
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                        ptr_int,
+                                        sum_detail.payload_offset,
+                                        v_pay.toU32(),
+                                        t_id,
+                                        t_id,
+                                        t_id,
+                                    },
+                                );
+                            }
+                            state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_dv_nxt_{d}", .{t_id}));
                         }
                     }
                 }
@@ -10460,14 +10637,24 @@ fn emitSingleClosureEnvDropThunk(
     defer cap_slots.deinit(emitter.allocator);
 
     var cur_off: u64 = 0;
+    var has_non_zst_cap = false;
     for (thunk.capture_types) |cap_ty| {
         const cap_lay = try emitter.resolver.resolveType(cap_ty);
-        if (cap_lay.size_bytes == 0) continue;
-        cur_off = std.mem.alignForward(u64, cur_off, @max(@as(u64, cap_lay.alignBytes()), 1));
         const unwrapped_cap = try unwrapTransparentType(emitter, cap_ty);
-        if (emitter.drop_type_set.contains(unwrapped_cap.toU32()) and
-            !(try isZeroSizedType(emitter, unwrapped_cap)))
-        {
+        if (cap_lay.size_bytes == 0) {
+            if (emitter.drop_type_set.contains(unwrapped_cap.toU32())) {
+                try cap_slots.append(emitter.allocator, .{
+                    .byte_offset = 0,
+                    .drop_ty = unwrapped_cap,
+                    .is_zst = true,
+                    .align_bytes = @max(cap_lay.alignBytes(), 1),
+                });
+            }
+            continue;
+        }
+        has_non_zst_cap = true;
+        cur_off = std.mem.alignForward(u64, cur_off, @max(@as(u64, cap_lay.alignBytes()), 1));
+        if (emitter.drop_type_set.contains(unwrapped_cap.toU32())) {
             try cap_slots.append(emitter.allocator, .{
                 .byte_offset = cur_off,
                 .drop_ty = unwrapped_cap,
@@ -10480,16 +10667,25 @@ fn emitSingleClosureEnvDropThunk(
     while (rev_i > 0) {
         rev_i -= 1;
         const slot = cap_slots.items[rev_i];
-        try emitter.print(
-            "  %_cenv_d_{d} = getelementptr inbounds i8, ptr %_env, {s} {d}\n" ++
-                "  call void @_cx_drop_ty_{d}(ptr %_cenv_d_{d})\n",
-            .{ rev_i, ptr_int, slot.byte_offset, slot.drop_ty.toU32(), rev_i },
-        );
+        if (slot.is_zst) {
+            try emitter.print(
+                "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n",
+                .{ slot.drop_ty.toU32(), ptr_int, slot.align_bytes },
+            );
+        } else {
+            try emitter.print(
+                "  %_cenv_d_{d} = getelementptr inbounds i8, ptr %_env, {s} {d}\n" ++
+                    "  call void @_cx_drop_ty_{d}(ptr %_cenv_d_{d})\n",
+                .{ rev_i, ptr_int, slot.byte_offset, slot.drop_ty.toU32(), rev_i },
+            );
+        }
     }
 
+    if (has_non_zst_cap) {
+        try emitter.writeAll("  call void @free(ptr %_env)\n");
+    }
     try emitter.writeAll(
-        "  call void @free(ptr %_env)\n" ++
-            "  br label %done_cdrop\n" ++
+        "  br label %done_cdrop\n" ++
             "done_cdrop:\n" ++
             "  ret void\n" ++
             "}\n\n",
@@ -13616,7 +13812,11 @@ fn emitMirInstLlvm(
                 return;
             }
             const def_id = DefId.fromInt(inst.operands.lhs);
-            const sym_idx = SymbolIndex.fromInt(inst.operands.rhs);
+            const raw_sym_idx = SymbolIndex.fromInt(inst.operands.rhs);
+            const sym_idx = if (!raw_sym_idx.isNone())
+                emitter.input.sym_table.unwrapAliasSymbolIdx(raw_sym_idx)
+            else
+                .none;
             if (resolveBodyIndex(emitter, def_id, sym_idx)) |target_b| {
                 const fn_name = emitter.body_llvm_names.items[target_b];
                 if (emitter.ctx_wrap_map.contains(target_b) and
@@ -16091,7 +16291,12 @@ fn emitAggregateMakeLlvm(
             const thunk = emitter.closure_thunks.items[thunk_idx];
             var env_size: u64 = 0;
             var env_align: u32 = emitter.cfg.target.ptrBytes();
+            var has_drop_capture = false;
             for (thunk.capture_types) |cap_ty| {
+                const unwrapped_cap = try unwrapTransparentType(emitter, cap_ty);
+                if (emitter.drop_type_set.contains(unwrapped_cap.toU32())) {
+                    has_drop_capture = true;
+                }
                 const cap_lay = try emitter.resolver.resolveType(cap_ty);
                 if (cap_lay.size_bytes == 0) continue;
                 env_align = @max(env_align, cap_lay.alignBytes());
@@ -16161,7 +16366,7 @@ fn emitAggregateMakeLlvm(
 
             const tmp_id = state.nextTmp();
             if (thunk.is_three_word) {
-                const drop_fn_s = if (env_size == 0)
+                const drop_fn_s = if (env_size == 0 and !has_drop_capture)
                     try emitter.allocator.dupe(u8, "null")
                 else
                     try std.fmt.allocPrint(emitter.allocator, "@_cx_cdrop_{d}", .{thunk_idx});
@@ -17870,9 +18075,7 @@ fn emitIntrinsicOpLlvm(
                         else
                             av.pointee_ty,
                     );
-                    if (emitter.drop_type_set.contains(dropped_ty.toU32()) and
-                        !(try isZeroSizedType(emitter, dropped_ty)))
-                    {
+                    if (emitter.drop_type_set.contains(dropped_ty.toU32())) {
                         if (ikind == .drop_if_live) {
                             if (inst.operands.rhs != mir.NONE_U32) {
                                 const tmp_id = state.nextTmp();
@@ -22012,7 +22215,14 @@ fn emitStd01IntrinsicOpLlvm(
                     rev_col -= 1;
                     const fld = emitter.resolver.fields_by_decl.items[st_lay.aux_start + rev_col];
                     const fld_ty = try unwrapTransparentType(emitter, fld.field_ty);
-                    if (fld.size_bytes == 0 or !emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                    if (!emitter.drop_type_set.contains(fld_ty.toU32())) continue;
+                    if (fld.size_bytes == 0) {
+                        try state.print(
+                            "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n",
+                            .{ fld_ty.toU32(), ptr_int, @as(u32, 1) << @intCast(fld.align_log2) },
+                        );
+                        continue;
+                    }
                     const d_col = try emitDynamicSoaColByteOffset(emitter, state, elem_struct, rev_col, cap_pt);
                     defer emitter.allocator.free(d_col.off_ssa);
                     const sub_t = state.nextTmp();
@@ -22443,7 +22653,7 @@ fn emitStd01IntrinsicOpLlvm(
                     state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_pdd_dn_{d}", .{t_id}));
                 } else {
                     const elem_ty = try unwrapTransparentType(emitter, TypeId.fromInt(emitter.input.pool.getNode(ptr_ty).lhs));
-                    if (emitter.drop_type_set.contains(elem_ty.toU32()) and !(try isZeroSizedType(emitter, elem_ty))) {
+                    if (emitter.drop_type_set.contains(elem_ty.toU32())) {
                         try state.print("  call void @_cx_drop_ty_{d}(ptr %_v_{d})\n", .{ elem_ty.toU32(), args[0] });
                     }
                 }
@@ -26827,14 +27037,19 @@ fn emitAsyncCoroPollBodyLlvm(emitter: *LlvmModuleEmitter, body_idx: u32, body: *
         if (p_mode != .inout_mode and p_mode != .set_mode) {
             const unwrapped_p = emitter.input.pool.unwrapUnderlyingType(p_decl.type_id);
             if (!emitter.input.pool.getFlags(unwrapped_p).is_copy and
-                emitter.drop_type_set.contains(unwrapped_p.toU32()) and
-                !(try isZeroSizedType(emitter, unwrapped_p)) and
-                state.local_ptrs[rev_p].len > 0)
+                emitter.drop_type_set.contains(unwrapped_p.toU32()))
             {
-                try emitter.print(
-                    "  call void @_cx_drop_ty_{d}(ptr {s})\n",
-                    .{ unwrapped_p.toU32(), state.local_ptrs[rev_p] },
-                );
+                if (state.local_ptrs[rev_p].len > 0) {
+                    try emitter.print(
+                        "  call void @_cx_drop_ty_{d}(ptr {s})\n",
+                        .{ unwrapped_p.toU32(), state.local_ptrs[rev_p] },
+                    );
+                } else {
+                    try emitter.print(
+                        "  call void @_cx_drop_ty_{d}(ptr inttoptr ({s} {d} to ptr))\n",
+                        .{ unwrapped_p.toU32(), ptr_int, @max(state.local_aligns[rev_p], 1) },
+                    );
+                }
             }
         }
         rev_p -= 1;

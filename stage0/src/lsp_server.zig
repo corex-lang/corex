@@ -1474,6 +1474,60 @@ const ParsedColorStructLitSlice = struct {
     has_dotdot_rest: bool,
 };
 
+/// Extracted CST context of an enclosing `.attribute` annotation and its immediate parent CST container.
+const EnclosingAttrCstContext = struct {
+    /// CST node index of the `.attribute` subtree.
+    attr_cst: CstNodeIndex,
+    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
+    parent_cst_kind: ?CstNodeKind,
+    /// Extracted `@<attr_name>` identifier slice.
+    attr_name: []const u8,
+    /// Token index of `@<attr_name>`.
+    attr_name_tok: TokenIndex,
+    /// Outer opening `(` token index (`.none` when argumentless).
+    lparen_tok: TokenIndex,
+    /// Outer closing `)` token index (`.none` when unclosed mid-edit).
+    rparen_tok: TokenIndex,
+};
+
+/// Resolved `@attribute(key: …)` schema argument key hit at a cursor or semantic token.
+const ResolvedAttrArgKeyHit = struct {
+    /// Resolved `.field_sym` inside `schema_sym.target_scope`.
+    field_sym: SymbolIndex,
+    /// Canonical `@attribute_schema` `.struct_sym`.
+    schema_sym: SymbolIndex,
+    /// Surface `@<attr_name>` spelling at the invocation site.
+    attr_name: []const u8,
+};
+
+/// Canonical signature, completion detail, and documentation entry for a compiler built-in inherent method.
+const BuiltinMethodDocSpec = struct {
+    /// Method identifier name.
+    name: []const u8,
+    /// Concise completion signature detail (`fn(…): …`).
+    detail: []const u8,
+    /// Optional contract prefix rendered in hover code fences (`@no_alloc @no_panic @must_use`).
+    contracts: []const u8 = "@no_alloc @no_panic @must_use",
+    /// Concise human-readable CommonMark summary.
+    summary: []const u8,
+};
+
+/// Detected `@<attr>(…)` argument-key completion context at `cursor_byte`.
+const AttrArgKeyCompletionContext = struct {
+    /// CST node of the active `.attribute`.
+    attr_cst: CstNodeIndex,
+    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
+    parent_cst_kind: ?CstNodeKind,
+    /// Invoked `@<attr_name>` spelling.
+    attr_name: []const u8,
+    /// Typed key identifier prefix ending at `cursor_byte` (`""` when empty).
+    key_prefix: []const u8,
+    /// Number of positional argument segments preceding the active cursor segment.
+    preceding_positional_count: usize,
+    /// Already-supplied named argument keys in sibling segments of the same `@<attr>(…)`.
+    supplied_keys: []const []const u8,
+};
+
 /// Cursor probe coordinate and request ID for LSP unit tests.
 const TestCursorSpec = struct {
     /// JSON-RPC request identifier.
@@ -1518,6 +1572,8 @@ pub const MAX_REFERENCES: usize = 1024;
 pub const MAX_INLAY_HINTS: usize = 1024;
 /// Maximum number of `ColorInformation` swatches returned by `textDocument/documentColor` (`1024`).
 pub const MAX_DOCUMENT_COLORS: usize = 1024;
+/// Maximum number of single-line `unusedRanges` entries emitted per diagnostic frame (`1024`).
+pub const MAX_UNUSED_RANGES: usize = 1024;
 /// Maximum number of `CodeAction`s returned by `textDocument/codeAction` (`64`).
 pub const MAX_CODE_ACTIONS: usize = 64;
 /// Capacity of the `$/cancelRequest` ID ring buffer (`256`).
@@ -6507,12 +6563,13 @@ fn isLspRangeBeforeCoalesce(_: void, lhs_rng: LspRange, rhs_rng: LspRange) bool 
     return lhs_rng.end.character > rhs_rng.end.character;
 }
 
-/// Appends `tok_range` to `out_ranges` when single-line and non-empty (`sortAndCoalesceSameLineLspRanges` merges overlaps).
+/// Appends `tok_range` to `out_ranges` when single-line, non-empty, and below `MAX_UNUSED_RANGES`.
 fn appendSingleLineMutedRange(
     arena_alloc: std.mem.Allocator,
     out_ranges: *std.ArrayListUnmanaged(LspRange),
     tok_range: LspRange,
 ) !void {
+    if (out_ranges.items.len >= MAX_UNUSED_RANGES) return;
     if (tok_range.start.line != tok_range.end.line or tok_range.end.character <= tok_range.start.character) {
         return;
     }
@@ -6674,21 +6731,24 @@ fn resolveW0401FullFadeByteSpan(
     return span;
 }
 
-/// Splits `dead_span` across lines, trimming leading/trailing whitespace per line into single-line `LspRange`s.
+/// Splits `dead_span` across lines, trimming leading/trailing whitespace per line into bounded single-line `LspRange`s.
 fn appendTrimmedLineSplitRanges(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
     file_id: FileId,
-    src: []const u8,
     dead_span: Span,
     out_ranges: *std.ArrayListUnmanaged(LspRange),
 ) !void {
+    if (out_ranges.items.len >= MAX_UNUSED_RANGES) return;
+    const src = getLiveDocumentSource(session, file_id) orelse return;
+    const line_idx = session.vfs.getLineIndex(file_id) catch return;
+
     const start_byte: usize = @min(@as(usize, dead_span.start_byte), src.len);
     const end_byte: usize = @min(@as(usize, dead_span.end_byte), src.len);
     if (start_byte >= end_byte) return;
 
     var cursor: usize = start_byte;
-    while (cursor < end_byte) {
+    while (cursor < end_byte and out_ranges.items.len < MAX_UNUSED_RANGES) {
         const rel_nl = std.mem.indexOfScalar(u8, src[cursor..end_byte], '\n');
         const line_end: usize = if (rel_nl) |nl_off| cursor + nl_off else end_byte;
         var trim_lo: usize = cursor;
@@ -6703,7 +6763,12 @@ fn appendTrimmedLineSplitRanges(
             try appendSingleLineMutedRange(
                 arena_alloc,
                 out_ranges,
-                spanToLspRange(session, file_id, Span.init(file_id, @intCast(trim_lo), @intCast(trim_hi))),
+                spanToLspRangeFast(
+                    src,
+                    line_idx,
+                    session.position_encoding,
+                    Span.init(file_id, @intCast(trim_lo), @intCast(trim_hi)),
+                ),
             );
         }
         cursor = if (rel_nl != null) line_end + 1 else end_byte;
@@ -6775,6 +6840,7 @@ fn collectUnusedBinderRangesJson(
     // [1] Collect `0`-use Pass-2 body-local AST declarations (`.bind_pat`, `.bind_sub_pat`, `.walrus_expr`)
     //     and CST-only binder tokens (`catch |err|`, `errdefer |err|`, `for item, idx`, closure `|p|`, `with x :=`):
     for (entries_raw) |entry| {
+        if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
         switch (entry.kind) {
             .file_cfg_decl, .use_decl, .ffi_extern_block => continue,
             else => {},
@@ -6792,7 +6858,7 @@ fn collectUnusedBinderRangesJson(
         const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
 
         var ast_raw = side_tables.ast_start;
-        while (ast_raw < ast_limit) : (ast_raw += 1) {
+        while (ast_raw < ast_limit and collected_ranges.items.len < MAX_UNUSED_RANGES) : (ast_raw += 1) {
             const ast_id = NodeIndex.fromInt(ast_raw);
             const ast_tag = parsed_art.ast_arena.getNode(ast_id).tag;
             if (ast_tag != .bind_pat and ast_tag != .bind_sub_pat and ast_tag != .walrus_expr) continue;
@@ -6808,6 +6874,7 @@ fn collectUnusedBinderRangesJson(
         }
 
         for (side_tables.binder_tokens) |binder_tok| {
+            if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
             const resolved_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, tok_count, binder_tok) orelse continue;
             try tryAppendUnusedBinderToken(
                 session,
@@ -6823,6 +6890,7 @@ fn collectUnusedBinderRangesJson(
         // Also inspect `SW-035` `f"…"` interpolation hole `:=` / binder declarations (`htok.is_decl` & `hole.sub_tables`):
         var interp_it = side_tables.string_interps.iterator();
         while (interp_it.next()) |interp_kv| {
+            if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
             const fmt_ast_raw = side_tables.ast_start + interp_kv.key_ptr.*;
             if (fmt_ast_raw >= ast_limit) continue;
             const fmt_main_tok = parsed_art.ast_arena.getNode(NodeIndex.fromInt(fmt_ast_raw)).main_token;
@@ -6830,7 +6898,9 @@ fn collectUnusedBinderRangesJson(
             const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
 
             for (interp_kv.value_ptr.holes) |hole| {
+                if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
                 for (hole.tokens) |htok| {
+                    if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
                     if (!htok.is_decl or htok.byte_len == 0 or htok.symbol_index.isNone() or
                         htok.symbol_index.asInt() >= session.db.symbol_table.countSymbols()) continue;
                     const htok_sym = session.db.symbol_table.getSymbol(htok.symbol_index).*;
@@ -6856,6 +6926,7 @@ fn collectUnusedBinderRangesJson(
                 }
                 if (hole.sub_tables) |sub_tables| {
                     for (sub_tables.node_symbols) |sub_sym_idx| {
+                        if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
                         if (sub_sym_idx.isNone() or sub_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
                         const sub_sym = session.db.symbol_table.getSymbol(sub_sym_idx).*;
                         if (sub_sym.kind != .local_let_sym and sub_sym.kind != .local_var_sym) continue;
@@ -6887,64 +6958,69 @@ fn collectUnusedBinderRangesJson(
 
     // [2] Collect `0`-use Pass-1 function/method/test/bench parameters (`param_sym` in `fn_sym.target_scope`),
     //     skipping bodyless prototypes (`trait` / `extern`) and multi-target `impl` clones used in any target:
-    if (session.db.getFileLiveSymbolBounds(file_id)) |bounds| {
-        var used_param_bytes: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        var scan_raw = bounds.sym_start;
-        while (scan_raw < bounds.sym_end and scan_raw < session.db.symbol_table.countSymbols()) : (scan_raw += 1) {
-            const scan_sym = session.db.symbol_table.getSymbol(SymbolIndex.fromInt(scan_raw)).*;
-            if (scan_sym.kind == .param_sym and scan_sym.decl_span.file_id == file_id and scan_sym.flags.is_used) {
-                try used_param_bytes.put(arena_alloc, scan_sym.decl_span.start_byte, {});
+    if (collected_ranges.items.len < MAX_UNUSED_RANGES) {
+        if (session.db.getFileLiveSymbolBounds(file_id)) |bounds| {
+            var used_param_bytes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var scan_raw = bounds.sym_start;
+            while (scan_raw < bounds.sym_end and scan_raw < session.db.symbol_table.countSymbols()) : (scan_raw += 1) {
+                const scan_sym = session.db.symbol_table.getSymbol(SymbolIndex.fromInt(scan_raw)).*;
+                if (scan_sym.kind == .param_sym and scan_sym.decl_span.file_id == file_id and scan_sym.flags.is_used) {
+                    try used_param_bytes.put(arena_alloc, scan_sym.decl_span.start_byte, {});
+                }
             }
-        }
 
-        var sym_raw = bounds.sym_start;
-        while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
-            const fn_sym_idx = SymbolIndex.fromInt(sym_raw);
-            if ((session.db.symbol_table.impl_member_target_ord.get(fn_sym_idx.asInt()) orelse 0) > 0) {
-                continue;
-            }
-            const fn_sym = session.db.symbol_table.getSymbol(fn_sym_idx).*;
-            if (fn_sym.kind != .fn_sym or fn_sym.decl_span.file_id != file_id or fn_sym.flags.is_imported) continue;
-            if (fn_sym.flags.is_prototype_only or fn_sym.flags.is_extern or fn_sym.target_scope.isNone()) continue;
-
-            for (session.db.symbol_table.getScopeMembers(fn_sym.target_scope)) |param_idx| {
-                const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
-                if (param_sym.kind != .param_sym) continue;
-                if (param_sym.flags.is_used or param_sym.flags.is_builtin or param_sym.flags.is_prototype_only) continue;
-                if (used_param_bytes.contains(param_sym.decl_span.start_byte)) continue;
-                if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self") or
-                    std.mem.startsWith(u8, param_sym.name_text, "__"))
-                {
+            var sym_raw = bounds.sym_start;
+            while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols() and
+                collected_ranges.items.len < MAX_UNUSED_RANGES) : (sym_raw += 1)
+            {
+                const fn_sym_idx = SymbolIndex.fromInt(sym_raw);
+                if ((session.db.symbol_table.impl_member_target_ord.get(fn_sym_idx.asInt()) orelse 0) > 0) {
                     continue;
                 }
+                const fn_sym = session.db.symbol_table.getSymbol(fn_sym_idx).*;
+                if (fn_sym.kind != .fn_sym or fn_sym.decl_span.file_id != file_id or fn_sym.flags.is_imported) continue;
+                if (fn_sym.flags.is_prototype_only or fn_sym.flags.is_extern or fn_sym.target_scope.isNone()) continue;
 
-                var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
-                const live_span = (resolveLiveSymbolDeclSpanFast(
-                    session,
-                    param_idx,
-                    file_id,
-                    src,
-                    parsed_art,
-                ) catch null) orelse continue;
-                parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
-                if (live_span.file_id != file_id) continue;
+                for (session.db.symbol_table.getScopeMembers(fn_sym.target_scope)) |param_idx| {
+                    if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
+                    const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
+                    if (param_sym.kind != .param_sym) continue;
+                    if (param_sym.flags.is_used or param_sym.flags.is_builtin or param_sym.flags.is_prototype_only) continue;
+                    if (used_param_bytes.contains(param_sym.decl_span.start_byte)) continue;
+                    if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self") or
+                        std.mem.startsWith(u8, param_sym.name_text, "__"))
+                    {
+                        continue;
+                    }
 
-                const decl_tok = findExactTokenAtByteOffset(&parsed_art.token_buffer, live_span.start_byte) orelse continue;
-                if (decl_tok.asInt() >= parsed_art.token_buffer.countTokens()) continue;
-                const decl_rec = parsed_art.token_buffer.getToken(decl_tok);
-                if (decl_rec.flags.is_synthesized or decl_rec.byte_len == 0) continue;
-                const decl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, decl_tok);
-                if (!std.mem.eql(u8, param_sym.name_text, decl_lex)) continue;
-
-                try appendSingleLineMutedRange(
-                    arena_alloc,
-                    &collected_ranges,
-                    spanToLspRange(
+                    var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
+                    const live_span = (resolveLiveSymbolDeclSpanFast(
                         session,
+                        param_idx,
                         file_id,
-                        Span.init(file_id, decl_rec.byte_offset, decl_rec.byte_offset +| decl_rec.byte_len),
-                    ),
-                );
+                        src,
+                        parsed_art,
+                    ) catch null) orelse continue;
+                    parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
+                    if (live_span.file_id != file_id) continue;
+
+                    const decl_tok = findExactTokenAtByteOffset(&parsed_art.token_buffer, live_span.start_byte) orelse continue;
+                    if (decl_tok.asInt() >= parsed_art.token_buffer.countTokens()) continue;
+                    const decl_rec = parsed_art.token_buffer.getToken(decl_tok);
+                    if (decl_rec.flags.is_synthesized or decl_rec.byte_len == 0) continue;
+                    const decl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, decl_tok);
+                    if (!std.mem.eql(u8, param_sym.name_text, decl_lex)) continue;
+
+                    try appendSingleLineMutedRange(
+                        arena_alloc,
+                        &collected_ranges,
+                        spanToLspRange(
+                            session,
+                            file_id,
+                            Span.init(file_id, decl_rec.byte_offset, decl_rec.byte_offset +| decl_rec.byte_len),
+                        ),
+                    );
+                }
             }
         }
     }
@@ -6952,6 +7028,7 @@ fn collectUnusedBinderRangesJson(
     // [3] Widen and line-split active `W0401` unreachable code/arm spans into single-line muted ranges:
     const live_parsed_opt = session.db.parsed_artifacts.getPtr(file_id.asInt());
     for (collected_diags) |diag_entry| {
+        if (collected_ranges.items.len >= MAX_UNUSED_RANGES) break;
         if (diag_entry.diag.code != .w0401_unreachable_pattern_arm) continue;
         const diag_fid = if (!diag_entry.diag.primary_span.file_id.isNone())
             diag_entry.diag.primary_span.file_id
@@ -6969,13 +7046,15 @@ fn collectUnusedBinderRangesJson(
             session,
             arena_alloc,
             file_id,
-            src,
             full_dead_span,
             &collected_ranges,
         );
     }
 
     sortAndCoalesceSameLineLspRanges(&collected_ranges);
+    if (collected_ranges.items.len > MAX_UNUSED_RANGES) {
+        collected_ranges.items.len = MAX_UNUSED_RANGES;
+    }
     for (collected_ranges.items, 0..) |rng, i| {
         if (i > 0) try writer.writeByte(',');
         try writeLspRangeJson(writer, rng);
@@ -10843,10 +10922,15 @@ fn tryResolveDocstringCursorTarget(
                 }
             }
             if (!ctx.enclosing_def_id.isNone()) {
+                const anchor_byte: usize = if (!ctx.item_sym_idx.isNone() and
+                    ctx.item_sym_idx.asInt() < sess.db.symbol_table.countSymbols())
+                    sess.db.symbol_table.getSymbol(ctx.item_sym_idx).decl_span.start_byte
+                else
+                    0;
                 for (item_entries) |item_ent| {
                     if (item_ent.def_id != ctx.enclosing_def_id) continue;
                     var live_params: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-                    collectEntryLiveScopeParamSymbols(sess, alloc, item_ent, &live_params) catch break;
+                    collectEntryLiveScopeParamSymbols(sess, alloc, item_ent, anchor_byte, &live_params) catch break;
                     for (live_params.items) |p_idx| {
                         const p_sym = sess.db.symbol_table.getSymbol(p_idx).*;
                         if (std.mem.eql(u8, p_sym.name_text, ident_name)) return p_idx;
@@ -12115,6 +12199,35 @@ fn findTokenAtCursorByte(token_buffer: *const TokenBuffer, cursor_byte: u32) Tok
     return best_tok;
 }
 
+/// Finds the physical token immediately preceding `byte_offset` (skipping trailing horizontal whitespace,
+/// or returning an enclosing `.fmt_string_lit` token when `byte_offset` lies inside `f"…"`).
+fn findTokenImmediatelyBeforeByte(
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    byte_offset: u32,
+) TokenIndex {
+    const tok_count = token_buffer.countTokens();
+    if (tok_count == 0 or byte_offset == 0) return .none;
+
+    var scan_end: usize = @min(@as(usize, byte_offset), src.len);
+    while (scan_end > 0 and (src[scan_end - 1] == ' ' or src[scan_end - 1] == '\t')) : (scan_end -= 1) {}
+    if (scan_end == 0) return .none;
+    const target_byte: u32 = @intCast(scan_end - 1);
+
+    var i: usize = 0;
+    while (i < tok_count) : (i += 1) {
+        const tok_id = TokenIndex.fromInt(@intCast(i));
+        const rec = token_buffer.getToken(tok_id);
+        if (rec.flags.is_synthesized or rec.byte_len == 0 or rec.kind == .eof) continue;
+        const start_b = rec.byte_offset;
+        const end_b = rec.byte_offset +| rec.byte_len;
+        if (target_byte >= start_b and target_byte < end_b) {
+            return tok_id;
+        }
+    }
+    return .none;
+}
+
 /// Extracts the `TokenRecord` of a physical, non-synthesized, non-EOF leaf at `cst_idx` (`null` otherwise).
 inline fn extractPhysicalCstLeafToken(
     token_buffer: *const TokenBuffer,
@@ -12536,13 +12649,118 @@ fn resolveStdCoreTargetScope(session: *LspSession, submod_name: []const u8) !Sco
     return session.db.symbol_table.getSymbol(sub_idx).target_scope;
 }
 
-/// Resolves the innermost lexical module scope for `enclosing_def_id` in `file_id`.
-fn resolveCursorModuleScope(session: *const LspSession, file_id: FileId, enclosing_def_id: DefId) ScopeId {
+/// Resolves the innermost enclosing file-local `[pub] mod Name { … }` (`SW-047`) scope at `cursor_byte` (`depth <= 32`).
+fn resolveInnermostModuleScopeAtByte(
+    session: *const LspSession,
+    file_id: FileId,
+    cursor_byte: usize,
+) ScopeId {
+    var cur_scope = session.db.symbol_table.file_module_scopes.get(file_id.asInt()) orelse return .none;
+    const parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return cur_scope;
+    const cst_total = parsed_art.cst_arena.countNodes();
+    const tok_total = parsed_art.token_buffer.countTokens();
+    const ast_total = parsed_art.ast_arena.countNodes();
+    const cursor_u32: u32 = @intCast(@min(cursor_byte, std.math.maxInt(u32)));
+
+    var depth: usize = 0;
+    while (depth < 32 and !cur_scope.isNone() and
+        cur_scope.asInt() < session.db.symbol_table.scope_arena.countScopes()) : (depth += 1)
+    {
+        var next_scope: ScopeId = .none;
+        var best_span_len: u32 = std.math.maxInt(u32);
+
+        for (session.db.symbol_table.getScopeMembers(cur_scope)) |mem_idx| {
+            if (mem_idx.isNone() or mem_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+            const sym = session.db.symbol_table.getSymbol(mem_idx).*;
+            if (sym.kind != .module_sym or sym.flags.is_imported or sym.decl_span.file_id != file_id) continue;
+            if (sym.ast_node.isNone() or sym.target_scope.isNone() or sym.target_scope == cur_scope) continue;
+
+            var mod_cst = sym.cst_node;
+            if (mod_cst.isNone() and sym.ast_node.asInt() < ast_total) {
+                mod_cst = parsed_art.ast_arena.getCstOrigin(sym.ast_node);
+            }
+            if (mod_cst.isNone() or mod_cst.asInt() >= cst_total) continue;
+
+            const mod_span = computeCstSubtreeByteSpan(
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                mod_cst,
+            ) orelse continue;
+
+            // Locate `{ … }` body bounds so attributes decorating `mod Name` itself resolve in `cur_scope`,
+            // while unclosed `mod Name {` blocks at EOF use the synthesized closing `}` offset:
+            const start_cst: usize = mod_cst.asInt();
+            const end_cst = @min(
+                start_cst + @max(@as(usize, parsed_art.cst_arena.getNode(mod_cst).subtree_size), 1),
+                cst_total,
+            );
+            var body_start_byte: u32 = if (sym.decl_span.file_id == file_id and
+                sym.decl_span.end_byte >= mod_span.start_byte and
+                sym.decl_span.end_byte <= mod_span.end_byte)
+                sym.decl_span.end_byte
+            else
+                mod_span.start_byte;
+            var scan_idx = start_cst + 1;
+            while (scan_idx < end_cst) {
+                const child_rec = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_idx)));
+                if (child_rec.kind == .attribute or child_rec.kind == .visibility_modifier) {
+                    scan_idx += @max(@as(usize, child_rec.subtree_size), 1);
+                    continue;
+                }
+                if (child_rec.subtree_size <= 1 and !child_rec.token.isNone() and child_rec.token.asInt() < tok_total) {
+                    const tok_rec = parsed_art.token_buffer.getToken(child_rec.token);
+                    if (tok_rec.kind == .lbrace) {
+                        body_start_byte = tok_rec.byte_offset +| tok_rec.byte_len;
+                        break;
+                    }
+                }
+                scan_idx += 1;
+            }
+
+            var body_end_byte: u32 = mod_span.end_byte;
+            if (end_cst > start_cst + 1) {
+                const last_leaf = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(end_cst - 1)));
+                if (last_leaf.subtree_size <= 1 and !last_leaf.token.isNone() and last_leaf.token.asInt() < tok_total) {
+                    const close_rec = parsed_art.token_buffer.getToken(last_leaf.token);
+                    if (close_rec.kind == .rbrace) {
+                        body_end_byte = close_rec.byte_offset;
+                    }
+                }
+            }
+
+            if (cursor_u32 >= body_start_byte and cursor_u32 <= body_end_byte) {
+                const cand_len = body_end_byte -| body_start_byte;
+                if (next_scope.isNone() or cand_len < best_span_len) {
+                    next_scope = sym.target_scope;
+                    best_span_len = cand_len;
+                }
+            }
+        }
+
+        if (next_scope.isNone()) break;
+        cur_scope = next_scope;
+    }
+    return cur_scope;
+}
+
+/// Resolves the innermost lexical module scope for `(file_id, enclosing_def_id, cursor_byte)`.
+fn resolveCursorModuleScope(
+    session: *const LspSession,
+    file_id: FileId,
+    enclosing_def_id: DefId,
+    cursor_byte: usize,
+) ScopeId {
+    const innermost_scope = resolveInnermostModuleScopeAtByte(session, file_id, cursor_byte);
+    if (!innermost_scope.isNone()) return innermost_scope;
     if (!enclosing_def_id.isNone()) {
         if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
             if (!enc_idx.isNone() and enc_idx.asInt() < session.db.symbol_table.countSymbols()) {
-                const enc_scope = session.db.symbol_table.getSymbol(enc_idx).scope_id;
-                if (!enc_scope.isNone()) return enc_scope;
+                const enc_sym = session.db.symbol_table.getSymbol(enc_idx).*;
+                if (enc_sym.kind == .module_sym and !enc_sym.target_scope.isNone()) {
+                    return enc_sym.target_scope;
+                }
+                if (!enc_sym.scope_id.isNone()) return enc_sym.scope_id;
             }
         }
     }
@@ -12614,10 +12832,11 @@ fn resolveAttributeSchemaCursorSymbol(
     session: *LspSession,
     file_id: FileId,
     enclosing_def_id: DefId,
+    cursor_byte: usize,
     attr_name: []const u8,
     annotated_target_kind: ?SymbolKind,
 ) !SymbolIndex {
-    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id);
+    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id, cursor_byte);
     const effective_target_kind: ?SymbolKind = annotated_target_kind orelse blk_enc: {
         if (!enclosing_def_id.isNone()) {
             if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
@@ -12704,22 +12923,6 @@ fn resolveAttributeSchemaCursorSymbol(
     }
     return .none;
 }
-
-/// Extracted CST context of an enclosing `.attribute` annotation and its immediate parent CST container.
-const EnclosingAttrCstContext = struct {
-    /// CST node index of the `.attribute` subtree.
-    attr_cst: CstNodeIndex,
-    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
-    parent_cst_kind: ?CstNodeKind,
-    /// Extracted `@<attr_name>` identifier slice.
-    attr_name: []const u8,
-    /// Token index of `@<attr_name>`.
-    attr_name_tok: TokenIndex,
-    /// Outer opening `(` token index (`.none` when argumentless).
-    lparen_tok: TokenIndex,
-    /// Outer closing `)` token index (`.none` when unclosed mid-edit).
-    rparen_tok: TokenIndex,
-};
 
 /// Finds the enclosing `.attribute` CST node containing `tok_idx` within `root_cst` (or the whole file when `.none`).
 fn findEnclosingAttributeCstForToken(
@@ -12819,16 +13022,6 @@ fn findEnclosingAttributeCstForToken(
     }
     return null;
 }
-
-/// Resolved `@attribute(key: …)` schema argument key hit at a cursor or semantic token.
-const ResolvedAttrArgKeyHit = struct {
-    /// Resolved `.field_sym` inside `schema_sym.target_scope`.
-    field_sym: SymbolIndex,
-    /// Canonical `@attribute_schema` `.struct_sym`.
-    schema_sym: SymbolIndex,
-    /// Surface `@<attr_name>` spelling at the invocation site.
-    attr_name: []const u8,
-};
 
 /// Resolves an `@attribute(key: …)` argument key token via `attr_key_tokens` side-tables + live CST Early-Cutoff fallback.
 fn resolveAttributeArgKeyAtToken(
@@ -12995,6 +13188,7 @@ fn resolveAttributeArgKeyAtToken(
         session,
         file_id,
         enclosing_def_id,
+        tok_rec.byte_offset,
         attr_ctx.attr_name,
         annotated_kind,
     );
@@ -13022,9 +13216,10 @@ fn resolveDeriveTraitCursorSymbol(
     session: *LspSession,
     file_id: FileId,
     enclosing_def_id: DefId,
+    cursor_byte: usize,
     trait_lex: []const u8,
 ) !SymbolIndex {
-    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id);
+    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id, cursor_byte);
     var builtin_fallback: SymbolIndex = .none;
 
     if (!search_scope.isNone()) {
@@ -13885,6 +14080,7 @@ fn resolveCursorTarget(
                 session,
                 file_id,
                 result.enclosing_def_id,
+                result.token_span.start_byte,
                 tok_lex,
                 annotated_kind,
             );
@@ -13900,6 +14096,7 @@ fn resolveCursorTarget(
             session,
             file_id,
             result.enclosing_def_id,
+            result.token_span.start_byte,
             tok_lex,
         );
         if (!derive_sym_idx.isNone()) {
@@ -14049,6 +14246,7 @@ fn resolveCursorTarget(
                     session,
                     session.turn_arena.asAllocator(),
                     enc_entry.*,
+                    cursor_byte,
                     &live_param_syms,
                 );
                 parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return result;
@@ -14161,7 +14359,8 @@ fn resolveCursorTarget(
         }
     }
 
-    if (session.db.symbol_table.file_module_scopes.get(file_id.asInt())) |mod_scope| {
+    const mod_scope = resolveInnermostModuleScopeAtByte(session, file_id, cursor_byte);
+    if (!mod_scope.isNone()) {
         // Resolve dotted module/type paths (`cx.async.Poll`, `use cx.sys.wasi;`, `cx.ffi.CStr`):
         if (prev_kind == .dot or next_kind == .dot) {
             var rev_segs: [16]TokenIndex = undefined;
@@ -17736,18 +17935,6 @@ fn tryBuildLintSelectorHover(
     return null;
 }
 
-/// Canonical signature, completion detail, and documentation entry for a compiler built-in inherent method.
-const BuiltinMethodDocSpec = struct {
-    /// Method identifier name.
-    name: []const u8,
-    /// Concise completion signature detail (`fn(…): …`).
-    detail: []const u8,
-    /// Optional contract prefix rendered in hover code fences (`@no_alloc @no_panic @must_use`).
-    contracts: []const u8 = "@no_alloc @no_panic @must_use",
-    /// Concise human-readable CommonMark summary.
-    summary: []const u8,
-};
-
 /// Appends `spec` to `out_specs` when `filter_exact_name` is `null` or matches `spec.name` identically.
 fn maybeAppendBuiltinMethodSpec(
     arena_alloc: std.mem.Allocator,
@@ -19612,10 +19799,12 @@ fn collectAttributeSchemaKeyHitsInCst(
                         parent_stack[stack_len - 1].kind
                     else
                         null;
+                    const first_key_byte = parsed_art.token_buffer.getToken(matched_key_toks[0]).byte_offset;
                     const attr_schema_raw = try resolveAttributeSchemaCursorSymbol(
                         session,
                         scan_fid,
                         entry.def_id,
+                        first_key_byte,
                         attr_name,
                         parentCstKindToAnnotatedSymbolKind(parent_kind),
                     );
@@ -21352,9 +21541,15 @@ fn appendContainerDocumentSymbolChildren(
         {
             continue;
         }
-        const c_full_span = if (!c_sym.cst_node.isNone() and
-            c_sym.cst_node.asInt() < parsed_art.cst_arena.countNodes())
-            (computeCstSubtreeByteSpan(fid, &parsed_art.token_buffer, &parsed_art.cst_arena, c_sym.cst_node) orelse c_live)
+        var c_cst = c_sym.cst_node;
+        if (c_cst.isNone() and !c_sym.ast_node.isNone() and
+            c_sym.ast_node.asInt() < parsed_art.ast_arena.countNodes())
+        {
+            c_cst = parsed_art.ast_arena.getCstOrigin(c_sym.ast_node);
+        }
+        const c_full_span = if (!c_cst.isNone() and
+            c_cst.asInt() < parsed_art.cst_arena.countNodes())
+            (computeCstSubtreeByteSpan(fid, &parsed_art.token_buffer, &parsed_art.cst_arena, c_cst) orelse c_live)
         else
             c_live;
 
@@ -21871,7 +22066,7 @@ fn populateContextualLeadingDotCompletions(
         (if (dt.asInt() > 0) @as(usize, dt.asInt() - 1) else null)
     else blk_prev: {
         if (dot_byte_offset == 0) break :blk_prev null;
-        const cand = findTokenAtCursorByte(&parsed_art.token_buffer, dot_byte_offset - 1);
+        const cand = findTokenImmediatelyBeforeByte(src, &parsed_art.token_buffer, dot_byte_offset);
         break :blk_prev if (!cand.isNone() and cand.asInt() < tok_count) @as(usize, cand.asInt()) else null;
     };
     const prev_idx = before_dot_idx orelse return;
@@ -22045,7 +22240,8 @@ fn populateContextualLeadingDotCompletions(
                         }
                     }
                     if (callee_sym.isNone() and !is_method_call) {
-                        if (session.db.symbol_table.file_module_scopes.get(fid.asInt())) |mod_scope| {
+                        const mod_scope = resolveInnermostModuleScopeAtByte(session, fid, dot_byte_offset);
+                        if (!mod_scope.isNone()) {
                             if (session.db.interner.lookup(callee_lex)) |name_id| {
                                 switch (session.db.symbol_table.lookupLexical(mod_scope, name_id, NamespaceMask.VALUE_ONLY)) {
                                     .found => |found_fn| callee_sym = resolveLiveCanonicalSymbol(session, found_fn),
@@ -22296,7 +22492,7 @@ fn isCompletionDotReceiverMutable(
 
     // Fallback; inspect identifier token immediately preceding `.`:
     if (dot_byte_offset > 0) {
-        const recv_tok = findTokenAtCursorByte(&parsed_art.token_buffer, dot_byte_offset - 1);
+        const recv_tok = findTokenImmediatelyBeforeByte(source_text, &parsed_art.token_buffer, dot_byte_offset);
         if (!recv_tok.isNone()) {
             if (parsed_art.token_buffer.getToken(recv_tok).kind == .fmt_string_lit) {
                 if (side_tables_opt) |side_tables| {
@@ -22779,6 +22975,7 @@ fn collectEntryLiveScopeParamSymbols(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
     entry: query_db.ItemTreeEntry,
+    cursor_byte_opt: ?usize,
     out_syms: *std.ArrayListUnmanaged(SymbolIndex),
 ) !void {
     if (entry.def_id.isNone()) return;
@@ -22787,6 +22984,7 @@ fn collectEntryLiveScopeParamSymbols(
     if (entry.kind != .file_cfg_decl and entry.kind != .use_decl and entry.kind != .ffi_extern_block) {
         _ = session.db.getDefSignature(entry.def_id) catch {};
     }
+    const parsed_art_opt = session.db.parsed_artifacts.getPtr(entry_fid.asInt());
 
     if (session.db.symbol_table.def_to_symbol.get(entry.def_id.asInt())) |entry_sym_idx| {
         const entry_sym = session.db.symbol_table.getSymbol(entry_sym_idx).*;
@@ -22796,6 +22994,20 @@ fn collectEntryLiveScopeParamSymbols(
                 switch (mem_sym.kind) {
                     .param_sym, .type_param_sym, .const_param_sym => try out_syms.append(arena_alloc, mem_idx),
                     .fn_sym => {
+                        if (cursor_byte_opt) |cursor_byte| {
+                            if (parsed_art_opt) |parsed_art| {
+                                if (!mem_sym.cst_node.isNone()) {
+                                    if (computeCstSubtreeByteSpan(
+                                        entry_fid,
+                                        &parsed_art.token_buffer,
+                                        &parsed_art.cst_arena,
+                                        mem_sym.cst_node,
+                                    )) |fn_sp| {
+                                        if (cursor_byte < fn_sp.start_byte or cursor_byte > fn_sp.end_byte) continue;
+                                    }
+                                }
+                            }
+                        }
                         if (!mem_sym.target_scope.isNone()) {
                             for (session.db.symbol_table.getScopeMembers(mem_sym.target_scope)) |sub_idx| {
                                 const sub_sym = session.db.symbol_table.getSymbol(sub_idx).*;
@@ -22820,6 +23032,20 @@ fn collectEntryLiveScopeParamSymbols(
             const cand_idx = SymbolIndex.fromInt(sym_raw);
             const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
             if (cand_sym.owner_def_id != entry.def_id) continue;
+            if (cursor_byte_opt) |cursor_byte| {
+                if (parsed_art_opt) |parsed_art| {
+                    if (!cand_sym.cst_node.isNone()) {
+                        if (computeCstSubtreeByteSpan(
+                            entry_fid,
+                            &parsed_art.token_buffer,
+                            &parsed_art.cst_arena,
+                            cand_sym.cst_node,
+                        )) |cand_sp| {
+                            if (cursor_byte < cand_sp.start_byte or cursor_byte > cand_sp.end_byte) continue;
+                        }
+                    }
+                }
+            }
             if (!cand_sym.target_scope.isNone()) {
                 for (session.db.symbol_table.getScopeMembers(cand_sym.target_scope)) |param_idx| {
                     const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
@@ -24497,22 +24723,6 @@ fn writeSerializedCompletionListFrame(
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
 
-/// Detected `@<attr>(…)` argument-key completion context at `cursor_byte`.
-const AttrArgKeyCompletionContext = struct {
-    /// CST node of the active `.attribute`.
-    attr_cst: CstNodeIndex,
-    /// Immediate parent CST node kind enclosing `attr_cst` (`null` at root).
-    parent_cst_kind: ?CstNodeKind,
-    /// Invoked `@<attr_name>` spelling.
-    attr_name: []const u8,
-    /// Typed key identifier prefix ending at `cursor_byte` (`""` when empty).
-    key_prefix: []const u8,
-    /// Number of positional argument segments preceding the active cursor segment.
-    preceding_positional_count: usize,
-    /// Already-supplied named argument keys in sibling segments of the same `@<attr>(…)`.
-    supplied_keys: []const []const u8,
-};
-
 /// Detects whether `cursor_byte` sits in a top-level argument-key slot inside `@<attr>(…)`.
 fn detectAttrArgKeyCompletionContext(
     arena_alloc: std.mem.Allocator,
@@ -24752,6 +24962,7 @@ fn populateAttrArgKeyCompletions(
         session,
         fid,
         enclosing_def_id,
+        cursor_byte,
         attr_ctx.attr_name,
         parentCstKindToAnnotatedSymbolKind(attr_ctx.parent_cst_kind),
     );
@@ -25726,7 +25937,10 @@ fn handleCompletionRequest(
     }
 
     const caller_pkg_id = session.db.symbol_table.getFilePackageId(fid);
-    const mod_scope = session.db.symbol_table.file_module_scopes.get(fid.asInt()) orelse
+    const resolved_mod_scope = resolveInnermostModuleScopeAtByte(session, fid, cursor_byte);
+    const mod_scope = if (!resolved_mod_scope.isNone())
+        resolved_mod_scope
+    else
         session.db.symbol_table.prelude_scope;
 
     // Extract typed identifier prefix and inspect preceding punctuation (`.` or `@`):
@@ -26092,10 +26306,11 @@ fn handleCompletionRequest(
 
         // Fallback token-before-dot lookup (`cx.`, `pkg.`, `ModName.`, `EnumName.`, including inside `f"…"` holes):
         if (resolved_dot_target == null and dot_byte_offset > 0) {
-            const recv_tok = findTokenAtCursorByte(&parsed_art.token_buffer, dot_byte_offset - 1);
+            const recv_tok = findTokenImmediatelyBeforeByte(src, &parsed_art.token_buffer, dot_byte_offset);
             var recv_lex: []const u8 = "";
             if (!recv_tok.isNone()) {
-                if (parsed_art.token_buffer.getToken(recv_tok).kind == .fmt_string_lit) {
+                const recv_kind = parsed_art.token_buffer.getToken(recv_tok).kind;
+                if (recv_kind == .fmt_string_lit) {
                     var scan_end: usize = @min(@as(usize, dot_byte_offset), src.len);
                     while (scan_end > 0 and (src[scan_end - 1] == ' ' or src[scan_end - 1] == '\t')) : (scan_end -= 1) {}
                     var scan_start = scan_end;
@@ -26103,7 +26318,7 @@ fn handleCompletionRequest(
                         (std.ascii.isAlphanumeric(src[scan_start - 1]) or src[scan_start - 1] == '_')) : (scan_start -= 1)
                     {}
                     recv_lex = src[scan_start..scan_end];
-                } else {
+                } else if (isIdentifierOrKeywordToken(recv_kind)) {
                     recv_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, recv_tok);
                 }
             }
@@ -26200,7 +26415,7 @@ fn handleCompletionRequest(
                 });
             }
             var live_param_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-            try collectEntryLiveScopeParamSymbols(session, arena_alloc, entry, &live_param_syms);
+            try collectEntryLiveScopeParamSymbols(session, arena_alloc, entry, cursor_byte, &live_param_syms);
             for (live_param_syms.items) |param_idx| {
                 const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
                 if (param_sym.kind != .type_param_sym) continue;
@@ -26296,7 +26511,7 @@ fn handleCompletionRequest(
             if (cursor_byte < entry_span.start_byte or cursor_byte > entry_span.end_byte) continue;
 
             var live_param_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-            try collectEntryLiveScopeParamSymbols(session, arena_alloc, entry, &live_param_syms);
+            try collectEntryLiveScopeParamSymbols(session, arena_alloc, entry, cursor_byte, &live_param_syms);
             for (live_param_syms.items) |param_idx| {
                 if (items.items.len >= MAX_COMPLETION_ITEMS) break;
                 const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
@@ -26318,10 +26533,52 @@ fn handleCompletionRequest(
             if (session.db.getDefSideTables(entry.def_id) catch null) |side_tables| {
                 parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
                     return writeNullResultFrame(session, out_writer, rpc_id);
+                var callable_min_byte: u32 = entry_span.start_byte;
+                var callable_max_byte: u32 = entry_span.end_byte;
+                var has_enclosing_callable = (entry.kind == .fn_decl or entry.kind == .test_decl or
+                    entry.kind == .bench_decl or entry.kind == .subscript_decl);
+                if (!entry.cst_node.isNone() and entry.cst_node.asInt() < parsed_art.cst_arena.countNodes()) {
+                    const cst_start: usize = entry.cst_node.asInt();
+                    const cst_end = @min(
+                        cst_start + @max(@as(usize, parsed_art.cst_arena.getNode(entry.cst_node).subtree_size), 1),
+                        parsed_art.cst_arena.countNodes(),
+                    );
+                    var best_callable_len: u32 = std.math.maxInt(u32);
+                    var cst_cur = cst_start;
+                    while (cst_cur < cst_end) : (cst_cur += 1) {
+                        const sub_id = CstNodeIndex.fromInt(@intCast(cst_cur));
+                        const sub_kind = parsed_art.cst_arena.getNode(sub_id).kind;
+                        const is_callable_cst = switch (sub_kind) {
+                            .fn_item, .impl_member, .test_item, .bench_item, .subscript_item => true,
+                            else => false,
+                        };
+                        if (!is_callable_cst) continue;
+                        const sub_sp = computeCstSubtreeByteSpan(
+                            fid,
+                            &parsed_art.token_buffer,
+                            &parsed_art.cst_arena,
+                            sub_id,
+                        ) orelse continue;
+                        if (cursor_byte >= sub_sp.start_byte and cursor_byte <= sub_sp.end_byte) {
+                            const sub_len = sub_sp.end_byte -| sub_sp.start_byte;
+                            if (!has_enclosing_callable or sub_len < best_callable_len) {
+                                has_enclosing_callable = true;
+                                best_callable_len = sub_len;
+                                callable_min_byte = sub_sp.start_byte;
+                                callable_max_byte = sub_sp.end_byte;
+                            }
+                        }
+                    }
+                }
                 var seen_local_syms: std.AutoHashMapUnmanaged(u32, void) = .empty;
                 var ast_raw = side_tables.ast_start;
-                const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
-                while (ast_raw < ast_limit and items.items.len < MAX_COMPLETION_ITEMS) : (ast_raw += 1) {
+                const ast_limit = @min(
+                    side_tables.ast_end,
+                    @as(u32, @intCast(parsed_art.ast_arena.countNodes())),
+                );
+                while (has_enclosing_callable and ast_raw < ast_limit and
+                    items.items.len < MAX_COMPLETION_ITEMS) : (ast_raw += 1)
+                {
                     const ast_id = NodeIndex.fromInt(ast_raw);
                     const sym_idx = side_tables.getNodeSymbol(ast_id);
                     if (sym_idx.isNone() or sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
@@ -26331,11 +26588,14 @@ fn handleCompletionRequest(
                         else => false,
                     };
                     if (!is_local_binding) continue;
-                    if ((try seen_local_syms.getOrPut(arena_alloc, sym_idx.asInt())).found_existing) continue;
                     const main_tok = parsed_art.ast_arena.getNode(ast_id).main_token;
                     if (!main_tok.isNone() and main_tok.asInt() < parsed_art.token_buffer.countTokens()) {
-                        if (parsed_art.token_buffer.getToken(main_tok).byte_offset > cursor_byte) continue;
+                        const tok_off = parsed_art.token_buffer.getToken(main_tok).byte_offset;
+                        if (tok_off < callable_min_byte or tok_off > cursor_byte or tok_off > callable_max_byte) {
+                            continue;
+                        }
                     }
+                    if ((try seen_local_syms.getOrPut(arena_alloc, sym_idx.asInt())).found_existing) continue;
                     const detail_str: []const u8 = if (!sym.type_id.isError() and sym.type_id != .unit_ty)
                         try arena_alloc.dupe(
                             u8,
@@ -26351,26 +26611,31 @@ fn handleCompletionRequest(
                     });
                 }
                 const body_tok_count = parsed_art.token_buffer.countTokens();
-                for (side_tables.binder_tokens) |bt| {
-                    if (items.items.len >= MAX_COMPLETION_ITEMS) break;
-                    if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
-                    if ((try seen_local_syms.getOrPut(arena_alloc, bt.sym_idx.asInt())).found_existing) continue;
-                    const bt_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, body_tok_count, bt) orelse continue;
-                    if (parsed_art.token_buffer.getToken(bt_tok).byte_offset > cursor_byte) continue;
-                    const b_sym = session.db.symbol_table.getSymbol(bt.sym_idx).*;
-                    const b_detail: []const u8 = if (!b_sym.type_id.isError() and b_sym.type_id != .unit_ty)
-                        try arena_alloc.dupe(
-                            u8,
-                            session.db.type_pool.formatType(b_sym.type_id, &session.db.symbol_table, &type_buf),
-                        )
-                    else
-                        "";
-                    try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
-                        .label = b_sym.name_text,
-                        .kind = toLspCompletionKind(b_sym.kind, &session.db.symbol_table.scope_arena, b_sym.scope_id),
-                        .detail = b_detail,
-                        .sort_tier = 0,
-                    });
+                if (has_enclosing_callable) {
+                    for (side_tables.binder_tokens) |bt| {
+                        if (items.items.len >= MAX_COMPLETION_ITEMS) break;
+                        if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                        const bt_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, body_tok_count, bt) orelse continue;
+                        const bt_off = parsed_art.token_buffer.getToken(bt_tok).byte_offset;
+                        if (bt_off < callable_min_byte or bt_off > cursor_byte or bt_off > callable_max_byte) {
+                            continue;
+                        }
+                        if ((try seen_local_syms.getOrPut(arena_alloc, bt.sym_idx.asInt())).found_existing) continue;
+                        const b_sym = session.db.symbol_table.getSymbol(bt.sym_idx).*;
+                        const b_detail: []const u8 = if (!b_sym.type_id.isError() and b_sym.type_id != .unit_ty)
+                            try arena_alloc.dupe(
+                                u8,
+                                session.db.type_pool.formatType(b_sym.type_id, &session.db.symbol_table, &type_buf),
+                            )
+                        else
+                            "";
+                        try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                            .label = b_sym.name_text,
+                            .kind = toLspCompletionKind(b_sym.kind, &session.db.symbol_table.scope_arena, b_sym.scope_id),
+                            .detail = b_detail,
+                            .sort_tier = 0,
+                        });
+                    }
                 }
             }
             break;
@@ -26659,7 +26924,8 @@ fn handleSignatureHelpRequest(
     // Fallback lexical lookup on `ident_before_paren` (also discovers `overload_group_sym`!):
     if (!ident_before_paren.isNone()) {
         const callee_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, ident_before_paren);
-        if (session.db.symbol_table.file_module_scopes.get(fid.asInt())) |mod_scope| {
+        const mod_scope = resolveInnermostModuleScopeAtByte(session, fid, lparen_rec.byte_offset);
+        if (!mod_scope.isNone()) {
             if (session.db.interner.lookup(callee_lex)) |c_name_id| {
                 switch (session.db.symbol_table.lookupLexical(mod_scope, c_name_id, NamespaceMask.VALUE_ONLY)) {
                     .found => |lex_sym| {
@@ -27225,9 +27491,10 @@ fn appendE0403AutoImportCodeActions(
         }
     }
 
-    // Skip if `ident_lex` is already visibly bound in `fid`'s module/prelude scope chain:
+    // Skip if `ident_lex` is already visibly bound in `fid`'s innermost module/prelude scope chain:
     const caller_pkg = session.db.symbol_table.getFilePackageId(fid);
-    if (session.db.symbol_table.file_module_scopes.get(fid.asInt())) |mod_scope| {
+    const mod_scope = resolveInnermostModuleScopeAtByte(session, fid, d_span.start_byte);
+    if (!mod_scope.isNone()) {
         var cur_scope = mod_scope;
         var hops: usize = 0;
         while (!cur_scope.isNone() and cur_scope.asInt() < session.db.symbol_table.scope_arena.countScopes() and
@@ -28638,7 +28905,7 @@ fn hasRenameCollisionOrShadowingHazard(
                     // Also check unreferenced live parameters or inner locals named `new_name` in `enc_entry_ptr`:
                     const scratch_alloc = session.turn_arena.asAllocator();
                     var live_param_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-                    try collectEntryLiveScopeParamSymbols(session, scratch_alloc, enc_entry_ptr.*, &live_param_syms);
+                    try collectEntryLiveScopeParamSymbols(session, scratch_alloc, enc_entry_ptr.*, null, &live_param_syms);
                     for (live_param_syms.items) |cand_idx| {
                         if (isColocatedRenameTargetSymbol(colocated_syms, cand_idx)) continue;
                         const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
@@ -28785,7 +29052,7 @@ fn hasRenameCollisionOrShadowingHazard(
                 if (!has_hit_in_entry) continue;
 
                 var entry_params: std.ArrayListUnmanaged(SymbolIndex) = .empty;
-                try collectEntryLiveScopeParamSymbols(session, scratch_alloc, entry, &entry_params);
+                try collectEntryLiveScopeParamSymbols(session, scratch_alloc, entry, null, &entry_params);
                 for (entry_params.items) |param_idx| {
                     if (isColocatedRenameTargetSymbol(colocated_syms, param_idx)) continue;
                     const param_sym = session.db.symbol_table.getSymbol(param_idx).*;

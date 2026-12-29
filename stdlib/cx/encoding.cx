@@ -104,10 +104,10 @@ fn checked_b64_encoded_len(raw_len: usize, variant: Base64Variant, /): usize? {
     if variant is (.Standard | .UrlSafe) {
         return raw_len.checked_div_ceil(3_usize)?.checked_mul(4_usize);
     }
-    let full_bytes: usize = (raw_len / 3_usize).checked_mul(4_usize)?;
     let rem: usize = raw_len % 3_usize;
-    let tail_len: usize = if rem == 0_usize => 0_usize else rem +% 1_usize;
-    return full_bytes.checked_add(tail_len);
+    return (raw_len / 3_usize)
+        .checked_mul(4_usize)?
+        .checked_add(if rem == 0_usize => 0_usize else rem +% 1_usize);
 }
 
 /| Allocates an exact-capacity `Vec[u8]` of length `byte_len` from `context.allocator` for single-pass fill.
@@ -263,8 +263,7 @@ pub mod Hex {
     /| ! InvalidHexByte: Non-hexadecimal byte encountered in `hex_text`.
     @no_alloc @no_panic
     pub fn decode_exact[const N: usize](hex_text: str, /): ([u8; N])!HexError {
-        let expected_len: usize = N.checked_mul(2_usize) orelse return .Err(.OddLength);
-        if hex_text.len() != expected_len {
+        if hex_text.len() != (N.checked_mul(2_usize) orelse return .Err(.OddLength)) {
             return .Err(.OddLength);
         }
         var out: [u8; N] = [0_u8; N];
@@ -311,12 +310,11 @@ pub mod Base64 {
         }
         let url_safe: bool = variant is (.UrlSafe | .UrlSafeUnpadded);
         let padded: bool = variant is (.Standard | .UrlSafe);
-        let full_triples: usize = src.len() / 3_usize;
         let rem: usize = src.len() % 3_usize;
 
         var s_idx = 0_usize;
         var d_idx = 0_usize;
-        let triple_limit: usize = full_triples *% 3_usize;
+        let triple_limit: usize = (src.len() / 3_usize) *% 3_usize;
         while s_idx < triple_limit {
             let b0 = read_byte_at(src, s_idx) as u32;
             let b1 = read_byte_at(src, s_idx +% 1_usize) as u32;

@@ -105,8 +105,6 @@ pub struct TomlToken {
     pub byte_offset: u32,
 }
 
-@compile_assert(@size_of[TomlToken]() == 8_usize, "TomlToken must be exactly 8 bytes");
-
 /| Structure-of-Arrays (`@soa`) lossless token buffer partitioning `source` 100% (`sum(len) == source.len()`).
 pub struct TomlTokenBuffer {
     /| Original UTF-8 TOML source text.
@@ -187,8 +185,6 @@ pub struct TomlCstNode {
     /| Next sibling CST node index (`0xFFFF_FFFF` if last child).
     pub next_sibling: u32,
 }
-
-@compile_assert(@size_of[TomlCstNode]() == 16_usize, "TomlCstNode must be exactly 16 bytes");
 
 /| Arena-backed `@soa` lossless TOML concrete syntax tree (`8 B` tokens + `16 B` nodes + `4 B` `first_child`).
 pub struct TomlCstArena {
@@ -1573,12 +1569,12 @@ fn parse_toml_scalar_atom(
                 let dv: u64 = if cb.is_ascii_digit() => (cb - b'0') as u64
                     else if cb >= b'a' and cb <= b'f' => ((cb - b'a') + 10_u8) as u64
                     else ((cb - b'A') + 10_u8) as u64;
-                let mul_acc: u64 = acc.checked_mul(radix as u64) orelse {
+                if acc.checked_mul(radix as u64) is .Some(mul_acc)
+                    and mul_acc.checked_add(dv) is .Some(next_acc) {
+                    acc = next_acc;
+                } else {
                     return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, cb));
-                };
-                acc = mul_acc.checked_add(dv) orelse {
-                    return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, cb));
-                };
+                }
                 i += 1_usize;
             }
             if spec == .V1_0 and acc > (i64.MAX as% u64) {
@@ -1763,14 +1759,12 @@ fn alloc_dom_node(
     /,
 ): u32 {
     let idx = dom.nodes.len() as% u32;
-    let entries_vec = Vec[(TomlSpan, u32)].in_arena(arena);
-    let items_vec = Vec[u32].in_arena(arena);
     dom.nodes.push(
         TomlDomNode {
             kind,
             origin,
-            entries: own entries_vec,
-            items: own items_vec,
+            entries: Vec[(TomlSpan, u32)].in_arena(arena),
+            items: Vec[u32].in_arena(arena),
             byte_offset: byte_off,
             ..
         },
@@ -4994,3 +4988,7 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
     };
     return out.write_all(rendered.as_bytes());
 }
+
+// ---------------------------------------- MAIN -----------------------------------------
+@compile_assert(@size_of[TomlToken]() == 8_usize, "TomlToken must be exactly 8 bytes");
+@compile_assert(@size_of[TomlCstNode]() == 16_usize, "TomlCstNode must be exactly 16 bytes");

@@ -578,15 +578,6 @@ pub fn build(builder: *std.Build) void {
 
     // [4] Configure `zig build test` (full gate) and `zig build test-fast` (fast `ReleaseSafe` inner-loop suite):
     const test_step = builder.step("test", "Run all CoreX Stage 0 unit, snapshot, fuzz, and drift tests");
-    if (test_file_opt == null) {
-        const root_unit_tests = builder.addTest(.{
-            .name = "corex-stage0-unit",
-            .root_module = corex_mod,
-            .filters = test_filters,
-        });
-        test_step.dependOn(&builder.addRunArtifact(root_unit_tests).step);
-    }
-
     const is_surgical_test = test_file_opt != null or test_filter_opt != null;
     const is_root_inline_test = test_file_opt != null and std.mem.eql(u8, test_file_opt.?, "stage0/src/root.zig");
     const shard_runner_opt: ?std.Build.Step.Compile.TestRunner = if (is_surgical_test)
@@ -611,6 +602,16 @@ pub fn build(builder: *std.Build) void {
         .filters = ext_test_filters,
         .test_runner = shard_runner_opt,
     });
+    if (test_file_opt == null) {
+        const root_unit_tests = builder.addTest(.{
+            .name = "corex-stage0-unit",
+            .root_module = corex_mod,
+            .filters = test_filters,
+        });
+        // Serialize the two monolithic `Step.Compile` steps to prevent concurrent multi-GB `zig.exe` RAM thrashing:
+        external_tests.step.dependOn(&root_unit_tests.step);
+        test_step.dependOn(&builder.addRunArtifact(root_unit_tests).step);
+    }
     attachParallelTestRuns(builder, test_step, external_tests, is_surgical_test);
 
     const fast_test_optimize: std.builtin.Optimize = if (optimize == .debug and !is_surgical_test)
@@ -650,11 +651,14 @@ pub fn build(builder: *std.Build) void {
         "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 19 heavy fuzzers)",
     );
     if (test_file_opt == null) {
+        // Keep `corex-stage0-unit-fast` (324 sub-ms inline Zig unit tests) on `corex_mod` and serialize its compile
+        // before `corex-test-fast` so `zig build test-fast` never runs two concurrent multi-GB monolithic `zig.exe` compiles:
         const fast_root_unit_tests = builder.addTest(.{
             .name = "corex-stage0-unit-fast",
             .root_module = corex_mod,
             .filters = test_filters,
         });
+        fast_tests.step.dependOn(&fast_root_unit_tests.step);
         test_fast_step.dependOn(&builder.addRunArtifact(fast_root_unit_tests).step);
     }
     attachParallelTestRuns(builder, test_fast_step, fast_tests, is_surgical_test);

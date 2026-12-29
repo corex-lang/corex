@@ -331,7 +331,7 @@ pub const DiagnosticCode = enum(u16) {
     e0245_malformed_closure_body_delimiter = 69,
     /// Postfix `?` or `!ErrorType` applied directly to an unparenthesized callable type (`E0246`).
     e0246_unparenthesized_postfix_callable_type = 70,
-    /// Retired `mod foo;` or `mod foo { … }` module declaration (`E0250`).
+    /// Retired out-of-line `mod <name>;` file declaration or invalid function-local `mod` (`E0250`).
     e0250_retired_mod_declaration = 71,
     /// Forbidden wildcard `*` glob in `use` import (`E0251`).
     e0251_glob_import_forbidden = 72,
@@ -1592,8 +1592,9 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code = .e0250_retired_mod_declaration,
         .code_str = "E0250",
         .default_severity = .err,
-        .title = "retired 'mod' declaration",
-        .explanation = "CoreX discovers `.cx` module files automatically (`1 file == 1 module`); `mod` declarations are retired.",
+        .title = "retired out-of-line or function-local 'mod' declaration",
+        .explanation = "Out-of-line `mod <name>;` file declarations and function-body-local `mod` blocks are rejected " ++
+            "(`1 file == 1 module`), whereas file- or module-scope inline `[pub] mod Name { … }` sub-modules are valid.",
     },
     .{
         .code = .e0251_glob_import_forbidden,

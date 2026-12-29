@@ -251,6 +251,8 @@ pub const ScopeRecord = struct {
     pkg_id: PackageId = .root,
     /// Owning top-level `DefId` (`.NONE` for prelude/file root).
     owner_def_id: DefId = .NONE,
+    /// Direct owning symbol (`SymbolIndex`) for `.module_scope` (inline), `.nominal_type_scope`, `.trait_scope`, or `.fn_scope`.
+    owner_symbol: SymbolIndex = .none,
     /// Source file handle where this scope resides.
     file_id: FileId = .none,
     /// Nesting depth from `.global_prelude` (`0..MAX_SCOPE_DEPTH`).
@@ -2808,6 +2810,9 @@ fn collectItemSliceInScopeWithOrdinal(
                 const is_tuple_struct = sym_kind == .struct_sym and ast_arena.isTupleStructDecl(item_node_idx);
                 var struct_sym_extra = header_meta.sym_extra_flags;
                 struct_sym_extra.is_tuple_struct = is_tuple_struct;
+                if (flags.is_attribute_schema) {
+                    try internAttributeSchemaSnakeCandidates(interner, name_str);
+                }
 
                 const defined_sym_idx = try sym_table.defineSymbol(.{
                     .name = name_sym,
@@ -4120,10 +4125,17 @@ pub const ScopeArena = struct {
             .parent_module = parent_mod,
             .pkg_id = inherited_pkg,
             .owner_def_id = owner_def_id,
+            .owner_symbol = .none,
             .file_id = file_id,
             .depth = depth,
         });
         return new_id;
+    }
+
+    /// Records `owner_sym` as the direct owning container symbol of `scope_id`.
+    pub fn setScopeOwnerSymbol(self: *ScopeArena, scope_id: ScopeId, owner_sym: SymbolIndex) void {
+        if (scope_id.isNone() or owner_sym.isNone() or scope_id.asInt() >= self.scopes.len) return;
+        self.scopes.items(.owner_symbol)[scope_id.asInt()] = owner_sym;
     }
 
     /// ORs `mask` into `scope_id`'s `allow_mask` when `scope_id` is valid.
@@ -6366,7 +6378,58 @@ pub const SymbolTable = struct {
         if (record.kind == .trait_sym and !record.target_scope.isNone()) {
             try self.trait_scope_to_symbol.put(self.allocator, record.target_scope.asInt(), sym_idx);
         }
+        if (!record.target_scope.isNone() and !record.flags.is_imported) {
+            switch (record.kind) {
+                .struct_sym,
+                .enum_sym,
+                .union_sym,
+                .bit_field_sym,
+                .trait_sym,
+                => self.scope_arena.setScopeOwnerSymbol(record.target_scope, sym_idx),
+                .fn_sym => {
+                    if (record.target_scope.asInt() < self.scope_arena.countScopes() and
+                        self.scope_arena.getScope(record.target_scope).kind == .fn_scope)
+                    {
+                        self.scope_arena.setScopeOwnerSymbol(record.target_scope, sym_idx);
+                    }
+                },
+                .module_sym => {
+                    if (!record.scope_id.isNone() and record.scope_id != self.prelude_scope and
+                        record.target_scope.asInt() < self.scope_arena.countScopes())
+                    {
+                        const target_parent = self.scope_arena.getScope(record.target_scope).parent;
+                        if (!target_parent.isNone() and target_parent != self.prelude_scope) {
+                            self.scope_arena.setScopeOwnerSymbol(record.target_scope, sym_idx);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
         return sym_idx;
+    }
+
+    /// Resolves the direct owning container `SymbolIndex` of `scope_id`, preferring `ScopeRecord.owner_symbol`
+    /// over `def_to_symbol.get(owner_def_id)` so nested items inside `[pub] mod Name { … }` resolve accurately.
+    pub fn resolveScopeOwnerSymbol(self: *const SymbolTable, scope_id: ScopeId) ?SymbolIndex {
+        if (scope_id.isNone() or scope_id.asInt() >= self.scope_arena.countScopes()) return null;
+        const scope_rec = self.scope_arena.getScope(scope_id);
+        if (!scope_rec.owner_symbol.isNone() and scope_rec.owner_symbol.asInt() < self.symbols.items.len) {
+            return scope_rec.owner_symbol;
+        }
+        if (scope_rec.kind == .trait_scope) {
+            if (self.trait_scope_to_symbol.get(scope_id.asInt())) |trait_idx| {
+                if (!trait_idx.isNone() and trait_idx.asInt() < self.symbols.items.len) return trait_idx;
+            }
+        }
+        if (!scope_rec.owner_def_id.isNone()) {
+            if (self.def_to_symbol.get(scope_rec.owner_def_id.asInt())) |def_owner_idx| {
+                if (!def_owner_idx.isNone() and def_owner_idx.asInt() < self.symbols.items.len) {
+                    return def_owner_idx;
+                }
+            }
+        }
+        return null;
     }
 
     /// Appends `sym_idx` to the member list of `owner_def` in `owner_def_members`.
@@ -6498,14 +6561,12 @@ pub const SymbolTable = struct {
             sym_ptr.flags.has_pkg_wide_ref = true;
         }
 
-        if (!decl_scope_rec.owner_def_id.isNone()) {
-            if (self.def_to_symbol.get(decl_scope_rec.owner_def_id.asInt())) |owner_idx| {
-                if (!owner_idx.isNone() and owner_idx.asInt() < self.symbols.items.len and owner_idx != sym_idx) {
-                    if (is_super_ok) {
-                        self.symbols.items[owner_idx.asInt()].flags.has_parent_mod_ref = true;
-                    } else {
-                        self.symbols.items[owner_idx.asInt()].flags.has_pkg_wide_ref = true;
-                    }
+        if (self.resolveScopeOwnerSymbol(sym_ptr.scope_id)) |owner_idx| {
+            if (owner_idx != sym_idx) {
+                if (is_super_ok) {
+                    self.symbols.items[owner_idx.asInt()].flags.has_parent_mod_ref = true;
+                } else {
+                    self.symbols.items[owner_idx.asInt()].flags.has_pkg_wide_ref = true;
                 }
             }
         }
@@ -6547,14 +6608,12 @@ pub const SymbolTable = struct {
             !effective_sym.scope_id.isNone() and effective_sym.scope_id.asInt() < self.scope_arena.countScopes())
         {
             const sc_rec = self.scope_arena.getScope(effective_sym.scope_id);
-            if (sc_rec.kind == .nominal_type_scope and !sc_rec.owner_def_id.isNone()) {
-                if (self.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
-                    if (!owner_idx.isNone() and owner_idx.asInt() < self.symbols.items.len) {
-                        self.markSymbolUsed(owner_idx);
-                        self.recordCrossModuleAccess(caller_scope, owner_idx);
-                        effective_idx = owner_idx;
-                        effective_sym = self.symbols.items[owner_idx.asInt()];
-                    }
+            if (sc_rec.kind == .nominal_type_scope) {
+                if (self.resolveScopeOwnerSymbol(effective_sym.scope_id)) |owner_idx| {
+                    self.markSymbolUsed(owner_idx);
+                    self.recordCrossModuleAccess(caller_scope, owner_idx);
+                    effective_idx = owner_idx;
+                    effective_sym = self.symbols.items[owner_idx.asInt()];
                 }
             }
         }
@@ -7334,26 +7393,17 @@ pub const SymbolTable = struct {
         while (!cur_scope.isNone() and cur_scope.asInt() < self.scope_arena.countScopes() and steps <= MAX_SCOPE_DEPTH) : (steps += 1) {
             const scope_rec = self.scope_arena.getScope(cur_scope);
             if (scope_rec.kind == .nominal_type_scope or
-                scope_rec.kind == .module_scope or
+                (scope_rec.kind == .module_scope and !scope_rec.owner_symbol.isNone()) or
                 scope_rec.kind == .trait_scope)
             {
-                const owner_idx_opt: ?SymbolIndex = (if (!scope_rec.owner_def_id.isNone())
-                    self.def_to_symbol.get(scope_rec.owner_def_id.asInt())
-                else
-                    null) orelse (if (scope_rec.kind == .trait_scope)
-                    self.trait_scope_to_symbol.get(cur_scope.asInt())
-                else
-                    null);
-                if (owner_idx_opt) |owner_idx| {
-                    if (!owner_idx.isNone() and owner_idx.asInt() < self.symbols.items.len) {
-                        const owner_sym = self.getSymbol(owner_idx);
-                        if ((owner_sym.kind == .struct_sym or owner_sym.kind == .enum_sym or
-                            owner_sym.kind == .union_sym or owner_sym.kind == .bit_field_sym or
-                            owner_sym.kind == .module_sym or owner_sym.kind == .trait_sym) and
-                            owner_sym.visibility != .public)
-                        {
-                            return false;
-                        }
+                if (self.resolveScopeOwnerSymbol(cur_scope)) |owner_idx| {
+                    const owner_sym = self.getSymbol(owner_idx);
+                    if ((owner_sym.kind == .struct_sym or owner_sym.kind == .enum_sym or
+                        owner_sym.kind == .union_sym or owner_sym.kind == .bit_field_sym or
+                        owner_sym.kind == .module_sym or owner_sym.kind == .trait_sym) and
+                        owner_sym.visibility != .public)
+                    {
+                        return false;
                     }
                 }
             }
@@ -7485,10 +7535,8 @@ pub const SymbolTable = struct {
             if (sc_rec.kind == .fn_scope) {
                 if (!enclosing_fn_hint.isNone()) {
                     enclosing_fn_sym_idx = enclosing_fn_hint;
-                } else if (!sc_rec.owner_def_id.isNone()) {
-                    if (self.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |fn_idx| {
-                        enclosing_fn_sym_idx = fn_idx;
-                    }
+                } else if (self.resolveScopeOwnerSymbol(scope_id)) |fn_idx| {
+                    enclosing_fn_sym_idx = fn_idx;
                 }
             }
         }
@@ -7717,10 +7765,8 @@ pub fn checkUnusedBindingsInScopeExt(
         if (sc_rec.kind == .fn_scope) {
             if (!fn_hint.isNone()) {
                 enclosing_fn_sym_idx = fn_hint;
-            } else if (!sc_rec.owner_def_id.isNone()) {
-                if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |fn_idx| {
-                    enclosing_fn_sym_idx = fn_idx;
-                }
+            } else if (sym_table.resolveScopeOwnerSymbol(scope_id)) |fn_idx| {
+                enclosing_fn_sym_idx = fn_idx;
             }
         }
     }
@@ -13112,6 +13158,7 @@ fn resolveImplTargetScopeForTargetNode(
                             .{},
                         );
                         sym_table.getSymbolMut(sym_idx).target_scope = created_scope;
+                        sym_table.scope_arena.setScopeOwnerSymbol(created_scope, sym_idx);
                         break :blk_mk_scope created_scope;
                     };
                     if (!sym.type_id.isError() and sym.type_id.toU32() < sym_table.prim_inherent_scopes.len) {
@@ -13345,6 +13392,7 @@ fn resolveImplTargetScope(
                                 .{},
                             );
                             sym_table.getSymbolMut(sym_idx).target_scope = created_scope;
+                            sym_table.scope_arena.setScopeOwnerSymbol(created_scope, sym_idx);
                             break :blk_mk_scope created_scope;
                         };
                         if (!sym.type_id.isError() and sym.type_id.toU32() < sym_table.prim_inherent_scopes.len) {
@@ -13817,16 +13865,20 @@ fn collectEnumVariants(
                             break;
                         }
                     }
-                    const var_field_scope: ScopeId = if (has_struct_fields)
-                        try sym_table.scope_arena.allocScope(
+                    const var_field_scope: ScopeId = if (has_struct_fields) blk_vf_sc: {
+                        const created_vf_sc = try sym_table.scope_arena.allocScope(
                             .nominal_type_scope,
                             variant_scope,
                             owner_def_id,
                             file_id,
                             .{},
-                        )
-                    else
-                        .none;
+                        );
+                        const enum_owner = sym_table.scope_arena.getScope(variant_scope).owner_symbol;
+                        if (!enum_owner.isNone()) {
+                            sym_table.scope_arena.setScopeOwnerSymbol(created_vf_sc, enum_owner);
+                        }
+                        break :blk_vf_sc created_vf_sc;
+                    } else .none;
 
                     const var_sym = try interner.intern(var_name);
                     const is_var_dep = has_var_dep and var_dep_meta.is_deprecated;
@@ -14778,6 +14830,10 @@ fn resolveDualAxisSymbolTreeCst(
             }
 
             const bind_sym_id = try interner.intern(bind_lex);
+            if (target_rec.flags.is_attribute_schema) {
+                try internAttributeSchemaSnakeCandidates(interner, bind_lex);
+                try internAttributeSchemaSnakeCandidates(interner, target_rec.name_text);
+            }
             if (hasExistingUseItemBinding(sym_table, dest_module_scope, use_item_cst, bind_sym_id, target_rec.namespace)) {
                 return;
             }
@@ -15719,6 +15775,15 @@ fn resolveUseTreeCst(
             const max_allowed_vis: Visibility = @fromBackingInt(@min(direct_vis_raw, target_vis_raw));
 
             const bind_sym_id = try interner.intern(bind_lexeme);
+            const unwrapped_target_idx = sym_table.unwrapAliasSymbolIdx(resolved_idx);
+            const eff_target_rec = if (!unwrapped_target_idx.isNone())
+                sym_table.getSymbol(unwrapped_target_idx).*
+            else
+                target_rec;
+            if (eff_target_rec.flags.is_attribute_schema) {
+                try internAttributeSchemaSnakeCandidates(interner, bind_lexeme);
+                try internAttributeSchemaSnakeCandidates(interner, eff_target_rec.name_text);
+            }
             const bind_span = token_buffer.getTokenSpan(file_id, bind_tok);
             var effective_alias_vis = visibility;
             if (visibility != .private and @backingInt(visibility) > @backingInt(max_allowed_vis)) {
@@ -17733,7 +17798,7 @@ pub fn collectFileInactiveCfgIdents(
                     cst_arena,
                     cursor + 1,
                     subtree_end,
-                    true,
+                    false,
                     out_idents,
                 );
                 cursor = subtree_end;
@@ -18581,6 +18646,91 @@ pub fn refreshFileUseLeafRecordsLiveCst(
     }
 }
 
+/// Converts a `PascalCase` (or `snake_case`) attribute stem into its `@snake_case` identifier slice.
+fn convertPascalToSnakeAttrName(stem: []const u8, out_buf: *[256]u8) ?[]const u8 {
+    if (stem.len == 0 or stem.len > 124) return null;
+    var out_len: usize = 0;
+    for (stem, 0..) |byte_val, idx| {
+        if (byte_val >= 'A' and byte_val <= 'Z') {
+            if (idx > 0 and out_len > 0 and out_buf[out_len - 1] != '_') {
+                if (out_len + 2 > out_buf.len) return null;
+                out_buf[out_len] = '_';
+                out_len += 1;
+            } else if (out_len + 1 > out_buf.len) {
+                return null;
+            }
+            out_buf[out_len] = byte_val + 32;
+            out_len += 1;
+        } else {
+            if (out_len + 1 > out_buf.len) return null;
+            out_buf[out_len] = byte_val;
+            out_len += 1;
+        }
+    }
+    return if (out_len > 0) out_buf[0..out_len] else null;
+}
+
+/// Pre-interns both unstripped (`MyAttr` -> `my_attr`) and `Attr`-stripped (`MyAttr` -> `my`) `@snake_case` spellings.
+fn internAttributeSchemaSnakeCandidates(interner: *StringInterner, schema_name: []const u8) !void {
+    if (schema_name.len == 0 or schema_name.len > 124) return;
+    var snake_buf: [256]u8 = undefined;
+    if (convertPascalToSnakeAttrName(schema_name, &snake_buf)) |full_snake| {
+        _ = try interner.intern(full_snake);
+    }
+    if (schema_name.len > 4 and std.mem.endsWith(u8, schema_name, "Attr")) {
+        if (convertPascalToSnakeAttrName(schema_name[0 .. schema_name.len - 4], &snake_buf)) |stripped_snake| {
+            _ = try interner.intern(stripped_snake);
+        }
+    }
+}
+
+/// Returns `true` if `ident_set` contains `schema_name` or its unstripped / `Attr`-stripped `@snake_case` attribute names.
+fn isAttributeSchemaNameInIdentSet(
+    interner: *const StringInterner,
+    schema_name: []const u8,
+    ident_set: *const std.AutoHashMapUnmanaged(SymbolId, void),
+) bool {
+    if (schema_name.len == 0 or schema_name.len > 124) return false;
+    if (interner.lookup(schema_name)) |exact_id| {
+        if (ident_set.contains(exact_id)) return true;
+    }
+    var snake_buf: [256]u8 = undefined;
+    if (convertPascalToSnakeAttrName(schema_name, &snake_buf)) |full_snake| {
+        if (interner.lookup(full_snake)) |full_id| {
+            if (ident_set.contains(full_id)) return true;
+        }
+    }
+    if (schema_name.len > 4 and std.mem.endsWith(u8, schema_name, "Attr")) {
+        if (convertPascalToSnakeAttrName(schema_name[0 .. schema_name.len - 4], &snake_buf)) |stripped_snake| {
+            if (interner.lookup(stripped_snake)) |stripped_id| {
+                if (ident_set.contains(stripped_id)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Returns `true` if `raw_sym_idx` resolves to an `@attribute_schema` struct whose `@snake_case` attribute is in `ident_set`.
+fn isAttributeSchemaInIdentSet(
+    sym_table: *const SymbolTable,
+    interner: *const StringInterner,
+    raw_sym_idx: SymbolIndex,
+    bound_name: SymbolId,
+    ident_set: *const std.AutoHashMapUnmanaged(SymbolId, void),
+) bool {
+    if (raw_sym_idx.isNone() or ident_set.count() == 0) return false;
+    const unwrapped_idx = sym_table.unwrapAliasSymbolIdx(raw_sym_idx);
+    const target_idx = if (!unwrapped_idx.isNone()) unwrapped_idx else raw_sym_idx;
+    if (target_idx.isNone() or target_idx.asInt() >= sym_table.countSymbols()) return false;
+    const target_sym = sym_table.getSymbol(target_idx).*;
+    if (!target_sym.flags.is_attribute_schema) return false;
+
+    if (!bound_name.isNone() and isAttributeSchemaNameInIdentSet(interner, interner.get(bound_name), ident_set)) {
+        return true;
+    }
+    return isAttributeSchemaNameInIdentSet(interner, target_sym.name_text, ident_set);
+}
+
 /// Returns `true` if `ident_set` contains `trait_sym`'s name or any method `.fn_sym` declared inside `trait_sym.target_scope`.
 fn isTraitOrMethodInIdentSet(
     sym_table: *const SymbolTable,
@@ -18643,14 +18793,16 @@ pub fn emitFileUnusedImportWarnings(
                 for (sym_table.getScopeMembers(rec.glob_target_scope)) |m_idx| {
                     const m_name = sym_table.getSymbol(m_idx).name;
                     if (inactive_cfg_idents.contains(m_name) or
-                        isTraitOrMethodInIdentSet(sym_table, m_idx, inactive_cfg_idents))
+                        isTraitOrMethodInIdentSet(sym_table, m_idx, inactive_cfg_idents) or
+                        isAttributeSchemaInIdentSet(sym_table, interner, m_idx, m_name, inactive_cfg_idents))
                     {
                         is_used = true;
                         break;
                     }
                     if (skipped_test_idents) |skip_set| {
                         if (skip_set.contains(m_name) or
-                            isTraitOrMethodInIdentSet(sym_table, m_idx, skip_set))
+                            isTraitOrMethodInIdentSet(sym_table, m_idx, skip_set) or
+                            isAttributeSchemaInIdentSet(sym_table, interner, m_idx, m_name, skip_set))
                         {
                             is_used = true;
                             break;
@@ -18668,10 +18820,16 @@ pub fn emitFileUnusedImportWarnings(
                 }
             }
             if (!is_used and !rec.target_sym.isNone()) {
-                if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, inactive_cfg_idents)) {
+                if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, inactive_cfg_idents) or
+                    isAttributeSchemaInIdentSet(sym_table, interner, rec.target_sym, rec.bound_name, inactive_cfg_idents))
+                {
                     is_used = true;
                 } else if (skipped_test_idents) |skip_set| {
-                    if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, skip_set)) is_used = true;
+                    if (isTraitOrMethodInIdentSet(sym_table, rec.target_sym, skip_set) or
+                        isAttributeSchemaInIdentSet(sym_table, interner, rec.target_sym, rec.bound_name, skip_set))
+                    {
+                        is_used = true;
+                    }
                 }
             }
         }
@@ -19293,8 +19451,8 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
 
         // If `sym` is a struct field or inherent `impl` member, clamp ceiling by its owner nominal's reachability:
         const sc_rec = sym_table.scope_arena.getScope(sym.scope_id);
-        if (sc_rec.kind == .nominal_type_scope and !sc_rec.owner_def_id.isNone()) {
-            if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
+        if (sc_rec.kind == .nominal_type_scope) {
+            if (sym_table.resolveScopeOwnerSymbol(sym.scope_id)) |owner_idx| {
                 const owner_sym = sym_table.getSymbol(owner_idx);
                 const owner_reexp = reexport_floor.get(owner_idx.asInt()) orelse .private;
                 const owner_eff_raw = @max(
@@ -19450,8 +19608,8 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
         if (sym_table.impl_method_trait.contains(sym_idx.asInt())) continue;
         const parent_sc = sym_table.scope_arena.getScope(sym.scope_id);
         if (parent_sc.kind == .trait_scope) continue;
-        if (sym.kind == .field_sym and !parent_sc.owner_def_id.isNone()) {
-            if (sym_table.def_to_symbol.get(parent_sc.owner_def_id.asInt())) |owner_idx| {
+        if (sym.kind == .field_sym) {
+            if (sym_table.resolveScopeOwnerSymbol(sym.scope_id)) |owner_idx| {
                 const owner_sym = sym_table.getSymbol(owner_idx);
                 if (owner_sym.contract_flags.is_repr_c or owner_sym.flags.is_attribute_schema) continue;
             }
@@ -19940,10 +20098,14 @@ pub fn emitPackagePublicSignatureLeakErrorsForFile(
             if (!sym.flags.is_imported) {
                 var is_parent_exported = false;
                 if (sc_rec.kind == .module_scope) {
-                    is_parent_exported = !sc_rec.file_id.isNone() and
-                        cxi_exported_files.contains(sc_rec.file_id.asInt());
-                } else if (sc_rec.kind == .nominal_type_scope and !sc_rec.owner_def_id.isNone()) {
-                    if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
+                    if (!sc_rec.owner_symbol.isNone()) {
+                        is_parent_exported = cxi_exported_syms.contains(sc_rec.owner_symbol.asInt());
+                    } else {
+                        is_parent_exported = !sc_rec.file_id.isNone() and
+                            cxi_exported_files.contains(sc_rec.file_id.asInt());
+                    }
+                } else if (sc_rec.kind == .nominal_type_scope or sc_rec.kind == .trait_scope) {
+                    if (sym_table.resolveScopeOwnerSymbol(sym.scope_id)) |owner_idx| {
                         is_parent_exported = cxi_exported_syms.contains(owner_idx.asInt());
                     }
                 }
@@ -19954,8 +20116,17 @@ pub fn emitPackagePublicSignatureLeakErrorsForFile(
                 }
             } else {
                 const host_mod = sc_rec.enclosing_module;
-                const host_fid = if (!host_mod.isNone()) sym_table.scope_arena.getScope(host_mod).file_id else .none;
-                if (host_fid.isNone() or !cxi_exported_files.contains(host_fid.asInt())) continue;
+                var is_host_mod_exported = false;
+                if (!host_mod.isNone()) {
+                    const host_mod_rec = sym_table.scope_arena.getScope(host_mod);
+                    if (!host_mod_rec.owner_symbol.isNone()) {
+                        is_host_mod_exported = cxi_exported_syms.contains(host_mod_rec.owner_symbol.asInt());
+                    } else {
+                        is_host_mod_exported = !host_mod_rec.file_id.isNone() and
+                            cxi_exported_files.contains(host_mod_rec.file_id.asInt());
+                    }
+                }
+                if (!is_host_mod_exported) continue;
 
                 if (sym.kind == .use_alias_sym and !sym.target_symbol.isNone()) {
                     var cur_target = sym.target_symbol;
@@ -19972,9 +20143,13 @@ pub fn emitPackagePublicSignatureLeakErrorsForFile(
                         }
                     }
                 } else if (sym.kind == .module_sym and !sym.target_scope.isNone()) {
-                    const target_fid = sym_table.scope_arena.getScope(sym.target_scope).file_id;
-                    if (!target_fid.isNone()) {
-                        if (!(try cxi_exported_files.getOrPut(arena_alloc, target_fid.asInt())).found_existing) {
+                    const target_sc = sym_table.scope_arena.getScope(sym.target_scope);
+                    if (!target_sc.owner_symbol.isNone()) {
+                        if (!(try cxi_exported_syms.getOrPut(arena_alloc, target_sc.owner_symbol.asInt())).found_existing) {
+                            did_grow = true;
+                        }
+                    } else if (!target_sc.file_id.isNone()) {
+                        if (!(try cxi_exported_files.getOrPut(arena_alloc, target_sc.file_id.asInt())).found_existing) {
                             did_grow = true;
                         }
                     }

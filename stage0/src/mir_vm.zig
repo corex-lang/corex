@@ -922,6 +922,18 @@ const VmInternedDynVtableEntry = struct {
     alloc_idx: usize,
 };
 
+/// Classification of atomic `MemoryOrder` operand positions for `ADR-26F` `0..4` validation.
+const AtomicOrderSlotKind = enum {
+    /// `@atomic_fence`, `@atomic_rmw_*`, or `@atomic_cmpxchg` success ordering (`0..4`).
+    any_valid,
+    /// `@atomic_load` ordering (`0` `.Relaxed`, `1` `.Acquire`, or `4` `.SeqCst`).
+    load_op,
+    /// `@atomic_store` ordering (`0` `.Relaxed`, `2` `.Release`, or `4` `.SeqCst`).
+    store_op,
+    /// `@atomic_cmpxchg` failure ordering (`0` `.Relaxed`, `1` `.Acquire`, or `4` `.SeqCst`).
+    cmpxchg_fail,
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
 /// Default `--comptime-limit` step budget (`10,000,000` instructions, `DR-05` §3.4).
@@ -1127,9 +1139,9 @@ fn isThreeWordClosureInVm(pool: *const InternPool, raw_ty: TypeId) bool {
     return false;
 }
 
-/// Returns `true` when `order_code` is a valid `DR-22` `MemoryOrder` (`0..5`).
+/// Returns `true` when `order_code` is a valid `ADR-26F` `MemoryOrder` (`0..4`).
 inline fn isValidMemoryOrderCode(order_code: u128) bool {
-    return order_code <= 5;
+    return order_code <= 4;
 }
 
 /// Canonicalizes `f64` NaNs to deterministic `0x7FF8_0000_0000_0000` (`DR-05` §3.5).
@@ -2799,9 +2811,27 @@ pub const MirVm = struct {
                     const r_start: u64 = reloc.byte_offset;
                     const r_end: u64 = r_start + ptr_width;
                     if (r_start >= src_ptr.byte_offset and r_end <= copy_end) {
+                        var resolved_target = reloc.target_alloc;
+                        if (resolved_target.isFnAddr()) {
+                            const rodata_fn_idx = resolved_target.payloadIndex();
+                            if (rodata_fn_idx < self.rodata_pool.fn_targets.items.len) {
+                                const fn_tgt = self.rodata_pool.fn_targets.items[rodata_fn_idx];
+                                const vm_fn_idx = (try self.tryResolveOrLoadCallable(fn_tgt.def_id, fn_tgt.sym_idx)) orelse
+                                    (ALLOC_PAYLOAD_MASK - 1);
+                                resolved_target = ComptimeAllocId.fromFnIndex(vm_fn_idx);
+                            }
+                        }
+                        const rel_off: usize = @intCast(reloc.byte_offset - src_ptr.byte_offset);
+                        if (reloc.target_byte_offset != 0) {
+                            if (ptr_width == 8) {
+                                std.mem.writeInt(u64, tmp_bytes[rel_off..][0..8], reloc.target_byte_offset, .little);
+                            } else {
+                                std.mem.writeInt(u32, tmp_bytes[rel_off..][0..4], reloc.target_byte_offset, .little);
+                            }
+                        }
                         tmp_prov.append(self.allocator, .{
                             .byte_offset = reloc.byte_offset - src_ptr.byte_offset,
-                            .alloc_id = reloc.target_alloc,
+                            .alloc_id = resolved_target,
                         }) catch return error.OutOfMemory;
                     } else if (r_start < copy_end and @as(u64, src_ptr.byte_offset) < r_end) {
                         return self.failWithTrap(
@@ -5438,7 +5468,8 @@ pub const MirVm = struct {
                 val_arg_cursor += 1;
                 if (!loc_decl.flags().is_mut and
                     loc_decl.mode() != .inout_mode and
-                    loc_decl.mode() != .set_mode)
+                    loc_decl.mode() != .set_mode and
+                    !self.pool.hasInteriorMut(loc_decl.type_id, self.sym_table))
                 {
                     self.allocations.items[stack_id.payloadIndex()].is_mutable = false;
                 }
@@ -6118,16 +6149,30 @@ pub const MirVm = struct {
             },
             .fn_addr => {
                 const target_def = DefId.fromInt(inst.operands.lhs);
-                const target_sym = SymbolIndex.fromInt(inst.operands.rhs);
-                if (!target_sym.isNone() and target_sym.asInt() < self.sym_table.symbols.items.len) {
-                    const sym_kind = self.sym_table.getSymbol(target_sym).kind;
+                var target_sym = SymbolIndex.fromInt(inst.operands.rhs);
+                if (target_sym.isNone() and !target_def.isNone()) {
+                    target_sym = self.sym_table.def_to_symbol.get(target_def.asInt()) orelse .none;
+                }
+                var canon_sym = target_sym;
+                var alias_hops: u8 = 0;
+                while (!canon_sym.isNone() and
+                    canon_sym.asInt() < self.sym_table.symbols.items.len and
+                    self.sym_table.getSymbol(canon_sym).kind == .use_alias_sym and
+                    alias_hops < 16) : (alias_hops += 1)
+                {
+                    canon_sym = self.sym_table.getSymbol(canon_sym).target_symbol;
+                }
+                if (!canon_sym.isNone() and canon_sym.asInt() < self.sym_table.symbols.items.len) {
+                    const sym_rec = self.sym_table.getSymbol(canon_sym).*;
+                    const sym_kind = sym_rec.kind;
                     if (sym_kind == .const_sym) {
+                        const eff_const_def = if (!target_def.isNone()) target_def else sym_rec.def_id;
                         if (self.options.compiler_db) |db| {
-                            const loaded_slot = try db.loadEvaluatedConstInVm(self, target_def, inst.type_id);
-                            try self.recordObservedQueryDep(query_db.QueryKey.forDef(.eval_comptime_def, target_def));
+                            const loaded_slot = try db.loadEvaluatedConstInVm(self, eff_const_def, inst.type_id);
+                            try self.recordObservedQueryDep(query_db.QueryKey.forDef(.eval_comptime_def, eff_const_def));
                             return loaded_slot;
                         }
-                        const const_fn_idx = try self.resolveOrLoadCallable(target_def, target_sym);
+                        const const_fn_idx = try self.resolveOrLoadCallable(eff_const_def, canon_sym);
                         if (self.callables.items[const_fn_idx].body) |const_body| {
                             return self.invokeBodyInternal(const_body, &.{}, &.{}, self.active_inst_span);
                         }
@@ -9252,14 +9297,14 @@ pub const MirVm = struct {
             },
             .atomic_fence => {
                 if (args.len >= 1) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[0]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[0], .any_valid);
                 }
                 return .{ .scalar_u64 = 0 };
             },
             .atomic_load => {
                 if (args.len < 1) return .{ .scalar_u64 = 0 };
                 if (args.len >= 2) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[1]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[1], .load_op);
                 }
                 const ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
                 return self.loadTypedSlotFromMemory(ptr, inst.type_id);
@@ -9267,7 +9312,7 @@ pub const MirVm = struct {
             .atomic_store => {
                 if (args.len < 2) return .{ .scalar_u64 = 0 };
                 if (args.len >= 3) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[2]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[2], .store_op);
                 }
                 const ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
                 const val_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
@@ -9281,7 +9326,7 @@ pub const MirVm = struct {
             .atomic_rmw_xchg => {
                 if (args.len < 2) return .{ .scalar_u64 = 0 };
                 if (args.len >= 3) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[2]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[2], .any_valid);
                 }
                 const ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
                 const old_slot = try self.loadTypedSlotFromMemory(ptr, inst.type_id);
@@ -9303,7 +9348,7 @@ pub const MirVm = struct {
             => {
                 if (args.len < 2) return .{ .scalar_u64 = 0 };
                 if (args.len >= 3) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[2]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[2], .any_valid);
                 }
                 const ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
                 const old_slot = try self.loadTypedSlotFromMemory(ptr, inst.type_id);
@@ -9343,10 +9388,10 @@ pub const MirVm = struct {
             .atomic_cmpxchg => {
                 if (args.len < 3) return .{ .scalar_u64 = 0 };
                 if (args.len >= 4) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[3]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[3], .any_valid);
                 }
                 if (args.len >= 5) {
-                    try self.validateAtomicOrderOperand(frame_idx, args[4]);
+                    try self.validateAtomicOrderOperand(frame_idx, args[4], .cmpxchg_fail);
                 }
                 if (args.len >= 6) {
                     const weak_ty = self.pool.unwrapUnderlyingType(
@@ -10338,11 +10383,11 @@ pub const MirVm = struct {
                         ptr_align,
                     );
                     if (!data_ptr.alloc_id.isNullOrNone() and !vtable_ptr.alloc_id.isNullOrNone()) {
-                        const vt_size = try self.readUsizeAt(vtable_ptr);
+                        _ = try self.readUsizeAt(vtable_ptr);
                         const drop_ty_raw = try self.readUsizeAt(
                             try self.advanceSymbolicPtr(vtable_ptr, @as(u64, 2) * ptr_width),
                         );
-                        if (vt_size > 0 and drop_ty_raw != 0 and drop_ty_raw <= std.math.maxInt(u32)) {
+                        if (drop_ty_raw != 0 and drop_ty_raw <= std.math.maxInt(u32)) {
                             try self.dropPlaceInVm(data_ptr, TypeId.fromInt(@intCast(drop_ty_raw)));
                         }
                     }
@@ -14846,11 +14891,12 @@ pub const MirVm = struct {
         }
     }
 
-    /// Validates that an atomic `MemoryOrder` operand is in `0..5` (`DR-22`).
+    /// Validates that an atomic `MemoryOrder` operand is in `0..4` and legal for `slot_kind` (`ADR-26F`).
     fn validateAtomicOrderOperand(
         self: *MirVm,
         frame_idx: usize,
         order_raw_vid: u32,
+        slot_kind: AtomicOrderSlotKind,
     ) VmEvalError!void {
         const body = self.call_stack.items[frame_idx].body;
         const order_ty = body.getInst(MirValueId.fromInt(order_raw_vid)).type_id;
@@ -14858,7 +14904,12 @@ pub const MirVm = struct {
             self.call_stack.items[frame_idx].regs[order_raw_vid],
             order_ty,
         );
-        if (!isValidMemoryOrderCode(order_bits)) {
+        const is_valid_for_slot = isValidMemoryOrderCode(order_bits) and switch (slot_kind) {
+            .any_valid => true,
+            .load_op, .cmpxchg_fail => order_bits != 2 and order_bits != 3,
+            .store_op => order_bits != 1 and order_bits != 3,
+        };
+        if (!is_valid_for_slot) {
             return self.failWithTrap(
                 error.ForbiddenOperation,
                 .e0503_forbidden_comptime_operation,
